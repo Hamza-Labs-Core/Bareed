@@ -1106,6 +1106,11 @@ fn save(id: u32) {
     else {
         return;
     };
+    // Said before asking for a place; the job refuses it too.
+    if let Some(why) = attachments::unsafe_to_save(&source.name) {
+        status(&why);
+        return;
+    }
     let Some((ui, _)) = main_window() else { return };
     let dialog = rfd::AsyncFileDialog::new().set_title(i18n::tr("Save attachment")).set_file_name(&source.name);
     // Started here, on the UI thread (macOS needs that), and awaited on another.

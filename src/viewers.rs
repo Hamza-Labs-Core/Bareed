@@ -162,6 +162,12 @@ pub enum Refusal {
     Cancelled,
     /// The files open already come to [`memory_limit`].
     Busy,
+    /// The process that would read the file could not be started, or could
+    /// not be shut in. It was not given the file.
+    Unsealed,
+    /// Not damaged, but there is more in it than the engine reads: too many
+    /// rows, parts or layers.
+    TooMuch,
 }
 
 impl Refusal {
@@ -179,6 +185,13 @@ impl Refusal {
             }
             Refusal::Protected => crate::i18n::tr("This file needs a password, so Bareed can't show it.").into(),
             Refusal::TooSlow => crate::i18n::tr("This file took too long to show.").into(),
+            Refusal::Unsealed => crate::i18n::tr(
+                "Bareed couldn't set up a safe place to open this file, so it didn't open it. Save it to use it.",
+            )
+            .into(),
+            Refusal::TooMuch => {
+                crate::i18n::tr("There is too much in this file to show it in Bareed. Save it to use it.").into()
+            }
             Refusal::Busy => {
                 crate::i18n::tr("There isn't enough memory to show another file. Close one of the open files first.").into()
             }
@@ -349,51 +362,16 @@ fn hidden(c: char) -> bool {
         )
 }
 
-/// An address Bareed may offer to open: a web or mail address of a sane
-/// length with nothing hidden in it, written out again in plain ASCII (an
-/// international host name in its `xn--` form) so that what the reader is
-/// shown is what would open. A web address that carries a user name or a
-/// password is refused: `https://bank.example@evil.example` reads as one
-/// site and opens another. Of a mail address only the people, the subject
-/// and the text are kept. Everything else in a file (file paths, scripts,
-/// other programs' schemes) is never offered.
+/// An address Bareed may offer to open: one that passes the check every link
+/// in Bareed passes before it opens, written out again the way it would
+/// open so that this is what the reader is shown. On top of that check,
+/// nothing that hides or reorders text may be in it, and a mail address has
+/// to say something. Everything else in a file (file paths, scripts, other
+/// programs' schemes) is never offered.
 pub fn safe_link(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.is_empty() || url.len() > 2048 || url.chars().any(hidden) {
-        return None;
-    }
-    let parsed = url::Url::parse(url).ok()?;
-    let clean = match parsed.scheme() {
-        "http" | "https" => {
-            let host = parsed.host_str().unwrap_or_default();
-            if host.is_empty() || !parsed.username().is_empty() || parsed.password().is_some() {
-                return None;
-            }
-            parsed.as_str().to_owned()
-        }
-        "mailto" => {
-            let kept: Vec<&str> = parsed
-                .query()
-                .unwrap_or_default()
-                .split('&')
-                .filter(|pair| {
-                    let key = pair.split_once('=').map_or(*pair, |(key, _)| key).to_ascii_lowercase();
-                    matches!(key.as_str(), "to" | "cc" | "bcc" | "subject" | "body")
-                })
-                .collect();
-            if parsed.path().is_empty() && kept.is_empty() {
-                return None;
-            }
-            let mut clean = format!("mailto:{}", parsed.path());
-            if !kept.is_empty() {
-                clean.push('?');
-                clean.push_str(&kept.join("&"));
-            }
-            clean
-        }
-        _ => return None,
-    };
-    (clean.len() <= 2048 && clean.is_ascii() && !clean.chars().any(hidden)).then_some(clean)
+    let clean = crate::provider::net::link_allowed(url)?;
+    (clean != "mailto:" && clean.is_ascii() && !url.chars().any(hidden)).then_some(clean)
 }
 
 /// Where a [`safe_link`] address goes, to show on a line of its own: the

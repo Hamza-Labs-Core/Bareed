@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 /// What the engine process writes first. Anything before it is skipped.
 const HELLO: &[u8; 8] = b"\0BRDVW2\n";
+/// What it writes instead, before it ends, when the system would not shut
+/// it in. It has been given no file by then, and is given none.
+const OPEN_DOOR: &[u8; 8] = b"\0BRDNO2\n";
 /// The longest message either side reads: a file or a picture, and a little.
 /// (A picture's bytes, four for each of [`MAX_PIXELS`], are fewer than a file's.)
 const MAX_MESSAGE: usize = MAX_BYTES as usize + (1 << 20);
@@ -83,10 +86,14 @@ impl Out {
         self.u32(v.len().min(u32::MAX as usize) as u32);
         self.0.extend_from_slice(v);
     }
-    fn send(mut self, to: &mut dyn Write) -> std::io::Result<()> {
+    /// The message as it goes down the pipe, its length filled in.
+    fn finished(mut self) -> Vec<u8> {
         let length = (self.0.len() - 4) as u32;
         self.0[..4].copy_from_slice(&length.to_le_bytes());
-        to.write_all(&self.0)?;
+        self.0
+    }
+    fn send(self, to: &mut dyn Write) -> std::io::Result<()> {
+        to.write_all(&self.finished())?;
         to.flush()
     }
 }
@@ -183,6 +190,8 @@ fn put_refusal(out: &mut Out, refusal: Refusal) {
         Refusal::TooSlow => (5, 0),
         Refusal::Cancelled => (6, 0),
         Refusal::Busy => (7, 0),
+        Refusal::Unsealed => (8, 0),
+        Refusal::TooMuch => (9, 0),
     };
     out.u8(code);
     out.u64(limit);
@@ -197,7 +206,9 @@ fn get_refusal(input: &mut In) -> Option<Refusal> {
         4 => Refusal::Protected,
         5 => Refusal::TooSlow,
         6 => Refusal::Cancelled,
-        // An engine process has no say in how many files are open.
+        9 => Refusal::TooMuch,
+        // An engine process has no say in how many files are open, and one
+        // that was not shut in opens none.
         _ => Refusal::Unreadable,
     })
 }
@@ -506,12 +517,20 @@ fn answer(
 pub fn run(opener: Opener) -> ! {
     quiet();
     let Some((from, to)) = ends() else { std::process::exit(2) };
-    if !shut_in() {
+    if told("unlocked") || !shut_in() {
+        let mut to = to;
+        let _ = to.write_all(OPEN_DOOR);
         std::process::exit(3)
     }
     watch_memory();
     serve(from, to, opener);
     std::process::exit(0)
+}
+
+/// True in an engine process that a test started in this mode. Never
+/// outside the tests.
+fn told(mode: &str) -> bool {
+    cfg!(test) && std::env::var_os(MODE).is_some_and(|told| told.to_string_lossy().split('-').any(|word| word == mode))
 }
 
 /// The two pipes Bareed made for this process, named in [`PIPES`]. No other
@@ -617,7 +636,12 @@ fn shut_in() -> bool {
     unsafe extern "C" {
         fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     }
-    let mut rules = String::from("(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n");
+    let mut rules = String::from(
+        // What the system says about this computer may be read, but not
+        // what it says about the other programs that run on it.
+        "(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n\
+         (deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n",
+    );
     for folder in font_folders() {
         // A name that would end the rule early is left out.
         if let Some(folder) = folder.to_str().filter(|name| !name.contains(['"', '\\', '\n'])) {
@@ -637,7 +661,7 @@ fn shut_in() -> bool {
         }
         // Files first, by folder, where the system can; where it cannot,
         // no file at all is opened.
-        let fenced = fence_files();
+        let fenced = !told("unfenced") && fence_files();
         filter_calls(!fenced)
     }
 }
@@ -702,153 +726,201 @@ unsafe fn fence_files() -> bool {
     }
 }
 
-/// Seccomp: the calls that reach the network, another program or another
-/// process are refused, and so is every call that changes a file's name or
-/// place. A new process is refused too: a call that starts one is let
-/// through only to start a thread of this process. With `no_files`,
-/// opening a file is refused too.
+/// Seccomp: a list of the calls an engine needs, and no other is let
+/// through. One that is not on it gets the answer of a system that does not
+/// have it, so a library that can do without does, and a call a newer
+/// system adds is refused from the start. With `no_files`, opening a file
+/// is refused too.
+///
+/// Where a call can do more than an engine needs, what it is asked is
+/// looked at as well: see each below. No call that makes a socket of any
+/// kind is on the list.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn filter_calls(no_files: bool) -> bool {
+    use libc::sock_filter;
     const ALLOW: u32 = 0x7fff_0000;
     const REFUSE: u32 = 0x0005_0000 | libc::EACCES as u32;
-    // A call the system does not have, so that the caller uses the older
-    // one, which the filter can see into.
     const ABSENT: u32 = 0x0005_0000 | libc::ENOSYS as u32;
-    const CLONE_THREAD: u32 = libc::CLONE_THREAD as u32;
     const END: u32 = 0x8000_0000;
     #[cfg(target_arch = "x86_64")]
     const MACHINE: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const MACHINE: u32 = 0xC000_00B7;
-    let load = |at: u32| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: at };
-    let give = |what: u32| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: what };
-    let same = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: 0x15, jt, jf, k };
-    let has = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: 0x45, jt, jf, k };
+    fn load(at: u32) -> sock_filter {
+        sock_filter { code: 0x20, jt: 0, jf: 0, k: at }
+    }
+    /// The low and the high half of what a call is asked, counted from 0.
+    fn low(argument: u32) -> sock_filter {
+        load(16 + 8 * argument)
+    }
+    fn high(argument: u32) -> sock_filter {
+        load(20 + 8 * argument)
+    }
+    fn give(what: u32) -> sock_filter {
+        sock_filter { code: 0x06, jt: 0, jf: 0, k: what }
+    }
+    fn same(k: u32, jt: u8, jf: u8) -> sock_filter {
+        sock_filter { code: 0x15, jt, jf, k }
+    }
+    fn has(k: u32, jt: u8, jf: u8) -> sock_filter {
+        sock_filter { code: 0x45, jt, jf, k }
+    }
+    /// What is done for one call: every way through `then` ends in an answer.
+    fn on(program: &mut Vec<sock_filter>, call: libc::c_long, then: &[sock_filter]) {
+        program.push(same(call as u32, 0, then.len() as u8));
+        program.extend_from_slice(then);
+    }
+    /// Let through when an argument is one of `values`.
+    fn one_of(argument: u32, values: &[u32]) -> Vec<sock_filter> {
+        let mut then = vec![low(argument)];
+        for (at, value) in values.iter().enumerate() {
+            then.push(same(*value, (values.len() - at) as u8, 0));
+        }
+        then.extend([give(REFUSE), give(ALLOW)]);
+        then
+    }
+    /// Let through when an argument has none of `bits`.
+    fn none_of(argument: u32, bits: u32) -> Vec<sock_filter> {
+        vec![low(argument), has(bits, 0, 1), give(REFUSE), give(ALLOW)]
+    }
+
     // A call made the way another kind of machine makes it is not looked
     // at: the process ends.
     let mut program = vec![load(4), same(MACHINE, 1, 0), give(END), load(0)];
     #[cfg(target_arch = "x86_64")]
     {
         // The 32-bit numbering of the same calls.
-        program.push(libc::sock_filter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 });
-        program.push(give(REFUSE));
+        program.push(sock_filter { code: 0x35, jt: 0, jf: 1, k: 0x4000_0000 });
+        program.push(give(ABSENT));
     }
-    // A signal only to this process itself, as a panic that aborts sends.
-    program.extend([
-        same(libc::SYS_tgkill as u32, 0, 4),
-        load(16),
-        same(unsafe { libc::getpid() } as u32, 1, 0),
-        give(REFUSE),
-        give(ALLOW),
-    ]);
+    for call in [
+        // The two pipes, and files that were let open.
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_readv,
+        libc::SYS_writev,
+        libc::SYS_pread64,
+        libc::SYS_lseek,
+        libc::SYS_close,
+        libc::SYS_dup,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_fstatfs,
+        libc::SYS_statfs,
+        libc::SYS_getdents64,
+        libc::SYS_getcwd,
+        libc::SYS_faccessat,
+        libc::SYS_readlinkat,
+        libc::SYS_fadvise64,
+        libc::SYS_ppoll,
+        // Memory of its own. mmap and mprotect are below.
+        libc::SYS_munmap,
+        libc::SYS_mremap,
+        libc::SYS_madvise,
+        libc::SYS_brk,
+        libc::SYS_membarrier,
+        // Threads of its own. clone is below.
+        libc::SYS_futex,
+        libc::SYS_set_robust_list,
+        libc::SYS_rseq,
+        libc::SYS_set_tid_address,
+        libc::SYS_sched_yield,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_getcpu,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+        // Signals it gets. tgkill is below.
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_sigaltstack,
+        libc::SYS_restart_syscall,
+        // The time, chance, and who and where it is.
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_getres,
+        libc::SYS_clock_nanosleep,
+        libc::SYS_nanosleep,
+        libc::SYS_gettimeofday,
+        libc::SYS_getrandom,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_getuid,
+        libc::SYS_geteuid,
+        libc::SYS_getgid,
+        libc::SYS_getegid,
+        libc::SYS_getrusage,
+        libc::SYS_sysinfo,
+        libc::SYS_uname,
+    ] {
+        on(&mut program, call, &[give(ALLOW)]);
+    }
+    #[cfg(target_arch = "x86_64")]
+    for call in [
+        // The older names of some of the same.
+        libc::SYS_stat,
+        libc::SYS_lstat,
+        libc::SYS_access,
+        libc::SYS_readlink,
+        libc::SYS_getdents,
+        libc::SYS_poll,
+        libc::SYS_getrlimit,
+        libc::SYS_time,
+    ] {
+        on(&mut program, call, &[give(ALLOW)]);
+    }
+    if !no_files {
+        // To read only. Which files is Landlock's to say.
+        let writes = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32;
+        on(&mut program, libc::SYS_openat, &none_of(2, writes));
+        #[cfg(target_arch = "x86_64")]
+        on(&mut program, libc::SYS_open, &none_of(1, writes));
+    }
+    // Memory is for reading and writing: never for running what was put in it.
+    let beyond = !(libc::PROT_READ | libc::PROT_WRITE) as u32;
+    on(&mut program, libc::SYS_mprotect, &none_of(2, beyond));
+    // And only memory the limit on this process counts. What is shared, or
+    // grows downward, or is made of huge pages is not counted, so a shared
+    // piece may only be a file, to read: that is how fonts are read.
+    let uncounted = (libc::MAP_GROWSDOWN | libc::MAP_HUGETLB) as u32 | 0x0C;
+    on(
+        &mut program,
+        libc::SYS_mmap,
+        &[
+            low(2),
+            has(beyond, 7, 0),
+            low(3),
+            has(uncounted, 5, 0),
+            has(libc::MAP_SHARED as u32, 0, 3),
+            has(libc::MAP_ANONYMOUS as u32, 3, 0),
+            low(2),
+            has(libc::PROT_WRITE as u32, 1, 0),
+            give(ALLOW),
+            give(REFUSE),
+        ],
+    );
     // A thread of this process, and nothing else: no copy of it that would
     // outlive it. clone3 hides what it starts behind a pointer, so it is
-    // said not to exist, and the threads library uses clone instead.
-    program.extend([
-        same(libc::SYS_clone as u32, 0, 4),
-        load(16),
-        has(CLONE_THREAD, 1, 0),
-        give(REFUSE),
-        give(ALLOW),
-        same(libc::SYS_clone3 as u32, 0, 1),
-        give(ABSENT),
-    ]);
-    // Limits of this process only: one set on another, such as the
-    // processor time it may use, has the system end it. And no word that a
-    // pipe's news should be sent, as a signal, to another process
-    // (F_SETOWN and F_SETOWN_EX).
-    program.extend([
-        same(libc::SYS_prlimit64 as u32, 0, 4),
-        load(16),
-        same(0, 1, 0),
-        give(REFUSE),
-        give(ALLOW),
-        same(libc::SYS_fcntl as u32, 0, 5),
-        load(24),
-        same(libc::F_SETOWN as u32, 1, 0),
-        same(15, 0, 1),
-        give(REFUSE),
-        give(ALLOW),
-    ]);
-    let mut refused: Vec<libc::c_long> = vec![
-        // The network.
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_connect,
-        libc::SYS_bind,
-        libc::SYS_listen,
-        libc::SYS_accept,
-        libc::SYS_accept4,
-        // Another program, another process, the kernel's own doors.
-        libc::SYS_execve,
-        libc::SYS_execveat,
-        libc::SYS_ptrace,
-        // Every signal to anything but this process: tgkill to itself is
-        // let through above.
-        libc::SYS_kill,
-        libc::SYS_tkill,
-        libc::SYS_tgkill,
-        libc::SYS_rt_sigqueueinfo,
-        libc::SYS_rt_tgsigqueueinfo,
-        // pidfd_send_signal.
-        424,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        libc::SYS_keyctl,
-        libc::SYS_add_key,
-        libc::SYS_request_key,
-        libc::SYS_mount,
-        libc::SYS_umount2,
-        libc::SYS_setns,
-        libc::SYS_unshare,
-        libc::SYS_bpf,
-        libc::SYS_perf_event_open,
-        libc::SYS_chroot,
-        libc::SYS_pivot_root,
-        // io_uring_setup, pidfd_open, pidfd_getfd: ways round this list.
-        425,
-        434,
-        438,
-        // A file's name, place and rights.
-        libc::SYS_unlinkat,
-        libc::SYS_renameat,
-        libc::SYS_renameat2,
-        libc::SYS_mkdirat,
-        libc::SYS_linkat,
-        libc::SYS_symlinkat,
-        libc::SYS_fchmodat,
-        libc::SYS_fchownat,
-        libc::SYS_truncate,
-        libc::SYS_mknodat,
-    ];
-    #[cfg(target_arch = "x86_64")]
-    refused.extend([
-        // A copy of this process.
-        libc::SYS_fork,
-        libc::SYS_vfork,
-        libc::SYS_unlink,
-        libc::SYS_rename,
-        libc::SYS_mkdir,
-        libc::SYS_rmdir,
-        libc::SYS_link,
-        libc::SYS_symlink,
-        libc::SYS_chmod,
-        libc::SYS_chown,
-        libc::SYS_lchown,
-        libc::SYS_mknod,
-        libc::SYS_creat,
-    ]);
-    if no_files {
-        // openat, and openat2.
-        refused.extend([libc::SYS_openat, 437]);
-        #[cfg(target_arch = "x86_64")]
-        refused.push(libc::SYS_open);
-    }
-    for call in refused {
-        program.push(same(call as u32, 0, 1));
-        program.push(give(REFUSE));
-    }
-    program.push(give(ALLOW));
+    // not on the list, and the threads library uses clone instead.
+    on(&mut program, libc::SYS_clone, &[low(0), has(libc::CLONE_THREAD as u32, 1, 0), give(REFUSE), give(ALLOW)]);
+    // A signal only to this process itself, as a panic that aborts sends.
+    on(&mut program, libc::SYS_tgkill, &one_of(0, &[unsafe { libc::getpid() } as u32]));
+    // Its own limits, to read: no other process's, and none to set.
+    on(
+        &mut program,
+        libc::SYS_prlimit64,
+        &[low(0), same(0, 0, 5), low(2), same(0, 0, 3), high(2), same(0, 0, 1), give(ALLOW), give(REFUSE)],
+    );
+    // Nothing that has a pipe's news sent, as a signal, to another process,
+    // and nothing that makes a pipe hold more.
+    let handles = [libc::F_DUPFD, libc::F_GETFD, libc::F_SETFD, libc::F_GETFL, libc::F_DUPFD_CLOEXEC];
+    on(&mut program, libc::SYS_fcntl, &one_of(1, &handles.map(|what| what as u32)));
+    // FIOCLEX, to have a file closed in the programs this one starts, of
+    // which there are none. Nothing is asked of any device.
+    on(&mut program, libc::SYS_ioctl, &one_of(1, &[0x5451]));
+    // A thread's name.
+    on(&mut program, libc::SYS_prctl, &one_of(0, &[libc::PR_SET_NAME as u32]));
+    program.push(give(ABSENT));
     let filter = libc::sock_fprog { len: program.len() as libc::c_ushort, filter: program.as_mut_ptr() };
     unsafe {
         // For every thread of the process at once; the older way covers the
@@ -912,10 +984,20 @@ pub fn opener(options: Options) -> Opener {
     })
 }
 
+/// The most memory the engine process may use: [`CHILD_MEMORY`], and little
+/// for the one a test starts to see it stopped.
+fn most_memory(mode: &str) -> u64 {
+    if cfg!(test) && mode == "small" {
+        192 << 20
+    } else {
+        CHILD_MEMORY
+    }
+}
+
 fn start(mode: &str) -> Result<Pipes, Refusal> {
     spawn(mode).map_err(|error| {
         tracing::warn!(kind = ?error.kind(), "the attachment viewer could not be started");
-        Refusal::Unreadable
+        Refusal::Unsealed
     })
 }
 
@@ -990,6 +1072,9 @@ pub struct Process {
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
     _cell: tempfile::TempDir,
+    /// Removed last, when nothing is left in it.
+    #[cfg(windows)]
+    _container: jail::Container,
 }
 
 impl Process {
@@ -1053,7 +1138,7 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
         // A group of its own, which `Process::end` ends as one.
         .process_group(0);
     #[cfg(target_os = "linux")]
-    let bareed = unsafe { libc::getpid() };
+    let (bareed, most) = (unsafe { libc::getpid() }, most_memory(mode));
     // Where this person's own fonts are.
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
@@ -1074,7 +1159,7 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
                 // above that, the addresses it may use at all: fonts and
                 // the program itself are mapped in, and every thread keeps
                 // addresses it never touches.
-                let memory = libc::rlimit { rlim_cur: CHILD_MEMORY, rlim_max: CHILD_MEMORY };
+                let memory = libc::rlimit { rlim_cur: most, rlim_max: most };
                 let addresses = libc::rlimit { rlim_cur: CHILD_MEMORY * 4, rlim_max: CHILD_MEMORY * 4 };
                 libc::setrlimit(libc::RLIMIT_DATA, &memory);
                 libc::setrlimit(libc::RLIMIT_AS, &addresses);
@@ -1083,8 +1168,8 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
             // Bareed has open is marked to close as the program starts,
             // whoever opened it and however.
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            let most = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 { limit.rlim_cur.min(65_536) } else { 1024 };
-            for other in 3..most as libc::c_int {
+            let files = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 { limit.rlim_cur.min(65_536) } else { 1024 };
+            for other in 3..files as libc::c_int {
                 if other != r && other != w {
                     libc::fcntl(other, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
@@ -1098,7 +1183,7 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     let child = command.spawn()?;
     drop((reads, writes));
     #[cfg(target_os = "macos")]
-    let ended = watch_from_outside(child.id());
+    let ended = watch_from_outside(child.id(), most_memory(mode));
     Ok(Pipes {
         to: Box::new(to),
         from: Box::new(from),
@@ -1112,11 +1197,11 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
 }
 
 /// On a Mac nothing holds a process to an amount of memory, so Bareed
-/// watches the engine process's own footprint and kills it past
-/// [`CHILD_MEMORY`], whatever the process itself does. (The process also
+/// watches the engine process's own footprint and kills it past `most`
+/// bytes, whatever the process itself does. (The process also
 /// watches itself: see `watch_memory`.)
 #[cfg(target_os = "macos")]
-fn watch_from_outside(pid: u32) -> Arc<std::sync::Mutex<bool>> {
+fn watch_from_outside(pid: u32, most: u64) -> Arc<std::sync::Mutex<bool>> {
     // rusage_info_v0, from <sys/resource.h>.
     #[repr(C)]
     struct Usage {
@@ -1143,7 +1228,7 @@ fn watch_from_outside(pid: u32) -> Arc<std::sync::Mutex<bool>> {
             if unsafe { proc_pid_rusage(pid, 0, &mut usage) } != 0 {
                 return;
             }
-            if usage.footprint > CHILD_MEMORY {
+            if usage.footprint > most {
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
@@ -1162,7 +1247,7 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     let cell = cell()?;
     let (reads, to) = std::io::pipe()?;
     let (from, writes) = std::io::pipe()?;
-    let process = jail::start(&exe, &args, told, cell, reads.into(), writes.into())?;
+    let process = jail::start(&exe, &args, told, cell, (reads.into(), writes.into()), jail::Holds::of(mode))?;
     Ok(Pipes { to: Box::new(to), from: Box::new(from), process: Some(process) })
 }
 
@@ -1172,7 +1257,7 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
 /// [`CHILD_MEMORY`], lets it start nothing, and ends it with Bareed.
 #[cfg(windows)]
 mod jail {
-    use super::{Process, CHILD_MEMORY, PIPES};
+    use super::{super::leftovers, most_memory, Process, PIPES};
     use std::ffi::{c_void, OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1180,12 +1265,14 @@ mod jail {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE,
         EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, SE_OBJECT_TYPE,
         SE_REGISTRY_KEY, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
-        FreeSid, ACL, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+        FreeSid, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_CAPABILITIES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::CreateFileW;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -1196,7 +1283,8 @@ mod jail {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread,
+        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
+        OpenProcess, OpenProcessToken, ResumeThread,
         TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES,
@@ -1214,21 +1302,34 @@ mod jail {
             count: u32,
             sid: *mut PSID,
         ) -> i32;
+        fn DeleteAppContainerProfile(name: *const u16) -> i32;
         fn GetAppContainerFolderPath(sid: *const u16, path: *mut *mut u16) -> i32;
     }
 
-    /// What `CreateAppContainerProfile` says when the container is already
-    /// there: HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
-    const ALREADY_THERE: i32 = 0x8007_00B7_u32 as i32;
     /// Read and run.
     const READ: u32 = 0xA000_0000;
     /// KEY_READ.
     const READ_KEY: u32 = 0x0002_0019;
 
-    /// The container every engine process is started in. Nothing is given
-    /// to it but leave to read Bareed's own program and the folder the
-    /// process starts in.
-    const CONTAINER: &str = "HamzaLabs.Bareed.AttachmentViewer";
+    /// What the name of every container starts with. After it come the number
+    /// of the Bareed that made it and a part no other has. Nothing is given
+    /// to a container but leave to read the folder its process starts in.
+    const CONTAINER: &str = "HamzaLabs.Bareed.AttachmentViewer.";
+
+    /// What an engine process is held to.
+    pub struct Holds {
+        memory: u64,
+        screen: u32,
+    }
+
+    impl Holds {
+        /// For the app, every limit there is. A test asks for little
+        /// memory, or for screen limits Windows does not know and refuses.
+        pub fn of(mode: &str) -> Holds {
+            let unknown = cfg!(test) && mode == "screenless";
+            Holds { memory: most_memory(mode), screen: if unknown { u32::MAX } else { 0xFF } }
+        }
+    }
 
     fn wide(text: &OsStr) -> Vec<u16> {
         text.encode_wide().chain([0]).collect()
@@ -1309,29 +1410,139 @@ mod jail {
         }
     }
 
-    /// The container's SID. Windows starts a process in an app container
-    /// only once the container is registered for this person, so it is,
-    /// the first time. Registering gives the container a folder and a
-    /// registry key of its own that it could write to and find again in
-    /// the next engine process; each is made read only for it here, once
-    /// in every run of Bareed, before any engine process starts.
-    unsafe fn container() -> std::io::Result<Sid> {
-        let name = wide(OsStr::new(CONTAINER));
-        // Once in every run, and one engine process at a time: Windows
-        // refuses to register the same container twice at once.
-        static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let ready = *READY.get_or_init(|| unsafe {
-            let mut made: PSID = null_mut();
-            let registered = CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut made);
-            if !made.is_null() {
-                FreeSid(made);
-            }
-            (registered >= 0 || registered == ALREADY_THERE) && derive(&name).is_some_and(|sid| seal(sid.0))
-        });
-        if !ready {
-            return Err(std::io::Error::other("no app container"));
+    /// A container made for one engine process, so that no two are in the
+    /// same one and none can reach what another has. Removed when dropped,
+    /// which is once its process has ended.
+    pub struct Container(String);
+
+    impl Container {
+        fn name(&self) -> Vec<u16> {
+            wide(OsStr::new(&self.0))
         }
-        derive(&name).ok_or_else(|| std::io::Error::other("no app container"))
+    }
+
+    impl Drop for Container {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteAppContainerProfile(self.name().as_ptr());
+            }
+        }
+    }
+
+    /// Makes a container. Windows starts a process in one only once it is
+    /// registered for this person. Registering gives the container a folder
+    /// and a registry key of its own that it could write to; each is made
+    /// read only for it here, before its process starts.
+    unsafe fn container() -> std::io::Result<(Container, Sid)> {
+        use std::hash::{BuildHasher, Hasher};
+        // One at a time: Windows keeps all of them in one place. And first,
+        // once in every run, the ones left by a Bareed that was ended.
+        static SWEPT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut swept = SWEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !std::mem::replace(&mut *swept, true) {
+            sweep();
+        }
+        let alone = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let made = Container(format!("{CONTAINER}{}.{alone:x}", std::process::id()));
+        let name = made.name();
+        unsafe {
+            let mut sid: PSID = null_mut();
+            let registered = CreateAppContainerProfile(name.as_ptr(), name.as_ptr(), name.as_ptr(), null(), 0, &mut sid);
+            if !sid.is_null() {
+                FreeSid(sid);
+            }
+            if registered >= 0 {
+                if let Some(sid) = derive(&name).filter(|sid| seal(&made.0, sid.0)) {
+                    return Ok((made, sid));
+                }
+            }
+        }
+        Err(std::io::Error::other("no app container"))
+    }
+
+    /// Removes the containers of every Bareed that no longer runs.
+    fn sweep() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+        for name in leftovers::named(&Path::new(&local).join("Packages"), CONTAINER) {
+            let owner = name.get(CONTAINER.len()..).and_then(|rest| rest.split('.').next()).and_then(|pid| pid.parse().ok());
+            // This one has made none yet: one with its number is an older one's.
+            if owner.is_some_and(|pid| pid == std::process::id() || !runs(pid)) {
+                drop(Container(name));
+            }
+        }
+    }
+
+    /// True unless the system says that no process has this number.
+    fn runs(pid: u32) -> bool {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const NO_SUCH_PROCESS: i32 = 87;
+        unsafe {
+            let process = OpenProcess(SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                return std::io::Error::last_os_error().raw_os_error() != Some(NO_SUCH_PROCESS);
+            }
+            // One that has ended stays known while anything still holds it.
+            WaitForSingleObject(OwnedHandle::from_raw_handle(process).as_raw_handle(), 0) != 0
+        }
+    }
+
+    /// Who may reach an engine process and its threads: this person and the
+    /// system. No container is named, so a process in one, which needs to
+    /// be, is refused; another engine process too. `OW` is whoever owns the
+    /// process: that alone gives nothing more.
+    struct Guard(*mut c_void);
+
+    impl Guard {
+        unsafe fn new() -> Option<Guard> {
+            unsafe {
+                let mut token: HANDLE = null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                    return None;
+                }
+                let token = OwnedHandle::from_raw_handle(token);
+                let mut size = 0u32;
+                GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size);
+                let mut user = vec![0usize; size as usize / size_of::<usize>() + 1];
+                if GetTokenInformation(token.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(), size, &mut size) == 0 {
+                    return None;
+                }
+                let person = text_of((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)?;
+                let rules = wide(OsStr::new(&format!("D:P(A;;GA;;;{person})(A;;GA;;;SY)(A;;RC;;;OW)")));
+                let mut made = null_mut();
+                let done = ConvertStringSecurityDescriptorToSecurityDescriptorW(rules.as_ptr(), 1, &mut made, null_mut());
+                (done != 0 && !made.is_null()).then(|| Guard(made))
+            }
+        }
+
+        fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    /// A SID written out.
+    unsafe fn text_of(sid: PSID) -> Option<String> {
+        unsafe {
+            let mut text: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
+                return None;
+            }
+            let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+            let written = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            Some(written)
+        }
     }
 
     fn derive(name: &[u16]) -> Option<Sid> {
@@ -1344,24 +1555,51 @@ mod jail {
         Some(Sid(sid))
     }
 
-    /// Makes the container's own folder, and its own registry key where
-    /// there is one, read only for it.
-    unsafe fn seal(sid: PSID) -> bool {
+    /// The container process `pid` is in, by its SID written out.
+    #[cfg(test)]
+    pub fn container_of(pid: u32) -> Option<String> {
+        use windows_sys::Win32::Security::TokenAppContainerSid;
         unsafe {
-            let mut text: *mut u16 = null_mut();
-            if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
-                return false;
+            let process = OpenProcess(0x1000, 0, pid);
+            if process.is_null() {
+                return None;
             }
+            let process = OwnedHandle::from_raw_handle(process);
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            let (mut sid, mut size) = ([0usize; 32], 0u32);
+            let room = size_of_val(&sid) as u32;
+            if GetTokenInformation(token.as_raw_handle(), TokenAppContainerSid, sid.as_mut_ptr().cast(), room, &mut size) == 0 {
+                return None;
+            }
+            let sid = *sid.as_ptr().cast::<PSID>();
+            if sid.is_null() { None } else { text_of(sid) }
+        }
+    }
+
+    /// The folder Windows keeps for a container, given its SID.
+    pub fn container_folder(sid: &str) -> Option<std::path::PathBuf> {
+        unsafe {
             let mut folder: *mut u16 = null_mut();
-            let found = GetAppContainerFolderPath(text, &mut folder) >= 0 && !folder.is_null();
-            LocalFree(text.cast());
-            if !found {
-                return false;
+            if GetAppContainerFolderPath(wide(OsStr::new(sid)).as_ptr(), &mut folder) < 0 || folder.is_null() {
+                return None;
             }
             let length = (0..).take_while(|&at| *folder.add(at) != 0).count();
             let path = OsString::from_wide(std::slice::from_raw_parts(folder, length));
             CoTaskMemFree(folder.cast());
-            if !allow(&path, SE_FILE_OBJECT, sid, READ, SET_ACCESS, true) {
+            Some(path.into())
+        }
+    }
+
+    /// Makes the container's own folder, and its own registry key where
+    /// there is one, read only for it.
+    unsafe fn seal(name: &str, sid: PSID) -> bool {
+        unsafe {
+            let Some(folder) = text_of(sid).and_then(|sid| container_folder(&sid)) else { return false };
+            if !allow(folder.as_os_str(), SE_FILE_OBJECT, sid, READ, SET_ACCESS, true) {
                 return false;
             }
             // Its registry key, named by its name in lower case, is made by
@@ -1369,7 +1607,7 @@ mod jail {
             // container cannot make one, and there is nothing to seal.
             let key = format!(
                 "CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\{}",
-                CONTAINER.to_lowercase()
+                name.to_lowercase()
             );
             allow(OsStr::new(&key), SE_REGISTRY_KEY, sid, READ_KEY, SET_ACCESS, true);
             true
@@ -1379,7 +1617,7 @@ mod jail {
     /// Holds the process to its memory, lets it start no other, keeps it
     /// from the clipboard and the desktop, and ends it with Bareed, however
     /// Bareed ends.
-    unsafe fn job(process: &OwnedHandle) -> Option<OwnedHandle> {
+    unsafe fn job(process: &OwnedHandle, holds: &Holds) -> Option<OwnedHandle> {
         unsafe {
             let raw = CreateJobObjectW(null(), null());
             if raw.is_null() {
@@ -1392,7 +1630,7 @@ mod jail {
                 | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                 | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
             limits.BasicLimitInformation.ActiveProcessLimit = 1;
-            limits.ProcessMemoryLimit = CHILD_MEMORY as usize;
+            limits.ProcessMemoryLimit = holds.memory as usize;
             if SetInformationJobObject(
                 raw,
                 JobObjectExtendedLimitInformation,
@@ -1405,7 +1643,7 @@ mod jail {
             // Handles of other programs, the clipboard both ways, system
             // settings, the display, global atoms, the desktop, signing out.
             // Without them the process is not started.
-            let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: 0xFF };
+            let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: holds.screen };
             if SetInformationJobObject(raw, JobObjectBasicUIRestrictions, (&raw const screen).cast(), size_of_val(&screen) as u32)
                 == 0
             {
@@ -1430,8 +1668,8 @@ mod jail {
         args: &[String],
         told: Vec<(String, String)>,
         cell: tempfile::TempDir,
-        reads: OwnedHandle,
-        writes: OwnedHandle,
+        (reads, writes): (OwnedHandle, OwnedHandle),
+        holds: Holds,
     ) -> std::io::Result<Process> {
         let failed = std::io::Error::last_os_error;
         unsafe {
@@ -1453,12 +1691,19 @@ mod jail {
             }
             let nowhere = OwnedHandle::from_raw_handle(nowhere);
 
-            let sid = container()?;
-            // Bareed's own program, once; where Bareed may not change who
-            // reads it, every app container may already.
+            let guard = Guard::new().ok_or_else(|| std::io::Error::other("no guard for the attachment viewer"))?;
+            let guarded = guard.attributes();
+            let (own, sid) = container()?;
+            // Bareed's own program, once, for every app container (S-1-15-2-1),
+            // as Windows lets them read installed programs; where Bareed may
+            // not change who reads it, they may already.
             static PROGRAM: std::sync::Once = std::sync::Once::new();
             PROGRAM.call_once(|| {
-                grant(exe, sid.0, false);
+                let mut every: PSID = null_mut();
+                if ConvertStringSidToSidW(wide(OsStr::new("S-1-15-2-1")).as_ptr(), &mut every) != 0 {
+                    grant(exe, every, false);
+                    LocalFree(every);
+                }
             });
             grant(cell.path(), sid.0, true);
 
@@ -1542,8 +1787,8 @@ mod jail {
             if CreateProcessW(
                 wide(exe.as_os_str()).as_ptr(),
                 line.as_mut_ptr(),
-                null(),
-                null(),
+                &guarded,
+                &guarded,
                 1,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                 block.as_ptr().cast(),
@@ -1557,15 +1802,18 @@ mod jail {
             let process = OwnedHandle::from_raw_handle(made.hProcess);
             let thread = OwnedHandle::from_raw_handle(made.hThread);
             // It has not run yet. Without its job it never does.
-            let Some(job) = job(&process) else {
+            let Some(job) = job(&process, &holds) else {
                 end(&process);
                 return Err(std::io::Error::other("no job for the attachment viewer"));
             };
             ResumeThread(thread.as_raw_handle());
-            Ok(Process { handle: process, _job: job, _cell: cell })
+            Ok(Process { handle: process, _job: job, _cell: cell, _container: own })
         }
     }
 }
+
+#[cfg(all(test, windows))]
+pub use jail::{container_folder, container_of};
 
 /// How much memory this computer has, where it says.
 pub fn physical_memory() -> Option<u64> {
@@ -1612,7 +1860,11 @@ fn end_shared(process: &Shared) {
 
 /// Bareed's end of the pipes.
 struct Wire {
-    to: Box<dyn Write + Send>,
+    /// To the thread that writes to the process, so that one that does not
+    /// read holds up that thread and never this side. None once it is gone.
+    to: Option<mpsc::Sender<Vec<u8>>>,
+    /// Set when what was sent could not be written.
+    unsent: Arc<AtomicBool>,
     /// At most one answer waits here: one thing is asked at a time.
     answers: mpsc::Receiver<Vec<u8>>,
     /// Set while an answer is awaited. Anything the process says at any
@@ -1630,12 +1882,40 @@ impl Wire {
         if self.dead.is_none() {
             self.dead = Some(why);
         }
-        self.to = Box::new(std::io::sink());
+        self.to = None;
         end_shared(&self.process);
         self.gone.store(true, Ordering::Relaxed);
     }
 
-    /// Asks one thing and waits for its answer, no longer than `limit`.
+    /// Hands one message to the writing thread. False if the process is gone.
+    fn send(&self, message: Out) -> bool {
+        self.to.as_ref().is_some_and(|to| to.send(message.finished()).is_ok())
+    }
+
+    /// Waits, until `until`, for the process to say that it is shut in.
+    /// Before that it is given nothing.
+    fn sealed(&mut self, ready: &mpsc::Receiver<bool>, until: Instant, closed: &AtomicBool) -> Result<(), Refusal> {
+        let why = loop {
+            match ready.recv_timeout(Duration::from_millis(20)) {
+                Ok(true) => return Ok(()),
+                // It could not be shut in, or ended before it was.
+                Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => break Refusal::Unsealed,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if closed.load(Ordering::Relaxed) {
+                break Refusal::Cancelled;
+            }
+            if Instant::now() >= until {
+                break Refusal::TooSlow;
+            }
+        };
+        tracing::warn!("an attachment viewer was not ready and was ended: {why:?}");
+        self.kill(why);
+        Err(why)
+    }
+
+    /// Asks one thing and waits for its answer, no longer than `limit`. The
+    /// time it takes to send counts toward that.
     /// Once `cancel` is set the process is told to stop, which an engine
     /// that can stop early does. A process that is late, gone or closed by
     /// the reader is killed.
@@ -1651,7 +1931,7 @@ impl Wire {
         }
         let kind = request.0[4];
         self.awaiting.store(true, Ordering::SeqCst);
-        if request.send(&mut *self.to).is_err() {
+        if !self.send(request) {
             self.kill(Refusal::Unreadable);
             return Err(Refusal::Unreadable);
         }
@@ -1668,12 +1948,16 @@ impl Wire {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
+            if self.unsent.load(Ordering::Relaxed) {
+                self.kill(Refusal::Unreadable);
+                return Err(Refusal::Unreadable);
+            }
             if closed.load(Ordering::Relaxed) {
                 self.kill(Refusal::Cancelled);
                 return Err(Refusal::Cancelled);
             }
             if !told && cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-                if Out::new(CANCEL).send(&mut *self.to).is_err() {
+                if !self.send(Out::new(CANCEL)) {
                     self.kill(Refusal::Unreadable);
                     return Err(Refusal::Cancelled);
                 }
@@ -1715,14 +1999,27 @@ pub struct Remote {
 
 /// Sends the file down the pipes and waits to hear what it is.
 fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]) -> Result<(Wire, Facts), Refusal> {
+    let until = Instant::now() + options.limits.open;
     let (tx, answers) = mpsc::sync_channel(1);
-    let mut from = pipes.from;
-    // The file is asked for first.
-    let awaiting = Arc::new(AtomicBool::new(true));
+    let (sealed, ready) = mpsc::sync_channel(1);
+    let (send, sent) = mpsc::channel::<Vec<u8>>();
+    let (mut from, mut to) = (pipes.from, pipes.to);
+    let awaiting = Arc::new(AtomicBool::new(false));
+    let unsent = Arc::new(AtomicBool::new(false));
+    let failed = unsent.clone();
+    let sending = std::thread::Builder::new().name("viewer-send".into()).spawn(move || {
+        for message in sent {
+            if to.write_all(&message).and_then(|_| to.flush()).is_err() {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
     let process: Shared = Arc::new(std::sync::Mutex::new(pipes.process));
     let (expected, rogue, gone) = (awaiting.clone(), process.clone(), options.gone.clone());
     let listening = std::thread::Builder::new().name("viewer-pipe".into()).spawn(move || {
-        if !greeted(&mut *from) {
+        let Some(shut_in) = greeted(&mut *from) else { return };
+        if sealed.send(shut_in).is_err() || !shut_in {
             return;
         }
         while let Some(message) = read_message(&mut *from) {
@@ -1738,16 +2035,17 @@ fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]
             }
         }
     });
-    let mut wire = Wire { to: pipes.to, answers, awaiting, process, dead: None, gone: options.gone.clone() };
-    if listening.is_err() {
+    let mut wire = Wire { to: Some(send), unsent, answers, awaiting, process, dead: None, gone: options.gone.clone() };
+    if listening.is_err() || sending.is_err() {
         wire.kill(Refusal::Unreadable);
         return Err(Refusal::Unreadable);
     }
+    wire.sealed(&ready, until, &options.closed)?;
     let mut request = Out::new(OPEN);
     request.u8(kind_code(kind));
     request.bytes(name.as_bytes());
     request.bytes(bytes);
-    let answer = wire.ask(request, options.limits.open, None, &options.closed)?;
+    let answer = wire.ask(request, until.saturating_duration_since(Instant::now()), None, &options.closed)?;
     let mut input = In(&answer[1..]);
     let facts = match input.flag() {
         Some(true) => get_facts(&mut input),
@@ -1801,23 +2099,22 @@ impl Remote {
     }
 }
 
-/// Reads up to the engine process's first words, past anything before them.
-fn greeted(from: &mut dyn Read) -> bool {
+/// Reads up to the engine process's first words, past anything before them:
+/// true if it is shut in, false if it could not be.
+fn greeted(from: &mut dyn Read) -> Option<bool> {
     let mut seen = Vec::with_capacity(HELLO.len());
     let mut byte = [0u8; 1];
     for _ in 0..(64 << 10) {
-        if from.read_exact(&mut byte).is_err() {
-            return false;
-        }
+        from.read_exact(&mut byte).ok()?;
         seen.push(byte[0]);
         if seen.len() > HELLO.len() {
             seen.remove(0);
         }
-        if seen == HELLO {
-            return true;
+        if seen == HELLO || seen == OPEN_DOOR {
+            return Some(seen == HELLO);
         }
     }
-    false
+    None
 }
 
 impl Engine for Remote {
@@ -2211,13 +2508,13 @@ mod tests {
         });
         assert_eq!(silent.err(), Some(Refusal::TooSlow));
         assert!(started.elapsed() < Duration::from_secs(2));
-        // Gone at once.
-        assert_eq!(against(quick(), drop).err(), Some(Refusal::Unreadable));
+        // Gone at once, before it had the file: the file is not to blame.
+        assert_eq!(against(quick(), drop).err(), Some(Refusal::Unsealed));
         // Never says its first words.
         let chatter = against(quick(), |(_from, mut to)| {
             let _ = to.write_all(&vec![b'x'; 100 << 10]);
         });
-        assert_eq!(chatter.err(), Some(Refusal::Unreadable));
+        assert_eq!(chatter.err(), Some(Refusal::Unsealed));
         // A message longer than any real one, and an empty one.
         for length in [u32::MAX, MAX_MESSAGE as u32 + 1, 0] {
             let huge = against(quick(), move |(_from, mut to)| {
@@ -2230,13 +2527,65 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_was_not_shut_in_is_never_given_the_file() {
+        let (said, given) = mpsc::channel();
+        let open_door = against(quick(), move |(mut from, mut to)| {
+            to.write_all(OPEN_DOOR).unwrap();
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            said.send(all.len()).unwrap();
+        });
+        assert_eq!(open_door.err(), Some(Refusal::Unsealed));
+        assert_eq!(given.recv_timeout(Duration::from_secs(30)), Ok(0));
+        // Nor is one that has said nothing yet.
+        let brief = Options { limits: Limits { open: Duration::from_millis(200), ..quick().limits }, ..quick() };
+        let (said, given) = mpsc::channel();
+        let silent = against(brief, move |(mut from, _to)| {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            said.send(all.len()).unwrap();
+        });
+        assert_eq!(silent.err(), Some(Refusal::TooSlow));
+        assert_eq!(given.recv_timeout(Duration::from_secs(30)), Ok(0));
+    }
+
+    #[test]
+    fn a_process_that_does_not_read_the_file_is_given_up_on() {
+        // Far more than a pipe holds, to a process that never reads.
+        let opens = |options: Options| {
+            let (from_bareed, to_child) = std::io::pipe().unwrap();
+            let (from_child, mut to_bareed) = std::io::pipe().unwrap();
+            to_bareed.write_all(HELLO).unwrap();
+            let pipes = Pipes::of(to_child, from_child);
+            let started = Instant::now();
+            let opened = Remote::open(pipes, options, Kind::Pdf, "a.pdf", vec![b'x'; 8 << 20]);
+            drop((from_bareed, to_bareed));
+            (opened.err(), started.elapsed())
+        };
+        let brief = Options { limits: Limits { open: Duration::from_millis(300), ..quick().limits }, ..quick() };
+        let (why, took) = opens(brief);
+        assert_eq!(why, Some(Refusal::TooSlow));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // And let go of as soon as the reader closes the file.
+        let closing = quick();
+        let closed = closing.closed.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            closed.store(true, Ordering::Relaxed);
+        });
+        let (why, took) = opens(closing);
+        assert_eq!(why, Some(Refusal::Cancelled));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
     fn a_request_that_makes_no_sense_ends_the_engine_process_side() {
         // Seen from the other end: the process stops answering, it does not
         // guess. Bareed's side then gives up on it.
         let (from_bareed, mut to_child) = std::io::pipe().unwrap();
         let (mut from_child, to_bareed) = std::io::pipe().unwrap();
         let served = std::thread::spawn(move || serve(from_bareed, to_bareed, tiny()));
-        assert!(greeted(&mut from_child));
+        assert_eq!(greeted(&mut from_child), Some(true));
         // A draw before any file is open.
         let mut draw = Out::new(DRAW);
         put_view(&mut draw, &view());

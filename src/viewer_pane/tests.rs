@@ -417,6 +417,58 @@ fn the_attachment_menu_lists_outlooks_items_in_outlooks_order() {
 }
 
 #[test]
+fn a_file_that_acts_from_its_folder_is_never_saved_or_copied_from_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["report.pdf", "invoice.url", "a.lnk", "search.search-ms", "desktop.ini", "\u{202E}fdp.library-ms"];
+    let sources: Vec<Source> = names.iter().map(|name| source("a", "m", name)).collect();
+    let (missed, _) = save_files(&sources, dir.path(), |source| Ok((source.name.clone(), b"hello".to_vec())));
+    assert_eq!(missed, names[1..]);
+    let written: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(written, ["report.pdf"]);
+    // The message names why.
+    let why = attachments::unsafe_to_save("invoice.url").unwrap();
+    assert!(save_report(dir.path(), names.len(), &missed, true).ends_with(&why));
+    for source in &sources[1..] {
+        let copied = copy_file(source, |source| Ok((source.name.clone(), vec![1])), |_, _| panic!("it was written"));
+        assert!(copied.is_err(), "{}", source.name);
+    }
+    // Save as from a preview asks the same question before it asks for a place.
+    let pane = include_str!("../viewer_pane.rs").replace("\r\n", "\n");
+    let save = &pane[pane.find("\nfn save(id: u32) {").unwrap()..];
+    assert!(save.find("attachments::unsafe_to_save(").unwrap() < save.find("AsyncFileDialog").unwrap());
+}
+
+#[test]
+fn a_copy_from_a_preview_is_marked_kept_apart_and_cleared_away() {
+    use crate::security::handoff;
+    let root = tempfile::tempdir().unwrap();
+    let copy = |name: &str| {
+        let write = |name: &str, bytes: &[u8]| handoff::write_named(root.path(), "a", name, bytes).map_err(|e| e.to_string());
+        copy_file(&source("a", "m", name), |source| Ok((source.name.clone(), b"%PDF-".to_vec())), write).unwrap().1
+    };
+    let first = copy("Report.pdf");
+    assert_eq!(std::fs::read(&first).unwrap(), b"%PDF-");
+    // Alone in a folder of its own, under the private folder for such copies.
+    assert_eq!(std::fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
+    #[cfg(windows)]
+    {
+        let mut mark = first.clone().into_os_string();
+        mark.push(":Zone.Identifier");
+        assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"), "marked as downloaded");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o077, 0, "for this person only");
+    }
+    // The next copy takes its place, and the account's go with the account.
+    let second = copy("Second.pdf");
+    assert!(!first.exists() && second.exists());
+    handoff::remove_account(root.path(), "a");
+    assert!(!second.exists());
+}
+
+#[test]
 fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
     let dir = tempfile::tempdir().unwrap();
     let sources = [source("a", "m", "one.txt"), source("a", "m", "gone.pdf"), source("a", "m", "one.txt")];

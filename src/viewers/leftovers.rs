@@ -24,6 +24,13 @@ pub fn sweep(within: &Path, prefix: &str, age: Duration) {
     }
 }
 
+/// The names of the folders in `within` that start with `prefix`.
+pub fn named(within: &Path, prefix: &str) -> Vec<String> {
+    let Ok(folders) = std::fs::read_dir(within) else { return Vec::new() };
+    let names = folders.flatten().filter_map(|folder| folder.file_name().into_string().ok());
+    names.filter(|name| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
+mod reach;
+
 const WAIT: Duration = Duration::from_secs(60);
 
 fn view(page: usize) -> View {
@@ -180,6 +182,8 @@ fn every_refusal_has_a_sentence() {
         Refusal::TooSlow,
         Refusal::Cancelled,
         Refusal::Busy,
+        Refusal::Unsealed,
+        Refusal::TooMuch,
     ] {
         let message = refusal.message();
         // A whole sentence, with its number filled in.
@@ -199,11 +203,15 @@ fn every_refusal_has_a_sentence() {
         Refusal::Protected,
         Refusal::TooSlow,
         Refusal::Busy,
+        Refusal::Unsealed,
+        Refusal::TooMuch,
     ]
     .iter()
     .map(|refusal| refusal.message())
     .collect();
-    assert_eq!(said.len(), 7);
+    assert_eq!(said.len(), 9);
+    // Only a file that could not be read is called damaged.
+    assert_eq!(said.iter().filter(|said| said.contains("damaged")).count(), 1);
     assert_eq!(Refusal::Cancelled.message(), Refusal::Unreadable.message());
     assert!(Refusal::TooLarge(MAX_BYTES).message().contains(&crate::attachments::size_label(MAX_BYTES)));
     assert_ne!(Refusal::TooLarge(MAX_BYTES).message(), Refusal::TooLarge(MAX_DRAWING_BYTES).message());
@@ -277,6 +285,42 @@ fn only_web_and_mail_addresses_are_offered() {
     ] {
         assert_eq!(safe_link(url), None, "{}", url.escape_unicode());
     }
+}
+
+#[test]
+fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
+    use crate::provider::net::link_allowed;
+    for url in [
+        "https://example.test/a?b=c#d",
+        "HTTP://Example.test",
+        "https://b\u{00FC}cher.example/a",
+        "https://example.test/\"quoted\"",
+        "https://example.test/a|b",
+        "https://example.test/a\\b",
+        "https://example.test/{a}",
+        "https://example.test/`a`",
+        "https://me@example.test/",
+        "mailto:a@example.test?subject=Hi&attach=x",
+        // A line break that would start a new header.
+        "mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test",
+        "mailto:a@example.test%0ABcc:b@example.test",
+        "mailto:a@example.test?body=One%0ATwo",
+        "file:///etc/passwd",
+        "search-ms:query=a",
+    ] {
+        // The same answer, in the same words, and no second opinion.
+        assert_eq!(safe_link(url), link_allowed(url), "{url}");
+        // What is offered is what the last check, where it opens, lets out.
+        if let Some(offered) = safe_link(url) {
+            assert_eq!(link_allowed(&offered), Some(offered.clone()), "{url}");
+        }
+    }
+    // Two that only the shared check refuses, and one it lets through.
+    assert_eq!(safe_link("https://example.test/\"quoted\""), None);
+    assert_eq!(safe_link("mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test"), None);
+    assert!(safe_link("mailto:a@example.test?body=One%0ATwo").is_some());
+    let source = include_str!("../viewers.rs");
+    assert_eq!(source.matches("link_allowed(").count(), 1);
 }
 
 #[test]
@@ -787,13 +831,16 @@ fn the_engines_bring_no_network_browser_or_window_code() {
 #[test]
 fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
+        // The check every link in Bareed passes, which asks nobody: the one
+        // thing taken from there.
+        let source = source.replace("crate::provider::net::link_allowed(", "link_allowed(");
         for banned in [
             "std::net", "std::fs", "std::process", "TcpStream", "UdpSocket", "open_browser", "attachments::launch",
             "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff", "open_link", "spool",
         ] {
             assert!(!source.contains(banned), "src/{file} uses {banned}");
         }
-        assert_eq!(grouped_imports(source), Vec::<String>::new(), "src/{file}");
+        assert_eq!(grouped_imports(&source), Vec::<String>::new(), "src/{file}");
     }
     // The pane's side reads stored files and writes the ones the reader
     // saves, copies or prints. It has no way to the network, starts no
@@ -810,6 +857,13 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     assert_eq!(grouped_imports(pane), Vec::<String>::new(), "src/viewer_pane.rs");
     assert_eq!(pane.matches("open_link").count(), 1, "one way to the browser");
     assert_eq!(pane.matches("safe_link").count(), 1, "the address is checked again where it opens");
+    // What it writes goes through the two ways that have the rules for it:
+    // a saved file, and a copy that is cleared away later.
+    assert_eq!(pane.matches("attachments::write_new(").count(), 1);
+    assert_eq!(pane.matches("handoff::write_named(").count(), 1);
+    for other in ["attachments::write(", "tempfile", "temp_dir", "handoff::write("] {
+        assert!(!pane.contains(other), "src/viewer_pane.rs uses {other}");
+    }
 }
 
 /// The disk, the network and other programs named inside a grouped import,
@@ -1000,7 +1054,7 @@ fn child_entry() {
         return;
     }
     let Some(mode) = std::env::var_os(child::MODE) else { return };
-    if mode == "real" {
+    if mode.to_string_lossy().starts_with("real") {
         child::run(Box::new(engines::open));
     }
     child::run(Box::new(|_, name, bytes| {
@@ -1057,6 +1111,27 @@ fn child_entry() {
                 }
                 Err(Refusal::TooLarge(done))
             }
+            // Holds something of its own, and says where.
+            "holder.pdf" => {
+                let held = Box::new(*reach::HELD);
+                let at = held.as_ptr() as usize;
+                Ok(Box::new(Holder { held, says: vec![std::process::id().to_string(), at.to_string()] }) as Box<dyn Engine>)
+            }
+            // Tries everything an engine process must not be able to do to
+            // others, and says what worked.
+            "reach.pdf" => {
+                let aim = reach::Aim::read(&String::from_utf8_lossy(&bytes));
+                Ok(Box::new(Holder { held: Box::new(*reach::HELD), says: reach::everything(&aim) }) as Box<dyn Engine>)
+            }
+            // Takes memory, a megabyte at a time, up to a gigabyte.
+            "hungry.pdf" => {
+                let mut eaten = Vec::new();
+                for _ in 0..1024 {
+                    eaten.push(std::hint::black_box(vec![0xA5u8; 1 << 20]));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(Refusal::TooLarge(eaten.len() as u64))
+            }
             "hang.pdf" => loop {
                 std::thread::sleep(Duration::from_secs(1));
             },
@@ -1071,6 +1146,23 @@ fn child_entry() {
             }) as Box<dyn Engine>),
         }
     }));
+}
+
+/// An engine that holds eight bytes, and draws nothing.
+struct Holder {
+    held: Box<[u8; 8]>,
+    says: Vec<String>,
+}
+
+impl Engine for Holder {
+    fn facts(&self) -> Facts {
+        Facts { pages: 1, tabs: self.says.clone(), ..Facts::default() }
+    }
+    /// Says what is in its memory now.
+    fn draw(&mut self, _view: &View, _cancel: &AtomicBool) -> Result<Frame, Refusal> {
+        let held: [u8; 8] = unsafe { std::ptr::read_volatile(&raw const *self.held) };
+        Err(Refusal::TooLarge(u64::from_le_bytes(held)))
+    }
 }
 
 /// Set for the process an engine process is told to try to reach.
@@ -1380,6 +1472,96 @@ fn closing_a_file_kills_its_engine_process_at_once() {
     opened(&heard);
     drop(session);
     assert!(ends(&gone) < Duration::from_secs(30));
+}
+
+/// One engine process holds something; a second, taken over by its file,
+/// goes after it and after what other programs share.
+fn reaches_nothing(mode: &'static str) {
+    let bait = reach::Bait::new();
+    let (holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
+    let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
+    let (_session, heard, gone) = separate(mode, "reach.pdf", aim.write().as_bytes(), quick(), patient());
+    let Event::Opened(worked) = next(&heard) else { panic!("{mode}: the engine process did not live to tell") };
+    assert_eq!(worked.tabs, Vec::<String>::new(), "{mode}: these worked");
+    bait.is_as_it_was();
+    // The first is alive, and has what it had.
+    holder.show(view(0));
+    assert_eq!(next(&held), Event::PageFailed(Refusal::TooLarge(u64::from_le_bytes(*reach::HELD))));
+    drop(_session);
+    ends(&gone);
+}
+
+#[test]
+fn an_engine_process_reaches_no_other_engine_process_and_nothing_shared() {
+    reaches_nothing("fake");
+}
+
+/// On a system without Landlock the call filter is the only fence.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_call_filter_holds_by_itself() {
+    reaches_nothing("fake-unfenced");
+    for (name, bytes) in samples() {
+        let (session, heard, _) = separate("real-unfenced", name, &bytes, quick(), patient());
+        opened(&heard);
+        session.show(view(0));
+        assert!(picture(&heard).width > 0, "{name}");
+    }
+}
+
+#[test]
+fn a_file_is_not_opened_when_the_process_cannot_be_shut_in() {
+    let (_session, heard, gone) = separate("unlocked", "a.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unsealed));
+    ends(&gone);
+}
+
+/// Windows refuses the limits on the screen and the clipboard: the process
+/// is never let run.
+#[cfg(windows)]
+#[test]
+fn a_file_is_not_opened_without_the_limits_on_the_screen() {
+    let (_session, heard, _) = separate("screenless", "a.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unsealed));
+}
+
+#[test]
+fn an_engine_process_that_takes_too_much_memory_is_ended() {
+    let (_session, heard, gone) = separate("small", "hungry.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+    ends(&gone);
+}
+
+/// Every engine process has an app container of its own, which goes with it.
+#[cfg(windows)]
+#[test]
+fn an_app_container_is_removed_with_its_process() {
+    let packages = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+    let (session, heard, gone) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&heard) else { panic!("the holder did not open") };
+    let sid = child::container_of(facts.tabs[0].parse().unwrap()).expect("it runs in a container");
+    let (other, heard, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&heard) else { panic!("the holder did not open") };
+    assert_ne!(child::container_of(facts.tabs[0].parse().unwrap()).expect("it runs in a container"), sid);
+    assert!(child::container_folder(&sid).is_some_and(|folder| folder.starts_with(&packages) && folder.exists()));
+    drop(session);
+    ends(&gone);
+    let started = Instant::now();
+    while child::container_folder(&sid).is_some_and(|folder| folder.exists()) {
+        assert!(started.elapsed() < WAIT, "the container is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(other);
+}
+
+#[test]
+fn a_file_past_what_an_engine_reads_is_called_too_much_and_not_damaged() {
+    // More rows than the sheet engine takes.
+    let rows = "1\n".repeat(3_500_000);
+    assert_eq!(engines::open(Kind::Sheet, "long.csv", rows.into_bytes()).err(), Some(Refusal::TooMuch));
+    // And a damaged one is still called that.
+    assert_eq!(engines::open(Kind::Sheet, "a.xlsx", b"PK\x03\x04 nothing".to_vec()).err(), Some(Refusal::Unreadable));
 }
 
 #[test]
