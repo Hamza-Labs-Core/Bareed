@@ -1,4 +1,5 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod folders;
 mod server_rules;
 mod visual;
 use super::{fixtures::*, *};

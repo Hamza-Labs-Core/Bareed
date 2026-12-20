@@ -5,7 +5,7 @@ use crate::{
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
     CalSource, CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay,
-    Nav, RecipientChip, Result, Row, RuleRow, ThreadItem,
+    FolderAction, Nav, RecipientChip, Result, Row, RuleRow, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
@@ -501,6 +501,8 @@ mod server;
 mod rules_view;
 mod rules_import;
 mod rules_link;
+pub(crate) mod folders;
+pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -822,6 +824,13 @@ pub struct Workspace {
     viewport_height: f32,
     /// Per-account Outlook-style Favorite folder IDs loaded from encrypted storage.
     pub favorite_folders: std::collections::HashMap<String, Vec<String>>,
+    /// Per account, the folders whose subfolders are sorted A to Z ("" for
+    /// the account's own folders); see `folders`.
+    pub folder_sort: std::collections::HashMap<String, Vec<String>>,
+    /// The folder the open folder menu is for ("" for the account).
+    folder_menu: Option<String>,
+    /// The folder a folder dialog acts on.
+    folder_action: String,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -985,6 +994,9 @@ impl Workspace {
             avatars: None,
             show_contact_photos: true,
             favorite_folders: Default::default(),
+            folder_sort: Default::default(),
+            folder_menu: None,
+            folder_action: String::new(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3400,6 +3412,7 @@ impl Workspace {
             _ => 10,
         };
         folders.sort_by_key(rank);
+        self.sort_sidebar(&mut folders);
         folders
     }
     /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
@@ -7840,6 +7853,9 @@ impl Workspace {
                 })
             };
             return Ok(Some(json!({"op":"account","body":body})));
+        }
+        if let Some(job) = self.submit_folder_form(action, ui)? {
+            return Ok(job);
         }
         if self.server.editor.is_some() {
             return self.submit_server(action,ui);
@@ -13037,6 +13053,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 /// answered as its threads answer them, in the order a test picks.
 #[cfg(test)]
 mod view_tests {
+    mod folder_pane;
     mod kit_shots;
     mod rules_copy;
     mod rules_link;

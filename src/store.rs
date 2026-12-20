@@ -177,6 +177,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "correspondent",
     "cursor",
     "favorite-folders",
+    "folder-sort",
     "sync-scan",
     "sync-seen",
     "bridge-uid",
@@ -3019,6 +3020,27 @@ impl Store {
                 key(&["favorite-folders", account]),
                 self.pack(&Value::Array(filtered)),
             )?;
+            self.commit(tx)
+        })
+    }
+
+    /// The folders of `account` whose subfolders the folder pane sorts A to
+    /// Z ("" for the account's own folders), as Sort subfolders A to Z left them.
+    pub fn folder_sort(&self, account: &str) -> Result<Option<Vec<String>>> {
+        let Some(raw) = self.db.get(key(&["folder-sort", account]))? else {
+            return Ok(None);
+        };
+        Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
+    }
+
+    /// Saves [`Self::folder_sort`], never for an account already removed.
+    pub fn save_folder_sort(&self, account: &str, ids: &[String]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            }
+            tx.put(key(&["folder-sort", account]), self.pack(&json!(ids)))?;
             self.commit(tx)
         })
     }

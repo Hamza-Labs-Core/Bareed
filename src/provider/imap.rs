@@ -978,6 +978,21 @@ impl Imap {
     pub fn logout(mut self) {
         let _ = self.command(&[Arg::Raw("LOGOUT")]);
     }
+    /// RENAME: the mailbox and every mailbox under it take the new name.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from, to) = (utf7_encode(from), utf7_encode(to));
+        self.command(&[Arg::Raw("RENAME"), Arg::Str(from.as_bytes()), Arg::Str(to.as_bytes())]).map(drop)
+    }
+    /// DELETE: the mailbox and the mail in it, for good.
+    pub fn delete(&mut self, name: &str) -> Result<()> {
+        let encoded = utf7_encode(name);
+        self.command(&[Arg::Raw("DELETE"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
+    /// Copies every message of the selected mailbox to `target`.
+    pub fn copy_all(&mut self, target: &str) -> Result<()> {
+        let encoded = utf7_encode(target);
+        self.command(&[Arg::Raw("UID COPY 1:*"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
 }
 
 // ---- Account operations -------------------------------------------------------
@@ -2415,6 +2430,88 @@ pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
         c.create(&format!("Folders/{name}"))
     } else {
         c.create(name)
+    }
+}
+
+/// Where a folder's own name starts under `parent`: the parent, then the
+/// server's hierarchy delimiter. No parent: the top of the account's own
+/// folders (Proton Bridge keeps them under "Folders/").
+fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, String)> {
+    let listed = c.list()?;
+    let delim = listed
+        .iter()
+        .find(|f| !parent.is_empty() && f.2 == parent)
+        .or_else(|| listed.first())
+        .map(|f| f.1.clone())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/".into());
+    let base = if !parent.is_empty() {
+        format!("{parent}{delim}")
+    } else if config["provider"] == "proton" {
+        format!("Folders{delim}")
+    } else {
+        c.namespace()?.0
+    };
+    Ok((base, delim))
+}
+
+/// The folder commands of the folder pane: create a subfolder, rename,
+/// delete, move under another folder and copy. IMAP renames move a folder
+/// with everything under it; DELETE takes the mail in it for good, so the
+/// folders under it go first. Gmail labels nest by name in the same way.
+pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<()> {
+    let id = val(data, "/id");
+    let parent = val(data, "/parent");
+    match op {
+        "folder" => {
+            if parent.is_empty() {
+                return create_folder(config, c, &val(data, "/name"));
+            }
+            let (base, _) = folder_base(config, c, &parent)?;
+            c.create(&format!("{base}{}", val(data, "/name")))
+        }
+        "folder-rename" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let base = match (delim.is_empty(), id.rsplit_once(delim.as_str())) {
+                (false, Some((up, _))) => format!("{up}{delim}"),
+                _ => String::new(),
+            };
+            c.rename(&id, &format!("{base}{}", val(data, "/name")))
+        }
+        "folder-delete" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let mut under: Vec<String> = listed
+                .iter()
+                .filter(|f| !delim.is_empty() && f.2.starts_with(&format!("{id}{delim}")))
+                .map(|f| f.2.clone())
+                .collect();
+            // The deepest first: a server may refuse a folder with children.
+            under.sort_by_key(|n| std::cmp::Reverse(n.len()));
+            for name in under {
+                c.delete(&name)?;
+            }
+            c.delete(&id)
+        }
+        "folder-move" | "folder-copy" => {
+            let (base, delim) = folder_base(config, c, &parent)?;
+            let name = id.rsplit(delim.as_str()).next().unwrap_or(&id).to_owned();
+            if !delim.is_empty() && (parent == id || parent.starts_with(&format!("{id}{delim}"))) {
+                return Err(crate::i18n::tr("A folder can't go inside itself.").into());
+            }
+            let target = format!("{base}{name}");
+            if op == "folder-move" {
+                return c.rename(&id, &target);
+            }
+            c.create(&target)?;
+            // An empty folder has nothing to copy.
+            if c.select(&id, true)?.exists != Some(0) {
+                c.copy_all(&target)?;
+            }
+            Ok(())
+        }
+        _ => Err("Unknown provider operation.".into()),
     }
 }
 
