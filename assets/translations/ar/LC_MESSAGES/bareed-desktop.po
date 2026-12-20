@@ -6130,3 +6130,27 @@ msgstr "لم تعد هذه القاعدة إحدى نسختين."
 
 msgid "Nothing was printed."
 msgstr "لم يُطبع شيء."
+
+msgid "This copy is the only one of a server rule part, so Bareed kept both."
+msgstr "هذه النسخة هي الوحيدة لجزء من قاعدة الخادم، لذلك أبقى بريد النسختين."
+
+msgid "Another Bareed rule is the only copy of this server rule as it is now, and this copy is an earlier one. Choose Keep as unlinked to keep both as separate rules, or delete this copy."
+msgstr "توجد قاعدة أخرى في بريد هي النسخة الوحيدة من قاعدة الخادم كما هي الآن، وهذه نسخة أقدم. اختر «الإبقاء دون ربط» لإبقاء النسختين قاعدتين مستقلتين، أو احذف هذه النسخة."
+
+msgid "Server rule part removed"
+msgstr "أُزيل جزء من قاعدة الخادم"
+
+msgid "The part of the server rule this copy was made from is no longer there. The copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."
+msgstr "الجزء الذي أُنشئت منه هذه النسخة من قاعدة الخادم لم يعد موجودًا، والنسخة ما زالت تعمل في بريد. اختر «الإبقاء دون ربط» لإبقائها قاعدة مستقلة، أو احذفها."
+
+msgid "The other copy is already gone; the rules are being checked again."
+msgstr "النسخة الأخرى لم تعد موجودة؛ يُعاد فحص القواعد الآن."
+
+msgid "The other copy is no longer the one shown. Check the rules and choose again."
+msgstr "النسخة الأخرى لم تعد هي المعروضة. راجع القواعد واختر من جديد."
+
+msgid "The copy already does what the server rule does now. It was brought up to date."
+msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخادم الآن. جرى تحديثها."
+
+msgid "The copy changed while Bareed was checking the server. Check it and try again."
+msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."

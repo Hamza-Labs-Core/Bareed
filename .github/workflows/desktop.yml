@@ -118,6 +118,22 @@ jobs:
       # Bareed.exe before embedding it in the setup, then the setup itself.
       - run: cargo xtask setup ${{ matrix.platform }} --test
         timeout-minutes: 45
+      # The update feed and installed clients refuse a setup over 100 MiB
+      # (xtask MAX_SETUP, src/update.rs): fail here, with margin, rather than
+      # at release time.
+      - name: Check the setup stays under 90 MiB
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $limit = 90MB
+          $setups = @(Get-ChildItem dist -File -Filter 'BareedSetup-*' | Where-Object { $_.Name -notlike '*.tar.gz' })
+          if ($setups.Count -ne 1) { throw "Expected one setup in dist, found $($setups.Count)" }
+          foreach ($s in $setups) {
+            $line = '{0}: {1:N0} bytes ({2:N1} MiB), limit {3:N0} MiB' -f $s.Name, $s.Length, ($s.Length / 1MB), ($limit / 1MB)
+            Write-Output $line
+            "- $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            if ($s.Length -gt $limit) { throw "$($s.Name) is over $($limit / 1MB) MiB" }
+          }
       - name: Verify the Authenticode signatures and timestamps
         if: env.SIGN == 'true'
         shell: pwsh

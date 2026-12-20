@@ -408,6 +408,53 @@ fn both_blocks_copied_again_by_an_earlier_bareed_are_paired_one_to_one() {
             ("id004", Some("id002")),
         ]
     );
+    // The server rule changes once more. Both copies of each block are
+    // behind now: they are still two copies of it, not one copy and one
+    // whose rule is gone.
+    for flag in &found {
+        let at = stored
+            .iter()
+            .position(|r| r["id"] == flag.id.as_str())
+            .unwrap();
+        set_flag(&mut stored[at], Some(flag));
+    }
+    let later = script.replace("bill", "receipt").replace("chief@x.test", "head@x.test");
+    let again = listed(&[sieve(&later)]);
+    assert!(again[0].1.iter().all(|print| !now[0].1.contains(print)));
+    let found = flags("a", &stored, &again);
+    assert!(found.iter().all(|f| f.drift == Drift::Duplicate), "{found:?}");
+    let twins: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [
+            ("id001", Some("id003")),
+            ("id002", Some("id004")),
+            ("id003", Some("id001")),
+            ("id004", Some("id002")),
+        ]
+    );
+    // The copy made beside the earlier one is kept: it is a rule like any
+    // other again, without the name 0.6.49 gave it.
+    let mut kept = stored[2].clone();
+    kept["name"] = json!("Script (1) (updated)");
+    set_flag(&mut kept, Some(&found[2]));
+    keep_copy(&mut kept);
+    assert_eq!(kept["name"], "Script (1)");
+    assert!(kept["source"].get("gaps").is_none());
+    assert!(kept["source"].get("twin").is_none());
+    // Made while Bareed spoke Arabic, kept while it speaks English.
+    let mut arabic = stored[2].clone();
+    arabic["name"] = json!("Script (1) (محدَّثة)");
+    keep_copy(&mut arabic);
+    assert_eq!(arabic["name"], "Script (1)");
+    // A copy that was not made beside another keeps its name whatever it is.
+    let mut plain = stored[0].clone();
+    plain["name"] = json!("Bills (updated)");
+    keep_copy(&mut plain);
+    assert_eq!(plain["name"], "Bills (updated)");
     // Three copies of one part: each names one other, and the first names
     // only the first copy too many.
     let (rules, _, mut thrice) = copied();
@@ -499,4 +546,268 @@ fn a_rule_changed_only_in_what_is_left_out_is_followed_and_a_kept_copy_is_not_co
     let again = copy_into(&rules, &names, &mut stored);
     assert_eq!(again.report["updated"], 1, "{:?}", again.report);
     assert_eq!(stored.len(), 3);
+}
+
+#[test]
+fn a_copy_of_another_block_is_never_taken_for_the_copy_made_beside_one() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["Script".to_owned()];
+    let mut stored = vec![];
+    copy_into(&[sieve(TWO_BLOCKS)], &names, &mut stored);
+    let was = listed(&[sieve(TWO_BLOCKS)]);
+    // The second block changed, and 0.6.49 copied it again beside its copy.
+    let second = TWO_BLOCKS.replace("boss@x.test", "chief@x.test");
+    let mid = listed(&[sieve(&second)]);
+    assert_eq!(mid[0].1[0], was[0].1[0], "the first block is as it was");
+    let mut beside = stored[1].clone();
+    beside["id"] = json!("id003");
+    beside["source"]["fingerprint"] = json!(mid[0].1[1]);
+    beside["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    stored.push(beside);
+    // Then the whole script changed before the rules were listed again.
+    // The first block's only copy shares the script's ID with the copy
+    // made beside the second block's: it is not its other copy.
+    let whole = second.replace("invoice", "bill").replace("chief@x.test", "head@x.test");
+    let now = listed(&[sieve(&whole)]);
+    let found = flags("a", &stored, &now);
+    let twins: Vec<(&str, Drift, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref()))
+        .collect();
+    // The two copies of the second block are told apart from it by the
+    // name they were made under, with no listing in between to say so.
+    assert_eq!(
+        twins,
+        [
+            ("id001", Drift::Changed, None),
+            ("id002", Drift::Duplicate, Some("id003")),
+            ("id003", Drift::Duplicate, Some("id002")),
+        ]
+    );
+    assert!(!made_beside(&stored[0], &stored[2]));
+    assert!(made_beside(&stored[1], &stored[2]));
+    // Listed in between, the two copies of the second block were paired:
+    // they still are, and the first block's copy is only told it changed.
+    let mut paired = stored.clone();
+    for flag in flags("a", &paired, &mid) {
+        let at = paired
+            .iter()
+            .position(|r| r["id"] == flag.id.as_str())
+            .unwrap();
+        set_flag(&mut paired[at], Some(&flag));
+    }
+    assert_eq!(paired[1]["source"]["twin"], "id003");
+    assert!(paired[0]["source"].get("twin").is_none());
+    let found = flags("a", &paired, &now);
+    let twins: Vec<(&str, Drift, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [
+            ("id001", Drift::Changed, None),
+            ("id002", Drift::Duplicate, Some("id003")),
+            ("id003", Drift::Duplicate, Some("id002")),
+        ]
+    );
+}
+
+#[test]
+fn a_block_changed_after_another_was_copied_again_keeps_its_own_copy() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["Script".to_owned()];
+    let mut stored = vec![];
+    copy_into(&[sieve(TWO_BLOCKS)], &names, &mut stored);
+    // The first block changed, and 0.6.49 copied it again beside its copy:
+    // the copies are the first block's, the second block's, and the first
+    // block's again.
+    let first = TWO_BLOCKS.replace("invoice", "bill");
+    let mid = listed(&[sieve(&first)]);
+    stored[1]["source"]["fingerprint"] = json!(mid[0].1[1]);
+    let mut beside = stored[0].clone();
+    beside["id"] = json!("id003");
+    beside["name"] = json!(format!("{} (updated)", val(&stored[0], "/name")));
+    beside["source"]["fingerprint"] = json!(mid[0].1[0]);
+    beside["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    stored.push(beside);
+    // Then the second block changes on the server.
+    let second = first.replace("boss@x.test", "chief@x.test");
+    let now = listed(&[sieve(&second)]);
+    assert_eq!(now[0].1[0], mid[0].1[0], "the first block is as it was");
+    assert_ne!(now[0].1[1], mid[0].1[1]);
+    let found = flags("a", &stored, &now);
+    // The second block's only copy is offered the second block. It is not
+    // taken for another copy of the first, whose two copies are paired.
+    let told: Vec<(&str, Drift, Option<&str>, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref(), f.to.as_deref()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("id001", Drift::Duplicate, Some("id003"), None),
+            ("id002", Drift::Changed, None, Some(now[0].1[1].as_str())),
+            ("id003", Drift::Duplicate, Some("id001"), None),
+        ]
+    );
+    // What an earlier listing said is no proof: told it is the other copy
+    // of the one made beside the first block's, the second block's copy
+    // still is not.
+    let mut wrong = stored.clone();
+    wrong[1]["source"]["twin"] = json!("id003");
+    wrong[2]["source"]["twin"] = json!("id002");
+    assert!(!made_beside(&wrong[1], &wrong[2]));
+    assert_eq!(flags("a", &wrong, &now), found);
+    // A copy the reader renamed is still known by the name it was made
+    // under, kept with its first version.
+    let mut renamed = stored.clone();
+    renamed[0]["history"] = json!([{"n": 1, "rule": {"name": renamed[0]["name"]}}]);
+    renamed[0]["name"] = json!("Mine");
+    assert!(made_beside(&renamed[0], &renamed[2]));
+    assert_eq!(ids(&flags("a", &renamed, &now)), ids(&found));
+}
+
+#[test]
+fn a_copy_whose_part_is_gone_is_not_told_its_server_rule_was_deleted() {
+    let _lang = ScopedLang::new(Lang::En);
+    let gone = json!({"source": {"drift": "deleted", "server": ""}});
+    assert_eq!(crate::store::rule_drift_label(&gone), Some("Server rule deleted"));
+    let part = json!({"source": {"drift": "deleted", "server": "abc"}});
+    assert_eq!(
+        crate::store::rule_drift_label(&part),
+        Some("Server rule part removed")
+    );
+}
+
+/// A copy of part `print` of script `s1`, as 0.6.49 left it.
+fn left_by_0649(id: &str, name: &str, print: &str, beside: bool) -> Value {
+    let mut rule = json!({
+        "id": id, "name": name, "enabled": !beside, "mode": "all", "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": print}],
+        "exceptions": [], "actions": [{"type": "flag"}],
+        "source": {"account": "a", "serverId": "s1", "fingerprint": print},
+    });
+    if beside {
+        rule["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    }
+    rule
+}
+fn parts_now(prints: &[&str]) -> Listed {
+    vec![("s1".to_owned(), prints.iter().map(|p| (*p).to_owned()).collect())]
+}
+
+#[test]
+fn copies_are_not_paired_by_name_once_the_parts_of_a_script_have_moved() {
+    let _lang = ScopedLang::new(Lang::En);
+    // Script F was [a, b], copied as "F (1)" and "F (2)". Then c was put
+    // on top and a rewritten: [c, a2, b]. 0.6.49 copied c and a2 beside
+    // the copies it had, under the places they stand in now.
+    let stored = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "c", true),
+        left_by_0649("V", "F (2) (updated)", "a2", true),
+    ];
+    // "F (1)" is a's copy and "F (1) (updated)" is c's: not two copies of
+    // one part. The copy of b, under "F (2)" in the third place, shows
+    // the parts have moved, so no name pairs anything here.
+    let found = flags("a", &stored, &parts_now(&["c", "a2", "b"]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].id.as_str(), found[0].twin.as_deref()), ("P", None));
+    assert_eq!(found[0].drift, Drift::Deleted);
+    assert!(!found[0].server.is_empty(), "the rule itself is still there");
+    // b rewritten too, and copied beside as "F (3) (updated)": that copy
+    // has no copy it could have been made beside, which shows the same.
+    let mut all = stored.clone();
+    all.push(left_by_0649("W", "F (3) (updated)", "b2", true));
+    let found = flags("a", &all, &parts_now(&["c", "a2", "b2"]));
+    assert!(found.iter().all(|f| f.twin.is_none()), "{found:?}");
+    assert_eq!(
+        ids(&found),
+        [("P", Drift::Deleted), ("Q", Drift::Deleted)]
+    );
+    // Nothing moved: a and b rewritten in place pair as before.
+    let still = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "a2", true),
+        left_by_0649("V", "F (2) (updated)", "b2", true),
+    ];
+    let found = flags("a", &still, &parts_now(&["a2", "b2"]));
+    let twins: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [("P", Some("U")), ("Q", Some("V")), ("U", Some("P")), ("V", Some("Q"))]
+    );
+    // What a listing writes with a pair says how it was made.
+    let mut told = still[0].clone();
+    set_flag(&mut told, Some(&found[0]));
+    assert_eq!(told["source"]["paired"], PAIRING);
+    set_flag(&mut told, None);
+    assert!(told["source"].get("paired").is_none());
+}
+
+#[test]
+fn a_kept_copy_whose_part_another_copy_has_takes_no_part_from_a_copy_behind() {
+    let _lang = ScopedLang::new(Lang::En);
+    let now = parts_now(&["x", "y"]);
+    let mut kept = left_by_0649("K", "F (1)", "x0", false);
+    kept["source"]["kept"] = json!(signature(&now[0].1));
+    kept["source"]["keptAs"] = json!("x");
+    let stored = vec![
+        kept,
+        left_by_0649("E", "F (1)", "x", false),
+        left_by_0649("S", "F (2)", "y0", false),
+    ];
+    // The part K was kept against is E's. K holds none, and the part that
+    // is free goes to the copy that is behind.
+    let found = flags("a", &stored, &now);
+    assert_eq!(ids(&found), [("S", Drift::Changed)]);
+    assert_eq!(found[0].to.as_deref(), Some("y"));
+}
+
+#[test]
+fn a_pair_says_when_its_other_copy_is_the_only_one_of_a_part() {
+    let _lang = ScopedLang::new(Lang::En);
+    // a and b rewritten in place: each earlier copy is beside the one copy
+    // of its part as it is now. Keeping the earlier one must not delete it.
+    let stored = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "a2", true),
+        left_by_0649("V", "F (2) (updated)", "b2", true),
+    ];
+    let now = parts_now(&["a2", "b2"]);
+    let found = flags("a", &stored, &now);
+    let only: Vec<(&str, bool)> = found.iter().map(|f| (f.id.as_str(), f.only)).collect();
+    assert_eq!(only, [("P", true), ("Q", true), ("U", false), ("V", false)]);
+    let mut told = stored.clone();
+    for (rule, flag) in told.iter_mut().zip(&found) {
+        set_flag(rule, Some(flag));
+    }
+    assert_eq!(told[0]["source"]["twinOnly"], true);
+    assert!(told[2]["source"].get("twinOnly").is_none());
+    // Keeping P would delete U, the only copy of a2; keeping U deletes P,
+    // which is a copy of nothing the rule has now.
+    assert!(only_copy_of_a_part(&told[0], &told[2], &told));
+    assert!(!only_copy_of_a_part(&told[2], &told[0], &told));
+    // Two copies of one part as it is now: either may go.
+    let twice = vec![
+        left_by_0649("U", "F (1)", "a2", false),
+        left_by_0649("X", "F (1)", "a2", false),
+    ];
+    let found = flags("a", &twice, &now);
+    assert!(found.iter().all(|f| f.drift == Drift::Duplicate && !f.only), "{found:?}");
+    let mut told = twice.clone();
+    for (rule, flag) in told.iter_mut().zip(&found) {
+        set_flag(rule, Some(flag));
+    }
+    assert!(!only_copy_of_a_part(&told[0], &told[1], &told));
+    assert!(!only_copy_of_a_part(&told[1], &told[0], &told));
+    // With no listing to go by, nothing is known to be safe.
+    assert!(only_copy_of_a_part(&twice[0], &twice[1], &twice));
 }
