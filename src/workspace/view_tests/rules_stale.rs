@@ -199,3 +199,104 @@ fn searching_rules_loads_only_missing_or_stale_lists() {
     search(&mut v, "keep");
     assert_eq!(accounts(&queued(&mut v)), ["b", "c"]);
 }
+
+/// The cached rules of `account`, as Rules shows them.
+fn cached(v: &View, account: &str) -> Value {
+    v.w.server.cache.get(account).map(|(_, d)| d.clone()).unwrap_or_default()
+}
+fn reopen_rules(v: &mut View) {
+    v.command("Mail").unwrap();
+    v.command("Rules").unwrap();
+    v.run(Lane::List);
+}
+
+#[test]
+fn an_older_background_list_never_overwrites_a_change() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    v.w.expire_server_cache("a", false);
+    search(&mut v, "FedEx");
+    let loads = queued(&mut v);
+    assert_eq!(accounts(&loads), ["a"]);
+    // The background list is read now, before the change.
+    let before = cached(&v, "a");
+    assert_eq!(before["rules"][0]["isEnabled"], true);
+    // The rows stay usable while it loads: r0 is turned off.
+    let i = v.w.entries.iter().position(|e| e.id == "@rules/a/r0").unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    let job = v.command("Toggle").unwrap().expect("a toggle request");
+    assert_eq!(job["change"]["kind"], "toggle");
+    let mut after = before.clone();
+    after["rules"][0]["isEnabled"] = json!(false);
+    v.w.finish_server_rule("a", None, true, Ok(after), &v.ui);
+    v.run(Lane::List);
+    assert_eq!(cached(&v, "a")["rules"][0]["isEnabled"], false);
+    // The list read before the change answers last: it changes nothing.
+    v.w.finish_server_rule("a", Some(&list_op(&loads[0])), true, Ok(before), &v.ui);
+    v.run(Lane::List);
+    assert_eq!(cached(&v, "a")["rules"][0]["isEnabled"], false, "the change stays");
+    let head = source(&v, "a");
+    assert!(!head.meta.contains("Updating"), "{}", head.meta);
+    assert_ne!(head.subtitle, "Loading…");
+}
+
+#[test]
+fn a_change_in_flight_drops_the_list_when_rules_is_left() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let i = v.w.entries.iter().position(|e| e.id == "@rules/a/r0").unwrap();
+    v.w.pick(i, &v.ui).unwrap();
+    v.command("Toggle").unwrap().expect("a toggle request");
+    reopen_rules(&mut v);
+    assert!(!v.rows().iter().any(|id| id.starts_with("@rules/a/")), "{:?}", v.rows());
+    assert_eq!(accounts(&queued(&mut v)), ["a"]);
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(source(&v, "a").subtitle, "Loading…");
+}
+
+#[test]
+fn rules_in_doubt_drop_the_list_when_rules_is_left() {
+    let _lang = english();
+    for how in ["unconfirmed", "filtering-off"] {
+        let mut v = rules_layout_view();
+        v.w.doubt_server_rules("a", how);
+        reopen_rules(&mut v);
+        assert!(
+            !v.rows().iter().any(|id| id.starts_with("@rules/a/")),
+            "{how}: {:?}",
+            v.rows()
+        );
+        assert_eq!(accounts(&queued(&mut v)), ["a"], "{how}");
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(source(&v, "a").subtitle, "Loading…", "{how}");
+    }
+}
+
+#[test]
+fn a_list_from_before_leaving_rules_is_still_dropped_after_coming_back() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    v.w.expire_server_cache("a", false);
+    search(&mut v, "FedEx");
+    let old = queued(&mut v);
+    assert_eq!(accounts(&old), ["a"]);
+    reopen_rules(&mut v);
+    let new = queued(&mut v);
+    assert_eq!(accounts(&new), ["a"], "still stale: loaded again");
+    assert!(new[0]["listGen"].as_u64() > old[0]["listGen"].as_u64(), "{new:?} {old:?}");
+    // The older list answers late: it changes nothing.
+    let empty = json!({"capabilities":{"reorder":true,"singleActive":false},"rules":[]});
+    v.w.finish_server_rule("a", Some(&list_op(&old[0])), true, Ok(empty), &v.ui);
+    v.run(Lane::List);
+    assert!(v.rows().iter().any(|id| id == "@rules/a/r0"), "{:?}", v.rows());
+    assert_eq!(source(&v, "a").meta, "10 rules · Updating…");
+    // The newer one shows.
+    let one = json!({"capabilities":{"reorder":true,"singleActive":false},
+        "rules":[{"id":"n1","displayName":"Fresh rule","isEnabled":true,"sequence":1}]});
+    v.w.finish_server_rule("a", Some(&list_op(&new[0])), true, Ok(one), &v.ui);
+    v.run(Lane::List);
+    assert!(v.rows().iter().any(|id| id == "@rules/a/n1"), "{:?}", v.rows());
+    assert_eq!(source(&v, "a").meta, "1 rule");
+}

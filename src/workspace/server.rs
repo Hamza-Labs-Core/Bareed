@@ -69,15 +69,17 @@ pub(super) struct State {
     list_gen: HashMap<String, u64>,
     /// Added to the clock that dates rules lists, so tests can age a list
     /// without waiting.
+    #[cfg(test)]
     clock_offset: std::time::Duration,
 }
-/// What `State::take_lists` keeps: the lists, their generations and the
-/// test clock.
-pub(super) type KeptLists = (
-    HashMap<String, (std::time::Instant, Value)>,
-    HashMap<String, u64>,
-    std::time::Duration,
-);
+/// What `State::take_lists` keeps: the lists, their generations and (in
+/// tests) the clock.
+pub(super) struct KeptLists {
+    cache: HashMap<String, (std::time::Instant, Value)>,
+    list_gen: HashMap<String, u64>,
+    #[cfg(test)]
+    clock_offset: std::time::Duration,
+}
 impl State {
     /// The server rules lists, to keep across leaving Rules. An account
     /// whose server state is in doubt (a change still running, rules
@@ -90,16 +92,20 @@ impl State {
                 && !self.filtering_off_warning.contains_key(id)
                 && !self.unconfirmed_rules.iter().any(|(acc, _)| acc == id)
         });
-        (
+        KeptLists {
             cache,
-            std::mem::take(&mut self.list_gen),
-            self.clock_offset,
-        )
+            list_gen: std::mem::take(&mut self.list_gen),
+            #[cfg(test)]
+            clock_offset: self.clock_offset,
+        }
     }
-    pub(super) fn restore_lists(&mut self, (cache, list_gen, clock_offset): KeptLists) {
-        self.cache = cache;
-        self.list_gen = list_gen;
-        self.clock_offset = clock_offset;
+    pub(super) fn restore_lists(&mut self, kept: KeptLists) {
+        self.cache = kept.cache;
+        self.list_gen = kept.list_gen;
+        #[cfg(test)]
+        {
+            self.clock_offset = kept.clock_offset;
+        }
     }
 }
 /// How long a fetched server rules list counts as fresh. Past that, Rules
@@ -678,7 +684,25 @@ impl Workspace {
     }
     /// The time rules lists are dated by.
     fn rules_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + self.server.clock_offset
+        #[cfg(test)]
+        {
+            std::time::Instant::now() + self.server.clock_offset
+        }
+        #[cfg(not(test))]
+        {
+            std::time::Instant::now()
+        }
+    }
+    /// A change to `account`'s server rules is on its way: lists read
+    /// before it no longer count (its reply brings the rules as they are
+    /// after it), so none can show the rules from before the change, and
+    /// none keeps the account "Updating…".
+    pub(super) fn supersede_rule_lists(&mut self, account: &str) {
+        self.bump_list_gen(account);
+        self.server.loading_accounts.remove(account);
+        self.server
+            .pending_auto_loads
+            .retain(|r| r["account"] != account);
     }
     /// Keeps `data` as `account`'s latest rules list, dated now.
     fn cache_rules(&mut self, account: &str, data: Value) {
@@ -692,6 +716,34 @@ impl Workspace {
         self.server.cache.get(account).is_some_and(|(at, _)| {
             now.saturating_duration_since(*at).as_secs() < RULES_FRESH_SECS
         })
+    }
+    /// Puts `account`'s server state in doubt, as a change Bareed couldn't
+    /// confirm leaves it: `"unconfirmed"` marks its first rule so, and
+    /// `"filtering-off"` warns that filtering may be off.
+    #[cfg(test)]
+    pub(super) fn doubt_server_rules(&mut self, account: &str, how: &str) {
+        match how {
+            "unconfirmed" => {
+                let first = self
+                    .server
+                    .cache
+                    .get(account)
+                    .and_then(|(_, d)| d["rules"].as_array()?.first().map(|r| rid(r).to_owned()))
+                    .unwrap_or_default();
+                self.server
+                    .unconfirmed_rules
+                    .insert((account.to_owned(), first));
+            }
+            _ => {
+                self.server.filtering_off_warning.insert(
+                    account.to_owned(),
+                    FilteringWarning {
+                        short: "Filtering may be off".into(),
+                        detail: String::new(),
+                    },
+                );
+            }
+        }
     }
     /// Moves the rules clock on by `by`, as if that much time had passed.
     #[cfg(test)]
@@ -863,6 +915,7 @@ impl Workspace {
         self.server.next_token
     }
     fn track_server_job(&mut self, account: &str, change: Value, token: Option<u64>) -> Value {
+        self.supersede_rule_lists(account);
         let kind = val(&change, "/kind");
         let single_active = self
             .server
@@ -1027,7 +1080,7 @@ impl Workspace {
             _ => Ok(None),
         }
     }
-    fn move_rule(&self, row: &Entry, delta: isize) -> Result<Option<Value>> {
+    fn move_rule(&mut self, row: &Entry, delta: isize) -> Result<Option<Value>> {
         let Some((_, data)) = self.server.cache.get(&row.folder) else {
             return Ok(None);
         };
@@ -1047,6 +1100,7 @@ impl Workspace {
         if locked(&r) || locked(&rs[i]) {
             return Ok(None);
         }
+        self.supersede_rule_lists(&row.folder);
         Ok(Some(job(
             &row.folder,
             json!({"kind":"reorder","before":r,"sequence":i+1}),
@@ -1158,18 +1212,18 @@ impl Workspace {
         }
         Ok(())
     }
-    pub(crate) fn drag_server_rule(&self, i: usize, delta: isize) -> Result<Option<Value>> {
+    pub(crate) fn drag_server_rule(&mut self, i: usize, delta: isize) -> Result<Option<Value>> {
         if self.section != "Rules" || delta == 0 {
             return Ok(None);
         }
-        let Some(row) = self.entries.get(i).filter(|e| e.tab == "rule") else {
+        let Some(row) = self.entries.get(i).filter(|e| e.tab == "rule").cloned() else {
             return Ok(None);
         };
         // Rules move only where they are listed in the order they run.
         if self.server.view.sort != "Run order" {
             return Ok(None);
         }
-        self.move_rule(row, delta)
+        self.move_rule(&row, delta)
     }
     pub(crate) fn server_result(
         &mut self,

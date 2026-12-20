@@ -545,6 +545,7 @@ impl Workspace {
             });
         }
         ui.set_status(crate::i18n::tr("Changing the rules…").into());
+        self.supersede_rule_lists(&account);
         Ok(Some(
             json!({"op":"server-rules-batch","account":account,"changes":changes,"labels":labels}),
         ))
