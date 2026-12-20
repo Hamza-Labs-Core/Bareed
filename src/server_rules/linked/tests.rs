@@ -411,6 +411,13 @@ fn both_blocks_copied_again_by_an_earlier_bareed_are_paired_one_to_one() {
     // The server rule changes once more. Both copies of each block are
     // behind now: they are still two copies of it, not one copy and one
     // whose rule is gone.
+    for flag in &found {
+        let at = stored
+            .iter()
+            .position(|r| r["id"] == flag.id.as_str())
+            .unwrap();
+        set_flag(&mut stored[at], Some(flag));
+    }
     let later = script.replace("bill", "receipt").replace("chief@x.test", "head@x.test");
     let again = listed(&[sieve(&later)]);
     assert!(again[0].1.iter().all(|print| !now[0].1.contains(print)));
@@ -438,6 +445,11 @@ fn both_blocks_copied_again_by_an_earlier_bareed_are_paired_one_to_one() {
     assert_eq!(kept["name"], "Script (1)");
     assert!(kept["source"].get("gaps").is_none());
     assert!(kept["source"].get("twin").is_none());
+    // Made while Bareed spoke Arabic, kept while it speaks English.
+    let mut arabic = stored[2].clone();
+    arabic["name"] = json!("Script (1) (محدَّثة)");
+    keep_copy(&mut arabic);
+    assert_eq!(arabic["name"], "Script (1)");
     // A copy that was not made beside another keeps its name whatever it is.
     let mut plain = stored[0].clone();
     plain["name"] = json!("Bills (updated)");
@@ -534,4 +546,66 @@ fn a_rule_changed_only_in_what_is_left_out_is_followed_and_a_kept_copy_is_not_co
     let again = copy_into(&rules, &names, &mut stored);
     assert_eq!(again.report["updated"], 1, "{:?}", again.report);
     assert_eq!(stored.len(), 3);
+}
+
+#[test]
+fn a_copy_of_another_block_is_never_taken_for_the_copy_made_beside_one() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["Script".to_owned()];
+    let mut stored = vec![];
+    copy_into(&[sieve(TWO_BLOCKS)], &names, &mut stored);
+    let was = listed(&[sieve(TWO_BLOCKS)]);
+    // The second block changed, and 0.6.49 copied it again beside its copy.
+    let second = TWO_BLOCKS.replace("boss@x.test", "chief@x.test");
+    let mid = listed(&[sieve(&second)]);
+    assert_eq!(mid[0].1[0], was[0].1[0], "the first block is as it was");
+    let mut beside = stored[1].clone();
+    beside["id"] = json!("id003");
+    beside["source"]["fingerprint"] = json!(mid[0].1[1]);
+    beside["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    stored.push(beside);
+    // Then the whole script changed before the rules were listed again.
+    // The first block's only copy shares the script's ID with the copy
+    // made beside the second block's: it is not its other copy.
+    let whole = second.replace("invoice", "bill").replace("chief@x.test", "head@x.test");
+    let now = listed(&[sieve(&whole)]);
+    let found = flags("a", &stored, &now);
+    let twins: Vec<(&str, Drift, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [
+            ("id001", Drift::Changed, None),
+            ("id002", Drift::Changed, None),
+            ("id003", Drift::Deleted, None),
+        ]
+    );
+    assert!(!made_beside(&stored[0], &stored[2]));
+    // Listed in between, the two copies of the second block were paired:
+    // they still are, and the first block's copy is only told it changed.
+    let mut paired = stored.clone();
+    for flag in flags("a", &paired, &mid) {
+        let at = paired
+            .iter()
+            .position(|r| r["id"] == flag.id.as_str())
+            .unwrap();
+        set_flag(&mut paired[at], Some(&flag));
+    }
+    assert_eq!(paired[1]["source"]["twin"], "id003");
+    assert!(paired[0]["source"].get("twin").is_none());
+    let found = flags("a", &paired, &now);
+    let twins: Vec<(&str, Drift, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [
+            ("id001", Drift::Changed, None),
+            ("id002", Drift::Duplicate, Some("id003")),
+            ("id003", Drift::Duplicate, Some("id002")),
+        ]
+    );
 }

@@ -302,6 +302,14 @@ pub fn tr_fmt(msgid: &'static str, args: &[&dyn Display]) -> String {
     format_template(template, args)
 }
 
+/// `msgid` as every language Bareed has says it, the source language first:
+/// for text an earlier run may have stored in another language.
+pub fn tr_every(msgid: &'static str) -> Vec<&'static str> {
+    let mut every = vec![msgid];
+    every.extend(catalog::lookup_ar(msgid));
+    every
+}
+
 /// Convenience for one-argument translated format strings.
 pub fn tr1(msgid: &'static str, a: &dyn Display) -> String {
     tr_fmt(msgid, &[a])

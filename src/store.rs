@@ -755,6 +755,10 @@ impl Signal {
     }
 }
 thread_local! {
+    /// What happens in the store just before a rule is read to be changed,
+    /// once: a test's stand-in for a change saved in the meantime.
+    #[cfg(test)]
+    pub(crate) static BEFORE_RULE_CHANGE: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
@@ -10964,6 +10968,13 @@ impl Store {
         id: &str,
         mut change: impl FnMut(&mut Value) -> Result<bool>,
     ) -> Result<Option<Value>> {
+        #[cfg(test)]
+        {
+            let meanwhile = BEFORE_RULE_CHANGE.with(|c| c.borrow_mut().take());
+            if let Some(meanwhile) = meanwhile {
+                meanwhile(self);
+            }
+        }
         self.retrying(|| {
             let tx = self.tx();
             let k = Self::record_key(account, "Rules", id);

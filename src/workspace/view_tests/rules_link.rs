@@ -812,7 +812,7 @@ fn deleting_a_rule_takes_its_versions_with_it_and_a_server_rule_forgets_its_copy
 #[test]
 fn keeping_a_copy_deletes_only_the_copy_that_was_shown_and_only_if_it_is_still_there() {
     let _lang = english();
-    let v = copied_view();
+    let mut v = copied_view();
     // Three copies of SpeedCubeShop's rule.
     let first = stored(&v, SHOP);
     let mut ids = vec![val(&first, "/id")];
@@ -854,24 +854,35 @@ fn keeping_a_copy_deletes_only_the_copy_that_was_shown_and_only_if_it_is_still_t
     assert!(by_id(&v, &shared).is_none());
     // The other named the same copy, which is gone: nothing is deleted,
     // and it is not said to be the one copy left.
+    // The screen says so and reads the server's rules again, so the copy
+    // is told how it stands now.
     let before = by_id(&v, &extra[1]).unwrap();
-    assert_eq!(keep(&extra[1], &shared).unwrap_err(), super::super::rules_link::OTHER_COPY_GONE);
+    v.w.take_pending_server_rule_loads();
+    let answer = job(
+        &mut v,
+        json!({"op": "rule-link", "action": "keep-copy", "id": extra[1], "twin": shared}),
+    );
+    assert_eq!(answer.unwrap_err(), super::super::rules_link::OTHER_COPY_GONE);
+    assert_eq!(v.ui.get_status(), super::super::rules_link::OTHER_COPY_GONE);
+    let loads = v.w.take_pending_server_rule_loads();
+    assert!(loads.iter().any(|load| load["account"] == "a"), "{loads:?}");
     assert_eq!(v.store.rules("a").unwrap().len(), 14);
     assert_eq!(by_id(&v, &extra[1]).unwrap(), before);
     assert_eq!(before["source"]["drift"], "duplicate");
 }
 
 #[test]
-fn a_copy_changed_while_the_rules_are_listed_keeps_the_change_and_is_still_told() {
+fn a_copy_changed_between_the_read_and_the_write_of_a_listing_keeps_the_change() {
     let _lang = english();
     let mut v = copied_view();
     let id = val(&stored(&v, SHOP), "/id");
     let mut rules = server_rules(&v);
     rules[1]["actions"] = json!({"moveToFolder": "Family"});
-    // While the listing is looked at, the reader renames the copy and
-    // turns it off.
+    // The listing has read the rules and found this copy behind. Just as
+    // it goes to write that, the reader's own save of the copy lands:
+    // renamed and turned off.
     let picked = id.clone();
-    crate::jobs::WHILE_LISTING.with(|c| {
+    crate::store::BEFORE_RULE_CHANGE.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |s: &crate::store::Store| {
             let mut rule = s.record("a", "Rules", &picked).unwrap();
             rule["id"] = json!(picked);
@@ -881,7 +892,10 @@ fn a_copy_changed_while_the_rules_are_listed_keeps_the_change_and_is_still_told(
         }));
     });
     listed(&mut v, &rules);
-    assert!(crate::jobs::WHILE_LISTING.with(|c| c.borrow().is_none()));
+    assert!(
+        crate::store::BEFORE_RULE_CHANGE.with(|c| c.borrow().is_none()),
+        "the save landed between the read and the write"
+    );
     let now = by_id(&v, &id).unwrap();
     assert_eq!(now["name"], "Cubes", "the change made meanwhile stays");
     assert_eq!(now["enabled"], false);
@@ -915,4 +929,100 @@ fn an_update_that_finds_the_copy_already_doing_the_same_says_so() {
     assert_eq!(now["actions"], before["actions"]);
     assert_eq!(now["enabled"], before["enabled"]);
     assert!(now.get("history").is_none(), "nothing it does changed");
+}
+
+#[test]
+fn keeping_a_copy_never_deletes_the_only_copy_of_another_block() {
+    use crate::server_rules::linked::listed as parts;
+    use crate::server_rules::to_local::tests::{sieve, TWO_BLOCKS};
+    let _lang = english();
+    let v = rules_layout_view();
+    // The second block changed and 0.6.49 copied it again beside its copy;
+    // then the whole script changed.
+    let was = parts(&[sieve(TWO_BLOCKS)]);
+    let second = TWO_BLOCKS.replace("boss@x.test", "chief@x.test");
+    let mid = parts(&[sieve(&second)]);
+    let script = sieve(
+        &second
+            .replace("invoice", "bill")
+            .replace("chief@x.test", "head@x.test"),
+    );
+    let server = was[0].0.clone();
+    let first = copy_of(&v, "A", &server, &was[0].1[0], false);
+    let _old = copy_of(&v, "B", &server, &was[0].1[1], false);
+    let new = copy_of(&v, "B (updated)", &server, &mid[0].1[1], true);
+    assert_eq!(v.store.rules("a").unwrap().len(), 6);
+    let mut result = json!({"rules": [script]});
+    crate::jobs::link_server_rules(&v.store, "a", &mut result, None).unwrap();
+    // The first block's only copy is not the other copy of the one made
+    // beside the second block's, though they share the script's ID.
+    let source = |id: &str| by_id(&v, id).unwrap()["source"].clone();
+    assert_ne!(source(&first)["twin"], new.as_str());
+    assert_ne!(source(&new)["twin"], first.as_str());
+    let keep = |twin: &str| {
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-link", "action": "keep-copy", "id": new, "twin": twin}),
+        )
+        .map_err(|e| e.to_string())
+    };
+    assert!(keep(&first).is_err());
+    assert!(by_id(&v, &first).is_some());
+    // Even with the copy saying the first block's copy is its other copy,
+    // the job sees for itself that it is not, and deletes nothing.
+    let mut wrong = by_id(&v, &new).unwrap();
+    wrong["source"]["drift"] = json!("duplicate");
+    wrong["source"]["twin"] = json!(first);
+    v.store.save_item("a", "Rules", wrong).unwrap();
+    assert_eq!(
+        keep(&first).unwrap_err(),
+        "The other copy is no longer the one shown. Check the rules and choose again."
+    );
+    assert_eq!(v.store.rules("a").unwrap().len(), 6);
+    assert!(by_id(&v, &first).is_some());
+}
+
+#[test]
+fn an_update_maps_gmail_labels_as_the_server_just_listed_them() {
+    let _lang = english();
+    let v = rules_layout_view();
+    v.store
+        .save_config(
+            "g",
+            &json!({"id": "g", "email": "sam@gmail.com", "provider": "gmail",
+                "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]}),
+        )
+        .unwrap();
+    let id = v
+        .store
+        .save_item(
+            "g",
+            "Rules",
+            json!({
+                "name": "News", "enabled": true, "mode": "all", "stop": false,
+                "conditions": [{"field": "from", "op": "contains", "value": "news@shop.example"}],
+                "exceptions": [], "actions": [{"type": "mark read"}],
+                "source": {"account": "g", "serverId": "f1", "fingerprint": "as it was"},
+            }),
+        )
+        .unwrap();
+    // The filter adds a label now. The request names no labels: the list
+    // the server gives says what the label is called.
+    let filter = json!({"id": "f1", "criteria": {"from": "news@shop.example"},
+        "action": {"addLabelIds": ["Label_9"]}});
+    let result = crate::jobs::execute(
+        &v.store,
+        "g",
+        json!({
+            "op": "update-rule-copy", "id": id, "name": "News", "all": [filter],
+            "capabilities": {"labels": {"Label_9": "Projects"}},
+        }),
+    );
+    let now = v.store.record("g", "Rules", &id).unwrap();
+    assert_eq!(
+        now["actions"],
+        json!([{"type": "categorize", "value": "Projects"}]),
+        "{result:?}"
+    );
 }
