@@ -627,11 +627,17 @@ pub(crate) fn url(href: &str) -> Option<String> {
     for c in href.chars() {
         match c {
             ' ' => out.push_str("%20"),
+            '"' => out.push_str("%22"),
             '(' => out.push_str("%28"),
             ')' => out.push_str("%29"),
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
+            '^' => out.push_str("%5E"),
+            '`' => out.push_str("%60"),
+            '{' => out.push_str("%7B"),
+            '|' => out.push_str("%7C"),
+            '}' => out.push_str("%7D"),
             // Marks that change the order text is shown in have no place
             // in an address: they would show or read out another one.
             c if c.is_control() || crate::bidi::is_bidi_control(c) => {}

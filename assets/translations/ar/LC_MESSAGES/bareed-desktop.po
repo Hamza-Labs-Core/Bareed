@@ -2611,6 +2611,15 @@ msgstr "قد يشغّل {} برنامجًا على هذا الكمبيوتر، �
 msgid "Bareed opens only documents, pictures and media, so it won't open {}. Use Save if you trust the sender."
 msgstr "يفتح بريد المستندات والصور والوسائط فقط، لذلك لن يفتح {}. استخدم حفظ إذا كنت تثق بالمرسل."
 
+msgid "Bareed won't save {}. A file of this kind can send your Windows sign-in to a stranger as soon as you open its folder."
+msgstr "لن يحفظ بريد {}. يمكن لملف من هذا النوع أن يرسل بيانات تسجيل دخولك إلى Windows إلى شخص غريب بمجرد فتح المجلد الذي يحتويه."
+
+msgid "This drive can't mark files as downloaded from the internet, so take care when you open it."
+msgstr "لا يستطيع محرك الأقراص هذا وضع علامة على الملفات بأنها منزّلة من الإنترنت، لذا توخَّ الحذر عند فتح الملف."
+
+msgid "Bareed didn't open this link. It opens only safe web and email addresses."
+msgstr "لم يفتح بريد هذا الرابط. لا يفتح إلا عناوين الويب والبريد الإلكتروني الآمنة."
+
 msgid "No app on this computer opens this kind of file. Use Save instead."
 msgstr "لا يوجد تطبيق على هذا الكمبيوتر يفتح هذا النوع من الملفات. استخدم حفظ بدلًا من ذلك."
 
