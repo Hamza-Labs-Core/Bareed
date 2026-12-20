@@ -368,10 +368,24 @@ fn a_removed_accounts_copy_is_taken_off_the_clipboard_and_no_other() {
 fn a_print_that_is_stuck_keeps_the_next_one_out() {
     // A print thread that has not ended, as one stuck in an engine has not.
     let stuck = viewers::PrintRun::begin();
-    assert!(!may_print());
+    assert!(may_print().is_none());
     // Turned away without taking the place.
     assert!(!PRINTING.load(Ordering::SeqCst));
     drop(stuck);
+    // The place is given back when the print is over, however it ends:
+    // also when the thread that holds it panics.
+    PRINTING.store(true, Ordering::SeqCst);
+    let place = PrintPlace;
+    let ended = std::thread::spawn(move || {
+        let _held = place;
+        panic!("a print that went wrong");
+    })
+    .join();
+    assert!(ended.is_err());
+    assert!(!PRINTING.load(Ordering::SeqCst));
+    // Nothing but that guard gives it back.
+    let source = include_str!("../viewer_pane.rs");
+    assert_eq!(source.matches("PRINTING.store(false").count(), 1);
 }
 
 #[test]

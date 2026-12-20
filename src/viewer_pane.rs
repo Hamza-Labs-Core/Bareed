@@ -1277,22 +1277,32 @@ fn copy_file(
 /// Takes the one place there is for printing. False while a file is being
 /// printed, and while an earlier print that was given up on is still
 /// stuck drawing: prints never pile up.
-fn may_print() -> bool {
-    !viewers::printing() && !PRINTING.swap(true, Ordering::SeqCst)
+fn may_print() -> Option<PrintPlace> {
+    (!viewers::printing() && !PRINTING.swap(true, Ordering::SeqCst)).then_some(PrintPlace)
+}
+
+/// The one place there is for printing, given back when this is dropped:
+/// when the print is over, however it ends.
+struct PrintPlace;
+
+impl Drop for PrintPlace {
+    fn drop(&mut self) {
+        PRINTING.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn quick_print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if !may_print() {
+    let Some(place) = may_print() else {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
-    }
+    };
     status(i18n::tr("Preparing the file to print…"));
     std::thread::spawn(move || {
         let message = match quick_print_file(&store, &source) {
             Ok(message) | Err(message) => message,
         };
-        PRINTING.store(false, Ordering::SeqCst);
+        drop(place);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });
 }
@@ -1365,16 +1375,16 @@ fn print_to(
 /// messages. Nothing in the file runs on the way.
 pub(crate) fn print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if !may_print() {
+    let Some(place) = may_print() else {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
-    }
+    };
     status(i18n::tr("Preparing the file to print…"));
     std::thread::spawn(move || {
         let message = match print_file(&store, &source) {
             Ok(message) | Err(message) => message,
         };
-        PRINTING.store(false, Ordering::SeqCst);
+        drop(place);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });
 }

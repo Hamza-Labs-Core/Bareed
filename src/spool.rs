@@ -566,8 +566,18 @@ mod sys {
     /// The longest a whole job may take, and the longest the print service
     /// may take to say yes or no once it has every page. Past either it is
     /// stopped: a print service that hangs cannot hold Bareed.
-    const JOB_TIMEOUT: Duration = Duration::from_secs(600);
     const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Longer than the longest quick print: the time allowed to draw the
+    /// pages, to open the file and draw one last page, and for the print
+    /// service to answer, and a minute more. A slow file that runs out of
+    /// drawing time still sends the pages it has.
+    const JOB_TIMEOUT: Duration = Duration::from_secs(
+        crate::viewers::QUICK_PRINT_TIMEOUT.as_secs()
+            + crate::viewers::OPEN_TIMEOUT.as_secs()
+            + crate::viewers::DRAW_TIMEOUT.as_secs()
+            + EXIT_TIMEOUT.as_secs()
+            + 60,
+    );
 
     /// The print service, running, with the PDF going down its standard
     /// input a page at a time: no file is written, no shell reads the
@@ -636,12 +646,13 @@ mod sys {
             }
             // The input closes when what `finish` gives back is dropped.
             let whole = pdf.finish().is_ok();
-            self.settle()?;
-            if whole {
-                Ok(())
-            } else {
-                Err(Fault::Failed)
+            if !whole {
+                // The end of the PDF did not go through: the print service
+                // is stopped before it can queue a broken document.
+                self.abort();
+                return Err(Fault::Failed);
             }
+            self.settle()
         }
 
         /// Closes the print service's input and waits, not for ever, for
@@ -1125,6 +1136,18 @@ mod tests {
         let module = source[..at].rfind("\nmod sys {").unwrap();
         // It is stopped if it hangs, and when the job is called off.
         assert!(source[module..].contains("child.kill()") && source[module..].contains("EXIT_TIMEOUT"));
+        // The clock on a whole job runs past the longest quick print, so a
+        // slow file still sends the pages it has.
+        let clock = source[module..].find("const JOB_TIMEOUT").unwrap();
+        let clock = &source[module + clock..];
+        let clock = &clock[..clock.find(");").unwrap()];
+        for part in ["QUICK_PRINT_TIMEOUT", "OPEN_TIMEOUT", "DRAW_TIMEOUT", "EXIT_TIMEOUT", "+ 60"] {
+            assert!(clock.contains(part), "{part}");
+        }
+        // A PDF whose end was not written is never left with the print service.
+        let end = source[module..].find("let whole = pdf.finish().is_ok();").unwrap();
+        let end = &source[module + end..];
+        assert!(end.find("self.abort();").unwrap() < end.find("self.settle()").unwrap());
         let guard = source[..module].lines().last().unwrap();
         assert_eq!(guard, r#"#[cfg(all(unix, not(target_os = "macos"), not(test)))]"#);
         // The Mac's own printing calls and its own print panel.
