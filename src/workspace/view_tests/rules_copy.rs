@@ -438,3 +438,38 @@ fn a_rule_copied_alone_passes_over_the_mail_of_an_earlier_rule_that_stops() {
         json!([{"field": "sender", "op": "contains", "value": "CaseReply@fedex.com"}])
     );
 }
+
+#[test]
+fn the_request_names_the_rules_the_question_counted_to_turn_off() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    v.ui.set_form_check(true);
+    let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+    assert_eq!(request["turnOff"], true);
+    // Not the FedEx rule, which stops the others, nor the one copied in part.
+    assert_eq!(
+        request["turnOffIds"],
+        json!(["r1", "r2", "r3", "r5", "r6", "r8"])
+    );
+}
+
+#[test]
+fn an_earlier_copy_that_is_still_on_is_told() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let report = json!({"copied": 0, "partial": 1, "already": 0, "skipped": [], "failed": [],
+        "outdated": [{"label": "Messages from Motorola"}], "turnedOff": 0, "stillOn": []});
+    v.w.finish_rule_copy("a", Ok(json!({"import": report})), &v.ui);
+    assert_eq!(
+        v.ui.get_status(),
+        "Copied 1 rule to Bareed rules. 1 needs a look. 1 earlier copy is still on."
+    );
+    let details = v.ui.get_status_details().to_string();
+    assert!(details.contains("Messages from Motorola"), "{details}");
+    assert!(
+        details.contains("This earlier copy is still on, and the server rule has changed since."),
+        "{details}"
+    );
+}

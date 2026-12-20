@@ -271,9 +271,23 @@ pub fn map(rule: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         vec![graph(rule, name, cx)]
     }
 }
-/// A Microsoft rule that is on and stops the rules after it.
+/// What a rule that is on stops the rules after it for: `Some(found)` for
+/// the mail any of `found` matches, `Some(None)` for mail Bareed rules
+/// can't name. None for a rule that stops nothing. A Microsoft rule says
+/// "stop processing more rules"; a Proton filter is run as an included
+/// script, where `stop` ends all filtering.
+fn stopper(r: &Value, copies: &[Copy]) -> Option<Option<Vec<Value>>> {
+    if !enabled(r) {
+        return None;
+    }
+    if is_set(&r["actions"]["stopProcessingRules"]) {
+        return Some(copies.first().and_then(|c| c.only_when.clone()));
+    }
+    proton_stop(r)
+}
+/// A rule that is on and stops the rules after it.
 fn stops(r: &Value) -> bool {
-    enabled(r) && is_set(&r["actions"]["stopProcessingRules"])
+    enabled(r) && (is_set(&r["actions"]["stopProcessingRules"]) || proton_stop(r).is_some())
 }
 /// The Bareed rules each of `rules` would be copied as, in the order given.
 /// `all` is every rule of the account in the order the server runs them
@@ -285,9 +299,17 @@ fn stops(r: &Value) -> bool {
 /// The stopping rules before a rule are part of what its copy is: a change
 /// to them makes it another copy.
 pub fn plan(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Vec<Vec<Copy>> {
+    plan_all(rules, names, all, cx).0
+}
+/// With the copies of each rule, the copies (server rule and fingerprint)
+/// of the stopping rules the server runs before it.
+type Planned = (Vec<Vec<Copy>>, Vec<Vec<(String, String)>>);
+fn plan_all(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Planned {
     let all = if all.is_empty() { rules } else { all };
     let mut out: Vec<Option<Vec<Copy>>> = rules.iter().map(|_| None).collect();
+    let mut before: Vec<Vec<(String, String)>> = rules.iter().map(|_| vec![]).collect();
     let mut earlier: Vec<Option<Vec<Value>>> = vec![];
+    let mut stoppers: Vec<(String, String)> = vec![];
     let mut context = String::new();
     for r in all {
         let id = rule_id(r);
@@ -303,23 +325,29 @@ pub fn plan(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> V
             }
             c.after(&context);
         }
-        if stops(r) {
-            earlier.push(copies.first().and_then(|c| c.only_when.clone()));
+        if let Some(k) = at {
+            before[k] = stoppers.clone();
+        }
+        if let Some(when) = stopper(r, &copies) {
+            earlier.push(when);
             for c in &copies {
                 context.push_str(&c.fingerprint);
                 context.push('\n');
+                stoppers.push((c.server_id.clone(), c.fingerprint.clone()));
             }
         }
         if let Some(k) = at {
             out[k] = Some(copies);
         }
     }
-    out.into_iter()
+    let copies = out
+        .into_iter()
         .enumerate()
         .map(|(k, copies)| {
             copies.unwrap_or_else(|| map(&rules[k], names.get(k).map_or("", String::as_str), cx))
         })
-        .collect()
+        .collect();
+    (copies, before)
 }
 /// The rules picked when the question was asked (`rules`, with `names`), as
 /// the server lists them `now`: in the order it runs them, each as it is
@@ -389,11 +417,61 @@ pub fn toggle_problem(reply: &Value) -> Option<String> {
     }
     None
 }
+/// Of the rules that may be turned off (`whole`), those the question
+/// counted (`ids`): the server's rules were read again since, and nothing
+/// the reader was not asked about is turned off.
+pub fn counted(rules: &[Value], all: &[Value], whole: &[usize], ids: &[String]) -> Vec<usize> {
+    let asked: Vec<usize> = whole
+        .iter()
+        .copied()
+        .filter(|&k| ids.iter().any(|id| id.as_str() == rule_id(&rules[k])))
+        .collect();
+    turn_off_set(rules, all, &asked)
+}
+/// Turns off the rules in `whole` (by their place in `rules`, which is the
+/// order the server runs them) with `toggle`, the last first: a rule that
+/// stops the rules after it is only turned off once they all are, and is
+/// left on when one of them couldn't be. Answers how many were turned off,
+/// and why each of the others is still on.
+pub fn turn_off(
+    rules: &[Value],
+    whole: &[usize],
+    toggle: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> (usize, Vec<(usize, String)>) {
+    let mut order = whole.to_vec();
+    order.sort_unstable();
+    let mut off = 0;
+    let mut still = vec![];
+    let mut failed = false;
+    for &k in order.iter().rev() {
+        if failed && stops(&rules[k]) {
+            still.push((
+                k,
+                crate::i18n::tr("It stays on because a later rule couldn't be turned off.")
+                    .to_string(),
+            ));
+            continue;
+        }
+        match toggle(k) {
+            Ok(()) => off += 1,
+            Err(e) => {
+                failed = true;
+                still.push((k, e));
+            }
+        }
+    }
+    still.sort_by_key(|(k, _)| *k);
+    (off, still)
+}
 /// What copying `rules` did, and the rules (by their place in `rules`) that
 /// were copied whole and can be turned off on the server.
 pub struct Outcome {
     pub report: Value,
     pub whole: Vec<usize>,
+    /// The rules that were copied whole and are left on all the same: a
+    /// Bareed rule before the copy stops the rules after it, so the copy may
+    /// not get to run.
+    pub shadowed: Vec<usize>,
 }
 /// Copies `rules` in the order given (see `plan` for `all`): each copy not
 /// already among `existing` is handed to `save`, which stores it and
@@ -409,10 +487,16 @@ pub fn copy_all(
     let (mut copied, mut partial, mut already) = (0u64, 0u64, 0u64);
     let mut skipped = vec![];
     let mut failed = vec![];
+    let mut outdated: Vec<Value> = vec![];
     let mut whole = vec![];
-    let planned = plan(rules, names, all, cx);
+    let mut shadowed = vec![];
+    let (planned, before) = plan_all(rules, names, all, cx);
     for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
         let current = fingerprints(&copies);
+        let own = copies
+            .first()
+            .map(|c| c.server_id.clone())
+            .unwrap_or_default();
         let mut fits = !copies.is_empty();
         for mut c in copies {
             if c.fit == Fit::None {
@@ -432,7 +516,18 @@ pub fn copy_all(
             }
             if state == Known::Changed {
                 // The earlier copy is still there: this one waits, turned
-                // off, so the two never both run unseen.
+                // off, so the two never both run unseen. An earlier copy
+                // that is on still does what the rule did before.
+                for e in existing.iter() {
+                    let old = e["source"]["serverId"] == c.server_id.as_str()
+                        && !current
+                            .iter()
+                            .any(|f| e["source"]["fingerprint"] == f.as_str());
+                    let label = json!({"label": val(e, "/name")});
+                    if old && e["enabled"] == true && !outdated.contains(&label) {
+                        outdated.push(label);
+                    }
+                }
                 c.add_gap(gap("earlier", "", "", ""));
                 c.rule["name"] = json!(crate::i18n::tr1("{} (updated)", &c.name));
             }
@@ -456,16 +551,36 @@ pub fn copy_all(
                 }
             }
         }
-        if fits && enabled(r) && r["isReadOnly"] != true && r["hasError"] != true {
+        if !(fits && enabled(r) && r["isReadOnly"] != true && r["hasError"] != true) {
+            continue;
+        }
+        // The copies come after the Bareed rules already there. One of
+        // those that is on and stops the rules after it keeps its mail
+        // from the copy, unless it is the copy of a rule that does the same
+        // to this one on the server.
+        let shadow = existing.iter().any(|e| {
+            e["enabled"] == true
+                && e["stop"] == true
+                && e["source"]["serverId"] != own.as_str()
+                && !before[k].iter().any(|(id, print)| {
+                    e["source"]["serverId"] == id.as_str()
+                        && e["source"]["fingerprint"] == print.as_str()
+                })
+        });
+        if shadow {
+            shadowed.push(k);
+        } else {
             whole.push(k);
         }
     }
     Outcome {
-        report: json!({"copied": copied, "partial": partial, "already": already, "skipped": skipped, "failed": failed}),
+        report: json!({"copied": copied, "partial": partial, "already": already, "skipped": skipped, "failed": failed, "outdated": outdated}),
         whole: turn_off_set(rules, all, &whole),
+        shadowed,
     }
 }
-fn rule_id(r: &Value) -> &str {
+/// A server rule's ID.
+pub fn rule_id(r: &Value) -> &str {
     r["id"]
         .as_str()
         .or_else(|| r["ID"].as_str())
@@ -709,6 +824,15 @@ fn graph_conditions(key: &str, v: &Value) -> Vec<Value> {
         _ => vec![],
     }
 }
+/// A value with spaces around it: Bareed rules look for it without them,
+/// which would match more mail than the server does.
+fn padded(v: &Value) -> bool {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|s| !s.trim().is_empty() && s.trim().len() != s.len())
+}
 fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
     let mut d = Draft::default();
     for (k, v) in r["conditions"].as_object().into_iter().flatten() {
@@ -716,7 +840,7 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
             continue;
         }
         let found = graph_conditions(k, v);
-        if found.is_empty() {
+        if found.is_empty() || padded(v) {
             d.lossy = true;
             d.gaps.push(gap("unavailable", k, "", &shown(v)));
         } else {
@@ -731,7 +855,7 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
         // does. Not for a category: one an earlier rule gave is not on the
         // message the rules are run on.
         let found = graph_conditions(k, v);
-        if found.is_empty() || k == "categories" {
+        if found.is_empty() || padded(v) || k == "categories" {
             d.lossy = true;
             d.gaps.push(gap("unavailable", k, "", &shown(v)));
         } else {
@@ -1429,6 +1553,59 @@ fn spam_guard(ast: &Script, n: &Node) -> bool {
 fn dollar_helper(ast: &Script, n: &Node) -> bool {
     let args = ast.args(n);
     n.key == "set" && args.len() == 2 && args[1] == "$" && args[0].starts_with("bareed_dollar")
+}
+/// `stop` anywhere in it.
+fn has_stop(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    n.key == "stop" || n.children.iter().any(|&child| has_stop(ast, child))
+}
+/// What a Proton filter stops the filters after it for (see `stopper`).
+/// Each filter is its own script, run as an included one: `return` ends
+/// the filter, and `stop` ends filtering.
+fn proton_stop(r: &Value) -> Option<Option<Vec<Value>>> {
+    let source = r["Sieve"].as_str()?;
+    let Ok(ast) = Script::parse(source) else {
+        // It can't be read: it may stop them for any mail.
+        return Some(None);
+    };
+    let vars = ast
+        .required()
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("variables"));
+    let mut found = vec![];
+    let (mut any, mut sure) = (false, true);
+    for &root in &ast.roots {
+        let n = &ast.nodes[root];
+        match n.key.as_str() {
+            // For every message that gets this far.
+            "stop" => {
+                any = true;
+                sure = false;
+                break;
+            }
+            "return" => break,
+            _ if has_stop(&ast, root) => {
+                any = true;
+                // Only a plain `if` that stops by itself stops for all the
+                // mail its test matches, and no other.
+                let direct = n.key == "if"
+                    && n.children
+                        .iter()
+                        .skip(1)
+                        .any(|&c| ast.nodes[c].key == "stop");
+                match direct
+                    .then(|| n.children.first().copied())
+                    .flatten()
+                    .and_then(|test| branch_exceptions(&ast, test, vars))
+                {
+                    Some(when) => found.extend(when),
+                    None => sure = false,
+                }
+            }
+            _ => {}
+        }
+    }
+    any.then(|| sure.then_some(found))
 }
 fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
     let id = rule_id(r);

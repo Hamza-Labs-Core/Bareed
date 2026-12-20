@@ -1000,6 +1000,8 @@ fn a_copy_made_before_a_rule_began_to_stop_the_others_is_not_the_same_copy() {
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2]["name"], "B (updated)");
     assert_eq!(stored[2]["enabled"], false);
+    // The copy made before is still on and holds nothing back: it is told.
+    assert_eq!(second.report["outdated"], json!([{"label": "B"}]));
     assert_eq!(
         stored[2]["exceptions"],
         json!([{"field": "subject", "op": "contains", "value": "boss"}])
@@ -1239,4 +1241,201 @@ fn protons_spam_guard_is_told_since_bareed_rules_run_on_spam() {
             "{next}"
         );
     }
+}
+
+// What a third review found.
+
+#[test]
+fn rules_are_turned_off_the_last_first_and_a_stopping_rule_only_after_them() {
+    let _lang = ScopedLang::new(Lang::En);
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let c = stopping(
+        "g-c",
+        json!({"subjectContains": ["x"]}),
+        json!({"markAsRead": true}),
+    );
+    let rules = [a, c.clone(), c];
+    // The later rule can't be turned off: the stopping rule is not asked,
+    // or the later one would start running on its mail.
+    let mut asked = vec![];
+    let (off, still) = turn_off(&rules, &[0, 1], &mut |k: usize| -> Result<(), String> {
+        asked.push(k);
+        Err("Busy".to_owned())
+    });
+    assert_eq!(asked, [1]);
+    assert_eq!(off, 0);
+    assert_eq!(still.len(), 2);
+    assert_eq!(
+        still[0],
+        (
+            0,
+            "It stays on because a later rule couldn't be turned off.".to_owned()
+        )
+    );
+    assert_eq!(still[1], (1, "Busy".to_owned()));
+    // A rule that stops nothing is turned off whatever became of the others.
+    let mut asked = vec![];
+    let (off, still) = turn_off(&rules, &[1, 2], &mut |k: usize| -> Result<(), String> {
+        asked.push(k);
+        if k == 2 {
+            Err("Busy".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(asked, [2, 1]);
+    assert_eq!(off, 1);
+    assert_eq!(still, [(2, "Busy".to_owned())]);
+    // All goes well: the last first.
+    let mut asked = vec![];
+    let (off, still) = turn_off(&rules, &[0, 1, 2], &mut |k: usize| -> Result<(), String> {
+        asked.push(k);
+        Ok(())
+    });
+    assert_eq!(asked, [2, 1, 0]);
+    assert_eq!(off, 3);
+    assert!(still.is_empty());
+}
+
+fn proton(id: &str, script: &str) -> Value {
+    json!({"ID": id, "Name": id, "Status": 1, "Sieve": script})
+}
+
+#[test]
+fn a_proton_filter_that_stops_keeps_its_mail_from_the_filters_after_it() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let a = proton(
+        "p-a",
+        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
+    );
+    let b = proton(
+        "p-b",
+        "require \"fileinto\";\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    );
+    let mut stored = vec![];
+    let outcome = copy_into(&[a.clone(), b.clone()], &names, &mut stored);
+    assert_eq!(outcome.report["copied"], 2, "{:?}", outcome.report);
+    assert_eq!(
+        stored[1]["exceptions"],
+        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+    );
+    // B's copy alone leaves the boss's invoices be, as B does on the server.
+    assert!(
+        crate::rules::actions(&stored[1..], &mail("Boss", "boss@x.test", "invoice")).is_empty()
+    );
+    assert_eq!(
+        crate::rules::actions(&stored[1..], &mail("Shop", "shop@x.test", "invoice")),
+        [json!({"type": "move", "value": "trash-id"})]
+    );
+    // Both go off together, and A never without B.
+    assert_eq!(outcome.whole, [0, 1]);
+    assert!(turn_off_set(&[a.clone()], &[a.clone(), b.clone()], &[0]).is_empty());
+    // A filter that stops for every message it gets: B can't tell that mail.
+    let top = proton(
+        "p-a",
+        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n}\nstop;\n",
+    );
+    let copies = plan(&[top, b], &names, &[], &cx);
+    assert_eq!(copies[1][0].fit, Fit::Partial);
+    assert_eq!(copies[1][0].rule["enabled"], false);
+    assert_eq!(
+        told(&copies[1][0]),
+        ["An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is"]
+    );
+}
+
+#[test]
+fn a_server_rule_stays_on_when_a_bareed_rule_before_its_copy_stops_the_others() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let a = stopping(
+        "g-a",
+        json!({"senderContains": ["shop"]}),
+        json!({"delete": true}),
+    );
+    let s = stopping(
+        "g-s",
+        json!({"subjectContains": ["sale"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    // On the server A runs before S. S is copied first, so its copy comes
+    // before A's among the Bareed rules and keeps mail from it.
+    let all = [a.clone(), s.clone()];
+    let mut stored = vec![];
+    let mut next = 0;
+    let mut save = |_: &Value| -> crate::Result<String> {
+        next += 1;
+        Ok(format!("id{next:03}"))
+    };
+    let first = copy_all(&[s], &["S".to_owned()], &all, &cx, &mut stored, &mut save);
+    assert_eq!(first.whole, [0]);
+    let second = copy_all(
+        &[a.clone()],
+        &["A".to_owned()],
+        &all,
+        &cx,
+        &mut stored,
+        &mut save,
+    );
+    assert_eq!(second.report["copied"], 1);
+    assert!(second.whole.is_empty(), "{:?}", second.whole);
+    assert_eq!(second.shadowed, [0]);
+    // The same for a rule of the reader's own that stops the others.
+    let mut stored = vec![json!({"id": "id000", "name": "Mine", "enabled": true, "stop": true})];
+    let third = copy_into(&[a.clone()], &["A".to_owned()], &mut stored);
+    assert!(third.whole.is_empty());
+    assert_eq!(third.shadowed, [0]);
+    // One that is off stops nothing.
+    let mut stored = vec![json!({"id": "id000", "name": "Mine", "enabled": false, "stop": true})];
+    assert_eq!(copy_into(&[a], &["A".to_owned()], &mut stored).whole, [0]);
+}
+
+#[test]
+fn a_microsoft_value_with_spaces_around_it_is_left_out() {
+    // "re " is not "re": without the space it finds "recipe" too.
+    let c = one(graph(
+        json!({"subjectContains": ["re "], "bodyContains": ["x"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "body", "op": "contains", "value": "x"}])
+    );
+    let c = one(graph(
+        json!({"subjectContains": ["re "]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::None);
+}
+
+#[test]
+fn only_the_rules_the_question_counted_are_turned_off() {
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let c = stopping(
+        "g-c",
+        json!({"subjectContains": ["x"]}),
+        json!({"markAsRead": true}),
+    );
+    let rules = [a, c];
+    let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() };
+    assert_eq!(counted(&rules, &[], &[0, 1], &ids(&["g-a", "g-c"])), [0, 1]);
+    // A rule that could be turned off now but was not counted then stays on.
+    assert_eq!(counted(&rules, &[], &[0, 1], &ids(&["g-c"])), [1]);
+    // And with it the rule that stops it.
+    assert!(counted(&rules, &[], &[0, 1], &ids(&["g-a"])).is_empty());
+    assert!(counted(&rules, &[], &[0, 1], &[]).is_empty());
 }

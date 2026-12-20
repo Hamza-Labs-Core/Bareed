@@ -3943,27 +3943,49 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut result = json!({});
             let mut turned_off = 0;
             let mut still_on = vec![];
-            if req["turnOff"] == true && !outcome.whole.is_empty() {
+            let label = |k: usize| names.get(k).cloned().unwrap_or_default();
+            // Only rules the question counted are turned off: the server's
+            // rules were read again since it was asked.
+            let asked: Vec<String> = req["turnOffIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect();
+            let whole = if req["turnOff"] == true {
+                to_local::counted(&rules, now, &outcome.whole, &asked)
+            } else {
+                vec![]
+            };
+            if req["turnOff"] == true {
+                for &k in &outcome.shadowed {
+                    if asked.iter().any(|id| id.as_str() == to_local::rule_id(&rules[k])) {
+                        still_on.push(json!({"label": label(k), "problem": crate::i18n::tr("A Bareed rule before its copy stops the rules after it, so the server rule stays on.")}));
+                    }
+                }
+            }
+            if !whole.is_empty() {
                 // What the server can do is what it said just now, not what
                 // the question took it to be: where a rule can't be turned
                 // off alone, none is.
-                let problem = (!to_local::can_turn_off(&fresh["capabilities"]))
-                    .then(|| crate::i18n::tr("This server can't turn off one rule and leave the others on.").to_string());
-                for &k in &outcome.whole {
-                    let label = names.get(k).cloned().unwrap_or_default();
-                    if let Some(problem) = &problem {
-                        still_on.push(json!({"label": label, "problem": problem}));
-                        continue;
-                    }
-                    let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
+                if to_local::can_turn_off(&fresh["capabilities"]) {
                     // A reply that the change was not made, or that the
                     // server didn't say, is not a rule turned off.
-                    let said = call(s, &config, json!({"op":"server-rules","change":change}))
-                        .map_err(|e| e.to_string())
-                        .and_then(|v| to_local::toggle_problem(&v).map_or(Ok(()), Err));
-                    match said {
-                        Ok(()) => turned_off += 1,
-                        Err(problem) => still_on.push(json!({"label": label, "problem": problem})),
+                    let mut toggle = |k: usize| -> std::result::Result<(), String> {
+                        let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
+                        call(s, &config, json!({"op":"server-rules","change":change}))
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| to_local::toggle_problem(&v).map_or(Ok(()), Err))
+                    };
+                    let (off, still) = to_local::turn_off(&rules, &whole, &mut toggle);
+                    turned_off = off;
+                    for (k, problem) in still {
+                        still_on.push(json!({"label": label(k), "problem": problem}));
+                    }
+                } else {
+                    let problem = crate::i18n::tr("This server can't turn off one rule and leave the others on.");
+                    for &k in &whole {
+                        still_on.push(json!({"label": label(k), "problem": problem}));
                     }
                 }
                 result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))

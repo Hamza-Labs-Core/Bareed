@@ -20,6 +20,8 @@ pub(super) struct PendingCopy {
     names: Vec<String>,
     /// Every rule of the account, when only some are copied.
     all: Vec<Value>,
+    /// The server rules the question counted as ones to turn off.
+    turn_off: Vec<String>,
 }
 
 /// A part a copy left out, as it is told.
@@ -240,15 +242,19 @@ impl Workspace {
             .unwrap_or_default();
         // Gmail filters can't be turned off, and a server that runs one
         // script has it turned off on its own.
-        let whole = if to_local::can_turn_off(&caps) {
+        let turn_off: Vec<String> = if to_local::can_turn_off(&caps) {
             let ok: Vec<usize> = (0..rules.len())
                 .filter(|&k| to_local::turn_off_ok(&rules[k], &copies[k], &existing))
                 .collect();
             // A rule that stops the others stays on unless they all go off.
-            to_local::turn_off_set(&rules, &others, &ok).len()
+            to_local::turn_off_set(&rules, &others, &ok)
+                .into_iter()
+                .map(|k| to_local::rule_id(&rules[k]).to_owned())
+                .collect()
         } else {
-            0
+            vec![]
         };
+        let whole = turn_off.len();
         let digits = server::group_digits;
         let mut message: Vec<String> = vec![];
         if full > 0 {
@@ -312,6 +318,7 @@ impl Workspace {
             rules,
             names,
             all: others,
+            turn_off,
         });
         Ok(None)
     }
@@ -340,6 +347,7 @@ impl Workspace {
             "all": pending.all,
             "labels": labels,
             "turnOff": turn_off,
+            "turnOffIds": pending.turn_off,
         })))
     }
     fn not_copied_line(&self, name: &str, gaps: &[Value]) -> String {
@@ -378,6 +386,7 @@ impl Workspace {
             number("turnedOff"),
         );
         let (skipped, failed, still_on) = (list("skipped"), list("failed"), list("stillOn"));
+        let outdated = list("outdated");
         let copied = full + partial;
         let not_copied = skipped.len() + failed.len();
         let digits = server::group_digits;
@@ -442,6 +451,25 @@ impl Workspace {
                 "{}: {}",
                 crate::bidi::safe_identity(&val(f, "/label")),
                 val(f, "/problem")
+            ));
+        }
+        // An earlier copy of a rule that changed still does what the rule
+        // did before, and the new copy waits turned off.
+        if !outdated.is_empty() {
+            said.push(crate::i18n::tr_n_fmt(
+                "{0} earlier copy is still on.",
+                "{0} earlier copies are still on.",
+                outdated.len() as i64,
+                &[&digits(outdated.len())],
+            ));
+        }
+        for f in &outdated {
+            details.push(format!(
+                "{}: {}",
+                crate::bidi::safe_identity(&val(f, "/label")),
+                crate::i18n::tr(
+                    "This earlier copy is still on, and the server rule has changed since."
+                )
             ));
         }
         for f in &still_on {
