@@ -862,6 +862,45 @@ fn only_so_many_files_are_open_at_once() {
 }
 
 #[test]
+fn a_file_closed_while_it_waits_for_a_place_is_never_opened() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_secs(20))));
+    let (first, heard_first) = gated(gate, quick(), |f| f);
+    opened(&heard_first);
+    // A second file waits for the one place there is, and is closed while it waits.
+    let asked = Arc::new(AtomicBool::new(false));
+    let saw = asked.clone();
+    let opener: Opener = Box::new(move |_, _, _| {
+        saw.store(true, Ordering::SeqCst);
+        Err(Refusal::Unreadable)
+    });
+    let second = Session::start_in(Some(gate), opener, quick(), Kind::Pdf, "b.pdf".into(), b"%PDF-".to_vec(), |_| {});
+    std::thread::sleep(Duration::from_millis(100));
+    drop(second);
+    // The place comes free: the closed file takes nothing and its engine is never asked.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    settles(gate, 0);
+    assert!(!asked.load(Ordering::SeqCst), "a closed file was opened");
+    // And the place is there for the next file.
+    let (third, heard_third) = gated(gate, quick(), |f| f);
+    opened(&heard_third);
+    drop(third);
+    settles(gate, 0);
+}
+
+#[test]
+fn a_print_is_counted_until_its_thread_ends() {
+    // Other tests print too: only what this one holds is asserted.
+    let run = PrintRun::begin();
+    assert!(printing());
+    let second = PrintRun::begin();
+    drop(run);
+    assert!(printing());
+    drop(second);
+}
+
+#[test]
 fn a_file_that_is_refused_or_panics_gives_its_place_back() {
     let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_millis(50))));
     for _ in 0..3 {

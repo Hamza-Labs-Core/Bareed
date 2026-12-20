@@ -349,6 +349,32 @@ fn previews_close_with_their_account_and_with_bareed() {
 }
 
 #[test]
+fn a_removed_accounts_copy_is_taken_off_the_clipboard_and_no_other() {
+    let path = PathBuf::from("copies").join("report.pdf");
+    COPIED.with(|copied| *copied.borrow_mut() = Some(("a".to_owned(), path.clone())));
+    // Another account going away leaves it.
+    assert_eq!(copy_of("b"), None);
+    // Its own account going away: this is the file to take off, asked once.
+    assert_eq!(copy_of("a"), Some(path));
+    assert_eq!(copy_of("a"), None);
+    // The check that the clipboard still holds that file, and the clearing, are in close_account.
+    let source = include_str!("../viewer_pane.rs");
+    let start = source.find("pub(crate) fn close_account(").unwrap();
+    let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+    assert!(body.contains("copy_of(account)") && body.contains("files.contains(&path)") && body.contains("clipboard.clear()"));
+}
+
+#[test]
+fn a_print_that_is_stuck_keeps_the_next_one_out() {
+    // A print thread that has not ended, as one stuck in an engine has not.
+    let stuck = viewers::PrintRun::begin();
+    assert!(!may_print());
+    // Turned away without taking the place.
+    assert!(!PRINTING.load(Ordering::SeqCst));
+    drop(stuck);
+}
+
+#[test]
 fn a_preview_is_not_reached_from_inside_its_own_work() {
     put(PANE, "a", "m1");
     assert_eq!(with_surface(PANE, |_| with_surface(PANE, |_| 1)), Some(None));

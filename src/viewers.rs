@@ -658,6 +658,9 @@ impl Default for Deadlines {
 /// told to stop, and its thread ends when it does. No thread is killed.
 pub struct Session {
     tx: mpsc::Sender<Msg>,
+    /// Set when the reader closes the file, also while it is still waiting
+    /// for a place or being opened.
+    closed: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -696,6 +699,8 @@ impl Session {
         // Which file this is, once the engine thread has worked it out.
         let file = Arc::new(OnceLock::<[u8; 32]>::new());
         let named = file.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let shut = closed.clone();
         let spawned = std::thread::Builder::new().name("viewer-engine".into()).stack_size(8 << 20).spawn(move || {
             let _pass = match gate {
                 None => None,
@@ -704,6 +709,10 @@ impl Session {
                         let _ = engine_tx.send(Msg::Opened(Err(Refusal::Busy)));
                         return;
                     };
+                    // Closed while it waited: the place goes straight back.
+                    if shut.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let mut id = [0u8; 32];
                     id.copy_from_slice(&Sha256::digest(&bytes));
                     if gate.is_stuck(&id) {
@@ -715,6 +724,10 @@ impl Session {
                     Some(pass)
                 }
             };
+            // Closed before the engine was asked: nothing is opened.
+            if shut.load(Ordering::Relaxed) {
+                return;
+            }
             let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| opener(kind, &name, bytes)));
             let mut engine = match opened {
                 Ok(Ok(engine)) => engine,
@@ -771,7 +784,7 @@ impl Session {
         let _ = std::thread::Builder::new()
             .name("viewer-session".into())
             .spawn(move || conduct(rx, to_engine, deadlines, gate.map(|gate| (gate, file)), sink));
-        Session { tx }
+        Session { tx, closed }
     }
 
     /// Asks for a picture of `view`. Only the newest view asked for is
@@ -802,6 +815,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Close);
     }
 }
@@ -1022,6 +1036,33 @@ pub fn print_each(
     print_each_with(Box::new(engines::open), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
 }
 
+/// Print threads that have not ended. One that is stuck in an engine is
+/// still counted after its caller has given up on it.
+static PRINT_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True while a file is being drawn for the printer, also by a thread
+/// whose caller stopped waiting: a new print would only add to it.
+pub fn printing() -> bool {
+    PRINT_RUNS.load(Ordering::SeqCst) > 0
+}
+
+/// One print thread's time: counted from before it starts until it ends,
+/// however it ends.
+pub(crate) struct PrintRun;
+
+impl PrintRun {
+    pub(crate) fn begin() -> PrintRun {
+        PRINT_RUNS.fetch_add(1, Ordering::SeqCst);
+        PrintRun
+    }
+}
+
+impl Drop for PrintRun {
+    fn drop(&mut self) {
+        PRINT_RUNS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub fn print_each_with(
     opener: Opener,
     kind: Kind,
@@ -1035,6 +1076,7 @@ pub fn print_each_with(
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     let (tx, rx) = mpsc::channel();
+    let run = PrintRun::begin();
     std::thread::Builder::new()
         .name("viewer-print".into())
         .stack_size(8 << 20)
@@ -1044,6 +1086,8 @@ pub fn print_each_with(
                 paint_all(engine.as_mut(), &stop, limit, budget, &mut each)
             }))
             .unwrap_or(Err(Refusal::Unreadable));
+            // Over before the caller hears: its next print is not turned away.
+            drop(run);
             let _ = tx.send(done);
         })
         .map_err(|_| Refusal::Unreadable)?;

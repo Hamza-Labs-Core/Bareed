@@ -123,6 +123,9 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// Kept alive: on X11 a copied file is offered by whoever copied it.
     static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    /// The file Bareed last put on the clipboard: whose account it is from,
+    /// and where its copy lies.
+    static COPIED: RefCell<Option<(String, PathBuf)>> = const { RefCell::new(None) };
 }
 
 /// One file is printed at a time.
@@ -200,6 +203,28 @@ pub(crate) fn close_account(account: &str) {
     for id in ids_of(|source| source.account == account) {
         close(id);
     }
+    // A file of that account still on the clipboard goes with it, unless
+    // something else has been copied since.
+    if let Some(path) = copy_of(account) {
+        with_clipboard(|clipboard| {
+            if clipboard.get().file_list().is_ok_and(|files| files.contains(&path)) {
+                let _ = clipboard.clear();
+            }
+        });
+    }
+}
+
+/// The copy Bareed last put on the clipboard, if it was a file of this
+/// account. Asked once: it is forgotten here.
+fn copy_of(account: &str) -> Option<PathBuf> {
+    COPIED.with(|copied| {
+        let mut copied = copied.borrow_mut();
+        if copied.as_ref().is_some_and(|(owner, _)| owner == account) {
+            copied.take().map(|(_, path)| path)
+        } else {
+            None
+        }
+    })
 }
 
 fn ids_of(wanted: impl Fn(&Source) -> bool) -> Vec<u32> {
@@ -1152,9 +1177,11 @@ pub(crate) fn copy(source: Source) {
         let copied = copy_file(&source, |source| load(&store, source), |name, bytes| {
             crate::security::handoff::write_named(&store.root, &source.account, name, bytes).map_err(|e| e.to_string())
         });
+        let account = source.account.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let message = copied.and_then(|(name, path)| {
-                if with_clipboard(|clipboard| clipboard.set().file_list(&[path]).is_ok()) {
+                if with_clipboard(|clipboard| clipboard.set().file_list(&[&path]).is_ok()) {
+                    COPIED.with(|copied| *copied.borrow_mut() = Some((account, path)));
                     Ok(i18n::tr1("Copied {}. Paste it where you want it.", &crate::bidi::isolate_auto(&name)))
                 } else {
                     Err(i18n::tr("Couldn't copy the file.").to_owned())
@@ -1189,9 +1216,16 @@ fn copy_file(
 /// Quick print: the whole file goes straight to this computer's default
 /// printer, a page at a time, with no window on the way. The printer gets
 /// pictures Bareed drew: nothing in the file runs.
+/// Takes the one place there is for printing. False while a file is being
+/// printed, and while an earlier print that was given up on is still
+/// stuck drawing: prints never pile up.
+fn may_print() -> bool {
+    !viewers::printing() && !PRINTING.swap(true, Ordering::SeqCst)
+}
+
 pub(crate) fn quick_print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if PRINTING.swap(true, Ordering::SeqCst) {
+    if !may_print() {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
     }
@@ -1264,7 +1298,7 @@ fn print_to(
 /// file runs on the way.
 pub(crate) fn print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if PRINTING.swap(true, Ordering::SeqCst) {
+    if !may_print() {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
     }

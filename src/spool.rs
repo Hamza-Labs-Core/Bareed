@@ -2,9 +2,10 @@
 //! printer, with no window on the way.
 //!
 //! On Windows the pages are drawn onto the printer through GDI. On macOS
-//! and Linux they are put into one PDF of pictures and handed to the
-//! system's print service (`lp`). Either way the printer gets pictures
-//! Bareed drew itself: nothing from the file is run, opened or fetched.
+//! and Linux they go, a page at a time, into one PDF of pictures written
+//! straight to the system's print service (`lp`). Either way the printer
+//! gets pictures Bareed drew itself: nothing from the file is run, opened
+//! or fetched, and only one page is held at once.
 //! Tests never reach a printer: they count the pages instead.
 use crate::viewers::Frame;
 
@@ -57,65 +58,113 @@ impl Drop for Job {
 }
 
 /// A PDF whose pages are JPEG pictures, each as large as fits an A4 page
-/// (turned on its side for a picture wider than it is tall). Nothing else
+/// (turned on its side for a picture wider than it is tall), written out a
+/// page at a time so that no more than one page is ever held. Nothing else
 /// is in it: no text, no links, no scripts.
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
-pub fn pdf(pages: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
-    let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
-    // Object 1 is the catalogue, 2 the page list; each page then takes
-    // three: the page, what it draws, and its picture.
-    let mut offsets = vec![0usize; 3 + pages.len() * 3];
-    let mut begin = |out: &mut Vec<u8>, id: usize| {
-        offsets[id] = out.len();
-        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-    };
-    begin(&mut out, 1);
-    out.extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    begin(&mut out, 2);
-    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
-    out.extend_from_slice(
-        format!("<< /Type /Pages /Count {} /Kids [{}] >>\nendobj\n", pages.len(), kids.join(" ")).as_bytes(),
-    );
-    for (i, (width, height, jpeg)) in pages.iter().enumerate() {
+pub struct Pdf<W: std::io::Write> {
+    out: W,
+    /// Bytes written so far.
+    at: usize,
+    /// Where each object starts, by its number. Object 1 is the catalogue
+    /// and 2 the page list, both written last; each page takes three: the
+    /// page, what it draws, and its picture.
+    offsets: Vec<usize>,
+    pages: usize,
+}
+
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
+impl<W: std::io::Write> Pdf<W> {
+    pub fn new(out: W) -> std::io::Result<Pdf<W>> {
+        let mut pdf = Pdf { out, at: 0, offsets: vec![0; 3], pages: 0 };
+        pdf.put(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
+        Ok(pdf)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.at += bytes.len();
+        Ok(())
+    }
+
+    fn begin(&mut self, id: usize) -> std::io::Result<()> {
+        if self.offsets.len() <= id {
+            self.offsets.resize(id + 1, 0);
+        }
+        self.offsets[id] = self.at;
+        self.put(format!("{id} 0 obj\n").as_bytes())
+    }
+
+    /// Adds a page: a JPEG of this many pixels.
+    pub fn page(&mut self, width: u32, height: u32, jpeg: &[u8]) -> std::io::Result<()> {
+        let i = self.pages;
         let (page, content, image) = (3 + i * 3, 4 + i * 3, 5 + i * 3);
-        let (w, h) = ((*width).max(1) as f32, (*height).max(1) as f32);
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
         // A4 in points, with a small margin all round.
         let (paper_w, paper_h) = if w > h { (842.0f32, 595.0f32) } else { (595.0, 842.0) };
         let fit = ((paper_w - 36.0) / w).min((paper_h - 36.0) / h);
         let (draw_w, draw_h) = (w * fit, h * fit);
         let (x, y) = ((paper_w - draw_w) / 2.0, (paper_h - draw_h) / 2.0);
-        begin(&mut out, page);
-        out.extend_from_slice(
+        self.begin(page)?;
+        self.put(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {paper_w} {paper_h}] /Contents {content} 0 R \
 /Resources << /XObject << /P {image} 0 R >> >> >>\nendobj\n"
             )
             .as_bytes(),
-        );
+        )?;
         let draw = format!("q {draw_w:.2} 0 0 {draw_h:.2} {x:.2} {y:.2} cm /P Do Q\n");
-        begin(&mut out, content);
-        out.extend_from_slice(format!("<< /Length {} >>\nstream\n{draw}endstream\nendobj\n", draw.len()).as_bytes());
-        begin(&mut out, image);
-        out.extend_from_slice(
+        self.begin(content)?;
+        self.put(format!("<< /Length {} >>\nstream\n{draw}endstream\nendobj\n", draw.len()).as_bytes())?;
+        self.begin(image)?;
+        self.put(
             format!(
                 "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB \
 /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
                 jpeg.len()
             )
             .as_bytes(),
-        );
-        out.extend_from_slice(jpeg);
-        out.extend_from_slice(b"\nendstream\nendobj\n");
+        )?;
+        self.put(jpeg)?;
+        self.put(b"\nendstream\nendobj\n")?;
+        self.pages += 1;
+        Ok(())
     }
-    let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
-    for offset in &offsets[1..] {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+
+    /// How many pages were added.
+    pub fn pages(&self) -> usize {
+        self.pages
     }
-    out.extend_from_slice(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len()).as_bytes(),
-    );
-    out
+
+    /// Writes the page list, the catalogue and the table of where
+    /// everything is, and gives back what it was written to.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.begin(1)?;
+        self.put(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
+        self.begin(2)?;
+        let kids: Vec<String> = (0..self.pages).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
+        self.put(format!("<< /Type /Pages /Count {} /Kids [{}] >>\nendobj\n", self.pages, kids.join(" ")).as_bytes())?;
+        let xref = self.at;
+        let count = self.offsets.len();
+        self.put(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes())?;
+        for id in 1..count {
+            let offset = self.offsets[id];
+            self.put(format!("{offset:010} 00000 n \n").as_bytes())?;
+        }
+        self.put(format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes())?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// The whole PDF of these pages at once.
+#[cfg(test)]
+pub fn pdf(pages: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut pdf = Pdf::new(Vec::new()).expect("memory takes every byte");
+    for (width, height, jpeg) in pages {
+        pdf.page(*width, *height, jpeg).expect("memory takes every byte");
+    }
+    pdf.finish().expect("memory takes every byte")
 }
 
 /// A page's picture as a JPEG, without its (opaque) fourth channel.
@@ -161,48 +210,125 @@ mod sys {
 
 #[cfg(all(unix, not(test)))]
 mod sys {
-    use super::{Fault, Frame};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use super::{Fault, Frame, Pdf};
+    use std::io::Read;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
+    /// The longest a whole job may take, and the longest the print service
+    /// may take to say yes or no once it has every page. Past either it is
+    /// stopped: a print service that hangs cannot hold Bareed.
+    const JOB_TIMEOUT: Duration = Duration::from_secs(600);
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// The print service, running, with the PDF going down its standard
+    /// input a page at a time: no file is written, no shell reads the
+    /// job's name, and only one page is held at once.
     pub struct Job {
-        title: String,
-        pages: Vec<(u32, u32, Vec<u8>)>,
+        child: Arc<Mutex<Child>>,
+        /// Set when the job is over, for the thread that watches the clock.
+        over: Arc<AtomicBool>,
+        pdf: Option<Pdf<ChildStdin>>,
     }
 
     impl Job {
         pub fn start(title: &str) -> Result<Job, Fault> {
-            Ok(Job { title: title.to_owned(), pages: Vec::new() })
-        }
-
-        pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
-            let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
-            self.pages.push((frame.width, frame.height, jpeg));
-            Ok(())
-        }
-
-        /// Hands the PDF to the print service on its standard input: no
-        /// file is written, and no shell reads the job's name.
-        pub fn finish(&mut self) -> Result<(), Fault> {
-            if self.pages.is_empty() {
-                return Err(Fault::Failed);
-            }
-            let document = super::pdf(&self.pages);
-            self.pages.clear();
             let mut child = Command::new("lp")
                 .args(["-s", "-o", "fit-to-page", "-t"])
-                .arg(&self.title)
+                .arg(title)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|_| Fault::NoPrinter)?;
-            let written = child.stdin.take().map(|mut stdin| stdin.write_all(&document));
-            let output = child.wait_with_output().map_err(|_| Fault::Failed)?;
-            if output.status.success() && matches!(written, Some(Ok(()))) {
+            let stdin = child.stdin.take();
+            let child = Arc::new(Mutex::new(child));
+            let over = Arc::new(AtomicBool::new(false));
+            let (watched, done) = (child.clone(), over.clone());
+            let watching = std::thread::Builder::new().name("print-clock".into()).spawn(move || {
+                let end = Instant::now() + JOB_TIMEOUT;
+                while !done.load(Ordering::Relaxed) {
+                    if Instant::now() >= end {
+                        let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let mut job = Job { child, over, pdf: None };
+            if watching.is_err() {
+                job.abort();
+                return Err(Fault::Failed);
+            }
+            match stdin.map(Pdf::new) {
+                Some(Ok(pdf)) => job.pdf = Some(pdf),
+                // It left at once: no printer, most likely. It says which.
+                _ => return Err(job.settle().err().unwrap_or(Fault::Failed)),
+            }
+            Ok(job)
+        }
+
+        pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
+            let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
+            let Some(pdf) = self.pdf.as_mut() else { return Err(Fault::Failed) };
+            if pdf.page(frame.width, frame.height, &jpeg).is_err() {
+                // The print service stopped reading: it says why.
+                return Err(self.settle().err().unwrap_or(Fault::Failed));
+            }
+            Ok(())
+        }
+
+        /// Ends the PDF, closes the print service's input and waits for
+        /// its answer.
+        pub fn finish(&mut self) -> Result<(), Fault> {
+            let Some(pdf) = self.pdf.take() else { return Err(Fault::Failed) };
+            if pdf.pages() == 0 {
+                self.abort();
+                return Err(Fault::Failed);
+            }
+            // The input closes when what `finish` gives back is dropped.
+            let whole = pdf.finish().is_ok();
+            self.settle()?;
+            if whole {
+                Ok(())
+            } else {
+                Err(Fault::Failed)
+            }
+        }
+
+        /// Closes the print service's input and waits, not for ever, for
+        /// it to leave. Ok if it took the job.
+        fn settle(&mut self) -> Result<(), Fault> {
+            self.pdf = None;
+            let end = Instant::now() + EXIT_TIMEOUT;
+            let status = loop {
+                {
+                    let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) if Instant::now() < end => {}
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            self.over.store(true, Ordering::Relaxed);
+            let Some(status) = status else { return Err(Fault::Failed) };
+            if status.success() {
                 return Ok(());
             }
-            let said = String::from_utf8_lossy(&output.stderr).to_lowercase();
+            // It has left, so what it said is all there: a short line.
+            let mut said = String::new();
+            if let Some(errors) = self.child.lock().unwrap_or_else(|e| e.into_inner()).stderr.take() {
+                let _ = errors.take(4096).read_to_string(&mut said);
+            }
+            let said = said.to_lowercase();
             Err(if said.contains("default destination") || said.contains("no default") {
                 Fault::NoPrinter
             } else {
@@ -210,8 +336,17 @@ mod sys {
             })
         }
 
+        /// Calls the job off: the print service is stopped before it has
+        /// the whole PDF, so nothing is printed.
         pub fn abort(&mut self) {
-            self.pages.clear();
+            if self.over.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(child);
+            self.pdf = None;
         }
     }
 }
@@ -447,6 +582,56 @@ mod tests {
         assert_eq!(read.page_count(), 2);
         let (first, second) = (read.page_info(0).unwrap(), read.page_info(1).unwrap());
         assert!(first.height > first.width && second.width > second.height);
+    }
+
+    /// What takes a PDF a few bytes at a time, as a pipe does, and counts
+    /// the most it was ever handed at once.
+    struct Trickle {
+        all: Vec<u8>,
+        largest: usize,
+        /// Refuses everything once this many bytes are in.
+        full_at: usize,
+    }
+
+    impl std::io::Write for Trickle {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.all.len() >= self.full_at {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let take = bytes.len().min(7);
+            self.largest = self.largest.max(bytes.len());
+            self.all.extend_from_slice(&bytes[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_print_document_is_written_a_page_at_a_time() {
+        let pages: Vec<(u32, u32, Vec<u8>)> =
+            (0..40u32).map(|i| (40 + i, 60, jpeg(&frame(40 + i, 60)).unwrap())).collect();
+        let largest_page = pages.iter().map(|page| page.2.len()).max().unwrap();
+        let mut pdf = Pdf::new(Trickle { all: Vec::new(), largest: 0, full_at: usize::MAX }).unwrap();
+        for (width, height, jpeg) in &pages {
+            pdf.page(*width, *height, jpeg).unwrap();
+        }
+        assert_eq!(pdf.pages(), 40);
+        let written = pdf.finish().unwrap();
+        // Never more than one page's picture in one piece, however many pages.
+        assert!(written.largest <= largest_page, "{} > {largest_page}", written.largest);
+        // Byte for byte what writing it all at once gives, and the PDF
+        // engine reads every page of it.
+        assert_eq!(written.all, super::pdf(&pages));
+        let read = wathaeq_core::Document::open(written.all, wathaeq_core::Limits::attachment()).unwrap();
+        assert_eq!(read.page_count(), 40);
+        // What it is written to stops taking it: said at once, not hidden.
+        let mut pdf = Pdf::new(Trickle { all: Vec::new(), largest: 0, full_at: 300 }).unwrap();
+        assert!(pdf.page(40, 60, &pages[0].2).is_err());
+        // A document with no pages still ends properly.
+        let empty = Pdf::new(Vec::new()).unwrap().finish().unwrap();
+        assert!(String::from_utf8_lossy(&empty).contains("/Count 0"));
     }
 
     #[test]
