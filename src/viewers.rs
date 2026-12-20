@@ -306,10 +306,10 @@ fn hidden(c: char) -> bool {
 /// other programs' schemes) is never offered.
 pub fn safe_link(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.is_empty() || url.len() > crate::provider::net::MAX_LINK || url.chars().any(hidden) {
+    if url.is_empty() || url.len() > crate::rich::MAX_LINK || url.chars().any(hidden) {
         return None;
     }
-    let parsed = url::Url::parse(&crate::provider::net::whole_mailto(url)).ok()?;
+    let parsed = url::Url::parse(&crate::rich::whole_mailto(url)).ok()?;
     let clean = match parsed.scheme() {
         "http" | "https" => {
             let host = parsed.host_str().unwrap_or_default();
@@ -345,7 +345,7 @@ pub fn safe_link(url: &str) -> Option<String> {
         .chars()
         .map(|c| if matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') { format!("%{:02X}", c as u32) } else { c.into() })
         .collect();
-    (clean.len() <= crate::provider::net::MAX_LINK && clean.is_ascii() && !clean.chars().any(hidden)).then_some(clean)
+    (clean.len() <= crate::rich::MAX_LINK && clean.is_ascii() && !clean.chars().any(hidden)).then_some(clean)
 }
 
 /// Where a [`safe_link`] address goes, to show on a line of its own: the

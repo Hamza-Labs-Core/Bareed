@@ -358,8 +358,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 /// such as `attach`, is dropped: a link in a mail must never pick a file.
 const MAILTO_KEYS: &[&str] = &["to", "cc", "bcc", "subject", "body", "in-reply-to"];
 
-/// The longest link any part of Bareed handles.
-pub const MAX_LINK: usize = 32 * 1024;
+pub use crate::rich::MAX_LINK;
 /// The longest link the system opens. Windows takes no more than about two
 /// thousand characters; the others pass a link on to the browser as it is.
 const MAX_OPENED: usize = if cfg!(windows) { 2048 } else { MAX_LINK };
@@ -403,7 +402,7 @@ pub fn clean_link(raw: &str) -> std::result::Result<String, Refused> {
     {
         return Err(Refused::Unsafe);
     }
-    let url = url::Url::parse(&whole_mailto(raw)).map_err(|_| Refused::Unsafe)?;
+    let url = url::Url::parse(&crate::rich::whole_mailto(raw)).map_err(|_| Refused::Unsafe)?;
     let decoded = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
     let link = match url.scheme() {
         "http" | "https" => {
@@ -441,13 +440,6 @@ pub fn clean_link(raw: &str) -> std::result::Result<String, Refused> {
     if link.len() > MAX_LINK { Err(Refused::TooLong) } else { Ok(link) }
 }
 
-/// A mailto: link has no place to jump to, so a `#` in one that was not
-/// encoded is part of its subject or text. Read as a web address, the link
-/// would lose that and all after it.
-pub fn whole_mailto(raw: &str) -> std::borrow::Cow<'_, str> {
-    let mail = raw.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
-    if mail && raw.contains('#') { raw.replace('#', "%23").into() } else { raw.into() }
-}
 
 /// Opens a link from a message or the compose form with `open` (the
 /// browser or mail app), after `link_allowed` cleans it. Nothing else may

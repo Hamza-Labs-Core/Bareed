@@ -84,7 +84,7 @@ pub fn safe_name(name: &str) -> String {
     // "a.lnk" and spaces and more would be written as "a.lnk".
     let trimmed = ext.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() && !ext.is_empty() {
-        return safe_name(stem);
+        return safe_name(&stem);
     }
     let ext = trimmed;
     let room = if ext.is_empty() { 120 } else { 120usize.saturating_sub(ext.chars().count() + 1) };
