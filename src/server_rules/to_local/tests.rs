@@ -1439,3 +1439,134 @@ fn only_the_rules_the_question_counted_are_turned_off() {
     assert!(counted(&rules, &[], &[0, 1], &ids(&["g-a"])).is_empty());
     assert!(counted(&rules, &[], &[0, 1], &[]).is_empty());
 }
+
+// What the fourth review found.
+
+#[test]
+fn a_proton_filter_that_may_return_before_it_stops_does_not_stop_for_all_its_mail() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let b = proton(
+        "p-b",
+        "require \"fileinto\";\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    );
+    for script in [
+        // An earlier part returns: the filters after this one still run.
+        "require [\"fileinto\", \"include\"];\nif header :contains \"subject\" \"keep\" {\n    return;\n}\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
+        // The same from inside the part that stops.
+        "require [\"fileinto\", \"include\"];\nif address :is \"from\" \"boss@x.test\" {\n    if header :contains \"subject\" \"keep\" {\n        return;\n    }\n    fileinto \"Work\";\n    stop;\n}\n",
+    ] {
+        let a = proton("p-a", script);
+        let mut stored = vec![];
+        let outcome = copy_into(&[a, b.clone()], &names, &mut stored);
+        // On the server B files the boss's "keep invoice" mail, which A
+        // returns from. B's copy may pass over all the boss's mail, so it
+        // does not stand in for B.
+        assert!(
+            !outcome.whole.contains(&1),
+            "{script}: {:?}",
+            outcome.whole
+        );
+    }
+}
+
+#[test]
+fn a_microsoft_value_that_is_only_spaces_is_left_out() {
+    // The server never finds " " in "big deal"; dropped, the exception
+    // would be gone and the copy would act where the rule doesn't.
+    let mut rule = graph(
+        json!({"senderContains": ["shop"]}),
+        json!({"markAsRead": true}),
+    );
+    rule["exceptions"] = json!({"subjectContains": [" ", "sale"]});
+    let c = one(rule);
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    assert!(done(&[c], &mail("Shop", "shop@x.test", "big deal")).is_empty());
+    // As a condition the copy would find less mail than the rule.
+    let c = one(graph(
+        json!({"subjectContains": [" ", "sale"], "senderContains": ["shop"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    // An address is read the same way.
+    let c = one(graph(
+        json!({"fromAddresses": [{"emailAddress": {"address": " boss@x.test"}}], "bodyContains": ["x"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "body", "op": "contains", "value": "x"}])
+    );
+}
+
+#[test]
+fn a_stopping_copy_changed_in_bareed_keeps_the_rules_after_it_on() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let a = stopping(
+        "g-a",
+        json!({"senderContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let b = stopping(
+        "g-b",
+        json!({"subjectContains": ["invoice"]}),
+        json!({"delete": true}),
+    );
+    let all = [a.clone(), b.clone()];
+    let mut stored = vec![];
+    let mut next = 0;
+    let mut save = |_: &Value| -> crate::Result<String> {
+        next += 1;
+        Ok(format!("id{next:03}"))
+    };
+    let first = copy_all(&[a], &["A".to_owned()], &all, &cx, &mut stored, &mut save);
+    assert_eq!(first.report["copied"], 1);
+    assert_eq!(stored[0]["stop"], true);
+    // A's copy as it was made stops what A stops: B can be turned off.
+    let mut same = stored.clone();
+    let second = copy_all(
+        &[b.clone()],
+        &["B".to_owned()],
+        &all,
+        &cx,
+        &mut same,
+        &mut save,
+    );
+    assert_eq!(second.whole, [0]);
+    assert!(second.shadowed.is_empty());
+    // The reader has A's copy stop other mail since: B's copy never sees it.
+    stored[0]["conditions"] = json!([{"field": "subject", "op": "contains", "value": "invoice"}]);
+    let second = copy_all(&[b], &["B".to_owned()], &all, &cx, &mut stored, &mut save);
+    assert_eq!(second.report["copied"], 1);
+    assert!(second.whole.is_empty(), "{:?}", second.whole);
+    assert_eq!(second.shadowed, [0]);
+}
+
+#[test]
+fn a_copy_that_comes_before_a_stopping_copy_is_not_kept_from_its_mail() {
+    let _lang = ScopedLang::new(Lang::En);
+    let c = stopping(
+        "g-c",
+        json!({"bodyContains": ["x"]}),
+        json!({"markAsRead": true}),
+    );
+    let s = stopping(
+        "g-s",
+        json!({"subjectContains": ["sale"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let rules = [c, s];
+    let names = ["C".to_owned(), "S".to_owned()];
+    let mut stored = vec![];
+    assert_eq!(copy_into(&rules, &names, &mut stored).whole, [0, 1]);
+    // Asked again: C's copy is where it was, before S's.
+    let again = copy_into(&rules, &names, &mut stored);
+    assert_eq!(again.report["already"], 2);
+    assert_eq!(again.whole, [0, 1]);
+    assert!(again.shadowed.is_empty());
+}

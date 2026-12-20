@@ -5750,3 +5750,9 @@ msgstr[2] "نسختان سابقتان ما زالتا تعملان."
 msgstr[3] "{0} نسخ سابقة ما زالت تعمل."
 msgstr[4] "{0} نسخة سابقة ما زالت تعمل."
 msgstr[5] "{0} نسخة سابقة ما زالت تعمل."
+
+msgid "It stops the rules after it, and one of them is still on."
+msgstr "توقف القواعد التي بعدها، وإحدى تلك القواعد ما زالت تعمل."
+
+msgid "Its copy doesn't stand in for it, so the server rule stays on."
+msgstr "نسختها لا تقوم مقامها، لذا بقيت قاعدة الخادم تعمل."

@@ -473,3 +473,48 @@ fn an_earlier_copy_that_is_still_on_is_told() {
         "{details}"
     );
 }
+
+#[test]
+fn a_counted_rule_that_is_left_on_is_told_why() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let mut request = confirmed(&mut v);
+    // The question counted these two, and the rules have changed since: the
+    // first stops the rules after it and one of them stays on, and the
+    // other copies in part. No server is reached: nothing is turned off.
+    request["turnOff"] = json!(true);
+    request["turnOffIds"] = json!(["r0", "r7"]);
+    let result = copied(&mut v, request);
+    assert_eq!(result["import"]["turnedOff"], 0);
+    assert_eq!(
+        result["import"]["stillOn"],
+        json!([
+            {"label": "Messages from FedEx Case Reply",
+                "problem": "It stops the rules after it, and one of them is still on."},
+            {"label": "Invoices and receipts",
+                "problem": "Its copy doesn't stand in for it, so the server rule stays on."},
+        ])
+    );
+}
+
+#[test]
+fn a_bareed_rule_that_stops_the_others_leaves_no_server_rule_to_turn_off() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    // A rule of the reader's own, on, that stops the rules after it: the
+    // copies come after it and may never see its mail.
+    crate::jobs::execute(
+        &v.store,
+        "a",
+        json!({"op": "rule", "body": {"name": "Mine", "enabled": true, "stop": true,
+            "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+            "actions": [{"type": "flag"}]}}),
+    )
+    .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    assert_eq!(v.ui.get_form(), FORM);
+    assert_eq!(v.ui.get_form_check_text(), "");
+}

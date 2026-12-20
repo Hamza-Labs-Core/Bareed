@@ -276,14 +276,65 @@ pub fn map(rule: &Value, name: &str, cx: &Context) -> Vec<Copy> {
 /// can't name. None for a rule that stops nothing. A Microsoft rule says
 /// "stop processing more rules"; a Proton filter is run as an included
 /// script, where `stop` ends all filtering.
-fn stopper(r: &Value, copies: &[Copy]) -> Option<Option<Vec<Value>>> {
+fn stopper(r: &Value, copies: &[Copy]) -> Option<Stops> {
     if !enabled(r) {
         return None;
     }
     if is_set(&r["actions"]["stopProcessingRules"]) {
-        return Some(copies.first().and_then(|c| c.only_when.clone()));
+        return Some(Stops {
+            when: copies.first().and_then(|c| c.only_when.clone()),
+            all: true,
+        });
     }
     proton_stop(r)
+}
+/// The mail a rule stops the rules after it for.
+struct Stops {
+    /// Any of these matching, when Bareed rules can name the mail.
+    when: Option<Vec<Value>>,
+    /// It stops them for all of that mail. When not, a later copy that
+    /// passes over that mail finds less mail than its server rule.
+    all: bool,
+}
+/// The copy of a rule that stops the rules after it, as it was planned.
+#[derive(Clone, Debug)]
+pub struct Stopper {
+    server_id: String,
+    fingerprint: String,
+    rule: Value,
+}
+impl Stopper {
+    /// Whether `e`, a stored Bareed rule, is still this copy: one changed
+    /// since may stop the rules after it for other mail.
+    fn is(&self, e: &Value) -> bool {
+        e["source"]["serverId"] == self.server_id.as_str()
+            && e["source"]["fingerprint"] == self.fingerprint.as_str()
+            && ["conditions", "exceptions", "mode", "stop"]
+                .iter()
+                .all(|key| e[*key] == self.rule[*key])
+    }
+}
+/// Whether a Bareed rule already there keeps mail from `copies`, the copies
+/// of one server rule: it is on, stops the rules after it and comes before
+/// one of them (a new copy comes after every rule there is). Not the copy,
+/// unchanged, of a rule that does the same on the server (`before`).
+pub fn shadowed(existing: &[Value], copies: &[Copy], before: &[Stopper]) -> bool {
+    let own = copies.first().map_or("", |c| c.server_id.as_str());
+    copies.iter().filter(|c| c.fit != Fit::None).any(|c| {
+        let at = existing
+            .iter()
+            .position(|e| {
+                e["source"]["serverId"] == c.server_id.as_str()
+                    && e["source"]["fingerprint"] == c.fingerprint.as_str()
+            })
+            .unwrap_or(existing.len());
+        existing[..at].iter().any(|e| {
+            e["enabled"] == true
+                && e["stop"] == true
+                && e["source"]["serverId"] != own
+                && !before.iter().any(|s| s.is(e))
+        })
+    })
 }
 /// A rule that is on and stops the rules after it.
 fn stops(r: &Value) -> bool {
@@ -298,18 +349,19 @@ fn stops(r: &Value) -> bool {
 /// Where its mail can't be said as an exception, the later copies say so.
 /// The stopping rules before a rule are part of what its copy is: a change
 /// to them makes it another copy.
+#[cfg(test)]
 pub fn plan(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Vec<Vec<Copy>> {
     plan_all(rules, names, all, cx).0
 }
-/// With the copies of each rule, the copies (server rule and fingerprint)
-/// of the stopping rules the server runs before it.
-type Planned = (Vec<Vec<Copy>>, Vec<Vec<(String, String)>>);
-fn plan_all(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Planned {
+/// With the copies of each rule, the copies of the stopping rules the
+/// server runs before it.
+pub type Planned = (Vec<Vec<Copy>>, Vec<Vec<Stopper>>);
+pub fn plan_all(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Planned {
     let all = if all.is_empty() { rules } else { all };
     let mut out: Vec<Option<Vec<Copy>>> = rules.iter().map(|_| None).collect();
-    let mut before: Vec<Vec<(String, String)>> = rules.iter().map(|_| vec![]).collect();
-    let mut earlier: Vec<Option<Vec<Value>>> = vec![];
-    let mut stoppers: Vec<(String, String)> = vec![];
+    let mut before: Vec<Vec<Stopper>> = rules.iter().map(|_| vec![]).collect();
+    let mut earlier: Vec<Stops> = vec![];
+    let mut stoppers: Vec<Stopper> = vec![];
     let mut context = String::new();
     for r in all {
         let id = rule_id(r);
@@ -320,20 +372,27 @@ fn plan_all(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> P
         let name = at.and_then(|k| names.get(k)).map_or("", String::as_str);
         let mut copies = map(r, name, cx);
         for c in &mut copies {
-            for when in &earlier {
-                c.hold_back(when);
+            for stops in &earlier {
+                c.hold_back(&stops.when);
+                if !stops.all {
+                    c.exact = false;
+                }
             }
             c.after(&context);
         }
         if let Some(k) = at {
             before[k] = stoppers.clone();
         }
-        if let Some(when) = stopper(r, &copies) {
-            earlier.push(when);
+        if let Some(stops) = stopper(r, &copies) {
+            earlier.push(stops);
             for c in &copies {
                 context.push_str(&c.fingerprint);
                 context.push('\n');
-                stoppers.push((c.server_id.clone(), c.fingerprint.clone()));
+                stoppers.push(Stopper {
+                    server_id: c.server_id.clone(),
+                    fingerprint: c.fingerprint.clone(),
+                    rule: c.rule.clone(),
+                });
             }
         }
         if let Some(k) = at {
@@ -468,6 +527,9 @@ pub fn turn_off(
 pub struct Outcome {
     pub report: Value,
     pub whole: Vec<usize>,
+    /// Those and the rules that stop the others which are left on because
+    /// a rule after them is.
+    pub fit: Vec<usize>,
     /// The rules that were copied whole and are left on all the same: a
     /// Bareed rule before the copy stops the rules after it, so the copy may
     /// not get to run.
@@ -489,16 +551,14 @@ pub fn copy_all(
     let mut failed = vec![];
     let mut outdated: Vec<Value> = vec![];
     let mut whole = vec![];
-    let mut shadowed = vec![];
+    let mut behind = vec![];
     let (planned, before) = plan_all(rules, names, all, cx);
     for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
         let current = fingerprints(&copies);
-        let own = copies
-            .first()
-            .map(|c| c.server_id.clone())
-            .unwrap_or_default();
         let mut fits = !copies.is_empty();
+        let mut made = vec![];
         for mut c in copies {
+            made.push(c.clone());
             if c.fit == Fit::None {
                 fits = false;
                 skipped.push(json!({"label": c.name, "gaps": c.gaps}));
@@ -558,17 +618,8 @@ pub fn copy_all(
         // those that is on and stops the rules after it keeps its mail
         // from the copy, unless it is the copy of a rule that does the same
         // to this one on the server.
-        let shadow = existing.iter().any(|e| {
-            e["enabled"] == true
-                && e["stop"] == true
-                && e["source"]["serverId"] != own.as_str()
-                && !before[k].iter().any(|(id, print)| {
-                    e["source"]["serverId"] == id.as_str()
-                        && e["source"]["fingerprint"] == print.as_str()
-                })
-        });
-        if shadow {
-            shadowed.push(k);
+        if shadowed(existing, &made, &before[k]) {
+            behind.push(k);
         } else {
             whole.push(k);
         }
@@ -576,7 +627,8 @@ pub fn copy_all(
     Outcome {
         report: json!({"copied": copied, "partial": partial, "already": already, "skipped": skipped, "failed": failed, "outdated": outdated}),
         whole: turn_off_set(rules, all, &whole),
-        shadowed,
+        fit: whole,
+        shadowed: behind,
     }
 }
 /// A server rule's ID.
@@ -585,6 +637,10 @@ pub fn rule_id(r: &Value) -> &str {
         .as_str()
         .or_else(|| r["ID"].as_str())
         .unwrap_or_default()
+}
+/// Whether a server rule is on.
+pub fn is_on(r: &Value) -> bool {
+    enabled(r)
 }
 fn enabled(r: &Value) -> bool {
     r["isEnabled"] == true || r["enabled"] == true || r["Status"] == 1
@@ -824,14 +880,16 @@ fn graph_conditions(key: &str, v: &Value) -> Vec<Value> {
         _ => vec![],
     }
 }
-/// A value with spaces around it: Bareed rules look for it without them,
-/// which would match more mail than the server does.
+/// A value `texts` would change or drop: one with spaces around it, which
+/// Bareed rules look for without them, or one that is nothing but spaces.
+/// Either way the copy would not match the mail the server does.
 fn padded(v: &Value) -> bool {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|s| !s.trim().is_empty() && s.trim().len() != s.len())
+    v.as_array().into_iter().flatten().any(|x| {
+        match x.as_str().or_else(|| x["emailAddress"]["address"].as_str()) {
+            Some(s) => s.trim().is_empty() || s.trim().len() != s.len(),
+            None => true,
+        }
+    })
 }
 fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
     let mut d = Draft::default();
@@ -1554,19 +1612,22 @@ fn dollar_helper(ast: &Script, n: &Node) -> bool {
     let args = ast.args(n);
     n.key == "set" && args.len() == 2 && args[1] == "$" && args[0].starts_with("bareed_dollar")
 }
-/// `stop` anywhere in it.
-fn has_stop(ast: &Script, id: usize) -> bool {
+/// The command `key` anywhere in it.
+fn has(ast: &Script, id: usize, key: &str) -> bool {
     let n = &ast.nodes[id];
-    n.key == "stop" || n.children.iter().any(|&child| has_stop(ast, child))
+    n.key == key || n.children.iter().any(|&child| has(ast, child, key))
 }
 /// What a Proton filter stops the filters after it for (see `stopper`).
 /// Each filter is its own script, run as an included one: `return` ends
 /// the filter, and `stop` ends filtering.
-fn proton_stop(r: &Value) -> Option<Option<Vec<Value>>> {
+fn proton_stop(r: &Value) -> Option<Stops> {
     let source = r["Sieve"].as_str()?;
     let Ok(ast) = Script::parse(source) else {
         // It can't be read: it may stop them for any mail.
-        return Some(None);
+        return Some(Stops {
+            when: None,
+            all: true,
+        });
     };
     let vars = ast
         .required()
@@ -1574,6 +1635,10 @@ fn proton_stop(r: &Value) -> Option<Option<Vec<Value>>> {
         .any(|s| s.eq_ignore_ascii_case("variables"));
     let mut found = vec![];
     let (mut any, mut sure) = (false, true);
+    // A `return` ends the filter and lets the filters after it run: where
+    // one may come before a `stop`, the filter stops them for less mail
+    // than the test of that `stop` matches.
+    let (mut returned, mut all) = (false, true);
     for &root in &ast.roots {
         let n = &ast.nodes[root];
         match n.key.as_str() {
@@ -1584,8 +1649,11 @@ fn proton_stop(r: &Value) -> Option<Option<Vec<Value>>> {
                 break;
             }
             "return" => break,
-            _ if has_stop(&ast, root) => {
+            _ if has(&ast, root, "stop") => {
                 any = true;
+                if returned || has(&ast, root, "return") {
+                    all = false;
+                }
                 // Only a plain `if` that stops by itself stops for all the
                 // mail its test matches, and no other.
                 let direct = n.key == "if"
@@ -1604,8 +1672,12 @@ fn proton_stop(r: &Value) -> Option<Option<Vec<Value>>> {
             }
             _ => {}
         }
+        returned = returned || has(&ast, root, "return");
     }
-    any.then(|| sure.then_some(found))
+    any.then(|| Stops {
+        when: sure.then_some(found),
+        all,
+    })
 }
 fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
     let id = rule_id(r);

@@ -94,13 +94,29 @@ impl Workspace {
     /// `account`, as far as a copy needs them: whether each is on, and where
     /// it came from.
     fn copied_before(&self, account: &str) -> Vec<Value> {
+        // Bareed rules are listed for the mailbox shown: a rule that is no
+        // copy is this account's only then.
+        let shown = self.current().id.as_str() == account;
         self.entries
             .iter()
-            .filter(|e| !e.rule_source.is_empty())
             .filter_map(|e| {
-                let source: Value = serde_json::from_str(&e.rule_source).ok()?;
-                (source["account"] == account)
-                    .then(|| json!({"enabled": e.rule_enabled, "source": source}))
+                let source: Value = serde_json::from_str(&e.rule_source).unwrap_or_default();
+                let stops: Value = serde_json::from_str(&e.rule_stops).unwrap_or_default();
+                let ours = if source.is_object() {
+                    source["account"] == account
+                } else {
+                    shown && stops.is_object()
+                };
+                ours.then(|| {
+                    json!({
+                        "enabled": e.rule_enabled,
+                        "source": source,
+                        "stop": stops.is_object(),
+                        "mode": stops["mode"],
+                        "conditions": stops["conditions"],
+                        "exceptions": stops["exceptions"],
+                    })
+                })
             })
             .collect()
     }
@@ -110,7 +126,7 @@ impl Workspace {
         account: &str,
         rules: &[Value],
         all: &[Value],
-    ) -> Option<(Vec<String>, Vec<Vec<to_local::Copy>>)> {
+    ) -> Option<(Vec<String>, to_local::Planned)> {
         let a = self.accounts.iter().find(|a| a.id == account)?;
         let folders: Vec<to_local::Folder> = a
             .folders
@@ -130,8 +146,7 @@ impl Workspace {
             labels: &labels,
         };
         let names: Vec<String> = rules.iter().map(server::label).collect();
-        let copies = to_local::plan(rules, &names, all, &cx);
-        Some((names, copies))
+        Some((names.clone(), to_local::plan_all(rules, &names, all, &cx)))
     }
     /// Gmail's label names, as the account's server last listed them.
     fn copy_labels(&self, account: &str) -> Value {
@@ -200,7 +215,7 @@ impl Workspace {
             return Ok(None);
         };
         let existing = self.copied_before(&account);
-        let Some((names, copies)) = self.copy_plan(&account, &rules, &others) else {
+        let Some((names, (copies, before))) = self.copy_plan(&account, &rules, &others) else {
             return Ok(None);
         };
         // Server rules are counted, as the reader picked them: a script
@@ -244,7 +259,11 @@ impl Workspace {
         // script has it turned off on its own.
         let turn_off: Vec<String> = if to_local::can_turn_off(&caps) {
             let ok: Vec<usize> = (0..rules.len())
-                .filter(|&k| to_local::turn_off_ok(&rules[k], &copies[k], &existing))
+                .filter(|&k| {
+                    // Not one a Bareed rule already there keeps mail from.
+                    to_local::turn_off_ok(&rules[k], &copies[k], &existing)
+                        && !to_local::shadowed(&existing, &copies[k], &before[k])
+                })
                 .collect();
             // A rule that stops the others stays on unless they all go off.
             to_local::turn_off_set(&rules, &others, &ok)

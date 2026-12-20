@@ -3991,6 +3991,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
                     .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             }
+            if req["turnOff"] == true {
+                // Every rule the question counted is turned off or told.
+                for (k, r) in rules.iter().enumerate() {
+                    let counted = asked.iter().any(|id| id.as_str() == to_local::rule_id(r));
+                    if !counted || !to_local::is_on(r) || whole.contains(&k) || outcome.shadowed.contains(&k) {
+                        continue;
+                    }
+                    let problem = if outcome.fit.contains(&k) {
+                        crate::i18n::tr("It stops the rules after it, and one of them is still on.")
+                    } else {
+                        crate::i18n::tr("Its copy doesn't stand in for it, so the server rule stays on.")
+                    };
+                    still_on.push(json!({"label": label(k), "problem": problem}));
+                }
+            }
             let mut report = outcome.report;
             report["turnedOff"] = json!(turned_off);
             report["stillOn"] = json!(still_on);
