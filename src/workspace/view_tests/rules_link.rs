@@ -121,6 +121,8 @@ fn a_copy_says_what_it_is_linked_to_and_its_server_rule_says_it_was_copied() {
     // From the copy to its server rule, and back.
     pick(&mut v, &id);
     v.command(OPEN_SERVER).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
     assert_eq!(v.w.row_id, "@rules/a/r1");
     let body = v.ui.get_body().to_string();
     assert!(body.contains("Copied to Bareed rules as"), "{body}");
