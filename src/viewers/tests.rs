@@ -1445,6 +1445,26 @@ fn text_in_a_web_page_and_a_saved_message_is_found_and_selected() {
 }
 
 #[test]
+fn dragging_to_the_bottom_corner_selects_to_the_end_of_the_text() {
+    // The last line is shorter than the line above it, so the bottom right
+    // corner of the page is nearer the longer line. Dragging there still
+    // selects through the end of the text, as it does in Outlook and Word.
+    let note = "A first line\nA line that is a good deal longer than the last one\nend\n";
+    let mail = "From: a@example.test\r\nTo: b@example.test\r\nSubject: Hello\r\n\r\nThe body of the message, on a longer line than its last\r\nend\r\n";
+    let page = "<html><body><p>A paragraph that is a good deal longer than the last one</p><p>end</p></body></html>";
+    for (name, bytes) in [("a.txt", note), ("a.eml", mail), ("a.html", page)] {
+        let (session, heard) = real(Kind::Text, name, bytes.as_bytes());
+        let Event::Opened(facts) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        assert!(facts.text && facts.pages == 1, "{name}");
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 7);
+        let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+        assert_eq!(selection.serial, 7);
+        assert!(selection.text.trim_end().ends_with("last one\nend") || selection.text.trim_end().ends_with("its last\nend"), "{name}: {:?}", selection.text);
+        assert!(!selection.marks.is_empty(), "{name}");
+    }
+}
+
+#[test]
 fn a_web_page_or_a_saved_message_never_asks_the_network_or_runs_a_script() {
     use std::io::Read;
     // A server of our own on this computer: anything that asked it would be seen.
