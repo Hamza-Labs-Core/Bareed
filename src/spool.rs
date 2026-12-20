@@ -2,9 +2,11 @@
 //! printer, with no window on the way.
 //!
 //! On Windows the pages are drawn onto the printer through GDI. On macOS
-//! and Linux they are put into one PDF of pictures and handed to the
-//! system's print service (`lp`). Either way the printer gets pictures
-//! Bareed drew itself: nothing from the file is run, opened or fetched.
+//! and Linux they are put into one PDF of pictures: macOS takes it through
+//! its own printing calls (Core Printing), with no other program started;
+//! Linux hands it to the print service (`lp`). Either way the printer gets
+//! pictures Bareed drew itself: nothing from the file is run, opened or
+//! fetched.
 //! Tests never reach a printer: they count the pages instead.
 use crate::viewers::Frame;
 
@@ -159,7 +161,149 @@ mod sys {
     }
 }
 
-#[cfg(all(unix, not(test)))]
+#[cfg(all(target_os = "macos", not(test)))]
+mod sys {
+    use super::{Fault, Frame};
+    use std::ffi::c_void;
+
+    /// Core Printing's "all is well".
+    const OK: i32 = 0;
+    /// `kCFStringEncodingUTF8`.
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(allocator: *const c_void, bytes: *const u8, length: isize, encoding: u32, external: u8) -> *const c_void;
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
+        fn PMCreateSession(session: *mut *const c_void) -> i32;
+        fn PMCreatePrintSettings(settings: *mut *const c_void) -> i32;
+        fn PMSessionDefaultPrintSettings(session: *const c_void, settings: *const c_void) -> i32;
+        fn PMCreatePageFormat(format: *mut *const c_void) -> i32;
+        fn PMSessionDefaultPageFormat(session: *const c_void, format: *const c_void) -> i32;
+        fn PMSessionGetCurrentPrinter(session: *const c_void, printer: *mut *const c_void) -> i32;
+        fn PMPrintSettingsSetJobName(settings: *const c_void, name: *const c_void) -> i32;
+        fn PMPrinterPrintWithProvider(
+            printer: *const c_void,
+            settings: *const c_void,
+            format: *const c_void,
+            mime: *const c_void,
+            provider: *const c_void,
+        ) -> i32;
+        fn PMRelease(object: *const c_void) -> i32;
+    }
+
+    /// Something Core Foundation made for us, given back when dropped.
+    struct Held(*const c_void);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: made by a Create call, owned here, released once.
+                unsafe { CFRelease(self.0) }
+            }
+        }
+    }
+
+    /// Something Core Printing made for us, given back when dropped.
+    struct Printing(*const c_void);
+
+    impl Drop for Printing {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: made by a PMCreate call, owned here, released once.
+                unsafe { PMRelease(self.0) };
+            }
+        }
+    }
+
+    fn string(text: &str) -> Option<Held> {
+        // SAFETY: the bytes are valid UTF-8 of the given length and are copied.
+        let made = unsafe { CFStringCreateWithBytes(std::ptr::null(), text.as_ptr(), text.len() as isize, UTF8, 0) };
+        (!made.is_null()).then_some(Held(made))
+    }
+
+    pub struct Job {
+        title: String,
+        pages: Vec<(u32, u32, Vec<u8>)>,
+    }
+
+    impl Job {
+        pub fn start(title: &str) -> Result<Job, Fault> {
+            Ok(Job { title: title.to_owned(), pages: Vec::new() })
+        }
+
+        pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
+            let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
+            self.pages.push((frame.width, frame.height, jpeg));
+            Ok(())
+        }
+
+        /// Gives the PDF to the default printer through Core Printing: no
+        /// file is written, no window is shown and no program is started.
+        pub fn finish(&mut self) -> Result<(), Fault> {
+            if self.pages.is_empty() {
+                return Err(Fault::Failed);
+            }
+            let document = super::pdf(&self.pages);
+            self.pages.clear();
+            let (name, mime) = (string(&self.title).ok_or(Fault::Failed)?, string("application/pdf").ok_or(Fault::Failed)?);
+            // SAFETY: every pointer handed over was just made here and is
+            // checked; each call's result is checked before the next; what
+            // was made is released by its holder. The session's printer
+            // belongs to the session and is not released.
+            unsafe {
+                let mut made = std::ptr::null();
+                if PMCreateSession(&mut made) != OK || made.is_null() {
+                    return Err(Fault::NoPrinter);
+                }
+                let session = Printing(made);
+                let mut printer = std::ptr::null();
+                if PMSessionGetCurrentPrinter(session.0, &mut printer) != OK || printer.is_null() {
+                    return Err(Fault::NoPrinter);
+                }
+                let mut made = std::ptr::null();
+                if PMCreatePrintSettings(&mut made) != OK || made.is_null() {
+                    return Err(Fault::Failed);
+                }
+                let settings = Printing(made);
+                let mut made = std::ptr::null();
+                if PMCreatePageFormat(&mut made) != OK || made.is_null() {
+                    return Err(Fault::Failed);
+                }
+                let format = Printing(made);
+                if PMSessionDefaultPrintSettings(session.0, settings.0) != OK || PMSessionDefaultPageFormat(session.0, format.0) != OK {
+                    return Err(Fault::Failed);
+                }
+                // A job without its name still prints.
+                let _ = PMPrintSettingsSetJobName(settings.0, name.0);
+                let data = Held(CFDataCreate(std::ptr::null(), document.as_ptr(), document.len() as isize));
+                if data.0.is_null() {
+                    return Err(Fault::Failed);
+                }
+                let provider = Held(CGDataProviderCreateWithCFData(data.0));
+                if provider.0.is_null() {
+                    return Err(Fault::Failed);
+                }
+                if PMPrinterPrintWithProvider(printer, settings.0, format.0, mime.0, provider.0) != OK {
+                    return Err(Fault::Failed);
+                }
+            }
+            Ok(())
+        }
+
+        pub fn abort(&mut self) {
+            self.pages.clear();
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 mod sys {
     use super::{Fault, Frame};
     use std::io::Write;
@@ -409,6 +553,24 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_linux_hands_the_job_to_another_program() {
+        let source = include_str!("spool.rs");
+        let call = ["Command::", "new("].concat();
+        assert_eq!(source.matches(&call).count(), 1);
+        let at = source.find(&call).unwrap();
+        let module = source[..at].rfind("\nmod sys {").unwrap();
+        let guard = source[..module].lines().last().unwrap();
+        assert_eq!(guard, r#"#[cfg(all(unix, not(target_os = "macos"), not(test)))]"#);
+        // The Mac's own printing calls, and nothing that shows a window.
+        let mac = source.find(r#"#[cfg(all(target_os = "macos", not(test)))]"#).unwrap();
+        let mac = &source[mac..module];
+        assert!(mac.contains(&["PMPrinterPrint", "WithProvider("].concat()));
+        for banned in ["std::process", "std::fs", "std::net", "NSPrintPanel", "NSOpenPanel"] {
+            assert!(!mac.contains(banned), "{banned}");
+        }
+    }
 
     fn frame(width: u32, height: u32) -> Frame {
         Frame {
