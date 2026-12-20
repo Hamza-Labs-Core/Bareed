@@ -33,8 +33,8 @@ pub use crate::paths::managed_version as version;
 /// processes or a virus scan let go of a file in it. Retry sharing and
 /// access errors for a while before giving up. `hold` hears about each retry
 /// with whether stopping is still safe there, and returns true to stop.
-type Hold<'a> = &'a mut dyn FnMut(&Path, bool, u32) -> bool;
-fn settle(
+pub type Hold<'a> = &'a mut dyn FnMut(&Path, bool, u32) -> bool;
+pub fn settle(
     path: &Path,
     stoppable: bool,
     hold: Hold,
@@ -144,17 +144,18 @@ pub fn run(
     run_bounded(dir,payload,cancel,wait,None,notify)
 }
 
-pub fn run_bounded(
+/// Takes the install lock, which a running Bareed holds shared. While
+/// `wait`, asks Bareed to close and waits for it, as `--quiet --close` and
+/// the setup window do; otherwise a running Bareed is an error. Setup and
+/// uninstall both hold the returned lock while they change the folder.
+pub fn close(
     dir: &Path,
-    payload: &[u8],
     cancel: &AtomicBool,
     wait: bool,
     limit: Option<Duration>,
-    mut notify: impl FnMut(&str, bool),
-) -> Result<Option<String>> {
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<fs::File> {
     let started = std::time::Instant::now();
-    let base = dir.parent().unwrap();
-    fs::create_dir_all(base)?;
     let lock = lock(dir)?;
     // While waiting, hold an exclusive lock on the request file: Bareed
     // closes only while some setup holds it, and the system drops it when
@@ -199,6 +200,21 @@ pub fn run_bounded(
         }
     }
     drop(asking);
+    Ok(lock)
+}
+
+pub fn run_bounded(
+    dir: &Path,
+    payload: &[u8],
+    cancel: &AtomicBool,
+    wait: bool,
+    limit: Option<Duration>,
+    mut notify: impl FnMut(&str, bool),
+) -> Result<Option<String>> {
+    let base = dir.parent().unwrap();
+    fs::create_dir_all(base)?;
+    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
+    let cancelled = || cancel.load(Ordering::Acquire);
     // Only the lock owner can have a live stage. Ignore other names and
     // redirects, including directory junctions on Windows.
     for entry in fs::read_dir(base)?.flatten() {
@@ -241,8 +257,15 @@ pub fn run_bounded(
         stoppable && cancelled()
     };
     switch(dir, &next, || Ok(()), &mut hold)?;
-    // Bareed is installed and runs without the menu entry; only report it.
-    let notice = register(dir).err().map(|e| e.to_string());
+    // Bareed is installed and runs without the menu entry or its line in
+    // Settings > Apps; only report them.
+    #[allow(unused_mut)]
+    let mut notice = register(dir).err().map(|e| e.to_string());
+    #[cfg(windows)]
+    if let Err(e) = crate::uninstall::register(dir, &crate::uninstall::Scope::system()) {
+        let e = format!("Unable to list Bareed in Settings > Apps. {e}");
+        notice = Some(notice.map_or(e.clone(), |n| format!("{n} {e}")));
+    }
     #[cfg(windows)]
     refresh_icons(dir);
     Ok(notice)

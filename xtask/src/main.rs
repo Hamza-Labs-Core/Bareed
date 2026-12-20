@@ -363,6 +363,7 @@ fn test_setup(target: &str) -> Result {
     }
     if target == "windows-x64" {
         close_running_for_update(&setup, h, &app)?;
+        uninstall_windows(h)?;
     }
     #[cfg(unix)]
     {
@@ -639,6 +640,40 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
         return Err("Setup lost Bareed while updating over a running copy".into());
     }
     println!("setup closed a running Bareed and updated it");
+    Ok(())
+}
+
+/// Uninstall as Settings > Apps does, through the setup kept in the install
+/// folder, and check it removes the program and keeps the mail profile. The
+/// throwaway home keeps setup off the real registry and app container.
+fn uninstall_windows(h: &Path) -> Result {
+    let base = h.join("Local/Programs/Bareed");
+    let kept = base.join("BareedSetup.exe");
+    if !kept.is_file() {
+        return Err("Setup did not keep a copy of itself for uninstall".into());
+    }
+    let profile = h.join("Local/Bareed/Desktop");
+    fs::create_dir_all(profile.join("updates"))?;
+    fs::write(profile.join("keep-me"), b"mail")?;
+    fs::write(profile.join("updates/BareedSetup-test.exe"), b"staged")?;
+    let mut c = Command::new(&kept);
+    c.args(["--uninstall", "--quiet"])
+        .env("LOCALAPPDATA", h.join("Local"))
+        .env("APPDATA", h.join("Roaming"));
+    status(c)?;
+    if base.exists() {
+        return Err(format!("Uninstall left {}", base.display()).into());
+    }
+    if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
+        return Err("Uninstall left the Start menu shortcut".into());
+    }
+    if profile.join("updates/BareedSetup-test.exe").exists() {
+        return Err("Uninstall left a downloaded update".into());
+    }
+    if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
+        return Err("Uninstall touched the mail profile".into());
+    }
+    println!("setup uninstalled Bareed and kept the mail profile");
     Ok(())
 }
 
