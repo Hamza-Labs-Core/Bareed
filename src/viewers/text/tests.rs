@@ -274,6 +274,14 @@ fn rich_text_in_an_older_code_page_and_rich_text_that_never_ends_are_read_safely
     // Arabic in Windows-1256.
     let (arabic, _) = shown("old.rtf", br"{\rtf1\ansi\ansicpg1256 \'e3\'d1\'cd\'c8\'c7\par}");
     assert_eq!(paragraphs(&arabic), ["مرحبا"]);
+    // Arabic whose code page only its font tells, in a file said to be
+    // Western; and after it, words in the file's own.
+    let by_font = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fcharset0 Arial;}{\f1\fcharset178 Arial;}}{\f1 \'e3\'d1\'cd\'c8\'c7} caf\'e9\par}";
+    let (by_font, _) = shown("wordpad.rtf", by_font);
+    assert_eq!(paragraphs(&by_font), ["مرحبا café"]);
+    // Characters by name, and one written as two halves.
+    let (named, _) = shown("named.rtf", br"{\rtf1 \ldblquote don\rquote t\rdblquote  \endash  \u-10179?\u-8704?\par}");
+    assert_eq!(paragraphs(&named), ["\u{201c}don\u{2019}t\u{201d} \u{2013} \u{1f600}"]);
     // Groups inside groups past any real file: the rest is left out.
     let mut deep = b"{\\rtf1 ".to_vec();
     deep.extend(std::iter::repeat_n(b'{', 100_000));

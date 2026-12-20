@@ -260,6 +260,47 @@ const HIDDEN: &[&str] = &[
     "company", "template", "docvar", "background",
 ];
 
+/// The code page a font's character set (`\fcharset`) stands for. None for
+/// the sets that mean the file's own.
+fn charset(number: i64) -> Option<&'static encoding_rs::Encoding> {
+    Some(match number {
+        128 => encoding_rs::SHIFT_JIS,
+        129 => encoding_rs::EUC_KR,
+        134 => encoding_rs::GBK,
+        136 => encoding_rs::BIG5,
+        161 => encoding_rs::WINDOWS_1253,
+        162 => encoding_rs::WINDOWS_1254,
+        163 => encoding_rs::WINDOWS_1258,
+        177 => encoding_rs::WINDOWS_1255,
+        178 => encoding_rs::WINDOWS_1256,
+        186 => encoding_rs::WINDOWS_1257,
+        204 => encoding_rs::WINDOWS_1251,
+        222 => encoding_rs::WINDOWS_874,
+        238 => encoding_rs::WINDOWS_1250,
+        _ => return None,
+    })
+}
+
+/// The characters a rich text file writes by name.
+fn named(word: &str) -> Option<char> {
+    Some(match word {
+        "lquote" => '\u{2018}',
+        "rquote" => '\u{2019}',
+        "ldblquote" => '\u{201c}',
+        "rdblquote" => '\u{201d}',
+        "endash" => '\u{2013}',
+        "emdash" => '\u{2014}',
+        "bullet" => '\u{2022}',
+        "enspace" => '\u{2002}',
+        "emspace" => '\u{2003}',
+        "zwj" => '\u{200d}',
+        "zwnj" => '\u{200c}',
+        "ltrmark" => '\u{200e}',
+        "rtlmark" => '\u{200f}',
+        _ => return None,
+    })
+}
+
 /// The deepest groups are nested in a rich text file before the rest is
 /// left out.
 const MAX_DEPTH: usize = 256;
@@ -273,9 +314,18 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
         hidden: bool,
         /// Characters to skip after `\u`.
         skip: usize,
+        /// The code page of the font in use, where it has one of its own.
+        code: Option<&'static encoding_rs::Encoding>,
     }
-    let mut code: &'static encoding_rs::Encoding = encoding_rs::WINDOWS_1252;
-    let mut groups = vec![Group { style: Style::default(), hidden: false, skip: 1 }];
+    let first = Group { style: Style::default(), hidden: false, skip: 1, code: None };
+    let mut page: &'static encoding_rs::Encoding = encoding_rs::WINDOWS_1252;
+    // The fonts that have a code page of their own, the one the font table
+    // is telling of, and the one used where none is named.
+    let mut fonts: std::collections::HashMap<i64, &'static encoding_rs::Encoding> = Default::default();
+    let (mut font, mut usual) = (0i64, 0i64);
+    // The first half of a character written as two `\u`.
+    let mut half: Option<u32> = None;
+    let mut groups = vec![first.clone()];
     // Bytes written as `\'hh`, decoded together in the file's code page.
     let mut pending: Vec<u8> = Vec::new();
     let mut words = String::new();
@@ -292,9 +342,11 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
     };
     let mut at = 0;
     while at < bytes.len() && !out.partial {
-        let top = groups.last().cloned().unwrap_or(Group { style: Style::default(), hidden: false, skip: 1 });
+        let top = groups.last().cloned().unwrap_or_else(|| first.clone());
+        let code = top.code.unwrap_or(page);
         match bytes[at] {
             b'{' => {
+                skipping = 0;
                 flush(&mut pending, &mut words, code);
                 if !top.hidden {
                     out.text(&words, &top.style);
@@ -309,6 +361,7 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                 at += 1;
             }
             b'}' => {
+                skipping = 0;
                 flush(&mut pending, &mut words, code);
                 if !top.hidden {
                     out.text(&words, &top.style);
@@ -400,8 +453,23 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                             if let Some(found) = encoding_rs::Encoding::for_label(format!("windows-{page}").as_bytes())
                                 .or_else(|| encoding_rs::Encoding::for_label(format!("cp{page}").as_bytes()))
                             {
-                                code = found;
+                                page = found;
                             }
+                        }
+                    }
+                    "deff" => usual = number.unwrap_or(0),
+                    "fcharset" => {
+                        if let Some(own) = charset(number.unwrap_or(0)) {
+                            fonts.insert(font, own);
+                        }
+                    }
+                    // In the font table, the font told of; elsewhere, the
+                    // font from here on.
+                    "f" if top.hidden => font = number.unwrap_or(0),
+                    "f" => {
+                        flush(&mut pending, &mut words, code);
+                        if let Some(group) = groups.last_mut() {
+                            group.code = fonts.get(&number.unwrap_or(0)).copied();
                         }
                     }
                     "uc" => {
@@ -414,7 +482,14 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                         if let Some(unit) = number {
                             // A 16-bit value, written signed.
                             let unit = (unit as i16) as u16 as u32;
-                            words.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                            match (half.take(), unit) {
+                                (_, 0xd800..=0xdbff) => half = Some(unit),
+                                (Some(first), 0xdc00..=0xdfff) => {
+                                    let whole = 0x1_0000 + ((first - 0xd800) << 10) + (unit - 0xdc00);
+                                    words.push(char::from_u32(whole).unwrap_or('\u{fffd}'));
+                                }
+                                _ => words.push(char::from_u32(unit).unwrap_or('\u{fffd}')),
+                            }
                         }
                         skipping = top.skip;
                     }
@@ -443,7 +518,10 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                                 "ul" => group.style.underline = on,
                                 "ulnone" => group.style.underline = false,
                                 "strike" => group.style.strike = on,
-                                _ => group.style = Style::default(),
+                                _ => {
+                                    group.style = Style::default();
+                                    group.code = fonts.get(&usual).copied();
+                                }
                             }
                         }
                     }
@@ -451,7 +529,16 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                         // Raw bytes of something embedded: stepped over.
                         at = at.saturating_add(number.unwrap_or(0).max(0) as usize).min(bytes.len());
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(c) = named(word) {
+                            if skipping > 0 {
+                                skipping -= 1;
+                            } else {
+                                flush(&mut pending, &mut words, code);
+                                words.push(c);
+                            }
+                        }
+                    }
                 }
             }
             b'\r' | b'\n' => at += 1,
@@ -478,8 +565,8 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
             }
         }
     }
-    flush(&mut pending, &mut words, code);
     if let Some(top) = groups.last() {
+        flush(&mut pending, &mut words, top.code.unwrap_or(page));
         if !top.hidden {
             out.text(&words, &top.style);
         }

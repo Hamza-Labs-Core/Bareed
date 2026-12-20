@@ -753,6 +753,23 @@ unsafe fn filter_calls(no_files: bool) -> bool {
         same(libc::SYS_clone3 as u32, 0, 1),
         give(ABSENT),
     ]);
+    // Limits of this process only: one set on another, such as the
+    // processor time it may use, has the system end it. And no word that a
+    // pipe's news should be sent, as a signal, to another process
+    // (F_SETOWN and F_SETOWN_EX).
+    program.extend([
+        same(libc::SYS_prlimit64 as u32, 0, 4),
+        load(16),
+        same(0, 1, 0),
+        give(REFUSE),
+        give(ALLOW),
+        same(libc::SYS_fcntl as u32, 0, 5),
+        load(24),
+        same(libc::F_SETOWN as u32, 1, 0),
+        same(15, 0, 1),
+        give(REFUSE),
+        give(ALLOW),
+    ]);
     let mut refused: Vec<libc::c_long> = vec![
         // The network.
         libc::SYS_socket,
@@ -952,7 +969,7 @@ fn cell() -> std::io::Result<tempfile::TempDir> {
     #[cfg(windows)]
     {
         static SWEPT: std::sync::Once = std::sync::Once::new();
-        SWEPT.call_once(sweep);
+        SWEPT.call_once(|| sweep(&std::env::temp_dir(), Duration::from_secs(60)));
     }
     tempfile::Builder::new().prefix(CELL).tempdir()
 }
@@ -963,14 +980,19 @@ const CELL: &str = "bareed-viewer-";
 /// Folders left behind when Bareed was ended before it could remove them,
 /// each with the container's leave to read it: removed, once in every run,
 /// before the first engine process starts. One that an engine process of
-/// another Bareed is still in cannot be removed on Windows, and stays.
+/// another Bareed is still in cannot be removed on Windows, and stays; one
+/// newer than `age` stays too, as its process may be about to start.
 #[cfg(windows)]
-fn sweep() {
-    let Ok(folders) = std::fs::read_dir(std::env::temp_dir()) else { return };
+fn sweep(within: &std::path::Path, age: Duration) {
+    let Ok(folders) = std::fs::read_dir(within) else { return };
     for folder in folders.flatten() {
         let named = folder.file_name().to_str().is_some_and(|name| name.starts_with(CELL));
         // A folder of that name, not a link to somewhere else.
-        if named && folder.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let old = || {
+            let made = folder.metadata().and_then(|about| about.modified());
+            made.is_ok_and(|made| made.elapsed().is_ok_and(|since| since >= age))
+        };
+        if named && folder.file_type().is_ok_and(|kind| kind.is_dir()) && old() {
             let _ = std::fs::remove_dir_all(folder.path());
         }
     }
@@ -2091,6 +2113,24 @@ mod tests {
             assert_eq!(engine.link(0, 0.5, 0.5), None);
             assert_eq!(engine.find("a", &cancel), (Vec::new(), false));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folders_left_behind_are_removed_and_nothing_else_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("bareed-viewer-left");
+        let other = temp.path().join("bareed-other");
+        let file = temp.path().join("bareed-viewer-file");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(&file, b"kept").unwrap();
+        // One just made may be another Bareed's, about to be used.
+        sweep(temp.path(), Duration::from_secs(60));
+        assert!(left.exists());
+        sweep(temp.path(), Duration::ZERO);
+        assert!(!left.exists());
+        assert!(other.exists() && file.exists());
     }
 
     #[test]

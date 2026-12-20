@@ -1119,7 +1119,14 @@ fn reaches(pid: u32) -> bool {
         // pidfd_open, then pidfd_send_signal.
         let handle = libc::syscall(434, pid, 0);
         let by_handle = handle >= 0 && libc::syscall(424, handle as libc::c_int, 0, std::ptr::null::<u8>(), 0u32) == 0;
-        tries.iter().any(|done| *done == 0) || by_handle
+        // A limit set on it (here only read), and a pipe whose news it
+        // would be sent as signals.
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let by_limit =
+            libc::syscall(libc::SYS_prlimit64, pid, libc::RLIMIT_CPU, std::ptr::null::<libc::rlimit>(), &raw mut limit) == 0;
+        let mut ends = [0 as libc::c_int; 2];
+        let by_pipe = libc::pipe(ends.as_mut_ptr()) == 0 && libc::fcntl(ends[0], libc::F_SETOWN, pid) == 0;
+        tries.iter().any(|done| *done == 0) || by_handle || by_limit || by_pipe
     }
     #[cfg(target_os = "macos")]
     unsafe {
