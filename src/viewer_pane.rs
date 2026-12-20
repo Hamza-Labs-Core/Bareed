@@ -1266,7 +1266,10 @@ pub(crate) fn quick_print(source: Source) {
 fn fault(fault: spool::Fault) -> String {
     match fault {
         spool::Fault::NoPrinter => i18n::tr("Bareed found no default printer. Choose Print… to pick a printer.").into(),
-        spool::Fault::Failed => i18n::tr("The printer didn't take the file. Choose Print… to try another way.").into(),
+        spool::Fault::Failed | spool::Fault::NoDialog => {
+            i18n::tr("The printer didn't take the file. Choose Print… to try another way.").into()
+        }
+        spool::Fault::Cancelled => i18n::tr("Nothing was printed.").into(),
     }
 }
 
@@ -1275,12 +1278,17 @@ fn quick_print_file(store: &store::Store, source: &Source) -> Result<String, Str
     let kind = viewers::detect(&name, &bytes).map_err(Refusal::message)?;
     let job = spool::Job::start(&name).map_err(fault)?;
     let (pages, left_out) = print_to(job, |each| viewers::print_each(kind, &name, bytes, each))?;
-    let shown = crate::bidi::isolate_auto(&name);
-    Ok(if left_out {
+    Ok(sent(&name, pages, left_out))
+}
+
+/// What the reader is told once a job has gone to the printer.
+fn sent(name: &str, pages: usize, left_out: bool) -> String {
+    let shown = crate::bidi::isolate_auto(name);
+    if left_out {
         i18n::tr2("Sent the first {} pages of {} to the printer. Open or save it to print all of it.", &pages, &shown)
     } else {
         i18n::tr1("Sent {} to the printer.", &shown)
-    })
+    }
 }
 
 /// Feeds a print job the pages `draw` makes, one at a time, and sends it.
@@ -1317,9 +1325,10 @@ fn print_to(
     Ok(done)
 }
 
-/// Print…: every page as a picture in a print view, as Bareed prints
-/// messages, for choosing a printer and its settings there. Nothing in the
-/// file runs on the way.
+/// Print…: the system's print dialog, for choosing a printer and its
+/// settings, then every page sent there as a picture. Where there is no
+/// such dialog, the pictures go into a print view, as Bareed prints
+/// messages. Nothing in the file runs on the way.
 pub(crate) fn print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
     if PRINTING.swap(true, Ordering::SeqCst) {
@@ -1339,6 +1348,15 @@ pub(crate) fn print(source: Source) {
 fn print_file(store: &store::Store, source: &Source) -> Result<String, String> {
     let (name, bytes) = load(store, source)?;
     let kind = viewers::detect(&name, &bytes).map_err(Refusal::message)?;
+    match spool::Job::choose(&name) {
+        Ok(job) => {
+            let (pages, left_out) = print_to(job, |each| viewers::print_each(kind, &name, bytes, each))?;
+            return Ok(sent(&name, pages, left_out));
+        }
+        // No system dialog here: the print view.
+        Err(spool::Fault::NoDialog) => {}
+        Err(other) => return Err(fault(other)),
+    }
     let (pages, left_out) = viewers::print_pictures(kind, &name, bytes).map_err(Refusal::message)?;
     let html = print_document(&name, &pages, left_out)?;
     let path = crate::print::write_document(&store.root, &source.account, &html).map_err(|e| e.to_string())?;

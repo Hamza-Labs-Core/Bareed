@@ -479,6 +479,70 @@ fn the_save_all_dialog_has_a_checkbox_for_every_file() {
 }
 
 #[test]
+fn back_puts_the_keys_on_the_preview_button_of_the_row_the_file_came_from() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, WindowEvent};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let ui = Desktop::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let file = |name: &str| crate::Attachment {
+        name: name.into(),
+        size: "1 KB".into(),
+        risky: false,
+        viewable: true,
+        menu: ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())),
+    };
+    ui.set_attachments(ModelRc::new(VecModel::from(vec![file("one.pdf"), file("two.pdf")])));
+    // What the row asks for, in order: (action, row).
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let saw = asked.clone();
+    ui.on_attachment(move |action, row| saw.borrow_mut().push((action.to_string(), row)));
+    // Back closes the file, as the app does.
+    let weak = ui.as_weak();
+    ui.on_file_action(move |name| {
+        if name == "back" {
+            weak.unwrap().set_file_view(crate::FileView::default());
+        }
+    });
+    let press = |key: slint::SharedString| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: key });
+        slint::platform::update_timers_and_animations();
+    };
+    slint::platform::update_timers_and_animations();
+    // Before any file was shown, Enter is not on a Preview button.
+    press(Key::Return.into());
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+    // The second row's file is shown...
+    let preview = ElementHandle::find_by_accessible_label(&ui, &i18n::tr1("Show {} here", &"two.pdf")).next().expect("the second row's Preview");
+    preview.invoke_accessible_default_action();
+    assert_eq!(*asked.borrow(), [("Preview".to_owned(), 1)]);
+    ui.set_file_view(crate::FileView { open: true, state: "ready".into(), name: "two.pdf".into(), ..Default::default() });
+    slint::platform::update_timers_and_animations();
+    // ...and while it is, Enter does not reach the row under it.
+    press(Key::Return.into());
+    assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+
+    // Back: the file is gone and the keys are on that row's Preview button.
+    let back = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Back to message")).next().expect("Back");
+    back.invoke_accessible_default_action();
+    slint::platform::update_timers_and_animations();
+    assert!(!ui.get_file_view().open);
+    assert_eq!((ui.get_file_return(), ui.get_file_return_tick()), (1, 1));
+    press(Key::Return.into());
+    assert_eq!(*asked.borrow(), [("Preview".to_owned(), 1), ("Preview".to_owned(), 1)]);
+}
+
+#[test]
 fn a_copied_file_keeps_its_name_and_a_program_is_never_copied() {
     let file = source("a", "m", "Quarterly report.pdf");
     let copied = copy_file(
@@ -547,4 +611,13 @@ fn quick_print_sends_every_page_and_calls_the_job_off_when_one_fails() {
     assert_eq!(spool::Job::start("no printer").err(), Some(spool::Fault::NoPrinter));
     assert!(fault(spool::Fault::NoPrinter) != fault(spool::Fault::Failed));
     assert!(!fault(spool::Fault::NoPrinter).is_empty());
+    // Print… asks the system's dialog first. Closing it prints nothing and says so.
+    assert_eq!(spool::Job::choose("cancelled").err(), Some(spool::Fault::Cancelled));
+    assert_eq!(fault(spool::Fault::Cancelled), i18n::tr("Nothing was printed."));
+    // Where there is no dialog, Print… falls back to the print view.
+    assert_eq!(spool::Job::choose("no dialog").err(), Some(spool::Fault::NoDialog));
+    // A printer picked there gets the pages as a quick print does.
+    let job = spool::Job::choose("picked.pdf").unwrap();
+    assert_eq!(print_to(job, |mut each| Ok((usize::from(each(page(4, 2))), false))), Ok((1, false)));
+    assert_eq!(sent("a.pdf", 1, false), i18n::tr1("Sent {} to the printer.", &crate::bidi::isolate_auto("a.pdf")));
 }

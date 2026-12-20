@@ -6127,3 +6127,6 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
+
+msgid "Nothing was printed."
+msgstr "لم يُطبع شيء."

@@ -1,5 +1,8 @@
-//! Quick print: pictures of pages sent straight to this computer's default
-//! printer, with no window on the way.
+//! Printing a file's pages. Quick print sends pictures of the pages
+//! straight to this computer's default printer, with no window on the way.
+//! Print… first shows the system's own print dialog, where the reader
+//! picks the printer and its settings: the Windows print dialog, the Mac's
+//! print panel, GTK's print dialog on Linux.
 //!
 //! On Windows the pages are drawn onto the printer through GDI. On macOS
 //! and Linux they are put into one PDF of pictures: macOS takes it through
@@ -17,6 +20,10 @@ pub enum Fault {
     NoPrinter,
     /// The printer or the print service refused the job.
     Failed,
+    /// The reader closed the print dialog without printing.
+    Cancelled,
+    /// This computer has no system print dialog Bareed can show.
+    NoDialog,
 }
 
 /// One print job. Pages are added as they are drawn; `finish` sends it.
@@ -32,6 +39,16 @@ impl Job {
         // A job name is a plain, short line.
         let title: String = title.chars().filter(|c| !c.is_control()).take(120).collect();
         Ok(Job { inner: sys::Job::start(&title)?, done: false })
+    }
+
+    /// Starts a job on the printer the reader picks in the system's print
+    /// dialog. [`Fault::Cancelled`] if they close it without printing (on
+    /// Linux the dialog shows once the pages are ready, so that comes from
+    /// [`Job::finish`]); [`Fault::NoDialog`] where there is no such dialog.
+    /// Call it off the UI thread: it waits for the reader.
+    pub fn choose(title: &str) -> Result<Job, Fault> {
+        let title: String = title.chars().filter(|c| !c.is_control()).take(120).collect();
+        Ok(Job { inner: sys::Job::choose(&title)?, done: false })
     }
 
     /// Adds one page: `frame`, as large as fits the paper.
@@ -149,6 +166,13 @@ mod sys {
             }
             Ok(Job)
         }
+        pub fn choose(title: &str) -> Result<Job, Fault> {
+            match title {
+                "no dialog" => Err(Fault::NoDialog),
+                "cancelled" => Err(Fault::Cancelled),
+                _ => Job::start(title),
+            }
+        }
         pub fn page(&mut self, _frame: &Frame) -> Result<(), Fault> {
             PAGES.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -198,6 +222,68 @@ mod sys {
         fn PMRelease(object: *const c_void) -> i32;
     }
 
+    // The print panel is AppKit's. It is asked for by name through the
+    // Objective-C runtime: three classes' worth of calls need no more.
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    /// `[object name]`, for a call that takes nothing and gives a pointer.
+    /// Null if the object is null or does not answer to the name.
+    unsafe fn ask(object: *mut c_void, name: &std::ffi::CStr) -> *mut c_void {
+        if object.is_null() {
+            return std::ptr::null_mut();
+        }
+        let selector = sel_registerName(name.as_ptr());
+        let answers: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> u8 =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        if answers(object, sel_registerName(c"respondsToSelector:".as_ptr()), selector) == 0 {
+            return std::ptr::null_mut();
+        }
+        let send: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(object, selector)
+    }
+
+    /// Shows the Mac's print panel and gives the reader's choice: a print
+    /// info that is ours to release, as a number so it can cross threads.
+    /// Runs on the main thread, where AppKit shows its windows.
+    fn panel() -> Result<usize, Fault> {
+        // SAFETY: plain Objective-C calls with the argument and return
+        // types AppKit documents; every object is checked before use, and
+        // the copy made here is released here or by the job.
+        unsafe {
+            let shared = ask(objc_getClass(c"NSPrintInfo".as_ptr()), c"sharedPrintInfo");
+            let info = ask(shared, c"copy");
+            let panel = ask(objc_getClass(c"NSPrintPanel".as_ptr()), c"printPanel");
+            if info.is_null() || panel.is_null() {
+                ask(info, c"release");
+                return Err(Fault::NoDialog);
+            }
+            let run = sel_registerName(c"runModalWithPrintInfo:".as_ptr());
+            let answers: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> u8 =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            if answers(panel, sel_registerName(c"respondsToSelector:".as_ptr()), run) == 0 {
+                ask(info, c"release");
+                return Err(Fault::NoDialog);
+            }
+            let show: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            // 1 is OK (Print); anything else is the reader closing it.
+            if show(panel, run, info) != 1 {
+                ask(info, c"release");
+                return Err(Fault::Cancelled);
+            }
+            Ok(info as usize)
+        }
+    }
+
     /// Something Core Foundation made for us, given back when dropped.
     struct Held(*const c_void);
 
@@ -231,11 +317,24 @@ mod sys {
     pub struct Job {
         title: String,
         pages: Vec<(u32, u32, Vec<u8>)>,
+        /// What the reader chose in the print panel (a print info), or 0
+        /// for the default printer.
+        chosen: usize,
     }
 
     impl Job {
         pub fn start(title: &str) -> Result<Job, Fault> {
-            Ok(Job { title: title.to_owned(), pages: Vec::new() })
+            Ok(Job { title: title.to_owned(), pages: Vec::new(), chosen: 0 })
+        }
+
+        pub fn choose(title: &str) -> Result<Job, Fault> {
+            let (tell, told) = std::sync::mpsc::channel();
+            slint::invoke_from_event_loop(move || {
+                let _ = tell.send(panel());
+            })
+            .map_err(|_| Fault::NoDialog)?;
+            let chosen = told.recv().map_err(|_| Fault::NoDialog)??;
+            Ok(Job { title: title.to_owned(), pages: Vec::new(), chosen })
         }
 
         pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
@@ -244,9 +343,62 @@ mod sys {
             Ok(())
         }
 
-        /// Gives the PDF to the default printer through Core Printing: no
-        /// file is written, no window is shown and no program is started.
+        fn forget_choice(&mut self) {
+            if self.chosen != 0 {
+                // SAFETY: the print info was copied for this job and is released once.
+                unsafe { ask(self.chosen as *mut c_void, c"release") };
+                self.chosen = 0;
+            }
+        }
+
+        /// Gives the PDF to the printer through Core Printing: no file is
+        /// written and no program is started.
         pub fn finish(&mut self) -> Result<(), Fault> {
+            let sent = if self.chosen == 0 { self.send_to_default() } else { self.send_to_chosen() };
+            self.forget_choice();
+            sent
+        }
+
+        /// To the printer, with the settings, the reader chose in the panel.
+        fn send_to_chosen(&mut self) -> Result<(), Fault> {
+            if self.pages.is_empty() {
+                return Err(Fault::Failed);
+            }
+            let document = super::pdf(&self.pages);
+            self.pages.clear();
+            let (name, mime) = (string(&self.title).ok_or(Fault::Failed)?, string("application/pdf").ok_or(Fault::Failed)?);
+            // SAFETY: the print info is this job's; what it hands out stays
+            // its own and is not released here; every pointer is checked.
+            unsafe {
+                let info = self.chosen as *mut c_void;
+                let session = ask(info, c"PMPrintSession") as *const c_void;
+                let settings = ask(info, c"PMPrintSettings") as *const c_void;
+                let format = ask(info, c"PMPageFormat") as *const c_void;
+                if session.is_null() || settings.is_null() || format.is_null() {
+                    return Err(Fault::Failed);
+                }
+                let mut printer = std::ptr::null();
+                if PMSessionGetCurrentPrinter(session, &mut printer) != OK || printer.is_null() {
+                    return Err(Fault::NoPrinter);
+                }
+                let _ = PMPrintSettingsSetJobName(settings, name.0);
+                let data = Held(CFDataCreate(std::ptr::null(), document.as_ptr(), document.len() as isize));
+                if data.0.is_null() {
+                    return Err(Fault::Failed);
+                }
+                let provider = Held(CGDataProviderCreateWithCFData(data.0));
+                if provider.0.is_null() {
+                    return Err(Fault::Failed);
+                }
+                if PMPrinterPrintWithProvider(printer, settings, format, mime.0, provider.0) != OK {
+                    return Err(Fault::Failed);
+                }
+            }
+            Ok(())
+        }
+
+        /// To the default printer: no window is shown.
+        fn send_to_default(&mut self) -> Result<(), Fault> {
             if self.pages.is_empty() {
                 return Err(Fault::Failed);
             }
@@ -299,6 +451,7 @@ mod sys {
 
         pub fn abort(&mut self) {
             self.pages.clear();
+            self.forget_choice();
         }
     }
 }
@@ -312,11 +465,69 @@ mod sys {
     pub struct Job {
         title: String,
         pages: Vec<(u32, u32, Vec<u8>)>,
+        /// Show GTK's print dialog instead of using the default printer.
+        ask: bool,
+    }
+
+    /// GTK's print dialog, then the pages drawn for the printer chosen
+    /// there. Runs on GTK's own thread.
+    #[cfg(target_os = "linux")]
+    fn dialog(title: &str, pages: &[(u32, u32, Vec<u8>)]) -> Result<(), Fault> {
+        use gtk::gdk_pixbuf::prelude::*;
+        use gtk::prelude::*;
+        let mut pictures = Vec::with_capacity(pages.len());
+        for (_, _, jpeg) in pages {
+            let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+            let read = loader.write(jpeg);
+            let closed = loader.close();
+            match (read, closed, loader.pixbuf()) {
+                (Ok(()), Ok(()), Some(picture)) => pictures.push(picture),
+                _ => return Err(Fault::Failed),
+            }
+        }
+        let count = pictures.len() as i32;
+        let job = gtk::PrintOperation::new();
+        job.set_job_name(title);
+        job.set_n_pages(count);
+        job.connect_draw_page(move |_, paper, number| {
+            let Some(picture) = usize::try_from(number).ok().and_then(|number| pictures.get(number)) else { return };
+            let Some(paint) = paper.cairo_context() else { return };
+            let (width, height) = (picture.width() as f64, picture.height() as f64);
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            // As large as fits the paper, at the top, in the middle.
+            let fit = (paper.width() / width).min(paper.height() / height);
+            paint.translate((paper.width() - width * fit) / 2.0, 0.0);
+            paint.scale(fit, fit);
+            paint.set_source_pixbuf(picture, 0.0, 0.0);
+            let _ = paint.paint();
+        });
+        match job.run(gtk::PrintOperationAction::PrintDialog, None::<&gtk::Window>) {
+            Ok(gtk::PrintOperationResult::Apply | gtk::PrintOperationResult::InProgress) => Ok(()),
+            Ok(gtk::PrintOperationResult::Cancel) => Err(Fault::Cancelled),
+            _ => Err(Fault::Failed),
+        }
     }
 
     impl Job {
         pub fn start(title: &str) -> Result<Job, Fault> {
-            Ok(Job { title: title.to_owned(), pages: Vec::new() })
+            Ok(Job { title: title.to_owned(), pages: Vec::new(), ask: false })
+        }
+
+        /// GTK's dialog is shown by `finish`, once the pages are ready:
+        /// GTK draws them as soon as the reader presses Print.
+        #[cfg(target_os = "linux")]
+        pub fn choose(title: &str) -> Result<Job, Fault> {
+            if !gtk::is_initialized() {
+                return Err(Fault::NoDialog);
+            }
+            Ok(Job { title: title.to_owned(), pages: Vec::new(), ask: true })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn choose(_title: &str) -> Result<Job, Fault> {
+            Err(Fault::NoDialog)
         }
 
         pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
@@ -331,6 +542,16 @@ mod sys {
             if self.pages.is_empty() {
                 return Err(Fault::Failed);
             }
+            #[cfg(target_os = "linux")]
+            if self.ask {
+                let (title, pages) = (self.title.clone(), std::mem::take(&mut self.pages));
+                let (tell, told) = std::sync::mpsc::channel();
+                gtk::glib::idle_add_once(move || {
+                    let _ = tell.send(dialog(&title, &pages));
+                });
+                return told.recv().map_err(|_| Fault::Failed)?;
+            }
+            let _ = self.ask;
             let document = super::pdf(&self.pages);
             self.pages.clear();
             let mut child = Command::new("lp")
@@ -394,6 +615,52 @@ mod sys {
         fn GetDefaultPrinterW(buffer: *mut u16, size: *mut u32) -> i32;
     }
 
+    /// What the Windows print dialog is asked and answers (`PRINTDLGW`).
+    #[cfg_attr(target_pointer_width = "32", repr(C, packed))]
+    #[cfg_attr(not(target_pointer_width = "32"), repr(C))]
+    struct PrintDialog {
+        size: u32,
+        owner: *mut c_void,
+        dev_mode: *mut c_void,
+        dev_names: *mut c_void,
+        dc: *mut c_void,
+        flags: u32,
+        from_page: u16,
+        to_page: u16,
+        min_page: u16,
+        max_page: u16,
+        copies: u16,
+        instance: *mut c_void,
+        custom: isize,
+        print_hook: *const c_void,
+        setup_hook: *const c_void,
+        print_template_name: *const u16,
+        setup_template_name: *const u16,
+        print_template: *mut c_void,
+        setup_template: *mut c_void,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn PrintDlgW(dialog: *mut PrintDialog) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    /// No "selection" or page numbers to pick (the pages are pictures), no
+    /// "print to file", the printer does the copies, and the answer is a
+    /// drawing surface for the printer chosen.
+    const DIALOG_FLAGS: u32 = 0x4 | 0x8 | 0x100 | 0x4_0000 | 0x10_0000;
+
     #[link(name = "gdi32")]
     unsafe extern "system" {
         fn CreateDCW(driver: *const u16, device: *const u16, port: *const u16, mode: *const c_void) -> *mut c_void;
@@ -450,6 +717,48 @@ mod sys {
             if dc.is_null() {
                 return Err(Fault::NoPrinter);
             }
+            Job::begin(dc, title)
+        }
+
+        /// The Windows print dialog; the job goes to the printer picked there.
+        pub fn choose(title: &str) -> Result<Job, Fault> {
+            // SAFETY: an all-zero dialog request is a valid one; the size
+            // and flags are set before the call; what the dialog allocates
+            // is freed here, and the surface it returns becomes the job's.
+            let dc = unsafe {
+                let mut dialog: PrintDialog = std::mem::zeroed();
+                dialog.size = std::mem::size_of::<PrintDialog>() as u32;
+                // Over Bareed's window, which the reader has just clicked in.
+                dialog.owner = GetForegroundWindow();
+                dialog.flags = DIALOG_FLAGS;
+                let printed = PrintDlgW(&mut dialog) != 0;
+                let refused = if printed { 0 } else { CommDlgExtendedError() };
+                let (mode, names, dc) = (dialog.dev_mode, dialog.dev_names, dialog.dc);
+                if !mode.is_null() {
+                    GlobalFree(mode);
+                }
+                if !names.is_null() {
+                    GlobalFree(names);
+                }
+                if !printed {
+                    // No error code: the reader closed the dialog.
+                    return Err(match refused {
+                        0 => Fault::Cancelled,
+                        // PDERR_NODEFAULTPRN, PDERR_NODEVICES
+                        0x1008 | 0x1007 => Fault::NoPrinter,
+                        _ => Fault::Failed,
+                    });
+                }
+                dc
+            };
+            if dc.is_null() {
+                return Err(Fault::Failed);
+            }
+            Job::begin(dc, title)
+        }
+
+        /// Starts the document on a printer's drawing surface, which is the job's from here.
+        fn begin(dc: *mut c_void, title: &str) -> Result<Job, Fault> {
             let job = Job { dc: dc as usize };
             let name: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let info = DocInfo {
@@ -563,11 +872,12 @@ mod tests {
         let module = source[..at].rfind("\nmod sys {").unwrap();
         let guard = source[..module].lines().last().unwrap();
         assert_eq!(guard, r#"#[cfg(all(unix, not(target_os = "macos"), not(test)))]"#);
-        // The Mac's own printing calls, and nothing that shows a window.
+        // The Mac's own printing calls and its own print panel.
         let mac = source.find(r#"#[cfg(all(target_os = "macos", not(test)))]"#).unwrap();
         let mac = &source[mac..module];
         assert!(mac.contains(&["PMPrinterPrint", "WithProvider("].concat()));
-        for banned in ["std::process", "std::fs", "std::net", "NSPrintPanel", "NSOpenPanel"] {
+        assert!(mac.contains("NSPrintPanel"));
+        for banned in ["std::process", "std::fs", "std::net", "NSOpenPanel", "NSWorkspace"] {
             assert!(!mac.contains(banned), "{banned}");
         }
     }
