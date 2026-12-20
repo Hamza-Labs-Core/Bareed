@@ -5609,7 +5609,9 @@ mod rule_send_tests {
         let raw_text = String::from_utf8_lossy(&raw);
         assert!(raw_text.contains("Resent-From: me@bareed.example\r\n"));
         assert!(raw_text.contains("Resent-To: legal@work.test\r\n"));
-        assert!(raw_text.contains("From: partner@firm.test"));
+        let parsed = crate::provider::mime::read(&raw, t0.fixed_offset());
+        assert_eq!(parsed["from"]["emailAddress"]["address"], "partner@firm.test");
+        assert_eq!(parsed["resentFrom"], "me@bareed.example");
     }
 }
 
