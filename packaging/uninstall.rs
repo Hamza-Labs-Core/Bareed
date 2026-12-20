@@ -1254,9 +1254,17 @@ mod tests {
             if missing_worker {
                 sandbox.plan.worker = sandbox.temp.path().join("missing");
             }
-            // A program working in the folder keeps Windows from removing it.
-            let mut command = std::process::Command::new(system_folder().unwrap().join("cmd.exe"));
-            let inside = waiting(command.arg("/d").current_dir(&sandbox.plan.dir));
+            // A program with the folder open keeps Windows from removing it.
+            let inside = {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+                fs::File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&sandbox.plan.dir)
+                    .unwrap()
+            };
             assert!(sandbox.run().is_err());
             assert!(sandbox.can_retry());
             let programs = sandbox.temp.path().join("Local/Programs");
