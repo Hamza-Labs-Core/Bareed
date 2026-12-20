@@ -706,7 +706,8 @@ pub(crate) mod auth_tests {
             "dkim=fail header.d=other.test; dkim=pass header.d=example.test",
         ] {
             let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
-                .replace("dkim=pass (signature was verified)\r\n header.d=relay.other.test", clauses);
+                .replace("dkim=pass (signature was verified)\r\n header.d=relay.other.test", clauses)
+                .replace("To: user@example.test", "To: user@recipient.test");
             check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
             let d = details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap();
             assert_eq!(d["auth"]["dkim"], "pass");
@@ -716,8 +717,21 @@ pub(crate) mod auth_tests {
     #[test]
     fn signed_chips_accept_the_shared_header_i_verdict() {
         let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
-            .replace("header.d=relay.other.test", "header.i=@mail.example.test");
+            .replace("header.d=relay.other.test", "header.i=@mail.example.test")
+            .replace("To: user@example.test", "To: user@recipient.test");
         check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
+    }
+
+    #[test]
+    fn replayed_signed_chips_drop_verified_when_not_addressed_to_account() {
+        let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+            .replace("header.d=relay.other.test", "header.d=example.test");
+        check_chips(
+            raw.as_bytes(),
+            pictures::Authorship::NotAddressedToYou { domain: "example.test".into() },
+        );
+        let with_list = raw.replace("Subject: wire\r\n", "Subject: wire\r\nList-Id: <news.example.test>\r\n");
+        check_chips(with_list.as_bytes(), pictures::Authorship::Signed("example.test".into()));
     }
 
     #[test]
