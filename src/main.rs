@@ -370,6 +370,8 @@ impl WorkQueues {
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
+            // Updating a linked copy reads its server rule again first.
+            Some("update-rule-copy") => true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
@@ -1136,6 +1138,10 @@ fn workers(
                     }
                     if op == "import-server-rules" {
                         w.finish_rule_copy(&account, result.map_err(|e| e.to_string()), &ui);
+                        return;
+                    }
+                    if matches!(op.as_str(), "update-rule-copy" | "rule-link") {
+                        w.finish_rule_link(&account, result.map_err(|e| e.to_string()), &ui);
                         return;
                     }
                     if op == "server-rules" {

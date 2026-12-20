@@ -1816,7 +1816,7 @@ export component Desktop inherits Window {
         if (action == "Run on folder") { return Icons.inbox; }
         if (action == "Move up") { return Icons.move-up; }
         if (action == "Move down") { return Icons.move-down; }
-        if (action == "Delete") { return Icons.delete; }
+        if (action == "Delete" || action == "Delete copy") { return Icons.delete; }
         if (action == "Reconnect") { return Icons.link; }
         return root.no-image;
     }
@@ -1951,6 +1951,18 @@ export component Desktop inherits Window {
         if (id == "Copy") { return @tr("Copy"); }
         if (id == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (id == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
+        if (id == "Open server rule") { return @tr("Open server rule"); }
+        if (id == "Open copy") { return @tr("Open copy"); }
+        if (id == "Unlink") { return @tr("Unlink"); }
+        if (id == "Update copy") { return @tr("Update copy"); }
+        if (id == "Keep my copy as it is") { return @tr("Keep my copy as it is"); }
+        if (id == "Delete copy") { return @tr("Delete copy"); }
+        if (id == "Keep as unlinked") { return @tr("Keep as unlinked"); }
+        if (id == "Keep this copy") { return @tr("Keep this copy"); }
+        if (id == "Versions") { return @tr("Versions"); }
+        if (id == "View") { return @tr("View"); }
+        if (id == "Restore") { return @tr("Restore"); }
+        if (id == "Delete other copy") { return @tr("Delete other copy"); }
         if (id == "Move up") { return @tr("Move up"); }
         if (id == "Move down") { return @tr("Move down"); }
         // The command keeps its name (shortcuts, tests); the button says what it does.

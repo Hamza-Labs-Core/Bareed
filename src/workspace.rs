@@ -482,6 +482,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 mod server;
 mod rules_view;
 mod rules_import;
+mod rules_link;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -5826,8 +5827,10 @@ impl Workspace {
                         } else {
                             rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, when, then);
                         }
-                        // A copy of a server rule says what it left out.
-                        if let Some(note) = rules_import::left_out(&v) {
+                        // A copy of a server rule says what it is linked
+                        // to and what it left out; a rule says how many
+                        // versions it keeps.
+                        if let Some(note) = self.link_details(&v) {
                             body = note;
                         }
                     }
@@ -6043,6 +6046,8 @@ impl Workspace {
                 .iter()
                 .find(|a| a.id == self.picked_account)
                 .is_some_and(|a| a.directory_consent_missing);
+        // A Bareed rule's commands follow its link and its versions.
+        let rule_tools = rules_link::tools(&self.selected);
         sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
@@ -6054,7 +6059,7 @@ impl Workspace {
             }
             ("Accounts", true) => &["Add account", "Reconnect", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
-            ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
+            ("Rules", true) => rule_tools.as_slice(),
             ("Rules", false) => &["New"],
             ("Drafts", true) if self.folder == "@scheduled" => {
                 &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
@@ -6531,6 +6536,9 @@ impl Workspace {
             return self.rule_from_message(ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
+            return done;
+        }
+        if let Some(done) = self.rules_link_command(action, ui) {
             return done;
         }
         if let Some(done) = self.rules_view_command(action, ui) {
@@ -7484,6 +7492,12 @@ impl Workspace {
         }
         if ui.get_form() == rules_import::FORM {
             return self.submit_rule_copy(action, ui);
+        }
+        if ui.get_form() == rules_link::VERSIONS {
+            return self.submit_versions(action, ui);
+        }
+        if ui.get_form() == rules_link::KEEP_FORM {
+            return self.submit_keep_copy(action, ui);
         }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
@@ -12570,6 +12584,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod kit_shots;
     mod rules_copy;
+    mod rules_link;
     mod rules_stale;
     use super::*;
     use slint::ComponentHandle;
