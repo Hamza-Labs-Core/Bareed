@@ -32,8 +32,19 @@ const RISKY: &[&str] = &[
     "mshxml", "msh1xml", "msh2xml", "msi", "msix", "msixbundle", "msp", "mst", "msu", "ocx", "ops", "osd",
     "pcd", "pif", "pkg", "pl", "plg", "prf", "prg", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psd1",
     "psm1", "py", "pyc", "pyo", "pyw", "rb", "reg", "rpm", "run", "scf", "scr", "sct", "settingcontent-ms",
+    "library-ms", "search-ms", "searchconnector-ms", "theme", "themepack", "website",
     "sh", "shb", "shs", "sys", "terminal", "url", "vb", "vbe", "vbp", "vbs", "vhd", "vhdx", "vsmacros", "vsw",
     "webloc", "workflow", "ws", "wsc", "wsf", "wsh", "xbap", "xll", "xnk",
+];
+
+/// Files that point somewhere else: shortcuts, library and search files.
+/// Windows may read the place they point to as soon as a folder holding one
+/// is shown, which can hand the user's sign-in to a stranger's server. The
+/// mark of a downloaded file does not stop that, so Bareed never saves one;
+/// Outlook blocks them too.
+const LEAKY: &[&str] = &[
+    "appref-ms", "desktop", "library-ms", "lnk", "scf", "search-ms", "searchconnector-ms", "settingcontent-ms",
+    "theme", "themepack", "url", "webloc", "website",
 ];
 
 /// The only kinds of file Bareed opens: documents, pictures and media that
@@ -112,6 +123,29 @@ pub(crate) fn extension(name: &str) -> String {
 pub fn risky(name: &str) -> bool {
     let ext = extension(name);
     !ext.is_empty() && RISKY.contains(&ext.as_str())
+}
+
+/// True for files that can act from a folder that is only looked at. A folder's
+/// own settings file does it by its name, not its ending.
+pub fn leaky(name: &str) -> bool {
+    LEAKY.contains(&extension(name).as_str())
+        || matches!(safe_name(name).to_ascii_lowercase().as_str(), "desktop.ini" | "autorun.inf")
+}
+
+/// Why a file is not saved, if it is one Bareed never saves.
+pub fn unsafe_to_save(name: &str) -> Option<String> {
+    leaky(name).then(|| {
+        crate::i18n::tr1(
+            "Bareed won't save {}. A file of this kind can send your Windows sign-in to a stranger as soon as you open its folder.",
+            &crate::bidi::isolate_auto(&safe_name(name)),
+        )
+    })
+}
+
+/// What a save adds to its message when the disk could not keep the mark of
+/// a downloaded file.
+pub fn unmarked_note() -> &'static str {
+    crate::i18n::tr("This drive can't mark files as downloaded from the internet, so take care when you open it.")
 }
 
 /// True for the passive kinds of file Bareed opens; everything else can only be saved.
@@ -323,19 +357,26 @@ pub fn decode(file: &Value) -> Result<(String, Vec<u8>)> {
 
 /// Writes a file the user saved. On Windows the file is marked as coming
 /// from the internet where the disk allows it, so Office and SmartScreen
-/// treat it with the same care as a browser download.
-pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+/// treat it with the same care as a browser download. True if it was
+/// marked: not every file system keeps the mark (FAT, network shares), and a
+/// saved file is still saved.
+pub fn write(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if let Some(why) = path.file_name().and_then(|name| unsafe_to_save(&name.to_string_lossy())) {
+        return Err(why.into());
+    }
     std::fs::write(path, bytes)?;
-    // Not every file system keeps the mark (FAT, network shares); a saved file is still saved.
-    let _ = mark_downloaded(path);
-    Ok(())
+    Ok(mark_downloaded(path).is_ok())
 }
 
 /// Writes a file into a folder the user chose, under its own name. A file
 /// already there is never replaced: the new one gets a number, as a browser
-/// download does.
-pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+/// download does. Gives the file's place, and whether it was marked as
+/// downloaded.
+pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<(PathBuf, bool)> {
     use std::io::Write;
+    if let Some(why) = unsafe_to_save(name) {
+        return Err(why.into());
+    }
     let name = safe_name(name);
     let (stem, ext) = split(&name);
     // Written whole under a name of its own first, in the same folder, so
@@ -358,8 +399,8 @@ pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         let path = folder.join(file);
         match place(&part, &path) {
             Ok(()) => {
-                let _ = mark_downloaded(&path);
-                return Ok(path);
+                let marked = mark_downloaded(&path).is_ok();
+                return Ok((path, marked));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -403,7 +444,7 @@ pub fn mark_downloaded(path: &Path) -> Result<()> {
     {
         let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
-        std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:internet\r\n")?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -729,6 +770,34 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
 mod tests {
     use super::*;
 
+    fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        super::write_new(folder, name, bytes).map(|(path, _)| path)
+    }
+
+    #[test]
+    fn files_that_act_from_a_folder_are_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["evil.library-ms", "EVIL.URL", "a.scf", "a.lnk", "a.search-ms .", "a.searchconnector-ms",
+            "a.settingcontent-ms", "a.appref-ms", "a.desktop", "a.theme", "\u{2067}report.lnk", "report.pdf.lnk",
+            "a\u{202E}fdp.url", "..\\a.url", "Desktop.ini", "AUTORUN.INF"]
+        {
+            assert!(leaky(name), "{name:?}");
+            assert!(risky(name) || name == "Desktop.ini", "{name:?}");
+            let why = write_new(dir.path(), name, b"x").unwrap_err().to_string();
+            assert!(why.contains("won't save"), "{why}");
+        }
+        for name in ["a.library-ms", "a.url", "a.lnk. ", "desktop.ini"] {
+            assert!(write(&dir.path().join(name), b"x").is_err(), "{name:?}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing was written");
+        for name in ["report.pdf", "photo.png", "setup.bin", "url", "lnk", "settings.ini", "invite.ics", "desktop.ini.txt"] {
+            assert!(!leaky(name), "{name:?}");
+            assert!(write_new(dir.path(), name, b"x").is_ok(), "{name:?}");
+        }
+        // Outlook opens these too.
+        assert!(openable("a.rtf") && openable("a.csv"));
+    }
+
     #[test]
     fn names_lose_folders_devices_hidden_dots_and_length() {
         assert_eq!(safe_name("..\\..\\Windows\\evil.exe"), "evil.exe");
@@ -928,13 +997,13 @@ mod tests {
     fn saved_and_marked_files_carry_the_mark_of_the_web() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.pdf");
-        write(&path, b"%PDF-").unwrap();
+        assert!(write(&path, b"%PDF-").unwrap(), "this disk keeps the mark");
         assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-");
         #[cfg(windows)]
         {
             let mut stream = path.as_os_str().to_owned();
             stream.push(":Zone.Identifier");
-            assert!(std::fs::read_to_string(stream).unwrap().contains("ZoneId=3"));
+            assert_eq!(std::fs::read_to_string(stream).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:internet\r\n");
         }
     }
 

@@ -2790,14 +2790,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
-        if !link_ui.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
-        let url = url.to_string();
-        let lower = url.to_ascii_lowercase();
-        if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+        let Some(ui) = link_ui.upgrade().filter(workspace_available) else { return };
+        // Only a cleaned http, https or mailto: link reaches the system.
+        if let Some(url) = provider::net::link_allowed(&url) {
             // Starting a browser can take a moment; never on the UI thread.
             std::thread::spawn(move || {
-                let _ = provider::net::open_browser(&url);
+                let _ = provider::net::open_link(&url, provider::net::open_browser);
             });
+        } else {
+            ui.set_status(i18n::tr("Bareed didn't open this link. It opens only safe web and email addresses.").into());
         }
     });
     viewer_pane::install(&ui, send.clone());
@@ -2835,6 +2836,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     return;
                 }
                 let Some(name) = w.attachment_name(i) else { return };
+                // Said before asking for a place; the job refuses it too.
+                if let Some(why) = attachments::unsafe_to_save(&name) {
+                    ui.set_status(why.into());
+                    return;
+                }
                 // The job names the file by id now, so the dialog saves this file.
                 let Some(mut job) = w.attachment_job(i, Some(String::new())) else { return };
                 // The dialog is started here, on the UI thread (macOS needs that),
@@ -3887,6 +3893,9 @@ fn diagnostics_omit_sensitive_payloads() {
 }
 
 fn main() {
+    // Before anything else can load a library.
+    #[cfg(windows)]
+    security::windows::system_libraries_only();
     install_diagnostics();
     #[cfg(unix)]
     {

@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 const MARKER: &str = ".bareed-session-v2";
 const PREFIX: &str = "bareed-session-";
-const LIFETIME: Duration = Duration::from_secs(86400);
+/// How long a copy of an opened attachment stays, in this run or a later one.
+const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const LIMIT: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const RETRY_LIMIT: Duration = Duration::from_millis(80);
@@ -40,6 +41,8 @@ pub fn notice(kept: bool) -> &'static str {
 
 struct Sweep {
     started: Instant,
+    /// What copies are aged against.
+    now: std::time::SystemTime,
     limit: Duration,
     #[cfg(windows)]
     retry_left: Duration,
@@ -49,6 +52,7 @@ impl Sweep {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            now: std::time::SystemTime::now(),
             limit: LIMIT,
             #[cfg(windows)]
             retry_left: RETRY_LIMIT,
@@ -630,15 +634,15 @@ fn remove_copy_at(
         }
     }
     let age = match policy {
-        Policy::Live(_) | Policy::Exit if attachment => return Ok(false),
-        Policy::Abandoned if attachment => LIFETIME,
+        // An app may still show it when Bareed closes, so it goes by age only.
+        Policy::Live(_) | Policy::Exit | Policy::Abandoned if attachment => LIFETIME,
         Policy::Live(age) => age,
         Policy::Abandoned => crate::print::PRINT_LIFETIME,
         _ => Duration::ZERO,
     };
     let mut file = read_private(path, true)?;
     let meta = file.metadata()?;
-    if !age.is_zero() && !meta.modified()?.elapsed().is_ok_and(|d| d >= age) {
+    if !age.is_zero() && !sweep.now.duration_since(meta.modified()?).is_ok_and(|d| d >= age) {
         return Ok(false);
     }
     if bytes[32..40] != meta.len().to_le_bytes() {
@@ -1236,6 +1240,44 @@ mod tests {
         let last = session.write_named("acct", "last.pdf", b"mail").unwrap();
         assert!(!session.clean(Policy::Account("acct"), &mut policy_sweep()).unwrap());
         assert!(!last.try_exists().unwrap());
+        assert!(edited.try_exists().unwrap());
+    }
+
+    #[test]
+    fn an_opened_attachment_goes_after_an_hour_while_bareed_runs() {
+        let base = tempfile::tempdir().unwrap();
+        let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+        let file = session.write("acct", "pdf", b"mail").unwrap();
+        let written = fs::metadata(&file).unwrap().modified().unwrap();
+        let minutes = |minutes: u64| Sweep {
+            now: written + Duration::from_secs(minutes * 60),
+            ..policy_sweep()
+        };
+        for policy in [Policy::Live(Duration::ZERO), Policy::Exit, Policy::Abandoned] {
+            session.clean(policy, &mut minutes(59)).unwrap();
+            assert!(file.try_exists().unwrap());
+        }
+        // Still open in a viewer: kept, and tried again by the next sweep.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let viewer = OpenOptions::new().read(true).share_mode(7).open(&file).unwrap();
+            let mut busy = Sweep { retry_left: Duration::ZERO, ..minutes(61) };
+            session.clean(Policy::Live(Duration::ZERO), &mut busy).unwrap();
+            assert!(file.try_exists().unwrap() && !busy.kept);
+            drop(viewer);
+        }
+        session.clean(Policy::Live(Duration::ZERO), &mut minutes(61)).unwrap();
+        assert!(!file.try_exists().unwrap());
+
+        // One the reader changed is theirs, however old.
+        let edited = session.write("acct", "pdf", b"mail").unwrap();
+        let mut perms = fs::metadata(&edited).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&edited, perms).unwrap();
+        fs::write(&edited, b"changed").unwrap();
+        session.clean(Policy::Live(Duration::ZERO), &mut minutes(6000)).unwrap();
         assert!(edited.try_exists().unwrap());
     }
 
