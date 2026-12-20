@@ -6401,8 +6401,8 @@ msgstr "تم حفظ وكيل الصور."
 msgid "Picture proxy turned off."
 msgstr "تم تعطيل وكيل الصور."
 
-msgid "Sender logos are looked up over the internet only for contacts, people you have written to, allowed senders, and messages you open. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown."
-msgstr "يُبحث عن شعارات المرسِلين عبر الإنترنت فقط لجهات الاتصال والأشخاص الذين راسلتهم والمرسِلين المسموح بهم والرسائل التي تفتحها. عند تفعيل «السؤال قبل تنزيل الصور»، لا تُجرى أي عمليات بحث جديدة وتُعرض الشعارات المخزّنة مسبقًا فقط."
+msgid "By default, verifies authenticated sender domains using your system DNS resolver and displays logos embedded in verified Mark Certificates, caching results locally. Lookups happen only for contacts, people you have written to, allowed senders, and messages you open. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown."
+msgstr "يتحقق افتراضيًا من نطاقات المرسِلين الموثَّقين باستخدام محلِّل DNS في النظام ويعرض الشعارات المضمّنة في شهادات العلامات الموثَّقة، مع تخزين النتائج محليًا. تُجرى عمليات البحث فقط لجهات الاتصال والأشخاص الذين راسلتهم والمرسِلين المسموح بهم والرسائل التي تفتحها. عند تفعيل «السؤال قبل تنزيل الصور»، لا تُجرى أي عمليات بحث جديدة وتُعرض الشعارات المخزّنة مسبقًا فقط."
 
 msgid "This message contains a tracking picture."
 msgstr "تحتوي هذه الرسالة على صورة تتبّع."
@@ -6433,6 +6433,9 @@ msgstr "تُبقى هذه الدعوات خارج تقويمك وتذكيرات�
 
 msgid "Close invitations list"
 msgstr "إغلاق قائمة الدعوات"
+
+msgid "Busy. Try again in a moment."
+msgstr "مشغول حاليًا. حاول مرة أخرى بعد لحظة."
 
 # --- Windows uninstaller (BareedUninstall.exe) ---
 

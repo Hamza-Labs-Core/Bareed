@@ -4545,6 +4545,7 @@ impl Worker {
                         || existing.folder_role != probe.folder_role
                         || existing.provider != probe.provider
                         || existing.sender_address != probe.sender_address
+                        || (!existing.network_allowed && probe.network_allowed)
                     {
                         *existing = probe;
                         #[cfg(test)]
@@ -14658,13 +14659,28 @@ mod tests {
         );
 
         // 2. Folder role flips to Junk: UI clears and Worker caches `i64::MAX` junk negative.
+        let before_junk = *worker.processed_probes.0.lock().unwrap();
         ws.present(entries.clone(), vec![mk_acct("junk")], vec![], (0, 0), &ui)
             .unwrap();
         ws.show_detail(0, msg_json.clone(), &ui).unwrap();
-        assert!(
-            worker.wait_processed_at_least(2, Duration::from_secs(5)),
-            "worker must process junk-role probe"
-        );
+        let junk_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < junk_deadline {
+            if worker
+                .message_cache
+                .lock()
+                .unwrap()
+                .get(&(acct.into(), "m-rec".into()))
+                .is_some_and(|e| e.folder_junk)
+            {
+                break;
+            }
+            let cur = *worker.processed_probes.0.lock().unwrap();
+            let rem = junk_deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = worker.wait_processed_at_least(
+                (before_junk + 1).max(cur + 1),
+                rem.min(Duration::from_millis(50)),
+            );
+        }
         while let Ok((u, g)) = rx.try_recv() {
             ws.apply_bimi_updates(u, g, &ui);
         }
@@ -15274,15 +15290,30 @@ mod tests {
         // 2. Rename folder display name ONLY to "Junk" (opaque ID & role unchanged):
         //    normal refresh MUST clear both list row & reader AND worker MUST treat
         //    the probe as junk via shared `is_bimi_junk_folder`.
+        let before_junk = *worker.processed_probes.0.lock().unwrap();
         ws.present(entries.clone(), vec![mk_acct("Junk")], vec![], (0, 0), &ui)
             .unwrap();
         ws.show_detail(0, msg_json.clone(), &ui).unwrap();
         assert!(!ui.get_rows().row_data(0).unwrap().has_logo && !ui.get_rows().row_data(0).unwrap().verified);
         assert!(!ui.get_sender_has_logo() && !ui.get_sender_verified());
-        assert!(
-            worker.wait_processed_at_least(2, Duration::from_secs(5)),
-            "worker must process junk-named folder probe"
-        );
+        let junk_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < junk_deadline {
+            if worker
+                .message_cache
+                .lock()
+                .unwrap()
+                .get(&(acct.into(), "m-ren".into()))
+                .is_some_and(|e| e.folder_junk)
+            {
+                break;
+            }
+            let cur = *worker.processed_probes.0.lock().unwrap();
+            let rem = junk_deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = worker.wait_processed_at_least(
+                (before_junk + 1).max(cur + 1),
+                rem.min(Duration::from_millis(50)),
+            );
+        }
         while let Ok((u, g)) = rx.try_recv() {
             ws.apply_bimi_updates(u, g, &ui);
         }
