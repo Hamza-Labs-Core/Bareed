@@ -899,7 +899,7 @@ pub(crate) fn link_server_rules(
     if rules.iter().any(ours) {
         let flags = linked::flags(account, &rules, &linked::listed(server));
         // The rules as copying maps them now, for the copies that changed.
-        let planned = if flags.iter().any(|f| f.to.is_some()) {
+        let planned: Vec<Vec<to_local::Copy>> = if flags.iter().any(|f| f.to.is_some()) {
             let config = s.config(account)?;
             let folders = to_local::folders(&config);
             let cx = to_local::Context {
@@ -908,21 +908,21 @@ pub(crate) fn link_server_rules(
                 folders: &folders,
                 labels: &result["capabilities"]["labels"],
             };
-            to_local::plan(server, &[], &[], &cx)
+            to_local::plan_all(server, &[], &[], &cx).0
         } else {
             vec![]
         };
         for r in rules.iter().filter(|r| ours(r)) {
             let id = val(r, "/id");
             let flag = flags.iter().find(|f| f.id == id);
-            let same = flag
+            let same: Option<&to_local::Copy> = flag
                 .and_then(|f| f.to.as_ref())
                 .and_then(|to| {
                     planned.iter().flatten().find(|c| {
                         c.server_id == linked::server_id(r) && &c.fingerprint == to
                     })
                 })
-                .filter(|c| linked::same_work(r, c));
+                .filter(|c| linked::same_work(r, *c));
             let turned_off = flag.is_some_and(|f| f.drift == linked::Drift::Changed)
                 && settled.is_some_and(|ids| ids.contains(&id));
             let tell = |rule: &mut Value| -> bool {
