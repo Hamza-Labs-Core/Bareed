@@ -2080,24 +2080,11 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
         target,
         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
     );
-    for (name, value) in &pairs {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match name.to_ascii_lowercase().as_str() {
-            "auto-submitted" => target["autoSubmitted"] = json!(trimmed.to_ascii_lowercase()),
-            "precedence" => target["precedence"] = json!(trimmed.to_ascii_lowercase()),
-            "list-id" => {
-                target["listId"] = json!(true);
-                target["listIdValue"] = json!(trimmed);
-            }
-            "x-bareed-auto" => target["bareedAuto"] = json!(trimmed),
-            "x-auto-response-suppress" => target["autoResponseSuppress"] = json!(trimmed),
-            "resent-from" => target["resentFrom"] = json!(trimmed),
-            "return-path" => target["returnPath"] = json!(trimmed),
-            _ => {}
-        }
+    if !pairs.is_empty() {
+        crate::rules::apply_loop_headers(
+            target,
+            pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+        );
     }
     if let Some(scl) = mapi_scl {
         target["exchangeScl"] = json!(scl);

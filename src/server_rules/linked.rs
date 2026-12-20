@@ -34,9 +34,10 @@ fn has_gap(rule: &Value, kind: &str) -> bool {
         .as_array()
         .is_some_and(|gaps| gaps.iter().any(|g| g["t"] == kind))
 }
-/// The server rules as a link sees them: each rule's ID with the
-/// fingerprints of the copies it has now, in the order the server runs them.
-pub type Listed = Vec<(String, Vec<String>)>;
+/// The server rules as a link sees them: each rule's ID, the fingerprints of
+/// the copies it has now, and whether the server rule is currently on, in the
+/// order the server runs them.
+pub type Listed = Vec<(String, Vec<String>, bool)>;
 /// What the server's `rules` are now. A fingerprint says what a rule matches
 /// and does, with the stopping rules before it; folders and labels are no
 /// part of it.
@@ -56,6 +57,7 @@ pub fn listed(rules: &[Value]) -> Listed {
             (
                 to_local::rule_id(r).to_owned(),
                 copies.into_iter().map(|c| c.fingerprint).collect(),
+                to_local::is_on(r),
             )
         })
         .collect()
@@ -135,7 +137,11 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 twin: twin.map(|t| val(&rules[t], "/id")),
             })
         };
-        let Some(current) = listed.iter().find(|(id, _)| id == sid).map(|(_, f)| f) else {
+        let Some(current) = listed
+            .iter()
+            .find(|(id, _, _)| id == sid)
+            .map(|(_, f, _)| f)
+        else {
             for &i in &group {
                 found[i] = flag(i, Drift::Deleted, None, "", None);
             }

@@ -849,10 +849,12 @@ fn save_rule_with_versions(s: &Store, account: &str, mut rule: Value) -> Result<
     s.set_rule_versions(account, &id, &versions)?;
     Ok(id)
 }
-/// Removes a Bareed rule and the versions kept beside it.
+/// Removes a Bareed rule, the versions kept beside it, and its send-tracking state.
 fn remove_rule(s: &Store, account: &str, id: &str) -> Result<()> {
     s.remove(account, "Rules", id)?;
-    s.set_rule_versions(account, id, &[])
+    s.set_rule_versions(account, id, &[])?;
+    let _ = s.clear_rule_send_state(account, id)?;
+    Ok(())
 }
 /// The Bareed rules of `account` that are linked copies, as a listing of its
 /// server rules names them, so a server rule can say it has one.
@@ -897,7 +899,8 @@ pub(crate) fn link_server_rules(
     let ours = |r: &Value| linked::linked(r) && r["source"]["account"] == account;
     let rules = s.rules(account)?;
     if rules.iter().any(ours) {
-        let flags = linked::flags(account, &rules, &linked::listed(server));
+        let listed = linked::listed(server);
+        let flags = linked::flags(account, &rules, &listed);
         // The rules as copying maps them now, for the copies that changed.
         let planned: Vec<Vec<to_local::Copy>> = if flags.iter().any(|f| f.to.is_some()) {
             let config = s.config(account)?;
@@ -915,6 +918,10 @@ pub(crate) fn link_server_rules(
         for r in rules.iter().filter(|r| ours(r)) {
             let id = val(r, "/id");
             let flag = flags.iter().find(|f| f.id == id);
+            let server_on = listed
+                .iter()
+                .find(|(sid, _, _)| sid == linked::server_id(r))
+                .is_some_and(|(_, _, on)| *on);
             let same: Option<&to_local::Copy> = flag
                 .and_then(|f| f.to.as_ref())
                 .and_then(|to| {
@@ -926,14 +933,34 @@ pub(crate) fn link_server_rules(
             let turned_off = flag.is_some_and(|f| f.drift == linked::Drift::Changed)
                 && settled.is_some_and(|ids| ids.contains(&id));
             let tell = |rule: &mut Value| -> bool {
-                if let Some(c) = same {
-                    return linked::follow(rule, c);
+                let mut changed = if let Some(c) = same {
+                    linked::follow(rule, c)
+                } else {
+                    let c = linked::set_flag(rule, flag);
+                    if turned_off {
+                        linked::keep(rule);
+                    }
+                    c || turned_off
+                };
+                // Never double-forward when a server rule is re-enabled while its
+                // linked Bareed send copy is on.
+                if server_on
+                    && rule["enabled"] == true
+                    && crate::rules::rule_has_send_action(rule)
+                {
+                    rule["enabled"] = json!(false);
+                    let sf = to_local::server_forwards_gap();
+                    let gaps = rule["source"]
+                        .as_object_mut()
+                        .map(|src| src.entry("gaps").or_insert_with(|| json!([])));
+                    if let Some(arr) = gaps.and_then(Value::as_array_mut) {
+                        if !arr.contains(&sf) {
+                            arr.push(sf);
+                        }
+                    }
+                    changed = true;
                 }
-                let changed = linked::set_flag(rule, flag);
-                if turned_off {
-                    linked::keep(rule);
-                }
-                changed || turned_off
+                changed
             };
             if !tell(&mut r.clone()) {
                 continue;
@@ -2639,12 +2666,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
-    // Messages moved to Junk on sync are remembered for a while, not forever.
-    s.prune_junk_filtered(account, chrono::Utc::now().timestamp() - crate::junk::FILTERED_DAYS * 86_400)?;
+    // Messages moved to Junk on sync and per-message rule send claims are
+    // remembered for a while, not forever.
+    let now_ts = chrono::Utc::now().timestamp();
+    s.prune_junk_filtered(account, now_ts - crate::junk::FILTERED_DAYS * 86_400)?;
+    s.prune_rule_send_state(account, now_ts - crate::rules::RULE_SENT_RETENTION_SECS)?;
     s.prune_layout(account)?;
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
     let rule_sends = if !new_inbox_ids.is_empty() {
-        execute_rule_sends(s, account, &new_inbox_ids, now, false).unwrap_or_else(|e| {
+        execute_rule_sends(s, account, &new_inbox_ids, now, false, false).unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
             RuleSendReport::default()
         })
@@ -2709,6 +2739,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         "unplaced": s.unplaced_count(account)?,
         "ruleSends": rule_sends.sent,
         "rulesPaused": rule_sends.paused,
+        "ruleSendsSkipped": rule_sends.skipped,
     }))
 }
 
@@ -3090,7 +3121,7 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-    policy_headers_locked(s, account, id, Some(selection), None)
+    policy_headers_locked(s, account, id, Some(selection), None, false)
 }
 fn policy_headers_locked(
     s: &Store,
@@ -3098,6 +3129,7 @@ fn policy_headers_locked(
     id: &str,
     selection: Option<Selection<'_>>,
     fetched_headers: Option<(&str, &str)>,
+    require_loop_headers: bool,
 ) -> Result<Value> {
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
@@ -3105,7 +3137,10 @@ fn policy_headers_locked(
         return Ok(Value::Null);
     }
     let msg = s.record(account, "Mail", id)?;
-    if msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+    let has_policy =
+        msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
+    let has_loop = msg["loopHeaders"].as_u64() == Some(crate::rules::LOOP_HEADERS_VERSION);
+    if has_policy && (!require_loop_headers || has_loop) {
         return Ok(msg);
     }
     let remote = required(&msg, "/remote")?;
@@ -3118,7 +3153,11 @@ fn policy_headers_locked(
         if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
         let mut patch = json!({});
         let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
-        crate::pictures::apply_policy_headers(&mut patch, parsed.iter().flat_map(|m| m.headers_raw()));
+        let pairs: Vec<(&str, &str)> = parsed.iter().flat_map(|m| m.headers_raw()).collect();
+        crate::pictures::apply_policy_headers(&mut patch, pairs.iter().copied());
+        if !pairs.is_empty() {
+            crate::rules::apply_loop_headers(&mut patch, pairs);
+        }
         return s.cache_policy_headers(account, id, &remote, &patch);
     }
     // Outlook Graph has an explicit `policy-headers` operation (`0x007D` + `0x4076`).
@@ -3659,9 +3698,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let headers = response["headers"].as_str().ok_or(crate::i18n::tr("Missing message headers."))?;
             if response["size"].is_u64() { message["size"] = response["size"].clone(); }
             if headers.trim().is_empty() { return reconstructed_details(&message, &config); }
-            if config["provider"] == "proton-native" && message["policyEvidenceVersion"].as_u64()
-                != Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
-                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)))?;
+            if config["provider"] == "proton-native"
+                && (message["policyEvidenceVersion"].as_u64()
+                    != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                    || message["loopHeaders"].as_u64()
+                        != Some(crate::rules::LOOP_HEADERS_VERSION))
+            {
+                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true)?;
             }
             return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
                 s.trusted_auth_host(account)?.as_deref());
@@ -3973,13 +4016,15 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let folder = required(b, "/folder")?;
             let confirm_sends = b["confirmSends"] == true;
             let skip_sends = b["skipSends"] == true;
+            let resend = b["resend"] == true;
             if !confirm_sends && !skip_sends {
-                let send_count = s.count_rule_sends(account, &folder)?;
-                if send_count > 0 {
+                let preview = s.count_rule_sends_detail(account, &folder)?;
+                if preview.new_sends > 0 || preview.already_sent > 0 {
                     return Ok(json!({
                         "needsConfirm": true,
                         "folder": folder,
-                        "sendCount": send_count,
+                        "sendCount": preview.new_sends,
+                        "alreadySent": preview.already_sent,
                         "matched": 0,
                         "sent": 0,
                     }));
@@ -3992,7 +4037,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             let matched = s.run_rules(account, &folder)?;
             let report = if confirm_sends && !skip_sends {
-                execute_rule_sends(s, account, &ids, now, true)?
+                execute_rule_sends(s, account, &ids, now, true, resend)?
             } else {
                 RuleSendReport::default()
             };
@@ -4001,6 +4046,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "sent": report.sent,
                 "queued": report.queued,
                 "paused": report.paused,
+                "skipped": report.skipped,
             }));
         }
         "folder" => {
@@ -5286,6 +5332,13 @@ pub(crate) struct RuleSendReport {
     pub sent: usize,
     pub paused: usize,
     pub failed: usize,
+    pub skipped: usize,
+}
+
+pub(crate) enum RedirectFallbackOutcome {
+    Sent,
+    Paused,
+    Failed(Value),
 }
 
 fn clear_rule_pause(rule: &mut Value) {
@@ -5422,7 +5475,7 @@ fn fetch_raw_message(
         let mut raw = Vec::new();
         match read_source(s, config, &remote, None, &mut raw) {
             Ok(true) if !raw.is_empty() && raw.len() as u64 <= crate::attachments::SEND_LIMIT => {
-                return Ok((raw, true));
+                return Ok((crate::rules::strip_bcc_headers(&raw), true));
             }
             Ok(_) => {}
             Err(e) => {
@@ -5431,7 +5484,125 @@ fn fetch_raw_message(
         }
     }
     let eml = reconstruct_eml(s, account, msg)?;
-    Ok((eml, false))
+    Ok((crate::rules::strip_bcc_headers(&eml), false))
+}
+
+/// Strips the `Resent-*` / `Auto-Submitted` / `X-Bareed-Auto` lines prepended
+/// by `rules::build_resent_raw` when recovering original message bytes from a
+/// queued redirect draft whose source record is no longer cached.
+fn strip_prepended_resent_headers(raw: &[u8]) -> Vec<u8> {
+    let mut rest = raw;
+    loop {
+        let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line = &rest[..=nl];
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let matches = line.iter().position(|&b| b == b':').is_some_and(|colon| {
+            let name = line[..colon].trim_ascii().to_ascii_lowercase();
+            name.starts_with(b"resent-")
+                || matches!(name.as_slice(), b"auto-submitted" | b"x-bareed-auto")
+        });
+        if matches {
+            rest = &rest[nl + 1..];
+        } else {
+            break;
+        }
+    }
+    crate::rules::strip_bcc_headers(rest)
+}
+
+/// Replaces a permanently-rejected `Resent-*` redirect draft with a
+/// forward-as-attachment (`.eml`) fallback draft, counting the fallback send
+/// against the per-rule and global hourly limits. Used both on immediate send
+/// rejection (`execute_rule_sends`) and on deferred outbox retries
+/// (`timed::deliver`).
+pub(crate) fn send_redirect_attachment_fallback(
+    s: &Store,
+    account: &str,
+    draft: &Value,
+    result: &Value,
+    raw_override: Option<(&[u8], &Value, &[String])>,
+    now: DateTime<Utc>,
+) -> Result<RedirectFallbackOutcome> {
+    use base64::Engine;
+    let failed_id = val(result, "/draftId");
+    let drop_id = if !failed_id.is_empty() {
+        failed_id
+    } else {
+        val(draft, "/id")
+    };
+    if !drop_id.is_empty() {
+        let _ = s.remove(account, "drafts", &drop_id);
+    }
+    let rule_id = val(draft, "/ruleId");
+    let rule_name = val(draft, "/ruleName");
+    if !rule_id.is_empty() {
+        match s.check_and_record_rule_send(account, &rule_id, now.timestamp())? {
+            crate::rules::RateDecision::Allow => {}
+            decision => {
+                tracing::warn!(account, rule_id, ?decision, "rule paused before redirect fallback send");
+                return Ok(RedirectFallbackOutcome::Paused);
+            }
+        }
+    }
+    let (raw_bytes, original, targets) = if let Some((raw, msg, targets)) = raw_override {
+        (
+            crate::rules::strip_bcc_headers(raw),
+            msg.clone(),
+            targets.to_vec(),
+        )
+    } else {
+        let own = s.own_addresses(account)?;
+        let targets = crate::rules::parse_target_addresses(&val(draft, "/to"), &own)?;
+        let source_id = val(draft, "/ruleSource");
+        let config = s.config(account)?;
+        let mut recovered: Option<(Vec<u8>, Value)> = None;
+        if !source_id.is_empty() {
+            if let Some(mut src) = s.record_if_present(account, "Mail", &source_id)? {
+                if let Ok((bytes, _)) = fetch_raw_message(s, account, &config, &mut src) {
+                    recovered = Some((bytes, src));
+                }
+            }
+        }
+        let (bytes, orig) = match recovered {
+            Some(pair) => pair,
+            None => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(val(draft, "/rawMime").as_bytes())?;
+                (
+                    strip_prepended_resent_headers(&decoded),
+                    json!({
+                        "id": source_id,
+                        "subject": draft["subject"],
+                    }),
+                )
+            }
+        };
+        (bytes, orig, targets)
+    };
+    let fb = crate::rules::build_redirect_attachment_draft(
+        &raw_bytes,
+        &original,
+        &targets,
+        &rule_id,
+        &rule_name,
+        now.timestamp(),
+    );
+    let fb_stored = s.store_item(account, "drafts", fb, false)?;
+    let fb_res = run_at(
+        s,
+        account,
+        json!({"op": "send", "body": fb_stored, "due": true}),
+        now,
+    )?;
+    if fb_res["error"].is_null() {
+        Ok(RedirectFallbackOutcome::Sent)
+    } else {
+        Ok(RedirectFallbackOutcome::Failed(fb_res))
+    }
 }
 
 /// Builds a redirect draft from `raw_bytes`. Uses RFC 5322 `Resent-*` only when
@@ -5494,6 +5665,7 @@ pub(crate) fn execute_rule_sends(
     message_ids: &[String],
     now: DateTime<Utc>,
     confirmed_manual_run: bool,
+    resend: bool,
 ) -> Result<RuleSendReport> {
     let mut rules = s.rules(account)?;
     let has_active_send_rule = |list: &[Value]| {
@@ -5547,10 +5719,12 @@ pub(crate) fn execute_rule_sends(
         // On Graph / native Proton, fetch full policy + loop headers before
         // deciding whether automatic send actions are safe to execute.
         if matches!(config["provider"].as_str(), Some("outlook" | "proton-native"))
-            && msg["policyEvidenceVersion"].as_u64() != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+            && (msg["policyEvidenceVersion"].as_u64()
+                != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                || msg["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
             && !val(&msg, "/remote").is_empty()
         {
-            match policy_headers_locked(s, account, msg_id, None, None) {
+            match policy_headers_locked(s, account, msg_id, None, None, true) {
                 Ok(updated) if updated.is_object() => msg = updated,
                 Ok(_) => {}
                 Err(e) => {
@@ -5560,6 +5734,7 @@ pub(crate) fn execute_rule_sends(
                         error = %e,
                         "skipping rule send because policy headers could not be verified"
                     );
+                    report.skipped += send_pairs.len();
                     continue;
                 }
             }
@@ -5567,6 +5742,7 @@ pub(crate) fn execute_rule_sends(
         if msg["protonBody"] == true && !msg["body"].is_object() {
             if let Err(e) = proton_body_locked(s, account, &mut msg, None) {
                 tracing::warn!(account, msg_id, error = %e, "could not fetch Proton body for rule send");
+                report.skipped += send_pairs.len();
                 continue;
             }
         }
@@ -5578,9 +5754,10 @@ pub(crate) fn execute_rule_sends(
             let rule_id = val(&rule, "/id");
             let rule_name = crate::store::display_rule_name(&rule);
             if paused_in_msg.contains(&rule_id) {
+                report.skipped += 1;
                 continue;
             }
-            if !confirmed_manual_run
+            if !resend
                 && !claimed_in_msg.contains(&rule_id)
                 && s.rule_has_sent(account, &rule_id, &msg_dedupe)?
             {
@@ -5604,6 +5781,9 @@ pub(crate) fn execute_rule_sends(
                     ?reason,
                     "rule send blocked by safety check"
                 );
+                if reason == crate::rules::SkipReason::MissingLoopHeaders {
+                    report.skipped += 1;
+                }
                 continue;
             }
 
@@ -5626,6 +5806,7 @@ pub(crate) fn execute_rule_sends(
                 let tid = val(&action, "/value");
                 let Some(found) = templates.iter().find(|t| val(t, "/id") == tid) else {
                     tracing::warn!(account, rule_id, tid, "reply template missing");
+                    report.skipped += 1;
                     continue;
                 };
                 Some(found)
@@ -5633,8 +5814,10 @@ pub(crate) fn execute_rule_sends(
                 None
             };
 
-            if !confirmed_manual_run && !claimed_in_msg.contains(&rule_id) {
-                if !s.try_claim_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())? {
+            if !claimed_in_msg.contains(&rule_id) {
+                if resend {
+                    s.record_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())?;
+                } else if !s.try_claim_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())? {
                     tracing::debug!(account, msg_id, rule_id, "concurrent duplicate rule send skipped");
                     continue;
                 }
@@ -5646,6 +5829,7 @@ pub(crate) fn execute_rule_sends(
                 decision => {
                     tracing::warn!(account, rule_id, ?decision, "rule paused due to hourly send limit");
                     report.paused += 1;
+                    report.skipped += 1;
                     paused_in_msg.insert(rule_id);
                     rules_dirty = true;
                     continue;
@@ -5713,6 +5897,7 @@ pub(crate) fn execute_rule_sends(
                 Err(e) => {
                     tracing::warn!(account, msg_id, rule_id, action = %kind, error = %e, "could not prepare rule send");
                     report.failed += 1;
+                    report.skipped += 1;
                     continue;
                 }
             };
@@ -5722,6 +5907,7 @@ pub(crate) fn execute_rule_sends(
                 Err(e) => {
                     tracing::warn!(account, msg_id, rule_id, error = %e, "could not queue rule send in outbox");
                     report.failed += 1;
+                    report.skipped += 1;
                     continue;
                 }
             };
@@ -5748,40 +5934,25 @@ pub(crate) fn execute_rule_sends(
                     // SMTP rejected Resent-* with foreign From:; fall back cleanly to forward-as-attachment,
                     // counting the fallback send against the per-rule and global rate limits.
                     let (raw_bytes, targets) = fallback_raw.take().unwrap();
-                    let failed_id = val(&res, "/draftId");
-                    if !failed_id.is_empty() {
-                        let _ = s.remove(account, "drafts", &failed_id);
-                    }
-                    match s.check_and_record_rule_send(account, &rule_id, now.timestamp())? {
-                        crate::rules::RateDecision::Allow => {}
-                        decision => {
-                            tracing::warn!(account, rule_id, ?decision, "rule paused before redirect fallback send");
+                    match send_redirect_attachment_fallback(
+                        s,
+                        account,
+                        &stored,
+                        &res,
+                        Some((&raw_bytes, &msg, &targets)),
+                        now,
+                    ) {
+                        Ok(RedirectFallbackOutcome::Sent) => report.sent += 1,
+                        Ok(RedirectFallbackOutcome::Paused) => {
                             report.paused += 1;
+                            report.skipped += 1;
                             paused_in_msg.insert(rule_id);
                             rules_dirty = true;
-                            continue;
                         }
-                    }
-                    let fb = crate::rules::build_redirect_attachment_draft(
-                        &raw_bytes,
-                        &msg,
-                        &targets,
-                        &rule_id,
-                        &rule_name,
-                        now.timestamp(),
-                    );
-                    if let Ok(fb_stored) = s.store_item(account, "drafts", fb, false) {
-                        match run_at(
-                            s,
-                            account,
-                            json!({"op": "send", "body": fb_stored, "due": true}),
-                            now,
-                        ) {
-                            Ok(r) if r["error"].is_null() => report.sent += 1,
-                            _ => report.failed += 1,
+                        Ok(RedirectFallbackOutcome::Failed(_)) | Err(_) => {
+                            report.failed += 1;
+                            report.skipped += 1;
                         }
-                    } else {
-                        report.failed += 1;
                     }
                 }
                 Ok(res) => {
@@ -5793,10 +5964,14 @@ pub(crate) fn execute_rule_sends(
                         "rule send did not complete immediately; left in outbox/drafts"
                     );
                     report.failed += 1;
+                    if res["permanent"] == true {
+                        report.skipped += 1;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(account, msg_id, rule_id, error = %e, "rule send errored");
                     report.failed += 1;
+                    report.skipped += 1;
                 }
             }
         }
@@ -5832,6 +6007,7 @@ mod rule_send_tests {
             "toRecipients": [{"emailAddress": {"address": "user@bareed.example"}}],
             "body": {"content": format!("Body of {subject}")},
             "html": format!("<p>Body of {subject}<img src=\"https://tracker.evil/px.gif\"></p>"),
+            "loopHeaders": crate::rules::LOOP_HEADERS_VERSION,
             "hasAttachments": false,
             "attachments": []
         });
@@ -5901,6 +6077,7 @@ mod rule_send_tests {
             &["old-bill".into(), "new-bill".into()],
             t0 + chrono::Duration::seconds(120),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(rep.sent, 1, "must forward only mail arriving after activeSince");
@@ -5921,7 +6098,8 @@ mod rule_send_tests {
         );
         assert!(!val(fwd, "/html").contains("tracker.evil"), "remote tracker must be stripped");
 
-        // Unconfirmed manual folder run must NOT send; returns needsConfirm + count.
+        // Unconfirmed manual folder run must NOT send; excludes already-sent new-bill from sendCount
+        // and reports it under alreadySent.
         let unconfirmed = run_at(
             &s,
             "sample",
@@ -5930,7 +6108,8 @@ mod rule_send_tests {
         )
         .unwrap();
         assert_eq!(unconfirmed["needsConfirm"], true);
-        assert_eq!(unconfirmed["sendCount"], 2);
+        assert_eq!(unconfirmed["sendCount"], 1, "already-sent new-bill must be excluded from sendCount");
+        assert_eq!(unconfirmed["alreadySent"], 1);
         assert_eq!(unconfirmed["sent"], 0);
 
         // "Run without sending" (skipSends: true) skips send actions without prompting.
@@ -5945,8 +6124,8 @@ mod rule_send_tests {
         assert_eq!(no_send["sent"], 0);
         assert_eq!(sent_messages(&s).len(), before_sent + 1);
 
-        // Count preview reports both matching bills; confirmed manual run sends old-bill too.
-        assert_eq!(s.count_rule_sends("sample", "Inbox").unwrap(), 2);
+        // Count preview reports only unsent old-bill; confirmed manual run sends only old-bill and claims it.
+        assert_eq!(s.count_rule_sends("sample", "Inbox").unwrap(), 1);
         let confirmed = run_at(
             &s,
             "sample",
@@ -5954,7 +6133,30 @@ mod rule_send_tests {
             t0 + chrono::Duration::seconds(200),
         )
         .unwrap();
-        assert_eq!(confirmed["sent"], 2);
+        assert_eq!(confirmed["sent"], 1, "manual run must skip already-claimed new-bill");
+
+        // Running again sees 0 new sends and 2 already-sent; normal confirmed run sends 0.
+        let second_preview = s.count_rule_sends_detail("sample", "Inbox").unwrap();
+        assert_eq!(second_preview.new_sends, 0);
+        assert_eq!(second_preview.already_sent, 2);
+        let second_run = run_at(
+            &s,
+            "sample",
+            json!({"op": "run", "body": {"folder": "Inbox", "apply": true, "confirmSends": true}}),
+            t0 + chrono::Duration::seconds(210),
+        )
+        .unwrap();
+        assert_eq!(second_run["sent"], 0, "second manual run must not forward duplicates");
+
+        // Explicit "Send again" (resend: true) re-sends both claimed messages.
+        let resent = run_at(
+            &s,
+            "sample",
+            json!({"op": "run", "body": {"folder": "Inbox", "apply": true, "confirmSends": true, "resend": true}}),
+            t0 + chrono::Duration::seconds(220),
+        )
+        .unwrap();
+        assert_eq!(resent["sent"], 2, "explicit resend must send both messages again");
     }
 
     #[test]
@@ -6001,6 +6203,7 @@ mod rule_send_tests {
             &["c-a".into(), "c-b".into()],
             t0 + chrono::Duration::seconds(120),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(rep1.sent, 1, "two conversations from one sender within 4 days must send only one reply");
@@ -6015,7 +6218,7 @@ mod rule_send_tests {
             &later.to_rfc3339(),
             json!({"conversationId": "conv-c"}),
         );
-        let rep2 = execute_rule_sends(&s, "sample", &["c-c".into()], later, false).unwrap();
+        let rep2 = execute_rule_sends(&s, "sample", &["c-c".into()], later, false, false).unwrap();
         assert_eq!(rep2.sent, 1, "new conversation after 4-day sender cooldown must be allowed");
     }
 
@@ -6058,6 +6261,7 @@ mod rule_send_tests {
             &["m-orig".into()],
             t0 + chrono::Duration::seconds(120),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(first.sent, 1);
@@ -6078,6 +6282,7 @@ mod rule_send_tests {
             "sample",
             &["m-resynced".into()],
             t0 + chrono::Duration::seconds(180),
+            false,
             false,
         )
         .unwrap();
@@ -6175,6 +6380,7 @@ mod rule_send_tests {
             &["h1".into(), "h2".into(), "h-list".into(), "h-auto".into()],
             t0 + chrono::Duration::seconds(120),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(rep.sent, 1, "must reply once per conversation and skip list/auto mail");
@@ -6218,9 +6424,18 @@ mod rule_send_tests {
             ids.push(id);
         }
 
-        let rep = execute_rule_sends(&s, "sample", &ids, t0 + chrono::Duration::seconds(120), false).unwrap();
+        let rep = execute_rule_sends(
+            &s,
+            "sample",
+            &ids,
+            t0 + chrono::Duration::seconds(120),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(rep.sent, crate::rules::RULE_HOURLY_LIMIT);
         assert_eq!(rep.paused, 1);
+        assert_eq!(rep.skipped, 1, "rate-limited drop must be reported as skipped");
 
         let rules = s.rules("sample").unwrap();
         let r = rules.iter().find(|r| val(r, "/name") == "Burst forward").unwrap();
@@ -6272,6 +6487,7 @@ mod rule_send_tests {
             "sample",
             &["c1".into()],
             t0 + chrono::Duration::seconds(120),
+            false,
             false,
         )
         .unwrap();
@@ -6620,7 +6836,181 @@ Signed contract body.\r\n";
             );
             assert_eq!(flags.len(), 1, "changing forwardTo target must flag drift");
             assert_eq!(flags[0].drift, crate::server_rules::linked::Drift::Changed);
+
+            // Re-enabling the server rule on the server must automatically switch off
+            // the enabled linked send copy and add the server_forwards gap to prevent
+            // double-forwarding.
+            let mut listed_res = json!({"rules": [server_rule], "capabilities": {"labels": null}});
+            link_server_rules(&s, &acct, &mut listed_res, None).unwrap();
+            let after_reenable = s.rules(&acct).unwrap();
+            assert_eq!(after_reenable.len(), 1);
+            assert_eq!(
+                after_reenable[0]["enabled"],
+                false,
+                "linked send copy must be turned off when its server rule is re-enabled"
+            );
+            assert!(
+                after_reenable[0]["source"]["gaps"]
+                    .as_array()
+                    .is_some_and(|g| g.iter().any(|x| x["t"] == "server_forwards")),
+                "server_forwards gap must be recorded: {:?}",
+                after_reenable[0]["source"]
+            );
         }
+    }
+
+    #[test]
+    fn remove_rule_clears_send_state_and_prune_drops_keys_older_than_90_days() {
+        let (_tmp, s) = sample_store();
+        let t0 = 1_760_000_000_i64;
+        let r1 = s
+            .save_item(
+                "sample",
+                "Rules",
+                json!({
+                    "name": "Rule 1",
+                    "enabled": true,
+                    "activeSince": t0,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                    "exceptions": [],
+                    "actions": [{"type": "forward", "value": "dest@work.test"}]
+                }),
+            )
+            .unwrap();
+        let r2 = s
+            .save_item(
+                "sample",
+                "Rules",
+                json!({
+                    "name": "Rule 2",
+                    "enabled": true,
+                    "activeSince": t0,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "y"}],
+                    "exceptions": [],
+                    "actions": [{"type": "forward", "value": "dest@work.test"}]
+                }),
+            )
+            .unwrap();
+
+        assert!(s.try_claim_rule_send("sample", &r1, "msgid:m1", t0).unwrap());
+        assert!(s.try_claim_rule_reply("sample", &r1, "conv:1", "a@b.test", t0).unwrap());
+        assert!(s.try_claim_rule_send("sample", &r2, "msgid:old", t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60).unwrap());
+        assert!(s.try_claim_rule_send("sample", &r2, "msgid:recent", t0 - 3600).unwrap());
+        assert!(s.try_claim_rule_reply("sample", &r2, "conv:old", "old@b.test", t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60).unwrap());
+        assert!(s.try_claim_rule_reply("sample", &r2, "conv:recent", "new@b.test", t0 - 3600).unwrap());
+
+        // Removing r1 deletes all r1 send/reply state without touching r2.
+        remove_rule(&s, "sample", &r1).unwrap();
+        assert!(!s.rule_has_sent("sample", &r1, "msgid:m1").unwrap());
+        assert!(!s.rule_has_replied("sample", &r1, "conv:1").unwrap());
+        assert!(s.rule_has_sent("sample", &r2, "msgid:recent").unwrap());
+
+        // Pruning drops keys older than 90 days while keeping recent ones.
+        let pruned = s
+            .prune_rule_send_state("sample", t0 - crate::rules::RULE_SENT_RETENTION_SECS)
+            .unwrap();
+        assert!(pruned >= 2, "expected old sent + reply keys pruned, got {pruned}");
+        assert!(!s.rule_has_sent("sample", &r2, "msgid:old").unwrap());
+        assert!(!s.rule_has_replied("sample", &r2, "conv:old").unwrap());
+        assert!(s.rule_has_sent("sample", &r2, "msgid:recent").unwrap());
+        assert!(s.rule_has_replied("sample", &r2, "conv:recent").unwrap());
+    }
+
+    #[test]
+    fn timed_deliver_runs_redirect_attachment_fallback_on_permanent_smtp_rejection() {
+        use crate::provider::fixtures::{cert, imap, smtp, SmtpState};
+        use crate::reminders::Clock;
+        use std::sync::{Arc, Mutex};
+
+        let cert = cert();
+        let smtp_state = Arc::new(Mutex::new(SmtpState {
+            reject_resent_data: true,
+            ..Default::default()
+        }));
+        let smtp_port = smtp(cert.server.clone(), smtp_state.clone());
+        let imap_port = imap(cert.server.clone(), Default::default());
+        let config = json!({
+            "id": "imap-fb",
+            "provider": "imap",
+            "email": "me@imap.example",
+            "username": "local",
+            "password": "fixture",
+            "imapHost": "127.0.0.1",
+            "imapPort": imap_port,
+            "imapTls": "STARTTLS",
+            "smtpHost": "127.0.0.1",
+            "smtpPort": smtp_port.to_string(),
+            "smtpTls": "STARTTLS",
+            "certificate": cert.pem,
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config("imap-fb", &config).unwrap();
+
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let rule_id = s
+            .save_item(
+                "imap-fb",
+                "Rules",
+                json!({
+                    "name": "Redirect contracts",
+                    "enabled": true,
+                    "activeSince": t0.timestamp(),
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "contract"}],
+                    "exceptions": [],
+                    "actions": [{"type": "redirect", "value": "legal@work.test"}]
+                }),
+            )
+            .unwrap();
+
+        let wire_msg = b"From: partner@firm.test\r\n\
+To: me@imap.example\r\n\
+Bcc: secret@hidden.test\r\n\
+Subject: New contract\r\n\
+\r\n\
+Contract terms.\r\n";
+        let resent_raw = crate::rules::build_resent_raw(
+            wire_msg,
+            "me@imap.example",
+            &["legal@work.test".to_owned()],
+            t0,
+        )
+        .unwrap();
+        let orig = json!({"id": "orig-1", "subject": "New contract", "body": {"content": "Contract terms."}});
+        let mut draft = crate::rules::build_redirect_resent_draft(
+            &resent_raw,
+            &orig,
+            &["legal@work.test".to_owned()],
+            &rule_id,
+            "Redirect contracts",
+            t0.timestamp(),
+        );
+        draft["sendAt"] = json!(t0.timestamp() + 60);
+        s.store_item("imap-fb", "drafts", draft, false).unwrap();
+
+        let notice = Clock::mail_due(&s, "imap-fb", t0 + chrono::Duration::seconds(120)).unwrap();
+        assert!(
+            notice["notice"].is_null(),
+            "fallback success must not emit a rejection notice: {notice}"
+        );
+        let st = smtp_state.lock().unwrap();
+        assert_eq!(st.submissions, 2, "must try Resent-* first (554) and then .eml fallback (250)");
+        let last_sent = String::from_utf8_lossy(&st.message);
+        assert!(
+            last_sent.contains("Original message.eml") || last_sent.contains("message/rfc822"),
+            "second submission must be the .eml attachment fallback: {last_sent}"
+        );
+        assert!(
+            !last_sent.contains("secret@hidden.test"),
+            "Bcc must never leak in the fallback attachment: {last_sent}"
+        );
+        assert!(s.due("imap-fb", "outbox", i64::MAX).unwrap().is_empty());
     }
 }
 

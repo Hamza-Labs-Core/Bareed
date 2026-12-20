@@ -425,18 +425,25 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
     let c = one(gmail(json!({"from": "John"}), read.clone()));
     assert_eq!(c.fit, Fit::None);
     assert_eq!(told(&c), ["From John isn't available in Bareed rules"]);
-    // Forwarding maps directly to Bareed's forward action.
+    // Gmail filter forward redirects the original message, which on Gmail runs
+    // as forward-as-attachment (partial fit with a redirect_attachment gap).
     let c = one(gmail(
         json!({"from": "news@shop.example"}),
         json!({"removeLabelIds": ["UNREAD"], "forward": "me@other.test"}),
     ));
-    assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
+    assert_eq!(c.fit, Fit::Partial, "{:?}", c.gaps);
+    assert_eq!(c.rule["enabled"], false);
     assert_eq!(
         c.rule["actions"],
         json!([
             {"type": "mark read"},
-            {"type": "forward", "value": "me@other.test"}
+            {"type": "redirect", "value": "me@other.test"}
         ])
+    );
+    assert!(
+        c.gaps.iter().any(|g| g["t"] == "redirect_attachment"),
+        "{:?}",
+        c.gaps
     );
     // An invalid forward address remains a gap.
     let bad = one(gmail(

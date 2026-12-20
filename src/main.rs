@@ -1098,9 +1098,18 @@ fn workers(
                             // the line is free; it's told again otherwise.
                             let quiet_view = view == u64::MAX && w.current().id == account && ui.get_form().is_empty();
                             if view != u64::MAX || quiet_view {
-                                let line = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
-                                if let Some(line) = line.filter(|_| quiet_view) {
-                                    ui.set_status(line.into());
+                                let unplaced = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
+                                if quiet_view {
+                                    let rule_note = workspace::rule_sync_notice(v);
+                                    let combined = match (unplaced, rule_note) {
+                                        (Some(u), Some(r)) => Some(format!("{u} {r}")),
+                                        (Some(u), None) => Some(u),
+                                        (None, Some(r)) => Some(r),
+                                        (None, None) => None,
+                                    };
+                                    if let Some(line) = combined {
+                                        ui.set_status(line.into());
+                                    }
                                 }
                             }
                         }
@@ -1261,6 +1270,7 @@ fn workers(
                             w.confirm_rule_sends(
                                 &store::val(&v, "/folder"),
                                 v["sendCount"].as_u64().unwrap_or(0) as usize,
+                                v["alreadySent"].as_u64().unwrap_or(0) as usize,
                                 &ui,
                             );
                         }
@@ -1306,6 +1316,7 @@ fn workers(
                                         let matched = v["matched"].as_i64().unwrap_or(0);
                                         let sent = v["sent"].as_i64().unwrap_or(0);
                                         let paused = v["paused"].as_u64().unwrap_or(0);
+                                        let skipped = v["skipped"].as_u64().unwrap_or(0);
                                         let mut line = i18n::tr_n(
                                             "{} message matched.",
                                             "{} messages matched.",
@@ -1323,6 +1334,14 @@ fn workers(
                                             line.push(' ');
                                             line.push_str(i18n::tr(
                                                 "A rule was paused after reaching the hourly send limit.",
+                                            ));
+                                        }
+                                        if skipped > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "{} rule send was skipped.",
+                                                "{} rule sends were skipped.",
+                                                skipped as i64,
                                             ));
                                         }
                                         line

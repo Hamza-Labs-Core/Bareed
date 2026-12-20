@@ -6505,8 +6505,15 @@ impl Workspace {
         pairs
     }
     /// Opens the confirmation dialog showing how many outbound messages running
-    /// rules on `folder` will send (forward, redirect, or reply).
-    pub fn confirm_rule_sends(&mut self, folder: &str, send_count: usize, ui: &Desktop) {
+    /// rules on `folder` will send (forward, redirect, or reply), with an
+    /// optional "Send again" checkbox when matching messages were already sent.
+    pub fn confirm_rule_sends(
+        &mut self,
+        folder: &str,
+        send_count: usize,
+        already_sent: usize,
+        ui: &Desktop,
+    ) {
         let folder_label = self
             .current()
             .folders
@@ -6523,16 +6530,42 @@ impl Workspace {
             &["Cancel", "Run without sending", "Run rules"],
         );
         ui.set_form_title(crate::i18n::tr("Confirm automatic sends").into());
-        ui.set_form_message(
+        let message = if send_count > 0 {
             crate::i18n::tr_n_fmt(
                 "Running your rules on {0} will send {1} message (forward, redirect, or reply).",
                 "Running your rules on {0} will send {1} messages (forward, redirect, or reply).",
                 send_count as i64,
                 &[&folder_label, &send_count],
             )
-            .into(),
-        );
-        ui.set_form_height(260.0);
+        } else {
+            crate::i18n::tr1(
+                "All matching messages in {} have already been sent by rules.",
+                &folder_label,
+            )
+        };
+        ui.set_form_message(message.into());
+        if already_sent > 0 {
+            let check = if send_count > 0 {
+                crate::i18n::tr_n(
+                    "Send again to {} already-sent message",
+                    "Send again to {} already-sent messages",
+                    already_sent as i64,
+                )
+            } else {
+                crate::i18n::tr_n(
+                    "Send again to {} message",
+                    "Send again to {} messages",
+                    already_sent as i64,
+                )
+            };
+            ui.set_form_check_text(check.into());
+            ui.set_form_check(false);
+            ui.set_form_height(300.0);
+        } else {
+            ui.set_form_check_text("".into());
+            ui.set_form_check(false);
+            ui.set_form_height(260.0);
+        }
     }
     fn own_account_addresses(&self) -> Vec<String> {
         let acct = self.current();
@@ -6558,7 +6591,11 @@ impl Workspace {
             }
             "redirect" => {
                 let acct = self.current();
-                let mode = crate::rules::redirect_mode_for_account(&acct.provider, acct.gmail);
+                let mode = crate::rules::redirect_mode_for_account(
+                    &acct.provider,
+                    acct.gmail,
+                    acct.bridge,
+                );
                 let note = match mode {
                     crate::rules::RedirectMode::ForwardAsAttachment => crate::i18n::tr(
                         "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead.",
@@ -6606,6 +6643,14 @@ impl Workspace {
                     notes.push(
                         crate::i18n::tr(
                             "Your organisation's policy may forbid automatic forwarding to external addresses.",
+                        )
+                        .to_string(),
+                    );
+                }
+                if acct.provider == "proton-native" {
+                    notes.push(
+                        crate::i18n::tr(
+                            "Forwarding or redirecting from a Proton account sends decrypted content outside Proton.",
                         )
                         .to_string(),
                     );
@@ -7859,9 +7904,16 @@ impl Workspace {
                     return Err(crate::i18n::tr("Folder is no longer available.").into());
                 }
                 if action == "Run rules" {
-                    return Ok(Some(
-                        json!({"op":"run","body":{"folder":target,"apply":true,"confirmSends":true}}),
-                    ));
+                    let resend = ui.get_form_check() && !ui.get_form_check_text().is_empty();
+                    return Ok(Some(json!({
+                        "op": "run",
+                        "body": {
+                            "folder": target,
+                            "apply": true,
+                            "confirmSends": true,
+                            "resend": resend,
+                        }
+                    })));
                 }
                 if action == "Run without sending" {
                     return Ok(Some(
@@ -11409,6 +11461,25 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
     *seen = version;
     true
 }
+/// Notice appended to sync status (and shown after background sync) when
+/// automatic rule sends were paused or skipped.
+pub fn rule_sync_notice(v: &Value) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if v["rulesPaused"].as_u64().unwrap_or(0) > 0 {
+        parts.push(
+            crate::i18n::tr("A rule was paused after reaching the hourly send limit.").to_owned(),
+        );
+    }
+    let skipped = v["ruleSendsSkipped"].as_u64().unwrap_or(0);
+    if skipped > 0 {
+        parts.push(crate::i18n::tr_n(
+            "{} rule send was skipped.",
+            "{} rule sends were skipped.",
+            skipped as i64,
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
 /// The status line after a sync: complete, and how many messages the change
 /// queue couldn't place on the server yet (their changes wait).
 pub fn sync_status(v: &Value) -> String {
@@ -11420,11 +11491,9 @@ pub fn sync_status(v: &Value) -> String {
             n as i64,
         ),
     };
-    if v["rulesPaused"].as_u64().unwrap_or(0) > 0 {
+    if let Some(note) = rule_sync_notice(v) {
         line.push(' ');
-        line.push_str(crate::i18n::tr(
-            "A rule was paused after reaching the hourly send limit.",
-        ));
+        line.push_str(&note);
     }
     line
 }
@@ -30390,6 +30459,26 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 );
             }
 
+            // On a native Proton account, external targets warn that forwarding sends decrypted content.
+            {
+                let acct_mut = v.w.accounts.iter_mut().find(|a| a.id == "a").unwrap();
+                acct_mut.provider = "proton-native".into();
+                acct_mut.own_tenant = None;
+            }
+            v.w.edit_field(5, "ext@outside.test".into(), &v.ui);
+            let proton_msg = v.ui.get_form_message().to_string();
+            if lang == crate::i18n::Lang::En {
+                assert!(
+                    proton_msg.contains("decrypted content"),
+                    "native Proton external warning must mention decrypted content: {proton_msg}"
+                );
+            }
+            v.w.accounts
+                .iter_mut()
+                .find(|a| a.id == "a")
+                .unwrap()
+                .provider = "outlook".into();
+
             // Reply with inline new template validates and creates the template.
             v.w.edit_field(4, "reply".into(), &v.ui);
             assert_eq!(v.w.fields.len(), 9, "new template fields shown when none exist");
@@ -30455,7 +30544,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                     "subject": "March invoice",
                     "receivedDateTime": "2026-12-01T10:00:00Z",
                     "from": {"emailAddress": {"address": "vendor@shop.test"}},
-                    "body": {"content": "Total $10"}
+                    "body": {"content": "Total $10"},
+                    "loopHeaders": crate::rules::LOOP_HEADERS_VERSION
                 }),
                 &[],
             )
@@ -30473,9 +30563,11 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let answer = crate::jobs::execute(&v.store, "a", probe).unwrap();
         assert_eq!(answer["needsConfirm"], true);
         assert_eq!(answer["sendCount"], 1);
+        assert_eq!(answer["alreadySent"], 0);
         v.w.confirm_rule_sends(
             &val(&answer, "/folder"),
             answer["sendCount"].as_u64().unwrap() as usize,
+            answer["alreadySent"].as_u64().unwrap() as usize,
             &v.ui,
         );
         assert_eq!(v.ui.get_form(), "Confirm rule sends");
@@ -30484,13 +30576,39 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "confirmation must show send count: {}",
             v.ui.get_form_message()
         );
+        assert!(v.ui.get_form_check_text().is_empty());
         // "Run without sending" emits op="run" with skipSends=true.
         let no_send = v.w.submit("Run without sending", &v.ui).unwrap().unwrap();
         assert_eq!(no_send["op"], "run");
         assert_eq!(no_send["body"]["skipSends"], true);
-        // Confirming emits op="run" with confirmSends=true.
+        // Confirming emits op="run" with confirmSends=true and resend=false.
         let req = v.w.submit("Run rules", &v.ui).unwrap().unwrap();
         assert_eq!(req["op"], "run");
         assert_eq!(req["body"]["confirmSends"], true);
+        assert_eq!(req["body"]["resend"], false);
+
+        // When matching messages were already sent, confirm dialog offers explicit "Send again".
+        v.w.confirm_rule_sends("Inbox", 0, 2, &v.ui);
+        assert!(
+            v.ui.get_form_message().contains("already been sent"),
+            "must explain messages were already sent: {}",
+            v.ui.get_form_message()
+        );
+        assert!(
+            v.ui.get_form_check_text().contains("Send again"),
+            "must offer Send again option: {}",
+            v.ui.get_form_check_text()
+        );
+        v.ui.set_form_check(true);
+        let resend_req = v.w.submit("Run rules", &v.ui).unwrap().unwrap();
+        assert_eq!(resend_req["body"]["confirmSends"], true);
+        assert_eq!(resend_req["body"]["resend"], true);
+
+        // Sync notice reports skipped rule sends.
+        let status = sync_status(&json!({"unplaced": 0, "ruleSendsSkipped": 3}));
+        assert!(
+            status.contains("3 rule sends were skipped."),
+            "sync_status must report skipped sends: {status}"
+        );
     }
 }

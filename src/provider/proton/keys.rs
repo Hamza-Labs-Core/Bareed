@@ -524,6 +524,15 @@ fn apply_proton_headers(m: &Value, patch: &mut Value) {
             "exchangeScl",
             "pathHints",
             "policyEvidenceVersion",
+            "autoSubmitted",
+            "precedence",
+            "listId",
+            "listIdValue",
+            "bareedAuto",
+            "autoResponseSuppress",
+            "resentFrom",
+            "returnPath",
+            "loopHeaders",
         ] {
             obj.remove(field);
         }
@@ -550,6 +559,12 @@ fn apply_proton_headers(m: &Value, patch: &mut Value) {
         patch,
         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
     );
+    if !pairs.is_empty() {
+        crate::rules::apply_loop_headers(
+            patch,
+            pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+        );
+    }
 }
 
 fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<DetachedSignature> {
@@ -752,6 +767,96 @@ mod tests {
         assert_eq!(
             crate::pictures::evaluate_auth(&outer_policy.auth_headers, crate::pictures::ReceivingProvider::Proton),
             crate::pictures::AuthOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn native_proton_records_loop_list_and_bounce_headers_and_blocks_auto_replies() {
+        let cfg = json!({
+            "id": "p1",
+            "provider": "proton-native",
+            "email": "me@proton.me",
+            "folders": [{"id": "0", "name": "Inbox", "role": "inbox"}]
+        });
+        let own = vec!["me@proton.me".to_owned()];
+        let senders = crate::junk::Senders::default();
+        let since = 1_760_000_000_i64;
+        let ts = chrono::DateTime::from_timestamp(since + 60, 0).unwrap().to_rfc3339();
+        let rule = json!({
+            "id": "r-reply",
+            "name": "Auto ack",
+            "enabled": true,
+            "activeSince": since,
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "hello"}],
+            "exceptions": [],
+            "actions": [{"type": "reply", "value": "t1"}]
+        });
+        let reply = &rule["actions"][0];
+
+        let base_msg = |from: &str, raw_header: Option<&str>| {
+            let mut rec = json!({
+                "id": "pm1",
+                "folder": "0",
+                "subject": "Hello",
+                "receivedDateTime": ts,
+                "internetMessageId": "<pm1@sender.test>",
+                "from": {"emailAddress": {"address": from}},
+                "body": {"content": "Hi"}
+            });
+            let mut proto = json!({"Sender": {"Address": from}});
+            if let Some(h) = raw_header {
+                proto["Header"] = json!(h);
+            }
+            apply_proton_headers(&proto, &mut rec);
+            rec
+        };
+
+        // Missing Header leaves loopHeaders unset -> fail closed.
+        let missing = base_msg("alice@client.test", None);
+        assert!(missing["loopHeaders"].is_null());
+        assert_eq!(
+            crate::rules::check_send_safety(reply, &rule, &missing, &cfg, &senders, &own, false),
+            Err(crate::rules::SkipReason::MissingLoopHeaders)
+        );
+
+        // Clean outer Header sets loopHeaders=1 and allows reply.
+        let clean = base_msg(
+            "alice@client.test",
+            Some("From: alice@client.test\r\nReturn-Path: <alice@client.test>\r\nSubject: Hello\r\n"),
+        );
+        assert_eq!(clean["loopHeaders"], crate::rules::LOOP_HEADERS_VERSION);
+        assert_eq!(
+            crate::rules::check_send_safety(reply, &rule, &clean, &cfg, &senders, &own, false),
+            Ok(())
+        );
+
+        // List-Id, Precedence: bulk, Auto-Submitted, X-Auto-Response-Suppress, X-Bareed-Auto,
+        // null Return-Path <>, and system/noreply senders are all blocked on native Proton.
+        for (hdr, expected) in [
+            ("From: a@x.test\r\nList-Id: <news.lists.test>\r\n", crate::rules::SkipReason::MailingListOrBulk),
+            ("From: a@x.test\r\nPrecedence: bulk\r\n", crate::rules::SkipReason::MailingListOrBulk),
+            ("From: a@x.test\r\nX-Auto-Response-Suppress: All\r\n", crate::rules::SkipReason::MailingListOrBulk),
+            ("From: a@x.test\r\nAuto-Submitted: auto-generated\r\n", crate::rules::SkipReason::AutoSubmitted),
+            ("From: a@x.test\r\nX-Bareed-Auto: rule-reply\r\n", crate::rules::SkipReason::AutoSentByBareed),
+            ("From: a@x.test\r\nReturn-Path: <>\r\n", crate::rules::SkipReason::SystemOrEmptySender),
+        ] {
+            let rec = base_msg("alice@client.test", Some(hdr));
+            assert_eq!(
+                crate::rules::check_send_safety(reply, &rule, &rec, &cfg, &senders, &own, false),
+                Err(expected),
+                "header={hdr:?}"
+            );
+        }
+
+        let noreply = base_msg(
+            "no-reply@shop.test",
+            Some("From: no-reply@shop.test\r\nSubject: Hello\r\n"),
+        );
+        assert_eq!(
+            crate::rules::check_send_safety(reply, &rule, &noreply, &cfg, &senders, &own, false),
+            Err(crate::rules::SkipReason::SystemOrEmptySender)
         );
     }
 }

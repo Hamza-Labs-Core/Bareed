@@ -13,6 +13,26 @@ pub const RATE_WINDOW_SECS: i64 = 3600;
 /// Minimum cooldown (in seconds) between automatic template replies from the
 /// same rule to the same sender across distinct conversations (~4 days).
 pub const REPLY_SENDER_COOLDOWN_SECS: i64 = 4 * 24 * 3600;
+/// Retention window (in seconds) for per-message `rule-sent` / `rule-replied`
+/// deduplication keys (90 days).
+pub const RULE_SENT_RETENTION_SECS: i64 = 90 * 24 * 3600;
+/// Schema version marker stamped onto message records after loop/list/bounce
+/// headers have been extracted (`rules::apply_loop_headers`). `check_send_safety`
+/// fails closed whenever this marker is absent.
+pub const LOOP_HEADERS_VERSION: u64 = 1;
+/// Fields populated by [`apply_loop_headers`] that must be persisted when
+/// caching on-demand policy headers or Proton message bodies.
+pub const LOOP_HEADER_FIELDS: [&str; 9] = [
+    "autoSubmitted",
+    "precedence",
+    "listId",
+    "listIdValue",
+    "bareedAuto",
+    "autoResponseSuppress",
+    "resentFrom",
+    "returnPath",
+    "loopHeaders",
+];
 /// Marker header placed on mail automatically sent by Bareed rules so it is
 /// never forwarded, redirected, or replied to in a loop.
 pub const BAREED_AUTO_HEADER: &str = "X-Bareed-Auto";
@@ -54,6 +74,7 @@ pub enum SkipReason {
     SenderIsTarget,
     SelfRecipient,
     BeforeRuleActive,
+    MissingLoopHeaders,
 }
 
 /// Outcome of checking rolling hourly send limits before an automatic send.
@@ -231,22 +252,63 @@ pub fn is_gmail_config(config: &Value) -> bool {
     false
 }
 
+/// True if an account config points at Proton Mail Bridge (native `"proton"`
+/// provider, explicit `bridge: true` flag, or an IMAP account configured
+/// against localhost/127.0.0.1/::1 on Bridge ports 1143/1025, with a pinned
+/// Bridge certificate, or with a Proton Bridge banner).
+pub fn is_proton_bridge_config(config: &Value) -> bool {
+    if config["provider"] == "proton" || config["bridge"] == true {
+        return true;
+    }
+    if config["provider"] != "imap" {
+        return false;
+    }
+    let is_loopback = |key: &str| {
+        matches!(
+            crate::store::val(config, key).trim().to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "::1"
+        )
+    };
+    if !(is_loopback("/imapHost") || is_loopback("/smtpHost") || is_loopback("/host")) {
+        return false;
+    }
+    let imap_port = config["imapPort"].as_u64();
+    let smtp_port = config["smtpPort"].as_u64();
+    if matches!(imap_port, Some(1143)) || matches!(smtp_port, Some(1025)) {
+        return true;
+    }
+    if !crate::store::val(config, "/certificate").trim().is_empty() {
+        return true;
+    }
+    for key in ["/imapBanner", "/smtpBanner", "/serverBanner"] {
+        let banner = crate::store::val(config, key).to_ascii_lowercase();
+        if banner.contains("proton") || banner.contains("bridge") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the provider allows RFC 5322 `Resent-*` redirection with original
 /// `From:` headers intact, or must fall back to forwarding as an `.eml` attachment.
 ///
-/// Only non-Gmail IMAP/SMTP accounts use `Resent-*` (and only when verbatim wire
-/// bytes are available so DMARC can pass via intact DKIM). Microsoft Graph, Gmail
-/// (without `sendAs`), Proton Bridge, native Proton, and sample accounts use the
-/// `.eml` attachment fallback.
-pub fn redirect_mode_for_account(provider: &str, is_gmail: bool) -> RedirectMode {
+/// Only non-Gmail, non-Proton-Bridge IMAP/SMTP accounts use `Resent-*` (and only
+/// when verbatim wire bytes are available so DMARC can pass via intact DKIM).
+/// Microsoft Graph, Gmail (without `sendAs`), Proton Bridge, native Proton, and
+/// sample accounts use the `.eml` attachment fallback.
+pub fn redirect_mode_for_account(provider: &str, is_gmail: bool, is_bridge: bool) -> RedirectMode {
     match provider {
-        "imap" if !is_gmail => RedirectMode::Resent,
+        "imap" if !is_gmail && !is_bridge => RedirectMode::Resent,
         _ => RedirectMode::ForwardAsAttachment,
     }
 }
 
 pub fn redirect_mode(config: &Value) -> RedirectMode {
-    redirect_mode_for_account(&crate::store::val(config, "/provider"), is_gmail_config(config))
+    redirect_mode_for_account(
+        &crate::store::val(config, "/provider"),
+        is_gmail_config(config),
+        is_proton_bridge_config(config),
+    )
 }
 
 /// Validates and normalizes target addresses for a `forward` or `redirect` rule
@@ -394,6 +456,85 @@ pub fn header_values(msg: &Value, name: &str) -> Vec<String> {
             }
         }
         _ => {}
+    }
+    out
+}
+
+/// Projects RFC 3834 / mailing-list / bounce / Bareed loop-prevention headers
+/// onto `target` and stamps `loopHeaders: 1`. Shared across MIME, Microsoft Graph,
+/// and native Proton header extraction so every provider records the exact same
+/// safety fields.
+pub fn apply_loop_headers<'a>(
+    target: &mut Value,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    for (name, value) in headers {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "auto-submitted" => target["autoSubmitted"] = json!(trimmed.to_ascii_lowercase()),
+            "precedence" => target["precedence"] = json!(trimmed.to_ascii_lowercase()),
+            "list-id" => {
+                target["listId"] = json!(true);
+                target["listIdValue"] = json!(trimmed);
+            }
+            "x-bareed-auto" => target["bareedAuto"] = json!(trimmed),
+            "x-auto-response-suppress" => target["autoResponseSuppress"] = json!(trimmed),
+            "resent-from" => target["resentFrom"] = json!(trimmed),
+            "return-path" => target["returnPath"] = json!(trimmed),
+            _ => {}
+        }
+    }
+    target["loopHeaders"] = json!(LOOP_HEADERS_VERSION);
+}
+
+/// Strips any `Bcc:` header (including RFC 5322 folded continuation lines) from
+/// a raw RFC 5322 message while leaving every other header, `DKIM-Signature`,
+/// `ARC-*`, and the entire message body byte-for-byte intact.
+pub fn strip_bcc_headers(raw: &[u8]) -> Vec<u8> {
+    // Find the header/body boundary (\r\n\r\n or \n\n).
+    let (hdr_end, sep_len) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (pos + 2, 2)
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (pos + 1, 1)
+    } else {
+        (raw.len(), 0)
+    };
+    let header_block = &raw[..hdr_end];
+    let rest = &raw[hdr_end..];
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    let mut skipping = false;
+    while pos < header_block.len() {
+        let line_end = header_block[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(header_block.len(), |off| pos + off + 1);
+        let line = &header_block[pos..line_end];
+        pos = line_end;
+        let is_continuation = matches!(line.first(), Some(b' ' | b'\t'));
+        if is_continuation {
+            if !skipping {
+                out.extend_from_slice(line);
+            }
+            continue;
+        }
+        let is_bcc = line
+            .iter()
+            .position(|&b| b == b':')
+            .is_some_and(|colon| {
+                let name = &line[..colon];
+                name.trim_ascii().eq_ignore_ascii_case(b"bcc")
+            });
+        skipping = is_bcc;
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    if sep_len > 0 || !rest.is_empty() {
+        out.extend_from_slice(rest);
     }
     out
 }
@@ -661,6 +802,9 @@ pub fn check_send_safety(
                 Ok(t) => t,
                 Err(_) => return Err(SkipReason::SelfRecipient),
             };
+            if !from.is_empty() && own.contains(&from) {
+                return Err(SkipReason::SelfRecipient);
+            }
             if !from.is_empty() && targets.iter().any(|t| t == &from) {
                 return Err(SkipReason::SenderIsTarget);
             }
@@ -674,6 +818,10 @@ pub fn check_send_safety(
                         }
                     }
                 }
+            }
+            // Fail closed when loop/list/bounce headers have never been inspected.
+            if msg["loopHeaders"].as_u64() != Some(LOOP_HEADERS_VERSION) {
+                return Err(SkipReason::MissingLoopHeaders);
             }
             Ok(())
         }
@@ -698,6 +846,10 @@ pub fn check_send_safety(
             }
             if senders.is_blocked(&target) {
                 return Err(SkipReason::BlockedSender);
+            }
+            // Fail closed when loop/list/bounce headers have never been inspected.
+            if msg["loopHeaders"].as_u64() != Some(LOOP_HEADERS_VERSION) {
+                return Err(SkipReason::MissingLoopHeaders);
             }
             Ok(())
         }
@@ -830,9 +982,10 @@ pub fn build_resent_raw(
         targets.join(", "),
         now.to_rfc2822(),
     );
-    let mut out = Vec::with_capacity(prefix.len() + raw_original.len());
+    let cleaned = strip_bcc_headers(raw_original);
+    let mut out = Vec::with_capacity(prefix.len() + cleaned.len());
     out.extend_from_slice(prefix.as_bytes());
-    out.extend_from_slice(raw_original);
+    out.extend_from_slice(&cleaned);
     Ok(out)
 }
 
@@ -1026,7 +1179,8 @@ mod tests {
             "body": {"content": "Please see invoice 42."},
             "html": "<p>Please see invoice 42.</p>",
             "hasAttachments": false,
-            "attachments": []
+            "attachments": [],
+            "loopHeaders": LOOP_HEADERS_VERSION
         })
     }
 
@@ -1338,6 +1492,77 @@ Signed body bytes.\r\n";
             redirect_mode(&gmail_app_pw),
             RedirectMode::ForwardAsAttachment
         );
+        // Proton Bridge detection via loopback host + Bridge ports, bridge flag, or banner.
+        let bridge_ports = json!({"provider": "imap", "imapHost": "127.0.0.1", "imapPort": 1143, "smtpHost": "127.0.0.1", "smtpPort": 1025});
+        assert!(is_proton_bridge_config(&bridge_ports));
+        assert_eq!(redirect_mode(&bridge_ports), RedirectMode::ForwardAsAttachment);
+        let bridge_flag = json!({"provider": "imap", "bridge": true, "imapHost": "mail.example.test"});
+        assert!(is_proton_bridge_config(&bridge_flag));
+        assert_eq!(redirect_mode(&bridge_flag), RedirectMode::ForwardAsAttachment);
+        let bridge_banner = json!({"provider": "imap", "imapHost": "localhost", "imapPort": 9999, "imapBanner": "* OK Proton Mail Bridge"});
+        assert!(is_proton_bridge_config(&bridge_banner));
+        assert_eq!(redirect_mode(&bridge_banner), RedirectMode::ForwardAsAttachment);
+        let normal_imap = json!({"provider": "imap", "imapHost": "imap.fastmail.com", "imapPort": 993, "smtpHost": "smtp.fastmail.com", "smtpPort": 465});
+        assert!(!is_proton_bridge_config(&normal_imap));
+        assert_eq!(redirect_mode(&normal_imap), RedirectMode::Resent);
+    }
+
+    #[test]
+    fn missing_loop_headers_fails_closed_and_own_from_is_refused() {
+        let cfg = account_cfg("imap");
+        let own = vec!["me@example.test".to_owned(), "alias@example.test".to_owned()];
+        let senders = crate::junk::Senders::default();
+        let since = 1_700_000_000;
+        let ts = DateTime::from_timestamp(since + 60, 0).unwrap().to_rfc3339();
+        let rule = fwd_rule(since, "dest@work.test");
+        let fwd = &rule["actions"][0];
+        let redir = json!({"type": "redirect", "value": "dest@work.test"});
+        let reply = json!({"type": "reply", "value": "t1"});
+
+        let mut no_marker = clean_msg(&ts);
+        no_marker.as_object_mut().unwrap().remove("loopHeaders");
+        for act in [fwd, &redir, &reply] {
+            assert_eq!(
+                check_send_safety(act, &rule, &no_marker, &cfg, &senders, &own, false),
+                Err(SkipReason::MissingLoopHeaders)
+            );
+        }
+
+        // Own address or alias in From is refused for forward and redirect as well as reply.
+        for addr in ["me@example.test", "alias@example.test"] {
+            let mut self_from = clean_msg(&ts);
+            self_from["from"] = json!({"emailAddress": {"address": addr}});
+            assert_eq!(
+                check_send_safety(fwd, &rule, &self_from, &cfg, &senders, &own, false),
+                Err(SkipReason::SelfRecipient)
+            );
+            assert_eq!(
+                check_send_safety(&redir, &rule, &self_from, &cfg, &senders, &own, false),
+                Err(SkipReason::SelfRecipient)
+            );
+        }
+    }
+
+    #[test]
+    fn strip_bcc_headers_removes_single_and_folded_bcc_without_touching_dkim_or_body() {
+        let raw = b"DKIM-Signature: v=1; a=rsa-sha256; d=firm.test; b=sig==\r\n\
+From: alice@firm.test\r\n\
+To: me@example.test\r\n\
+Bcc: secret1@hidden.test,\r\n\
+\tsecret2@hidden.test\r\n\
+Subject: Confidential\r\n\
+bcc: secret3@hidden.test\r\n\
+\r\n\
+Bcc: keep-this-body-line@example.test\r\n";
+        let stripped = strip_bcc_headers(raw);
+        let text = String::from_utf8(stripped).unwrap();
+        assert!(!text.contains("secret1@hidden.test"), "{text}");
+        assert!(!text.contains("secret2@hidden.test"), "{text}");
+        assert!(!text.contains("secret3@hidden.test"), "{text}");
+        assert!(text.contains("DKIM-Signature: v=1; a=rsa-sha256; d=firm.test; b=sig==\r\n"));
+        assert!(text.contains("From: alice@firm.test\r\n"));
+        assert!(text.contains("Subject: Confidential\r\n"));
+        assert!(text.ends_with("\r\n\r\nBcc: keep-this-body-line@example.test\r\n"));
     }
 
     #[test]

@@ -1293,7 +1293,14 @@ fn gmail(r: &Value, name: &str, cx: &Context) -> Copy {
     let forward = val(&r["action"], "/forward");
     if !forward.trim().is_empty() {
         match crate::junk::normalize_address(forward.trim()) {
-            Some(addr) => d.actions.push(json!({"type": "forward", "value": addr})),
+            Some(addr) => {
+                // Gmail's filter forward redirects the original message, while
+                // Gmail's send path cannot preserve foreign From/Resent-*
+                // headers, so Bareed runs redirect as forward-as-attachment
+                // (partial fit).
+                d.actions.push(json!({"type": "redirect", "value": addr}));
+                d.gaps.push(gap("redirect_attachment", "", "", ""));
+            }
             None => d
                 .gaps
                 .push(gap("unavailable", "", "Forward it to", forward.trim())),

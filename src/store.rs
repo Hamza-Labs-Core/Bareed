@@ -558,9 +558,17 @@ impl<'a> From<&'a Cursor> for Start<'a> {
         Start::After(cursor)
     }
 }
+/// Dry-run counts for a manual folder rule run: messages not yet sent by the
+/// matching rule (`new_sends`) and messages already claimed (`already_sent`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleSendPreview {
+    pub new_sends: usize,
+    pub already_sent: usize,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub gmail: bool,
+    pub bridge: bool,
     pub id: String,
     pub email: String,
     pub provider: String,
@@ -2645,7 +2653,7 @@ impl Store {
                 .join("\n\n");
             let msg = json!({"id":id,"folder":"Inbox","subject":row["subject"],"isRead":row["unread"]==false,"flagged":row["liked"],"categories":[],
                            "from":{"emailAddress":{"name":sender,"address":format!("{}@example.com",sender.to_lowercase().replace(' ',"."))}},
-                           "body":{"content":body},"receivedDateTime":(Utc::now()-chrono::Duration::hours(row["id"].as_i64().unwrap_or(1))).to_rfc3339()});
+                           "body":{"content":body},"loopHeaders":crate::rules::LOOP_HEADERS_VERSION,"receivedDateTime":(Utc::now()-chrono::Duration::hours(row["id"].as_i64().unwrap_or(1))).to_rfc3339()});
             self.write_mail_with(&tx, "sample", &id, None, &msg, &mut ctx)?;
         }
         self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -2778,6 +2786,7 @@ impl Store {
             }
             out.push(Account {
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
+                bridge: crate::rules::is_proton_bridge_config(&v),
                 signature,
                 auto_replies,
                 junk,
@@ -10403,7 +10412,10 @@ impl Store {
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
                 "bimiSelectorDkimSignatures",
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::rules::LOOP_HEADER_FIELDS)
+            {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -10438,16 +10450,7 @@ impl Store {
             for field in crate::pictures::POLICY_EVIDENCE_FIELDS
                 .iter()
                 .copied()
-                .chain([
-                    "autoSubmitted",
-                    "precedence",
-                    "listId",
-                    "listIdValue",
-                    "bareedAuto",
-                    "autoResponseSuppress",
-                    "resentFrom",
-                    "returnPath",
-                ])
+                .chain(crate::rules::LOOP_HEADER_FIELDS)
             {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
@@ -11144,6 +11147,62 @@ impl Store {
             Ok(true)
         })
     }
+    /// Unconditionally records (or refreshes) the send claim for
+    /// `(rule_id, msg_key)`, used when the user explicitly opts into re-sending.
+    pub fn record_rule_send(
+        &self,
+        account: &str,
+        rule_id: &str,
+        msg_key: &str,
+        now: i64,
+    ) -> Result<()> {
+        let tag = self.keyed_tag(b"rule-sent", msg_key);
+        let k = key(&["rule-sent", account, rule_id, &tag]);
+        self.db.put(k, now.to_be_bytes())?;
+        Ok(())
+    }
+    /// Deletes all persisted per-rule deduplication and rate-limit keys for
+    /// `rule_id` when the rule is removed.
+    pub fn clear_rule_send_state(&self, account: &str, rule_id: &str) -> Result<usize> {
+        let mut gone = 0;
+        for prefix in [
+            key(&["rule-sent", account, rule_id]),
+            key(&["rule-replied", account, rule_id]),
+        ] {
+            for row in self.rows(prefix) {
+                let (k, _) = row?;
+                self.db.delete(k)?;
+                gone += 1;
+            }
+        }
+        let rate_key = key(&["rule-rate", account, "rule", rule_id]);
+        if self.db.get(&rate_key)?.is_some() {
+            self.db.delete(&rate_key)?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
+    /// Prunes `rule-sent` and `rule-replied` per-message keys older than
+    /// `cutoff` (Unix seconds) so the store stays bounded.
+    pub fn prune_rule_send_state(&self, account: &str, cutoff: i64) -> Result<usize> {
+        let mut gone = 0;
+        for prefix in [
+            key(&["rule-sent", account]),
+            key(&["rule-replied", account]),
+        ] {
+            for row in self.rows(prefix) {
+                let (k, v) = row?;
+                let at = <[u8; 8]>::try_from(v.as_ref())
+                    .map(i64::from_be_bytes)
+                    .unwrap_or(i64::MIN);
+                if at < cutoff {
+                    self.db.delete(k)?;
+                    gone += 1;
+                }
+            }
+        }
+        Ok(gone)
+    }
     /// Checks and records one automatic rule send against the per-rule and
     /// global hourly limits. When a limit is reached, marks the rule `paused`
     /// with a visible reason and returns the limit variant without recording.
@@ -11242,9 +11301,20 @@ impl Store {
         Ok(ids)
     }
     /// Dry-run count of automatic outbound messages (`forward`, `redirect`,
-    /// `reply`) that running rules on `folder` would send, after safety, loop,
-    /// and once-per-conversation checks.
+    /// `reply`) that running rules on `folder` would send (excluding already
+    /// claimed messages).
     pub fn count_rule_sends(&self, account: &str, folder: &str) -> Result<usize> {
+        Ok(self.count_rule_sends_detail(account, folder)?.new_sends)
+    }
+    /// Detailed dry-run count of outbound rule sends in `folder`, splitting
+    /// messages not yet claimed (`new_sends`) from those already sent by the
+    /// same rule (`already_sent`).
+    pub fn count_rule_sends_detail(
+        &self,
+        account: &str,
+        folder: &str,
+    ) -> Result<RuleSendPreview> {
+        let mut preview = RuleSendPreview::default();
         let rules = self.rules(account)?;
         if !rules.iter().any(|r| {
             r["enabled"] == true
@@ -11252,7 +11322,7 @@ impl Store {
                 && !r["sweep"].is_object()
                 && crate::rules::rule_has_send_action(r)
         }) {
-            return Ok(0);
+            return Ok(preview);
         }
         let config = self.config(account)?;
         let senders = self.junk_senders(account)?;
@@ -11261,7 +11331,7 @@ impl Store {
         let now = chrono::Utc::now().timestamp();
         let mut replied_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut sender_preview: std::collections::HashSet<(String, String)> = Default::default();
-        let mut count = 0usize;
+        let mut sent_preview: std::collections::HashSet<(String, String)> = Default::default();
         for id in self.folder_message_ids(account, folder)? {
             let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
                 continue;
@@ -11269,14 +11339,18 @@ impl Store {
             if msg["folder"] != folder || msg["pendingPurge"].is_string() {
                 continue;
             }
+            let msg_dedupe = crate::rules::message_dedupe_key(&msg);
             for matched in crate::rules::matched_rules(&rules, &msg) {
                 let rule_id = val(matched.rule, "/id");
+                let already = self.rule_has_sent(account, &rule_id, &msg_dedupe)?
+                    || sent_preview.contains(&(rule_id.clone(), msg_dedupe.clone()));
+                let mut rule_counted_new = false;
                 for action in matched
                     .actions
                     .iter()
                     .filter(|a| crate::rules::is_send_action(a))
                 {
-                    if crate::rules::check_send_safety(
+                    match crate::rules::check_send_safety(
                         action,
                         matched.rule,
                         &msg,
@@ -11284,10 +11358,9 @@ impl Store {
                         &senders,
                         &own,
                         true,
-                    )
-                    .is_err()
-                    {
-                        continue;
+                    ) {
+                        Ok(()) | Err(crate::rules::SkipReason::MissingLoopHeaders) => {}
+                        Err(_) => continue,
                     }
                     if action["type"] == "reply" {
                         let tmpl_id = val(action, "/value");
@@ -11304,11 +11377,19 @@ impl Store {
                             continue;
                         }
                     }
-                    count += 1;
+                    if already {
+                        preview.already_sent += 1;
+                    } else {
+                        preview.new_sends += 1;
+                        rule_counted_new = true;
+                    }
+                }
+                if rule_counted_new {
+                    sent_preview.insert((rule_id, msg_dedupe.clone()));
                 }
             }
         }
-        Ok(count)
+        Ok(preview)
     }
     pub fn run_rules(&self, account: &str, folder: &str) -> Result<usize> {
         let rules = self.rules(account)?;

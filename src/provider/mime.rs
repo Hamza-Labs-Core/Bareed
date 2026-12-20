@@ -266,28 +266,6 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     {
         record["listUnsubscribe"] = json!(true);
     }
-    if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
-        record["listId"] = json!(true);
-        record["listIdValue"] = json!(m.header_raw("List-Id").unwrap_or_default().trim());
-    }
-    if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        record["precedence"] = json!(p);
-    }
-    if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        record["autoSubmitted"] = json!(a);
-    }
-    if let Some(b) = m.header_raw(crate::rules::BAREED_AUTO_HEADER).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        record["bareedAuto"] = json!(b);
-    }
-    if let Some(s) = m.header_raw("X-Auto-Response-Suppress").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        record["autoResponseSuppress"] = json!(s);
-    }
-    if let Some(r) = m.header_raw("Resent-From").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        record["resentFrom"] = json!(r);
-    }
-    if let Some(rp) = m.header_raw("Return-Path").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        record["returnPath"] = json!(rp);
-    }
     let header_pairs: Vec<(&str, &str)> = m
         .headers()
         .iter()
@@ -299,6 +277,9 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             Some((h.name.as_str(), val))
         })
         .collect();
+    if !header_pairs.is_empty() {
+        crate::rules::apply_loop_headers(&mut record, header_pairs.iter().copied());
+    }
     // Keep the local preview independent of the network, even for custom
     // fields not otherwise projected into the message summary.
     record["size"]=json!(raw.len());

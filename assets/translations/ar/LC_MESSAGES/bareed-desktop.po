@@ -6116,3 +6116,39 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
+
+msgid "Automatic rule send paused after reaching the hourly limit."
+msgstr "أُوقف الإرسال التلقائي للقاعدة مؤقتًا بعد بلوغ الحدّ الساعي."
+
+msgid "All matching messages in {} have already been sent by rules."
+msgstr "جميع الرسائل المطابقة في {} سبق إرسالها بواسطة القواعد."
+
+msgid "Send again to {} already-sent message"
+msgid_plural "Send again to {} already-sent messages"
+msgstr[0] "إعادة الإرسال إلى لا رسائل سبق إرسالها"
+msgstr[1] "إعادة الإرسال إلى رسالة واحدة سبق إرسالها"
+msgstr[2] "إعادة الإرسال إلى رسالتين سبق إرسالهما"
+msgstr[3] "إعادة الإرسال إلى {} رسائل سبق إرسالها"
+msgstr[4] "إعادة الإرسال إلى {} رسالة سبق إرسالها"
+msgstr[5] "إعادة الإرسال إلى {} رسالة سبق إرسالها"
+
+msgid "Send again to {} message"
+msgid_plural "Send again to {} messages"
+msgstr[0] "إعادة الإرسال إلى لا رسائل"
+msgstr[1] "إعادة الإرسال إلى رسالة واحدة"
+msgstr[2] "إعادة الإرسال إلى رسالتين"
+msgstr[3] "إعادة الإرسال إلى {} رسائل"
+msgstr[4] "إعادة الإرسال إلى {} رسالة"
+msgstr[5] "إعادة الإرسال إلى {} رسالة"
+
+msgid "Forwarding or redirecting from a Proton account sends decrypted content outside Proton."
+msgstr "إعادة توجيه الرسائل أو تحويلها من حساب Proton يُرسل محتوى مُفكَّك التشفير خارج Proton."
+
+msgid "{} rule send was skipped."
+msgid_plural "{} rule sends were skipped."
+msgstr[0] "لم يُتخطَّ أي إرسال قاعدة."
+msgstr[1] "تُخطّي إرسال قاعدة واحد."
+msgstr[2] "تُخطّي إرسالا قاعدة."
+msgstr[3] "تُخطّيت {} إرسالات قواعد."
+msgstr[4] "تُخطّي {} إرسال قاعدة."
+msgstr[5] "تُخطّي {} إرسال قاعدة."
