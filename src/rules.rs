@@ -1356,7 +1356,8 @@ Signed body bytes.\r\n";
             {"type": "forward", "value": "other@work.test"}
         ]);
         let msg = clean_msg("2026-12-20T08:00:00Z");
-        let matched = matched_rules(&[first.clone(), second.clone()], &msg);
+        let pair1 = [first.clone(), second.clone()];
+        let matched = matched_rules(&pair1, &msg);
         assert_eq!(matched.len(), 1, "paused rule with stop:true must stop later rules");
         assert_eq!(matched[0].actions, vec![json!({"type": "mark read"})]);
 
@@ -1364,7 +1365,8 @@ Signed body bytes.\r\n";
         let mut send_only = fwd_rule(1_700_000_000, "dest@work.test");
         send_only["paused"] = json!(true);
         send_only["stop"] = json!(true);
-        let matched2 = matched_rules(&[send_only, second], &msg);
+        let pair2 = [send_only, second];
+        let matched2 = matched_rules(&pair2, &msg);
         assert_eq!(matched2.len(), 1);
         assert!(matched2[0].actions.is_empty());
     }
