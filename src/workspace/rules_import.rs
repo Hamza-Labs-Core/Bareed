@@ -35,8 +35,11 @@ pub(super) fn left_out(rule: &Value) -> Option<String> {
         text.push_str("\n• ");
         text.push_str(&told(gap));
     }
-    text.push('\n');
-    text.push_str(crate::i18n::tr("Check the rule before you turn it on."));
+    // Turning it on is saying it was looked at.
+    if rule["enabled"] != true {
+        text.push('\n');
+        text.push_str(crate::i18n::tr("Check the rule before you turn it on."));
+    }
     Some(text)
 }
 

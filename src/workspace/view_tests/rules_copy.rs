@@ -263,3 +263,110 @@ fn the_question_and_the_result_are_told_in_arabic() {
         "نُسخت 10 قواعد إلى قواعد بريد. واحدة تحتاج إلى مراجعة."
     );
 }
+
+#[test]
+fn a_copy_turned_on_after_a_look_is_no_longer_a_problem() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    copied(&mut v, request);
+    let problems = |v: &View| -> Vec<String> {
+        let rules = v.store.items("a", "Rules", "", 0, &|| false).unwrap();
+        rules
+            .into_iter()
+            .filter(|e| e.rule_problem)
+            .map(|e| e.id)
+            .collect()
+    };
+    let waiting = problems(&v);
+    assert_eq!(waiting.len(), 1, "only the copy that left something out");
+    crate::jobs::execute(&v.store, "a", json!({"op":"toggle-rule","id":waiting[0]})).unwrap();
+    assert!(
+        problems(&v).is_empty(),
+        "turning it on is saying it was looked at"
+    );
+}
+
+/// The tick in the question and Show in the result bar, used as a reader
+/// uses them: found by their names and pressed.
+#[test]
+fn the_tick_and_show_work_from_the_window() {
+    use i_slint_backend_testing::ElementHandle;
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1770, 1110));
+    v.ui.show().unwrap();
+    slint::platform::update_timers_and_animations();
+    ElementHandle::find_by_accessible_label(&v.ui, "Turn off the 7 server rules that copy in full")
+        .next()
+        .expect("the tick is in the question")
+        .invoke_accessible_default_action();
+    assert!(v.ui.get_form_check(), "pressing the tick ticks it");
+    let mut request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+    assert_eq!(request["turnOff"], true);
+    // Copied here without reaching any server.
+    request["turnOff"] = json!(false);
+    copied(&mut v, request);
+    slint::platform::update_timers_and_animations();
+    let asked = Rc::new(std::cell::RefCell::new(String::new()));
+    let heard = asked.clone();
+    v.ui.on_cmd(move |name| *heard.borrow_mut() = name.to_string());
+    ElementHandle::find_by_accessible_label(&v.ui, "Show the copied rules that need a look")
+        .next()
+        .expect("the result bar offers Show")
+        .invoke_accessible_default_action();
+    assert_eq!(*asked.borrow(), SHOW);
+    v.command(SHOW).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.w.server.view.filter, "With problems");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn rules_picked_together_are_copied_together_in_the_order_they_run() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    v.w.rule_click(rule_index(&v, "@rules/a/r5"), false, false, &v.ui)
+        .unwrap();
+    v.w.rule_click(rule_index(&v, "@rules/a/r2"), true, false, &v.ui)
+        .unwrap();
+    assert!(v.tools().iter().any(|t| t == COPY), "{:?}", v.tools());
+    v.command(COPY).unwrap();
+    assert_eq!(v.ui.get_form_title(), "Copy 2 rules to Bareed rules?");
+    let request =
+        v.w.submit("Copy", &v.ui)
+            .unwrap()
+            .expect("a request to copy both");
+    let ids: Vec<String> = request["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| val(r, "/id"))
+        .collect();
+    assert_eq!(ids, ["r2", "r5"]);
+    assert_eq!(v.ui.get_rule_marked(), 0, "nothing stays picked together");
+}
+
+#[test]
+fn a_right_click_copies_the_rule_under_the_pointer() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a/r0");
+    // The menu of another rule picks that rule and asks about it alone.
+    let i = rule_index(&v, "@rules/a/r3");
+    v.w.row_command(i, COPY, &v.ui).unwrap();
+    assert_eq!(v.w.row_id, "@rules/a/r3");
+    assert_eq!(v.ui.get_form(), FORM);
+    assert_eq!(v.ui.get_form_title(), "Copy 1 rule to Bareed rules?");
+    let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+    assert_eq!(request["rules"][0]["id"], "r3");
+    // A source's menu copies all of its rules; a menu that went stale does nothing.
+    let i = rule_index(&v, "@rules/a");
+    v.w.row_command(i, COPY_ALL, &v.ui).unwrap();
+    assert_eq!(v.ui.get_form_title(), "Copy 10 rules to Bareed rules?");
+    v.w.close_form(&v.ui);
+    assert!(v.w.row_command(i, COPY, &v.ui).unwrap().is_none());
+    assert_eq!(v.ui.get_form(), "");
+}

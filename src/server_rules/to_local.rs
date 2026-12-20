@@ -559,10 +559,10 @@ fn gmail_addresses(v: &str, fields: &[&str]) -> Option<Vec<Value>> {
                 for field in fields {
                     out.push(cond(
                         field,
-                        if local.is_empty() {
-                            "ends with"
-                        } else {
-                            "equals"
+                        // "@domain" is everyone at the domain.
+                        match local {
+                            "" => "ends with",
+                            _ => "equals",
                         },
                         p,
                     ));
