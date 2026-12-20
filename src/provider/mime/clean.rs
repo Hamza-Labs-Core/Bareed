@@ -182,6 +182,13 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
     // letters and digits: nothing a sender writes is stored under another
     // key, such as the one the doctype is stored under below.
     elements.retain(|(tag, _)| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()));
+    // A value is made of words, numbers and a picture's encoded address.
+    // Nothing that could end the attribute it is written into goes past here.
+    elements.retain(|(_, value)| {
+        let plain = !value.contains(['"', '<', '>', '&']) && !value.chars().any(char::is_control);
+        debug_assert!(plain, "a rule that isn't from the closed vocabulary: {value}");
+        plain
+    });
     for (tag, value) in &elements {
         copy.push_str(&format!(r#"<span data-reader="{tag}:{value}"></span>"#));
     }

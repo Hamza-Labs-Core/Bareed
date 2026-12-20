@@ -316,14 +316,17 @@ where
     };
     out.push_str("<div class=\"body-content\" dir=\"auto\">\n");
     let cleaned = if !raw_html.trim().is_empty() {
-        mime::safe_html(&raw_html)
+        // Cleaning turns a mark written as a code into the mark itself. Those
+        // are taken out, and what is left is cleaned last: nothing changes
+        // the copy after that.
+        mime::safe_html(&crate::bidi::strip_bidi_controls(&mime::safe_html(&raw_html)))
     } else {
         String::new()
     };
     let has_html_text = !cleaned.trim().is_empty()
         && (!crate::rich::plain(&cleaned).trim().is_empty() || plain.trim().is_empty());
     if has_html_text {
-        out.push_str(&crate::bidi::strip_bidi_controls(&cleaned));
+        out.push_str(&cleaned);
     } else {
         out.push_str(&format!(
             "<pre class=\"body-plain\" dir=\"auto\">{}</pre>",
@@ -630,6 +633,26 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+
+    #[test]
+    fn nothing_changes_the_copy_after_it_is_cleaned() {
+        let body = |html: &str| {
+            let page = render_message(&json!({"subject":"s","html":html,"body":{"content":""}}), false);
+            let at = page.find("<div class=\"body-content\" dir=\"auto\">\n").unwrap();
+            page[at..].split_once('\n').unwrap().1.split_once("\n</div>").unwrap().0.to_owned()
+        };
+        // A mark that turns text around, as itself and as a code.
+        for mark in ["\u{202E}", "&#x202E;", "&#8238;"] {
+            let html = format!("<a href=\"https://a.test/{mark}x\">t{mark}u</a>");
+            assert_eq!(body(&html), mime::safe_html("<a href=\"https://a.test/x\">tu</a>"), "{mark}");
+        }
+        // Taking marks out never puts a tag together.
+        for html in ["<scr\u{202E}ipt>alert(1)</script>", "&lt;scr&#x202E;ipt&gt;alert(1)", "<a hr\u{202E}ef=\"javascript:x\">t</a>"] {
+            let copy = body(html);
+            assert!(!copy.contains("<script") && !copy.contains("javascript"), "{copy}");
+            assert_eq!(copy, mime::safe_html(&copy), "{html}");
+        }
+    }
 
     #[test]
     fn message_print_contains_headers_body_attachments_and_escapes_html() {

@@ -185,25 +185,125 @@ fn ids(v: &mail_parser::HeaderValue) -> String {
     }
 }
 
+/// The largest message Bareed downloads whole, as for Microsoft Graph.
+pub const MAX_MESSAGE_BYTES: usize = crate::attachments::MESSAGE_DOWNLOAD_LIMIT as usize;
+/// The most files kept of one message.
+const MAX_PARTS: usize = 500;
+/// The most parts the parser is ever given. Each costs far more memory than
+/// the few bytes a sender spends on it.
+const MAX_BOUNDARIES: usize = 20_000;
+/// The longest text, and the longest HTML, kept of one message.
+const MAX_TEXT: usize = 8 << 20;
+/// What is read of a message too large to keep.
+const LARGE_HEAD: usize = 256 * 1024;
+
+/// The message up to the part that is one too many for the parser. The
+/// boundaries a message names are looked for wherever they are, as the parser
+/// does, so this may count more than there are, never fewer of a plain or
+/// quoted boundary.
+fn within_parts(raw: &[u8]) -> &[u8] {
+    const NAME: &[u8] = b"boundary=";
+    let mut known: std::collections::HashSet<&[u8]> = Default::default();
+    let mut lengths: Vec<usize> = vec![];
+    let mut count = 0;
+    let mut at = 0;
+    while at < raw.len() {
+        let rest = &raw[at..];
+        if matches!(rest[0], b'b' | b'B') && rest.get(..NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(NAME)) {
+            let value = rest[NAME.len()..].trim_ascii_start();
+            let value = match value.strip_prefix(b"\"") {
+                Some(quoted) => quoted.split(|&b| matches!(b, b'"' | b'\n')).next(),
+                None => value.split(|b| b.is_ascii_whitespace() || *b == b';').next(),
+            }
+            .unwrap_or_default();
+            if !value.is_empty() && value.len() <= 1024 && known.len() < MAX_BOUNDARIES {
+                known.insert(value);
+                if !lengths.contains(&value.len()) && lengths.len() < 64 {
+                    lengths.push(value.len());
+                }
+            }
+            at += NAME.len();
+        } else if !lengths.is_empty() && rest.starts_with(b"--") {
+            let found = lengths.iter().find(|&&n| rest.get(2..2 + n).is_some_and(|name| known.contains(name)));
+            if let Some(n) = found {
+                count += 1;
+                if count > MAX_BOUNDARIES {
+                    return &raw[..at];
+                }
+                at += n + 2;
+            } else {
+                at += 1;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    raw
+}
+
+/// Says on the record what was left out, where the reader lists the files.
+/// Forwarding the whole message is refused while something is missing.
+fn left_out(record: &mut Value, note: &str) {
+    record["attachmentsSkipped"] = json!([note]);
+}
+
+/// The record for a message too large to download: its headers and what
+/// text came first in `head`, without files.
+pub fn read_large(head: &[u8], size: u64, received: DateTime<FixedOffset>) -> Value {
+    let mut record = read_whole(&head[..head.len().min(LARGE_HEAD)], received);
+    record["attachments"] = json!([]);
+    // Nothing gets this large without files.
+    record["hasAttachments"] = json!(true);
+    record["tooLarge"] = json!(true);
+    record["size"] = json!(size);
+    left_out(&mut record, crate::i18n::tr("This message is too large to download. Open it on your mail provider's website to see all of it."));
+    record
+}
+
 /// The record Bareed stores for a downloaded message, in the same shape as a
 /// Microsoft Graph message.
 pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return read_large(raw, raw.len() as u64, received);
+    }
+    read_whole(raw, received)
+}
+
+/// `text` up to `MAX_TEXT` bytes, cut between characters.
+fn bounded(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(MAX_TEXT));
+    text
+}
+
+fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
+    let raw = within_parts(whole);
     let Some(m) = MessageParser::default().parse(raw) else {
-        return json!({"subject":"","body":{"contentType":"text","content":String::from_utf8_lossy(raw)},
+        return json!({"subject":"","body":{"contentType":"text","content":bounded(String::from_utf8_lossy(raw).into_owned())},
             "receivedDateTime":received.with_timezone(&Utc).to_rfc3339(),"hasAttachments":false,"attachments":[],
             "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
     };
-    let body = m.body_text(0).map(|t| t.to_string()).unwrap_or_default();
     let (html, pictures) = if m.html_body_count() > 0
         && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html"))
     {
-        m.body_html(0).map(|h| stored_html(&h)).unwrap_or_default()
+        m.body_html(0).filter(|h| h.len() <= MAX_TEXT).map(|h| stored_html(&h))
+            .filter(|(html, _)| html.len() <= MAX_TEXT).unwrap_or_default()
     } else {
         Default::default()
     };
+    // Rules, search and notifications read the text the reader shows. A
+    // sender can put another one in the plain part.
+    let shown = crate::rich::plain(&html);
+    let body = if shown.trim().is_empty() {
+        bounded(m.body_text(0).map(|t| t.to_string()).unwrap_or_default())
+    } else {
+        shown
+    };
+    let files = m.attachments().count();
+    let mut room = MAX_MESSAGE_BYTES;
     let attachments: Vec<Value> = m
         .attachments()
-        .map(|p| {
+        .take(MAX_PARTS)
+        .map_while(|p| {
             let data: Vec<u8> = match p.message() {
                 Some(inner) => inner.raw_message().to_vec(),
                 // mail-parser hands text parts back converted to UTF-8. A
@@ -223,6 +323,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
                 }
                 None => p.contents().to_vec(),
             };
+            room = room.checked_sub(data.len())?;
             let kind = p
                 .content_type()
                 .map(|c| match c.subtype() {
@@ -236,9 +337,10 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
                 file["contentId"] = json!(id);
                 file["isInline"] = json!(true);
             }
-            file
+            Some(file)
         })
         .collect();
+    let partial = raw.len() < whole.len() || attachments.len() < files;
     let importance = m
         .header_raw("Importance")
         .map(|s| s.trim().to_lowercase())
@@ -260,6 +362,9 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         "attachments": attachments,
         "importance": if importance.is_empty() { "normal".into() } else { importance },
     });
+    if partial {
+        left_out(&mut record, crate::i18n::tr("This message has too many attachments, so Bareed kept only the first ones."));
+    }
     if m.header_raw("List-Unsubscribe")
         .or_else(|| m.header_raw("List-Unsubscribe-Post"))
         .is_some_and(|s| !s.trim().is_empty())
@@ -282,7 +387,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     }
     // Keep the local preview independent of the network, even for custom
     // fields not otherwise projected into the message summary.
-    record["size"]=json!(raw.len());
+    record["size"]=json!(whole.len());
     // Budget complete fields, never a prefix that would change :is results.
     let mut budget=32768;
     let mut rule_headers=Vec::new();
@@ -549,7 +654,9 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
         assert_eq!(m["from"]["emailAddress"]["address"], "bills@example.test");
         assert_eq!(m["from"]["emailAddress"]["name"], "Bills");
         assert_eq!(m["ccRecipients"][0]["emailAddress"]["address"], "a@example.test");
-        assert_eq!(m["body"]["content"].as_str().unwrap().trim(), "Amount due");
+        // The text of the HTML part, which is what the reader shows.
+        assert_eq!(m["body"]["content"], crate::rich::plain(m["html"].as_str().unwrap()));
+        assert!(m["body"]["content"].as_str().unwrap().starts_with("Amount due"));
         assert_eq!(m["internetMessageId"], "<m1@example.test>");
         assert_eq!(m["inReplyTo"], "<p@example.test>");
         assert_eq!(m["references"], "<o@example.test> <p@example.test>");
@@ -564,6 +671,88 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
         assert_eq!(m["attachments"][0]["contentType"], "application/pdf");
         assert_eq!(m["attachments"][0]["contentBytes"], "JVBERi0=");
         assert_eq!(m["hasAttachments"], true);
+    }
+    #[test]
+    fn rules_and_search_read_what_the_reader_shows() {
+        let message = |plain: &str, html: &str| {
+            read(
+                format!(
+                    "Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=X\r\n\r\n\
+                     --X\r\nContent-Type: text/plain\r\n\r\n{plain}\r\n--X\r\n{html}\r\n--X--\r\n"
+                )
+                .as_bytes(),
+                when(),
+            )
+        };
+        let text = |m: &Value| m["body"]["content"].as_str().unwrap().trim().to_owned();
+        let m = message("hello", "Content-Type: text/html\r\n\r\n<p>invoice due</p>");
+        assert_eq!(text(&m), "invoice due");
+        // Only a picture to show: the plain part is all the text there is.
+        let m = message("hello", "Content-Type: text/html\r\n\r\n<img src=\"cid:a\">");
+        assert_eq!(text(&m), "hello");
+        // Headers that contradict each other: whichever wins, both agree.
+        for html in [
+            "Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: 7bit\r\n\r\n<p>invoice due</p>",
+            "Content-Type: text/html\r\nContent-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: base64\r\n\r\nPHA+aW52b2ljZSBkdWU8L3A+",
+            "Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\n<p>invoice due</p>",
+            "Content-Type: text/html\r\nContent-Type: text/plain\r\n\r\n<p>invoice due</p>",
+        ] {
+            let m = message("hello", html);
+            let shown = crate::rich::plain(m["html"].as_str().unwrap());
+            if !shown.trim().is_empty() {
+                assert_eq!(text(&m), shown.trim(), "{html}");
+            }
+        }
+    }
+    #[test]
+    fn a_message_of_very_many_parts_or_bytes_stays_small() {
+        let start = std::time::Instant::now();
+        let parts = |count: usize, quote: &str| {
+            let mut raw = format!(
+                "From: a@b.test\r\nSubject: parts\r\nContent-Type: multipart/mixed; BOUNDARY={quote}X{quote}\r\n\r\n--X\r\n\r\nHello\r\n"
+            );
+            for _ in 0..count {
+                raw.push_str("--X\r\nContent-Type: image/png\r\n\r\nx\r\n");
+            }
+            raw + "--X--\r\n"
+        };
+        let few = read(parts(MAX_PARTS, "").as_bytes(), when());
+        assert_eq!(few["attachments"].as_array().unwrap().len(), MAX_PARTS);
+        assert!(few["attachmentsSkipped"].is_null());
+        for (count, quote) in [(600, ""), (600, "\""), (MAX_BOUNDARIES + 1000, "\"")] {
+            let raw = parts(count, quote);
+            let m = read(raw.as_bytes(), when());
+            assert_eq!(m["attachments"].as_array().unwrap().len(), MAX_PARTS, "{count}");
+            assert_eq!(m["attachmentsSkipped"].as_array().unwrap().len(), 1);
+            assert_eq!(m["subject"], "parts");
+            assert_eq!(m["body"]["content"].as_str().unwrap().trim(), "Hello");
+            assert_eq!(m["hasAttachments"], true);
+            assert_eq!(m["size"], raw.len());
+            assert!(m.to_string().len() < 8 << 20);
+        }
+        let hostile = parts(MAX_BOUNDARIES + 1000, "");
+        assert!(within_parts(hostile.as_bytes()).len() < hostile.len());
+
+        // A 120 MiB file: the headers and the text, and why there is no more.
+        let mut raw = b"From: a@b.test\r\nSubject: film\r\nMessage-ID: <f@b.test>\r\n\
+Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n\r\nHere it is\r\n--X\r\n\
+Content-Type: video/mp4; name=film.mp4\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
+        raw.resize(120 << 20, b'A');
+        let m = read(&raw, when());
+        assert_eq!((m["tooLarge"].as_bool(), m["hasAttachments"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(m["attachments"], json!([]));
+        assert_eq!(m["attachmentsSkipped"].as_array().unwrap().len(), 1);
+        assert_eq!((m["subject"].as_str(), m["internetMessageId"].as_str()), (Some("film"), Some("<f@b.test>")));
+        assert_eq!(m["body"]["content"].as_str().unwrap().trim(), "Here it is");
+        assert_eq!(m["size"], 120 << 20);
+        assert!(m.to_string().len() < 1 << 20);
+        // One text of 60 MiB, plain or HTML, is cut, not carried whole.
+        for kind in ["plain", "html"] {
+            let mut raw = format!("Subject: long\r\nContent-Type: text/{kind}\r\n\r\n").into_bytes();
+            raw.resize(60 << 20, b'a');
+            assert!(read(&raw, when()).to_string().len() < 3 * MAX_TEXT, "{kind}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     }
     #[test]
     fn html_only_mail_gets_a_text_body_and_bad_charsets_do_not_fail() {

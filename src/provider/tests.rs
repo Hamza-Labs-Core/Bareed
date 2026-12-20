@@ -90,6 +90,53 @@ fn inspection_imap_large_source_checks_size_before_body() {
     assert_eq!(events[0]["tooLarge"], true);
 }
 
+/// A message past the limit is kept as its headers and text, and the rest of
+/// the folder goes on: it never stops a sync, now or the next time.
+#[test]
+fn a_message_too_large_to_download_does_not_stop_the_sync() {
+    let cert = cert();
+    let big = b"From: a@b.test\r\nSubject: film\r\nMessage-ID: <film@b.test>\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n\
+--X\r\n\r\nHere it is\r\n--X\r\nContent-Type: video/mp4\r\n\r\nAAAA".to_vec();
+    let small = b"From: a@b.test\r\nSubject: small\r\nMessage-ID: <small@b.test>\r\n\r\nHi".to_vec();
+    for bridge in [false, true] {
+        let state = Arc::new(Mutex::new(ImapState {
+            extra: vec![
+                ("INBOX".into(), 8, big.clone(), INVOICE_DATE.into()),
+                ("INBOX".into(), 9, small.clone(), INVOICE_DATE.into()),
+            ],
+            sizes: [(8, 200_000_000)].into(),
+            ..Default::default()
+        }));
+        let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+        if !bridge {
+            config["provider"] = json!("imap");
+            config["testPinnedTls"] = json!(true);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let account = db.connect_account(config).unwrap();
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        let record = |uid: u64| {
+            let id = db.remote_id(&account, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+            db.record(&account, "Mail", &id).unwrap()
+        };
+        let film = record(8);
+        assert_eq!((film["subject"].as_str(), film["tooLarge"].as_bool()), (Some("film"), Some(true)), "{bridge}");
+        assert_eq!(film["body"]["content"].as_str().unwrap().trim(), "Here it is");
+        assert_eq!(film["size"], 200_000_000);
+        assert_eq!(record(9)["subject"], "small");
+        assert_eq!(record(7)["subject"], "Invoice-07.pdf");
+        let fetched = |state: &ImapState| state.commands.iter().filter(|c| {
+            c.split(' ').nth(2).is_some_and(|uids| uids.split(',').any(|uid| uid == "8")) && c.contains("BODY.PEEK[]")
+        }).cloned().collect::<Vec<_>>();
+        let asked = fetched(&state.lock().unwrap());
+        assert!(!asked.is_empty() && asked.iter().all(|c| c.contains("BODY.PEEK[]<0.262144>")), "{asked:?}");
+        // The next sync has it already.
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        assert_eq!(fetched(&state.lock().unwrap()).len(), asked.len());
+    }
+}
+
 #[test]
 fn inspection_imap_streamed_export_preserves_octets() {
     let cert = cert();
