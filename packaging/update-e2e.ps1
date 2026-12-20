@@ -11,6 +11,13 @@ $H = Join-Path $S "bareed-e2e-$Case-$([guid]::NewGuid())"
 "root=$H"
 New-Item -ItemType Directory -Force "$H\Local", "$H\Roaming" | Out-Null
 $App = "$H\Local\Programs\Bareed\current"
+# Setup lists every install in Settings > Apps: keep this one's entry under a
+# throwaway key, removed at the end, unless the caller already chose one.
+$ownKey = $null
+if (-not $env:BAREED_TEST_REGISTRY_ROOT) {
+  $ownKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
+  $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$ownKey"
+}
 function Start-Iso([string]$exe, [string]$arguments) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $exe; $psi.Arguments = $arguments; $psi.UseShellExecute = $false
@@ -210,4 +217,8 @@ public class RequestGate {
     $watch.Dispose()
   }
   Close-Fixture
+  if ($ownKey) {
+    Remove-Item -LiteralPath "HKCU:\$ownKey" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item Env:\BAREED_TEST_REGISTRY_ROOT
+  }
 }
