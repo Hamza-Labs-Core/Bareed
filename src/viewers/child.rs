@@ -637,10 +637,17 @@ fn shut_in() -> bool {
         fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> c_int;
     }
     let mut rules = String::from(
-        // What the system says about this computer may be read, but not
-        // what it says about the other programs that run on it.
-        "(version 1)\n(deny default)\n(allow signal (target self))\n(allow sysctl-read)\n\
-         (deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n",
+        // Nothing of another process: not its details, nor what it was
+        // started with, nor memory, locks or messages it shares, which the
+        // default alone does not refuse. Of the system's own answers only
+        // the hardware's and the system's version, by name: one asked for
+        // by number has no name, and is refused.
+        "(version 1)\n(deny default)\n(allow signal (target self))\n\
+         (deny process-info*)\n(allow process-info* (target self))\n\
+         (deny ipc-sysv-shm ipc-sysv-sem ipc-sysv-msg ipc-posix-sem ipc-posix-shm*)\n\
+         (deny sysctl*)\n\
+         (allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name \"kern.ostype\") (sysctl-name \"kern.osrelease\") \
+         (sysctl-name \"kern.osversion\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.version\"))\n",
     );
     for folder in font_folders() {
         // A name that would end the rule early is left out.

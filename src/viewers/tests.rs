@@ -1514,7 +1514,10 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     #[cfg(target_os = "linux")]
     let expected = ["openat", "fchmodat", "utimensat", "shmat", "shmget", "msgget", "setpriority", "a unix socket", "memfd_create"];
     #[cfg(target_os = "macos")]
-    let expected = ["kill", "setpriority", "shmat", "shmget", "shm_open of another's", "open", "chmod", "utimes"];
+    let expected = [
+        "kill", "setpriority", "proc_pidinfo", "proc_pid_rusage", "what another program was started with", "shmat", "shmget",
+        "semget", "msgget", "shm_open of another's", "shm_open", "sem_open", "open", "chmod", "utimes",
+    ];
     for one in expected {
         assert!(worked.iter().any(|done| done == one), "{one} did not work even here: {worked:?}");
     }
