@@ -7560,6 +7560,15 @@ impl Store {
         self.db.put(key(&["settings", "calendar-view"]), view.as_str().as_bytes())?;
         Ok(())
     }
+    /// The ribbon commands the user unpinned, comma-separated.
+    pub fn ribbon_hidden(&self) -> Result<String> {
+        Ok(self.db.get(key(&["settings", "ribbon-hidden"]))?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+    }
+    pub fn set_ribbon_hidden(&self, hidden: &str) -> Result<()> {
+        self.db.put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
+        Ok(())
+    }
     /// Global privacy setting: ask before downloading remote pictures for
     /// untrusted senders. Defaults to `false` (normal Inbox mail loads pictures
     /// automatically unless the message is junk, blocked, or suspicious).
