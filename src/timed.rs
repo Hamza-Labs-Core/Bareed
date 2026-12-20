@@ -159,6 +159,7 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "retryAt",
             "attempt",
             "deliveryNote",
+            "deliveryNeverSent",
         ] {
             fields.remove(key);
         }
@@ -216,8 +217,52 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
     }
     let at = d["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
-    let notice = if let Some(error) = result["error"].as_str() {
-        if result["permanent"] == true {
+    let notice = if d["ruleSend"] == true {
+        if let Some(error) = result["error"].as_str() {
+            if result["certificate"] == true {
+                error.to_owned()
+            } else if result["permanent"] == true
+                && d["ruleAction"] == "redirect"
+                && d["rawMime"].is_string()
+            {
+                match jobs::send_redirect_attachment_fallback(s, account, &d, &result, None, now)? {
+                    jobs::RedirectFallbackOutcome::Sent => return Ok(None),
+                    jobs::RedirectFallbackOutcome::Paused => {
+                        crate::i18n::tr("Automatic rule send paused after reaching the hourly limit.")
+                            .into()
+                    }
+                    jobs::RedirectFallbackOutcome::Failed(fb) => {
+                        let err = val(&fb, "/error");
+                        if fb["certificate"] == true {
+                            err
+                        } else if fb["permanent"] == true {
+                            crate::i18n::tr1("Automatic rule send rejected. Check Drafts. {}", &err)
+                        } else if fb["retry"] == true {
+                            crate::i18n::tr1("Automatic rule send delayed. Bareed will retry. {}", &err)
+                        } else {
+                            crate::i18n::tr1(
+                                "Automatic rule send may have been delivered. Check Drafts and Sent. {}",
+                                &err,
+                            )
+                        }
+                    }
+                }
+            } else if result["permanent"] == true {
+                crate::i18n::tr1("Automatic rule send rejected. Check Drafts. {}", &error)
+            } else if result["retry"] == true {
+                crate::i18n::tr1("Automatic rule send delayed. Bareed will retry. {}", &error)
+            } else {
+                crate::i18n::tr1("Automatic rule send may have been delivered. Check Drafts and Sent. {}", &error)
+            }
+        } else if let Some(note) = result["notice"].as_str() {
+            note.to_owned()
+        } else {
+            return Ok(None);
+        }
+    } else if let Some(error) = result["error"].as_str() {
+        if result["certificate"] == true {
+            error.to_owned()
+        } else if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
         } else if result["retry"] == true {
             crate::i18n::tr1("Scheduled delivery delayed. Bareed will retry. {}", &error)

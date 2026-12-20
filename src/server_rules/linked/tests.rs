@@ -694,7 +694,7 @@ fn left_by_0649(id: &str, name: &str, print: &str, beside: bool) -> Value {
     rule
 }
 fn parts_now(prints: &[&str]) -> Listed {
-    vec![("s1".to_owned(), prints.iter().map(|p| (*p).to_owned()).collect())]
+    vec![("s1".to_owned(), prints.iter().map(|p| (*p).to_owned()).collect(), true)]
 }
 
 #[test]

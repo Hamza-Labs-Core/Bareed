@@ -266,16 +266,6 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     {
         record["listUnsubscribe"] = json!(true);
     }
-    if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
-        record["listId"] = json!(true);
-        record["listIdValue"] = json!(m.header_raw("List-Id").unwrap_or_default().trim());
-    }
-    if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        record["precedence"] = json!(p);
-    }
-    if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        record["autoSubmitted"] = json!(a);
-    }
     let header_pairs: Vec<(&str, &str)> = m
         .headers()
         .iter()
@@ -287,6 +277,9 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             Some((h.name.as_str(), val))
         })
         .collect();
+    if !header_pairs.is_empty() {
+        crate::rules::apply_loop_headers(&mut record, header_pairs.iter().copied());
+    }
     // Keep the local preview independent of the network, even for custom
     // fields not otherwise projected into the message summary.
     record["size"]=json!(raw.len());
@@ -410,6 +403,17 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
     if let Some(id) = crate::store::message_ids(&field("originalId")).first()
         .filter(|id| !id.contains(['\r', '\n', '<', '>'])) {
         b = b.message_id(id.clone());
+    }
+    let auto_sub = field("autoSubmitted");
+    if !auto_sub.trim().is_empty() && !auto_sub.contains(['\r', '\n']) {
+        b = b.header("Auto-Submitted", mail_builder::headers::raw::Raw::new(auto_sub.trim().to_owned()));
+    }
+    let bareed_auto = field("bareedAuto");
+    if !bareed_auto.trim().is_empty() && !bareed_auto.contains(['\r', '\n']) {
+        b = b.header(
+            crate::rules::BAREED_AUTO_HEADER,
+            mail_builder::headers::raw::Raw::new(bareed_auto.trim().to_owned()),
+        );
     }
     let cc = list("cc")?;
     if !cc.is_empty() {
@@ -768,5 +772,28 @@ mod picture_tests {
             assert!(!text.contains("evil"), "{text}");
         }
         assert!(outgoing(html).to_lowercase().contains("cid:good"));
+    }
+
+    #[test]
+    fn built_rule_auto_headers_round_trip_through_read() {
+        let raw = build(
+            "me@example.test",
+            &json!({
+                "to": "dest@work.test",
+                "subject": "Fwd: Invoice",
+                "body": "Forwarded",
+                "autoSubmitted": "auto-forwarded",
+                "bareedAuto": "rule-forward"
+            }),
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("Auto-Submitted: auto-forwarded"), "{text}");
+        assert!(text.contains("X-Bareed-Auto: rule-forward"), "{text}");
+        let parsed = read(&raw, Utc::now().fixed_offset());
+        assert_eq!(parsed["autoSubmitted"], "auto-forwarded");
+        assert_eq!(parsed["bareedAuto"], "rule-forward");
+        assert!(crate::rules::is_auto_sent_by_bareed(&parsed));
+        assert!(crate::rules::is_auto_submitted(&parsed));
     }
 }

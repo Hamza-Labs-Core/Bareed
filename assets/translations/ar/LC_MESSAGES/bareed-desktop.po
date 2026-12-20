@@ -5763,6 +5763,177 @@ msgstr "نسختها لا تقوم مقامها، لذا بقيت قاعدة ا�
 msgid "Its copy was changed in Bareed, so the server rule stays on."
 msgstr "نسختها عُدّلت في بريد، لذا بقيت قاعدة الخادم تعمل."
 
+msgid "Check the recipient addresses."
+msgstr "تحقّق من عناوين المستلمين."
+
+msgid "Enter one or more valid email addresses, separated by commas."
+msgstr "أدخل عنوان بريد إلكتروني صالحًا واحدًا أو أكثر، مفصولة بفواصل."
+
+msgid "Enter at least one valid email address."
+msgstr "أدخل عنوان بريد إلكتروني صالحًا واحدًا على الأقل."
+
+msgid "You can't forward or redirect mail to this account's own address."
+msgstr "لا يمكنك إعادة توجيه البريد أو تحويله إلى عنوان هذا الحساب نفسه."
+
+msgid "Account address is missing."
+msgstr "عنوان الحساب غير موجود."
+
+msgid "Redirected message attached."
+msgstr "الرسالة المحوَّلة مرفقة."
+
+msgid "This message has no sender address to reply to."
+msgstr "لا تحتوي هذه الرسالة على عنوان مرسِل للرد عليه."
+
+msgid "The reply template is empty."
+msgstr "قالب الرد فارغ."
+
+msgid "Forward to {}"
+msgstr "إعادة التوجيه إلى {}"
+
+msgid "Redirect to {}"
+msgstr "تحويل إلى {}"
+
+msgid "Reply with template: {}"
+msgstr "الرد بقالب: {}"
+
+msgid "This rule is paused because this account reached the hourly rule send limit ({} sends/hour). Resume, toggle, or edit it to run again."
+msgstr "أُوقفت هذه القاعدة مؤقتًا لأن هذا الحساب بلغ الحد الساعي لإرسال القواعد ({} رسالة/ساعة). استأنفها أو بدّل حالتها أو عدّلها لتعمل مجددًا."
+
+msgid "This rule is paused because it reached its hourly send limit ({} sends/hour). Resume, toggle, or edit it to run again."
+msgstr "أُوقفت هذه القاعدة مؤقتًا لأنها بلغت الحد الساعي للإرسال ({} رسالة/ساعة). استأنفها أو بدّل حالتها أو عدّلها لتعمل مجددًا."
+
+msgid "Paused"
+msgstr "متوقفة مؤقتًا"
+
+msgid "Paused (rate limit reached)"
+msgstr "متوقفة مؤقتًا (بلغت حد الإرسال)"
+
+msgid "Automatic rule send rejected. Check Drafts. {}"
+msgstr "رُفض الإرسال التلقائي للقاعدة. تحقّق من المسودات. {}"
+
+msgid "Automatic rule send delayed. Bareed will retry. {}"
+msgstr "تأخّر الإرسال التلقائي للقاعدة. سيعيد بريد المحاولة. {}"
+
+msgid "Automatic rule send may have been delivered. Check Drafts and Sent. {}"
+msgstr "قد يكون الإرسال التلقائي للقاعدة قد تمّ. تحقّق من المسودات والمرسلة. {}"
+
+msgid "Enter a template name."
+msgstr "أدخل اسمًا للقالب."
+
+msgid "Enter a template message."
+msgstr "أدخل نص رسالة القالب."
+
+msgid "Template subject can't contain line breaks."
+msgstr "لا يمكن أن يحتوي موضوع القالب على فواصل أسطر."
+
+msgid "Choose a saved reply template."
+msgstr "اختر قالب رد محفوظًا."
+
+msgid "The selected reply template no longer exists."
+msgstr "قالب الرد المحدد لم يعد موجودًا."
+
+msgid "Already replied to this conversation."
+msgstr "تم الرد على هذه المحادثة بالفعل."
+
+msgid "Sent {} message."
+msgid_plural "Sent {} messages."
+msgstr[0] "لم تُرسَل أي رسالة."
+msgstr[1] "أُرسلت رسالة واحدة."
+msgstr[2] "أُرسلت رسالتان."
+msgstr[3] "أُرسلت {} رسائل."
+msgstr[4] "أُرسلت {} رسالة."
+msgstr[5] "أُرسلت {} رسالة."
+
+msgid "A rule was paused after reaching the hourly send limit."
+msgstr "أُوقفت قاعدة مؤقتًا بعد بلوغ الحد الساعي للإرسال."
+
+msgid "Rule resumed."
+msgstr "تم استئناف القاعدة."
+
+msgid "Resume"
+msgstr "استئناف"
+
+msgid "Run rules"
+msgstr "تشغيل القواعد"
+
+msgid "Create new template…"
+msgstr "إنشاء قالب جديد…"
+
+msgid "Forward to addresses"
+msgstr "إعادة التوجيه إلى العناوين"
+
+msgid "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped."
+msgstr "افصل العناوين المتعددة بفواصل. تُعاد توجيه الرسائل الجديدة الواردة بعد الحفظ فقط، ويُتخطّى البريد العشوائي والمشبوه والمحظور والتلقائي."
+
+msgid "Redirect to addresses"
+msgstr "تحويل إلى العناوين"
+
+msgid "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead."
+msgstr "لا يسمح مزوّد البريد هذا بإعادة الإرسال بالترويسات الأصلية. سيعيد بريد توجيه الرسالة الأصلية كمرفق بدلًا من ذلك."
+
+msgid "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched (DMARC passes only when original DKIM stays intact). Falls back to forwarding as an attachment if the server refuses."
+msgstr "يعيد إرسال الرسالة الأصلية مع ترويسات Resent-* دون المساس بـ DKIM وARC (ينجح DMARC فقط عند بقاء توقيع DKIM الأصلي سليمًا)، ويعيد توجيهها كمرفق إذا رفض الخادم."
+
+msgid "Reply template"
+msgstr "قالب الرد"
+
+msgid "Template name"
+msgstr "اسم القالب"
+
+msgid "Reply subject (optional)"
+msgstr "موضوع الرد (اختياري)"
+
+msgid "Template body"
+msgstr "نص القالب"
+
+msgid "Sends once per conversation and once per sender every 4 days. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders."
+msgstr "يُرسل مرة واحدة لكل محادثة ومرة لكل مرسِل كل 4 أيام. لا يرد أبدًا على البريد التلقائي أو القوائم البريدية أو البريد العشوائي أو المشبوه أو المرسلين المحظورين."
+
+msgid "forward"
+msgstr "إعادة التوجيه إلى"
+
+msgid "redirect"
+msgstr "تحويل إلى"
+
+msgid "reply"
+msgstr "الرد بقالب محفوظ"
+
+msgid "Confirm automatic sends"
+msgstr "تأكيد الإرسال التلقائي"
+
+msgid "Running your rules on {0} will send {1} message (forward, redirect, or reply)."
+msgid_plural "Running your rules on {0} will send {1} messages (forward, redirect, or reply)."
+msgstr[0] "لن يرسل تشغيل القواعد على {0} أي رسالة."
+msgstr[1] "سيرسل تشغيل القواعد على {0} رسالة واحدة (إعادة توجيه أو تحويل أو رد)."
+msgstr[2] "سيرسل تشغيل القواعد على {0} رسالتين (إعادة توجيه أو تحويل أو رد)."
+msgstr[3] "سيرسل تشغيل القواعد على {0} عدد {1} رسائل (إعادة توجيه أو تحويل أو رد)."
+msgstr[4] "سيرسل تشغيل القواعد على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+msgstr[5] "سيرسل تشغيل القواعد على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+
+msgid "Run without sending"
+msgstr "تشغيل دون إرسال"
+
+msgid "The server already forwards this mail"
+msgstr "يعيد الخادم بالفعل توجيه هذا البريد"
+
+msgid "Bareed forwards redirected messages as an attachment on this provider instead of resending them unchanged"
+msgstr "يعيد بريد توجيه الرسائل المحوَّلة كمرفق على هذا المزوّد بدلًا من إعادة إرسالها دون تغيير"
+
+msgid "On the server, redirect without :copy removes the message from the inbox, while Bareed keeps a copy"
+msgstr "على الخادم، يزيل التحويل بدون :copy الرسالة من البريد الوارد، بينما يحتفظ بريد بنسخة منها"
+
+msgid "Warning: mail matching this rule will be sent outside your account's domain ({})."
+msgstr "تحذير: سيُرسل البريد المطابق لهذه القاعدة إلى خارج نطاق حسابك ({})."
+
+msgid "Your organisation's policy may forbid automatic forwarding to external addresses."
+msgstr "قد تمنع سياسة مؤسستك إعادة التوجيه التلقائي إلى عناوين خارجية."
+
+msgid "I want to automatically send mail to external addresses"
+msgstr "أريد إرسال البريد تلقائيًا إلى عناوين خارجية"
+
+msgid "Confirm that you want to automatically send mail outside your domain."
+msgstr "أكّد أنك تريد إرسال البريد تلقائيًا إلى خارج نطاقك."
+
 # --- Attachment preview ---
 
 msgid "Back to message"
@@ -6103,6 +6274,57 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
+
+msgid "Automatic rule send paused after reaching the hourly limit."
+msgstr "أُوقف الإرسال التلقائي للقاعدة مؤقتًا بعد بلوغ الحدّ الساعي."
+
+msgid "All matching messages in {} have already been sent by rules."
+msgstr "جميع الرسائل المطابقة في {} سبق إرسالها بواسطة القواعد."
+
+msgid "Send again to {} already-sent message"
+msgid_plural "Send again to {} already-sent messages"
+msgstr[0] "إعادة الإرسال إلى لا رسائل سبق إرسالها"
+msgstr[1] "إعادة الإرسال إلى رسالة واحدة سبق إرسالها"
+msgstr[2] "إعادة الإرسال إلى رسالتين سبق إرسالهما"
+msgstr[3] "إعادة الإرسال إلى {} رسائل سبق إرسالها"
+msgstr[4] "إعادة الإرسال إلى {} رسالة سبق إرسالها"
+msgstr[5] "إعادة الإرسال إلى {} رسالة سبق إرسالها"
+
+msgid "Send again to {} message"
+msgid_plural "Send again to {} messages"
+msgstr[0] "إعادة الإرسال إلى لا رسائل"
+msgstr[1] "إعادة الإرسال إلى رسالة واحدة"
+msgstr[2] "إعادة الإرسال إلى رسالتين"
+msgstr[3] "إعادة الإرسال إلى {} رسائل"
+msgstr[4] "إعادة الإرسال إلى {} رسالة"
+msgstr[5] "إعادة الإرسال إلى {} رسالة"
+
+msgid "Forwarding or redirecting from a Proton account sends decrypted content outside Proton."
+msgstr "إعادة توجيه الرسائل أو تحويلها من حساب Proton يُرسل محتوى مُفكَّك التشفير خارج Proton."
+
+msgid "{} rule send was skipped."
+msgid_plural "{} rule sends were skipped."
+msgstr[0] "لم يُتخطَّ أي إرسال قاعدة."
+msgstr[1] "تُخطّي إرسال قاعدة واحد."
+msgstr[2] "تُخطّي إرسالا قاعدة."
+msgstr[3] "تُخطّيت {} إرسالات قواعد."
+msgstr[4] "تُخطّي {} إرسال قاعدة."
+msgstr[5] "تُخطّي {} إرسال قاعدة."
+
+msgid "Check the server certificate for {}. {}"
+msgstr "تحقّق من شهادة الخادم لـ {}. {}"
+
+msgid "Check the server certificate. {}"
+msgstr "تحقّق من شهادة الخادم. {}"
+
+msgid "{} rule send is waiting to retry."
+msgid_plural "{} rule sends are waiting to retry."
+msgstr[0] "لا توجد إرسالات قواعد بانتظار إعادة المحاولة."
+msgstr[1] "إرسال قاعدة واحد بانتظار إعادة المحاولة."
+msgstr[2] "إرسالا قاعدة بانتظار إعادة المحاولة."
+msgstr[3] "{} إرسالات قواعد بانتظار إعادة المحاولة."
+msgstr[4] "{} إرسال قاعدة بانتظار إعادة المحاولة."
+msgstr[5] "{} إرسال قاعدة بانتظار إعادة المحاولة."
 
 msgid "This copy is the only one of a server rule part, so Bareed kept both."
 msgstr "هذه النسخة هي الوحيدة لجزء من قاعدة الخادم، لذلك أبقى بريد النسختين."

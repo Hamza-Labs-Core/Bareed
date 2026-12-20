@@ -877,6 +877,9 @@ pub struct SmtpState {
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
+    /// Permanently reject DATA payloads carrying `Resent-From:` (simulates SMTP
+    /// servers that forbid foreign `From:` on `Resent-*` redirects).
+    pub reject_resent_data: bool,
     pub defer_once: bool,
     /// Answer the message data with an unexpected positive code.
     pub odd_data_reply: bool,
@@ -945,7 +948,9 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                         std::thread::sleep(d);
                     }
                     let s = state.lock().unwrap();
-                    c.say(if s.reject_data {
+                    let is_resent = s.reject_resent_data
+                        && String::from_utf8_lossy(&s.message).contains("Resent-From:");
+                    c.say(if s.reject_data || is_resent {
                         "554 rejected"
                     } else if s.odd_data_reply {
                         "254 queued somewhere"

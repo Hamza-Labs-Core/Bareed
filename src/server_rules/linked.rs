@@ -34,9 +34,10 @@ fn has_gap(rule: &Value, kind: &str) -> bool {
         .as_array()
         .is_some_and(|gaps| gaps.iter().any(|g| g["t"] == kind))
 }
-/// The server rules as a link sees them: each rule's ID with the
-/// fingerprints of the copies it has now, in the order the server runs them.
-pub type Listed = Vec<(String, Vec<String>)>;
+/// The server rules as a link sees them: each rule's ID, the fingerprints of
+/// the copies it has now, and whether the server rule is currently on, in the
+/// order the server runs them.
+pub type Listed = Vec<(String, Vec<String>, bool)>;
 /// What the server's `rules` are now. A fingerprint says what a rule matches
 /// and does, with the stopping rules before it; folders and labels are no
 /// part of it.
@@ -56,6 +57,7 @@ pub fn listed(rules: &[Value]) -> Listed {
             (
                 to_local::rule_id(r).to_owned(),
                 copies.into_iter().map(|c| c.fingerprint).collect(),
+                to_local::is_on(r),
             )
         })
         .collect()
@@ -140,7 +142,11 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 only: false,
             })
         };
-        let Some(current) = listed.iter().find(|(id, _)| id == sid).map(|(_, f)| f) else {
+        let Some(current) = listed
+            .iter()
+            .find(|(id, _, _)| id == sid)
+            .map(|(_, f, _)| f)
+        else {
             for &i in &group {
                 found[i] = flag(i, Drift::Deleted, None, "", None);
             }
@@ -578,6 +584,7 @@ pub fn same_work(rule: &Value, copy: &Copy) -> bool {
 /// whether that changed the rule.
 pub fn follow(rule: &mut Value, copy: &Copy) -> bool {
     let before = rule["source"].clone();
+    let keep_server_forwards = rule["enabled"] != true && has_gap(rule, "server_forwards");
     let Some(source) = rule.get_mut("source").and_then(Value::as_object_mut) else {
         return false;
     };
@@ -585,10 +592,20 @@ pub fn follow(rule: &mut Value, copy: &Copy) -> bool {
         source.remove(*key);
     }
     source.insert("fingerprint".into(), json!(copy.fingerprint));
-    if copy.gaps.is_empty() {
+    let mut gaps = copy.rule["source"]["gaps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if keep_server_forwards {
+        let sf = to_local::server_forwards_gap();
+        if !gaps.contains(&sf) {
+            gaps.push(sf);
+        }
+    }
+    if gaps.is_empty() {
         source.remove("gaps");
     } else {
-        source.insert("gaps".into(), copy.rule["source"]["gaps"].clone());
+        source.insert("gaps".into(), json!(gaps));
     }
     rule["source"] != before
 }

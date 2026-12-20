@@ -311,11 +311,13 @@ fn watch_parent() {
 
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
     let e = unwrap_not_executed(e);
+    let certificate = net::is_certificate_error(e);
     json!({
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "status":graph::status_of(e),
-        "permanent":e.is::<smtp::Permanent>(),
+        "permanent":e.is::<smtp::Permanent>() || certificate,
+        "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
     })
 }
