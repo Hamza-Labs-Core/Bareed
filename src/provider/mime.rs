@@ -806,7 +806,7 @@ mod picture_tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("Auto-Submitted: auto-forwarded"), "{text}");
         assert!(text.contains("X-Bareed-Auto: rule-forward"), "{text}");
-        let parsed = read(&raw, when());
+        let parsed = read(&raw, Utc::now().fixed_offset());
         assert_eq!(parsed["autoSubmitted"], "auto-forwarded");
         assert_eq!(parsed["bareedAuto"], "rule-forward");
         assert!(crate::rules::is_auto_sent_by_bareed(&parsed));

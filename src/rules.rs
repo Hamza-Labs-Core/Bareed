@@ -47,9 +47,6 @@ pub enum SkipReason {
     SenderIsTarget,
     SelfRecipient,
     BeforeRuleActive,
-    AlreadyRepliedConversation,
-    RateLimitedRule,
-    RateLimitedGlobal,
 }
 
 /// Outcome of checking rolling hourly send limits before an automatic send.
