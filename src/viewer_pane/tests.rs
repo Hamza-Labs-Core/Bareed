@@ -607,13 +607,13 @@ fn a_copied_file_keeps_its_name_and_a_program_is_never_copied() {
 #[test]
 fn quick_print_sends_every_page_and_calls_the_job_off_when_one_fails() {
     let job = spool::Job::start("report.pdf").unwrap();
-    let sent = print_to(job, |mut each| {
+    let outcome = print_to(job, |mut each| {
         for _ in 0..3 {
             assert!(each(page(4, 4)));
         }
         Ok((3, false))
     });
-    assert_eq!(sent, Ok((3, false)));
+    assert_eq!(outcome, Ok((3, false)));
 
     // Pages left out are reported as left out.
     let job = spool::Job::start("long.pdf").unwrap();
