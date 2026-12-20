@@ -19444,7 +19444,9 @@ fn an_immediate_imap_send_leaves_one_sent_copy() {
         match case {
             "plain" | "search unreadable" => {
                 assert_eq!(state.appends, 1, "{case}");
-                assert_eq!(state.appended, smtp.lock().unwrap().message, "{case}: the copy is what was sent");
+                // SMTP ends the message with the line break its framing needs; the copy is the same message.
+                let sent = smtp.lock().unwrap().message.clone();
+                assert_eq!(state.appended, sent.strip_suffix(b"\r\n").unwrap_or(&sent), "{case}: the copy is what was sent");
             }
             "server saved it" => assert_eq!(state.appends, 0, "{case}"),
             "server saves it late" => assert_eq!((state.appends, state.sent_copies.clone()), (1, vec![40]), "Bareed's copy is taken back"),
@@ -19458,6 +19460,7 @@ fn an_immediate_imap_send_leaves_one_sent_copy() {
 /// nothing is left behind.
 #[test]
 fn a_leftover_outlook_draft_is_removed_on_the_next_try() {
+    use std::sync::atomic::Ordering;
     use crate::{provider::fixtures::http, reminders::Clock};
     use base64::Engine;
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));

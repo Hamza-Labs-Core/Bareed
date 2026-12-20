@@ -79,10 +79,12 @@ fn closing_while_the_open_message_is_being_sent_warns_once() {
     let _lang = english();
     let mut v = parity_view();
     v.command("Compose").unwrap();
+    let open = v.ui.get_form().to_string();
+    assert!(!open.is_empty());
     assert!(!v.w.warn_exit_while_sending(0, &v.ui), "nothing is being sent");
     assert!(v.w.warn_exit_while_sending(1, &v.ui));
     assert!(v.ui.get_status().contains("still sending this message"), "{}", v.ui.get_status());
-    assert_eq!(v.ui.get_form().as_str(), "Compose", "the message stays open");
+    assert_eq!(v.ui.get_form().to_string(), open, "the message stays open");
     assert!(!v.w.warn_exit_while_sending(1, &v.ui), "closing again goes ahead");
     v.w.close_form(&v.ui);
     v.command("Compose").unwrap();

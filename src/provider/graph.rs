@@ -1411,7 +1411,7 @@ impl Graph {
             return Err("Microsoft didn't create the draft for this message. Try again.".into());
         }
         let path = format!("/me/messages/{}", quote(&id));
-        let mut upload = || -> Result<()> {
+        let upload = || -> Result<()> {
             step(Step::Created(&id))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;

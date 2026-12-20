@@ -1689,6 +1689,7 @@ impl Store {
                 folder_dispatch,
                 folder_events,
                 mail_retries,
+                online,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -1758,6 +1759,7 @@ impl Store {
                 folder_dispatch,
                 folder_events,
                 mail_retries,
+                online,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -13997,7 +13999,7 @@ impl Store {
     /// How many messages would stay behind if Bareed closed now: those in
     /// the Outbox and those being sent.
     pub fn unsent_count(&self, account: &str) -> usize {
-        let ids = |kind: &str| -> HashSet<Vec<u8>> {
+        let ids = |kind: &str| -> std::collections::HashSet<Vec<u8>> {
             let prefix = key(&["record", account, kind]);
             self.rows(prefix.clone()).filter_map(|r| r.ok()).map(|(k, _)| k[prefix.len()..].to_vec()).collect()
         };
