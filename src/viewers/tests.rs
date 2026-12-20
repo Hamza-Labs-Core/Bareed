@@ -2,6 +2,7 @@
 //! a plain refusal for everything that fails, and no way to the network.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -156,9 +157,34 @@ fn every_refusal_has_a_sentence() {
         Refusal::Protected,
         Refusal::TooSlow,
         Refusal::Cancelled,
+        Refusal::Busy,
     ] {
-        assert!(!refusal.message().trim().is_empty(), "{refusal:?}");
+        let message = refusal.message();
+        // A whole sentence, with its number filled in.
+        assert!(message.chars().count() > 20 && message.ends_with('.'), "{refusal:?}: {message}");
+        assert!(!message.contains("{}"), "{refusal:?}: {message}");
+        // What a parser or the system said is never in it.
+        for leak in ["Error", "panic", "0x", "thread", "\n"] {
+            assert!(!message.contains(leak), "{refusal:?}: {message}");
+        }
     }
+    // Each reason reads differently; a cancelled draw is never shown and borrows a sentence.
+    let said: BTreeSet<String> = [
+        Refusal::NotViewable,
+        Refusal::TooLarge(MAX_BYTES),
+        Refusal::Mismatch,
+        Refusal::Unreadable,
+        Refusal::Protected,
+        Refusal::TooSlow,
+        Refusal::Busy,
+    ]
+    .iter()
+    .map(|refusal| refusal.message())
+    .collect();
+    assert_eq!(said.len(), 7);
+    assert_eq!(Refusal::Cancelled.message(), Refusal::Unreadable.message());
+    assert!(Refusal::TooLarge(MAX_BYTES).message().contains(&crate::attachments::size_label(MAX_BYTES)));
+    assert_ne!(Refusal::TooLarge(MAX_BYTES).message(), Refusal::TooLarge(MAX_DRAWING_BYTES).message());
 }
 
 #[test]
@@ -192,9 +218,13 @@ fn a_picture_never_passes_the_pixel_caps() {
 
 #[test]
 fn only_web_and_mail_addresses_are_offered() {
-    for url in ["https://example.test/a?b=c#d", "http://example.test", "HTTPS://EXAMPLE.TEST", "mailto:someone@example.test"] {
+    for url in ["https://example.test/a?b=c#d", "http://example.test/", "mailto:someone@example.test"] {
         assert_eq!(safe_link(url).as_deref(), Some(url));
     }
+    // An address is written out again the way it would open.
+    assert_eq!(safe_link("http://example.test").as_deref(), Some("http://example.test/"));
+    assert_eq!(safe_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
+    assert_eq!(safe_link("https://b\u{00FC}cher.example/a").as_deref(), Some("https://xn--bcher-kva.example/a"));
     assert_eq!(safe_link("  https://example.test/a \n").as_deref(), Some("https://example.test/a"));
     let long = format!("https://example.test/{}", "a".repeat(3000));
     for url in [
@@ -211,9 +241,74 @@ fn only_web_and_mail_addresses_are_offered() {
         "https://example.test/\u{0007}",
         "https://example.test/a\nb",
         long.as_str(),
+        // Characters that hide or reorder what the reader is shown.
+        "https://example.test/\u{202E}gpj.exe",
+        "https://example.test/\u{2066}a\u{2069}",
+        "https://exam\u{200B}ple.test/",
+        "https://example.test/a\u{200D}b",
+        "\u{FEFF}https://example.test/",
+        "https://example.test/\u{00AD}",
+        // A name before the site reads as one site and opens another.
+        "https://bank.example@evil.example/",
+        "https://bank.example:pw@evil.example/login",
+        "mailto:",
     ] {
-        assert_eq!(safe_link(url), None, "{url}");
+        assert_eq!(safe_link(url), None, "{}", url.escape_unicode());
     }
+}
+
+#[test]
+fn a_mail_link_keeps_only_people_subject_and_text() {
+    assert_eq!(
+        safe_link("mailto:a@example.test?subject=Hi&attach=C:/secret.txt&body=x&BCC=b@example.test&x-run=1").as_deref(),
+        Some("mailto:a@example.test?subject=Hi&body=x&BCC=b@example.test")
+    );
+    assert_eq!(safe_link("mailto:a@example.test?attachment=/etc/passwd").as_deref(), Some("mailto:a@example.test"));
+    assert_eq!(safe_link("mailto:?to=a@example.test").as_deref(), Some("mailto:?to=a@example.test"));
+    assert_eq!(safe_link("mailto:?attach=x"), None);
+}
+
+#[test]
+fn the_reader_is_shown_where_a_link_goes() {
+    assert_eq!(link_host("https://example.test/a?b=c"), "example.test");
+    assert_eq!(link_host("https://xn--bcher-kva.example/"), "xn--bcher-kva.example");
+    assert_eq!(link_host("mailto:a@example.test?subject=Hi"), "a@example.test");
+    assert_eq!(link_host(""), "");
+    assert_eq!(link_host("not an address"), "");
+    // What is shown is the site that opens, whatever the address looks like.
+    let link = safe_link("https://example.test/https://bank.example/").unwrap();
+    assert_eq!(link_host(&link), "example.test");
+}
+
+#[test]
+fn pages_are_stacked_and_only_those_near_the_view_are_kept() {
+    let (leaves, height) = stack(&[(100.0, 200.0), (100.0, 100.0)], 50.0);
+    assert_eq!(leaves, [Leaf { page: 0, y: 12.0, height: 100.0 }, Leaf { page: 1, y: 124.0, height: 50.0 }]);
+    assert_eq!(height, 186.0);
+    assert_eq!((leaf_at(&leaves, 0.0), leaf_at(&leaves, 123.0), leaf_at(&leaves, 124.0), leaf_at(&leaves, 9000.0)), (0, 0, 1, 1));
+    assert_eq!(in_view(&leaves, 0.0, 50.0), 0..2);
+    // A page with no sane size still gets room, and never a size that is not a number.
+    let (odd, _) = stack(&[(0.0, 5.0), (f32::NAN, 5.0), (5.0, f32::INFINITY)], 50.0);
+    assert!(odd.iter().all(|leaf| leaf.height == 50.0), "{odd:?}");
+
+    let (many, _) = stack(&vec![(100.0, 100.0); 40], 100.0);
+    assert_eq!(many[10].y, 1132.0);
+    // The pages in view and one each side.
+    assert_eq!(in_view(&many, 1132.0, 300.0), 9..14);
+    assert_eq!(in_view(&many, 0.0, 10.0), 0..2);
+    // However tall the view claims to be, only so many pictures are kept.
+    assert_eq!(in_view(&many, 0.0, 1.0e9), 0..MAX_LEAVES_IN_VIEW);
+    assert_eq!(in_view(&many, 1.0e9, 300.0), 38..40);
+    assert_eq!(in_view(&many, f32::NAN, 300.0), 0..0);
+    assert_eq!(in_view(&[], 0.0, 300.0), 0..0);
+
+    assert_eq!(spot(&leaves, 50.0, 25.0, 62.0), Some(Spot { page: 0, x: 0.5, y: 0.5 }));
+    // A point off the pages is the nearest point on one.
+    assert_eq!(spot(&leaves, 50.0, -5.0, 5000.0), Some(Spot { page: 1, x: 0.0, y: 1.0 }));
+    assert_eq!(spot(&leaves, 50.0, 500.0, 0.0), Some(Spot { page: 0, x: 1.0, y: 0.0 }));
+    assert_eq!(spot(&leaves, 50.0, f32::NAN, 5.0), None);
+    assert_eq!(spot(&leaves, 0.0, 5.0, 5.0), None);
+    assert_eq!(spot(&[], 50.0, 5.0, 5.0), None);
 }
 
 /// A stand-in engine. Every draw takes `delay`, in small steps that stop
@@ -224,6 +319,8 @@ struct Fake {
     delay: Duration,
     obedient: bool,
     panic_on: Option<usize>,
+    /// Only this page takes `delay`; the others are drawn at once.
+    slow_only: Option<usize>,
     /// The end of the sheet, for a grid.
     last_row: f64,
     log: mpsc::Sender<String>,
@@ -231,7 +328,28 @@ struct Fake {
 
 impl Fake {
     fn new(log: mpsc::Sender<String>) -> Fake {
-        Fake { pages: 3, grid: false, delay: Duration::ZERO, obedient: true, panic_on: None, last_row: 0.0, log }
+        Fake {
+            pages: 3,
+            grid: false,
+            delay: Duration::ZERO,
+            obedient: true,
+            panic_on: None,
+            slow_only: None,
+            last_row: 0.0,
+            log,
+        }
+    }
+
+    /// Waits `delay`, in small steps that stop when told to. False if stopped.
+    fn wait(&self, cancel: &AtomicBool) -> bool {
+        let until = Instant::now() + self.delay;
+        while Instant::now() < until {
+            if self.obedient && cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 }
 
@@ -245,13 +363,9 @@ impl Engine for Fake {
         if self.panic_on == Some(view.page) {
             panic!("a broken page");
         }
-        let until = Instant::now() + self.delay;
-        while Instant::now() < until {
-            if self.obedient && cancel.load(Ordering::Relaxed) {
-                let _ = self.log.send(format!("stopped {}", view.page));
-                return Err(Refusal::Cancelled);
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        if self.slow_only.map_or(true, |page| page == view.page) && !self.wait(cancel) {
+            let _ = self.log.send(format!("stopped {}", view.page));
+            return Err(Refusal::Cancelled);
         }
         let _ = self.log.send(format!("done {}", view.page));
         Ok(Frame {
@@ -275,6 +389,22 @@ impl Engine for Fake {
             2 => Some(Target::Page(0)),
             _ => None,
         }
+    }
+
+    fn select(&self, from: Spot, to: Spot, cancel: &AtomicBool) -> (Vec<Mark>, String) {
+        let _ = self.log.send(format!("select {}-{}", from.page, to.page));
+        if !self.wait(cancel) {
+            return (Vec::new(), String::new());
+        }
+        (vec![Mark { page: from.page, x: from.x, y: from.y, w: 0.1, h: 0.1 }], "picked".into())
+    }
+
+    fn find(&self, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
+        let _ = self.log.send(format!("find {query}"));
+        if !self.wait(cancel) {
+            return (Vec::new(), true);
+        }
+        (vec![vec![Mark { page: 1, x: 0.2, y: 0.2, w: 0.1, h: 0.1 }]], false)
     }
 }
 
@@ -347,14 +477,19 @@ fn a_file_that_takes_too_long_to_open_is_given_up_on() {
 fn a_page_that_takes_too_long_is_given_up_on_and_the_next_still_shows() {
     let deadlines = Deadlines { open: Duration::from_secs(30), draw: Duration::from_millis(50) };
     // This engine does not stop when told to: the reader is answered anyway.
-    let (session, heard, _) = fake_session(deadlines, |fake| {
-        Ok(Fake { delay: Duration::from_secs(2), obedient: false, ..fake })
+    let (session, heard, did) = fake_session(deadlines, |fake| {
+        Ok(Fake { delay: Duration::from_secs(2), obedient: false, slow_only: Some(1), ..fake })
     });
     opened(&heard);
     session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
-    // The late picture of the page given up on is dropped, not shown.
-    assert!(heard.recv_timeout(Duration::from_secs(3)).is_err());
+    // The next page asked for is shown once the engine is free again. The
+    // late picture of the page given up on is dropped: it is never heard.
+    session.show(view(2));
+    assert_eq!(page_of(next(&heard)), 2);
+    assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+    let did: Vec<String> = did.try_iter().collect();
+    assert_eq!(did, ["start 1", "done 1", "start 2", "done 2"]);
     drop(session);
 }
 
@@ -465,7 +600,9 @@ fn printing_draws_every_page_up_to_a_limit() {
 fn real(kind: Kind, name: &str, bytes: &[u8]) -> (Session, mpsc::Receiver<Event>) {
     let (events, heard) = mpsc::channel();
     let events = Mutex::new(events);
-    let session = Session::start(kind, name.into(), bytes.to_vec(), move |event| {
+    // Without the limit on open files: the tests run side by side.
+    let opener: Opener = Box::new(engines::open);
+    let session = Session::start_with(opener, Deadlines::default(), kind, name.into(), bytes.to_vec(), move |event| {
         let _ = events.lock().unwrap().send(event);
     });
     (session, heard)
@@ -629,9 +766,387 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
         for banned in [
             "std::net", "std::fs", "std::process", "TcpStream", "UdpSocket", "open_browser", "attachments::launch",
-            "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff",
+            "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff", "open_link", "spool",
         ] {
             assert!(!source.contains(banned), "src/{file} uses {banned}");
         }
+        assert_eq!(grouped_imports(source), Vec::<String>::new(), "src/{file}");
+    }
+    // The pane's side reads stored files and writes the ones the reader
+    // saves, copies or prints. It has no way to the network, starts no
+    // program itself, and reaches the browser in one place: the link the
+    // reader was shown and chose to open.
+    let pane = include_str!("../viewer_pane.rs");
+    for banned in [
+        "std::net", "std::process", "TcpStream", "UdpSocket", "open_browser", "provider::", "reqwest", "Command::new",
+        "attachments::launch", "std::fs", "File::",
+    ] {
+        assert!(!pane.contains(banned), "src/viewer_pane.rs uses {banned}");
+    }
+    assert_eq!(grouped_imports(pane), Vec::<String>::new(), "src/viewer_pane.rs");
+    assert_eq!(pane.matches("open_link").count(), 1, "one way to the browser");
+    assert_eq!(pane.matches("safe_link").count(), 1, "the address is checked again where it opens");
+}
+
+/// The disk, the network and other programs named inside a grouped import,
+/// as in `use std::{fs, net::TcpStream}`, which a search for `std::fs` misses.
+fn grouped_imports(source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find("use std::") {
+        let statement = &rest[at..];
+        let statement = &statement[..statement.find(';').map_or(statement.len(), |end| end + 1)];
+        let words: Vec<&str> = statement.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        if ["fs", "net", "process"].iter().any(|banned| words.contains(banned)) {
+            found.push(statement.to_owned());
+        }
+        rest = &rest[at + 9..];
+    }
+    found
+}
+
+#[test]
+fn a_grouped_import_of_the_disk_or_the_network_is_seen() {
+    assert_eq!(grouped_imports("use std::{fs, io};\nuse std::sync::Arc;").len(), 1);
+    assert_eq!(grouped_imports("use std::{\n    io,\n    net::TcpStream,\n};").len(), 1);
+    assert_eq!(grouped_imports("use std::{io::Read, process};").len(), 1);
+    assert_eq!(grouped_imports("use std::sync::{mpsc, Arc};\nuse std::time::Duration;").len(), 0);
+}
+
+fn gated(
+    gate: &'static Gate,
+    deadlines: Deadlines,
+    make: impl FnOnce(Fake) -> Fake + Send + 'static,
+) -> (Session, mpsc::Receiver<Event>) {
+    let (events, heard) = mpsc::channel();
+    let (log, _) = mpsc::channel();
+    let opener: Opener = Box::new(move |_, _, _| Ok(Box::new(make(Fake::new(log))) as Box<dyn Engine>));
+    let events = Mutex::new(events);
+    let session = Session::start_in(Some(gate), opener, deadlines, Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+        let _ = events.lock().unwrap().send(event);
+    });
+    (session, heard)
+}
+
+/// Waits for a gate to hold this many files.
+fn settles(gate: &Gate, open: usize) {
+    let until = Instant::now() + WAIT;
+    while gate.open() != open {
+        assert!(Instant::now() < until, "{} files stayed open", gate.open());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn only_so_many_files_are_open_at_once() {
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(2, Duration::from_millis(50))));
+    let (first, heard_first) = gated(gate, quick(), |f| f);
+    let (second, heard_second) = gated(gate, quick(), |f| f);
+    opened(&heard_first);
+    opened(&heard_second);
+    assert_eq!(gate.open(), 2);
+    // A third is told so in one sentence, and takes nothing.
+    let (third, heard_third) = gated(gate, quick(), |f| f);
+    assert_eq!(next(&heard_third), Event::Failed(Refusal::Busy));
+    drop(third);
+    assert_eq!(gate.open(), 2);
+    // Closing one makes room.
+    drop(first);
+    settles(gate, 1);
+    let (fourth, heard_fourth) = gated(gate, quick(), |f| f);
+    opened(&heard_fourth);
+    fourth.show(view(0));
+    assert_eq!(page_of(next(&heard_fourth)), 0);
+    drop((second, fourth));
+    settles(gate, 0);
+}
+
+#[test]
+fn a_file_that_is_refused_or_panics_gives_its_place_back() {
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_millis(50))));
+    for _ in 0..3 {
+        let (events, heard) = mpsc::channel();
+        let events = Mutex::new(events);
+        let opener: Opener = Box::new(|_, _, _| panic!("a broken file"));
+        let _session = Session::start_in(Some(gate), opener, quick(), Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+            let _ = events.lock().unwrap().send(event);
+        });
+        assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+        settles(gate, 0);
+    }
+}
+
+#[test]
+fn a_file_whose_engine_is_stuck_is_not_opened_a_second_time() {
+    let gate: &'static Gate = Box::leak(Box::new(Gate::new(4, Duration::from_millis(50))));
+    let deadlines = Deadlines { open: Duration::from_secs(30), draw: Duration::from_millis(50) };
+    let (stuck, heard) = gated(gate, deadlines, |f| Fake { delay: Duration::from_millis(1500), obedient: false, ..f });
+    opened(&heard);
+    stuck.show(view(0));
+    assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    // The same file again, while the first try still runs: refused at once,
+    // with no second engine started on it.
+    let (again, heard_again) = gated(gate, quick(), |f| f);
+    assert_eq!(next(&heard_again), Event::Failed(Refusal::TooSlow));
+    drop(again);
+    settles(gate, 1);
+    // Closed, and its engine done: the file can be tried again.
+    drop(stuck);
+    settles(gate, 0);
+    let (later, heard_later) = gated(gate, quick(), |f| f);
+    opened(&heard_later);
+    drop(later);
+    settles(gate, 0);
+}
+
+#[test]
+fn only_the_newest_search_and_selection_are_answered() {
+    let (session, heard, did) = fake_session(quick(), |fake| Ok(Fake { delay: Duration::from_millis(300), ..fake }));
+    opened(&heard);
+    session.find("one".into(), 1);
+    assert_eq!(did.recv_timeout(WAIT).unwrap(), "find one");
+    session.find("two".into(), 2);
+    session.find("three".into(), 3);
+    let Event::Found(found) = next(&heard) else { panic!("expected what was found") };
+    assert_eq!((found.serial, found.hits.len(), found.more), (3, 1, false));
+    assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+    let did: Vec<String> = did.try_iter().collect();
+    assert_eq!(did, ["find three"], "the search in between was never started");
+
+    let from = Spot { page: 0, x: 0.1, y: 0.1 };
+    let to = Spot { page: 2, x: 0.9, y: 0.9 };
+    session.select(from, to, 5);
+    let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+    assert_eq!((selection.serial, selection.text.as_str(), selection.marks.len()), (5, "picked", 1));
+    // Ends that are not on a page select nothing.
+    session.select(Spot { x: 1.5, ..from }, to, 6);
+    session.select(from, Spot { y: f32::NAN, ..to }, 7);
+    assert!(heard.recv_timeout(Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn a_file_is_printed_a_page_at_a_time_up_to_a_limit() {
+    let count = |limit: usize, stop_after: usize, pages: usize| {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = seen.clone();
+        let opener = fake_opener(move |f| Fake { pages, ..f });
+        let done = print_each_with(opener, Kind::Pdf, "a.pdf", vec![], limit, Duration::from_secs(60), move |_| {
+            counted.fetch_add(1, Ordering::Relaxed) + 1 < stop_after
+        });
+        (done, seen.load(Ordering::Relaxed))
+    };
+    // Every page, and nothing left out.
+    assert_eq!(count(500, usize::MAX, 40), (Ok((40, false)), 40));
+    // Past the limit the rest is left out, and that is said.
+    assert_eq!(count(4, usize::MAX, 10), (Ok((4, true)), 4));
+    // The printer refused a page: nothing more is drawn.
+    assert_eq!(count(500, 2, 10), (Ok((2, true)), 2));
+    // Out of time before the first page.
+    let slow = fake_opener(|f| Fake { delay: Duration::from_millis(30), ..f });
+    let done = print_each_with(slow, Kind::Pdf, "a.pdf", vec![], 500, Duration::from_millis(40), |_| true);
+    assert!(matches!(done, Ok((made, true)) if made < 3), "{done:?}");
+    assert!(QUICK_PRINT_PAGES > PRINT_PAGES);
+}
+
+/// A ZIP of stored entries: enough for the engines to read a small sample.
+fn zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data) in entries {
+        let (at, size, sum) = (out.len() as u32, data.len() as u32, crc(data.as_bytes()));
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]); // version, flags, stored, time, date
+        fields.extend_from_slice(&sum.to_le_bytes());
+        fields.extend_from_slice(&size.to_le_bytes());
+        fields.extend_from_slice(&size.to_le_bytes());
+        fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        fields.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&fields);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data.as_bytes());
+        directory.extend_from_slice(b"PK\x01\x02");
+        directory.extend_from_slice(&[20, 0]); // made by
+        directory.extend_from_slice(&fields);
+        directory.extend_from_slice(&[0; 10]); // comment, disk, attributes
+        directory.extend_from_slice(&at.to_le_bytes());
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let (at, size, count) = (out.len() as u32, directory.len() as u32, entries.len() as u16);
+    out.extend_from_slice(&directory);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&at.to_le_bytes());
+    out.extend_from_slice(&[0; 2]);
+    out
+}
+
+fn word_sample() -> Vec<u8> {
+    zip(&[(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello from Bareed</w:t></w:r></w:p></w:body></w:document>"#,
+    )])
+}
+
+/// One small, valid file of every family, built here: none is fetched or read from disk.
+fn samples() -> Vec<(&'static str, Vec<u8>)> {
+    let workbook = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let workbook_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>41</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#;
+    let text = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>Hello from Bareed</text:p></office:text></office:body></office:document-content>"#;
+    let page = image::RgbaImage::from_pixel(60, 80, image::Rgba([250, 250, 250, 255]));
+    let page = Frame {
+        page: 0,
+        width: 60,
+        height: 80,
+        rgba: page.into_raw(),
+        logical_width: 60.0,
+        logical_height: 80.0,
+        partial: false,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        serial: 0,
+    };
+    let jpeg = crate::spool::jpeg(&page).unwrap();
+    vec![
+        ("a.docx", word_sample()),
+        (
+            "a.odt",
+            zip(&[("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", text)]),
+        ),
+        (
+            "a.xlsx",
+            zip(&[("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", workbook_rels), ("xl/worksheets/sheet1.xml", sheet)]),
+        ),
+        (
+            "a.pptx",
+            zip(&[
+                (
+                    "ppt/presentation.xml",
+                    r#"<presentation xmlns:r="urn:r"><sldIdLst><sldId id="256" r:id="s"/></sldIdLst><sldSz cx="9525000" cy="5715000"/></presentation>"#,
+                ),
+                ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="s" Target="slides/s.xml"/></Relationships>"#),
+                (
+                    "ppt/slides/s.xml",
+                    r#"<sld><cSld><spTree><sp><spPr><xfrm><off x="952500" y="952500"/><ext cx="5715000" cy="1905000"/></xfrm><solidFill><srgbClr val="CC0000"/></solidFill></spPr><txBody><p><r><t>Hello from Bareed</t></r></p></txBody></sp></spTree></cSld></sld>"#,
+                ),
+            ]),
+        ),
+        ("a.pdf", crate::spool::pdf(&[(60, 80, jpeg)])),
+        (
+            "a.vsdx",
+            zip(&[(
+                "visio/pages/page1.xml",
+                "<PageContents><Shapes><Shape><Cell N='PinX' V='2'/><Cell N='PinY' V='5'/><Text>Hello</Text></Shape></Shapes></PageContents>",
+            )]),
+        ),
+        (
+            "a.drawio",
+            br#"<mxfile><diagram name="One"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="Hello" style="rounded=1" vertex="1" parent="1"><mxGeometry x="20" y="20" width="120" height="60" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#
+                .to_vec(),
+        ),
+    ]
+}
+
+#[test]
+fn a_small_valid_file_of_every_family_opens_and_is_drawn() {
+    for (name, bytes) in samples() {
+        let kind = detect(name, &bytes).unwrap_or_else(|refusal| panic!("{name} was refused: {refusal:?}"));
+        assert_eq!(Some(kind), Kind::of_name(name), "{name}");
+        let (session, heard) = real(kind, name, &bytes);
+        let facts = match heard.recv_timeout(WAIT).expect("the session said nothing") {
+            Event::Opened(facts) => facts,
+            other => panic!("{name} did not open: {other:?}"),
+        };
+        assert!(facts.pages >= 1, "{name}");
+        // Pages read one under another come with their sizes; text can be read where the engine gives it.
+        let scrolled = matches!(kind, Kind::Document | Kind::Pdf);
+        assert_eq!(facts.sizes.len(), if scrolled { facts.pages } else { 0 }, "{name}");
+        assert_eq!(facts.text, scrolled, "{name}");
+        assert_eq!(facts.grid, kind == Kind::Sheet, "{name}");
+        session.show(view(0));
+        let frame = match heard.recv_timeout(WAIT).expect("the session said nothing") {
+            Event::Frame(frame) => frame,
+            other => panic!("{name} was not drawn: {other:?}"),
+        };
+        assert!(frame.width > 0 && frame.height > 0, "{name}");
+        assert_eq!(frame.rgba.len() as u64, frame.width as u64 * frame.height as u64 * 4, "{name}");
+        assert!(frame.width as u64 * frame.height as u64 <= MAX_PIXELS, "{name}");
+        assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
+        // Something was drawn: text, a grid or a shape, not one flat colour.
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio") {
+            let first = &frame.rgba[..4];
+            assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
+        }
+    }
+}
+
+#[test]
+fn text_in_a_real_document_is_found_and_selected() {
+    let (session, heard) = real(Kind::Document, "a.docx", &word_sample());
+    let Event::Opened(facts) = heard.recv_timeout(WAIT).unwrap() else { panic!("the document did not open") };
+    assert!(facts.text && facts.pages == 1);
+    session.find("Bareed".into(), 3);
+    let Event::Found(found) = next(&heard) else { panic!("expected what was found") };
+    assert_eq!((found.serial, found.hits.len(), found.more), (3, 1, false));
+    let mark = found.hits[0][0];
+    assert_eq!(mark.page, 0);
+    for part in [mark.x, mark.y, mark.w, mark.h, mark.x + mark.w, mark.y + mark.h] {
+        assert!((0.0..=1.0).contains(&part), "{mark:?}");
+    }
+    assert!(mark.w > 0.0 && mark.h > 0.0, "{mark:?}");
+    session.find("nowhere in it".into(), 4);
+    let Event::Found(none) = next(&heard) else { panic!("expected what was found") };
+    assert_eq!((none.serial, none.hits.len()), (4, 0));
+    // From the top left corner to the bottom right: all of the page's text.
+    session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 5);
+    let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+    assert_eq!(selection.serial, 5);
+    assert!(selection.text.contains("Hello from Bareed"), "{:?}", selection.text);
+    assert!(!selection.marks.is_empty());
+}
+
+#[test]
+fn a_picture_a_drawing_points_at_is_never_fetched() {
+    use std::io::Read;
+    // A server of our own on this computer: anything that asked it would be seen.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="100">
+        <rect width="200" height="100" fill="#cc0000"/>
+        <image href="http://127.0.0.1:{port}/tracker.png" width="10" height="10"/>
+        <image xlink:href="http://127.0.0.1:{port}/tracker2.png" width="10" height="10"/>
+    </svg>"##
+    );
+    let (session, heard) = real(Kind::Drawing, "a.svg", svg.as_bytes());
+    let Event::Opened(_) = heard.recv_timeout(WAIT).unwrap() else { panic!("the drawing did not open") };
+    session.show(view(0));
+    let frame = picture(&heard);
+    assert!(frame.width > 0);
+    drop(session);
+    std::thread::sleep(Duration::from_millis(300));
+    match server.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((mut asked, _)) => {
+            let mut said = [0u8; 64];
+            let n = asked.read(&mut said).unwrap_or(0);
+            panic!("the drawing engine asked the network: {:?}", String::from_utf8_lossy(&said[..n]));
+        }
+        Err(e) => panic!("{e}"),
     }
 }

@@ -5854,3 +5854,66 @@ msgstr "جارٍ تجهيز الملف للطباعة…"
 
 msgid "Part of this file is not in this print view. Open or save it to print all of it."
 msgstr "جزء من هذا الملف غير موجود في عرض الطباعة هذا. افتحه أو احفظه لطباعته كاملًا."
+
+msgid "Bareed is already showing two files. Close one of them to show this one."
+msgstr "يعرض بريد ملفين بالفعل. أغلق أحدهما لعرض هذا الملف."
+
+msgid "Searching…"
+msgstr "جارٍ البحث…"
+
+msgid "No results"
+msgstr "لا توجد نتائج"
+
+msgid "{} of the first {}"
+msgstr "{} من أول {}"
+
+msgid "Copied the selected text."
+msgstr "تم نسخ النص المحدد."
+
+msgid "Couldn't copy the text."
+msgstr "تعذّر نسخ النص."
+
+msgid "Couldn't save the attachments to {}."
+msgstr "تعذّر حفظ المرفقات في {}."
+
+msgid "Saved the other attachments to {}. Couldn't save: {}"
+msgstr "تم حفظ المرفقات الأخرى في {}. تعذّر حفظ: {}"
+
+msgid "Bareed is still printing another file. Try again when it is done."
+msgstr "ما زال بريد يطبع ملفًا آخر. حاول مرة أخرى عند انتهائه."
+
+msgid "Bareed found no default printer. Choose Print… to pick a printer."
+msgstr "لم يجد بريد طابعة افتراضية. اختر «طباعة…» لاختيار طابعة."
+
+msgid "The printer didn't take the file. Choose Print… to try another way."
+msgstr "لم تقبل الطابعة الملف. اختر «طباعة…» لتجربة طريقة أخرى."
+
+msgid "Sent the first {} pages of {} to the printer. Open or save it to print all of it."
+msgstr "أُرسلت أول {} صفحة من {} إلى الطابعة. افتحه أو احفظه لطباعته كاملًا."
+
+msgid "Sent {} to the printer."
+msgstr "أُرسل {} إلى الطابعة."
+
+msgid "Find"
+msgstr "بحث"
+
+msgid "Find in this file"
+msgstr "ابحث في هذا الملف"
+
+msgid "Copy the selected text"
+msgstr "نسخ النص المحدد"
+
+msgid "Previous result"
+msgstr "النتيجة السابقة"
+
+msgid "Next result"
+msgstr "النتيجة التالية"
+
+msgid "Close find"
+msgstr "إغلاق البحث"
+
+msgid "Print…"
+msgstr "طباعة…"
+
+msgid "Show {} here"
+msgstr "عرض {} هنا"

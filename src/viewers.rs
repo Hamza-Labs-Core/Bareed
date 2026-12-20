@@ -7,8 +7,9 @@
 //! thread; only finished pictures and a few facts (page count, sheet names)
 //! come back. A file that is too large, too slow or unreadable is refused
 //! with one plain sentence, and the reading pane offers Save instead.
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod engines;
@@ -27,6 +28,14 @@ pub const MAX_SIDE: u32 = 4096;
 /// The zoom range: 1.0 fits a page to the pane's width; in a sheet it is 100%.
 pub const MIN_ZOOM: f32 = 0.5;
 pub const MAX_ZOOM: f32 = 4.0;
+/// How many files the engines hold open at once: the reading pane's and one
+/// window's. A file past that waits a moment for room, then is refused.
+pub const MAX_ENGINES: usize = 2;
+/// The most text one selection copies, and the most places one search lists.
+pub const TEXT_LIMIT: usize = 4 << 20;
+pub const FIND_LIMIT: usize = 1000;
+/// How long selecting or searching may take before it stops with what it has.
+pub const TEXT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The families of file Bareed shows, one per engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +110,8 @@ pub enum Refusal {
     TooSlow,
     /// A newer request took its place. Never shown.
     Cancelled,
+    /// [`MAX_ENGINES`] files are open already.
+    Busy,
 }
 
 impl Refusal {
@@ -118,6 +129,9 @@ impl Refusal {
             }
             Refusal::Protected => crate::i18n::tr("This file needs a password, so Bareed can't show it.").into(),
             Refusal::TooSlow => crate::i18n::tr("This file took too long to show.").into(),
+            Refusal::Busy => {
+                crate::i18n::tr("Bareed is already showing two files. Close one of them to show this one.").into()
+            }
         }
     }
 }
@@ -252,16 +266,186 @@ pub enum Target {
     Page(usize),
 }
 
+/// A character that shows nothing or changes the order of what is shown:
+/// control and format characters (the direction overrides and isolates, the
+/// zero-width ones, the byte-order mark and the rest), and white space.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE007F
+        )
+}
+
 /// An address Bareed may offer to open: a web or mail address of a sane
-/// length with nothing hidden in it. Everything else in a file (file paths,
-/// scripts, other programs' schemes) is never offered.
+/// length with nothing hidden in it, written out again in plain ASCII (an
+/// international host name in its `xn--` form) so that what the reader is
+/// shown is what would open. A web address that carries a user name or a
+/// password is refused: `https://bank.example@evil.example` reads as one
+/// site and opens another. Of a mail address only the people, the subject
+/// and the text are kept. Everything else in a file (file paths, scripts,
+/// other programs' schemes) is never offered.
 pub fn safe_link(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.is_empty() || url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.is_empty() || url.len() > 2048 || url.chars().any(hidden) {
         return None;
     }
-    let lower = url.to_ascii_lowercase();
-    ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme)).then(|| url.to_owned())
+    let parsed = url::Url::parse(url).ok()?;
+    let clean = match parsed.scheme() {
+        "http" | "https" => {
+            let host = parsed.host_str().unwrap_or_default();
+            if host.is_empty() || !parsed.username().is_empty() || parsed.password().is_some() {
+                return None;
+            }
+            parsed.as_str().to_owned()
+        }
+        "mailto" => {
+            let kept: Vec<&str> = parsed
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|pair| {
+                    let key = pair.split_once('=').map_or(*pair, |(key, _)| key).to_ascii_lowercase();
+                    matches!(key.as_str(), "to" | "cc" | "bcc" | "subject" | "body")
+                })
+                .collect();
+            if parsed.path().is_empty() && kept.is_empty() {
+                return None;
+            }
+            let mut clean = format!("mailto:{}", parsed.path());
+            if !kept.is_empty() {
+                clean.push('?');
+                clean.push_str(&kept.join("&"));
+            }
+            clean
+        }
+        _ => return None,
+    };
+    (clean.len() <= 2048 && clean.is_ascii() && !clean.chars().any(hidden)).then_some(clean)
+}
+
+/// Where a [`safe_link`] address goes, to show on a line of its own: the
+/// site of a web address, the people of a mail address.
+pub fn link_host(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else { return String::new() };
+    match parsed.scheme() {
+        "mailto" => parsed.path().to_owned(),
+        _ => parsed.host_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// A point of a page: `x` and `y` run from 0 to 1 across and down it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A box on a page, in the same fractions: a stretch of selected or found text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Text the reader selected: where it is, and the text itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    pub marks: Vec<Mark>,
+    pub text: String,
+    /// The asker's number for this selection.
+    pub serial: u64,
+}
+
+/// The places a search found, in reading order: the boxes of each.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub hits: Vec<Vec<Mark>>,
+    /// There are more places than [`FIND_LIMIT`], or the search ran out of time.
+    pub more: bool,
+    /// The asker's number for this search.
+    pub serial: u64,
+}
+
+/// The gap between pages stacked in the pane, and above the first.
+pub const PAGE_GAP: f32 = 12.0;
+/// The most pages pictures are kept for at once.
+pub const MAX_LEAVES_IN_VIEW: usize = 12;
+
+/// One page's place in the column the pane scrolls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Leaf {
+    pub page: usize,
+    pub y: f32,
+    pub height: f32,
+}
+
+/// Pages of the given sizes, each `width` wide, stacked down a column; and
+/// the column's height.
+pub fn stack(sizes: &[(f32, f32)], width: f32) -> (Vec<Leaf>, f32) {
+    let mut y = PAGE_GAP;
+    let mut leaves = Vec::with_capacity(sizes.len());
+    for (page, (w, h)) in sizes.iter().enumerate() {
+        let sane = w.is_finite() && h.is_finite() && *w >= 1.0 && *h >= 1.0 && width.is_finite();
+        let height = if sane { (width * h / w).max(1.0) } else { width.max(1.0) };
+        leaves.push(Leaf { page, y, height });
+        y += height + PAGE_GAP;
+    }
+    (leaves, y)
+}
+
+/// The leaf at a height in the column: the one it falls in or, in a gap,
+/// the one above the gap.
+pub fn leaf_at(leaves: &[Leaf], y: f32) -> usize {
+    leaves.partition_point(|leaf| leaf.y + leaf.height + PAGE_GAP <= y).min(leaves.len().saturating_sub(1))
+}
+
+/// The leaves worth having pictures of: those in view and one on each side,
+/// never more than [`MAX_LEAVES_IN_VIEW`]. Pictures of the rest are let go.
+pub fn in_view(leaves: &[Leaf], top: f32, height: f32) -> std::ops::Range<usize> {
+    if leaves.is_empty() || !top.is_finite() || !height.is_finite() {
+        return 0..0;
+    }
+    let first = leaf_at(leaves, top).saturating_sub(1);
+    let last = (leaf_at(leaves, top + height.max(1.0)) + 2).min(leaves.len());
+    first..last.min(first + MAX_LEAVES_IN_VIEW)
+}
+
+/// The point of a page under a point of the column, where `x` runs from the
+/// pages' left edge. A point off the pages is the nearest point on one.
+pub fn spot(leaves: &[Leaf], width: f32, x: f32, y: f32) -> Option<Spot> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || width < 1.0 {
+        return None;
+    }
+    let leaf = leaves.get(leaf_at(leaves, y))?;
+    Some(Spot {
+        page: leaf.page,
+        x: (x / width).clamp(0.0, 1.0),
+        y: ((y - leaf.y) / leaf.height.max(1.0)).clamp(0.0, 1.0),
+    })
 }
 
 /// What an opened file is.
@@ -275,6 +459,12 @@ pub struct Facts {
     pub grid: bool,
     /// Part of the file was left out while reading it.
     pub partial: bool,
+    /// The size of every page, in its own units, where the pages are read
+    /// one under another (a document, a PDF). Empty where one page, slide
+    /// or sheet is shown at a time.
+    pub sizes: Vec<(f32, f32)>,
+    /// Text in the file can be selected and searched.
+    pub text: bool,
 }
 
 /// An opened file, on the engine thread.
@@ -287,6 +477,16 @@ pub trait Engine {
     /// across and down the page. Only read, never followed.
     fn link(&self, _page: usize, _x: f32, _y: f32) -> Option<Target> {
         None
+    }
+    /// The text between two points, and the boxes that cover it. Stops
+    /// early, with what it has, once `cancel` is set or past its limits.
+    fn select(&self, _from: Spot, _to: Spot, _cancel: &AtomicBool) -> (Vec<Mark>, String) {
+        (Vec::new(), String::new())
+    }
+    /// Every place the words are found, in reading order, and whether
+    /// there are more than it lists.
+    fn find(&self, _query: &str, _cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
+        (Vec::new(), false)
     }
 }
 
@@ -338,21 +538,105 @@ pub enum Event {
     Link(String),
     /// The reader clicked a link to this page of the file.
     Goto(usize),
+    /// The text of the newest selection asked for.
+    Selected(Selection),
+    /// What the newest search asked for found.
+    Found(Found),
 }
 
 enum Msg {
     Show(View),
     Hit(usize, f32, f32),
+    Select(Spot, Spot, u64),
+    Find(String, u64),
     Close,
     Opened(Result<Facts, Refusal>),
     Drawn(u64, Result<Frame, Refusal>),
-    Found(Option<Target>),
+    Linked(Option<Target>),
+    Selected(Selection),
+    Found(Found),
+}
+
+/// Something asked of the file's text.
+enum Ask {
+    Select(Spot, Spot, u64),
+    Find(String, u64),
 }
 
 /// What the engine thread is asked to do.
 enum Task {
     Draw(u64, View, Arc<AtomicBool>),
     Hit(usize, f32, f32),
+    Text(Ask, Arc<AtomicBool>),
+}
+
+/// Room for a fixed number of open files, and the files whose engine has
+/// stopped answering. A stuck file is not opened a second time while the
+/// first try still runs: that would only start a second stuck thread.
+pub struct Gate {
+    cap: usize,
+    wait: Duration,
+    open: Mutex<usize>,
+    freed: Condvar,
+    stuck: Mutex<Vec<[u8; 32]>>,
+}
+
+static ENGINES: Gate = Gate::new(MAX_ENGINES, Duration::from_secs(2));
+
+impl Gate {
+    pub const fn new(cap: usize, wait: Duration) -> Gate {
+        Gate { cap, wait, open: Mutex::new(0), freed: Condvar::new(), stuck: Mutex::new(Vec::new()) }
+    }
+
+    /// Takes a place, waiting up to `wait` for one to come free: a preview
+    /// that was just closed gives its place up a moment later.
+    fn enter(&'static self) -> Option<Pass> {
+        let until = Instant::now() + self.wait;
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        while *open >= self.cap {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            open = self.freed.wait_timeout(open, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *open += 1;
+        Some(Pass { gate: self, file: None })
+    }
+
+    fn is_stuck(&self, file: &[u8; 32]) -> bool {
+        self.stuck.lock().unwrap_or_else(|e| e.into_inner()).contains(file)
+    }
+
+    fn set_stuck(&self, file: &[u8; 32], stuck: bool) {
+        let mut all = self.stuck.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|f| f != file);
+        if stuck {
+            all.push(*file);
+        }
+    }
+
+    /// How many files are open now.
+    #[cfg(test)]
+    pub fn open(&self) -> usize {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A place in a [`Gate`], given back when the engine thread ends.
+struct Pass {
+    gate: &'static Gate,
+    file: Option<[u8; 32]>,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            self.gate.set_stuck(file, false);
+        }
+        *self.gate.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.gate.freed.notify_all();
+    }
 }
 
 /// How long opening and drawing may take.
@@ -380,11 +664,25 @@ impl Session {
     /// Opens `bytes` as `kind` with the Maktab engines. `sink` is called on
     /// a background thread with what happens.
     pub fn start(kind: Kind, name: String, bytes: Vec<u8>, sink: impl Fn(Event) + Send + 'static) -> Session {
-        Self::start_with(Box::new(engines::open), Deadlines::default(), kind, name, bytes, sink)
+        Self::start_in(Some(&ENGINES), Box::new(engines::open), Deadlines::default(), kind, name, bytes, sink)
     }
 
-    /// As [`Session::start`], with the engine and the deadlines given.
+    /// As [`Session::start`], with the engine and the deadlines given, and
+    /// no limit on how many files are open.
     pub fn start_with(
+        opener: Opener,
+        deadlines: Deadlines,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        sink: impl Fn(Event) + Send + 'static,
+    ) -> Session {
+        Self::start_in(None, opener, deadlines, kind, name, bytes, sink)
+    }
+
+    /// As [`Session::start_with`], taking a place in `gate` first.
+    pub fn start_in(
+        gate: Option<&'static Gate>,
         opener: Opener,
         deadlines: Deadlines,
         kind: Kind,
@@ -395,7 +693,28 @@ impl Session {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (to_engine, from_session) = mpsc::channel::<Task>();
         let engine_tx = tx.clone();
+        // Which file this is, once the engine thread has worked it out.
+        let file = Arc::new(OnceLock::<[u8; 32]>::new());
+        let named = file.clone();
         let spawned = std::thread::Builder::new().name("viewer-engine".into()).stack_size(8 << 20).spawn(move || {
+            let _pass = match gate {
+                None => None,
+                Some(gate) => {
+                    let Some(mut pass) = gate.enter() else {
+                        let _ = engine_tx.send(Msg::Opened(Err(Refusal::Busy)));
+                        return;
+                    };
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(&Sha256::digest(&bytes));
+                    if gate.is_stuck(&id) {
+                        let _ = engine_tx.send(Msg::Opened(Err(Refusal::TooSlow)));
+                        return;
+                    }
+                    pass.file = Some(id);
+                    let _ = named.set(id);
+                    Some(pass)
+                }
+            };
             let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| opener(kind, &name, bytes)));
             let mut engine = match opened {
                 Ok(Ok(engine)) => engine,
@@ -424,10 +743,22 @@ impl Session {
                                 });
                         Msg::Drawn(id, drawn)
                     }
-                    Task::Hit(page, x, y) => Msg::Found(
+                    Task::Hit(page, x, y) => Msg::Linked(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.link(page, x, y)))
                             .unwrap_or(None),
                     ),
+                    Task::Text(Ask::Select(from, to, serial), cancel) => {
+                        let (marks, text) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.select(from, to, &cancel)))
+                                .unwrap_or_default();
+                        Msg::Selected(Selection { marks, text, serial })
+                    }
+                    Task::Text(Ask::Find(query, serial), cancel) => {
+                        let (hits, more) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.find(&query, &cancel)))
+                                .unwrap_or_default();
+                        Msg::Found(Found { hits, more, serial })
+                    }
                 };
                 if engine_tx.send(answer).is_err() {
                     return;
@@ -439,7 +770,7 @@ impl Session {
         }
         let _ = std::thread::Builder::new()
             .name("viewer-session".into())
-            .spawn(move || conduct(rx, to_engine, deadlines, sink));
+            .spawn(move || conduct(rx, to_engine, deadlines, gate.map(|gate| (gate, file)), sink));
         Session { tx }
     }
 
@@ -454,6 +785,18 @@ impl Session {
     /// answer means no link. Nothing is opened.
     pub fn hit(&self, page: usize, x: f32, y: f32) {
         let _ = self.tx.send(Msg::Hit(page, x, y));
+    }
+
+    /// Asks for the text between two points. Only the newest selection
+    /// asked for is answered, as [`Event::Selected`] with this `serial`.
+    pub fn select(&self, from: Spot, to: Spot, serial: u64) {
+        let _ = self.tx.send(Msg::Select(from, to, serial));
+    }
+
+    /// Asks where the words are in the file. Only the newest search asked
+    /// for is answered, as [`Event::Found`] with this `serial`.
+    pub fn find(&self, query: String, serial: u64) {
+        let _ = self.tx.send(Msg::Find(query, serial));
     }
 }
 
@@ -476,13 +819,28 @@ fn conduct(
     rx: mpsc::Receiver<Msg>,
     to_engine: mpsc::Sender<Task>,
     deadlines: Deadlines,
+    gate: Option<(&'static Gate, Arc<OnceLock<[u8; 32]>>)>,
     sink: impl Fn(Event),
 ) {
+    // The engine has stopped answering in time, or answers again.
+    let stuck = |stuck: bool| {
+        if let Some((gate, file)) = &gate {
+            if let Some(file) = file.get() {
+                gate.set_stuck(file, stuck);
+            }
+        }
+    };
+    let inside = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
     let open_by = Instant::now() + deadlines.open;
     let mut opened = false;
     let mut pending: Option<View> = None;
     let mut drawing: Option<Draw> = None;
     let mut next_id = 0u64;
+    // The text task the engine has, if any (and whether it is a search),
+    // and the newest selection and search that wait behind it.
+    let mut reading: Option<(bool, Arc<AtomicBool>)> = None;
+    let mut select: Option<Ask> = None;
+    let mut find: Option<Ask> = None;
     loop {
         let deadline = if opened { drawing.as_ref().and_then(|d| d.deadline) } else { Some(open_by) };
         let msg = match deadline {
@@ -492,6 +850,7 @@ fn conduct(
                     if !opened {
                         // The engine thread is left to finish within its own
                         // budgets; what it opens is dropped with this session.
+                        stuck(true);
                         sink(Event::Failed(Refusal::TooSlow));
                         return;
                     }
@@ -499,6 +858,7 @@ fn conduct(
                         draw.cancel.store(true, Ordering::Relaxed);
                         draw.deadline = None;
                         draw.dropped = true;
+                        stuck(true);
                         // Also when a newer view waits behind it: the engine
                         // is busy, and the reader should not wait unanswered.
                         sink(Event::PageFailed(Refusal::TooSlow));
@@ -517,7 +877,34 @@ fn conduct(
                 if let Some(draw) = &drawing {
                     draw.cancel.store(true, Ordering::Relaxed);
                 }
+                if let Some((_, cancel)) = &reading {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 return;
+            }
+            Msg::Select(from, to, serial) => {
+                if inside(from.x) && inside(from.y) && inside(to.x) && inside(to.y) {
+                    select = Some(Ask::Select(from, to, serial));
+                    if let Some((false, cancel)) = &reading {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            Msg::Find(query, serial) => {
+                find = Some(Ask::Find(query, serial));
+                if let Some((true, cancel)) = &reading {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Msg::Selected(selection) => {
+                if reading.take().is_some_and(|(_, cancel)| !cancel.load(Ordering::Relaxed)) {
+                    sink(Event::Selected(selection));
+                }
+            }
+            Msg::Found(found) => {
+                if reading.take().is_some_and(|(_, cancel)| !cancel.load(Ordering::Relaxed)) {
+                    sink(Event::Found(found));
+                }
             }
             Msg::Show(view) => {
                 pending = Some(view);
@@ -527,12 +914,11 @@ fn conduct(
                 }
             }
             Msg::Hit(page, x, y) => {
-                let inside = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
                 if opened && inside(x) && inside(y) {
                     let _ = to_engine.send(Task::Hit(page, x, y));
                 }
             }
-            Msg::Found(target) => match target {
+            Msg::Linked(target) => match target {
                 Some(Target::Url(url)) => {
                     if let Some(url) = safe_link(&url) {
                         sink(Event::Link(url));
@@ -552,6 +938,10 @@ fn conduct(
             Msg::Drawn(id, result) => {
                 if drawing.as_ref().is_some_and(|d| d.id == id) {
                     let draw = drawing.take().expect("checked above");
+                    if draw.deadline.is_none() {
+                        // Late, but it came back.
+                        stuck(false);
+                    }
                     if !draw.dropped {
                         match result {
                             Ok(frame) => sink(Event::Frame(frame)),
@@ -573,18 +963,30 @@ fn conduct(
                 drawing = Some(Draw { id: next_id, cancel, deadline: Some(Instant::now() + deadlines.draw), dropped: false });
             }
         }
+        if opened && reading.is_none() {
+            if let Some(ask) = select.take().or_else(|| find.take()) {
+                let search = matches!(ask, Ask::Find(..));
+                let cancel = Arc::new(AtomicBool::new(false));
+                if to_engine.send(Task::Text(ask, cancel.clone())).is_ok() {
+                    reading = Some((search, cancel));
+                }
+            }
+        }
     }
 }
 
-/// The most pictures one printed file gets, and how long making them may take.
+/// The most pictures a print view of a file gets, and how long making them
+/// may take.
 pub const PRINT_PAGES: usize = 30;
 pub const PRINT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for a file sent straight to the printer, a page at a time.
+pub const QUICK_PRINT_PAGES: usize = 500;
+pub const QUICK_PRINT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Every page of a file as a picture, for printing: pages at paper width,
-/// a sheet as the screens that cover its rows. Stops at [`PRINT_PAGES`]
-/// pictures or [`PRINT_TIMEOUT`]; the flag says pages were left out. Runs on
-/// a thread of its own with the room the engines need; call it off the UI
-/// thread.
+/// Every page of a file as a picture, for a print view: pages at paper
+/// width, a sheet as the screens that cover its rows. Stops at
+/// [`PRINT_PAGES`] pictures or [`PRINT_TIMEOUT`]; the flag says pages were
+/// left out. Call it off the UI thread.
 pub fn print_pictures(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<(Vec<Frame>, bool), Refusal> {
     print_pictures_with(Box::new(engines::open), kind, name, bytes)
 }
@@ -595,6 +997,40 @@ pub fn print_pictures_with(
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<(Vec<Frame>, bool), Refusal> {
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let kept = pages.clone();
+    let (_, left_out) = print_each_with(opener, kind, name, bytes, PRINT_PAGES, PRINT_TIMEOUT, move |frame| {
+        kept.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+        true
+    })?;
+    let pages = std::mem::take(&mut *pages.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok((pages, left_out))
+}
+
+/// Draws a file a page at a time and hands each picture to `each` as soon
+/// as it is made, so that only one page is held at once. `each` says
+/// whether to go on. Gives the number of pictures made and whether pages
+/// were left out: past the page limit or the time allowed, or because
+/// `each` stopped. Runs on a thread of its own with the room the engines
+/// need; call it off the UI thread.
+pub fn print_each(
+    kind: Kind,
+    name: &str,
+    bytes: Vec<u8>,
+    each: impl FnMut(Frame) -> bool + Send + 'static,
+) -> Result<(usize, bool), Refusal> {
+    print_each_with(Box::new(engines::open), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
+}
+
+pub fn print_each_with(
+    opener: Opener,
+    kind: Kind,
+    name: &str,
+    bytes: Vec<u8>,
+    limit: usize,
+    budget: Duration,
+    mut each: impl FnMut(Frame) -> bool + Send + 'static,
+) -> Result<(usize, bool), Refusal> {
     let name = name.to_owned();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
@@ -605,13 +1041,13 @@ pub fn print_pictures_with(
         .spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut engine = opener(kind, &name, bytes)?;
-                paint_all(engine.as_mut(), &stop)
+                paint_all(engine.as_mut(), &stop, limit, budget, &mut each)
             }))
             .unwrap_or(Err(Refusal::Unreadable));
             let _ = tx.send(done);
         })
         .map_err(|_| Refusal::Unreadable)?;
-    match rx.recv_timeout(PRINT_TIMEOUT + OPEN_TIMEOUT) {
+    match rx.recv_timeout(budget + OPEN_TIMEOUT + DRAW_TIMEOUT) {
         Ok(done) => done,
         Err(_) => {
             cancel.store(true, Ordering::Relaxed);
@@ -620,10 +1056,16 @@ pub fn print_pictures_with(
     }
 }
 
-fn paint_all(engine: &mut dyn Engine, cancel: &AtomicBool) -> Result<(Vec<Frame>, bool), Refusal> {
+fn paint_all(
+    engine: &mut dyn Engine,
+    cancel: &AtomicBool,
+    limit: usize,
+    budget: Duration,
+    each: &mut dyn FnMut(Frame) -> bool,
+) -> Result<(usize, bool), Refusal> {
     let facts = engine.facts();
     let started = Instant::now();
-    let mut out = Vec::new();
+    let mut made = 0usize;
     let mut left_out = facts.partial;
     // A page 1240 pixels wide: A4 at 150 dots to the inch.
     let mut view =
@@ -633,14 +1075,18 @@ fn paint_all(engine: &mut dyn Engine, cancel: &AtomicBool) -> Result<(Vec<Frame>
         view.scroll_y = 0.0;
         let mut last = -1.0f64;
         loop {
-            if out.len() >= PRINT_PAGES || started.elapsed() > PRINT_TIMEOUT || cancel.load(Ordering::Relaxed) {
+            if made >= limit || started.elapsed() > budget || cancel.load(Ordering::Relaxed) {
                 left_out = true;
                 break 'pages;
             }
             let frame = engine.draw(&view, cancel)?;
             if !facts.grid {
                 left_out |= frame.partial;
-                out.push(frame);
+                made += 1;
+                if !each(frame) {
+                    left_out = true;
+                    break 'pages;
+                }
                 break;
             }
             // A sheet: one screen after another down its rows, until the
@@ -651,17 +1097,21 @@ fn paint_all(engine: &mut dyn Engine, cancel: &AtomicBool) -> Result<(Vec<Frame>
             last = frame.scroll_y;
             let reached_end = frame.scroll_y + 0.5 < view.scroll_y;
             left_out |= frame.partial;
-            out.push(frame);
+            made += 1;
+            if !each(frame) {
+                left_out = true;
+                break 'pages;
+            }
             if reached_end {
                 break;
             }
             view.scroll_y = last + (view.height as f64 - 120.0);
         }
     }
-    if out.is_empty() {
+    if made == 0 {
         return Err(Refusal::Unreadable);
     }
-    Ok((out, left_out))
+    Ok((made, left_out))
 }
 
 #[cfg(test)]

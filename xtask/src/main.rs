@@ -946,6 +946,21 @@ fn bundled_extras() -> Result<Vec<(String, String, String)>> {
             "MIT".into(),
             fs::read_to_string("assets/fonts/viewers/rosoom-preset-data-MIT.txt")?,
         ),
+        (
+            "Foxit base PDF fonts (hayro-font, assets)".into(),
+            "BSD-3-Clause".into(),
+            fs::read_to_string("assets/fonts/viewers/hayro-foxit-fonts-LICENSE.txt")?,
+        ),
+        (
+            "Adobe CMap resources (hayro-cmap, assets/cmaps.brotli)".into(),
+            "BSD-3-Clause".into(),
+            fs::read_to_string("assets/fonts/viewers/hayro-adobe-cmaps-LICENSE.txt")?,
+        ),
+        (
+            "American English hyphenation patterns (hyphenation, patterns/hyph-en-us)".into(),
+            "hyph-en-us".into(),
+            fs::read_to_string("assets/fonts/viewers/hyph-en-us-LICENSE.txt")?,
+        ),
     ])
 }
 

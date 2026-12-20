@@ -3,9 +3,16 @@
 //! used. Each parses bytes in memory under its own attachment limits, lays
 //! pages out and paints them into pixels. None of them fetches anything,
 //! runs a script or a macro, or opens a link: what a file refers to outside
-//! itself stays a string nobody reads.
-use super::{raster, Engine, Facts, Frame, Kind, Refusal, Target, View, MAX_BYTES, MAX_PIXELS};
+//! itself stays a string nobody reads. The one thing they read besides the
+//! file is fonts: the ones they carry and, for text in an SVG drawing
+//! (Rosoom), the fonts installed on this computer.
+use super::{
+    raster, Engine, Facts, Frame, Kind, Mark, Refusal, Spot, Target, View, FIND_LIMIT, MAX_BYTES, MAX_PIXELS,
+    TEXT_LIMIT, TEXT_TIMEOUT,
+};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Opens a file of a kind with its engine.
 pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
@@ -54,6 +61,106 @@ fn point(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
     (x * width, y * height)
 }
 
+/// The text of an opened file, page by page: what selecting and searching
+/// need from an engine.
+trait Text {
+    fn pages(&self) -> usize;
+    /// A page's size, in its own units.
+    fn size(&self, page: usize) -> Option<(f32, f32)>;
+    /// A page's text. `None` when it cannot be read or was told to stop.
+    fn text(&self, page: usize, cancel: &AtomicBool) -> Option<&str>;
+    /// The place in a page's text nearest a point, in the page's units.
+    fn caret(&self, page: usize, x: f32, y: f32) -> Option<usize>;
+    /// The boxes that cover a stretch of a page's text, as x, y, width and
+    /// height in the page's units.
+    fn boxes(&self, page: usize, range: Range<usize>) -> Vec<[f32; 4]>;
+}
+
+/// A place in a text moved back to the start of the character it is in.
+fn snap(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Boxes in a page's units as marks in fractions of the page.
+fn marks(page: usize, (width, height): (f32, f32), boxes: Vec<[f32; 4]>) -> impl Iterator<Item = Mark> {
+    boxes.into_iter().filter(|b| b.iter().all(|v| v.is_finite())).map(move |[x, y, w, h]| Mark {
+        page,
+        x: x / width,
+        y: y / height,
+        w: w / width,
+        h: h / height,
+    })
+}
+
+/// The text between two points of a file and the boxes that cover it, in
+/// reading order whichever point came first.
+fn select(file: &dyn Text, from: Spot, to: Spot, cancel: &AtomicBool) -> (Vec<Mark>, String) {
+    let until = Instant::now() + TEXT_TIMEOUT;
+    let place = |spot: Spot| -> Option<(usize, usize)> {
+        let (width, height) = file.size(spot.page)?;
+        let text = file.text(spot.page, cancel)?;
+        Some((spot.page, snap(text, file.caret(spot.page, spot.x * width, spot.y * height)?)))
+    };
+    let (Some(a), Some(b)) = (place(from), place(to)) else { return Default::default() };
+    let (from, to) = if a <= b { (a, b) } else { (b, a) };
+    let mut out = (Vec::new(), String::new());
+    for page in from.0..=to.0 {
+        if cancel.load(Ordering::Relaxed) || Instant::now() > until || out.1.len() >= TEXT_LIMIT || out.0.len() >= 4096 {
+            break;
+        }
+        let (Some(text), Some(size)) = (file.text(page, cancel), file.size(page)) else { continue };
+        let start = if page == from.0 { snap(text, from.1) } else { 0 };
+        let end = if page == to.0 { snap(text, to.1) } else { text.len() };
+        if start >= end {
+            continue;
+        }
+        if !out.1.is_empty() {
+            out.1.push('\n');
+        }
+        let room = snap(&text[start..end], TEXT_LIMIT.saturating_sub(out.1.len()));
+        out.1.push_str(&text[start..start + room]);
+        out.0.extend(marks(page, size, file.boxes(page, start..end)));
+    }
+    out
+}
+
+/// Every place the words are in a file. The matching is Wathaeq's: it
+/// ignores case, accents and Arabic marks, and reads Arabic and Latin digits
+/// as the same.
+fn find(file: &dyn Text, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
+    let until = Instant::now() + TEXT_TIMEOUT;
+    let query: String = query.trim().chars().take(200).collect();
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return (hits, false);
+    }
+    for page in 0..file.pages() {
+        if cancel.load(Ordering::Relaxed) || Instant::now() > until || hits.len() >= FIND_LIMIT {
+            return (hits, true);
+        }
+        let (Some(text), Some(size)) = (file.text(page, cancel), file.size(page)) else { continue };
+        let Ok((found, more)) =
+            wathaeq_core::find_matches_bounded(page, text, &query, FIND_LIMIT - hits.len(), Some(cancel))
+        else {
+            return (hits, true);
+        };
+        for place in found {
+            let boxes: Vec<Mark> = marks(page, size, file.boxes(page, place.start..place.end)).collect();
+            if !boxes.is_empty() {
+                hits.push(boxes);
+            }
+        }
+        if more {
+            return (hits, true);
+        }
+    }
+    (hits, false)
+}
+
 /// Nosos: DOCX and ODT, laid out into pages.
 struct Document {
     pages: Vec<nosos_core::Page>,
@@ -73,7 +180,13 @@ impl Document {
 
 impl Engine for Document {
     fn facts(&self) -> Facts {
-        Facts { pages: self.pages.len(), partial: self.partial, ..Facts::default() }
+        Facts {
+            pages: self.pages.len(),
+            partial: self.partial,
+            sizes: self.pages.iter().map(|p| (p.width, p.height)).collect(),
+            text: true,
+            ..Facts::default()
+        }
     }
 
     fn draw(&mut self, view: &View, cancel: &AtomicBool) -> Result<Frame, Refusal> {
@@ -90,6 +203,37 @@ impl Engine for Document {
         let page = self.pages.get(page)?;
         let (x, y) = point(x, y, page.width, page.height);
         page.link(x, y).map(|url| Target::Url(url.to_owned()))
+    }
+
+    fn select(&self, from: Spot, to: Spot, cancel: &AtomicBool) -> (Vec<Mark>, String) {
+        select(self, from, to, cancel)
+    }
+
+    fn find(&self, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
+        find(self, query, cancel)
+    }
+}
+
+impl Text for Document {
+    fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn size(&self, page: usize) -> Option<(f32, f32)> {
+        self.pages.get(page).map(|p| (p.width, p.height)).filter(|(w, h)| *w >= 1.0 && *h >= 1.0)
+    }
+
+    fn text(&self, page: usize, _cancel: &AtomicBool) -> Option<&str> {
+        self.pages.get(page).map(|p| p.text.as_str())
+    }
+
+    fn caret(&self, page: usize, x: f32, y: f32) -> Option<usize> {
+        self.pages.get(page).map(|p| p.hit(x, y).byte)
+    }
+
+    fn boxes(&self, page: usize, range: Range<usize>) -> Vec<[f32; 4]> {
+        let Some(page) = self.pages.get(page) else { return Vec::new() };
+        page.selection(range).into_iter().map(|b| [b.x, b.y, b.w, b.h]).collect()
     }
 }
 
@@ -199,6 +343,8 @@ impl Engine for Pdf {
         Facts {
             pages: self.document.page_count(),
             partial: self.document.truncated() || self.document.has_unexposed_pages(),
+            sizes: self.document.pages().iter().map(|p| (p.width, p.height)).collect(),
+            text: true,
             ..Facts::default()
         }
     }
@@ -221,6 +367,37 @@ impl Engine for Pdf {
             wathaeq_core::LinkTarget::InternalPage(page) => Some(Target::Page(*page)),
             _ => None,
         }
+    }
+
+    fn select(&self, from: Spot, to: Spot, cancel: &AtomicBool) -> (Vec<Mark>, String) {
+        select(self, from, to, cancel)
+    }
+
+    fn find(&self, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
+        find(self, query, cancel)
+    }
+}
+
+impl Text for Pdf {
+    fn pages(&self) -> usize {
+        self.document.page_count()
+    }
+
+    fn size(&self, page: usize) -> Option<(f32, f32)> {
+        self.document.page_info(page).ok().map(|p| (p.width, p.height)).filter(|(w, h)| *w >= 1.0 && *h >= 1.0)
+    }
+
+    fn text(&self, page: usize, cancel: &AtomicBool) -> Option<&str> {
+        self.document.page_text_cancellable(page, cancel).ok().map(|t| t.text.as_str())
+    }
+
+    fn caret(&self, page: usize, x: f32, y: f32) -> Option<usize> {
+        self.document.page_text(page).ok()?.hit(x, y).map(|caret| caret.byte)
+    }
+
+    fn boxes(&self, page: usize, range: Range<usize>) -> Vec<[f32; 4]> {
+        let Ok(text) = self.document.page_text(page) else { return Vec::new() };
+        text.selection_rects(range).into_iter().map(|b| [b.x, b.y, b.w, b.h]).collect()
     }
 }
 
@@ -307,6 +484,7 @@ impl Engine for Sheets {
             tabs: self.book.sheets.iter().map(|s| s.name.clone()).collect(),
             grid: true,
             partial: !self.book.truncation_warnings.is_empty() || self.book.sheets.iter().any(|s| s.truncated),
+            ..Facts::default()
         }
     }
 

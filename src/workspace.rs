@@ -98,7 +98,15 @@ pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 /// without what Bareed does not do with this kind of file.
 pub fn file_menu(name: &str, risky: bool) -> Vec<SharedString> {
     let viewable = crate::viewers::viewable(name);
-    [("Preview", viewable), ("Open", !risky), ("Quick print", viewable), ("Save as", true), ("Save all", true), ("Copy", !risky)]
+    [
+        ("Preview", viewable),
+        ("Open", !risky),
+        ("Quick print", viewable),
+        ("Print", viewable),
+        ("Save as", true),
+        ("Save all", true),
+        ("Copy", !risky),
+    ]
         .into_iter()
         .filter(|(_, offered)| *offered)
         .map(|(item, _)| item.into())

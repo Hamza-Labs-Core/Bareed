@@ -347,7 +347,12 @@ pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         let path = folder.join(file);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut created) => {
-                created.write_all(bytes)?;
+                // A file that could not be written whole is not left behind.
+                if let Err(e) = created.write_all(bytes).and_then(|()| created.sync_all()) {
+                    drop(created);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.into());
+                }
                 drop(created);
                 let _ = mark_downloaded(&path);
                 return Ok(path);
@@ -947,5 +952,30 @@ mod tests {
         std::fs::create_dir(&existing).unwrap();
         let back_to_real = dir.path().join("ghost").join("..").join("real");
         assert_eq!(canonical_path(&back_to_real).unwrap(), base.join("real"));
+    }
+
+    #[test]
+    fn a_saved_file_never_replaces_one_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let first = write_new(dir.path(), "report.pdf", b"one").unwrap();
+        let second = write_new(dir.path(), "report.pdf", b"two").unwrap();
+        let third = write_new(dir.path(), "report.pdf", b"three").unwrap();
+        assert_eq!([name(&first), name(&second), name(&third)], ["report.pdf", "report (2).pdf", "report (3).pdf"]);
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert_eq!(std::fs::read(&third).unwrap(), b"three");
+        // A name with no ending is numbered too.
+        write_new(dir.path(), "README", b"a").unwrap();
+        assert_eq!(name(&write_new(dir.path(), "README", b"b").unwrap()), "README (2)");
+        // Folders in a name are dropped: the file lands in the folder chosen.
+        let safe = write_new(dir.path(), "..\\..\\evil.txt", b"x").unwrap();
+        assert_eq!((safe.parent().unwrap(), name(&safe).as_str()), (dir.path(), "evil.txt"));
+        let safe = write_new(dir.path(), "../../evil.txt", b"x").unwrap();
+        assert_eq!((safe.parent().unwrap(), name(&safe).as_str()), (dir.path(), "evil (2).txt"));
+        // A folder that is not there: an error, and nothing made on the way.
+        let missing = dir.path().join("missing");
+        assert!(write_new(&missing, "a.txt", b"x").is_err());
+        assert!(!missing.exists());
     }
 }
