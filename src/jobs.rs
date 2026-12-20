@@ -6114,6 +6114,8 @@ Signed contract body.\r\n";
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
         let allow_patch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let allow_patch_http = allow_patch.clone();
+        let disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disabled_http = disabled.clone();
         let server_rule = json!({
             "id": "srv-fwd-1",
             "displayName": "Forward bills",
@@ -6125,17 +6127,22 @@ Signed contract body.\r\n";
         let srv_for_http = server_rule.clone();
         let (url, _log) = http(move |r| {
             let path = r.path.split('?').next().unwrap_or(&r.path);
+            let mut cur = srv_for_http.clone();
+            cur["isEnabled"] = json!(!disabled_http.load(std::sync::atomic::Ordering::SeqCst));
             match (r.method.as_str(), path) {
                 ("GET", "/v1.0/me/mailFolders/inbox/messageRules") => {
-                    (200, json!({"value": [srv_for_http]}).to_string())
+                    (200, json!({"value": [cur]}).to_string())
+                }
+                ("GET", "/v1.0/me/mailFolders/inbox/messageRules/srv-fwd-1") => {
+                    (200, cur.to_string())
                 }
                 ("PATCH", "/v1.0/me/mailFolders/inbox/messageRules/srv-fwd-1") => {
                     if allow_patch_http.load(std::sync::atomic::Ordering::SeqCst) {
-                        let mut updated = srv_for_http.clone();
-                        updated["isEnabled"] = json!(false);
-                        (200, updated.to_string())
+                        disabled_http.store(true, std::sync::atomic::Ordering::SeqCst);
+                        cur["isEnabled"] = json!(false);
+                        (200, cur.to_string())
                     } else {
-                        (500, json!({"error": {"code": "InternalServerError"}}).to_string())
+                        (403, json!({"error": {"code": "ErrorAccessDenied"}}).to_string())
                     }
                 }
                 _ => (200, json!({}).to_string()),
