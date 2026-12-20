@@ -5238,6 +5238,9 @@ msgstr "سجّل الدخول إلى هذا الحساب مجددًا"
 msgid "Loading…"
 msgstr "جارٍ التحميل…"
 
+msgid "{} · Updating…"
+msgstr "{} · جارٍ التحديث…"
+
 msgid "Loading server rules…"
 msgstr "جارٍ تحميل قواعد الخادم…"
 
@@ -5941,3 +5944,186 @@ msgstr "إغلاق بدون حفظ"
 
 msgid "Save the ticked files"
 msgstr "حفظ الملفات المحددة"
+
+msgid "Server rule changed"
+msgstr "تغيّرت قاعدة الخادم"
+
+msgid "Server rule deleted"
+msgstr "حُذفت قاعدة الخادم"
+
+msgid "Two copies of this server rule"
+msgstr "نسختان من قاعدة الخادم نفسها"
+
+msgid "This rule isn't linked to a server rule."
+msgstr "هذه القاعدة غير مرتبطة بقاعدة خادم."
+
+msgid "The server rule is no longer on the server."
+msgstr "قاعدة الخادم لم تعد موجودة على الخادم."
+
+msgid "This copy is already as the server rule is now."
+msgstr "هذه النسخة مطابقة لقاعدة الخادم كما هي الآن."
+
+msgid "Updated the copy. It leaves part of the server rule out, so it was turned off. Check it before you turn it on."
+msgstr "حُدّثت النسخة. لا تشمل جزءًا من قاعدة الخادم، لذا أُوقفت. راجعها قبل تشغيلها."
+
+msgid "Updated the copy. The version before is under Versions."
+msgstr "حُدّثت النسخة. الإصدار السابق محفوظ ضمن الإصدارات."
+
+msgid "The server rule can't be copied to Bareed rules as it is now."
+msgstr "لا يمكن نسخ قاعدة الخادم بوضعها الحالي إلى قواعد بريد."
+
+msgid "Unlinked. The rule stays in Bareed rules."
+msgstr "أُلغي الربط. القاعدة باقية في قواعد بريد."
+
+msgid "Kept your copy as it is."
+msgstr "أُبقيت نسختك كما هي."
+
+msgid "Kept this copy and deleted its duplicate."
+msgstr "أُبقي على هذه النسخة وحُذفت النسخة المكرّرة منها."
+
+msgid "That version is no longer kept."
+msgstr "هذا الإصدار لم يعد محفوظًا."
+
+msgid "Restored the version. The rule as it was is kept under Versions."
+msgstr "استُعيد الإصدار. القاعدة كما كانت محفوظة ضمن الإصدارات."
+
+msgid "Copied from the server rule"
+msgstr "نُسخت من قاعدة الخادم"
+
+msgid "Updated from the server rule"
+msgstr "حُدّثت من قاعدة الخادم"
+
+msgid "Changed in Bareed"
+msgstr "عُدّلت في بريد"
+
+msgid "Restored"
+msgstr "استُعيدت"
+
+msgid "Made in Bareed"
+msgstr "أُنشئت في بريد"
+
+msgid "Earlier version"
+msgstr "إصدار سابق"
+
+msgid "When it runs:"
+msgstr "متى تعمل:"
+
+msgid "What it does:"
+msgstr "ماذا تفعل:"
+
+msgid "Linked to the server rule {0} on {1}."
+msgstr "مرتبطة بقاعدة الخادم {0} على {1}."
+
+msgid "Linked to a server rule on {}."
+msgstr "مرتبطة بقاعدة خادم على {}."
+
+msgid "The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep my copy as it is to leave it."
+msgstr "تغيّرت قاعدة الخادم بعد إنشاء هذه النسخة، وما زالت النسخة تفعل ما كانت القاعدة تفعله من قبل. اختر «تحديث النسخة» لتحديثها، أو «إبقاء نسختي كما هي» لتركها."
+
+msgid "The server rule is no longer on the server, and the copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."
+msgstr "قاعدة الخادم لم تعد موجودة على الخادم، والنسخة ما زالت تعمل في بريد. اختر «الإبقاء دون ربط» لإبقائها قاعدة مستقلة، أو احذفها."
+
+msgid "Another Bareed rule is a copy of the same server rule. Choose Keep this copy to delete the other one, or Unlink to keep both as separate rules."
+msgstr "توجد قاعدة أخرى في بريد منسوخة من قاعدة الخادم نفسها. اختر «الإبقاء على هذه النسخة» لحذف الأخرى، أو «إلغاء الربط» للإبقاء على الاثنتين قاعدتين مستقلتين."
+
+msgid "Copied to Bareed rules as {}. Choose Open copy to see it."
+msgstr "نُسخت إلى قواعد بريد باسم {}. اختر «فتح النسخة» لعرضها."
+
+msgid "The copy is no longer among the Bareed rules."
+msgstr "النسخة لم تعد ضمن قواعد بريد."
+
+msgid "The server rule isn't listed. Refresh the account's server rules and try again."
+msgstr "قاعدة الخادم غير معروضة. حدّث قواعد الخادم لهذا الحساب ثم حاول مجددًا."
+
+msgid "This rule has no earlier versions."
+msgstr "ليس لهذه القاعدة إصدارات سابقة."
+
+msgid "Versions of {}"
+msgstr "إصدارات {}"
+
+msgid "Keep this copy?"
+msgstr "الإبقاء على هذه النسخة؟"
+
+msgid "The other copy of the same server rule will be deleted. This can't be undone."
+msgstr "ستُحذف النسخة الأخرى من قاعدة الخادم نفسها. لا يمكن التراجع عن ذلك."
+
+msgid "Version"
+msgstr "الإصدار"
+
+msgid "Versions"
+msgstr "الإصدارات"
+
+msgid "Open server rule"
+msgstr "فتح قاعدة الخادم"
+
+msgid "Open copy"
+msgstr "فتح النسخة"
+
+msgid "Unlink"
+msgstr "إلغاء الربط"
+
+msgid "Update copy"
+msgstr "تحديث النسخة"
+
+msgid "Keep my copy as it is"
+msgstr "إبقاء نسختي كما هي"
+
+msgid "Keep as unlinked"
+msgstr "الإبقاء دون ربط"
+
+msgid "Keep this copy"
+msgstr "الإبقاء على هذه النسخة"
+
+msgid "View"
+msgstr "عرض"
+
+msgid "Restore"
+msgstr "استعادة"
+
+msgid "Delete other copy"
+msgstr "حذف النسخة الأخرى"
+
+msgid "{0} earlier version is kept. Choose Versions to view or restore it."
+msgid_plural "{0} earlier versions are kept. Choose Versions to view or restore one."
+msgstr[0] "لا توجد إصدارات سابقة محفوظة."
+msgstr[1] "إصدار سابق واحد محفوظ. اختر «الإصدارات» لعرضه أو استعادته."
+msgstr[2] "إصداران سابقان محفوظان. اختر «الإصدارات» لعرض أحدهما أو استعادته."
+msgstr[3] "{0} إصدارات سابقة محفوظة. اختر «الإصدارات» لعرض أحدها أو استعادته."
+msgstr[4] "{0} إصدارًا سابقًا محفوظًا. اختر «الإصدارات» لعرض أحدها أو استعادته."
+msgstr[5] "{0} إصدار سابق محفوظ. اختر «الإصدارات» لعرض أحدها أو استعادته."
+
+msgid "Copied to Bareed rules as {0} rule. Choose Open copy to see it."
+msgid_plural "Copied to Bareed rules as {0} rules. Choose Open copy to see the first."
+msgstr[0] "لم تُنسخ إلى قواعد بريد."
+msgstr[1] "نُسخت إلى قواعد بريد قاعدةً واحدة. اختر «فتح النسخة» لعرضها."
+msgstr[2] "نُسخت إلى قواعد بريد قاعدتين. اختر «فتح النسخة» لعرض الأولى."
+msgstr[3] "نُسخت إلى قواعد بريد {0} قواعد. اختر «فتح النسخة» لعرض الأولى."
+msgstr[4] "نُسخت إلى قواعد بريد {0} قاعدة. اختر «فتح النسخة» لعرض الأولى."
+msgstr[5] "نُسخت إلى قواعد بريد {0} قاعدة. اختر «فتح النسخة» لعرض الأولى."
+
+msgid "{0} rule changed on the server since it was copied. Its copy will be updated, and the copy as it is now is kept as a version."
+msgid_plural "{0} rules changed on the server since they were copied. Their copies will be updated, and the copies as they are now are kept as versions."
+msgstr[0] "لم تتغيّر أي قاعدة على الخادم منذ نسخها."
+msgstr[1] "قاعدة واحدة تغيّرت على الخادم منذ نسخها. ستُحدَّث نسختها، وتُحفظ النسخة كما هي الآن إصدارًا."
+msgstr[2] "قاعدتان تغيّرتا على الخادم منذ نسخهما. ستُحدَّث نسختاهما، وتُحفظ النسختان كما هما الآن إصدارين."
+msgstr[3] "{0} قواعد تغيّرت على الخادم منذ نسخها. ستُحدَّث نسخها، وتُحفظ النسخ كما هي الآن إصدارات."
+msgstr[4] "{0} قاعدة تغيّرت على الخادم منذ نسخها. ستُحدَّث نسخها، وتُحفظ النسخ كما هي الآن إصدارات."
+msgstr[5] "{0} قاعدة تغيّرت على الخادم منذ نسخها. ستُحدَّث نسخها، وتُحفظ النسخ كما هي الآن إصدارات."
+
+msgid "Updated {0} copy."
+msgid_plural "Updated {0} copies."
+msgstr[0] "لم تُحدَّث أي نسخة."
+msgstr[1] "حُدّثت نسخة واحدة."
+msgstr[2] "حُدّثت نسختان."
+msgstr[3] "حُدّثت {0} نسخ."
+msgstr[4] "حُدّثت {0} نسخة."
+msgstr[5] "حُدّثت {0} نسخة."
+
+msgid "Delete copy"
+msgstr "حذف النسخة"
+
+msgid "The other copy, {}, will be deleted. This can't be undone."
+msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراجع عن ذلك."
+
+msgid "This rule is no longer one of two copies."
+msgstr "لم تعد هذه القاعدة إحدى نسختين."

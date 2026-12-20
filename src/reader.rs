@@ -377,6 +377,13 @@ fn read_selected(
         } => {
             let mut interim = None;
             let mut record = store.record(&account, &kind, &id)?;
+            // A rule is shown with the versions kept beside it.
+            if kind == "Rules" {
+                let versions = store.rule_versions(&account, &id)?;
+                if !versions.is_empty() {
+                    record["history"] = serde_json::json!(versions);
+                }
+            }
             if kind == "Mail" {
                 crate::jobs::proton_body(
                     store,
