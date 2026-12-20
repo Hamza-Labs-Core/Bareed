@@ -17,7 +17,7 @@ pub const MAX_PARAGRAPHS: usize = 20_000;
 /// The most of one paragraph: the layout takes no more in one piece.
 const MAX_PARAGRAPH: usize = 16 << 10;
 /// The deepest tags of a web page are followed.
-const MAX_DEPTH: usize = 64;
+const MAX_TAG_DEPTH: usize = 64;
 
 /// The kinds of file shown as text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,7 +303,7 @@ fn named(word: &str) -> Option<char> {
 
 /// The deepest groups are nested in a rich text file before the rest is
 /// left out.
-const MAX_DEPTH: usize = 256;
+const MAX_GROUP_DEPTH: usize = 256;
 
 /// The words of a rich text file, with bold, italic and underline. Read
 /// once from start to end; nothing in it is run, fetched or opened.
@@ -352,7 +352,7 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                     out.text(&words, &top.style);
                 }
                 words.clear();
-                if groups.len() >= MAX_DEPTH {
+                if groups.len() >= MAX_GROUP_DEPTH {
                     out.partial = true;
                     return;
                 }
@@ -449,9 +449,9 @@ fn rich(out: &mut Writer, bytes: &[u8]) {
                 let on = number != Some(0);
                 match word {
                     "ansicpg" => {
-                        if let Some(page) = number {
-                            if let Some(found) = encoding_rs::Encoding::for_label(format!("windows-{page}").as_bytes())
-                                .or_else(|| encoding_rs::Encoding::for_label(format!("cp{page}").as_bytes()))
+                        if let Some(number) = number {
+                            if let Some(found) = encoding_rs::Encoding::for_label(format!("windows-{number}").as_bytes())
+                                .or_else(|| encoding_rs::Encoding::for_label(format!("cp{number}").as_bytes()))
                             {
                                 page = found;
                             }
@@ -653,7 +653,7 @@ fn web(out: &mut Writer, html: &str) {
         if block {
             out.close();
         }
-        if open.len() < MAX_DEPTH {
+        if open.len() < MAX_TAG_DEPTH {
             open.push((name.clone(), style.clone()));
         }
         match name.as_str() {
