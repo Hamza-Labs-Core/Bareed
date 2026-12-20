@@ -149,7 +149,7 @@ impl Workspace {
         Some((names.clone(), to_local::plan_all(rules, &names, all, &cx)))
     }
     /// Gmail's label names, as the account's server last listed them.
-    fn copy_labels(&self, account: &str) -> Value {
+    pub(super) fn copy_labels(&self, account: &str) -> Value {
         self.server
             .cache
             .get(account)
@@ -220,23 +220,28 @@ impl Workspace {
         };
         // Server rules are counted, as the reader picked them: a script
         // with several blocks is one rule that becomes several Bareed rules.
-        let (mut full, mut partial, mut none, mut made) = (0, 0, 0, 0);
+        // A rule that changed since it was copied has its copy brought up
+        // to date in place: no rule is made for it.
+        let (mut full, mut partial, mut none, mut made, mut changed) = (0, 0, 0, 0, 0);
         for of_rule in &copies {
             let current: Vec<String> = of_rule.iter().map(|c| c.fingerprint.clone()).collect();
-            made += of_rule.iter().filter(|c| c.fit != Fit::None).count();
             if of_rule.iter().all(|c| c.fit == Fit::None) {
                 none += 1;
-            } else if of_rule.iter().all(|c| {
-                c.fit == Fit::Full
-                    && to_local::known(c, &existing, &current) != to_local::Known::Changed
+            } else if of_rule.iter().any(|c| {
+                c.fit != Fit::None
+                    && to_local::known(c, &existing, &current) == to_local::Known::Changed
             }) {
+                changed += 1;
+            } else if of_rule.iter().all(|c| c.fit == Fit::Full) {
+                made += of_rule.len();
                 full += 1;
             } else {
+                made += of_rule.iter().filter(|c| c.fit != Fit::None).count();
                 partial += 1;
             }
         }
-        let total = full + partial + none;
-        if full + partial == 0 {
+        let total = full + partial + none + changed;
+        if full + partial + changed == 0 {
             // Nothing to ask: says why none can be copied.
             let details: Vec<String> = copies
                 .iter()
@@ -290,6 +295,14 @@ impl Workspace {
                 "{0} rules copy in part, and their copies will be turned off.",
                 partial as i64,
                 &[&digits(partial)],
+            ));
+        }
+        if changed > 0 {
+            message.push(crate::i18n::tr_n_fmt(
+                "{0} rule changed on the server since it was copied. Its copy will be updated, and the copy as it is now is kept as a version.",
+                "{0} rules changed on the server since they were copied. Their copies will be updated, and the copies as they are now are kept as versions.",
+                changed as i64,
+                &[&digits(changed)],
             ));
         }
         if none > 0 {
@@ -411,6 +424,7 @@ impl Workspace {
         );
         let (skipped, failed, still_on) = (list("skipped"), list("failed"), list("stillOn"));
         let outdated = list("outdated");
+        let (updated, updated_off) = (number("updated"), number("updatedOff"));
         let copied = full + partial;
         let not_copied = skipped.len() + failed.len();
         let digits = server::group_digits;
@@ -422,9 +436,20 @@ impl Workspace {
                 copied as i64,
                 &[&digits(copied)],
             ));
-        } else {
+        } else if updated == 0 {
             said.push(crate::i18n::tr("No rules were copied.").to_string());
         }
+        // A copy made before was changed in place; what it was is a version.
+        if updated > 0 {
+            said.push(crate::i18n::tr_n_fmt(
+                "Updated {0} copy.",
+                "Updated {0} copies.",
+                updated as i64,
+                &[&digits(updated)],
+            ));
+        }
+        // A copy that leaves part of its rule out, new or updated, is off.
+        let partial = partial + updated_off;
         if partial > 0 {
             said.push(crate::i18n::tr_n_fmt(
                 "{0} needs a look.",
