@@ -140,6 +140,11 @@ impl Workspace {
                     crate::i18n::tr("Server rule changed"),
                     crate::i18n::tr("The server rule changed after this copy was made, and the copy still does what the rule did before. Choose Update copy to bring it up to date, or Keep my copy as it is to leave it."),
                 )),
+                // The rule is still there: only this copy's part is gone.
+                "deleted" if !val(rule, "/source/server").is_empty() => Some((
+                    crate::i18n::tr("Server rule part removed"),
+                    crate::i18n::tr("The part of the server rule this copy was made from is no longer there. The copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."),
+                )),
                 "deleted" => Some((
                     crate::i18n::tr("Server rule deleted"),
                     crate::i18n::tr("The server rule is no longer on the server, and the copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."),

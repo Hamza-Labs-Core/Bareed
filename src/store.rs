@@ -293,6 +293,11 @@ pub fn rule_line(v: &Value) -> String {
 pub fn rule_drift_label(v: &Value) -> Option<&'static str> {
     match v["source"]["drift"].as_str()? {
         "changed" => Some(crate::i18n::tr("Server rule changed")),
+        // The rule is still on the server when the listing gave what it
+        // is now: only the part this copy was made from is gone.
+        "deleted" if v["source"]["server"].as_str().is_some_and(|s| !s.is_empty()) => {
+            Some(crate::i18n::tr("Server rule part removed"))
+        }
         "deleted" => Some(crate::i18n::tr("Server rule deleted")),
         "duplicate" => Some(crate::i18n::tr("Two copies of this server rule")),
         _ => None,
@@ -11011,6 +11016,54 @@ impl Store {
             self.commit(tx)?;
             self.changed("Rules");
             Ok(Some(stored))
+        })
+    }
+    /// Keeps Bareed rule `id` and removes rule `other`, with its versions,
+    /// in one step. Both rules are held, in the order of their keys, from
+    /// the read to the write: `choose` is handed `id` as it is stored and
+    /// `other` if it is still there, changes the one to keep, and answers
+    /// whether the other is to go. Neither changes when it says no or
+    /// fails, so the two can never both end up gone.
+    pub fn keep_one_rule(
+        &self,
+        account: &str,
+        id: &str,
+        other: &str,
+        mut choose: impl FnMut(&mut Value, Option<&Value>) -> Result<bool>,
+    ) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "Rules", id);
+            let ok = Self::record_key(account, "Rules", other);
+            let id_first = k <= ok;
+            let (first, second) = if id_first { (&k, &ok) } else { (&ok, &k) };
+            let one = tx.get_for_update(first, true)?;
+            let two = tx.get_for_update(second, true)?;
+            let (raw, other_raw) = if id_first { (one, two) } else { (two, one) };
+            let Some(raw) = raw else {
+                return Err(crate::i18n::tr("This item is no longer available.").into());
+            };
+            let mut rule = self.unpack(&raw)?;
+            rule["id"] = json!(id);
+            let mut twin = None;
+            if let Some(raw) = other_raw {
+                let mut stored = self.unpack(&raw)?;
+                stored["id"] = json!(other);
+                twin = Some(stored);
+            }
+            if !choose(&mut rule, twin.as_ref())? {
+                return Ok(false);
+            }
+            rule["id"] = json!(id);
+            if let Some(o) = rule.as_object_mut() {
+                o.remove("history");
+            }
+            tx.put(k, self.pack(&rule))?;
+            tx.delete(ok)?;
+            tx.delete(Self::record_key(account, "RuleVersions", other))?;
+            self.commit(tx)?;
+            self.changed("Rules");
+            Ok(true)
         })
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {

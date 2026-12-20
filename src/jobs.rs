@@ -4342,40 +4342,41 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 // one other copy the listing paired it with goes, and no
                 // other rule.
                 "keep-copy" => {
-                    let mut rule = s.record(account, "Rules", &id)?;
-                    rule["id"] = json!(id);
-                    let twin = val(&rule, "/source/twin");
-                    if rule["source"]["drift"] != "duplicate" || twin.is_empty() || twin == id {
+                    // The copy that goes is the one the reader was shown.
+                    let asked = val(&req, "/twin");
+                    if asked.is_empty() || asked == id {
                         return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
                     }
-                    // The copy that goes is the one the reader was shown.
-                    if val(&req, "/twin") != twin {
-                        return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
-                    }
-                    // Nothing is said to be kept when there was nothing
-                    // left to choose from: the flag stays until the rules
-                    // are listed again.
-                    let Some(mut other) = s.record_if_present(account, "Rules", &twin)? else {
-                        return Err(crate::i18n::tr("The other copy is already gone; the rules are being checked again.").into());
-                    };
-                    other["id"] = json!(twin);
-                    // Still a copy of the same part of the same rule: with
-                    // the same fingerprint, or the copy 0.6.49 made beside
-                    // this one (or this one beside it), which says so
-                    // itself. The parts of one script share its ID, and
-                    // the only copy of another part must never go.
-                    let same_part = other["source"]["fingerprint"] == rule["source"]["fingerprint"]
-                        || (linked::made_beside(&rule, &other)
-                            && (other["source"]["twin"] == id.as_str()
-                                || linked::same_given_name(&rule, &other)));
-                    if linked::server_id(&other) != linked::server_id(&rule)
-                        || other["source"]["account"] != rule["source"]["account"]
-                        || !same_part
-                    {
-                        return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
-                    }
-                    remove_rule(s, account, &twin)?;
-                    change_stored_rule(s, account, &id, |rule| {
+                    // The check, the delete and the keep are one step, on
+                    // both rules as they are stored at that moment.
+                    s.keep_one_rule(account, &id, &asked, |rule, other| {
+                        let twin = val(rule, "/source/twin");
+                        if rule["source"]["drift"] != "duplicate" || twin.is_empty() {
+                            return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
+                        }
+                        if asked != twin {
+                            return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
+                        }
+                        // Nothing is said to be kept when there was
+                        // nothing left to choose from: the flag stays
+                        // until the rules are listed again.
+                        let Some(other) = other else {
+                            return Err(crate::i18n::tr("The other copy is already gone; the rules are being checked again.").into());
+                        };
+                        // Proof the two are copies of one part, which no
+                        // listing wrote: the same fingerprint, or one made
+                        // beside the other under the same name. That a
+                        // listing paired them is not proof. The parts of
+                        // one script share its ID, and the only copy of
+                        // another part must never go.
+                        let same_part = other["source"]["fingerprint"] == rule["source"]["fingerprint"]
+                            || linked::made_beside(rule, other);
+                        if linked::server_id(other) != linked::server_id(rule)
+                            || other["source"]["account"] != rule["source"]["account"]
+                            || !same_part
+                        {
+                            return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
+                        }
                         linked::keep_copy(rule);
                         Ok(true)
                     })?;

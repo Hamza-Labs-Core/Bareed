@@ -1026,3 +1026,58 @@ fn an_update_maps_gmail_labels_as_the_server_just_listed_them() {
         "{result:?}"
     );
 }
+
+#[test]
+fn keeping_the_copy_made_beside_one_block_leaves_another_blocks_only_copy() {
+    use crate::server_rules::linked::listed as parts;
+    use crate::server_rules::to_local::tests::{sieve, TWO_BLOCKS};
+    let _lang = english();
+    let v = rules_layout_view();
+    // The first block changed and 0.6.49 copied it again beside its copy;
+    // then the second block changed on the server.
+    let was = parts(&[sieve(TWO_BLOCKS)]);
+    let first = TWO_BLOCKS.replace("invoice", "bill");
+    let mid = parts(&[sieve(&first)]);
+    let script = sieve(&first.replace("boss@x.test", "chief@x.test"));
+    let server = was[0].0.clone();
+    let p = copy_of(&v, "Script (1)", &server, &was[0].1[0], false);
+    let q = copy_of(&v, "Script (2)", &server, &mid[0].1[1], false);
+    let u = copy_of(&v, "Script (1) (updated)", &server, &mid[0].1[0], true);
+    let mut result = json!({"rules": [script]});
+    crate::jobs::link_server_rules(&v.store, "a", &mut result, None).unwrap();
+    let source = |id: &str| by_id(&v, id).unwrap()["source"].clone();
+    // The second block's only copy is told its block changed; the first
+    // block's two copies are the two copies.
+    assert_eq!(source(&q)["drift"], "changed");
+    assert!(source(&q).get("twin").is_none());
+    assert_eq!(source(&u)["twin"], p.as_str());
+    assert_eq!(source(&p)["twin"], u.as_str());
+    let keep = |twin: &str| {
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-link", "action": "keep-copy", "id": u, "twin": twin}),
+        )
+        .map_err(|e| e.to_string())
+    };
+    // Even were the copy to say the second block's copy is its other copy,
+    // as a listing by 0.6.50 could have, that copy does not go.
+    assert!(keep(&q).is_err());
+    let mut wrong = by_id(&v, &u).unwrap();
+    wrong["source"]["twin"] = json!(q);
+    v.store.save_item("a", "Rules", wrong.clone()).unwrap();
+    assert_eq!(
+        keep(&q).unwrap_err(),
+        "The other copy is no longer the one shown. Check the rules and choose again."
+    );
+    assert!(by_id(&v, &q).is_some());
+    // Its own other copy does.
+    wrong["source"]["twin"] = json!(p);
+    v.store.save_item("a", "Rules", wrong).unwrap();
+    keep(&p).unwrap();
+    assert!(by_id(&v, &p).is_none());
+    assert!(by_id(&v, &q).is_some());
+    let kept = by_id(&v, &u).unwrap();
+    assert_eq!(kept["name"], "Script (1)");
+    assert!(kept["source"].get("drift").is_none());
+}

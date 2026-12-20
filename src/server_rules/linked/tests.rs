@@ -574,15 +574,18 @@ fn a_copy_of_another_block_is_never_taken_for_the_copy_made_beside_one() {
         .iter()
         .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref()))
         .collect();
+    // The two copies of the second block are told apart from it by the
+    // name they were made under, with no listing in between to say so.
     assert_eq!(
         twins,
         [
             ("id001", Drift::Changed, None),
-            ("id002", Drift::Changed, None),
-            ("id003", Drift::Deleted, None),
+            ("id002", Drift::Duplicate, Some("id003")),
+            ("id003", Drift::Duplicate, Some("id002")),
         ]
     );
     assert!(!made_beside(&stored[0], &stored[2]));
+    assert!(made_beside(&stored[1], &stored[2]));
     // Listed in between, the two copies of the second block were paired:
     // they still are, and the first block's copy is only told it changed.
     let mut paired = stored.clone();
@@ -607,5 +610,72 @@ fn a_copy_of_another_block_is_never_taken_for_the_copy_made_beside_one() {
             ("id002", Drift::Duplicate, Some("id003")),
             ("id003", Drift::Duplicate, Some("id002")),
         ]
+    );
+}
+
+#[test]
+fn a_block_changed_after_another_was_copied_again_keeps_its_own_copy() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["Script".to_owned()];
+    let mut stored = vec![];
+    copy_into(&[sieve(TWO_BLOCKS)], &names, &mut stored);
+    // The first block changed, and 0.6.49 copied it again beside its copy:
+    // the copies are the first block's, the second block's, and the first
+    // block's again.
+    let first = TWO_BLOCKS.replace("invoice", "bill");
+    let mid = listed(&[sieve(&first)]);
+    stored[1]["source"]["fingerprint"] = json!(mid[0].1[1]);
+    let mut beside = stored[0].clone();
+    beside["id"] = json!("id003");
+    beside["name"] = json!(format!("{} (updated)", val(&stored[0], "/name")));
+    beside["source"]["fingerprint"] = json!(mid[0].1[0]);
+    beside["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    stored.push(beside);
+    // Then the second block changes on the server.
+    let second = first.replace("boss@x.test", "chief@x.test");
+    let now = listed(&[sieve(&second)]);
+    assert_eq!(now[0].1[0], mid[0].1[0], "the first block is as it was");
+    assert_ne!(now[0].1[1], mid[0].1[1]);
+    let found = flags("a", &stored, &now);
+    // The second block's only copy is offered the second block. It is not
+    // taken for another copy of the first, whose two copies are paired.
+    let told: Vec<(&str, Drift, Option<&str>, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.drift, f.twin.as_deref(), f.to.as_deref()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("id001", Drift::Duplicate, Some("id003"), None),
+            ("id002", Drift::Changed, None, Some(now[0].1[1].as_str())),
+            ("id003", Drift::Duplicate, Some("id001"), None),
+        ]
+    );
+    // What an earlier listing said is no proof: told it is the other copy
+    // of the one made beside the first block's, the second block's copy
+    // still is not.
+    let mut wrong = stored.clone();
+    wrong[1]["source"]["twin"] = json!("id003");
+    wrong[2]["source"]["twin"] = json!("id002");
+    assert!(!made_beside(&wrong[1], &wrong[2]));
+    assert_eq!(flags("a", &wrong, &now), found);
+    // A copy the reader renamed is still known by the name it was made
+    // under, kept with its first version.
+    let mut renamed = stored.clone();
+    renamed[0]["history"] = json!([{"n": 1, "rule": {"name": renamed[0]["name"]}}]);
+    renamed[0]["name"] = json!("Mine");
+    assert!(made_beside(&renamed[0], &renamed[2]));
+    assert_eq!(ids(&flags("a", &renamed, &now)), ids(&found));
+}
+
+#[test]
+fn a_copy_whose_part_is_gone_is_not_told_its_server_rule_was_deleted() {
+    let _lang = ScopedLang::new(Lang::En);
+    let gone = json!({"source": {"drift": "deleted", "server": ""}});
+    assert_eq!(crate::store::rule_drift_label(&gone), Some("Server rule deleted"));
+    let part = json!({"source": {"drift": "deleted", "server": "abc"}});
+    assert_eq!(
+        crate::store::rule_drift_label(&part),
+        Some("Server rule part removed")
     );
 }
