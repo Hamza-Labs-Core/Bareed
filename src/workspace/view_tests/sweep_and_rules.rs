@@ -238,8 +238,8 @@ fn edit_sweep_rule_and_enhanced_local_rule_editor_features() {
     v.run(Lane::List);
     let idx = v.w.entries.iter().position(|e| e.id == rid).unwrap();
     let sub_plain = crate::bidi::strip_bidi_controls(&v.w.entries[idx].subtitle);
-    assert!(sub_plain.contains("alice@example.test"), "{sub_plain}");
-    assert!(sub_plain.contains("Applies to: Inbox"), "{sub_plain}");
+    assert!(sub_plain.contains("alice@example.test"));
+    assert!(sub_plain.contains("Applies to: Inbox"));
     v.w.pick(idx, &v.ui).unwrap();
     v.run(Lane::Detail);
 
