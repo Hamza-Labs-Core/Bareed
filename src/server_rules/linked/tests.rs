@@ -679,3 +679,93 @@ fn a_copy_whose_part_is_gone_is_not_told_its_server_rule_was_deleted() {
         Some("Server rule part removed")
     );
 }
+
+/// A copy of part `print` of script `s1`, as 0.6.49 left it.
+fn left_by_0649(id: &str, name: &str, print: &str, beside: bool) -> Value {
+    let mut rule = json!({
+        "id": id, "name": name, "enabled": !beside, "mode": "all", "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": print}],
+        "exceptions": [], "actions": [{"type": "flag"}],
+        "source": {"account": "a", "serverId": "s1", "fingerprint": print},
+    });
+    if beside {
+        rule["source"]["gaps"] = json!([{"t": "earlier", "key": "", "label": "", "value": ""}]);
+    }
+    rule
+}
+fn parts_now(prints: &[&str]) -> Listed {
+    vec![("s1".to_owned(), prints.iter().map(|p| (*p).to_owned()).collect())]
+}
+
+#[test]
+fn copies_are_not_paired_by_name_once_the_parts_of_a_script_have_moved() {
+    let _lang = ScopedLang::new(Lang::En);
+    // Script F was [a, b], copied as "F (1)" and "F (2)". Then c was put
+    // on top and a rewritten: [c, a2, b]. 0.6.49 copied c and a2 beside
+    // the copies it had, under the places they stand in now.
+    let stored = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "c", true),
+        left_by_0649("V", "F (2) (updated)", "a2", true),
+    ];
+    // "F (1)" is a's copy and "F (1) (updated)" is c's: not two copies of
+    // one part. The copy of b, under "F (2)" in the third place, shows
+    // the parts have moved, so no name pairs anything here.
+    let found = flags("a", &stored, &parts_now(&["c", "a2", "b"]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].id.as_str(), found[0].twin.as_deref()), ("P", None));
+    assert_eq!(found[0].drift, Drift::Deleted);
+    assert!(!found[0].server.is_empty(), "the rule itself is still there");
+    // b rewritten too, and copied beside as "F (3) (updated)": that copy
+    // has no copy it could have been made beside, which shows the same.
+    let mut all = stored.clone();
+    all.push(left_by_0649("W", "F (3) (updated)", "b2", true));
+    let found = flags("a", &all, &parts_now(&["c", "a2", "b2"]));
+    assert!(found.iter().all(|f| f.twin.is_none()), "{found:?}");
+    assert_eq!(
+        ids(&found),
+        [("P", Drift::Deleted), ("Q", Drift::Deleted)]
+    );
+    // Nothing moved: a and b rewritten in place pair as before.
+    let still = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "a2", true),
+        left_by_0649("V", "F (2) (updated)", "b2", true),
+    ];
+    let found = flags("a", &still, &parts_now(&["a2", "b2"]));
+    let twins: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [("P", Some("U")), ("Q", Some("V")), ("U", Some("P")), ("V", Some("Q"))]
+    );
+    // What a listing writes with a pair says how it was made.
+    let mut told = still[0].clone();
+    set_flag(&mut told, Some(&found[0]));
+    assert_eq!(told["source"]["paired"], PAIRING);
+    set_flag(&mut told, None);
+    assert!(told["source"].get("paired").is_none());
+}
+
+#[test]
+fn a_kept_copy_whose_part_another_copy_has_takes_no_part_from_a_copy_behind() {
+    let _lang = ScopedLang::new(Lang::En);
+    let now = parts_now(&["x", "y"]);
+    let mut kept = left_by_0649("K", "F (1)", "x0", false);
+    kept["source"]["kept"] = json!(signature(&now[0].1));
+    kept["source"]["keptAs"] = json!("x");
+    let stored = vec![
+        kept,
+        left_by_0649("E", "F (1)", "x", false),
+        left_by_0649("S", "F (2)", "y0", false),
+    ];
+    // The part K was kept against is E's. K holds none, and the part that
+    // is free goes to the copy that is behind.
+    let found = flags("a", &stored, &now);
+    assert_eq!(ids(&found), [("S", Drift::Changed)]);
+    assert_eq!(found[0].to.as_deref(), Some("y"));
+}

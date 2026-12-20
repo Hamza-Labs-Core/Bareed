@@ -5961,5 +5961,5 @@ msgstr "النسخة الأخرى لم تعد هي المعروضة. راجع ا
 msgid "The copy already does what the server rule does now. It was brought up to date."
 msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخادم الآن. جرى تحديثها."
 
-msgid "The copy changed while the server was asked. Check it and try again."
-msgstr "تغيّرت النسخة أثناء سؤال الخادم. راجعها وحاول مرة أخرى."
+msgid "The copy changed while Bareed was checking the server. Check it and try again."
+msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."

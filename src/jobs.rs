@@ -4302,7 +4302,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         Ok(true)
                     })?;
                     if done.is_none() {
-                        return Err(crate::i18n::tr("The copy changed while the server was asked. Check it and try again.").into());
+                        return Err(crate::i18n::tr("The copy changed while Bareed was checking the server. Check it and try again.").into());
                     }
                     if c.fit == to_local::Fit::Partial {
                         crate::i18n::tr("Updated the copy. It leaves part of the server rule out, so it was turned off. Check it before you turn it on.")
@@ -4369,8 +4369,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         // listing paired them is not proof. The parts of
                         // one script share its ID, and the only copy of
                         // another part must never go.
+                        // And a listing that could tell must have paired
+                        // them: one that knows the parts of a script move.
                         let same_part = other["source"]["fingerprint"] == rule["source"]["fingerprint"]
-                            || linked::made_beside(rule, other);
+                            || (linked::made_beside(rule, other)
+                                && rule["source"]["paired"] == linked::PAIRING);
                         if linked::server_id(other) != linked::server_id(rule)
                             || other["source"]["account"] != rule["source"]["account"]
                             || !same_part

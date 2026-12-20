@@ -162,7 +162,9 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
             }
         }
         // A copy kept as it is holds the part it was kept against, so no
-        // other copy is taken for a copy of that part.
+        // other copy is taken for a copy of that part. Only that part:
+        // when another copy has it, the kept copy holds none, and takes
+        // no part from a copy that is behind.
         let mut stale: Vec<usize> = vec![];
         for i in rest {
             if rules[i]["source"]["kept"] != sign.as_str() {
@@ -170,9 +172,7 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 continue;
             }
             let kept_as = rules[i]["source"]["keptAs"].as_str().unwrap_or_default();
-            let part = (0..current.len())
-                .find(|&k| claimed[k].is_none() && current[k] == kept_as)
-                .or_else(|| (0..current.len()).find(|&k| claimed[k].is_none()));
+            let part = (0..current.len()).find(|&k| claimed[k].is_none() && current[k] == kept_as);
             if let Some(k) = part {
                 claimed[k] = Some(i);
             }
@@ -186,6 +186,26 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
         };
         let placed = |i: usize, k: usize| stated(i).is_none_or(|n| n == k + 1);
         let paired = |pairs: &[(usize, usize)], i: usize| pairs.iter().any(|&(a, b)| a == i || b == i);
+        // In a rule of several parts the names say where each part stood
+        // when it was copied ("Script (2)"), and 0.6.49 named the copies
+        // it made beside others by where the parts stood then. Once parts
+        // have moved, two copies under one name may be copies of
+        // different parts, so names pair nothing in this rule: when a copy
+        // that is as its part is now holds another part than its name
+        // says, or when a copy made beside another has no copy it could
+        // have been made beside.
+        let moved = (0..current.len()).any(|k| {
+            claimed[k].is_some_and(|u| {
+                !has_gap(&rules[u], "earlier") && stated(u).is_some_and(|n| n != k + 1)
+            })
+        });
+        let alone = current.len() > 1
+            && claimed.iter().flatten().any(|&u| {
+                has_gap(&rules[u], "earlier")
+                    && !paired(&pairs, u)
+                    && !stale.iter().any(|&i| made_beside(&rules[i], &rules[u]))
+            });
+        let by_names = !moved && !alone;
         // A copy that is behind, beside the copy 0.6.49 made of the same
         // part as it is now ("... (updated)"): the two are two copies of
         // that part. Only that copy: the parts of one script share its ID,
@@ -194,7 +214,11 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
         for i in stale {
             let beside = (0..current.len()).find_map(|k| {
                 claimed[k].filter(|&u| {
-                    u != i && !paired(&pairs, u) && made_beside(&rules[i], &rules[u]) && placed(i, k)
+                    by_names
+                        && u != i
+                        && !paired(&pairs, u)
+                        && made_beside(&rules[i], &rules[u])
+                        && placed(i, k)
                 })
             });
             match beside {
@@ -213,7 +237,7 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 let k = open[at];
                 let who = behind.iter().position(|&i| match by_name {
                     false => rules[i]["source"]["keptAs"] == current[k].as_str(),
-                    true => stated(i) == Some(k + 1),
+                    true => by_names && stated(i) == Some(k + 1),
                 });
                 match who {
                     Some(who) => {
@@ -238,7 +262,7 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
         for i in behind {
             let beside = offered
                 .iter()
-                .position(|&(t, k)| made_beside(&rules[i], &rules[t]) && placed(i, k));
+                .position(|&(t, k)| by_names && made_beside(&rules[i], &rules[t]) && placed(i, k));
             match beside {
                 Some(at) => {
                     let (first, _) = offered.remove(at);
@@ -304,7 +328,10 @@ pub fn made_beside(a: &Value, b: &Value) -> bool {
 }
 /// What a listing writes with a copy and a version leaves out: how the copy
 /// stood with its server rule when the rules were last listed.
-const TOLD: [&str; 4] = ["drift", "server", "to", "twin"];
+const TOLD: [&str; 5] = ["drift", "server", "to", "twin", "paired"];
+/// How copies are paired as two copies of one part, as a listing writes it
+/// beside `twin`: Keep this copy trusts no pairing made another way.
+pub const PAIRING: u64 = 2;
 /// `rule` as a version keeps it: without its ID, its versions and what the
 /// last listing said of it.
 fn snapshot(rule: &Value) -> Value {
@@ -450,6 +477,10 @@ pub fn set_flag(rule: &mut Value, flag: Option<&Flag>) -> bool {
                     None => source.remove(key),
                 };
             }
+            match f.twin {
+                Some(_) => source.insert("paired".into(), json!(PAIRING)),
+                None => source.remove("paired"),
+            };
         }
         None => {
             for key in TOLD {

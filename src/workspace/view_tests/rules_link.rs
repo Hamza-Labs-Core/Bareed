@@ -1081,3 +1081,63 @@ fn keeping_the_copy_made_beside_one_block_leaves_another_blocks_only_copy() {
     assert_eq!(kept["name"], "Script (1)");
     assert!(kept["source"].get("drift").is_none());
 }
+
+#[test]
+fn a_copy_is_not_kept_at_the_cost_of_a_block_put_before_its_own() {
+    use crate::server_rules::linked::listed as parts;
+    use crate::server_rules::to_local::tests::sieve;
+    let _lang = english();
+    let v = rules_layout_view();
+    let head = "require [\"fileinto\", \"imap4flags\"];\n";
+    let block = |word: &str, flag: &str| {
+        format!("if header :contains \"subject\" \"{word}\" {{\n    addflag \"\\\\{flag}\";\n}}\n")
+    };
+    // The script was [a, b]. A block is put on top and a rewritten.
+    let was = parts(&[sieve(&format!("{head}{}{}", block("a", "Flagged"), block("b", "Seen")))]);
+    let top = "if header :contains \"subject\" \"c\" {\n    fileinto \"Work\";\n}\n";
+    let script = sieve(&format!(
+        "{head}{top}{}{}",
+        block("aa", "Flagged"),
+        block("b", "Seen")
+    ));
+    let now = parts(std::slice::from_ref(&script));
+    assert_eq!((was[0].1.len(), now[0].1.len()), (2, 3));
+    assert_eq!(now[0].1[2], was[0].1[1], "b is as it was, one place down");
+    let server = was[0].0.clone();
+    // 0.6.49 copied c and the new a beside the copies it had, under the
+    // places they stand in now.
+    let p = copy_of(&v, "F (1)", &server, &was[0].1[0], false);
+    let _q = copy_of(&v, "F (2)", &server, &was[0].1[1], false);
+    let u = copy_of(&v, "F (1) (updated)", &server, &now[0].1[0], true);
+    let _v = copy_of(&v, "F (2) (updated)", &server, &now[0].1[1], true);
+    let mut result = json!({"rules": [script]});
+    crate::jobs::link_server_rules(&v.store, "a", &mut result, None).unwrap();
+    // a's copy is not the other copy of c's, though both are "F (1)".
+    let told = by_id(&v, &p).unwrap();
+    assert!(told["source"].get("twin").is_none(), "{}", told["source"]);
+    assert_eq!(
+        crate::store::rule_drift_label(&told),
+        Some("Server rule part removed")
+    );
+    assert!(by_id(&v, &u).unwrap()["source"].get("drift").is_none());
+    let keep = || {
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-link", "action": "keep-copy", "id": p, "twin": u}),
+        )
+        .map_err(|e| e.to_string())
+    };
+    assert!(keep().is_err());
+    // As 0.6.50 paired them, by name alone: still c's only copy stays.
+    let mut wrong = told.clone();
+    wrong["source"]["drift"] = json!("duplicate");
+    wrong["source"]["twin"] = json!(u);
+    v.store.save_item("a", "Rules", wrong).unwrap();
+    assert_eq!(
+        keep().unwrap_err(),
+        "The other copy is no longer the one shown. Check the rules and choose again."
+    );
+    assert!(by_id(&v, &u).is_some());
+    assert_eq!(v.store.rules("a").unwrap().len(), 7);
+}
