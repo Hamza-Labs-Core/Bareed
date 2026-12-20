@@ -112,12 +112,23 @@ pub(crate) fn follow_selection(still_shown: impl FnOnce(&Source) -> bool) {
     }
 }
 
-/// Closes every preview and file window. Bareed's window is closing.
+/// Closes every preview and file window, now. Bareed's window is closing,
+/// or Bareed is: no file window is left for the end of the thread to drop.
 pub(crate) fn close_all() {
-    let ids: Vec<u32> = SURFACES.with(|s| s.borrow().iter().map(|s| s.id).collect());
-    for id in ids {
-        close(id);
+    let all = SURFACES.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    for surface in &all {
+        match &surface.window {
+            Some(window) => {
+                let _ = window.hide();
+            }
+            None => {
+                if let Some((ui, _)) = main_window() {
+                    ui.set_file_view(FileView::default());
+                }
+            }
+        }
     }
+    drop(all);
 }
 
 fn start(id: u32, window: Option<FileWindow>, source: Source) {

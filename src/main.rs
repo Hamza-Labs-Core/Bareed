@@ -3565,6 +3565,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         unix::sync_theme(&ui);
     }
     let ran = slint::run_event_loop();
+    viewer_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.

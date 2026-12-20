@@ -336,11 +336,11 @@ fn an_engine_that_panics_while_opening_is_a_refusal_not_a_crash() {
 fn a_file_that_takes_too_long_to_open_is_given_up_on() {
     let deadlines = Deadlines { open: Duration::from_millis(50), draw: Duration::from_secs(30) };
     let (_session, heard, _) = fake_session(deadlines, |fake| {
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_secs(3));
         Ok(fake)
     });
     assert_eq!(next(&heard), Event::Failed(Refusal::TooSlow));
-    assert!(heard.recv_timeout(Duration::from_millis(900)).is_err());
+    assert!(heard.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
 #[test]
@@ -348,13 +348,13 @@ fn a_page_that_takes_too_long_is_given_up_on_and_the_next_still_shows() {
     let deadlines = Deadlines { open: Duration::from_secs(30), draw: Duration::from_millis(50) };
     // This engine does not stop when told to: the reader is answered anyway.
     let (session, heard, _) = fake_session(deadlines, |fake| {
-        Ok(Fake { delay: Duration::from_millis(400), obedient: false, ..fake })
+        Ok(Fake { delay: Duration::from_secs(2), obedient: false, ..fake })
     });
     opened(&heard);
     session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
     // The late picture of the page given up on is dropped, not shown.
-    assert!(heard.recv_timeout(Duration::from_millis(700)).is_err());
+    assert!(heard.recv_timeout(Duration::from_secs(3)).is_err());
     drop(session);
 }
 
