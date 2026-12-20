@@ -1122,40 +1122,50 @@ pub(crate) fn save_all(sources: Vec<Source>) {
     std::thread::spawn(move || {
         let Some(folder) = attachments::block_on(dialog) else { return };
         let folder = folder.path().to_owned();
-        let missed = save_files(&sources, &folder, |source| load(&store, source));
-        let message = save_report(&folder, sources.len(), &missed);
+        let (missed, marked) = save_files(&sources, &folder, |source| load(&store, source));
+        let message = save_report(&folder, sources.len(), &missed, marked);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });
 }
 
 /// Writes every file it can and gives the names of the ones it could not:
 /// one file that fails does not stop the rest, and leaves no part of itself.
+/// Also whether every file written was marked as downloaded.
 fn save_files(
     sources: &[Source],
     folder: &std::path::Path,
     read: impl Fn(&Source) -> Result<(String, Vec<u8>), String>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut missed = Vec::new();
+    let mut marked = true;
     for source in sources {
         let written = read(source)
             .and_then(|(name, bytes)| attachments::write_new(folder, &name, &bytes).map_err(|e| e.to_string()));
-        if written.is_err() {
-            missed.push(source.name.clone());
+        match written {
+            Ok((_, mark)) => marked &= mark,
+            Err(_) => missed.push(source.name.clone()),
         }
     }
-    missed
+    (missed, marked)
 }
 
-fn save_report(folder: &std::path::Path, all: usize, missed: &[String]) -> String {
+fn save_report(folder: &std::path::Path, all: usize, missed: &[String], marked: bool) -> String {
     let place = crate::bidi::isolate_ltr(&folder.display().to_string());
     let names = missed.iter().map(|name| crate::bidi::isolate_auto(name)).collect::<Vec<_>>().join(", ");
-    if missed.is_empty() {
+    let mut report = if missed.is_empty() {
         i18n::tr1("Saved the attachments to {}.", &place)
     } else if missed.len() >= all {
         i18n::tr1("Couldn't save the attachments to {}.", &place)
     } else {
         i18n::tr2("Saved the other attachments to {}. Couldn't save: {}", &place, &names)
+    };
+    // Why, for the first file Bareed never saves, and a disk that keeps no mark.
+    let why = missed.iter().find_map(|name| attachments::unsafe_to_save(name));
+    for note in why.into_iter().chain((!marked).then(|| attachments::unmarked_note().to_owned())) {
+        report.push(' ');
+        report.push_str(&note);
     }
+    report
 }
 
 fn with_clipboard<R: Default>(f: impl FnOnce(&mut arboard::Clipboard) -> R) -> R {
