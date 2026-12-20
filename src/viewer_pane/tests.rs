@@ -420,7 +420,7 @@ fn the_attachment_menu_lists_outlooks_items_in_outlooks_order() {
 fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
     let dir = tempfile::tempdir().unwrap();
     let sources = [source("a", "m", "one.txt"), source("a", "m", "gone.pdf"), source("a", "m", "one.txt")];
-    let missed = save_files(&sources, dir.path(), |source| {
+    let (missed, marked) = save_files(&sources, dir.path(), |source| {
         if source.name == "gone.pdf" {
             Err("not on this computer".into())
         } else {
@@ -428,6 +428,7 @@ fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
         }
     });
     assert_eq!(missed, ["gone.pdf"]);
+    assert!(marked);
     let mut written: Vec<String> =
         std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     written.sort();
@@ -437,18 +438,23 @@ fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
 
     // A folder that cannot be written to: every file is named, none is left half done.
     let nowhere = dir.path().join("missing");
-    let missed = save_files(&sources[..2], &nowhere, |source| Ok((source.name.clone(), b"hello".to_vec())));
+    let (missed, _) = save_files(&sources[..2], &nowhere, |source| Ok((source.name.clone(), b"hello".to_vec())));
     assert_eq!(missed, ["one.txt", "gone.pdf"]);
     assert!(!nowhere.exists());
 
     let place = crate::bidi::isolate_ltr(&dir.path().display().to_string());
-    let all = save_report(dir.path(), 3, &[]);
-    let some = save_report(dir.path(), 3, &["gone.pdf".to_owned()]);
-    let none = save_report(dir.path(), 2, &["one.txt".to_owned(), "gone.pdf".to_owned()]);
+    let all = save_report(dir.path(), 3, &[], true);
+    let some = save_report(dir.path(), 3, &["gone.pdf".to_owned()], true);
+    let none = save_report(dir.path(), 2, &["one.txt".to_owned(), "gone.pdf".to_owned()], true);
     assert_eq!(all, i18n::tr1("Saved the attachments to {}.", &place));
     assert!(some.contains(&place) && some.contains(&crate::bidi::isolate_auto("gone.pdf")), "{some}");
     assert!(none.contains(&place) && !none.contains("gone.pdf"), "{none}");
     assert!(all != some && some != none && all != none);
+    // A file that is never saved says why; so does a disk that keeps no mark.
+    let blocked = save_report(dir.path(), 3, &["a.lnk".to_owned()], true);
+    assert!(blocked.ends_with(&attachments::unsafe_to_save("a.lnk").unwrap()), "{blocked}");
+    let unmarked = save_report(dir.path(), 3, &[], false);
+    assert_eq!(unmarked, format!("{all} {}", attachments::unmarked_note()));
 }
 
 #[test]
