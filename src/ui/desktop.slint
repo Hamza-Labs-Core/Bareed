@@ -1119,6 +1119,8 @@ component FilePane inherits Rectangle {
                     property <length> left: max(12px, (self.content-width - root.view.picture-width) / 2);
                     content-width: max(self.visible-width, root.view.picture-width + 24px);
                     content-height: max(self.visible-height, root.view.content-height);
+                    // A pane made anew starts at the top, whatever was shown before.
+                    init => { root.viewport(-self.content-y, self.visible-height); }
                     changed content-y => { root.viewport(-self.content-y, self.visible-height); }
                     changed visible-height => { root.viewport(-self.content-y, self.visible-height); }
                     for leaf in root.leaves: Rectangle {
