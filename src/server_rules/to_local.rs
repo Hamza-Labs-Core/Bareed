@@ -844,7 +844,9 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
                     _ => return None,
                 };
                 for value in &o.lists[1] {
-                    if value.trim().is_empty() {
+                    // Bareed rules look for a value without the spaces around
+                    // it, which would match more mail than the server does.
+                    if value.trim().is_empty() || value.trim().len() != value.len() {
                         return None;
                     }
                     let (op, text) = if !address && field != "subject" {
@@ -875,7 +877,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<Vec<Value>> {
                 return None;
             }
             for value in &o.lists[0] {
-                if value.trim().is_empty() {
+                if value.trim().is_empty() || value.trim().len() != value.len() {
                     return None;
                 }
                 out.push(cond("body", "contains", value));

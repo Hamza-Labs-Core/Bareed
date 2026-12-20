@@ -485,6 +485,17 @@ fn what_sieve_does_on_the_server_is_left_out() {
     ));
     assert_eq!(c.fit, Fit::None);
     assert!(c.rule.is_null());
+    // Spaces around what is looked for count on the server; Bareed rules
+    // would drop them and match more mail.
+    for test in [
+        "header :contains \"Subject\" \" sale \"",
+        "body :contains \"sale \"",
+    ] {
+        let c = one(sieve(&format!(
+            "if {test} {{\n    fileinto \"Work\";\n}}\n"
+        )));
+        assert_eq!(c.fit, Fit::None, "{test}");
+    }
     // A command outside any test runs on all mail.
     let c = one(sieve("require \"fileinto\";\nfileinto \"Work\";\n"));
     assert_eq!(c.fit, Fit::None);
