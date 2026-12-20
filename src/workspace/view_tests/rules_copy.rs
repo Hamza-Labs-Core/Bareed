@@ -518,3 +518,37 @@ fn a_bareed_rule_that_stops_the_others_leaves_no_server_rule_to_turn_off() {
     assert_eq!(v.ui.get_form(), FORM);
     assert_eq!(v.ui.get_form_check_text(), "");
 }
+
+#[test]
+fn a_rule_whose_copy_was_changed_in_bareed_is_told_to_stay_on() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    copied(&mut v, request);
+    // The reader has the copy of one rule do something else.
+    let id = v
+        .store
+        .items("a", "Rules", "", 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.rule_source.contains("\"serverId\":\"r2\""))
+        .expect("the copy says which server rule it came from")
+        .id;
+    let mut copy = v.store.record("a", "Rules", &id).unwrap();
+    copy["id"] = json!(id);
+    copy["actions"] = json!([{"type": "flag"}]);
+    v.store.save_item("a", "Rules", copy).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    let mut request = confirmed(&mut v);
+    // No server is reached: only this rule is asked to be turned off.
+    request["turnOff"] = json!(true);
+    request["turnOffIds"] = json!(["r2"]);
+    let result = copied(&mut v, request);
+    assert_eq!(result["import"]["turnedOff"], 0);
+    assert_eq!(
+        result["import"]["stillOn"],
+        json!([{"label": "Messages from Masjid 'Eesa ibn Maryam",
+            "problem": "Its copy was changed in Bareed, so the server rule stays on."}])
+    );
+}

@@ -1570,3 +1570,65 @@ fn a_copy_that_comes_before_a_stopping_copy_is_not_kept_from_its_mail() {
     assert_eq!(again.whole, [0, 1]);
     assert!(again.shadowed.is_empty());
 }
+
+// What the fifth review found.
+
+#[test]
+fn a_copy_changed_in_bareed_does_not_stand_in_for_its_server_rule() {
+    let _lang = ScopedLang::new(Lang::En);
+    let b = stopping(
+        "g-b",
+        json!({"subjectContains": ["invoice"]}),
+        json!({"delete": true}),
+    );
+    let names = ["B".to_owned()];
+    let mut stored = vec![];
+    assert_eq!(copy_into(&[b.clone()], &names, &mut stored).whole, [0]);
+    let made = stored[0].clone();
+    // Asked again with the copy as it was made: it still stands in.
+    let again = copy_into(&[b.clone()], &names, &mut stored);
+    assert_eq!(again.report["already"], 1);
+    assert_eq!(again.whole, [0]);
+    assert!(again.edited.is_empty());
+    // The reader has it find less mail: B still does the rest on the server.
+    stored[0]["conditions"] =
+        json!([{"field": "subject", "op": "contains", "value": "invoice 2026"}]);
+    let again = copy_into(&[b.clone()], &names, &mut stored);
+    assert_eq!(again.report["already"], 1);
+    assert!(again.whole.is_empty(), "{:?}", again.whole);
+    assert_eq!(again.edited, [0]);
+    assert_eq!(stored.len(), 1);
+    // Or do something else with it.
+    stored[0] = made;
+    stored[0]["actions"] = json!([{"type": "flag"}]);
+    let again = copy_into(&[b], &names, &mut stored);
+    assert!(again.whole.is_empty(), "{:?}", again.whole);
+    assert_eq!(again.edited, [0]);
+}
+
+#[test]
+fn a_copy_made_to_stop_the_others_since_keeps_its_filter_on() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    // One Proton filter, copied as two Bareed rules.
+    let p = proton(
+        "p-two",
+        "require \"fileinto\";\nif header :contains \"subject\" \"alpha\" {\n    fileinto \"Work\";\n}\nif header :contains \"subject\" \"beta\" {\n    fileinto \"Trash\";\n}\n",
+    );
+    let names = ["P".to_owned()];
+    let mut stored = vec![];
+    let first = copy_into(&[p.clone()], &names, &mut stored);
+    assert_eq!(first.report["copied"], 2, "{:?}", first.report);
+    assert_eq!(first.whole, [0]);
+    let copies = plan(&[p.clone()], &names, &[], &cx).remove(0);
+    assert!(!shadowed(&stored, &copies, &[]));
+    // The reader has the first stop the rules after it: mail with both
+    // words never gets to the second, which the filter files on the server.
+    stored[0]["stop"] = json!(true);
+    assert!(shadowed(&stored, &copies, &[]));
+    let again = copy_into(&[p], &names, &mut stored);
+    assert_eq!(again.report["already"], 2);
+    assert!(again.whole.is_empty(), "{:?}", again.whole);
+    assert_eq!(again.edited, [0]);
+}

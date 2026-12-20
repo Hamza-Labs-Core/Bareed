@@ -153,6 +153,16 @@ fn stored<'a>(copy: &Copy, existing: &'a [Value]) -> Option<&'a Value> {
             && e["source"]["fingerprint"] == copy.fingerprint.as_str()
     })
 }
+/// Whether `e`, a stored copy of `c`'s server rule, still matches, stops
+/// and does what the copy was made to: the reader may have changed it
+/// since, and it keeps saying where it came from. A row of the question's
+/// list carries no actions; there only the rest is compared.
+fn unchanged(c: &Copy, e: &Value) -> bool {
+    ["conditions", "exceptions", "mode", "stop"]
+        .iter()
+        .all(|key| e[*key] == c.rule[*key])
+        && e.get("actions").is_none_or(|a| *a == c.rule["actions"])
+}
 /// A stored copy that is on and left nothing out.
 fn on_and_whole(e: &Value) -> bool {
     e["enabled"] == true
@@ -183,7 +193,11 @@ pub fn turn_off_ok(r: &Value, copies: &[Copy], existing: &[Value]) -> bool {
                 && c.exact
                 && match known(c, existing, &current) {
                     Known::New => true,
-                    Known::Same => stored(c, existing).is_some_and(on_and_whole),
+                    // Whether the copy was changed since is the job's to
+                    // say, which reads the rules whole.
+                    Known::Same => stored(c, existing).is_some_and(|e| {
+                        on_and_whole(e) && (e.get("actions").is_none() || unchanged(c, e))
+                    }),
                     Known::Changed => false,
                 }
         })
@@ -319,7 +333,14 @@ impl Stopper {
 /// one of them (a new copy comes after every rule there is). Not the copy,
 /// unchanged, of a rule that does the same on the server (`before`).
 pub fn shadowed(existing: &[Value], copies: &[Copy], before: &[Stopper]) -> bool {
-    let own = copies.first().map_or("", |c| c.server_id.as_str());
+    // A copy of the same rule, as it was made, is no stranger to the others.
+    let own = |e: &Value| {
+        copies.iter().any(|c| {
+            e["source"]["serverId"] == c.server_id.as_str()
+                && e["source"]["fingerprint"] == c.fingerprint.as_str()
+                && unchanged(c, e)
+        })
+    };
     copies.iter().filter(|c| c.fit != Fit::None).any(|c| {
         let at = existing
             .iter()
@@ -329,10 +350,7 @@ pub fn shadowed(existing: &[Value], copies: &[Copy], before: &[Stopper]) -> bool
             })
             .unwrap_or(existing.len());
         existing[..at].iter().any(|e| {
-            e["enabled"] == true
-                && e["stop"] == true
-                && e["source"]["serverId"] != own
-                && !before.iter().any(|s| s.is(e))
+            e["enabled"] == true && e["stop"] == true && !own(e) && !before.iter().any(|s| s.is(e))
         })
     })
 }
@@ -530,6 +548,8 @@ pub struct Outcome {
     /// Those and the rules that stop the others which are left on because
     /// a rule after them is.
     pub fit: Vec<usize>,
+    /// The rules with a copy made before that was changed in Bareed since.
+    pub edited: Vec<usize>,
     /// The rules that were copied whole and are left on all the same: a
     /// Bareed rule before the copy stops the rules after it, so the copy may
     /// not get to run.
@@ -552,6 +572,7 @@ pub fn copy_all(
     let mut outdated: Vec<Value> = vec![];
     let mut whole = vec![];
     let mut behind = vec![];
+    let mut edited = vec![];
     let (planned, before) = plan_all(rules, names, all, cx);
     for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
         let current = fingerprints(&copies);
@@ -567,9 +588,14 @@ pub fn copy_all(
             let state = known(&c, existing, &current);
             if state == Known::Same {
                 already += 1;
-                // A copy turned off, or one that left something out, does
-                // not stand in for the server rule.
-                if !(c.exact && stored(&c, existing).is_some_and(on_and_whole)) {
+                // A copy turned off, one that left something out or one
+                // the reader changed since does not stand in for the
+                // server rule.
+                let kept = stored(&c, existing);
+                if kept.is_some_and(|e| !unchanged(&c, e)) && !edited.contains(&k) {
+                    edited.push(k);
+                }
+                if !(c.exact && kept.is_some_and(|e| on_and_whole(e) && unchanged(&c, e))) {
                     fits = false;
                 }
                 continue;
@@ -629,6 +655,7 @@ pub fn copy_all(
         whole: turn_off_set(rules, all, &whole),
         fit: whole,
         shadowed: behind,
+        edited,
     }
 }
 /// A server rule's ID.

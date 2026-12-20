@@ -5756,3 +5756,6 @@ msgstr "توقف القواعد التي بعدها، وإحدى تلك القو
 
 msgid "Its copy doesn't stand in for it, so the server rule stays on."
 msgstr "نسختها لا تقوم مقامها، لذا بقيت قاعدة الخادم تعمل."
+
+msgid "Its copy was changed in Bareed, so the server rule stays on."
+msgstr "نسختها عُدّلت في بريد، لذا بقيت قاعدة الخادم تعمل."

@@ -3998,7 +3998,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     if !counted || !to_local::is_on(r) || whole.contains(&k) || outcome.shadowed.contains(&k) {
                         continue;
                     }
-                    let problem = if outcome.fit.contains(&k) {
+                    let problem = if outcome.edited.contains(&k) {
+                        crate::i18n::tr("Its copy was changed in Bareed, so the server rule stays on.")
+                    } else if outcome.fit.contains(&k) {
                         crate::i18n::tr("It stops the rules after it, and one of them is still on.")
                     } else {
                         crate::i18n::tr("Its copy doesn't stand in for it, so the server rule stays on.")
