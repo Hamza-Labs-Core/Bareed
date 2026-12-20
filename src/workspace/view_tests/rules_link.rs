@@ -915,9 +915,9 @@ fn an_update_that_finds_the_copy_already_doing_the_same_says_so() {
     listed(&mut v, &rules);
     pick(&mut v, &id);
     // By the time Update copy asks the server, the rule does what the copy
-    // does again, and forwards too, which only the server does.
+    // does again, and forwards as attachment too, which only the server does.
     let mut later = original.clone();
-    later[1]["actions"]["forwardTo"] = json!([{"emailAddress": {"address": "boss@x.test"}}]);
+    later[1]["actions"]["forwardAsAttachmentTo"] = json!([{"emailAddress": {"address": "boss@x.test"}}]);
     let result = update(&mut v, &later).unwrap();
     assert_eq!(
         result["note"],
