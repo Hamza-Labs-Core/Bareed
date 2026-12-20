@@ -1265,6 +1265,7 @@ struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
     correspondents: BTreeSet<Vec<u8>>,
+    correspondent_domains: std::collections::BTreeMap<Vec<u8>, String>,
     queued: Vec<(String, String, Value)>,
     dirty_deletes: BTreeSet<(String, String)>,
 }
@@ -3701,6 +3702,7 @@ impl Store {
         trusted_auth_host: Option<&str>,
         own_domain: &str,
         own_tenant: Option<&crate::pictures::OwnTenant>,
+        own_addresses: &BTreeSet<String>,
     ) -> (bool, bool, crate::avatar::AuthorshipVerdict) {
         let Some(map) = msg.as_object() else {
             return (folder_is_junk, folder_is_own || folder_is_junk, crate::avatar::AuthorshipVerdict::Unknown);
@@ -3710,6 +3712,8 @@ impl Store {
         let mut pi = crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
         pi.own_domain = own_domain.to_owned();
         pi.own_tenant = own_tenant.cloned();
+        pi.own_sender = folder_is_own;
+        pi.own_addresses = own_addresses.iter().cloned().collect();
         if let Some(h) = trusted_auth_host {
             pi.trusted_auth_host = h.to_owned();
         }
@@ -4022,6 +4026,10 @@ impl Store {
     /// Domain-separated HMAC tag for `correspondent` keys.
     fn correspondent_tag(&self, addr: &str) -> String {
         self.keyed_tag(b"correspondent", addr)
+    }
+    /// Domain-separated HMAC tag for `correspondent_dom` domain-skeleton index keys.
+    fn correspondent_domain_tag(&self, skel: &str) -> String {
+        self.keyed_tag(b"correspondent_dom", skel)
     }
     /// Domain-separated HMAC tag for `contact` address index keys.
     fn contact_tag(&self, addr: &str) -> String {
@@ -5698,6 +5706,7 @@ impl Store {
                     meta.trusted_auth_host.as_deref(),
                     &meta.own_domain,
                     meta.own_tenant.as_ref(),
+                    &meta.own_addresses,
                 );
                 if suspicious {
                     brief["suspicious"] = json!(true);
@@ -5752,6 +5761,7 @@ impl Store {
                 meta.trusted_auth_host.as_deref(),
                 &meta.own_domain,
                 meta.own_tenant.as_ref(),
+                &meta.own_addresses,
             );
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
@@ -6062,6 +6072,12 @@ impl Store {
             }
         }
         ctx.correspondents.clear();
+        for (k, domain) in &ctx.correspondent_domains {
+            if tx.get(k)?.is_none() {
+                tx.put(k, self.pack(&json!(domain)))?;
+            }
+        }
+        ctx.correspondent_domains.clear();
         if !ctx.tab_deltas.is_empty() {
             let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> =
                 Default::default();
@@ -6197,6 +6213,10 @@ impl Store {
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
                 "bimiSelectorDkimSignatures",
+                "multipleFrom",
+                "toRecipients",
+                "ccRecipients",
+                "listId",
                 "labels",
                 "gmailLabels",
                 "from",
@@ -6250,6 +6270,7 @@ impl Store {
             meta.trusted_auth_host.as_deref(),
             &meta.own_domain,
             meta.own_tenant.as_ref(),
+            &meta.own_addresses,
         );
         if suspicious {
             brief["suspicious"] = json!(true);
@@ -6288,6 +6309,14 @@ impl Store {
                     if !addr.is_empty() {
                         ctx.correspondents
                             .insert(key(&["correspondent", account, &self.correspondent_tag(&addr)]));
+                        if let Some((_, dom)) = addr.rsplit_once('@') {
+                            if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                                ctx.correspondent_domains.insert(
+                                    key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                                    ascii_reg,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -8581,7 +8610,19 @@ impl Store {
             .collect();
         keys.sort();
         keys.dedup();
-        if keys.is_empty() {
+        let mut dom_entries: std::collections::BTreeMap<Vec<u8>, String> = Default::default();
+        for a in addresses {
+            let norm = a.trim().to_lowercase();
+            if let Some((_, dom)) = norm.rsplit_once('@') {
+                if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                    dom_entries.insert(
+                        key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                        ascii_reg,
+                    );
+                }
+            }
+        }
+        if keys.is_empty() && dom_entries.is_empty() {
             return Ok(());
         }
         self.retrying(|| {
@@ -8593,11 +8634,105 @@ impl Store {
                     added = true;
                 }
             }
+            for (k, domain) in &dom_entries {
+                if tx.get(k)?.is_none() {
+                    tx.put(k, self.pack(&json!(domain)))?;
+                    added = true;
+                }
+            }
             if added {
                 tx.commit()?;
             }
             Ok(())
         })
+    }
+    /// True if `skel` (a look-alike host's registrable-domain skeleton) matches
+    /// a different domain that the user already corresponds with or has in
+    /// contacts (SEC-05).
+    pub fn known_domain_matches_skeleton(&self, account: &str, skel: &str, ascii_domain: &str) -> bool {
+        if skel.is_empty() {
+            return false;
+        }
+        let k = key(&["correspondent_dom", account, &self.correspondent_domain_tag(skel)]);
+        if let Ok(Some(raw)) = self.db.get(&k) {
+            if let Ok(v) = self.unpack(&raw) {
+                if let Some(known) = v.as_str() {
+                    if known != ascii_domain {
+                        return true;
+                    }
+                }
+            }
+        }
+        let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
+            &[crate::calendar::LOCAL]
+        } else {
+            &[account, crate::calendar::LOCAL]
+        };
+        let mut scanned = 0usize;
+        for scope in scopes {
+            for row in self.rows(key(&["record", scope, "people"])) {
+                if scanned >= 2000 {
+                    break;
+                }
+                scanned += 1;
+                let Ok((_, bytes)) = row else { continue };
+                let Ok(v) = self.unpack(&bytes) else { continue };
+                for email in Self::contact_emails(&v) {
+                    if let Some((_, dom)) = email.rsplit_once('@') {
+                        if let Some((c_skel, c_ascii)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                            if c_skel == skel && c_ascii != ascii_domain {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    /// Returns the matching contact display name when `display_name` uses
+    /// look-alike characters to mimic a contact and `sender_address` is unknown
+    /// (SEC-05). Short-circuits with zero DB reads for normal names.
+    pub fn contact_name_lookalike(
+        &self,
+        account: &str,
+        display_name: &str,
+        sender_address: &str,
+    ) -> Option<String> {
+        if !crate::lookalike::has_lookalike_chars(display_name) {
+            return None;
+        }
+        let known = self.is_contact(account, sender_address).unwrap_or(false)
+            || self.is_correspondent(account, sender_address).unwrap_or(false);
+        if known {
+            return None;
+        }
+        let target = crate::lookalike::name_skeleton(display_name);
+        if target.is_empty() {
+            return None;
+        }
+        let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
+            &[crate::calendar::LOCAL]
+        } else {
+            &[account, crate::calendar::LOCAL]
+        };
+        let mut scanned = 0usize;
+        for scope in scopes {
+            for row in self.rows(key(&["record", scope, "people"])) {
+                if scanned >= 2000 {
+                    break;
+                }
+                scanned += 1;
+                let Ok((_, bytes)) = row else { continue };
+                let Ok(v) = self.unpack(&bytes) else { continue };
+                let name = val(&v, "/displayName");
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && crate::lookalike::name_skeleton(trimmed) == target {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
     }
     pub fn items(
         &self,

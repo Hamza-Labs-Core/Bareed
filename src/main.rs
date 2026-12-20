@@ -17,6 +17,7 @@ mod i18n_tests;
 mod install_paths;
 mod jobs;
 mod junk;
+mod lookalike;
 mod pictures;
 mod print;
 mod proton_prompt;

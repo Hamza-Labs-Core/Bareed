@@ -128,7 +128,9 @@ fn inspection_policy(
         pictures::ReceivingProvider::from_account_config(config),
         "",
     );
-    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1;
+    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1
+        || m.from().is_some_and(|from| from.iter().count() > 1);
+    policy.multiple_from = multiple_from;
     // A duplicate From or a list of mailboxes has no single author.
     if let Some(from) = m.from().filter(|_| !multiple_from) {
         let mut addresses = from.iter();
@@ -136,6 +138,39 @@ fn inspection_policy(
             policy.sender = address.address().unwrap_or_default().trim().to_lowercase();
         }
     }
+    policy.recipients_present = true;
+    policy.recipients = m
+        .to()
+        .into_iter()
+        .flat_map(|list| list.iter())
+        .chain(m.cc().into_iter().flat_map(|list| list.iter()))
+        .filter_map(|addr| addr.address())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    policy.has_list_id = m
+        .header_raw("List-Id")
+        .is_some_and(|s| !s.trim().is_empty());
+    let mut own_addresses = Vec::new();
+    let email = val(config, "/email").trim().to_lowercase();
+    if !email.is_empty() {
+        own_addresses.push(email);
+    }
+    for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
+        for item in config[field].as_array().into_iter().flatten() {
+            let raw = item
+                .as_str()
+                .or_else(|| item["Email"].as_str())
+                .or_else(|| item["email"].as_str())
+                .or_else(|| item["address"].as_str());
+            if let Some(a) = raw.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+                if !own_addresses.contains(&a) {
+                    own_addresses.push(a);
+                }
+            }
+        }
+    }
+    policy.own_addresses = own_addresses;
     policy.trusted_auth_host = host.unwrap_or_default().to_owned();
     policy.own_domain = pictures::address_domain(&val(config, "/email")).unwrap_or_default();
     policy.own_tenant = pictures::OwnTenant::from_config(config);

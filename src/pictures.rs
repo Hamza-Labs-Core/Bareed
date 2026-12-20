@@ -1351,9 +1351,11 @@ pub enum BlockReason {
     Junk,
     BlockedSender,
     PictureBlocked,
+    MultipleFrom,
     AuthFailure,
     ForeignTenant,
     DisplayNameImpersonation,
+    Lookalike,
     LinkDomainMismatch,
     ProviderSpamFlag,
     AskBeforeDownloading,
@@ -1369,9 +1371,11 @@ impl BlockReason {
             Self::Junk => "junk",
             Self::BlockedSender => "blocked-sender",
             Self::PictureBlocked => "picture-blocked",
-            Self::AuthFailure
+            Self::MultipleFrom
+            | Self::AuthFailure
             | Self::ForeignTenant
             | Self::DisplayNameImpersonation
+            | Self::Lookalike
             | Self::LinkDomainMismatch
             | Self::ProviderSpamFlag => "suspicious",
             Self::AskBeforeDownloading => "privacy",
@@ -1619,12 +1623,15 @@ pub fn apply_policy_headers<'a>(
     } else {
         Value::Array(scan.bimi_selector_dkim_signatures)
     };
+    if scan.multiple_from {
+        target["multipleFrom"] = Value::Bool(true);
+    }
     target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
 
 /// Record fields that together hold one message's policy evidence. Every place
 /// that copies, caches or clears that evidence walks this list.
-pub const POLICY_EVIDENCE_FIELDS: [&str; 8] = [
+pub const POLICY_EVIDENCE_FIELDS: [&str; 9] = [
     "authHeaders",
     "spamFlag",
     "exchangeScl",
@@ -1633,6 +1640,7 @@ pub const POLICY_EVIDENCE_FIELDS: [&str; 8] = [
     "bimiSelector",
     "bimiSelectorDkimDomains",
     "bimiSelectorDkimSignatures",
+    "multipleFrom",
 ];
 
 /// Values kept from each end of a repeated routing header.
@@ -1899,6 +1907,8 @@ struct PolicyScan {
     bimi_selector: Option<String>,
     bimi_selector_dkim_domains: Vec<String>,
     bimi_selector_dkim_signatures: Vec<Value>,
+    multiple_from: bool,
+    has_list_id: bool,
 }
 
 /// Reads bounded policy evidence from an ordered top-down header sequence.
@@ -1914,10 +1924,19 @@ fn scan_policy_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>
     let mut scan = PolicyScan::default();
     let mut seen_external_received = false;
     let mut trace_open = true;
+    let mut from_count = 0usize;
     for (name, raw_val) in headers {
         let val = raw_val.trim();
         if val.is_empty() {
             continue;
+        }
+        if name.eq_ignore_ascii_case("From") {
+            from_count += 1;
+            if from_count > 1 {
+                scan.multiple_from = true;
+            }
+        } else if name.eq_ignore_ascii_case("List-Id") {
+            scan.has_list_id = true;
         }
         scan.hints.observe(name, val);
         if scan.bimi_selector.is_none() && name.eq_ignore_ascii_case("BIMI-Selector") {
@@ -2098,6 +2117,22 @@ pub struct PolicyInput {
     pub sender_blocked: bool,
     pub picture_blocked: bool,
     pub ask_before_downloading: bool,
+    /// True when the raw message carried more than one `From` header or more
+    /// than one mailbox in `From` (SEC-03).
+    pub multiple_from: bool,
+    /// True when `toRecipients` or `ccRecipients` was present on the record.
+    pub recipients_present: bool,
+    /// Normalized lowercase addresses from `toRecipients` and `ccRecipients`.
+    pub recipients: Vec<String>,
+    /// True when a `List-Id` header is present on the message (mailing list).
+    pub has_list_id: bool,
+    /// Normalized lowercase addresses belonging to this account (primary + aliases).
+    pub own_addresses: Vec<String>,
+    /// Plain-text body content (used for plain-text link look-alike detection).
+    pub plain_body: String,
+    /// Precomputed store-backed look-alike finding (known-domain or contact-name
+    /// look-alike) attached by `reader.rs` (SEC-05).
+    pub lookalike: Option<crate::lookalike::LookalikeFinding>,
 }
 
 #[cfg(test)]
@@ -2202,6 +2237,32 @@ pub fn policy_input_from_map(
         .map(PathHints::from_json)
         .unwrap_or_default();
 
+    let mut multiple_from = fields.get("multipleFrom") == Some(&Value::Bool(true));
+    let mut has_list_id = fields.get("listId") == Some(&Value::Bool(true))
+        || fields
+            .get("listIdValue")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let recipients_present =
+        fields.contains_key("toRecipients") || fields.contains_key("ccRecipients");
+    let mut recipients = Vec::new();
+    for field in ["toRecipients", "ccRecipients"] {
+        if let Some(arr) = fields.get(field).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(addr) = item
+                    .pointer("/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !recipients.contains(&addr) {
+                        recipients.push(addr);
+                    }
+                }
+            }
+        }
+    }
+
     // Ordered `internetMessageHeaders` arrays preserve wire order and honor the
     // external-Received trust boundary. Unordered `fields["headers"]` maps are
     // intentionally ignored because they cannot enforce header ordering or boundaries.
@@ -2220,6 +2281,8 @@ pub fn policy_input_from_map(
         auth_headers.extend(scan.auth_headers.into_iter().take(room));
         spam_flag = spam_flag.or(scan.spam_flag);
         exchange_scl = exchange_scl.or(scan.exchange_scl);
+        multiple_from |= scan.multiple_from;
+        has_list_id |= scan.has_list_id;
         if path_hints.is_empty() {
             path_hints = scan.hints;
         }
@@ -2235,6 +2298,26 @@ pub fn policy_input_from_map(
             }
         }
     }
+
+    let plain_body = fields
+        .get("body")
+        .and_then(|b| b.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let lookalike = fields.get("lookalikeNote").and_then(|n| {
+        let kind = match n.get("kind").and_then(Value::as_str)? {
+            "sender" => "sender",
+            "link" => "link",
+            "name" => "name",
+            _ => return None,
+        };
+        let target = n.get("target").and_then(Value::as_str)?.trim();
+        (!target.is_empty()).then(|| crate::lookalike::LookalikeFinding {
+            kind,
+            target: target.to_owned(),
+        })
+    });
 
     PolicyInput {
         account: account.to_owned(),
@@ -2263,6 +2346,13 @@ pub fn policy_input_from_map(
         sender_blocked: false,
         picture_blocked: false,
         ask_before_downloading: false,
+        multiple_from,
+        recipients_present,
+        recipients,
+        has_list_id,
+        own_addresses: Vec::new(),
+        plain_body,
+        lookalike,
     }
 }
 
@@ -2883,6 +2973,11 @@ pub enum Authorship {
     /// (relaxed alignment on [`org_identity`]), with no DMARC failure
     /// reported beside it. Carries that domain.
     Signed(String),
+    /// A signed message (aligned DKIM + no DMARC failure) where none of the
+    /// account's addresses appears in To or Cc and no `List-Id` header is
+    /// present (possible DKIM replay, SEC-11). Verified mark is hidden, mail
+    /// and pictures remain unchanged.
+    NotAddressedToYou { domain: String },
     /// The delivery path passed (`spf=pass`, `dmarc=pass` or another domain's
     /// signature) without an aligned signature. `relay` names another domain
     /// that SPF or DKIM verified, and is empty when there is none.
@@ -3124,8 +3219,37 @@ fn foreign_tenant(input: &PolicyInput, from_domain: &str) -> Option<(String, boo
     Some((org.cloned().unwrap_or_default(), relayed))
 }
 
+fn address_matches_own(recipient: &str, own_addresses: &[String]) -> bool {
+    let rec = recipient.trim().to_lowercase();
+    if rec.is_empty() {
+        return false;
+    }
+    let rec_base = rec.split_once('@').map(|(local, dom)| {
+        let bare_local = local.split_once('+').map(|(l, _)| l).unwrap_or(local);
+        (bare_local, dom)
+    });
+    own_addresses.iter().any(|own| {
+        let own_norm = own.trim().to_lowercase();
+        if own_norm.is_empty() {
+            return false;
+        }
+        if rec == own_norm {
+            return true;
+        }
+        if let (Some((rl, rd)), Some((ol, od))) = (rec_base, own_norm.split_once('@')) {
+            let bare_own = ol.split_once('+').map(|(l, _)| l).unwrap_or(ol);
+            rl == bare_own && rd == od
+        } else {
+            false
+        }
+    })
+}
+
 /// Computes the [`Authorship`] verdict for a message.
 pub fn authorship(input: &PolicyInput) -> Authorship {
+    if input.multiple_from {
+        return Authorship::Unknown;
+    }
     let trusted_host =
         (!input.trusted_auth_host.is_empty()).then_some(input.trusted_auth_host.as_str());
     match evaluate_auth_with_host(&input.auth_headers, input.provider, trusted_host) {
@@ -3189,6 +3313,19 @@ pub fn authorship(input: &PolicyInput) -> Authorship {
         }
     }
     if signed && !dmarc_failed {
+        if !input.own_sender
+            && !input.has_list_id
+            && input.recipients_present
+            && !input.own_addresses.is_empty()
+            && !input
+                .recipients
+                .iter()
+                .any(|r| address_matches_own(r, &input.own_addresses))
+        {
+            return Authorship::NotAddressedToYou {
+                domain: from_domain,
+            };
+        }
         return Authorship::Signed(from_domain);
     }
     // A signature the receiving server's DMARC check did not accept (strict
@@ -3307,8 +3444,8 @@ fn valid_domain_labels(domain: &str) -> bool {
 }
 
 /// True if the From display name embeds an email address that differs from the
-/// actual From address (a common phishing impersonation pattern).
-pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bool {
+/// actual From address.
+fn display_name_embeds_other_address(display_name: &str, sender_address: &str) -> bool {
     let clean_name = strip_format_chars(display_name);
     let clean_actual = strip_format_chars(sender_address);
     let actual = clean_actual.trim().to_lowercase();
@@ -3345,6 +3482,14 @@ pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bo
         }
     }
     false
+}
+
+/// True if the From display name embeds an email address that differs from the
+/// actual From address or uses a well-known brand name on an unrelated domain
+/// (SEC-22).
+pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bool {
+    display_name_embeds_other_address(display_name, sender_address)
+        || crate::lookalike::brand_impersonated(display_name, sender_address, None).is_some()
 }
 
 /// Computes the registrable domain (eTLD+1) after UTS #46 IDNA normalization,
@@ -3677,6 +3822,11 @@ pub(crate) enum WarningDetail {
     /// An unrelated organization relayed the message; `org` is empty when the
     /// headers do not name it.
     Tenant { org: String, domain: String },
+    /// The display name uses a well-known brand name that does not match the
+    /// sender's domain (SEC-22).
+    Brand(String),
+    /// A sender domain, contact display name, or link uses look-alike letters (SEC-05).
+    Lookalike { kind: &'static str, target: String },
 }
 
 /// The picture decision for one message with everything the banner shows.
@@ -4342,11 +4492,42 @@ fn is_hard_junk_input(input: &PolicyInput) -> bool {
 /// written, which lays the page out unless the reader handed its layout
 /// over. The picture banner asks so. A list asks for every row of it, and
 /// reads a link as written only.
+fn detect_lookalike(input: &PolicyInput) -> Option<crate::lookalike::LookalikeFinding> {
+    if let Some(ref pre) = input.lookalike {
+        return Some(pre.clone());
+    }
+    if let Some((_, dom)) = input.sender.rsplit_once('@') {
+        if let Some(hit) = crate::lookalike::lookalike_host(dom, |_, _| false) {
+            return Some(crate::lookalike::LookalikeFinding {
+                kind: "sender",
+                target: hit.display,
+            });
+        }
+    }
+    let link_html = if !input.picture_html.is_empty() {
+        input.picture_html.as_str()
+    } else {
+        input.html.as_str()
+    };
+    if let Some(hit) =
+        crate::lookalike::first_lookalike_link(link_html, &input.plain_body, |_, _| false)
+    {
+        return Some(crate::lookalike::LookalikeFinding {
+            kind: "link",
+            target: hit.display,
+        });
+    }
+    None
+}
+
 fn suspicion_reason(
     input: &PolicyInput,
     authorship: &Authorship,
     laid: bool,
 ) -> Option<(BlockReason, Option<WarningDetail>)> {
+    if input.multiple_from {
+        return Some((BlockReason::MultipleFrom, None));
+    }
     if *authorship == Authorship::Failed {
         return Some((BlockReason::AuthFailure, None));
     }
@@ -4354,8 +4535,25 @@ fn suspicion_reason(
     if let Some(tenant) = tenant_warning(input, authorship) {
         return Some((BlockReason::ForeignTenant, Some(tenant)));
     }
-    if display_name_impersonates(&input.from_name, &input.sender) {
+    if display_name_embeds_other_address(&input.from_name, &input.sender) {
         return Some((BlockReason::DisplayNameImpersonation, None));
+    }
+    if let Some(brand) =
+        crate::lookalike::brand_impersonated(&input.from_name, &input.sender, authorship.signed_domain())
+    {
+        return Some((
+            BlockReason::DisplayNameImpersonation,
+            Some(WarningDetail::Brand(brand.to_owned())),
+        ));
+    }
+    if let Some(finding) = detect_lookalike(input) {
+        return Some((
+            BlockReason::Lookalike,
+            Some(WarningDetail::Lookalike {
+                kind: finding.kind,
+                target: finding.target,
+            }),
+        ));
     }
     // A brand may route its own links through a tracker, but only a message the
     // brand's domain signed earns that exception. A path-only pass or missing
@@ -4492,6 +4690,9 @@ pub(crate) fn early_block(
     policy.sender_blocked = senders.is_blocked(sender);
     policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
     policy.ask_before_downloading = store.ask_before_pictures().ok()?;
+    if policy.own_addresses.is_empty() {
+        policy.own_addresses = store.own_addresses(account).unwrap_or_default();
+    }
     let allowed = store.pictures_allowed(account, sender, false).ok()?;
     let verdict = judge_pictures(&policy, |account, address| {
         allowed
@@ -4576,8 +4777,26 @@ pub(crate) fn set_picture_reason(
     ui.set_picture_block_reason(reason.map(BlockReason::ui_code).unwrap_or_default().into());
     let mut warning = crate::PictureWarning::default();
     let kind = match (reason, detail) {
+        (Some(BlockReason::MultipleFrom), _) => "multiple-from",
         (Some(BlockReason::AuthFailure), _) => "auth",
+        (Some(BlockReason::DisplayNameImpersonation), Some(WarningDetail::Brand(brand))) => {
+            warning.shown = crate::bidi::safe_identity(&brand).into();
+            "brand-name"
+        }
         (Some(BlockReason::DisplayNameImpersonation), _) => "display-name",
+        (Some(BlockReason::Lookalike), Some(WarningDetail::Lookalike { kind, target })) => {
+            warning.shown = if kind == "name" {
+                crate::bidi::safe_identity(&target).into()
+            } else {
+                crate::bidi::safe_address(&target).into()
+            };
+            match kind {
+                "sender" => "lookalike-sender",
+                "link" => "lookalike-link",
+                "name" => "lookalike-name",
+                _ => "lookalike-sender",
+            }
+        }
         (Some(BlockReason::ProviderSpamFlag), _) => "spam",
         // A sender whose pictures the reader blocked can still be warned of.
         (Some(BlockReason::LinkDomainMismatch | BlockReason::PictureBlocked), Some(WarningDetail::Link(link))) => {
@@ -4611,6 +4830,7 @@ pub(crate) fn set_picture_reason(
 pub(crate) fn set_authorship_note(ui: &Desktop, authorship: &Authorship, sender: &str) {
     let mut note = crate::AuthorshipNote::default();
     let (kind, named) = match authorship {
+        Authorship::NotAddressedToYou { .. } => ("not-addressed", ""),
         Authorship::PathOnly { relay } if !relay.is_empty() => ("relay", relay.as_str()),
         // A relayed message carries the warning instead.
         Authorship::ForeignTenant { relayed: true, .. } => ("", ""),
@@ -5476,6 +5696,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
         refreshed.picture_html = picture_html.clone();
         refreshed.own_domain = store.account_domain(&account).ok().flatten().unwrap_or_default();
         refreshed.own_tenant = store.account_tenant(&account).ok().flatten();
+        refreshed.own_addresses = store.own_addresses(&account).unwrap_or_default();
         let mut reconciled = serde_json::Map::new();
         for field in POLICY_EVIDENCE_FIELDS {
             if let Some(v) = map.get(field) {
@@ -5830,6 +6051,9 @@ impl Worker {
                             && store
                                 .is_own_address(&job.account, &policy.sender)
                                 .unwrap_or(false);
+                        if policy.own_addresses.is_empty() {
+                            policy.own_addresses = store.own_addresses(&job.account).unwrap_or_default();
+                        }
                         let own =
                             policy.own_sender && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
                         let auth = if junk {
@@ -5941,6 +6165,9 @@ impl Worker {
                             && store
                                 .is_own_address(&job.account, &policy.sender)
                                 .unwrap_or(false);
+                        if policy.own_addresses.is_empty() {
+                            policy.own_addresses = store.own_addresses(&job.account).unwrap_or_default();
+                        }
 
                         let hard_junk = is_junk_folder(
                             &policy.folder,
@@ -12136,5 +12363,429 @@ mod authorship_published {
         assert!(!h.hybrid && !h.sfp_1501 && !h.helo_mismatch, "{h:?}");
         assert!(matches!(authorship(&p), Authorship::PathOnly { .. }), "{:?}", authorship(&p));
         assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+    }
+
+    /// SEC-03: Raw mail with two `From` headers (or one `From` with multiple
+    /// mailboxes) sets `multipleFrom`, is never `Signed`, blocks pictures with
+    /// `BlockReason::MultipleFrom`, and sets the banner flag. Single `From`
+    /// control still gets `Signed`.
+    #[test]
+    fn sec03_multiple_from_headers_blocks_pictures_and_hides_verified() {
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00+00:00").unwrap();
+        let raw_dup = concat!(
+            "Authentication-Results: mx.test; dkim=pass header.d=evil.test; dmarc=pass header.from=evil.test\r\n",
+            "From: a@evil.test\r\n",
+            "From: ceo@victim.test\r\n",
+            "To: me@example.test\r\n",
+            "Subject: Urgent\r\n\r\n",
+            "Wire money"
+        );
+        let rec = crate::provider::mime::read(raw_dup.as_bytes(), when);
+        assert_eq!(rec["multipleFrom"], Value::Bool(true));
+
+        let mut pi = policy_input_from_record("acct", &rec, "inbox", "");
+        pi.trusted_auth_host = "mx.test".into();
+        pi.own_addresses = vec!["me@example.test".into()];
+        let verdict = judge_pictures(&pi, |_, _| true);
+        assert!(!matches!(verdict.authorship, Authorship::Signed(_)));
+        assert_eq!(verdict.decision, Decision::Block(BlockReason::MultipleFrom));
+
+        // Multiple mailboxes in a single From header also sets multipleFrom.
+        let raw_list = concat!(
+            "Authentication-Results: mx.test; dkim=pass header.d=evil.test\r\n",
+            "From: a@evil.test, ceo@victim.test\r\n",
+            "To: me@example.test\r\n\r\n",
+            "Hi"
+        );
+        let rec_list = crate::provider::mime::read(raw_list.as_bytes(), when);
+        assert_eq!(rec_list["multipleFrom"], Value::Bool(true));
+        let mut pi_list = policy_input_from_record("acct", &rec_list, "inbox", "");
+        pi_list.trusted_auth_host = "mx.test".into();
+        assert!(!matches!(authorship(&pi_list), Authorship::Signed(_)));
+        assert_eq!(
+            decide_pictures(&pi_list, |_, _| true),
+            Decision::Block(BlockReason::MultipleFrom)
+        );
+
+        // Control: single From still gets Signed and Allow.
+        let raw_single = concat!(
+            "Authentication-Results: mx.test; dkim=pass header.d=evil.test; dmarc=pass header.from=evil.test\r\n",
+            "From: a@evil.test\r\n",
+            "To: me@example.test\r\n\r\n",
+            "Hi"
+        );
+        let rec_single = crate::provider::mime::read(raw_single.as_bytes(), when);
+        assert!(rec_single.get("multipleFrom").is_none());
+        let mut pi_single = policy_input_from_record("acct", &rec_single, "inbox", "");
+        pi_single.trusted_auth_host = "mx.test".into();
+        pi_single.own_addresses = vec!["me@example.test".into()];
+        assert_eq!(authorship(&pi_single), Authorship::Signed("evil.test".into()));
+        assert_eq!(decide_pictures(&pi_single, |_, _| false), Decision::Allow);
+    }
+
+    /// SEC-11: Replayed signed mail where none of the account's addresses is in
+    /// To or Cc and no `List-Id` is present drops `Signed` (verified mark),
+    /// keeps mail readable and pictures allowed, and sets the neutral
+    /// "Not addressed to you" note. Adding the account to To or adding List-Id
+    /// restores `Signed`.
+    #[test]
+    fn sec11_replayed_signed_mail_hides_verified_mark_and_notes_not_addressed() {
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00+00:00").unwrap();
+        let raw_replay = concat!(
+            "Authentication-Results: mx.test; dkim=pass header.d=accounts.google.com; dmarc=pass header.from=accounts.google.com\r\n",
+            "From: Google <no-reply@accounts.google.com>\r\n",
+            "To: someone-else@evil.test\r\n",
+            "Subject: Security alert\r\n\r\n",
+            "Alert"
+        );
+        let rec_replay = crate::provider::mime::read(raw_replay.as_bytes(), when);
+        let mut pi_replay = policy_input_from_record("acct", &rec_replay, "inbox", "");
+        pi_replay.trusted_auth_host = "mx.test".into();
+        pi_replay.own_addresses = vec!["me@example.test".into()];
+        let verdict = judge_pictures(&pi_replay, |_, _| false);
+        assert_eq!(verdict.decision, Decision::Allow, "pictures stay unchanged");
+        assert!(verdict.authorship.signed_domain().is_none(), "verified must be false");
+        assert!(matches!(
+            verdict.authorship,
+            Authorship::NotAddressedToYou { .. }
+        ));
+        // BIMI eligibility must also drop verified logo for NotAddressedToYou.
+        assert!(crate::bimi::evaluate_eligibility(&crate::bimi::EligibilityInput {
+            policy: &pi_replay,
+            show_sender_logos: true,
+            bimi_selector: None,
+            bimi_selector_dkim_domains: &[],
+            bimi_selector_dkim_signatures: &[],
+        })
+        .is_none());
+
+        // Same headers with To: me@example.test -> Signed (verified is true).
+        let raw_direct = raw_replay.replace("someone-else@evil.test", "me@example.test");
+        let rec_direct = crate::provider::mime::read(raw_direct.as_bytes(), when);
+        let mut pi_direct = policy_input_from_record("acct", &rec_direct, "inbox", "");
+        pi_direct.trusted_auth_host = "mx.test".into();
+        pi_direct.own_addresses = vec!["me@example.test".into()];
+        assert_eq!(
+            authorship(&pi_direct).signed_domain(),
+            Some("google.com")
+        );
+
+        // Same headers with List-Id set -> Signed (mailing list, verified is true).
+        let raw_list = format!("List-Id: <alerts.lists.example.test>\r\n{raw_replay}");
+        let rec_list = crate::provider::mime::read(raw_list.as_bytes(), when);
+        let mut pi_list = policy_input_from_record("acct", &rec_list, "inbox", "");
+        pi_list.trusted_auth_host = "mx.test".into();
+        pi_list.own_addresses = vec!["me@example.test".into()];
+        assert_eq!(
+            authorship(&pi_list).signed_domain(),
+            Some("google.com")
+        );
+    }
+
+    /// SEC-22: Brand names used as a display name on an unrelated domain are
+    /// flagged; authentic signed brand mail and real Arabic names are allowed.
+    #[test]
+    fn sec22_brand_display_name_impersonation_and_controls() {
+        assert!(display_name_impersonates("PayPal Support", "x@evil.test"));
+        assert!(!display_name_impersonates("PayPal", "service@paypal.com"));
+        assert!(!display_name_impersonates("أحمد علي", "ahmed@company.sa"));
+
+        let mut p_spoof = input(
+            ReceivingProvider::Generic,
+            "x@evil.test",
+            &[],
+            PathHints::default(),
+        );
+        p_spoof.from_name = "PayPal Support".into();
+        let (dec, detail) = decide_pictures_with_link(&p_spoof, |_, _| false);
+        assert_eq!(dec, Decision::Block(BlockReason::DisplayNameImpersonation));
+        assert_eq!(detail, Some(WarningDetail::Brand("PayPal".into())));
+
+        let mut p_real = input(
+            ReceivingProvider::Generic,
+            "service@paypal.com",
+            &[auth("mx.test; dkim=pass header.d=paypal.com; dmarc=pass header.from=paypal.com")],
+            PathHints::default(),
+        );
+        p_real.trusted_auth_host = "mx.test".into();
+        p_real.from_name = "PayPal".into();
+        assert_eq!(decide_pictures(&p_real, |_, _| false), Decision::Allow);
+    }
+
+    /// SEC-05: Look-alike sender, link, and contact display-name checks via
+    /// Store + reader::read, including Arabic and non-Latin negative controls,
+    /// without blocking pictures or mail.
+    #[test]
+    fn sec05_lookalike_store_and_reader_integration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(tmp.path()).unwrap();
+        let folders = vec![json!({"id":"Inbox","name":"Inbox","role":"inbox"})];
+        store
+            .save_config(
+                "a",
+                &json!({"id":"a","email":"me@example.test","provider":"imap","folders":folders}),
+            )
+            .unwrap();
+        store
+            .store_item(
+                "a",
+                "people",
+                json!({
+                    "displayName": "Alice Smith",
+                    "emailAddresses": [{"address": "alice@aco.com"}]
+                }),
+                false,
+            )
+            .unwrap();
+        store
+            .note_correspondents("a", &["bob@aco.com".into()])
+            .unwrap();
+
+        // 1. Mixed-script sender domain (Cyrillic а in paypal.com) -> sender lookalike note.
+        store
+            .ingest(
+                "a",
+                "m-sender",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "Notice",
+                    "from": {"emailAddress": {"name": "Billing", "address": "support@p\u{0430}ypal.com"}},
+                    "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+                    "body": {"contentType": "text", "content": "Hello"},
+                    "html": ""
+                }),
+                &[],
+            )
+            .unwrap();
+        let mut job = None;
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m-sender".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 1,
+                thread: String::new(),
+            },
+            1,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let rec = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected detail"),
+        };
+        assert_eq!(rec["lookalikeNote"]["kind"], "sender");
+        assert!(rec["lookalikeNote"]["target"]
+            .as_str()
+            .unwrap()
+            .contains("xn--"));
+        let pi_sender = policy_input_from_record("a", &rec, "inbox", "");
+        assert_eq!(
+            decide_pictures(&pi_sender, |_, _| true),
+            Decision::Block(BlockReason::Lookalike),
+            "look-alike sender must hold pictures"
+        );
+
+        // 2. Look-alike link where text == href -> link lookalike note.
+        store
+            .ingest(
+                "a",
+                "m-link",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "Link",
+                    "from": {"emailAddress": {"name": "News", "address": "news@example.com"}},
+                    "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+                    "body": {"contentType": "text", "content": "Check"},
+                    "html": "<a href=\"https://p\u{0430}ypal.com\">https://p\u{0430}ypal.com</a>"
+                }),
+                &[],
+            )
+            .unwrap();
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m-link".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 2,
+                thread: String::new(),
+            },
+            2,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let rec = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected detail"),
+        };
+        assert_eq!(rec["lookalikeNote"]["kind"], "link");
+        let pi_link = policy_input_from_record(
+            "a",
+            &rec,
+            "inbox",
+            "<a href=\"https://p\u{0430}ypal.com\">https://p\u{0430}ypal.com</a>",
+        );
+        assert_eq!(
+            decide_pictures(&pi_link, |_, _| true),
+            Decision::Block(BlockReason::Lookalike),
+            "look-alike link must hold pictures even when text equals href"
+        );
+
+        // 3. Look-alike display name mimicking contact from unknown address -> name note.
+        store
+            .ingest(
+                "a",
+                "m-name-unknown",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "Hi",
+                    "from": {"emailAddress": {"name": "\u{0410}lice Smith", "address": "stranger@other.test"}},
+                    "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+                    "body": {"contentType": "text", "content": "Hi"},
+                    "html": ""
+                }),
+                &[],
+            )
+            .unwrap();
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m-name-unknown".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 3,
+                thread: String::new(),
+            },
+            3,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let rec = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected detail"),
+        };
+        assert_eq!(rec["lookalikeNote"]["kind"], "name");
+        assert_eq!(rec["lookalikeNote"]["target"], "Alice Smith");
+        let pi_name = policy_input_from_record("a", &rec, "inbox", "");
+        assert_eq!(
+            decide_pictures(&pi_name, |_, _| false),
+            Decision::Block(BlockReason::Lookalike),
+            "look-alike contact display name from unknown sender must hold pictures"
+        );
+
+        // 4. Same look-alike display name from the known contact address -> NO warning.
+        store
+            .ingest(
+                "a",
+                "m-name-known",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "Hi",
+                    "from": {"emailAddress": {"name": "\u{0410}lice Smith", "address": "alice@aco.com"}},
+                    "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+                    "body": {"contentType": "text", "content": "Hi"},
+                    "html": ""
+                }),
+                &[],
+            )
+            .unwrap();
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m-name-known".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 4,
+                thread: String::new(),
+            },
+            4,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let rec = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected detail"),
+        };
+        assert!(rec.get("lookalikeNote").is_none());
+
+        // 5. Real Arabic sender name, Arabic IDN domain, and Arabic link -> NO false warning.
+        store
+            .ingest(
+                "a",
+                "m-arabic",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "تأكيد الطلب",
+                    "from": {"emailAddress": {"name": "أحمد محمد", "address": "info@موقع.السعودية"}},
+                    "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+                    "body": {"contentType": "text", "content": "مرحبا"},
+                    "html": "<a href=\"https://موقع.السعودية/orders\">https://موقع.السعودية/orders</a>"
+                }),
+                &[],
+            )
+            .unwrap();
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m-arabic".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 5,
+                thread: String::new(),
+            },
+            5,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let rec = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected detail"),
+        };
+        assert!(
+            rec.get("lookalikeNote").is_none(),
+            "real Arabic sender/domain/link must not trigger lookalikeNote: {:?}",
+            rec.get("lookalikeNote")
+        );
+        let pi_arabic = policy_input_from_record(
+            "a",
+            &rec,
+            "inbox",
+            "<a href=\"https://موقع.السعودية/orders\">https://موقع.السعودية/orders</a>",
+        );
+        assert_eq!(
+            decide_pictures(&pi_arabic, |_, _| false),
+            Decision::Allow,
+            "real Arabic sender/domain/link must NOT hold pictures"
+        );
+        // Real single-script Latin IDN (bücher.de) also must NOT hold pictures.
+        let p_german = input(
+            ReceivingProvider::Generic,
+            "info@bücher.de",
+            &[],
+            PathHints::default(),
+        );
+        assert_eq!(decide_pictures(&p_german, |_, _| false), Decision::Allow);
     }
 }

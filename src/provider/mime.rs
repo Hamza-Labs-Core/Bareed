@@ -302,7 +302,12 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     }
     record["ruleHeaders"]=Value::Array(rule_headers);
     record["ruleHeadersDecoded"]=json!(true);
+    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1
+        || m.from().is_some_and(|list| list.iter().count() > 1);
     crate::pictures::apply_policy_headers(&mut record, header_pairs);
+    if multiple_from {
+        record["multipleFrom"] = json!(true);
+    }
     record
 }
 

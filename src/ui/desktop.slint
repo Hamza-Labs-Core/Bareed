@@ -401,6 +401,7 @@ component AuthPill inherits Rectangle {
 
 export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
+export struct LookalikeNote { kind: string, target: string }
 
 component Avatar inherits Rectangle {
     in property <length> size: 36px;
@@ -1518,8 +1519,13 @@ export component Desktop inherits Window {
     in property <string> picture-block-reason;
     in property <PictureWarning> picture-warning;
     out property <string> suspicious-picture-message:
-        root.picture-warning.kind == "auth" ? @tr("Pictures blocked. The sender failed authentication.")
+        root.picture-warning.kind == "multiple-from" ? @tr("Pictures blocked. This message names more than one sender.")
+        : root.picture-warning.kind == "auth" ? @tr("Pictures blocked. The sender failed authentication.")
+        : root.picture-warning.kind == "brand-name" ? @tr("Pictures blocked. The display name uses {}, which doesn't match the sender's address.", root.picture-warning.shown)
         : root.picture-warning.kind == "display-name" ? @tr("Pictures blocked. The display name shows a different email address.")
+        : root.picture-warning.kind == "lookalike-sender" ? @tr("Pictures blocked. The sender address uses look-alike letters: {}.", root.picture-warning.shown)
+        : root.picture-warning.kind == "lookalike-link" ? @tr("Pictures blocked. A link in this message uses look-alike letters: {}.", root.picture-warning.shown)
+        : root.picture-warning.kind == "lookalike-name" ? @tr("Pictures blocked. The sender name uses look-alike letters similar to {}.", root.picture-warning.shown)
         : root.picture-warning.kind == "link" ? @tr("Pictures blocked. A link shows {} but opens {}.", root.picture-warning.shown, root.picture-warning.target)
         : root.picture-warning.kind == "unchecked" ? @tr("Pictures blocked. This message is too long for all its links to be checked.")
         : root.picture-warning.kind == "spam" ? @tr("Pictures blocked. Your email provider marked this message as spam.")
@@ -1534,9 +1540,17 @@ export component Desktop inherits Window {
             : @tr("Pictures from this sender are blocked.");
     in property <AuthorshipNote> authorship-note;
     out property <string> authorship-message:
-        root.authorship-note.kind == "relay" ? @tr("This message came through {}'s mail servers, but we couldn't confirm {} sent it.", root.authorship-note.relay, root.authorship-note.domain)
+        root.authorship-note.kind == "not-addressed" ? @tr("Not addressed to you. Your address isn't in To or Cc.")
+        : root.authorship-note.kind == "relay" ? @tr("This message came through {}'s mail servers, but we couldn't confirm {} sent it.", root.authorship-note.relay, root.authorship-note.domain)
         : root.authorship-note.kind == "path" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}.", root.authorship-note.domain)
         : root.authorship-note.kind == "tenant" ? @tr("We checked how this message arrived, but couldn't confirm it came from {}. It arrived through the Microsoft 365 organization {}.", root.authorship-note.domain, root.authorship-note.relay)
+        : "";
+    in property <bool> multiple-from-banner;
+    in property <LookalikeNote> lookalike-note;
+    out property <string> lookalike-message:
+        root.lookalike-note.kind == "sender" ? @tr("The sender address uses look-alike letters: {}.", root.lookalike-note.target)
+        : root.lookalike-note.kind == "link" ? @tr("A link in this message uses look-alike letters: {}.", root.lookalike-note.target)
+        : root.lookalike-note.kind == "name" ? @tr("The sender name uses look-alike letters similar to {}.", root.lookalike-note.target)
         : "";
     in property <bool> junk-message;
     in property <bool> ask-before-pictures;
@@ -4163,6 +4177,22 @@ export component Desktop inherits Window {
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
                                 action1 => { root.cmd("Download pictures"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.multiple-from-banner
+                                && !(root.blocked-pictures && root.picture-warning.kind == "multiple-from"): InfoBar {
+                                emphasized: true;
+                                wrap: true;
+                                message: @tr("This message names more than one sender.");
+                                rtl: root.rtl;
+                            }
+                            if root.focus-open && !root.junk-message && root.lookalike-message != ""
+                                && !(root.blocked-pictures && (root.picture-warning.kind == "lookalike-sender"
+                                    || root.picture-warning.kind == "lookalike-link"
+                                    || root.picture-warning.kind == "lookalike-name")): InfoBar {
+                                emphasized: true;
+                                wrap: true;
+                                message: root.lookalike-message;
+                                rtl: root.rtl;
                             }
                             if root.focus-open && !root.junk-message && root.authorship-message != ""
                                 && !(root.blocked-pictures && root.picture-block-reason == "suspicious"): InfoBar {

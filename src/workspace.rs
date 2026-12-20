@@ -1182,6 +1182,7 @@ impl Workspace {
             );
             pi.own_domain = self.current().own_domain.clone();
             pi.own_tenant = self.current().own_tenant.clone();
+            pi.own_addresses = self.current_own_addresses();
             pi.trusted_auth_host = self.current().trusted_auth_host.clone();
             return avatar::AuthorshipVerdict::from_authorship(&crate::pictures::authorship(&pi));
         }
@@ -1464,8 +1465,24 @@ impl Workspace {
         );
         pi.own_domain = self.current().own_domain.clone();
         pi.own_tenant = self.current().own_tenant.clone();
+        pi.own_addresses = self.current_own_addresses();
         pi.trusted_auth_host = self.current().trusted_auth_host.clone();
         crate::pictures::classify_message_policy(&pi).0
+    }
+    fn current_own_addresses(&self) -> Vec<String> {
+        let acct = self.current();
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let norm = raw.trim().to_lowercase();
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        };
+        push(&acct.email);
+        for al in acct.aliases.iter().chain(acct.provider_aliases.iter()) {
+            push(al);
+        }
+        out
     }
     /// Localized accessible label for the reading-pane / People detail avatar.
     /// Keeps sending-domain verification distinct from personal identity and announces it
@@ -5404,6 +5421,8 @@ impl Workspace {
         ui.set_picture_block_reason("".into());
         ui.set_picture_warning(Default::default());
         ui.set_authorship_note(Default::default());
+        ui.set_multiple_from_banner(false);
+        ui.set_lookalike_note(Default::default());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -5637,6 +5656,8 @@ impl Workspace {
                 ui.set_picture_block_reason("".into());
                 ui.set_picture_warning(Default::default());
                 ui.set_authorship_note(Default::default());
+                ui.set_multiple_from_banner(false);
+                ui.set_lookalike_note(Default::default());
                 ui.set_junk_message(false);
             }
             self.bidi_blocks.clear();
@@ -5688,7 +5709,7 @@ impl Workspace {
                 sender = if !name.is_empty() {
                     crate::bidi::safe_identity(&name)
                 } else {
-                    crate::bidi::safe_address(&val(&v, "/from/emailAddress/address"))
+                    crate::bidi::safe_address(&crate::lookalike::format_sender_address(&val(&v, "/from/emailAddress/address")))
                 };
                 self.show_thread_inner(&row.conversation, &v, ui, false);
             }
@@ -5719,7 +5740,7 @@ impl Workspace {
                 match self.kind() {
                     "Mail" => {
                         let addr = val(&v, "/from/emailAddress/address");
-                        let addr_shown = crate::bidi::safe_address(&addr);
+                        let addr_shown = crate::bidi::safe_address(&crate::lookalike::format_sender_address(&addr));
                         info = format!(
                             "{}   ·   {}",
                             addr_shown,
@@ -5764,6 +5785,30 @@ impl Workspace {
                             self.receiving_provider(),
                         );
                         ui.set_junk_message(is_junk);
+                        ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
+                        let mut lookalike_note = crate::LookalikeNote::default();
+                        if !is_junk {
+                            let kind_code = val(&v, "/lookalikeNote/kind");
+                            let target = val(&v, "/lookalikeNote/target");
+                            if !kind_code.is_empty() && !target.is_empty() {
+                                lookalike_note.kind = kind_code.into();
+                                lookalike_note.target = if lookalike_note.kind == "name" {
+                                    crate::bidi::safe_identity(&target).into()
+                                } else {
+                                    crate::bidi::safe_address(&target).into()
+                                };
+                            }
+                        }
+                        ui.set_lookalike_note(lookalike_note);
+                        if !is_junk && v["notAddressedToYou"] == true {
+                            crate::pictures::set_authorship_note(
+                                ui,
+                                &crate::pictures::Authorship::NotAddressedToYou {
+                                    domain: String::new(),
+                                },
+                                &addr,
+                            );
+                        }
                         if is_junk {
                             ui.set_picture_block_reason("junk".into());
                         } else if ui.get_picture_block_reason() == "junk" {
