@@ -10952,6 +10952,56 @@ impl Store {
         self.save_item(account, "RuleVersions", json!({"id": id, "versions": versions}))?;
         Ok(())
     }
+    /// Changes Bareed rule `id` and the versions kept beside it in one step:
+    /// `change` is handed the rule as it is stored at that moment, with its
+    /// versions as `history`, and answers whether what it made of it is to
+    /// be stored. Nothing saved in between is lost: the rule is held from
+    /// the read to the write. Answers the rule as stored, or None when there
+    /// is no such rule or `change` left it alone.
+    pub fn change_rule(
+        &self,
+        account: &str,
+        id: &str,
+        mut change: impl FnMut(&mut Value) -> Result<bool>,
+    ) -> Result<Option<Value>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "Rules", id);
+            let vk = Self::record_key(account, "RuleVersions", id);
+            let Some(raw) = tx.get_for_update(&k, true)? else {
+                return Ok(None);
+            };
+            let mut rule = self.unpack(&raw)?;
+            let kept = match tx.get_for_update(&vk, true)? {
+                Some(raw) => self.unpack(&raw)?["versions"].take(),
+                None => Value::Null,
+            };
+            rule["id"] = json!(id);
+            if let Some(o) = rule.as_object_mut() {
+                o.remove("history");
+                if kept.as_array().is_some_and(|kept| !kept.is_empty()) {
+                    o.insert("history".into(), kept);
+                }
+            }
+            if !change(&mut rule)? {
+                return Ok(None);
+            }
+            rule["id"] = json!(id);
+            let stored = rule.clone();
+            let versions = rule
+                .as_object_mut()
+                .and_then(|o| o.remove("history"))
+                .filter(|kept| kept.as_array().is_some_and(|kept| !kept.is_empty()));
+            tx.put(k, self.pack(&rule))?;
+            match versions {
+                Some(kept) => tx.put(vk, self.pack(&json!({"id": id, "versions": kept})))?,
+                None => tx.delete(vk)?,
+            }
+            self.commit(tx)?;
+            self.changed("Rules");
+            Ok(Some(stored))
+        })
+    }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
             .map(|r| self.unpack(&r?.1))

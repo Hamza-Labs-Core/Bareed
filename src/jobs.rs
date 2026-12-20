@@ -806,9 +806,7 @@ fn fresh_server_rules(s: &Store, config: &Value, _req: &Value) -> Result<Value> 
 /// There is no server in tests: it lists the rules the request holds.
 #[cfg(test)]
 fn fresh_server_rules(s: &Store, _config: &Value, req: &Value) -> Result<Value> {
-    if let Some(meanwhile) = WHILE_LISTING.with(|c| c.borrow_mut().take()) {
-        meanwhile(s);
-    }
+    meanwhile(s);
     let rules = req["all"]
         .as_array()
         .filter(|all| !all.is_empty())
@@ -823,6 +821,13 @@ thread_local! {
     /// once: a test's stand-in for the reader working in the meantime.
     pub(crate) static WHILE_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> =
         const { std::cell::RefCell::new(None) };
+}
+/// Runs what a test set to happen in the meantime, once.
+#[cfg(test)]
+fn meanwhile(s: &Store) {
+    if let Some(meanwhile) = WHILE_LISTING.with(|c| c.borrow_mut().take()) {
+        meanwhile(s);
+    }
 }
 /// Bareed rule `id` with the versions kept beside it.
 fn rule_with_versions(s: &Store, account: &str, id: &str) -> Result<Value> {
@@ -896,6 +901,8 @@ pub(crate) fn link_server_rules(
     };
     let ours = |r: &Value| linked::linked(r) && r["source"]["account"] == account;
     let rules = s.rules(account)?;
+    #[cfg(test)]
+    meanwhile(s);
     if rules.iter().any(ours) {
         let flags = linked::flags(account, &rules, &linked::listed(server));
         // The rules as copying maps them now, for the copies that changed.
@@ -940,17 +947,14 @@ pub(crate) fn link_server_rules(
             }
             // The rule may have been changed since the rules were read:
             // only what the listing says of it is written, on the rule as
-            // it is now, if it is still the copy that was looked at.
-            let Some(mut now) = s.record_if_present(account, "Rules", &id)? else {
-                continue;
-            };
-            if now["source"]["serverId"] == r["source"]["serverId"]
-                && now["source"]["fingerprint"] == r["source"]["fingerprint"]
-            {
-                now["id"] = json!(id);
-                tell(&mut now);
-                s.save_item(account, "Rules", now)?;
-            }
+            // it is stored now, if it is still the copy that was looked
+            // at. The rule is held from that read to the write, so a change
+            // saved meanwhile is neither lost nor written over.
+            s.change_rule(account, &id, |now| {
+                Ok(now["source"]["serverId"] == r["source"]["serverId"]
+                    && now["source"]["fingerprint"] == r["source"]["fingerprint"]
+                    && tell(now))
+            })?;
         }
     }
     result["copies"] = linked_copies(s, account)?;
@@ -4220,17 +4224,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // this, and is turned off when the rule no longer copies in full.
         "update-rule-copy" => {
             use crate::server_rules::{linked, to_local};
-            if !linked::linked(&s.record(account, "Rules", &id)?) {
+            let before = s.record(account, "Rules", &id)?;
+            if !linked::linked(&before) {
                 return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
             }
             let config = s.config(account)?;
             let folders = to_local::folders(&config);
-            let cx = to_local::Context {
-                account,
-                imap: config["provider"] == "imap",
-                folders: &folders,
-                labels: &req["labels"],
-            };
             let mut fresh = fresh_server_rules(s, &config, &req)?;
             let Some(now_rules) = fresh["rules"].as_array().cloned() else {
                 let detail = val(&fresh, "/detail");
@@ -4239,12 +4238,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     said => said.to_owned().into(),
                 });
             };
+            // Gmail's labels as the server just listed them, as every
+            // listing maps them.
+            let labels = fresh["capabilities"]["labels"].clone();
+            let cx = to_local::Context {
+                account,
+                imap: config["provider"] == "imap",
+                folders: &folders,
+                labels: &labels,
+            };
             // Every copy is told how it stands with the rules just listed,
             // whatever becomes of this one.
             let _ = link_server_rules(s, account, &mut fresh, None);
             // The copy as it is now, not as it was before the server was
             // asked: the reader may have changed it or turned it off since.
-            let rule = rule_with_versions(s, account, &id)?;
+            let rule = s.record(account, "Rules", &id)?;
             if !linked::linked(&rule) {
                 return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
             }
@@ -4256,8 +4264,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let server_rule = now_rules
                 .iter()
                 .find(|r| to_local::rule_id(r) == linked::server_id(&rule));
+            // The listing itself brought the copy up to date: the rule
+            // changed only in what the copy leaves out.
+            let followed = linked::server_id(&rule) == linked::server_id(&before)
+                && rule["source"]["fingerprint"] != before["source"]["fingerprint"];
             let note = match (server_rule, to) {
                 (None, _) => return Err(crate::i18n::tr("The server rule is no longer on the server.").into()),
+                (Some(_), None) if followed => crate::i18n::tr("The copy already does what the server rule does now. It was brought up to date."),
                 (Some(_), None) => return Err(crate::i18n::tr("This copy is already as the server rule is now.").into()),
                 (Some(r), Some(to)) => {
                     let names = vec![val(&req, "/name")];
@@ -4269,9 +4282,25 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     let Some(c) = copy else {
                         return Err(crate::i18n::tr("The server rule can't be copied to Bareed rules as it is now.").into());
                     };
-                    let mut new = linked::updated(&rule, &c);
-                    linked::record(&rule, &mut new, "server", now.timestamp());
-                    save_rule_with_versions(s, account, new)?;
+                    // The update is made of the copy as it is stored at
+                    // the moment it is written, and its version with it, in
+                    // one step: a change saved meanwhile is in it, and a
+                    // copy that is no longer the one looked at is left.
+                    let at = now.timestamp();
+                    let done = s.change_rule(account, &id, |stored| {
+                        if linked::server_id(stored) != linked::server_id(&rule)
+                            || stored["source"]["fingerprint"] != rule["source"]["fingerprint"]
+                        {
+                            return Ok(false);
+                        }
+                        let mut new = linked::updated(stored, &c);
+                        linked::record(stored, &mut new, "server", at);
+                        *stored = new;
+                        Ok(true)
+                    })?;
+                    if done.is_none() {
+                        return Err(crate::i18n::tr("The copy changed while the server was asked. Check it and try again.").into());
+                    }
                     if c.fit == to_local::Fit::Partial {
                         crate::i18n::tr("Updated the copy. It leaves part of the server rule out, so it was turned off. Check it before you turn it on.")
                     } else {
@@ -4308,13 +4337,34 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     if rule["source"]["drift"] != "duplicate" || twin.is_empty() || twin == id {
                         return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
                     }
-                    if let Some(other) = s.record_if_present(account, "Rules", &twin)? {
-                        if linked::server_id(&other) == linked::server_id(&rule)
-                            && other["source"]["account"] == rule["source"]["account"]
-                        {
-                            remove_rule(s, account, &twin)?;
-                        }
+                    // The copy that goes is the one the reader was shown.
+                    if val(&req, "/twin") != twin {
+                        return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
                     }
+                    // Nothing is said to be kept when there was nothing
+                    // left to choose from: the flag stays until the rules
+                    // are listed again.
+                    let Some(other) = s.record_if_present(account, "Rules", &twin)? else {
+                        return Err(crate::i18n::tr("The other copy is already gone; the rules are being checked again.").into());
+                    };
+                    // Still a copy of the same part: of the same rule, and
+                    // with the same fingerprint unless it is the copy
+                    // 0.6.49 made beside this one, or this one beside it.
+                    let beside = |r: &Value| {
+                        r["source"]["gaps"]
+                            .as_array()
+                            .is_some_and(|gaps| gaps.iter().any(|g| g["t"] == "earlier"))
+                    };
+                    let same_part = other["source"]["fingerprint"] == rule["source"]["fingerprint"]
+                        || beside(&other)
+                        || beside(&rule);
+                    if linked::server_id(&other) != linked::server_id(&rule)
+                        || other["source"]["account"] != rule["source"]["account"]
+                        || !same_part
+                    {
+                        return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
+                    }
+                    remove_rule(s, account, &twin)?;
                     linked::keep_copy(&mut rule);
                     save_rule_with_versions(s, account, rule)?;
                     crate::i18n::tr("Kept this copy and deleted its duplicate.")

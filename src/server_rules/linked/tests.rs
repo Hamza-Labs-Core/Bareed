@@ -408,6 +408,41 @@ fn both_blocks_copied_again_by_an_earlier_bareed_are_paired_one_to_one() {
             ("id004", Some("id002")),
         ]
     );
+    // The server rule changes once more. Both copies of each block are
+    // behind now: they are still two copies of it, not one copy and one
+    // whose rule is gone.
+    let later = script.replace("bill", "receipt").replace("chief@x.test", "head@x.test");
+    let again = listed(&[sieve(&later)]);
+    assert!(again[0].1.iter().all(|print| !now[0].1.contains(print)));
+    let found = flags("a", &stored, &again);
+    assert!(found.iter().all(|f| f.drift == Drift::Duplicate), "{found:?}");
+    let twins: Vec<(&str, Option<&str>)> = found
+        .iter()
+        .map(|f| (f.id.as_str(), f.twin.as_deref()))
+        .collect();
+    assert_eq!(
+        twins,
+        [
+            ("id001", Some("id003")),
+            ("id002", Some("id004")),
+            ("id003", Some("id001")),
+            ("id004", Some("id002")),
+        ]
+    );
+    // The copy made beside the earlier one is kept: it is a rule like any
+    // other again, without the name 0.6.49 gave it.
+    let mut kept = stored[2].clone();
+    kept["name"] = json!("Script (1) (updated)");
+    set_flag(&mut kept, Some(&found[2]));
+    keep_copy(&mut kept);
+    assert_eq!(kept["name"], "Script (1)");
+    assert!(kept["source"].get("gaps").is_none());
+    assert!(kept["source"].get("twin").is_none());
+    // A copy that was not made beside another keeps its name whatever it is.
+    let mut plain = stored[0].clone();
+    plain["name"] = json!("Bills (updated)");
+    keep_copy(&mut plain);
+    assert_eq!(plain["name"], "Bills (updated)");
     // Three copies of one part: each names one other, and the first names
     // only the first copy too many.
     let (rules, _, mut thrice) = copied();

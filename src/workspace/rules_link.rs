@@ -20,6 +20,8 @@ pub(crate) const VERSIONS: &str = "Versions";
 pub(crate) const OPEN_COPY: &str = "Open copy";
 /// Delete, as a linked copy's toolbar names it.
 pub(crate) const DELETE_COPY: &str = "Delete copy";
+/// What Keep this copy answers when the other copy was deleted meanwhile.
+pub(crate) const GONE: &str = "The other copy is already gone; the rules are being checked again.";
 /// The form that asks before the other copy is deleted, and its button.
 pub(crate) const KEEP_FORM: &str = "Keep this copy?";
 pub(crate) const DELETE_OTHER: &str = "Delete other copy";
@@ -345,7 +347,7 @@ impl Workspace {
     }
     /// The confirmed Keep this copy: the other copy is deleted.
     pub(super) fn submit_keep_copy(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
-        let Some(id) = self.server.keep_copy.clone() else {
+        let Some((id, twin)) = self.server.keep_copy.clone() else {
             self.close_form(ui);
             return Ok(None);
         };
@@ -354,7 +356,8 @@ impl Workspace {
         }
         self.server.keep_copy = None;
         self.close_form(ui);
-        Ok(Some(json!({"op": "rule-link", "action": "keep-copy", "id": id})))
+        // The copy the reader was shown is the only one that may go.
+        Ok(Some(json!({"op": "rule-link", "action": "keep-copy", "id": id, "twin": twin})))
     }
     /// The commands of a linked copy and of a rule's versions, and Open
     /// copy on a server rule. None for any other command.
@@ -420,7 +423,7 @@ impl Workspace {
                     .to_owned(),
                 };
                 ui.set_form_message(asked.into());
-                self.server.keep_copy = Some(id);
+                self.server.keep_copy = Some((id, twin));
                 Ok(None)
             }
             _ => {
@@ -432,7 +435,6 @@ impl Workspace {
                     "op": "update-rule-copy",
                     "id": id,
                     "name": name,
-                    "labels": self.copy_labels(&account),
                 })))
             }
         })
@@ -448,6 +450,11 @@ impl Workspace {
         let mut v = match result {
             Ok(v) => v,
             Err(e) => {
+                // The copy it was to be kept instead of is gone: the rules
+                // are read again, so this one is told how it stands now.
+                if e == crate::i18n::tr(GONE) {
+                    self.queue_rule_load(account, true);
+                }
                 let _ = self.refresh(ui);
                 ui.set_status(e.into());
                 return;

@@ -690,6 +690,7 @@ fn keeping_one_copy_of_a_script_block_deletes_only_the_copy_it_was_paired_with()
     assert_eq!(v.store.rules("a").unwrap().len(), 6);
     assert!(by_id(&v, &gone).is_none());
     assert!(by_id(&v, &new[0]).unwrap()["source"].get("drift").is_none());
+    assert_eq!(by_id(&v, &new[0]).unwrap()["name"], "A", "it is the one copy now");
     let other = twin(&v, &new[1]);
     assert!(by_id(&v, &other).is_some() && by_id(&v, &new[1]).is_some());
     // Listed again, the other block still has its two copies to choose from.
@@ -806,4 +807,112 @@ fn deleting_a_rule_takes_its_versions_with_it_and_a_server_rule_forgets_its_copy
     assert!(!has(&v, OPEN_COPY), "{:?}", v.tools());
     crate::jobs::execute(&v.store, "a", json!({"op": "remove-rule", "id": id})).unwrap();
     assert!(v.store.rule_versions("a", &id).unwrap().is_empty());
+}
+
+#[test]
+fn keeping_a_copy_deletes_only_the_copy_that_was_shown_and_only_if_it_is_still_there() {
+    let _lang = english();
+    let v = copied_view();
+    // Three copies of SpeedCubeShop's rule.
+    let first = stored(&v, SHOP);
+    let mut ids = vec![val(&first, "/id")];
+    for name in ["Second copy", "Third copy"] {
+        let mut again = first.clone();
+        again.as_object_mut().unwrap().remove("id");
+        again["name"] = json!(name);
+        ids.push(v.store.save_item("a", "Rules", again).unwrap());
+    }
+    let mut result = json!({"rules": server_rules(&v)});
+    crate::jobs::link_server_rules(&v.store, "a", &mut result, None).unwrap();
+    let twin = |id: &str| val(&by_id(&v, id).unwrap(), "/source/twin");
+    // Two of them name the same one: the copy each would delete.
+    let named: Vec<String> = ids.iter().map(|id| twin(id)).collect();
+    let shared = ids
+        .iter()
+        .find(|id| named.iter().filter(|n| n == id).count() == 2)
+        .expect("two copies name one")
+        .clone();
+    let extra: Vec<String> = ids.iter().filter(|id| **id != shared).cloned().collect();
+    let keep = |id: &str, twin: &str| {
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-link", "action": "keep-copy", "id": id, "twin": twin}),
+        )
+        .map_err(|e| e.to_string())
+    };
+    // Asked to delete another rule than the one this copy is paired with:
+    // nothing goes.
+    assert_eq!(
+        keep(&extra[1], &extra[0]).unwrap_err(),
+        "The other copy is no longer the one shown. Check the rules and choose again."
+    );
+    assert_eq!(v.store.rules("a").unwrap().len(), 15);
+    // One is kept: the copy it named goes.
+    keep(&extra[0], &shared).unwrap();
+    assert_eq!(v.store.rules("a").unwrap().len(), 14);
+    assert!(by_id(&v, &shared).is_none());
+    // The other named the same copy, which is gone: nothing is deleted,
+    // and it is not said to be the one copy left.
+    let before = by_id(&v, &extra[1]).unwrap();
+    assert_eq!(keep(&extra[1], &shared).unwrap_err(), super::super::rules_link::GONE);
+    assert_eq!(v.store.rules("a").unwrap().len(), 14);
+    assert_eq!(by_id(&v, &extra[1]).unwrap(), before);
+    assert_eq!(before["source"]["drift"], "duplicate");
+}
+
+#[test]
+fn a_copy_changed_while_the_rules_are_listed_keeps_the_change_and_is_still_told() {
+    let _lang = english();
+    let mut v = copied_view();
+    let id = val(&stored(&v, SHOP), "/id");
+    let mut rules = server_rules(&v);
+    rules[1]["actions"] = json!({"moveToFolder": "Family"});
+    // While the listing is looked at, the reader renames the copy and
+    // turns it off.
+    let picked = id.clone();
+    crate::jobs::WHILE_LISTING.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |s: &crate::store::Store| {
+            let mut rule = s.record("a", "Rules", &picked).unwrap();
+            rule["id"] = json!(picked);
+            rule["enabled"] = json!(false);
+            rule["name"] = json!("Cubes");
+            s.save_item("a", "Rules", rule).unwrap();
+        }));
+    });
+    listed(&mut v, &rules);
+    assert!(crate::jobs::WHILE_LISTING.with(|c| c.borrow().is_none()));
+    let now = by_id(&v, &id).unwrap();
+    assert_eq!(now["name"], "Cubes", "the change made meanwhile stays");
+    assert_eq!(now["enabled"], false);
+    assert_eq!(now["source"]["drift"], "changed");
+    assert!(now.get("history").is_none(), "being told is not a version");
+}
+
+#[test]
+fn an_update_that_finds_the_copy_already_doing_the_same_says_so() {
+    let _lang = english();
+    let mut v = copied_view();
+    let before = stored(&v, SHOP);
+    let id = val(&before, "/id");
+    let original = server_rules(&v);
+    let mut rules = original.clone();
+    rules[1]["actions"] = json!({"moveToFolder": "Family"});
+    listed(&mut v, &rules);
+    pick(&mut v, &id);
+    // By the time Update copy asks the server, the rule does what the copy
+    // does again, and forwards too, which only the server does.
+    let mut later = original.clone();
+    later[1]["actions"]["forwardTo"] = json!([{"emailAddress": {"address": "boss@x.test"}}]);
+    let result = update(&mut v, &later).unwrap();
+    assert_eq!(
+        result["note"],
+        "The copy already does what the server rule does now. It was brought up to date."
+    );
+    let now = by_id(&v, &id).unwrap();
+    assert!(now["source"].get("drift").is_none(), "{}", now["source"]);
+    assert_ne!(now["source"]["fingerprint"], before["source"]["fingerprint"]);
+    assert_eq!(now["actions"], before["actions"]);
+    assert_eq!(now["enabled"], before["enabled"]);
+    assert!(now.get("history").is_none(), "nothing it does changed");
 }

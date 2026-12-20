@@ -179,10 +179,13 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
         }
         let mut free = (0..current.len()).filter(|&k| claimed[k].is_none());
         let mut left: Vec<usize> = vec![];
+        // The copies told of a part to be brought up to date to.
+        let mut took: Vec<usize> = vec![];
         for i in stale {
             match free.next() {
                 Some(k) => {
-                    found[i] = flag(i, Drift::Changed, Some(current[k].clone()), &sign, None)
+                    found[i] = flag(i, Drift::Changed, Some(current[k].clone()), &sign, None);
+                    took.push(i);
                 }
                 None => left.push(i),
             }
@@ -200,8 +203,23 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
             .collect();
         let mut updated = updated.into_iter();
         for i in left {
-            match updated.next() {
-                Some(u) => pairs.push((i, u)),
+            if let Some(u) = updated.next() {
+                pairs.push((i, u));
+                continue;
+            }
+            // The rule changed once more since 0.6.49 copied it again: the
+            // copy made before and the one made beside it are both behind
+            // now, and one of them was offered the part. They are still two
+            // copies of it, not one copy and a rule that is gone.
+            let beside = took
+                .iter()
+                .position(|&t| has_gap(&rules[i], "earlier") || has_gap(&rules[t], "earlier"));
+            match beside {
+                Some(at) => {
+                    let first = took.remove(at);
+                    found[first] = None;
+                    pairs.push((first, i));
+                }
                 None => found[i] = flag(i, Drift::Deleted, None, &sign, None),
             }
         }
@@ -427,8 +445,22 @@ pub fn follow(rule: &mut Value, copy: &Copy) -> bool {
     rule["source"] != before
 }
 /// The one of two copies kept: it no longer says an earlier copy is still
-/// there.
+/// there, in what it leaves out or in the name 0.6.49 gave it
+/// ("... (updated)").
 pub fn keep_copy(rule: &mut Value) {
+    if has_gap(rule, "earlier") {
+        let name = rule["name"].as_str().unwrap_or_default();
+        let marks = [crate::i18n::tr1("{} (updated)", &""), " (updated)".to_owned()];
+        let plain = marks
+            .iter()
+            .find_map(|mark| name.strip_suffix(mark.as_str()))
+            .map(str::trim_end)
+            .filter(|plain| !plain.is_empty())
+            .map(str::to_owned);
+        if let Some(plain) = plain {
+            rule["name"] = json!(plain);
+        }
+    }
     let Some(source) = rule.get_mut("source").and_then(Value::as_object_mut) else {
         return;
     };

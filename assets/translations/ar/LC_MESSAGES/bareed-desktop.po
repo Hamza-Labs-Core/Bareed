@@ -5945,3 +5945,15 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
+
+msgid "The other copy is already gone; the rules are being checked again."
+msgstr "النسخة الأخرى لم تعد موجودة؛ يُعاد فحص القواعد الآن."
+
+msgid "The other copy is no longer the one shown. Check the rules and choose again."
+msgstr "النسخة الأخرى لم تعد هي المعروضة. راجع القواعد واختر من جديد."
+
+msgid "The copy already does what the server rule does now. It was brought up to date."
+msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخادم الآن. جرى تحديثها."
+
+msgid "The copy changed while the server was asked. Check it and try again."
+msgstr "تغيّرت النسخة أثناء سؤال الخادم. راجعها وحاول مرة أخرى."
