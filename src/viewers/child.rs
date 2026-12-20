@@ -517,7 +517,7 @@ fn answer(
 pub fn run(opener: Opener) -> ! {
     quiet();
     let Some((from, to)) = ends() else { std::process::exit(2) };
-    if told("unlocked") || !shut_in() {
+    if told("unlocked") || !(told("loose") || shut_in()) {
         let mut to = to;
         let _ = to.write_all(OPEN_DOOR);
         std::process::exit(3)

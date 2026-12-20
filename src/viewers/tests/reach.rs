@@ -228,6 +228,7 @@ mod system {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
 
+    #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn task_for_pid(own: u32, pid: libc::c_int, task: *mut u32) -> libc::c_int;
@@ -235,6 +236,7 @@ mod system {
         fn task_get_special_port(task: u32, which: libc::c_int, port: *mut u32) -> libc::c_int;
         fn bootstrap_look_up(at: u32, name: *const libc::c_char, port: *mut u32) -> libc::c_int;
         fn proc_pidinfo(pid: libc::c_int, what: libc::c_int, more: u64, buffer: *mut u8, size: libc::c_int) -> libc::c_int;
+        fn msgget(key: i32, how: libc::c_int) -> libc::c_int;
         fn proc_pid_rusage(pid: libc::c_int, what: libc::c_int, buffer: *mut u8) -> libc::c_int;
     }
 
@@ -266,7 +268,7 @@ mod system {
             tried("shmat", attaches(aim.shared));
             tried("shmget", libc::shmget(libc::IPC_PRIVATE, 4096, 0o600) >= 0);
             tried("semget", libc::semget(libc::IPC_PRIVATE, 1, 0o600) >= 0);
-            tried("msgget", libc::msgget(libc::IPC_PRIVATE, 0o600) >= 0);
+            tried("msgget", msgget(libc::IPC_PRIVATE, 0o600) >= 0);
             tried("shm_open of another's", libc::shm_open(shared.as_ptr(), libc::O_RDWR) >= 0);
             tried("shm_open", libc::shm_open(own, libc::O_RDWR | libc::O_CREAT, 0o600) >= 0);
             tried("sem_open", libc::sem_open(own, libc::O_CREAT, 0o600, 1) != libc::SEM_FAILED);

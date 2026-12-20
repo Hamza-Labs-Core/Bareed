@@ -1492,6 +1492,34 @@ fn reaches_nothing(mode: &'static str) {
     ends(&gone);
 }
 
+/// The tries work where nothing stops them, so that none working in an
+/// engine process means it was stopped.
+#[test]
+fn what_an_engine_process_tries_works_where_nothing_stops_it() {
+    let bait = reach::Bait::new();
+    let (_holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
+    let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
+    // On Windows the walls are put up by the process that starts the engine
+    // process, so the tries are made from here.
+    #[cfg(windows)]
+    let (worked, expected) = (
+        reach::everything(&aim),
+        ["read its memory", "its memory was read", "its memory was written", "a thread of it was opened", "memory another program shares"],
+    );
+    #[cfg(unix)]
+    let (_loose, heard, _) = separate("fake-loose", "reach.pdf", aim.write().as_bytes(), quick(), patient());
+    #[cfg(unix)]
+    let Event::Opened(Facts { tabs: worked, .. }) = next(&heard) else { panic!("the engine process did not live to tell") };
+    #[cfg(target_os = "linux")]
+    let expected = ["openat", "fchmodat", "utimensat", "shmat", "shmget", "msgget", "setpriority", "a unix socket", "memfd_create"];
+    #[cfg(target_os = "macos")]
+    let expected = ["kill", "setpriority", "shmat", "shmget", "shm_open of another's", "open", "chmod", "utimes"];
+    for one in expected {
+        assert!(worked.iter().any(|done| done == one), "{one} did not work even here: {worked:?}");
+    }
+}
+
 #[test]
 fn an_engine_process_reaches_no_other_engine_process_and_nothing_shared() {
     reaches_nothing("fake");
