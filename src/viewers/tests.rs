@@ -1505,7 +1505,7 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     #[cfg(windows)]
     let (worked, expected) = (
         reach::everything(&aim),
-        ["read its memory", "its memory was read", "its memory was written", "a thread of it was opened", "memory another program shares"],
+        ["every right to it", "its memory was read", "its memory was written", "its token was opened", "a thread of it was opened", "memory another program shares"],
     );
     #[cfg(unix)]
     let (_loose, heard, _) = separate("fake-loose", "reach.pdf", aim.write().as_bytes(), quick(), patient());

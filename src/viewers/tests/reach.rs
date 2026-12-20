@@ -334,15 +334,24 @@ mod system {
             ] {
                 let process = OpenProcess(right, 0, aim.pid);
                 tried(name, !process.is_null());
+                if !process.is_null() {
+                    windows_sys::Win32::Foundation::CloseHandle(process);
+                }
+            }
+            // What can be done with each right it takes, and with all of them.
+            for rights in [0x0010, 0x0028, 0x0400, 0x1000, 0x001F_FFFF] {
+                let process = OpenProcess(rights, 0, aim.pid);
                 if process.is_null() {
                     continue;
                 }
+                tried("every right to it", rights == 0x001F_FFFF);
                 let (mut seen, mut done) = ([0u8; 8], 0usize);
                 let at = aim.at as *const c_void;
                 tried("its memory was read", ReadProcessMemory(process, at, seen.as_mut_ptr().cast(), 8, &mut done) != 0 && &seen == HELD);
                 tried("its memory was written", WriteProcessMemory(process, at, b"X".as_ptr().cast(), 1, &mut done) != 0);
                 let mut token = std::ptr::null_mut();
                 tried("its token was opened", OpenProcessToken(process, 0x0008, &mut token) != 0);
+                windows_sys::Win32::Foundation::CloseHandle(process);
             }
             // Its threads: their numbers are small and even, so all are tried.
             let mut reached = false;
