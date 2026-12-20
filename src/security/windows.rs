@@ -547,7 +547,7 @@ fn a_library_in_the_working_folder_or_path_is_not_loaded() {
     std::fs::copy(windows.join("System32").join("version.dll"), dir.path().join(NAME)).unwrap();
     let path = std::env::join_paths([dir.path().to_owned(), windows.join("System32")]).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "security::windows::tests::a_library_in_the_working_folder_or_path_is_not_loaded"])
+        .args(["--exact", "security::windows::a_library_in_the_working_folder_or_path_is_not_loaded"])
         .env("BAREED_DLL_TEST", "1")
         .env("PATH", path)
         .current_dir(dir.path())
