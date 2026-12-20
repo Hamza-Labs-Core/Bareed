@@ -749,7 +749,7 @@ fn manifest(dir: &Path, version: &str) -> Result<String> {
         let file = dir.join(format!("BareedSetup-{version}-{t}{}", exe(t)));
         let size = fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
         if !(1..=MAX_SETUP).contains(&size) {
-            return Err(format!("Invalid size for {}", file.display()).into());
+            return Err(format!("Invalid size for {}: {size} bytes, the limit is {MAX_SETUP}", file.display()).into());
         }
         assets.insert(t.into(), serde_json::json!({"sha256": sha256(&file)?, "size": size}));
     }

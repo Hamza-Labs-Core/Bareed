@@ -17,7 +17,10 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
+// A `static`, not a `const`: every use of a `const` may get its own copy of
+// the bytes, which embedded the payload twice and pushed the 0.6.51 setup past
+// the 100 MiB the update feed accepts.
+static PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
 slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint"; }
 
 fn accepts_failure_flag(version: &semver::Version) -> bool {
