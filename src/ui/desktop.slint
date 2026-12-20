@@ -1186,7 +1186,7 @@ component FilePane inherits Rectangle {
                         Label { text: root.view.ask-host; font-weight: 700; font-size: 14px; height: 22px; }
                         ask-scroll := Flickable {
                             height: 48px;
-                            viewport-width: self.width; viewport-height: max(48px, ask-text.preferred-height);
+                            content-width: self.width; content-height: max(48px, ask-text.preferred-height);
                             ask-text := Text { x: 0px; y: 0px; width: ask-scroll.width; height: self.preferred-height; text: root.view.ask; color: Colors.muted; font-size: 11.5px; wrap: char-wrap; horizontal-alignment: left; vertical-alignment: top; }
                         }
                     }
