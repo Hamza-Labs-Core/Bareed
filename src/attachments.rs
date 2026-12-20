@@ -1066,7 +1066,8 @@ mod tests {
         assert!(!part.exists());
         // Saving is one whole write under a name of its own, then a move:
         // the file's own name is never opened for writing.
-        let source = include_str!("attachments.rs");
+        // Read with one kind of line ending: a Windows checkout has the other.
+        let source = include_str!("attachments.rs").replace("\r\n", "\n");
         let start = source.find("pub fn write_new(").unwrap();
         let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
         assert!(body.contains(".bareed-part") && body.contains("sync_all") && body.contains("place(&part, &path)"));
