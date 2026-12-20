@@ -969,34 +969,13 @@ fn cell() -> std::io::Result<tempfile::TempDir> {
     #[cfg(windows)]
     {
         static SWEPT: std::sync::Once = std::sync::Once::new();
-        SWEPT.call_once(|| sweep(&std::env::temp_dir(), Duration::from_secs(60)));
+        SWEPT.call_once(|| super::leftovers::sweep(&std::env::temp_dir(), CELL, Duration::from_secs(60)));
     }
     tempfile::Builder::new().prefix(CELL).tempdir()
 }
 
 /// What the name of every such folder starts with.
 const CELL: &str = "bareed-viewer-";
-
-/// Folders left behind when Bareed was ended before it could remove them,
-/// each with the container's leave to read it: removed, once in every run,
-/// before the first engine process starts. One that an engine process of
-/// another Bareed is still in cannot be removed on Windows, and stays; one
-/// newer than `age` stays too, as its process may be about to start.
-#[cfg(windows)]
-fn sweep(within: &std::path::Path, age: Duration) {
-    let Ok(folders) = std::fs::read_dir(within) else { return };
-    for folder in folders.flatten() {
-        let named = folder.file_name().to_str().is_some_and(|name| name.starts_with(CELL));
-        // A folder of that name, not a link to somewhere else.
-        let old = || {
-            let made = folder.metadata().and_then(|about| about.modified());
-            made.is_ok_and(|made| made.elapsed().is_ok_and(|since| since >= age))
-        };
-        if named && folder.file_type().is_ok_and(|kind| kind.is_dir()) && old() {
-            let _ = std::fs::remove_dir_all(folder.path());
-        }
-    }
-}
 
 /// An engine process, and the folder it was started in.
 pub struct Process {
@@ -2113,24 +2092,6 @@ mod tests {
             assert_eq!(engine.link(0, 0.5, 0.5), None);
             assert_eq!(engine.find("a", &cancel), (Vec::new(), false));
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn folders_left_behind_are_removed_and_nothing_else_is() {
-        let temp = tempfile::tempdir().unwrap();
-        let left = temp.path().join("bareed-viewer-left");
-        let other = temp.path().join("bareed-other");
-        let file = temp.path().join("bareed-viewer-file");
-        std::fs::create_dir(&left).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        std::fs::write(&file, b"kept").unwrap();
-        // One just made may be another Bareed's, about to be used.
-        sweep(temp.path(), Duration::from_secs(60));
-        assert!(left.exists());
-        sweep(temp.path(), Duration::ZERO);
-        assert!(!left.exists());
-        assert!(other.exists() && file.exists());
     }
 
     #[test]

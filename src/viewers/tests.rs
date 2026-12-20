@@ -53,12 +53,17 @@ fn a_name_chooses_the_kind() {
         ("page.HTM", Kind::Text),
         ("mail.eml", Kind::Text),
         ("mail.msg", Kind::Text),
+        ("notes.rtf", Kind::Text),
+        // Shown without their macros.
+        ("macro.docm", Kind::Document),
+        ("macro.xlsm", Kind::Sheet),
+        ("macro.PPTM", Kind::Slides),
     ] {
         assert_eq!(Kind::of_name(name), Some(kind), "{name}");
         assert!(viewable(name), "{name}");
     }
-    // Macro-enabled and legacy Office files, programs and everything else stay save-only.
-    for name in ["old.doc", "old.xls", "old.ppt", "macro.docm", "macro.xlsm", "run.exe", "song.mp3", "notes.rtf", "pdf", ""] {
+    // Legacy Office files, programs and everything else stay save-only.
+    for name in ["old.doc", "old.xls", "old.ppt", "run.exe", "song.mp3", "pdf", ""] {
         assert_eq!(Kind::of_name(name), None, "{name}");
         assert!(!viewable(name), "{name}");
         assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::NotViewable), "{name}");

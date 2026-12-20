@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 pub mod child;
 pub mod engines;
+#[cfg(windows)]
+mod leftovers;
 pub mod msg;
 pub mod text;
 
