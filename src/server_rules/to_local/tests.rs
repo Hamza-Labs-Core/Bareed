@@ -141,7 +141,7 @@ fn what_only_a_server_can_do_is_left_out_and_the_copy_is_off() {
     let _lang = ScopedLang::new(Lang::En);
     let c = one(graph(
         json!({"senderContains": ["fedex.com"]}),
-        json!({"moveToFolder": "f-ship", "forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+        json!({"moveToFolder": "f-ship", "forwardAsAttachmentTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
     ));
     assert_eq!(c.fit, Fit::Partial);
     assert_eq!(
@@ -154,12 +154,11 @@ fn what_only_a_server_can_do_is_left_out_and_the_copy_is_off() {
     );
     assert_eq!(
         told(&c),
-        ["forwardTo boss@x.test isn't available in Bareed rules"]
+        ["forwardAsAttachmentTo boss@x.test isn't available in Bareed rules"]
     );
     assert_eq!(c.rule["source"]["gaps"], json!(c.gaps));
     for server_only in [
         "permanentDelete",
-        "redirectTo",
         "forwardAsAttachmentTo",
         "copyToFolder",
         "markImportance",
@@ -174,6 +173,38 @@ fn what_only_a_server_can_do_is_left_out_and_the_copy_is_off() {
         assert_eq!(c.fit, Fit::Partial, "{server_only}");
         assert_eq!(c.rule["enabled"], false, "{server_only}");
     }
+}
+
+#[test]
+fn microsoft_forward_and_redirect_map_to_bareed_actions() {
+    let c = one(graph(
+        json!({"senderContains": ["fedex.com"]}),
+        json!({
+            "moveToFolder": "f-ship",
+            "forwardTo": [
+                {"emailAddress": {"address": "Boss@X.test"}},
+                {"emailAddress": {"address": "ops@x.test"}}
+            ]
+        }),
+    ));
+    assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
+    assert_eq!(c.rule["enabled"], true);
+    assert_eq!(
+        c.rule["actions"],
+        json!([
+            {"type": "forward", "value": "boss@x.test, ops@x.test"},
+            {"type": "move", "value": "f-ship"}
+        ])
+    );
+    let r = one(graph(
+        json!({"subjectContains": ["contract"]}),
+        json!({"redirectTo": [{"emailAddress": {"address": "legal@x.test"}}]}),
+    ));
+    assert_eq!(r.fit, Fit::Full, "{:?}", r.gaps);
+    assert_eq!(
+        r.rule["actions"],
+        json!([{"type": "redirect", "value": "legal@x.test"}])
+    );
 }
 
 #[test]
@@ -220,7 +251,7 @@ fn a_rule_with_nothing_bareed_can_run_is_not_copied() {
     // Nothing Bareed can do.
     let c = one(graph(
         json!({"subjectContains": ["x"]}),
-        json!({"forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+        json!({"permanentDelete": true}),
     ));
     assert_eq!(c.fit, Fit::None);
     assert!(c.rule.is_null());
@@ -392,15 +423,28 @@ fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
     let c = one(gmail(json!({"from": "John"}), read.clone()));
     assert_eq!(c.fit, Fit::None);
     assert_eq!(told(&c), ["From John isn't available in Bareed rules"]);
-    // Forwarding is the server's.
+    // Forwarding maps directly to Bareed's forward action.
     let c = one(gmail(
         json!({"from": "news@shop.example"}),
         json!({"removeLabelIds": ["UNREAD"], "forward": "me@other.test"}),
     ));
-    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
     assert_eq!(
-        told(&c),
-        ["Forward it to me@other.test isn't available in Bareed rules"]
+        c.rule["actions"],
+        json!([
+            {"type": "mark read"},
+            {"type": "forward", "value": "me@other.test"}
+        ])
+    );
+    // An invalid forward address remains a gap.
+    let bad = one(gmail(
+        json!({"from": "news@shop.example"}),
+        json!({"removeLabelIds": ["UNREAD"], "forward": "not-an-address"}),
+    ));
+    assert_eq!(bad.fit, Fit::Partial);
+    assert_eq!(
+        told(&bad),
+        ["Forward it to not-an-address isn't available in Bareed rules"]
     );
 }
 
@@ -464,8 +508,20 @@ fn a_sieve_script_with_one_block_keeps_its_name() {
 #[test]
 fn what_sieve_does_on_the_server_is_left_out() {
     let _lang = ScopedLang::new(Lang::En);
+    // Plain redirect and redirect :copy map directly to Bareed's redirect action.
+    for cmd in ["redirect \"me@other.test\";", "redirect :copy \"me@other.test\";"] {
+        let script = format!("if header :contains \"Subject\" \"x\" {{\n    fileinto \"Work\";\n    {cmd}\n}}\n");
+        let c = one(sieve(&script));
+        assert_eq!(c.fit, Fit::Full, "{cmd}: {:?}", told(&c));
+        assert_eq!(
+            c.rule["actions"],
+            json!([
+                {"type": "redirect", "value": "me@other.test"},
+                {"type": "move", "value": "f-work"}
+            ])
+        );
+    }
     for server_only in [
-        "redirect \"me@other.test\";",
         "vacation \"Away\";",
         "reject \"No\";",
         "discard;",
@@ -663,7 +719,7 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
     };
     let rule = graph(
         json!({"subjectContains": ["فاتورة"]}),
-        json!({"markAsRead": true, "forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+        json!({"markAsRead": true, "forwardAsAttachmentTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
     );
     let c = map(&rule, "فواتير المورّدين", &cx).remove(0);
     assert_eq!(c.name, "فواتير المورّدين");
@@ -884,11 +940,11 @@ fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
     );
     let trash = json!({"type": "move", "value": "trash-id"});
     let both = mail("Shop", "orders@shop.test", "boss asks");
-    // A forwards and stops: it is not copied, and B passes over A's mail.
+    // A permanently deletes and stops: it is not copied, and B passes over A's mail.
     let a = stopping(
         "g-a",
         json!({"subjectContains": ["boss"]}),
-        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
+        json!({"permanentDelete": true, "stopProcessingRules": true}),
     );
     let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx)
         .into_iter()
@@ -909,7 +965,7 @@ fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
     let a = stopping(
         "g-a",
         json!({"subjectContains": ["boss"], "bodyContains": ["urgent"]}),
-        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
+        json!({"permanentDelete": true, "stopProcessingRules": true}),
     );
     let copies: Vec<Copy> = plan(&[a, b.clone()], &names, &[], &cx)
         .into_iter()
@@ -1017,12 +1073,12 @@ fn a_rule_that_stops_the_others_is_turned_off_only_with_all_of_them() {
         json!({"fromAddresses": [{"emailAddress": {"address": "boss@x.test"}}]}),
         json!({"moveToFolder": "f-work", "stopProcessingRules": true}),
     );
-    // B forwards, which only the server does: it stays on there, and with
-    // A turned off it would start forwarding the boss's invoices.
+    // B permanently deletes, which only the server does: it stays on there, and with
+    // A turned off it would start deleting the boss's invoices.
     let b = stopping(
         "g-b",
         json!({"subjectContains": ["invoice"]}),
-        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}]}),
+        json!({"permanentDelete": true}),
     );
     let outcome = copy_into(&[a.clone(), b.clone()], &names, &mut vec![]);
     assert_eq!(outcome.report["copied"], 1);

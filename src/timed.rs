@@ -216,7 +216,21 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
     }
     let at = d["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
-    let notice = if let Some(error) = result["error"].as_str() {
+    let notice = if d["ruleSend"] == true {
+        if let Some(error) = result["error"].as_str() {
+            if result["permanent"] == true {
+                crate::i18n::tr1("Automatic rule send rejected. Check Drafts. {}", &error)
+            } else if result["retry"] == true {
+                crate::i18n::tr1("Automatic rule send delayed. Bareed will retry. {}", &error)
+            } else {
+                crate::i18n::tr1("Automatic rule send may have been delivered. Check Drafts and Sent. {}", &error)
+            }
+        } else if let Some(note) = result["notice"].as_str() {
+            note.to_owned()
+        } else {
+            return Ok(None);
+        }
+    } else if let Some(error) = result["error"].as_str() {
         if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
         } else if result["retry"] == true {

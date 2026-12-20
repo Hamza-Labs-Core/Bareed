@@ -1813,6 +1813,7 @@ export component Desktop inherits Window {
         if (action == "Duplicate") { return Icons.copy; }
         if (action == "Copy to Bareed rules" || action == "Copy all to Bareed rules") { return Icons.rules; }
         if (action == "Test rule") { return Icons.run; }
+        if (action == "Resume") { return Icons.run; }
         if (action == "Run on folder") { return Icons.inbox; }
         if (action == "Move up") { return Icons.move-up; }
         if (action == "Move down") { return Icons.move-down; }
@@ -1822,6 +1823,7 @@ export component Desktop inherits Window {
     }
     public pure function rule-tip(action: string) -> string {
         if (action == "Edit") { return @tr("Edit") + " (Enter)"; }
+        if (action == "Resume") { return @tr("Resume"); }
         if (action == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (action == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
         if (action == "Move up") { return @tr("Move up") + (Toolbar.mac ? " (Option+Up)" : " (Alt+Up)"); }
@@ -1874,8 +1876,10 @@ export component Desktop inherits Window {
         if (id == "New") { return @tr("New"); }
         if (id == "New event") { return @tr("New event"); }
         if (id == "Edit") { return @tr("Edit"); }
+        if (id == "Resume") { return @tr("Resume"); }
         if (id == "Toggle") { return @tr("Toggle"); }
         if (id == "Run on folder") { return @tr("Run on folder"); }
+        if (id == "Run rules") { return @tr("Run rules"); }
         if (id == "Delete") { return @tr("Delete"); }
         if (id == "Complete") { return @tr("Complete"); }
         if (id == "Edit time") { return @tr("Edit time"); }

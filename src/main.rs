@@ -1289,11 +1289,32 @@ fn workers(
                                         format!("{base} {note}").trim_end().to_owned()
                                     }
                                     "proton-purge" => i18n::tr("Deleted permanently from Proton Mail.").to_owned(),
-                                    "run" => i18n::tr_n(
-                                        "{} message matched.",
-                                        "{} messages matched.",
-                                        v["matched"].as_i64().unwrap_or(0),
-                                    ),
+                                    "run" => {
+                                        let matched = v["matched"].as_i64().unwrap_or(0);
+                                        let sent = v["sent"].as_i64().unwrap_or(0);
+                                        let paused = v["paused"].as_u64().unwrap_or(0);
+                                        let mut line = i18n::tr_n(
+                                            "{} message matched.",
+                                            "{} messages matched.",
+                                            matched,
+                                        );
+                                        if sent > 0 {
+                                            line.push(' ');
+                                            line.push_str(&i18n::tr_n(
+                                                "Sent {} message.",
+                                                "Sent {} messages.",
+                                                sent,
+                                            ));
+                                        }
+                                        if paused > 0 {
+                                            line.push(' ');
+                                            line.push_str(i18n::tr(
+                                                "A rule was paused after reaching the hourly send limit.",
+                                            ));
+                                        }
+                                        line
+                                    }
+                                    "resume-rule" => i18n::tr("Rule resumed.").to_owned(),
                                     "report-phishing" => i18n::tr("Phishing reported to Microsoft.").to_owned(),
                                     "undo-mail" => i18n::tr("Action undone.").to_owned(),
                                     "conversation" if v["undoable"] == true => i18n::tr("Saved.").to_owned(),

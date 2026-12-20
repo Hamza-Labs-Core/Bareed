@@ -1215,6 +1215,13 @@ impl Graph {
             msg["singleValueExtendedProperties"] =
                 json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
+        let bareed_auto = val(draft, "/bareedAuto");
+        if !bareed_auto.trim().is_empty() && !bareed_auto.contains(['\r', '\n']) {
+            msg["internetMessageHeaders"] = json!([{
+                "name": crate::rules::BAREED_AUTO_HEADER,
+                "value": bareed_auto.trim()
+            }]);
+        }
         Ok(msg)
     }
     pub fn schedule(&self, draft: &Value, prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
@@ -2052,6 +2059,24 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
         target,
         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
     );
+    for (name, value) in &pairs {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "auto-submitted" => target["autoSubmitted"] = json!(trimmed.to_ascii_lowercase()),
+            "precedence" => target["precedence"] = json!(trimmed.to_ascii_lowercase()),
+            "list-id" => {
+                target["listId"] = json!(true);
+                target["listIdValue"] = json!(trimmed);
+            }
+            "x-bareed-auto" => target["bareedAuto"] = json!(trimmed),
+            "x-auto-response-suppress" => target["autoResponseSuppress"] = json!(trimmed),
+            "resent-from" => target["resentFrom"] = json!(trimmed),
+            _ => {}
+        }
+    }
     if let Some(scl) = mapi_scl {
         target["exchangeScl"] = json!(scl);
     }

@@ -5782,17 +5782,39 @@ impl Workspace {
                         // The state as an icon with its word; when it runs
                         // and what it does as two lists.
                         let on = v["enabled"] == true;
-                        sender = crate::i18n::tr(if on { "Enabled" } else { "Disabled" }).to_string();
+                        let paused = v["paused"] == true;
+                        let state_kind = if paused {
+                            "warn"
+                        } else if on {
+                            "on"
+                        } else {
+                            "off"
+                        };
+                        sender = crate::i18n::tr(if paused {
+                            "Paused (rate limit reached)"
+                        } else if on {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        })
+                        .to_string();
                         let (when, then) = rules_view::local_when_do(&v);
                         if when.is_empty() && then.is_empty() {
                             body = format_rule(&v);
-                            rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, vec![], vec![]);
+                            rules_view::show_rule_parts(ui, state_kind, vec![], vec![]);
                         } else {
-                            rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, when, then);
+                            rules_view::show_rule_parts(ui, state_kind, when, then);
+                        }
+                        let mut notes = Vec::new();
+                        if paused {
+                            notes.push(crate::rules::paused_explanation(&v));
                         }
                         // A copy of a server rule says what it left out.
                         if let Some(note) = rules_import::left_out(&v) {
-                            body = note;
+                            notes.push(note);
+                        }
+                        if !notes.is_empty() {
+                            body = notes.join("\n\n");
                         }
                     }
                     _ => {}
@@ -6018,6 +6040,9 @@ impl Workspace {
             }
             ("Accounts", true) => &["Add account", "Reconnect", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
+            ("Rules", true) if self.selected["paused"] == true => {
+                &["New", "Edit", "Resume", "Toggle", "Run on folder", "Delete"]
+            }
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
             ("Drafts", true) if self.folder == "@scheduled" => {
@@ -6424,37 +6449,156 @@ impl Workspace {
             .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
             .collect()
     }
+    fn rule_template_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .store
+            .templates(&self.current().id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                let id = val(&t, "/id");
+                let name = val(&t, "/name");
+                (!id.is_empty() && !name.is_empty()).then_some((id, name))
+            })
+            .collect();
+        pairs.push((
+            "__new__".to_owned(),
+            crate::i18n::tr("Create new template…").to_owned(),
+        ));
+        pairs
+    }
+    fn own_account_addresses(&self) -> Vec<String> {
+        let acct = self.current();
+        let mut out = vec![acct.email.clone()];
+        out.extend(acct.aliases.iter().cloned());
+        out.extend(acct.provider_aliases.iter().cloned());
+        out
+    }
+    fn apply_rule_action_fields(&mut self, action: &str, current_value: &str, ui: &Desktop) {
+        if self.fields.len() < 6 {
+            return;
+        }
+        self.fields.truncate(6);
+        match action {
+            "move" => {
+                let pairs = self.rule_folder_pairs();
+                if !pairs.is_empty() {
+                    let current = pairs
+                        .iter()
+                        .find(|(id, _)| id == current_value)
+                        .map(|(id, _)| id.as_str())
+                        .unwrap_or_else(|| pairs[0].0.as_str());
+                    self.fields[5] =
+                        choose_mapped_value("Destination folder or category", &pairs, current);
+                } else {
+                    self.fields[5] =
+                        field("Destination folder or category", current_value.to_owned());
+                }
+                ui.set_form_message("".into());
+                ui.set_form_height(460.0);
+            }
+            "forward" => {
+                self.fields[5] = field("Forward to addresses", current_value.to_owned());
+                ui.set_form_message(
+                    crate::i18n::tr(
+                        "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped.",
+                    )
+                    .into(),
+                );
+                ui.set_form_height(480.0);
+            }
+            "redirect" => {
+                self.fields[5] = field("Redirect to addresses", current_value.to_owned());
+                let acct = self.current();
+                let mode = crate::rules::redirect_mode_for_account(&acct.provider, acct.gmail);
+                let note = match mode {
+                    crate::rules::RedirectMode::ForwardAsAttachment => crate::i18n::tr(
+                        "This mail provider doesn't allow resending with original headers. Bareed will forward the original message as an attachment instead.",
+                    ),
+                    crate::rules::RedirectMode::Resent => crate::i18n::tr(
+                        "Resends the original message with Resent-* headers, keeping DKIM and ARC untouched. Falls back to forwarding as an attachment if the server refuses.",
+                    ),
+                };
+                ui.set_form_message(note.into());
+                ui.set_form_height(480.0);
+            }
+            "reply" => {
+                let pairs = self.rule_template_pairs();
+                let selected = pairs
+                    .iter()
+                    .find(|(id, _)| id == current_value)
+                    .map(|(id, _)| id.as_str())
+                    .unwrap_or_else(|| pairs[0].0.as_str());
+                self.fields[5] = choose_mapped_value("Reply template", &pairs, selected);
+                if selected == "__new__" {
+                    self.fields.push(field("Template name", String::new()));
+                    self.fields
+                        .push(field("Reply subject (optional)", String::new()));
+                    self.fields
+                        .push(multiline_field("Template body", String::new()));
+                    ui.set_form_height(580.0);
+                } else {
+                    ui.set_form_height(480.0);
+                }
+                ui.set_form_message(
+                    crate::i18n::tr(
+                        "Sends once per conversation. Never replies to automated mail, mailing lists, junk, suspicious mail, or blocked senders.",
+                    )
+                    .into(),
+                );
+            }
+            _ => {
+                let keep = if action == "categorize" {
+                    current_value.to_owned()
+                } else {
+                    String::new()
+                };
+                self.fields[5] = field("Destination folder or category", keep);
+                ui.set_form_message("".into());
+                ui.set_form_height(460.0);
+            }
+        }
+        ui.set_fields(model(self.fields.clone()));
+    }
     /// Handles a field edit from the UI, updating dependent fields such as
-    /// switching the rule editor's destination between a mapped folder picker
-    /// (for `move` rules) and free text (for `categorize` rules).
+    /// switching the rule editor's target between a folder picker (`move`),
+    /// address input (`forward` / `redirect`), template picker (`reply`), and
+    /// free text (`categorize`).
     pub fn edit_field(&mut self, i: usize, value: SharedString, ui: &Desktop) {
         use slint::Model;
-        let model = ui.get_fields();
+        let model_rc = ui.get_fields();
         if ui.get_rule_conflict_active() || (self.server.editor.is_some() && ui.get_busy()) {
             if let Some(f) = self.fields.get(i) {
-                model.set_row_data(i, f.clone());
+                model_rc.set_row_data(i, f.clone());
             }
             return;
         }
-        change_field(&mut self.fields, i, value, model.clone());
+        change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
-        if matches!(form.as_str(), "New rule" | "Edit rule") && i == 4 && self.fields.len() > 5 {
-            let action = canonical_field_value(&self.fields[4]);
-            let pairs = self.rule_folder_pairs();
-            if action == "move" && !pairs.is_empty() {
-                if self.fields[5].choices.row_count() == 0 {
-                    let prev = canonical_field_value(&self.fields[5]);
-                    let current = pairs
-                        .iter()
-                        .find(|(id, _)| id == &prev)
-                        .map(|(id, _)| id.as_str())
-                        .unwrap_or_else(|| pairs[0].0.as_str());
-                    self.fields[5] = choose_mapped_value("Destination folder or category", &pairs, current);
-                    model.set_row_data(5, self.fields[5].clone());
+        if matches!(form.as_str(), "New rule" | "Edit rule") && self.fields.len() > 5 {
+            if i == 4 {
+                let action = canonical_field_value(&self.fields[4]);
+                let prev = if self.fields[5].choices.row_count() == 0 {
+                    canonical_field_value(&self.fields[5])
+                } else {
+                    String::new()
+                };
+                self.apply_rule_action_fields(&action, &prev, ui);
+            } else if i == 5 && canonical_field_value(&self.fields[4]) == "reply" {
+                let picked = canonical_field_value(&self.fields[5]);
+                if picked == "__new__" && self.fields.len() == 6 {
+                    self.fields.push(field("Template name", String::new()));
+                    self.fields
+                        .push(field("Reply subject (optional)", String::new()));
+                    self.fields
+                        .push(multiline_field("Template body", String::new()));
+                    ui.set_form_height(580.0);
+                    ui.set_fields(model(self.fields.clone()));
+                } else if picked != "__new__" && self.fields.len() > 6 {
+                    self.fields.truncate(6);
+                    ui.set_form_height(480.0);
+                    ui.set_fields(model(self.fields.clone()));
                 }
-            } else if self.fields[5].choices.row_count() > 0 {
-                self.fields[5] = field("Destination folder or category", String::new());
-                model.set_row_data(5, self.fields[5].clone());
             }
         }
     }
@@ -6638,7 +6782,7 @@ impl Workspace {
             "Calendar week" => self.set_calendar_view(CalendarView::Week, ui)?,
             "Calendar month" => self.set_calendar_view(CalendarView::Month, ui)?,
             "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
-            "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
+            "Edit" | "Delete" | "Complete" | "Toggle" | "Resume" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
@@ -7216,6 +7360,11 @@ impl Workspace {
             "Complete" => {
                 return Ok(Some(complete_task(&id, &v)));
             }
+            "Resume" => {
+                if self.section == "Rules" && !id.starts_with("@rules/") {
+                    return Ok(Some(json!({"op": "resume-rule", "id": id})));
+                }
+            }
             "Toggle" => {
                 let mut rule = v;
                 rule["enabled"] = json!(rule["enabled"] != true);
@@ -7363,6 +7512,9 @@ impl Workspace {
                                     "mark unread",
                                     "move",
                                     "categorize",
+                                    "forward",
+                                    "redirect",
+                                    "reply",
                                 ],
                             ),
                             field("Destination folder or category", String::new()),
@@ -7370,24 +7522,16 @@ impl Workspace {
                     ),
                     _ => return Ok(None),
                 };
-                if name == "Edit rule" {
+                let edit_rule_action = if name == "Edit rule" {
+                    let action_type = val(&v, "/actions/0/type");
                     let target = val(&v, "/actions/0/value");
-                    let is_move = v["actions"][0]["type"] == "move";
-                    let pairs = self.rule_folder_pairs();
-                    if is_move && !pairs.is_empty() {
-                        fields[5] = choose_mapped_value(
-                            "Destination folder or category",
-                            &pairs,
-                            &target,
-                        );
-                    }
                     let current = [
                         val(&v, "/name"),
                         val(&v, "/conditions/0/field"),
                         val(&v, "/conditions/0/op"),
                         val(&v, "/conditions/0/value"),
-                        val(&v, "/actions/0/type"),
-                        target,
+                        action_type.clone(),
+                        target.clone(),
                     ];
                     for (field, value) in fields.iter_mut().zip(current) {
                         if field.choice_keys.row_count() > 0 {
@@ -7397,8 +7541,14 @@ impl Workspace {
                             field.value = value.into();
                         }
                     }
-                }
+                    Some((action_type, target))
+                } else {
+                    None
+                };
                 self.dialog(ui, name, fields, None, &["Cancel", "Save"]);
+                if let Some((action_type, target)) = edit_rule_action {
+                    self.apply_rule_action_fields(&action_type, &target, ui);
+                }
                 if name == "Contact" {
                     let cname = val(&v, "/displayName");
                     let caddr = val(&v, "/emailAddresses/0/address");
@@ -7552,8 +7702,50 @@ impl Workspace {
                     let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                     return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
                 }
+                let send_count = self.store.count_rule_sends(&self.current().id, &target)?;
+                if send_count > 0 {
+                    let folder_label = self
+                        .current()
+                        .folders
+                        .iter()
+                        .find(|f| f.0 == target)
+                        .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
+                        .unwrap_or_else(|| target.clone());
+                    self.draft_base = json!({"folder": target});
+                    self.dialog(
+                        ui,
+                        "Confirm rule sends",
+                        vec![],
+                        None,
+                        &["Cancel", "Run rules"],
+                    );
+                    ui.set_form_title(crate::i18n::tr("Confirm automatic sends").into());
+                    ui.set_form_message(
+                        crate::i18n::tr_n_fmt(
+                            "Running your rules on {0} will send {1} message (forward, redirect, or reply).",
+                            "Running your rules on {0} will send {1} messages (forward, redirect, or reply).",
+                            send_count as i64,
+                            &[&folder_label, &send_count],
+                        )
+                        .into(),
+                    );
+                    ui.set_form_height(260.0);
+                    return Ok(None);
+                }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
+                ));
+            }
+            "Confirm rule sends" => {
+                if action != "Run rules" {
+                    return Ok(None);
+                }
+                let target = val(&self.draft_base, "/folder");
+                if target.is_empty() {
+                    return Err(crate::i18n::tr("Folder is no longer available.").into());
+                }
+                return Ok(Some(
+                    json!({"op":"run","body":{"folder":target,"apply":true,"confirmSends":true}}),
                 ));
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0)}}))),
@@ -7858,8 +8050,9 @@ impl Workspace {
                 return Ok(Some(json!({"op":"account","body":config})));
             }
             "New rule" | "Edit rule" => {
-                let mut change = json!({"type":f(4)});
-                if f(4) == "move" {
+                let kind = f(4);
+                let mut change = json!({"type": kind});
+                if kind == "move" {
                     let picked = f(5);
                     let target = self
                         .current()
@@ -7869,9 +8062,48 @@ impl Workspace {
                         .or_else(|| self.current().folders.iter().find(|v| v.1 == picked))
                         .ok_or(crate::i18n::tr("Enter an existing folder name"))?;
                     change = move_action(self.current(), &target.0);
-                }
-                if f(4) == "categorize" {
+                } else if kind == "categorize" {
                     change["value"] = json!(f(5));
+                } else if matches!(kind.as_str(), "forward" | "redirect") {
+                    let own = self.own_account_addresses();
+                    let targets = crate::rules::parse_target_addresses(&f(5), &own)?;
+                    change["value"] = json!(targets.join(", "));
+                } else if kind == "reply" {
+                    let picked = f(5);
+                    if picked == "__new__" {
+                        let tname = f(6).trim().to_owned();
+                        let tsubj = f(7).trim().to_owned();
+                        let tbody = f(8);
+                        if tname.is_empty() {
+                            return Err(crate::i18n::tr("Enter a template name.").into());
+                        }
+                        if tbody.trim().is_empty() {
+                            return Err(crate::i18n::tr("Enter a template message.").into());
+                        }
+                        if tsubj.contains(['\r', '\n']) {
+                            return Err(
+                                crate::i18n::tr("Template subject can't contain line breaks.").into(),
+                            );
+                        }
+                        change["value"] = json!("");
+                        change["templateName"] = json!(tname);
+                        change["inlineTemplate"] = json!({
+                            "name": tname,
+                            "subject": tsubj,
+                            "body": tbody,
+                        });
+                    } else {
+                        if picked.trim().is_empty() {
+                            return Err(crate::i18n::tr("Choose a saved reply template.").into());
+                        }
+                        let tname = self
+                            .fields
+                            .get(5)
+                            .map(|fld| fld.value.to_string())
+                            .unwrap_or_default();
+                        change["value"] = json!(picked);
+                        change["templateName"] = json!(tname);
+                    }
                 }
                 let mut rule = if form == "Edit rule" {
                     self.selected.clone()
@@ -11015,14 +11247,21 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
 /// The status line after a sync: complete, and how many messages the change
 /// queue couldn't place on the server yet (their changes wait).
 pub fn sync_status(v: &Value) -> String {
-    match v["unplaced"].as_u64().unwrap_or(0) {
+    let mut line = match v["unplaced"].as_u64().unwrap_or(0) {
         0 => crate::i18n::tr("Sync complete.").into(),
         n => crate::i18n::tr_n(
             "Sync complete. {} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
             "Sync complete. {} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
             n as i64,
         ),
+    };
+    if v["rulesPaused"].as_u64().unwrap_or(0) > 0 {
+        line.push(' ');
+        line.push_str(crate::i18n::tr(
+            "A rule was paused after reaching the hourly send limit.",
+        ));
     }
+    line
 }
 /// The status line after a background sync (`v`) of `account`, when the
 /// number of messages the change queue couldn't place differs from what the
@@ -11188,13 +11427,17 @@ fn format_rule(v: &Value) -> String {
             }
             lines.push(title.to_string());
             for row in rows {
-                lines.push(
-                    ["field", "op", "type", "value"]
-                        .iter()
-                        .filter_map(|k| row[k].as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
+                if key == "actions" {
+                    lines.push(crate::rules::format_action_summary(row));
+                } else {
+                    lines.push(
+                        ["field", "op", "type", "value"]
+                            .iter()
+                            .filter_map(|k| row[k].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
             }
             lines.push(String::new());
         }
@@ -29901,5 +30144,125 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert_eq!(v.ui.get_rule_detail_state().as_str(), "server");
             assert_eq!(v.ui.get_rule_when().row_count() + v.ui.get_rule_do().row_count(), 0);
         }
+    }
+
+    #[test]
+    fn rule_editor_supports_forward_redirect_reply_validation_fallback_and_rtl() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = rules_layout_view();
+            v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+            v.command("New").unwrap();
+            // Outlook account: redirect shows the forward-as-attachment fallback notice.
+            v.w.edit_field(0, "Redirect legal".into(), &v.ui);
+            v.w.edit_field(3, "contract".into(), &v.ui);
+            v.w.edit_field(4, "redirect".into(), &v.ui);
+            assert!(
+                !v.ui.get_form_message().is_empty(),
+                "Outlook redirect must explain attachment fallback"
+            );
+            // Invalid and self addresses are refused.
+            v.w.edit_field(5, "not-an-email".into(), &v.ui);
+            assert!(v.w.submit("Save", &v.ui).is_err());
+            v.w.edit_field(5, "alex@outlook.com".into(), &v.ui);
+            assert!(v.w.submit("Save", &v.ui).is_err());
+            // Valid redirect saves cleanly.
+            v.w.edit_field(5, "legal@work.test, counsel@work.test".into(), &v.ui);
+            let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(
+                req["body"]["actions"][0],
+                json!({"type": "redirect", "value": "legal@work.test, counsel@work.test"})
+            );
+            crate::jobs::execute(&v.store, "a", req).unwrap();
+
+            // Reply with inline new template validates and creates the template.
+            v.w.edit_field(4, "reply".into(), &v.ui);
+            assert_eq!(v.w.fields.len(), 9, "new template fields shown when none exist");
+            assert!(v.w.submit("Save", &v.ui).is_err(), "empty template name/body refused");
+            v.w.edit_field(0, "Auto reply".into(), &v.ui);
+            v.w.edit_field(6, "Support ack".into(), &v.ui);
+            v.w.edit_field(8, "Thanks, we got your email.".into(), &v.ui);
+            let reply_req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(reply_req["body"]["actions"][0]["type"], "reply");
+            assert_eq!(reply_req["body"]["actions"][0]["inlineTemplate"]["name"], "Support ack");
+            crate::jobs::execute(&v.store, "a", reply_req).unwrap();
+            v.w.close_form(&v.ui);
+
+            // Reading pane local_when_do displays both new actions properly.
+            v.w.refresh(&v.ui).unwrap();
+            v.run(Lane::List);
+            let redir_idx = v.w.entries.iter().position(|e| e.title == "Redirect legal").unwrap();
+            v.w.pick(redir_idx, &v.ui).unwrap();
+            v.run(Lane::Detail);
+            let do_items: Vec<String> = v.ui.get_rule_do().iter().map(|s| s.to_string()).collect();
+            assert!(
+                do_items.iter().any(|d| d.contains("legal@work.test")),
+                "reading pane must show redirect target: {do_items:?}"
+            );
+            let reply_idx = v.w.entries.iter().position(|e| e.title == "Auto reply").unwrap();
+            v.w.pick(reply_idx, &v.ui).unwrap();
+            v.run(Lane::Detail);
+            let reply_do: Vec<String> = v.ui.get_rule_do().iter().map(|s| s.to_string()).collect();
+            assert!(
+                reply_do.iter().any(|d| d.contains("Support ack")),
+                "reading pane must show template name: {reply_do:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_on_folder_prompts_with_send_count_before_sending() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = rules_layout_view();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({
+                "op": "rule",
+                "body": {
+                    "name": "Forward invoices",
+                    "enabled": true,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "invoice"}],
+                    "exceptions": [],
+                    "actions": [{"type": "forward", "value": "acct@work.test"}]
+                }
+            }),
+        )
+        .unwrap();
+        v.store
+            .ingest(
+                "a",
+                "inv1",
+                json!({
+                    "folder": "Inbox",
+                    "subject": "March invoice",
+                    "receivedDateTime": "2026-12-01T10:00:00Z",
+                    "from": {"emailAddress": {"address": "vendor@shop.test"}},
+                    "body": {"content": "Total $10"}
+                }),
+                &[],
+            )
+            .unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        let fwd_idx = v.w.entries.iter().position(|e| e.title == "Forward invoices").unwrap();
+        v.w.pick(fwd_idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Run on folder").unwrap();
+        assert_eq!(v.ui.get_form(), "Run on folder");
+        // First submit opens confirmation dialog showing exact send count.
+        assert!(v.w.submit("Apply", &v.ui).unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Confirm rule sends");
+        assert!(
+            v.ui.get_form_message().contains("1 message"),
+            "confirmation must show send count: {}",
+            v.ui.get_form_message()
+        );
+        // Confirming emits op="run" with confirmSends=true.
+        let req = v.w.submit("Run rules", &v.ui).unwrap().unwrap();
+        assert_eq!(req["op"], "run");
+        assert_eq!(req["body"]["confirmSends"], true);
     }
 }

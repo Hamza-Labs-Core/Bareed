@@ -2171,6 +2171,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         pending: Vec::with_capacity(128),
     };
     let mut fresh = vec![];
+    let mut new_inbox_ids: Vec<String> = vec![];
     let (mut cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
@@ -2428,10 +2429,10 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let remote = required(msg, "/remote")?;
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
+            let is_new = inbox && s.remote_id(account, &remote)?.is_none();
             let incoming = fresh.len() < 100
-                && inbox
-                && worth_notifying(msg, msg, Utc::now())
-                && s.remote_id(account, &remote)?.is_none();
+                && is_new
+                && worth_notifying(msg, msg, Utc::now());
             let id = if inbox {
                 s.merge_incoming_synced(
                     account,
@@ -2452,6 +2453,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     &meta,
                 )?
             };
+            if is_new {
+                new_inbox_ids.push(id.clone());
+            }
             snapshot.mark(id)?;
             snapshot.progress(snapshot.count + 1);
             if incoming {
@@ -2494,6 +2498,14 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     s.prune_junk_filtered(account, chrono::Utc::now().timestamp() - crate::junk::FILTERED_DAYS * 86_400)?;
     s.prune_layout(account)?;
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
+    let rule_sends = if !new_inbox_ids.is_empty() {
+        execute_rule_sends(s, account, &new_inbox_ids, now, false).unwrap_or_else(|e| {
+            tracing::warn!(account, error = %e, "rule send execution failed after sync");
+            RuleSendReport::default()
+        })
+    } else {
+        RuleSendReport::default()
+    };
     queue_result?;
     if recover_images {
         // Only advance the account migration marker when every requested existing
@@ -2547,7 +2559,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     if let Some(error) = rename_error {
         return Err(error);
     }
-    Ok(json!({"newMail": fresh, "unplaced": s.unplaced_count(account)?}))
+    Ok(json!({
+        "newMail": fresh,
+        "unplaced": s.unplaced_count(account)?,
+        "ruleSends": rule_sends.sent,
+        "rulesPaused": rule_sends.paused,
+    }))
 }
 
 /// Retry placing or Discard waiting changes, on a message the change queue
@@ -3807,7 +3824,27 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
             return Ok(result);
         }
-        "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
+        "run" => {
+            let folder = required(b, "/folder")?;
+            let confirm_sends = b["confirmSends"] == true;
+            let ids = if confirm_sends {
+                s.folder_message_ids(account, &folder)?
+            } else {
+                vec![]
+            };
+            let matched = s.run_rules(account, &folder)?;
+            let report = if confirm_sends {
+                execute_rule_sends(s, account, &ids, now, true)?
+            } else {
+                RuleSendReport::default()
+            };
+            return Ok(json!({
+                "matched": matched.max(report.matched),
+                "sent": report.sent,
+                "queued": report.queued,
+                "paused": report.paused,
+            }));
+        }
         "folder" => {
             let name = required(b, "/name")?;
             let config = s.config(account)?;
@@ -3831,8 +3868,19 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             for c in b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))? {
                 required(c, "/value")?;
             }
-            s.save_item(account, "Rules", b.clone())?;
+            let mut rule = b.clone();
+            validate_and_prepare_rule(s, account, &mut rule, now)?;
+            s.save_item(account, "Rules", rule)?;
         }
+        "resume-rule" => {
+            s.resume_rule(account, &id, now.timestamp())?;
+        }
+        "template" => {
+            let tmpl = validate_template(b)?;
+            let tid = s.save_item(account, "Templates", tmpl)?;
+            return Ok(json!({"id": tid}));
+        }
+        "remove-template" => s.remove(account, "Templates", &id)?,
         "remove-rule" => s.remove(account, "Rules", &id)?,
         // Several Bareed rules changed together: each on its own, so one
         // that fails leaves the others changed, and is reported.
@@ -3847,6 +3895,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         "toggle" => {
                             let mut rule = s.record(account, "Rules", id)?;
                             rule["enabled"] = json!(on);
+                            clear_rule_pause(&mut rule);
+                            if on {
+                                rule["activeSince"] = json!(now.timestamp());
+                            }
                             s.save_item(account, "Rules", rule)?;
                         }
                         "delete" => s.remove(account, "Rules", id)?,
@@ -3855,6 +3907,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                             if let Some(o) = rule.as_object_mut() {
                                 o.remove("id");
                             }
+                            clear_rule_pause(&mut rule);
+                            rule["activeSince"] = json!(now.timestamp());
                             rule["name"] = json!(format!("{} ({})", val(&rule, "/name"), crate::i18n::tr("Copy")));
                             s.save_item(account, "Rules", rule)?;
                         }
@@ -3924,8 +3978,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // Each copy is stored after the one before it, so they list in the server's order.
             let mut last = String::new();
             let mut save = |rule: &Value| -> Result<String> {
+                let mut stamped = rule.clone();
+                stamped["activeSince"] = json!(now.timestamp());
                 for _ in 0..50 {
-                    let id = s.save_item(account, "Rules", rule.clone())?;
+                    let id = s.save_item(account, "Rules", stamped.clone())?;
                     if id > last {
                         last = id.clone();
                         return Ok(id);
@@ -4018,8 +4074,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // the rule has been read into the reading pane yet.
         "toggle-rule" => {
             let mut rule = s.record(account, "Rules", &id)?;
-            rule["enabled"] = json!(rule["enabled"] != true);
+            let next_on = rule["enabled"] != true;
+            rule["enabled"] = json!(next_on);
             rule["id"] = json!(id);
+            clear_rule_pause(&mut rule);
+            if next_on {
+                rule["activeSince"] = json!(now.timestamp());
+            }
             s.save_item(account, "Rules", rule)?;
         }
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
@@ -4740,9 +4801,26 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "failed"
             };
             let settlement = if local {
-                json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
-                    "html":draft["html"],"pictureHtml":draft["html"],"attachments":draft["attachments"],
-                    "isRead":true,"receivedDateTime":now.to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
+                let to_list = crate::provider::mime::graph_recipients(&val(&draft, "/to"))
+                    .unwrap_or_else(|_| json!([]));
+                let mut sent = json!({
+                    "folder": "Sent",
+                    "subject": draft["subject"],
+                    "body": {"content": draft["body"]},
+                    "html": draft["html"],
+                    "pictureHtml": draft["html"],
+                    "attachments": draft["attachments"],
+                    "toRecipients": to_list,
+                    "isRead": true,
+                    "receivedDateTime": now.to_rfc3339(),
+                    "from": {"emailAddress": {"name": config["email"], "address": config["email"]}}
+                });
+                for key in ["inReplyTo", "references", "autoSubmitted", "bareedAuto", "ruleSend", "ruleId", "ruleAction", "rawMime"] {
+                    if !draft[key].is_null() {
+                        sent[key] = draft[key].clone();
+                    }
+                }
+                sent
             } else {
                 json!({"now":now.timestamp(),"error":result["error"]})
             };
@@ -4769,6 +4847,755 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
     Ok(json!({"ok":true}))
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct RuleSendReport {
+    pub matched: usize,
+    pub queued: usize,
+    pub sent: usize,
+    pub paused: usize,
+    pub failed: usize,
+}
+
+fn clear_rule_pause(rule: &mut Value) {
+    if let Some(obj) = rule.as_object_mut() {
+        obj.remove("paused");
+        obj.remove("pausedAt");
+        obj.remove("pausedReason");
+    }
+}
+
+fn validate_template(b: &Value) -> Result<Value> {
+    let name = val(b, "/name").trim().to_owned();
+    if name.is_empty() {
+        return Err(crate::i18n::tr("Enter a template name.").into());
+    }
+    let body = val(b, "/body");
+    if body.trim().is_empty() {
+        return Err(crate::i18n::tr("Enter a template message.").into());
+    }
+    let subject = val(b, "/subject").trim().to_owned();
+    if subject.contains(['\r', '\n']) {
+        return Err(crate::i18n::tr("Template subject can't contain line breaks.").into());
+    }
+    let mut tmpl = json!({
+        "name": name,
+        "subject": subject,
+        "body": body,
+    });
+    if let Some(id) = b["id"].as_str().filter(|s| !s.is_empty()) {
+        tmpl["id"] = json!(id);
+    }
+    Ok(tmpl)
+}
+
+fn validate_and_prepare_rule(
+    s: &Store,
+    account: &str,
+    rule: &mut Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let own = s.own_addresses(account)?;
+    if let Some(actions) = rule.get_mut("actions").and_then(Value::as_array_mut) {
+        for action in actions.iter_mut() {
+            match action["type"].as_str() {
+                Some("forward" | "redirect") => {
+                    let targets = crate::rules::parse_target_addresses(&val(action, "/value"), &own)?;
+                    action["value"] = json!(targets.join(", "));
+                }
+                Some("reply") => {
+                    if let Some(inline) = action.as_object_mut().and_then(|o| o.remove("inlineTemplate")) {
+                        let tmpl = validate_template(&inline)?;
+                        let name = val(&tmpl, "/name");
+                        let tid = s.save_item(account, "Templates", tmpl)?;
+                        action["value"] = json!(tid);
+                        action["templateName"] = json!(name);
+                    } else {
+                        let tid = val(action, "/value").trim().to_owned();
+                        if tid.is_empty() {
+                            return Err(crate::i18n::tr("Choose a saved reply template.").into());
+                        }
+                        let tmpl = s
+                            .record(account, "Templates", &tid)
+                            .map_err(|_| crate::i18n::tr("The selected reply template no longer exists."))?;
+                        action["value"] = json!(tid);
+                        action["templateName"] = json!(val(&tmpl, "/name"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    clear_rule_pause(rule);
+    rule["activeSince"] = json!(now.timestamp());
+    Ok(())
+}
+
+fn reconstruct_eml(s: &Store, account: &str, msg: &mut Value) -> Result<Vec<u8>> {
+    let id = val(msg, "/id");
+    proton_body_locked(s, account, msg, None)?;
+    if msg["hasAttachments"] == true && !msg["attachments"].is_array() {
+        let _ = download_attachments(s, account, &id)?;
+        *msg = s.record(account, "Mail", &id)?;
+    }
+    if msg["attachmentsSkipped"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(
+            crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.")
+                .into(),
+        );
+    }
+    let addresses = |key: &str| {
+        msg[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| val(r, "/emailAddress/address"))
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sender = required(msg, "/from/emailAddress/address")?;
+    if sender.contains(['\r', '\n']) {
+        return Err(crate::i18n::tr("Invalid original sender.").into());
+    }
+    let bytes = crate::provider::mime::build(
+        &sender,
+        &json!({
+            "to": addresses("toRecipients"),
+            "cc": addresses("ccRecipients"),
+            "subject": msg["subject"],
+            "body": msg["body"]["content"],
+            "html": msg["html"],
+            "attachments": msg["attachments"],
+            "originalDate": msg["receivedDateTime"],
+            "originalId": msg["internetMessageId"],
+        }),
+    )?;
+    if bytes.len() as u64 > crate::attachments::SEND_LIMIT {
+        return Err(crate::i18n::tr("Attached message exceeds the size limit.").into());
+    }
+    Ok(bytes)
+}
+
+fn fetch_raw_message(
+    s: &Store,
+    account: &str,
+    config: &Value,
+    msg: &mut Value,
+) -> Result<(Vec<u8>, bool)> {
+    let remote = val(msg, "/remote");
+    if !remote.trim().is_empty() && config["provider"] != "sample" {
+        let mut raw = Vec::new();
+        match read_source(s, config, &remote, None, &mut raw) {
+            Ok(true) if !raw.is_empty() && raw.len() as u64 <= crate::attachments::SEND_LIMIT => {
+                return Ok((raw, true));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(account, remote, error = %e, "could not read raw source for redirect; reconstructing .eml");
+            }
+        }
+    }
+    let eml = reconstruct_eml(s, account, msg)?;
+    Ok((eml, false))
+}
+
+/// Evaluates and executes outbound rule actions (`forward`, `redirect`, `reply`)
+/// for `message_ids`, enforcing safety/junk/phishing/loop checks, per-rule and
+/// global hourly rate limits, once-per-conversation replies, and routing every
+/// send through Bareed's normal outbox/sent-items pipeline.
+pub(crate) fn execute_rule_sends(
+    s: &Store,
+    account: &str,
+    message_ids: &[String],
+    now: DateTime<Utc>,
+    confirmed_manual_run: bool,
+) -> Result<RuleSendReport> {
+    let mut rules = s.rules(account)?;
+    let has_active_send_rule = |list: &[Value]| {
+        list.iter().any(|r| {
+            r["enabled"] == true
+                && r["paused"] != true
+                && !r["sweep"].is_object()
+                && crate::rules::rule_has_send_action(r)
+        })
+    };
+    if !has_active_send_rule(&rules) {
+        return Ok(RuleSendReport::default());
+    }
+    let config = s.config(account)?;
+    let senders = s.junk_senders(account)?;
+    let own = s.own_addresses(account)?;
+    let templates = s.templates(account)?;
+    let mut report = RuleSendReport::default();
+    let mut rules_dirty = false;
+
+    for msg_id in message_ids {
+        if rules_dirty {
+            rules = s.rules(account)?;
+            rules_dirty = false;
+            if !has_active_send_rule(&rules) {
+                break;
+            }
+        }
+        let Some(mut msg) = s.record_if_present(account, "Mail", msg_id)? else {
+            continue;
+        };
+        if msg["pendingPurge"].is_string() {
+            continue;
+        }
+        let matched = crate::rules::matched_rules(&rules, &msg);
+        let send_pairs: Vec<(Value, Value)> = matched
+            .into_iter()
+            .flat_map(|m| {
+                let rule = m.rule.clone();
+                m.actions
+                    .into_iter()
+                    .filter(crate::rules::is_send_action)
+                    .map(move |a| (rule.clone(), a))
+            })
+            .collect();
+        if send_pairs.is_empty() {
+            continue;
+        }
+        report.matched += 1;
+
+        // On Graph / native Proton, fetch full policy + loop headers before
+        // deciding whether automatic send actions are safe to execute.
+        if matches!(config["provider"].as_str(), Some("outlook" | "proton-native"))
+            && msg["policyEvidenceVersion"].as_u64() != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+            && !val(&msg, "/remote").is_empty()
+        {
+            match policy_headers_locked(s, account, msg_id, None, None) {
+                Ok(updated) if updated.is_object() => msg = updated,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        account,
+                        msg_id,
+                        error = %e,
+                        "skipping rule send because policy headers could not be verified"
+                    );
+                    continue;
+                }
+            }
+        }
+        if msg["protonBody"] == true && !msg["body"].is_object() {
+            if let Err(e) = proton_body_locked(s, account, &mut msg, None) {
+                tracing::warn!(account, msg_id, error = %e, "could not fetch Proton body for rule send");
+                continue;
+            }
+        }
+
+        let mut paused_in_msg = HashSet::new();
+        for (rule, action) in send_pairs {
+            let rule_id = val(&rule, "/id");
+            let rule_name = crate::store::display_rule_name(&rule);
+            if paused_in_msg.contains(&rule_id) {
+                continue;
+            }
+            if let Err(reason) = crate::rules::check_send_safety(
+                &action,
+                &rule,
+                &msg,
+                &config,
+                &senders,
+                &own,
+                confirmed_manual_run,
+            ) {
+                tracing::debug!(
+                    account,
+                    msg_id,
+                    rule_id,
+                    action = %val(&action, "/type"),
+                    ?reason,
+                    "rule send blocked by safety check"
+                );
+                continue;
+            }
+
+            let kind = val(&action, "/type");
+            let conv_key = if kind == "reply" {
+                let conv = crate::rules::conversation_key(&msg);
+                if s.rule_has_replied(account, &rule_id, &conv)? {
+                    tracing::debug!(account, msg_id, rule_id, "skipping duplicate reply for conversation");
+                    continue;
+                }
+                Some(conv)
+            } else {
+                None
+            };
+
+            let tmpl = if kind == "reply" {
+                let tid = val(&action, "/value");
+                let Some(found) = templates.iter().find(|t| val(t, "/id") == tid) else {
+                    tracing::warn!(account, rule_id, tid, "reply template missing");
+                    continue;
+                };
+                Some(found)
+            } else {
+                None
+            };
+
+            match s.check_and_record_rule_send(account, &rule_id, now.timestamp())? {
+                crate::rules::RateDecision::Allow => {}
+                decision => {
+                    tracing::warn!(account, rule_id, ?decision, "rule paused due to hourly send limit");
+                    report.paused += 1;
+                    paused_in_msg.insert(rule_id);
+                    rules_dirty = true;
+                    continue;
+                }
+            }
+
+            let mut fallback_raw: Option<(Vec<u8>, Vec<String>)> = None;
+            let draft_result: Result<Value> = match kind.as_str() {
+                "forward" => (|| {
+                    if msg["hasAttachments"] == true
+                        && !msg["attachments"].is_array()
+                        && matches!(config["provider"].as_str(), Some("outlook" | "proton-native"))
+                    {
+                        download_attachments(s, account, msg_id)?;
+                        msg = s.record(account, "Mail", msg_id)?;
+                    }
+                    let targets = crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
+                    Ok(crate::rules::build_forward_draft(
+                        &msg,
+                        &targets,
+                        &rule_id,
+                        &rule_name,
+                        now.timestamp(),
+                    ))
+                })(),
+                "redirect" => (|| {
+                    let targets = crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
+                    let (raw_bytes, _wire) = fetch_raw_message(s, account, &config, &mut msg)?;
+                    if crate::rules::redirect_mode(&config) == crate::rules::RedirectMode::Resent
+                        && raw_bytes.len() as u64 <= crate::attachments::SEND_LIMIT
+                    {
+                        let resent = crate::rules::build_resent_raw(
+                            &raw_bytes,
+                            &val(&config, "/email"),
+                            &targets,
+                            now,
+                        )?;
+                        fallback_raw = Some((raw_bytes, targets.clone()));
+                        Ok(crate::rules::build_redirect_resent_draft(
+                            &resent,
+                            &msg,
+                            &targets,
+                            &rule_id,
+                            &rule_name,
+                            now.timestamp(),
+                        ))
+                    } else {
+                        Ok(crate::rules::build_redirect_attachment_draft(
+                            &raw_bytes,
+                            &msg,
+                            &targets,
+                            &rule_id,
+                            &rule_name,
+                            now.timestamp(),
+                        ))
+                    }
+                })(),
+                "reply" => (|| {
+                    let conv = conv_key.as_deref().unwrap_or("");
+                    if !s.try_claim_rule_reply(account, &rule_id, conv, now.timestamp())? {
+                        return Err(crate::i18n::tr("Already replied to this conversation.").into());
+                    }
+                    crate::rules::build_reply_draft(
+                        &msg,
+                        tmpl.unwrap(),
+                        &rule_id,
+                        &rule_name,
+                        now.timestamp(),
+                    )
+                })(),
+                _ => continue,
+            };
+
+            let draft = match draft_result {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(account, msg_id, rule_id, action = %kind, error = %e, "could not prepare rule send");
+                    report.failed += 1;
+                    continue;
+                }
+            };
+
+            let stored = match s.store_item(account, "drafts", draft, false) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(account, msg_id, rule_id, error = %e, "could not queue rule send in outbox");
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            report.queued += 1;
+            tracing::info!(
+                account,
+                msg_id,
+                rule_id,
+                action = %kind,
+                draft_id = %val(&stored, "/id"),
+                "queued automatic rule send in outbox"
+            );
+
+            match run_at(
+                s,
+                account,
+                json!({"op": "send", "body": stored, "due": true}),
+                now,
+            ) {
+                Ok(res) if res["error"].is_null() => {
+                    report.sent += 1;
+                }
+                Ok(res) if res["permanent"] == true && fallback_raw.is_some() => {
+                    // SMTP rejected Resent-* with foreign From:; fall back cleanly to forward-as-attachment.
+                    let (raw_bytes, targets) = fallback_raw.take().unwrap();
+                    let failed_id = val(&res, "/draftId");
+                    if !failed_id.is_empty() {
+                        let _ = s.remove(account, "drafts", &failed_id);
+                    }
+                    let fb = crate::rules::build_redirect_attachment_draft(
+                        &raw_bytes,
+                        &msg,
+                        &targets,
+                        &rule_id,
+                        &rule_name,
+                        now.timestamp(),
+                    );
+                    if let Ok(fb_stored) = s.store_item(account, "drafts", fb, false) {
+                        match run_at(
+                            s,
+                            account,
+                            json!({"op": "send", "body": fb_stored, "due": true}),
+                            now,
+                        ) {
+                            Ok(r) if r["error"].is_null() => report.sent += 1,
+                            _ => report.failed += 1,
+                        }
+                    } else {
+                        report.failed += 1;
+                    }
+                }
+                Ok(res) => {
+                    tracing::warn!(
+                        account,
+                        msg_id,
+                        rule_id,
+                        error = %val(&res, "/error"),
+                        "rule send did not complete immediately; left in outbox/drafts"
+                    );
+                    report.failed += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(account, msg_id, rule_id, error = %e, "rule send errored");
+                    report.failed += 1;
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod rule_send_tests {
+    use super::*;
+    use crate::store::Store;
+    use base64::Engine;
+    use serde_json::json;
+
+    fn sample_store() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.seed().unwrap();
+        let mut cfg = s.config("sample").unwrap();
+        cfg["email"] = json!("me@bareed.example");
+        s.save_config("sample", &cfg).unwrap();
+        (tmp, s)
+    }
+
+    fn add_inbox_msg(s: &Store, id: &str, from: &str, subject: &str, ts: &str, extra: Value) {
+        let mut msg = json!({
+            "folder": "Inbox",
+            "subject": subject,
+            "receivedDateTime": ts,
+            "internetMessageId": format!("<{id}@sender.test>"),
+            "conversationId": format!("conv-{id}"),
+            "from": {"emailAddress": {"name": "Sender", "address": from}},
+            "toRecipients": [{"emailAddress": {"address": "user@bareed.example"}}],
+            "body": {"content": format!("Body of {subject}")},
+            "html": format!("<p>Body of {subject}<img src=\"https://tracker.evil/px.gif\"></p>"),
+            "hasAttachments": false,
+            "attachments": []
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                msg[k] = v.clone();
+            }
+        }
+        s.ingest("sample", id, msg, &[]).unwrap();
+    }
+
+    fn sent_messages(s: &Store) -> Vec<Value> {
+        s.folder_message_ids("sample", "Sent")
+            .unwrap()
+            .into_iter()
+            .filter_map(|id| s.record_if_present("sample", "Mail", &id).ok().flatten())
+            .collect()
+    }
+
+    #[test]
+    fn forward_rule_sends_new_mail_only_strips_trackers_and_preserves_attachments() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let old_ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+
+        run_at(
+            &s,
+            "sample",
+            json!({
+                "op": "rule",
+                "body": {
+                    "name": "Forward bills",
+                    "enabled": true,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "bill"}],
+                    "exceptions": [],
+                    "actions": [{"type": "forward", "value": "acct@work.test, finance@work.test"}]
+                }
+            }),
+            t0,
+        )
+        .unwrap();
+
+        add_inbox_msg(&s, "old-bill", "vendor@shop.test", "Old bill", &old_ts, json!({}));
+        add_inbox_msg(
+            &s,
+            "new-bill",
+            "vendor@shop.test",
+            "Monthly bill",
+            &new_ts,
+            json!({
+                "hasAttachments": true,
+                "attachments": [{
+                    "name": "bill.pdf",
+                    "contentType": "application/pdf",
+                    "contentBytes": "JVBERi0="
+                }]
+            }),
+        );
+
+        let before_sent = sent_messages(&s).len();
+        let rep = execute_rule_sends(
+            &s,
+            "sample",
+            &["old-bill".into(), "new-bill".into()],
+            t0 + chrono::Duration::seconds(120),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.sent, 1, "must forward only mail arriving after activeSince");
+
+        let sent = sent_messages(&s);
+        assert_eq!(sent.len(), before_sent + 1);
+        let fwd = sent.iter().find(|m| val(m, "/subject") == "Fwd: Monthly bill").unwrap();
+        assert_eq!(fwd["autoSubmitted"], "auto-forwarded");
+        assert_eq!(fwd["bareedAuto"], "rule-forward");
+        assert_eq!(fwd["attachments"][0]["name"], "bill.pdf");
+        assert!(!val(fwd, "/html").contains("tracker.evil"), "remote tracker must be stripped");
+
+        // Unconfirmed manual folder run must NOT send old-bill.
+        let unconfirmed = run_at(
+            &s,
+            "sample",
+            json!({"op": "run", "body": {"folder": "Inbox", "apply": true}}),
+            t0 + chrono::Duration::seconds(180),
+        )
+        .unwrap();
+        assert_eq!(unconfirmed["sent"], 0);
+
+        // Count preview reports both matching bills; confirmed manual run sends old-bill too.
+        assert_eq!(s.count_rule_sends("sample", "Inbox").unwrap(), 2);
+        let confirmed = run_at(
+            &s,
+            "sample",
+            json!({"op": "run", "body": {"folder": "Inbox", "apply": true, "confirmSends": true}}),
+            t0 + chrono::Duration::seconds(200),
+        )
+        .unwrap();
+        assert_eq!(confirmed["sent"], 2);
+    }
+
+    #[test]
+    fn reply_template_sends_once_per_conversation_and_blocks_lists_and_loops() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+
+        let tmpl = run_at(
+            &s,
+            "sample",
+            json!({"op": "template", "body": {"name": "Ack", "subject": "", "body": "We got your message."}}),
+            t0,
+        )
+        .unwrap();
+        let tid = val(&tmpl, "/id");
+
+        run_at(
+            &s,
+            "sample",
+            json!({
+                "op": "rule",
+                "body": {
+                    "name": "Auto ack",
+                    "enabled": true,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "help"}],
+                    "exceptions": [],
+                    "actions": [{"type": "reply", "value": tid}]
+                }
+            }),
+            t0,
+        )
+        .unwrap();
+
+        add_inbox_msg(&s, "h1", "cust@client.test", "Need help", &new_ts, json!({"conversationId": "c-same"}));
+        add_inbox_msg(&s, "h2", "cust@client.test", "Re: Need help", &new_ts, json!({"conversationId": "c-same"}));
+        add_inbox_msg(&s, "h-list", "list@lists.test", "Need help list", &new_ts, json!({"listId": true}));
+        add_inbox_msg(&s, "h-auto", "bot@svc.test", "Need help auto", &new_ts, json!({"autoSubmitted": "auto-generated"}));
+
+        let rep = execute_rule_sends(
+            &s,
+            "sample",
+            &["h1".into(), "h2".into(), "h-list".into(), "h-auto".into()],
+            t0 + chrono::Duration::seconds(120),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.sent, 1, "must reply once per conversation and skip list/auto mail");
+
+        let sent = sent_messages(&s);
+        let reply = sent.iter().find(|m| val(m, "/subject") == "Re: Need help").unwrap();
+        assert_eq!(reply["autoSubmitted"], "auto-replied");
+        assert_eq!(reply["bareedAuto"], "rule-reply");
+        assert_eq!(reply["inReplyTo"], "<h1@sender.test>");
+    }
+
+    #[test]
+    fn rate_limit_pauses_rule_and_resume_restores_it() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+
+        run_at(
+            &s,
+            "sample",
+            json!({
+                "op": "rule",
+                "body": {
+                    "name": "Burst forward",
+                    "enabled": true,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "ping"}],
+                    "exceptions": [],
+                    "actions": [{"type": "forward", "value": "dest@work.test"}]
+                }
+            }),
+            t0,
+        )
+        .unwrap();
+
+        let mut ids = Vec::new();
+        for i in 0..(crate::rules::RULE_HOURLY_LIMIT + 3) {
+            let id = format!("p-{i}");
+            add_inbox_msg(&s, &id, "alice@sender.test", &format!("ping {i}"), &new_ts, json!({}));
+            ids.push(id);
+        }
+
+        let rep = execute_rule_sends(&s, "sample", &ids, t0 + chrono::Duration::seconds(120), false).unwrap();
+        assert_eq!(rep.sent, crate::rules::RULE_HOURLY_LIMIT);
+        assert_eq!(rep.paused, 1);
+
+        let rules = s.rules("sample").unwrap();
+        let r = rules.iter().find(|r| val(r, "/name") == "Burst forward").unwrap();
+        assert_eq!(r["paused"], true);
+        assert_eq!(r["pausedReason"], "rule-limit");
+
+        let rid = val(r, "/id");
+        run_at(
+            &s,
+            "sample",
+            json!({"op": "resume-rule", "id": rid}),
+            t0 + chrono::Duration::seconds(200),
+        )
+        .unwrap();
+        let resumed = s.record("sample", "Rules", &rid).unwrap();
+        assert!(resumed["paused"].is_null());
+        assert_eq!(resumed["enabled"], true);
+        assert_eq!(resumed["activeSince"], t0.timestamp() + 200);
+    }
+
+    #[test]
+    fn redirect_rule_sends_resent_raw_mime_through_outbox_to_sent() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+
+        run_at(
+            &s,
+            "sample",
+            json!({
+                "op": "rule",
+                "body": {
+                    "name": "Redirect contracts",
+                    "enabled": true,
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "contract"}],
+                    "exceptions": [],
+                    "actions": [{"type": "redirect", "value": "legal@work.test"}]
+                }
+            }),
+            t0,
+        )
+        .unwrap();
+
+        add_inbox_msg(&s, "c1", "partner@firm.test", "New contract", &new_ts, json!({}));
+        let rep = execute_rule_sends(
+            &s,
+            "sample",
+            &["c1".into()],
+            t0 + chrono::Duration::seconds(120),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.sent, 1);
+
+        let sent = sent_messages(&s);
+        let redir = sent
+            .iter()
+            .find(|m| val(m, "/ruleAction") == "redirect")
+            .expect("redirect must appear in Sent");
+        assert_eq!(redir["autoSubmitted"], "auto-forwarded");
+        assert_eq!(redir["bareedAuto"], "rule-redirect");
+        let raw_b64 = redir["rawMime"].as_str().expect("Resent-* rawMime on SMTP/sample");
+        let raw = base64::engine::general_purpose::STANDARD.decode(raw_b64).unwrap();
+        let raw_text = String::from_utf8_lossy(&raw);
+        assert!(raw_text.contains("Resent-From: me@bareed.example\r\n"));
+        assert!(raw_text.contains("Resent-To: legal@work.test\r\n"));
+        assert!(raw_text.contains("From: partner@firm.test"));
+    }
 }
 
 #[cfg(test)]

@@ -88,7 +88,14 @@ pub(super) fn local_when_do(v: &Value) -> (Vec<String>, Vec<String>) {
     };
     let mut when = rows("conditions");
     when.extend(rows("exceptions").into_iter().map(|x| crate::i18n::tr1("Except {}", &x)));
-    (when, rows("actions"))
+    let then: Vec<String> = v["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(crate::rules::format_action_summary)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    (when, then)
 }
 
 impl Workspace {

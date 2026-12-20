@@ -3,8 +3,10 @@
 //!
 //! A copy never matches more mail than the server rule does. A match Bareed
 //! rules can't make (a regular expression, a header Bareed doesn't read) and
-//! an action only a server can take (forwarding, replying, deleting for
-//! good) are left out and named, and the copy is then made turned off.
+//! an action only a server can take (deleting for good, forwarding as
+//! attachment, Sieve vacation/reject) are left out and named, and the copy is
+//! then made turned off. Forward and redirect actions map to Bareed's own
+//! forward/redirect actions where exact.
 use super::{Node, Script};
 use crate::store::val;
 use serde_json::{json, Value};
@@ -971,6 +973,23 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
                 Some(f) => d.actions.push(move_to(cx, f)),
                 None => d.gaps.push(gap("unavailable", k, "", "")),
             },
+            "forwardTo" | "redirectTo" => {
+                let raw = texts(v);
+                let normalized: Option<Vec<String>> = (v.is_array() && !raw.is_empty())
+                    .then(|| {
+                        raw.iter()
+                            .map(|a| crate::junk::normalize_address(a))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten();
+                match normalized {
+                    Some(addrs) if !addrs.is_empty() => {
+                        let kind = if k == "forwardTo" { "forward" } else { "redirect" };
+                        d.actions.push(json!({"type": kind, "value": addrs.join(", ")}));
+                    }
+                    _ => d.gaps.push(gap("unavailable", k, "", &shown(v))),
+                }
+            }
             _ => {
                 let value = if k.ends_with("Folder") {
                     v.as_str()
@@ -1196,8 +1215,12 @@ fn gmail(r: &Value, name: &str, cx: &Context) -> Copy {
     }
     let forward = val(&r["action"], "/forward");
     if !forward.trim().is_empty() {
-        d.gaps
-            .push(gap("unavailable", "", "Forward it to", forward.trim()));
+        match crate::junk::normalize_address(forward.trim()) {
+            Some(addr) => d.actions.push(json!({"type": "forward", "value": addr})),
+            None => d
+                .gaps
+                .push(gap("unavailable", "", "Forward it to", forward.trim())),
+        }
     }
     let mut print = String::new();
     canonical(c, &mut print);
@@ -1411,7 +1434,18 @@ fn sieve_part(ast: &Script, id: usize, vars: bool, d: &mut Draft) {
             // mail the server holds it back from.
             match found {
                 Some((found, true)) => d.exceptions.extend(found),
-                _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+                "redirect"
+                if plain
+                    && o.tags.iter().all(|t| t == ":copy")
+                    && o.lists.len() == 1
+                    && o.lists[0].len() == 1 =>
+            {
+                match crate::junk::normalize_address(&o.lists[0][0]) {
+                    Some(addr) => d.actions.push(json!({"type": "redirect", "value": addr})),
+                    None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+                }
+            }
+            _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
             }
         }
         _ => match sieve_leaf(ast, n, vars) {
@@ -1551,6 +1585,17 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                             .gaps
                             .push(gap("unavailable", "", "", &format!("{} {flag}", n.key))),
                     }
+                }
+            }
+            "redirect"
+                if plain
+                    && o.tags.iter().all(|t| t == ":copy")
+                    && o.lists.len() == 1
+                    && o.lists[0].len() == 1 =>
+            {
+                match crate::junk::normalize_address(&o.lists[0][0]) {
+                    Some(addr) => d.actions.push(json!({"type": "redirect", "value": addr})),
+                    None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
                 }
             }
             _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
