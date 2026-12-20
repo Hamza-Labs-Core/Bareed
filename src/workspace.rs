@@ -482,6 +482,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 mod server;
 mod rules_view;
 mod rules_import;
+mod rules_link;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -1126,6 +1127,24 @@ impl Workspace {
             }
         }
         ResolvedAvatar::initials_only(name, address)
+    }
+    /// [`Self::resolve_ui_avatar`] for the slots that also carry the per-message BIMI logo:
+    /// Mail list rows and the Mail reading header. There the order is contact photo, then
+    /// the per-message verified logo, then initials, so a domain brand logo from the avatar
+    /// loader is left out and the slot never swaps between two copies of the same logo.
+    fn resolve_mail_slot_avatar(
+        &self,
+        account: &str,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
+        let av = self.resolve_ui_avatar(account, name, address, policy);
+        if self.section == "Mail" {
+            av.without_brand_logo()
+        } else {
+            av
+        }
     }
     fn record_authorship(&self, v: &Value) -> avatar::AuthorshipVerdict {
         let Some(map) = v.as_object() else {
@@ -2119,6 +2138,14 @@ impl Workspace {
         let has_photo = resolved.photo.is_some();
         let bg = resolved.slint_bg();
         let fg = resolved.slint_fg();
+        // Mail rows and the Mail reading header take their brand logo from the per-message
+        // BIMI pipeline, so a domain brand logo leaves those slots as they are.
+        let (slot_photo, slot_has_photo) =
+            if self.section == "Mail" && resolved.source == avatar::AvatarSource::BrandLogo {
+                (slint::Image::default(), false)
+            } else {
+                (photo.clone(), has_photo)
+            };
         // 1. Patch matching rows in-place via VecModel::set_row_data (no scroll jump, no flicker),
         // strictly gating each row on its OWN authorship & picture policy.
         if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
@@ -2129,8 +2156,8 @@ impl Workspace {
                             && self.entry_avatar_policy(account, e).allows_photo();
                         if let Some(mut row) = vec_model.row_data(idx) {
                             if allowed {
-                                row.avatar_photo = photo.clone();
-                                row.has_avatar_photo = has_photo;
+                                row.avatar_photo = slot_photo.clone();
+                                row.has_avatar_photo = slot_has_photo;
                                 row.avatar_initials = avatar::initials(&name, &addr).into();
                                 row.avatar_bg = bg;
                                 row.avatar_fg = fg;
@@ -2156,12 +2183,12 @@ impl Workspace {
                 self.reading_avatar_raw_addr.as_str()
             };
             if avatar::address_photo_eligible(raw_addr) && self.reading_avatar_policy.allows_photo() {
-                ui.set_reading_avatar_photo(photo.clone());
-                ui.set_reading_has_avatar_photo(has_photo);
+                ui.set_reading_avatar_photo(slot_photo.clone());
+                ui.set_reading_has_avatar_photo(slot_has_photo);
                 ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
                 ui.set_reading_avatar_bg(bg);
                 ui.set_reading_avatar_fg(fg);
-                ui.set_reading_avatar_label(self.reading_avatar_label(has_photo).into());
+                ui.set_reading_avatar_label(self.reading_avatar_label(slot_has_photo).into());
             } else {
                 let init = ResolvedAvatar::initials_only(&self.reading_avatar_name, &norm);
                 ui.set_reading_avatar_photo(slint::Image::default());
@@ -2300,7 +2327,7 @@ impl Workspace {
             for (idx, e) in self.entries.iter().enumerate() {
                 if let Some((name, addr)) = self.entry_avatar_target(e) {
                     let pol = self.entry_avatar_policy(&acct, e);
-                    let av = self.resolve_ui_avatar(&acct, &name, &addr, &pol);
+                    let av = self.resolve_mail_slot_avatar(&acct, &name, &addr, &pol);
                     if let Some(mut row) = vec_model.row_data(idx) {
                         row.avatar_photo = av.slint_image();
                         row.has_avatar_photo = av.photo.is_some();
@@ -2318,7 +2345,7 @@ impl Workspace {
             } else {
                 self.reading_avatar_raw_addr.as_str()
             };
-            let av = self.resolve_ui_avatar(
+            let av = self.resolve_mail_slot_avatar(
                 &acct,
                 &self.reading_avatar_name,
                 raw_addr,
@@ -3157,9 +3184,14 @@ impl Workspace {
         // the session.
         let collapsed = std::mem::take(&mut self.server.collapsed);
         let page_size = self.server.view.page_size;
+        // The server rules lists last loaded stay too, with their list
+        // generations: Rules shows (and searches) them at once when it is
+        // opened again, and reloads only the missing or stale ones.
+        let lists = self.server.take_lists();
         self.server = Default::default();
         self.server.collapsed = collapsed;
         self.server.view.page_size = page_size;
+        self.server.restore_lists(lists);
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -3468,6 +3500,11 @@ impl Workspace {
         self.cursors.clear();
         if self.section == "Calendar" {
             self.invalidate_calendar_range(ui);
+        }
+        if self.section == "Rules" && !ui.get_search().trim().is_empty() {
+            // Rules search covers every account's server rules: load the
+            // lists that are missing or stale (the app sends what's queued).
+            self.queue_rule_auto_loads();
         }
         self.refresh(ui)
     }
@@ -4547,7 +4584,7 @@ impl Workspace {
                     let (show_avatar, av) = match self.entry_avatar_target(e) {
                         Some((name, addr)) => {
                             let pol = self.entry_avatar_policy(&acct_id, e);
-                            (true, self.resolve_ui_avatar(&acct_id, &name, &addr, &pol))
+                            (true, self.resolve_mail_slot_avatar(&acct_id, &name, &addr, &pol))
                         }
                         None => (false, ResolvedAvatar::initials_only("", "")),
                     };
@@ -5809,8 +5846,10 @@ impl Workspace {
                         if paused {
                             notes.push(crate::rules::paused_explanation(&v));
                         }
-                        // A copy of a server rule says what it left out.
-                        if let Some(note) = rules_import::left_out(&v) {
+                        // A copy of a server rule says what it is linked
+                        // to and what it left out; a rule says how many
+                        // versions it keeps.
+                        if let Some(note) = self.link_details(&v) {
                             notes.push(note);
                         }
                         if !notes.is_empty() {
@@ -5948,7 +5987,7 @@ impl Workspace {
             avatar::AvatarPolicy::trusted_surface()
         };
         if show_reading_avatar {
-            let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr, &self.reading_avatar_policy);
+            let av = self.resolve_mail_slot_avatar(&acct, &detail_name, &detail_addr, &self.reading_avatar_policy);
             ui.set_show_reading_avatar(true);
             ui.set_reading_avatar_photo(av.slint_image());
             ui.set_reading_has_avatar_photo(av.photo.is_some());
@@ -6029,6 +6068,8 @@ impl Workspace {
                 .iter()
                 .find(|a| a.id == self.picked_account)
                 .is_some_and(|a| a.directory_consent_missing);
+        // A Bareed rule's commands follow its link and its versions.
+        let rule_tools = rules_link::tools(&self.selected);
         sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
@@ -6040,10 +6081,7 @@ impl Workspace {
             }
             ("Accounts", true) => &["Add account", "Reconnect", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
-            ("Rules", true) if self.selected["paused"] == true => {
-                &["New", "Edit", "Resume", "Toggle", "Run on folder", "Delete"]
-            }
-            ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
+            ("Rules", true) => rule_tools.as_slice(),
             ("Rules", false) => &["New"],
             ("Drafts", true) if self.folder == "@scheduled" => {
                 &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
@@ -6739,6 +6777,9 @@ impl Workspace {
             return self.rule_from_message(ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
+            return done;
+        }
+        if let Some(done) = self.rules_link_command(action, ui) {
             return done;
         }
         if let Some(done) = self.rules_view_command(action, ui) {
@@ -7698,6 +7739,12 @@ impl Workspace {
         }
         if ui.get_form() == rules_import::FORM {
             return self.submit_rule_copy(action, ui);
+        }
+        if ui.get_form() == rules_link::VERSIONS {
+            return self.submit_versions(action, ui);
+        }
+        if ui.get_form() == rules_link::KEEP_FORM {
+            return self.submit_keep_copy(action, ui);
         }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
@@ -9117,6 +9164,21 @@ impl Workspace {
         self.entries = entries;
     }
     #[cfg(test)]
+    pub fn test_resolve_ui_avatar(
+        &self,
+        name: &str,
+        address: &str,
+        policy: &avatar::AvatarPolicy,
+    ) -> ResolvedAvatar {
+        let acct = self.current().id.clone();
+        self.resolve_ui_avatar(&acct, name, address, policy)
+    }
+    #[cfg(test)]
+    pub fn set_test_people(&mut self, entries: Vec<Entry>) {
+        self.section = "People".into();
+        self.entries = entries;
+    }
+    #[cfg(test)]
     pub fn set_test_folder(&mut self, folder: &str) {
         self.folder = folder.to_owned();
     }
@@ -9130,6 +9192,17 @@ impl Workspace {
             self.clear_visible_bimi_badges(ui);
         } else if self.section == "Mail" {
             self.enqueue_visible_bimi(ui);
+        }
+        // Verified brand logos also fill contact avatars (People, compose recipients):
+        // forget them, and the "no photo" answers a logo could now replace, then redraw
+        // from what is left and ask again for the visible slots.
+        self.avatar_cache.drop_brand_logos();
+        if let Some(loader) = &self.avatars {
+            loader.drop_brand_logos();
+        }
+        if self.show_contact_photos {
+            self.refresh_all_visible_avatars(ui);
+            self.request_visible_avatars();
         }
     }
     pub fn on_ask_before_pictures_changed(&mut self, ask: bool, ui: &Desktop) {
@@ -12843,6 +12916,8 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod kit_shots;
     mod rules_copy;
+    mod rules_link;
+    mod rules_stale;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};
@@ -29835,8 +29910,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.run(Lane::List);
         assert!(v.w.server.collapsed.is_empty(), "{:?}", v.w.server.collapsed);
         assert!(!v.ui.get_rows().row_data(rule_index(&v, "@rules/a")).unwrap().rule_collapsed);
-        // Bareed's own rules list again; the server's load again from the server.
-        assert_eq!(v.w.entries.iter().filter(|e| !server::rule_source(e)).count(), 3);
+        // Bareed's three rules list again, and the server's ten were kept
+        // from before: they list at once, and being fresh, load nothing.
+        let listed: Vec<&str> = v.w.entries.iter().filter(|e| !server::rule_source(e)).map(|e| e.id.as_str()).collect();
+        assert_eq!(listed.len(), 13, "{listed:?}");
+        assert_eq!(listed.iter().filter(|id| id.starts_with("@rules/a/")).count(), 10, "{listed:?}");
+        assert!(v.w.take_pending_server_rule_loads().is_empty(), "a fresh list isn't loaded again");
     }
     #[test]
     fn rules_a_thousand_fill_the_pane_and_never_the_side() {

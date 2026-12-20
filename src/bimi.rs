@@ -3201,6 +3201,15 @@ fn load_cached(store: &Store, cache_key: &str, now_secs: i64) -> Option<Resolved
     }
 }
 
+/// The verified-only rule for avatar slots: logo bytes only for a fresh `Ok`
+/// result whose mark earned the checkmark (`verified`, a VMC with a clean CRL).
+fn verified_logo_png(resolved: &ResolvedBimi, now_secs: i64) -> Option<Vec<u8>> {
+    if resolved.status != BimiStatus::Ok || !resolved.verified || resolved.expires_at <= now_secs {
+        return None;
+    }
+    resolved.rgba_png.clone().filter(|png| !png.is_empty())
+}
+
 fn save_cached(store: &Store, cache_key: &str, entry: &ResolvedBimi) {
     if entry.status == BimiStatus::Transient {
         return;
@@ -3780,6 +3789,11 @@ pub struct Worker {
     /// keys that produced them, so `evict_corrupt` deletes persisted RocksDB
     /// `bimi_cache` entries even after `domain_cache` has evicted them.
     digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
+    /// Per-domain "no verified logo" answers of [`Worker::verified_domain_logo_png`]
+    /// (cache key -> re-check time), so avatar lookups do not re-read and decrypt the
+    /// stored cache for every visible contact. Cleared when the setting toggles or a
+    /// worker stores a new result for that domain.
+    domain_logo_misses: Arc<Mutex<BoundedMap<String, i64>>>,
     /// Monotonic generation bumped ONLY on invalidation / toggle / cancellation
     /// (not per delivery), so out-of-order batches within the same generation
     /// are all applied while stale post-invalidation batches are dropped.
@@ -3842,6 +3856,7 @@ impl Worker {
         let domain_cache = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let undecodable_digests = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let digest_cache_keys = Arc::new(Mutex::new(BoundedMap::new(MAX_MESSAGE_CACHE)));
+        let domain_logo_misses = Arc::new(Mutex::new(BoundedMap::new(MAX_DOMAIN_CACHE)));
         let invalidation_gen = Arc::new(AtomicU64::new(0));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3864,6 +3879,7 @@ impl Worker {
             let domain_cache = domain_cache.clone();
             let undecodable_digests = undecodable_digests.clone();
             let digest_cache_keys = digest_cache_keys.clone();
+            let domain_logo_misses = domain_logo_misses.clone();
             let invalidation_gen = invalidation_gen.clone();
             let enabled = enabled.clone();
             let shutdown = shutdown.clone();
@@ -3884,6 +3900,7 @@ impl Worker {
                     domain_cache,
                     undecodable_digests,
                     digest_cache_keys,
+                    domain_logo_misses,
                     invalidation_gen,
                     enabled,
                     shutdown,
@@ -3903,6 +3920,7 @@ impl Worker {
             domain_cache,
             undecodable_digests,
             digest_cache_keys,
+            domain_logo_misses,
             invalidation_gen,
             enabled,
             shutdown,
@@ -4161,9 +4179,74 @@ impl Worker {
         decode_png_to_slint_image(png)
     }
 
+    /// Per-domain verified logo for message-less avatar slots (People, compose
+    /// recipients), read ONLY from the existing BIMI caches: the in-memory
+    /// `domain_cache` first, then the encrypted stored `bimi_cache`. Never
+    /// performs DNS or HTTPS, so it never fetches anything the sender-logo and
+    /// picture settings have not already allowed.
+    ///
+    /// Returns PNG bytes only for a fresh `status == Ok` entry whose mark is
+    /// *verified* (VMC with a clean CRL, the checkmark tier). Certified-only
+    /// (CMC) or unknown-revocation marks, negative, transient, expired, and
+    /// known-undecodable entries all return `None`. Uses the default selector
+    /// keys `org|default|org` / `org|default|sub`, matching
+    /// [`evaluate_eligibility`] for mail from that domain.
+    pub fn verified_domain_logo_png(&self, sender_address: &str) -> Option<Vec<u8>> {
+        if !self.enabled.load(Ordering::Acquire) || !self.store.show_sender_logos().unwrap_or(false) {
+            return None;
+        }
+        let from_domain = extract_sender_domain(sender_address)?;
+        let org_domain = organizational_domain(&from_domain)?;
+        let cache_key = if from_domain != org_domain {
+            format!("{org_domain}|default|sub")
+        } else {
+            format!("{org_domain}|default|org")
+        };
+        let now = now_unix_secs();
+        let mem = self
+            .domain_cache
+            .lock()
+            .ok()
+            .and_then(|mut dc| dc.get(&cache_key).cloned())
+            .filter(|r| r.expires_at > now);
+        let png = match mem {
+            Some(r) => verified_logo_png(&r, now)?,
+            None => {
+                let memo_miss = self
+                    .domain_logo_misses
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.get(&cache_key).copied())
+                    .is_some_and(|until| until > now);
+                if memo_miss {
+                    return None;
+                }
+                match load_cached(&self.store, &cache_key, now).and_then(|r| verified_logo_png(&r, now)) {
+                    Some(png) => png,
+                    None => {
+                        if let Ok(mut m) = self.domain_logo_misses.lock() {
+                            m.insert(cache_key, now.saturating_add(crate::avatar::BRAND_LOGO_TTL_SECS));
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        let digest = png_digest(&png);
+        let is_bad = self
+            .undecodable_digests
+            .lock()
+            .ok()
+            .is_some_and(|mut ud| ud.get(&digest).is_some());
+        (!is_bad).then_some(png)
+    }
+
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Release);
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut misses) = self.domain_logo_misses.lock() {
+            misses.clear();
+        }
         if !on {
             {
                 let (lock, _) = &*self.queue;
@@ -4498,6 +4581,7 @@ impl Worker {
         domain_cache: Arc<Mutex<BoundedMap<String, ResolvedBimi>>>,
         undecodable_digests: Arc<Mutex<BoundedMap<[u8; 32], ()>>>,
         digest_cache_keys: Arc<Mutex<BoundedMap<[u8; 32], Vec<String>>>>,
+        domain_logo_misses: Arc<Mutex<BoundedMap<String, i64>>>,
         invalidation_gen: Arc<AtomicU64>,
         enabled: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -4752,6 +4836,9 @@ impl Worker {
                 }
                 if let Ok(mut dc) = domain_cache.lock() {
                     dc.insert(target.cache_key.clone(), resolved.clone());
+                }
+                if let Ok(mut misses) = domain_logo_misses.lock() {
+                    misses.remove(&target.cache_key);
                 }
             }
 
@@ -11772,6 +11859,190 @@ mod tests {
         );
         let unique_ids = br##"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 64 64"><rect id="bg" width="64" height="64" fill="#d92b2b"/><circle id="fg" cx="32" cy="32" r="10" fill="#ffffff"/></svg>"##;
         assert!(sanitize_svg_tiny_ps(unique_ids).is_ok(), "unique SVG ids must remain allowed");
+    }
+
+    /// Avatar slots without a message (People, compose recipients) get a sender domain's
+    /// logo only when its mark is verified (VMC, clean CRL), only from the existing caches,
+    /// and only while "Show sender logos" is on.
+    #[test]
+    fn verified_domain_logo_is_verified_only_cache_only_and_gated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.publish_show_sender_logos(true);
+        let worker = Worker::new(store.clone(), Arc::new(|_, _| {}));
+        worker.set_enabled(true);
+        let png = encode_rendered_png(&render_svg_circle(VALID_SVG, LOGO_BITMAP_SIZE).unwrap()).unwrap();
+        let now = now_unix_secs();
+        let entry = |status: BimiStatus, verified: bool, kind: MarkKind, expires_at: i64| ResolvedBimi {
+            status,
+            rgba_png: Some(png.clone()),
+            verified,
+            mark_kind: kind,
+            verified_org: "Acme Corp".into(),
+            expires_at,
+        };
+        let put = |key: &str, e: ResolvedBimi| {
+            worker.domain_cache.lock().unwrap().insert(key.to_owned(), e);
+        };
+        put("acme.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        put("cmc.example|default|org", entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+        put("gone.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now - 1));
+        put("none.example|default|org", entry(BimiStatus::None, true, MarkKind::Vmc, now + 3600));
+        put("acme.example|default|sub", entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+
+        assert_eq!(
+            worker.verified_domain_logo_png("News@ACME.example"),
+            Some(png.clone()),
+            "a verified (VMC) domain logo must reach the avatar slot"
+        );
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@cmc.example"),
+            None,
+            "certified-only (CMC) marks are not verified"
+        );
+        assert_eq!(worker.verified_domain_logo_png("hi@gone.example"), None, "an expired entry must not show");
+        assert_eq!(worker.verified_domain_logo_png("hi@none.example"), None, "a negative entry must not show");
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@mail.acme.example"),
+            None,
+            "subdomain mail uses its own `|sub` entry, which here is not verified"
+        );
+        assert_eq!(worker.verified_domain_logo_png("not-an-address"), None);
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@unknown.example"),
+            None,
+            "no cached entry means no logo and no fetch"
+        );
+
+        // The encrypted stored cache is used when memory no longer holds the domain.
+        save_cached(&store, "disk.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert_eq!(worker.verified_domain_logo_png("hi@disk.example"), Some(png.clone()));
+        save_cached(&store, "diskcmc.example|default|org", &entry(BimiStatus::Ok, false, MarkKind::Cmc, now + 3600));
+        assert_eq!(worker.verified_domain_logo_png("hi@diskcmc.example"), None);
+
+        // A miss is remembered per domain: no stored-cache re-read until it expires, the
+        // setting toggles, or a fresh result lands in memory.
+        assert_eq!(worker.verified_domain_logo_png("hi@late.example"), None);
+        save_cached(&store, "late.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert_eq!(
+            worker.verified_domain_logo_png("hi@late.example"),
+            None,
+            "a remembered miss skips the stored cache"
+        );
+        put("late.example|default|org", entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        assert!(worker.verified_domain_logo_png("hi@late.example").is_some(), "memory is checked first");
+        assert_eq!(worker.verified_domain_logo_png("hi@late2.example"), None);
+        save_cached(&store, "late2.example|default|org", &entry(BimiStatus::Ok, true, MarkKind::Vmc, now + 3600));
+        worker.set_enabled(true);
+        assert!(
+            worker.verified_domain_logo_png("hi@late2.example").is_some(),
+            "toggling the setting forgets remembered misses"
+        );
+
+        // "Show sender logos" off hides it.
+        store.publish_show_sender_logos(false);
+        assert_eq!(worker.verified_domain_logo_png("news@acme.example"), None);
+        store.publish_show_sender_logos(true);
+        assert!(worker.verified_domain_logo_png("news@acme.example").is_some());
+
+        // Bytes known not to decode never reach an avatar.
+        worker.undecodable_digests.lock().unwrap().insert(png_digest(&png), ());
+        assert_eq!(worker.verified_domain_logo_png("news@acme.example"), None);
+    }
+
+    /// A remembered "no verified logo" answer is forgotten as soon as a worker stores a new
+    /// result for that domain.
+    #[test]
+    fn verified_domain_logo_miss_is_cleared_when_worker_stores_a_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.publish_show_sender_logos(true);
+        let ca = TestCaFixture::new("MissClearMVA");
+        let anchors = Arc::new(vec![ca.anchor()]);
+        let acct = "acct-miss";
+        store
+            .save_config(
+                acct,
+                &serde_json::json!({
+                    "id": acct, "email": "me@gmail.com", "provider": "imap",
+                    "imap": { "host": "imap.gmail.com" },
+                    "folders": [["INBOX", "Inbox", "inbox", false]]
+                }),
+            )
+            .unwrap();
+        store
+            .ingest(
+                acct,
+                "m-ok",
+                serde_json::json!({
+                    "id": "m-ok", "folder": "INBOX", "subject": "Hello",
+                    "from": { "emailAddress": { "name": "Acme", "address": "hi@acme.example" } },
+                    "receivedDateTime": "2026-12-10T10:00:00Z",
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION,
+                    "authHeaders": [{
+                        "kind": "auth",
+                        "value": "mx.google.com; dkim=pass header.d=acme.example; dmarc=pass header.from=acme.example",
+                        "aboveBoundary": true
+                    }]
+                }),
+                &[],
+            )
+            .unwrap();
+        let vmc_pem = ca.issue_leaf(
+            "acme.example",
+            "Acme Corp",
+            "Registered Mark",
+            VALID_SVG,
+            (2024, 1, 1),
+            (2030, 1, 1),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/vmc.pem".into(), vmc_pem.into_bytes());
+        let server = Arc::new(MockHttpsServer::start(routes));
+        let mut dns = MockDns::new();
+        dns.insert("_dmarc.acme.example", "v=DMARC1; p=reject; pct=100", 86400);
+        dns.insert(
+            "default._bimi.acme.example",
+            &format!("v=BIMI1; l=https://cdn.acme.example/l.svg; a={}", server.url("/vmc.pem")),
+            86400,
+        );
+        let worker = Worker::with_backends_and_anchors(
+            store.clone(),
+            Arc::new(dns),
+            server,
+            anchors,
+            Arc::new(|_, _| {}),
+        );
+        worker.set_enabled(true);
+        let key = "acme.example|default|org".to_owned();
+
+        assert_eq!(worker.verified_domain_logo_png("hi@acme.example"), None);
+        assert!(
+            worker.domain_logo_misses.lock().unwrap().get(&key).is_some(),
+            "the miss is remembered"
+        );
+
+        worker.enqueue(vec![RowProbe {
+            account: acct.into(),
+            message_id: "m-ok".into(),
+            folder: "INBOX".into(),
+            folder_name: String::new(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Gmail,
+            sender_address: "hi@acme.example".into(),
+        }]);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < dl && worker.domain_cache.lock().unwrap().get(&key).is_none() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            worker.domain_cache.lock().unwrap().get(&key).is_some(),
+            "the worker stored a result for the domain"
+        );
+        assert!(
+            worker.domain_logo_misses.lock().unwrap().get(&key).is_none(),
+            "storing a result must forget the remembered miss"
+        );
     }
 
     #[test]

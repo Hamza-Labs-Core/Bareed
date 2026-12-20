@@ -805,7 +805,10 @@ fn fresh_server_rules(s: &Store, config: &Value, _req: &Value) -> Result<Value> 
 }
 /// There is no server in tests: it lists the rules the request holds.
 #[cfg(test)]
-fn fresh_server_rules(_s: &Store, _config: &Value, req: &Value) -> Result<Value> {
+fn fresh_server_rules(s: &Store, _config: &Value, req: &Value) -> Result<Value> {
+    if let Some(meanwhile) = WHILE_LISTING.with(|c| c.borrow_mut().take()) {
+        meanwhile(s);
+    }
     let rules = req["all"]
         .as_array()
         .filter(|all| !all.is_empty())
@@ -813,6 +816,145 @@ fn fresh_server_rules(_s: &Store, _config: &Value, req: &Value) -> Result<Value>
         .cloned()
         .unwrap_or_default();
     Ok(json!({"rules": rules, "capabilities": req["capabilities"]}))
+}
+#[cfg(test)]
+thread_local! {
+    /// What happens in the store while the server is asked for its rules,
+    /// once: a test's stand-in for the reader working in the meantime.
+    pub(crate) static WHILE_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Bareed rule `id` with the versions kept beside it.
+fn rule_with_versions(s: &Store, account: &str, id: &str) -> Result<Value> {
+    let mut rule = s.record(account, "Rules", id)?;
+    rule["id"] = json!(id);
+    let versions = s.rule_versions(account, id)?;
+    if let Some(o) = rule.as_object_mut() {
+        o.remove("history");
+        if !versions.is_empty() {
+            o.insert("history".into(), json!(versions));
+        }
+    }
+    Ok(rule)
+}
+/// Stores a Bareed rule, and the versions it carries beside it: the rule
+/// itself, which is read each time the rules run, stays small.
+fn save_rule_with_versions(s: &Store, account: &str, mut rule: Value) -> Result<String> {
+    let versions = rule
+        .as_object_mut()
+        .and_then(|o| o.remove("history"))
+        .and_then(|kept| kept.as_array().cloned())
+        .unwrap_or_default();
+    let id = s.save_item(account, "Rules", rule)?;
+    s.set_rule_versions(account, &id, &versions)?;
+    Ok(id)
+}
+/// Removes a Bareed rule and the versions kept beside it.
+fn remove_rule(s: &Store, account: &str, id: &str) -> Result<()> {
+    s.remove(account, "Rules", id)?;
+    s.set_rule_versions(account, id, &[])
+}
+/// The Bareed rules of `account` that are linked copies, as a listing of its
+/// server rules names them, so a server rule can say it has one.
+fn linked_copies(s: &Store, account: &str) -> Result<Value> {
+    use crate::server_rules::linked;
+    let copies: Vec<Value> = s
+        .rules(account)?
+        .iter()
+        .filter(|r| linked::linked(r) && r["source"]["account"] == account)
+        .map(|r| {
+            json!({
+                "id": val(r, "/id"),
+                "serverId": linked::server_id(r),
+                "name": crate::store::display_rule_name(r),
+            })
+        })
+        .collect();
+    Ok(json!(copies))
+}
+/// What a listing of `account`'s server rules (`result`) means for its
+/// linked copies: a copy whose server rule changed or is gone is flagged,
+/// and one that is as its rule is now loses its flag. A copy that already
+/// does what its changed rule copies to (the rule changed only in what the
+/// copy leaves out) follows it without a word. Only that is written, on
+/// the rule as it is stored at that moment; the copy keeps doing what it
+/// did until the reader chooses. The listing then names the copies
+/// (`copies`).
+///
+/// `settled` holds the copies that were as their rules are before this step
+/// turned rules off on the server: the turning off is the reader's own
+/// doing, not a change to tell them of, so those copies are kept as they are.
+pub(crate) fn link_server_rules(
+    s: &Store,
+    account: &str,
+    result: &mut Value,
+    settled: Option<&[String]>,
+) -> Result<()> {
+    use crate::server_rules::{linked, to_local};
+    let Some(server) = result["rules"].as_array() else {
+        return Ok(());
+    };
+    let ours = |r: &Value| linked::linked(r) && r["source"]["account"] == account;
+    let rules = s.rules(account)?;
+    if rules.iter().any(ours) {
+        let flags = linked::flags(account, &rules, &linked::listed(server));
+        // The rules as copying maps them now, for the copies that changed.
+        let planned: Vec<Vec<to_local::Copy>> = if flags.iter().any(|f| f.to.is_some()) {
+            let config = s.config(account)?;
+            let folders = to_local::folders(&config);
+            let cx = to_local::Context {
+                account,
+                imap: config["provider"] == "imap",
+                folders: &folders,
+                labels: &result["capabilities"]["labels"],
+            };
+            to_local::plan_all(server, &[], &[], &cx).0
+        } else {
+            vec![]
+        };
+        for r in rules.iter().filter(|r| ours(r)) {
+            let id = val(r, "/id");
+            let flag = flags.iter().find(|f| f.id == id);
+            let same: Option<&to_local::Copy> = flag
+                .and_then(|f| f.to.as_ref())
+                .and_then(|to| {
+                    planned.iter().flatten().find(|c| {
+                        c.server_id == linked::server_id(r) && &c.fingerprint == to
+                    })
+                })
+                .filter(|c| linked::same_work(r, *c));
+            let turned_off = flag.is_some_and(|f| f.drift == linked::Drift::Changed)
+                && settled.is_some_and(|ids| ids.contains(&id));
+            let tell = |rule: &mut Value| -> bool {
+                if let Some(c) = same {
+                    return linked::follow(rule, c);
+                }
+                let changed = linked::set_flag(rule, flag);
+                if turned_off {
+                    linked::keep(rule);
+                }
+                changed || turned_off
+            };
+            if !tell(&mut r.clone()) {
+                continue;
+            }
+            // The rule may have been changed since the rules were read:
+            // only what the listing says of it is written, on the rule as
+            // it is now, if it is still the copy that was looked at.
+            let Some(mut now) = s.record_if_present(account, "Rules", &id)? else {
+                continue;
+            };
+            if now["source"]["serverId"] == r["source"]["serverId"]
+                && now["source"]["fingerprint"] == r["source"]["fingerprint"]
+            {
+                now["id"] = json!(id);
+                tell(&mut now);
+                s.save_item(account, "Rules", now)?;
+            }
+        }
+    }
+    result["copies"] = linked_copies(s, account)?;
+    Ok(())
 }
 
 /// Executes a single contact/directory photo fetch through the provider transport
@@ -3884,9 +4026,22 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             for c in b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))? {
                 required(c, "/value")?;
             }
+            // Validate send actions, stamp activeSince, and keep version history + link.
             let mut rule = b.clone();
             validate_and_prepare_rule(s, account, &mut rule, now)?;
-            s.save_item(account, "Rules", rule)?;
+            let stored = rule["id"]
+                .as_str()
+                .and_then(|id| rule_with_versions(s, account, id).ok());
+            match stored {
+                Some(old) => {
+                    if old["source"].is_object() {
+                        rule["source"] = old["source"].clone();
+                    }
+                    crate::server_rules::linked::record(&old, &mut rule, "edit", now.timestamp());
+                }
+                None => crate::server_rules::linked::made(&mut rule, "new", now.timestamp()),
+            }
+            save_rule_with_versions(s, account, rule)?;
         }
         "resume-rule" => {
             s.resume_rule(account, &id, now.timestamp())?;
@@ -3897,7 +4052,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return Ok(json!({"id": tid}));
         }
         "remove-template" => s.remove(account, "Templates", &id)?,
-        "remove-rule" => s.remove(account, "Rules", &id)?,
+        "remove-rule" => remove_rule(s, account, &id)?,
         // Several Bareed rules changed together: each on its own, so one
         // that fails leaves the others changed, and is reported.
         "rules-batch" => {
@@ -3917,7 +4072,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                             }
                             s.save_item(account, "Rules", rule)?;
                         }
-                        "delete" => s.remove(account, "Rules", id)?,
+                        "delete" => remove_rule(s, account, id)?,
                         "duplicate" => {
                             let mut rule = s.record(account, "Rules", id)?;
                             if let Some(o) = rule.as_object_mut() {
@@ -3925,6 +4080,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                             }
                             clear_rule_pause(&mut rule);
                             rule["activeSince"] = json!(now.timestamp());
+                            // A duplicate of a copy is a rule of its own:
+                            // one server rule has one linked copy.
+                            crate::server_rules::linked::unlink(&mut rule);
+                            crate::server_rules::linked::made(&mut rule, "new", now.timestamp());
                             rule["name"] = json!(format!("{} ({})", val(&rule, "/name"), crate::i18n::tr("Copy")));
                             s.save_item(account, "Rules", rule)?;
                         }
@@ -3956,6 +4115,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
                 .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             result["batch"] = json!({"done":done,"failed":failed});
+            let _ = link_server_rules(s, account, &mut result, None);
             return Ok(result);
         }
         // Server rules copied to the same account's Bareed rules, in the
@@ -3963,6 +4123,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // then, when asked, the ones copied whole are turned off there.
         "import-server-rules" => {
             use crate::server_rules::to_local;
+            // When the copies are made, for the versions they keep.
+            let at = now.timestamp();
             let config = s.config(account)?;
             let folders = to_local::folders(&config);
             let cx = to_local::Context {
@@ -3997,6 +4159,20 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut save = |rule: &Value| -> Result<String> {
                 let mut stamped = rule.clone();
                 stamped["activeSince"] = json!(active_since);
+                // A copy made before, brought up to date under its own ID:
+                // what it was is kept as a version.
+                if let Some(id) = stamped["id"].as_str().map(str::to_owned) {
+                    let old = rule_with_versions(s, account, &id)?;
+                    clear_rule_pause(&mut stamped);
+                    crate::server_rules::linked::record(&old, &mut stamped, "server", at);
+                    return save_rule_with_versions(s, account, stamped);
+                }
+                crate::server_rules::linked::made(&mut stamped, "copy", at);
+                // The name it is given, so a name the reader gives it
+                // later is told apart and kept.
+                if stamped["source"].is_object() {
+                    stamped["source"]["name"] = stamped["name"].clone();
+                }
                 // Keep newly copied forward/redirect/reply rules disabled until
                 // we verify the server rule itself has been turned off.
                 if crate::rules::rule_has_send_action(&stamped) {
@@ -4013,6 +4189,19 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 Err(crate::i18n::tr("Couldn't save the rule in order.").into())
             };
             let mut outcome = to_local::copy_all(&rules, &names, fresh_now, &cx, &mut existing, &mut save);
+            // The copies that are as their server rules are, before any
+            // rule is turned off there.
+            let settled: Vec<String> = {
+                use crate::server_rules::linked;
+                let stored = s.rules(account)?;
+                let flags = linked::flags(account, &stored, &linked::listed(fresh_now));
+                stored
+                    .iter()
+                    .filter(|r| linked::linked(r))
+                    .map(|r| val(r, "/id"))
+                    .filter(|id| !flags.iter().any(|f| &f.id == id))
+                    .collect()
+            };
             if let Some(failed) = outcome.report["failed"].as_array_mut() {
                 for label in gone {
                     failed.push(json!({"label": label, "problem": crate::i18n::tr("The rule is no longer on the server.")}));
@@ -4140,8 +4329,165 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             report["turnedOff"] = json!(turned_off);
             report["stillOn"] = json!(still_on);
+            // The copies are told how they stand with the server's rules
+            // as listed last: after the turning off, or for the copy.
+            if result["rules"].is_array() {
+                let _ = link_server_rules(s, account, &mut result, (turned_off > 0).then_some(settled.as_slice()));
+            } else {
+                let _ = link_server_rules(s, account, &mut json!({"rules": fresh_now}), None);
+            }
             result["import"] = report;
             return Ok(result);
+        }
+        // A linked copy brought up to date with its server rule, as the
+        // server has it now and mapped as copying maps it: in place, with
+        // what the copy was kept as a version. It is never turned on by
+        // this, and is turned off when the rule no longer copies in full.
+        "update-rule-copy" => {
+            use crate::server_rules::{linked, to_local};
+            if !linked::linked(&s.record(account, "Rules", &id)?) {
+                return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
+            }
+            let config = s.config(account)?;
+            let folders = to_local::folders(&config);
+            let cx = to_local::Context {
+                account,
+                imap: config["provider"] == "imap",
+                folders: &folders,
+                labels: &req["labels"],
+            };
+            let mut fresh = fresh_server_rules(s, &config, &req)?;
+            let Some(now_rules) = fresh["rules"].as_array().cloned() else {
+                let detail = val(&fresh, "/detail");
+                return Err(match detail.trim() {
+                    "" => crate::i18n::tr("Couldn't read the rules on the server.").into(),
+                    said => said.to_owned().into(),
+                });
+            };
+            // Every copy is told how it stands with the rules just listed,
+            // whatever becomes of this one.
+            let _ = link_server_rules(s, account, &mut fresh, None);
+            // The copy as it is now, not as it was before the server was
+            // asked: the reader may have changed it or turned it off since.
+            let rule = rule_with_versions(s, account, &id)?;
+            if !linked::linked(&rule) {
+                return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
+            }
+            let flags = linked::flags(account, &s.rules(account)?, &linked::listed(&now_rules));
+            let to = flags
+                .iter()
+                .find(|f| f.id == id)
+                .and_then(|f| f.to.clone());
+            let server_rule = now_rules
+                .iter()
+                .find(|r| to_local::rule_id(r) == linked::server_id(&rule));
+            let note = match (server_rule, to) {
+                (None, _) => return Err(crate::i18n::tr("The server rule is no longer on the server.").into()),
+                (Some(_), None) => return Err(crate::i18n::tr("This copy is already as the server rule is now.").into()),
+                (Some(r), Some(to)) => {
+                    let names = vec![val(&req, "/name")];
+                    let (planned, _) = to_local::plan_all(std::slice::from_ref(r), &names, &now_rules, &cx);
+                    let copy = planned
+                        .into_iter()
+                        .flatten()
+                        .find(|c| c.fingerprint == to && c.fit != to_local::Fit::None);
+                    let Some(c) = copy else {
+                        return Err(crate::i18n::tr("The server rule can't be copied to Bareed rules as it is now.").into());
+                    };
+                    let mut new = linked::updated(&rule, &c);
+                    new["activeSince"] = json!(now.timestamp());
+                    clear_rule_pause(&mut new);
+                    let mut disabled_for_server_forward = false;
+                    if crate::rules::rule_has_send_action(&new) && to_local::is_on(r) {
+                        // Never double-forward while the linked server rule is still active.
+                        if new["enabled"] == true {
+                            disabled_for_server_forward = true;
+                        }
+                        new["enabled"] = json!(false);
+                        let sf = to_local::server_forwards_gap();
+                        if !new["source"].is_object() {
+                            new["source"] = json!({});
+                        }
+                        let gaps = new["source"]
+                            .as_object_mut()
+                            .unwrap()
+                            .entry("gaps")
+                            .or_insert_with(|| json!([]));
+                        if let Some(arr) = gaps.as_array_mut() {
+                            if !arr.contains(&sf) {
+                                arr.push(sf);
+                            }
+                        }
+                    }
+                    linked::record(&rule, &mut new, "server", now.timestamp());
+                    save_rule_with_versions(s, account, new)?;
+                    if c.fit == to_local::Fit::Partial || disabled_for_server_forward {
+                        crate::i18n::tr("Updated the copy. It leaves part of the server rule out, so it was turned off. Check it before you turn it on.")
+                    } else {
+                        crate::i18n::tr("Updated the copy. The version before is under Versions.")
+                    }
+                }
+            };
+            fresh["copies"] = linked_copies(s, account)?;
+            return Ok(json!({"note": note, "list": fresh}));
+        }
+        // A choice about a linked copy, or about a rule's versions; none
+        // of them asks the server anything.
+        "rule-link" => {
+            use crate::server_rules::linked;
+            let mut rule = rule_with_versions(s, account, &id)?;
+            let note = match val(&req, "/action").as_str() {
+                // The rule stays; it no longer follows a server rule.
+                "unlink" => {
+                    linked::unlink(&mut rule);
+                    save_rule_with_versions(s, account, rule)?;
+                    crate::i18n::tr("Unlinked. The rule stays in Bareed rules.")
+                }
+                // Kept as it is until the server rule changes again.
+                "keep" => {
+                    linked::keep(&mut rule);
+                    save_rule_with_versions(s, account, rule)?;
+                    crate::i18n::tr("Kept your copy as it is.")
+                }
+                // One of two copies of a part of a server rule stays: the
+                // one other copy the listing paired it with goes, and no
+                // other rule.
+                "keep-copy" => {
+                    let twin = val(&rule, "/source/twin");
+                    if rule["source"]["drift"] != "duplicate" || twin.is_empty() || twin == id {
+                        return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
+                    }
+                    if let Some(other) = s.record_if_present(account, "Rules", &twin)? {
+                        if linked::server_id(&other) == linked::server_id(&rule)
+                            && other["source"]["account"] == rule["source"]["account"]
+                        {
+                            remove_rule(s, account, &twin)?;
+                        }
+                    }
+                    linked::keep_copy(&mut rule);
+                    save_rule_with_versions(s, account, rule)?;
+                    crate::i18n::tr("Kept this copy and deleted its duplicate.")
+                }
+                // An earlier version brought back, as one more version.
+                "restore" => {
+                    let n = req["version"].as_u64().unwrap_or(0);
+                    let Some(mut new) = linked::restored(&rule, n, now.timestamp()) else {
+                        return Err(crate::i18n::tr("That version is no longer kept.").into());
+                    };
+                    new["activeSince"] = json!(now.timestamp());
+                    clear_rule_pause(&mut new);
+                    save_rule_with_versions(s, account, new)?;
+                    crate::i18n::tr("Restored the version. The rule as it was is kept under Versions.")
+                }
+                _ => return Err(crate::i18n::tr("Unknown rule change").into()),
+            };
+            // A version brought back, or the one copy left, is told again
+            // how it stands with its server rule.
+            let reload = matches!(val(&req, "/action").as_str(), "restore" | "keep-copy")
+                && linked::linked(&s.record(account, "Rules", &id)?);
+            // The copies there are now: a rule unlinked or deleted is no
+            // longer one a server rule can name.
+            return Ok(json!({"note": note, "reload": reload, "copies": linked_copies(s, account)?}));
         }
         // A rule's row turns it on or off as Toggle does, whether or not
         // the rule has been read into the reading pane yet.
@@ -4424,6 +4770,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if result["rules"].is_array() {
                 let people = s.items(account,"people","",0,&||false)?;
                 result["contacts"] = json!(people.iter().map(|e|&e.subtitle).filter(|v|!v.is_empty()).collect::<Vec<_>>());
+                // A fresh list tells the linked copies how they stand.
+                let _ = link_server_rules(s, account, &mut result, None);
             }
             if req["token"].is_u64() {
                 result["token"] = req["token"].clone();
@@ -6130,6 +6478,16 @@ Signed contract body.\r\n";
             let mut cur = srv_for_http.clone();
             cur["isEnabled"] = json!(!disabled_http.load(std::sync::atomic::Ordering::SeqCst));
             match (r.method.as_str(), path) {
+                ("POST", p) if p.contains("/token") => (
+                    200,
+                    json!({
+                        "access_token": "live-settings",
+                        "expires_in": 3600,
+                        "refresh_token": "r",
+                        "token_type": "Bearer"
+                    })
+                    .to_string(),
+                ),
                 ("GET", "/v1.0/me/mailFolders/inbox/messageRules") => {
                     (200, json!({"value": [cur]}).to_string())
                 }
@@ -6154,6 +6512,7 @@ Signed contract body.\r\n";
                 "provider": "outlook",
                 "email": "me@outlook.com",
                 "homeId": "u.t",
+                "clientId": "11111111-1111-1111-1111-111111111111",
                 "oauth": {"accessToken": "live", "expiresAt": Utc::now().timestamp() + 3600, "refreshToken": "r"},
                 "folders": [{"id": "inbox-id", "name": "Inbox", "role": "inbox"}],
                 "testEnv": {"graph": format!("{url}/v1.0"), "authority": url}
@@ -6250,6 +6609,17 @@ Signed contract body.\r\n";
             assert!(saved[0]["source"]["gaps"]
                 .as_array()
                 .is_none_or(|g| g.is_empty()));
+
+            // Linked forward copy tracks fingerprint drift when the server rule's target changes.
+            let mut changed_srv = server_rule.clone();
+            changed_srv["actions"]["forwardTo"] = json!([{"emailAddress": {"address": "cfo@work.test"}}]);
+            let flags = crate::server_rules::linked::flags(
+                &acct,
+                &saved,
+                &crate::server_rules::linked::listed(&[changed_srv]),
+            );
+            assert_eq!(flags.len(), 1, "changing forwardTo target must flag drift");
+            assert_eq!(flags[0].drift, crate::server_rules::linked::Drift::Changed);
         }
     }
 }

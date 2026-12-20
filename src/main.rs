@@ -370,6 +370,8 @@ impl WorkQueues {
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
+            // Updating a linked copy reads its server rule again first.
+            Some("update-rule-copy") => true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
@@ -1136,6 +1138,10 @@ fn workers(
                     }
                     if op == "import-server-rules" {
                         w.finish_rule_copy(&account, result.map_err(|e| e.to_string()), &ui);
+                        return;
+                    }
+                    if matches!(op.as_str(), "update-rule-copy" | "rule-link") {
+                        w.finish_rule_link(&account, result.map_err(|e| e.to_string()), &ui);
                         return;
                     }
                     if op == "server-rules" {
@@ -2282,7 +2288,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let avatars = Arc::new(avatar::AvatarLoader::with_brand_logo_stamped(
                     store.clone(),
                     show_contact_photos,
-                    None,
+                    Some(avatar::bimi_brand_logo_lookup(bimi_worker.clone())),
                     move |acct, addr, resolved, fetched_at, gen, purge_ver, policy_rev, evict_cache| {
                         let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
                             with_state(|w| {

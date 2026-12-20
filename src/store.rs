@@ -298,6 +298,16 @@ pub fn rule_line(v: &Value) -> String {
     let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
     [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
 }
+/// What the last listing of the server's rules said of a linked copy, as
+/// its row says it. None for a rule with nothing to tell.
+pub fn rule_drift_label(v: &Value) -> Option<&'static str> {
+    match v["source"]["drift"].as_str()? {
+        "changed" => Some(crate::i18n::tr("Server rule changed")),
+        "deleted" => Some(crate::i18n::tr("Server rule deleted")),
+        "duplicate" => Some(crate::i18n::tr("Two copies of this server rule")),
+        _ => None,
+    }
+}
 pub fn display_rule_name(v: &Value) -> String {
     if v["sweep"].is_object() {
         let sender = val(v, "/sweep/sender");
@@ -8594,19 +8604,24 @@ impl Store {
             }
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
+                // A copy whose server rule changed, is gone or has another
+                // copy says that first: it waits for the reader's choice.
                 "Rules" => (
                     display_rule_name(&v),
-                    format!(
-                        "{} · {}",
-                        if v["paused"] == true {
-                            crate::i18n::tr("Paused")
-                        } else if v["enabled"] == true {
-                            crate::i18n::tr("Enabled")
-                        } else {
-                            crate::i18n::tr("Disabled")
-                        },
-                        val(&v, "/conditions/0/value")
-                    ),
+                    match rule_drift_label(&v) {
+                        Some(drift) => drift.to_owned(),
+                        None => format!(
+                            "{} · {}",
+                            if v["paused"] == true {
+                                crate::i18n::tr("Paused")
+                            } else if v["enabled"] == true {
+                                crate::i18n::tr("Enabled")
+                            } else {
+                                crate::i18n::tr("Disabled")
+                            },
+                            val(&v, "/conditions/0/value")
+                        ),
+                    },
                 ),
                 "people" => (
                     val(&v, "/displayName"),
@@ -8641,16 +8656,23 @@ impl Store {
                 rule_on: (kind == "Rules").then(|| v["enabled"] == true),
                 rule_enabled: kind == "Rules" && v["enabled"] == true,
                 // A copy of a server rule that left part of it out, until
-                // it has been looked at and turned on, or a rule paused by
-                // its send rate limit.
+                // it has been looked at and turned on; a linked copy whose
+                // server rule changed, is gone or has another copy; or a rule
+                // paused by its send rate limit.
                 rule_problem: kind == "Rules"
                     && (v["paused"] == true
                         || (v["enabled"] != true
                             && v["source"]["gaps"]
                                 .as_array()
-                                .is_some_and(|g| !g.is_empty()))),
+                                .is_some_and(|g| !g.is_empty()))
+                        || rule_drift_label(&v).is_some()),
                 rule_state: if kind == "Rules" && v["paused"] == true {
                     "warn".to_owned()
+                } else {
+                    String::new()
+                },
+                meta: if kind == "Rules" {
+                    rule_drift_label(&v).unwrap_or_default().to_owned()
                 } else {
                     String::new()
                 },
@@ -10948,6 +10970,26 @@ impl Store {
             .iter()
             .map(|fam| self.rows(key(&[fam, account])).count())
             .sum()
+    }
+    /// The versions rule `id` keeps, the oldest first. They are stored
+    /// beside the rule, not in it: the rules are read whole each time they
+    /// run, and their versions are only read to be shown or added to.
+    pub fn rule_versions(&self, account: &str, id: &str) -> Result<Vec<Value>> {
+        Ok(self
+            .record_if_present(account, "RuleVersions", id)?
+            .and_then(|kept| kept["versions"].as_array().cloned())
+            .unwrap_or_default())
+    }
+    /// Stores the versions rule `id` keeps; none removes what was stored.
+    pub fn set_rule_versions(&self, account: &str, id: &str, versions: &[Value]) -> Result<()> {
+        if versions.is_empty() {
+            if self.record_if_present(account, "RuleVersions", id)?.is_some() {
+                self.remove(account, "RuleVersions", id)?;
+            }
+            return Ok(());
+        }
+        self.save_item(account, "RuleVersions", json!({"id": id, "versions": versions}))?;
+        Ok(())
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
