@@ -12556,7 +12556,7 @@ mod sidebar_tests {
         assert_eq!(
             names,
             [
-                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Snoozed",
+                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Outbox", "Snoozed",
                 "Archive", "Junk Email", "Deleted Items", "Conversation History", "Outbox", "Projects",
                 "Inbox / Receipts", "Projects / Bareed",
             ]
