@@ -5109,14 +5109,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // checks it again inside the write.
             let needs_edit = op == "send" && req["edited"] != true;
             const CHECK_SENT: &str = "Check Sent, then explicitly edit the draft before sending again.";
-            if needs_edit && draft["deliveryNote"].is_string() {
+            let note_requires_edit =
+                |d: &Value| d["deliveryNote"].is_string() && d["deliveryNeverSent"] != true;
+            if needs_edit && note_requires_edit(&draft) {
                 return Err(CHECK_SENT.into());
             }
             if draft["id"].is_string() {
                 let expected = draft["revision"].as_u64().unwrap_or(0);
                 draft["revision"] = json!(expected);
                 if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
-                    if needs_edit && saved["deliveryNote"].is_string() {
+                    if needs_edit && note_requires_edit(&saved) {
                         return Err(CHECK_SENT.into());
                     }
                     if saved["serverSchedule"].is_string() {
@@ -5322,7 +5324,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 sent
             } else {
-                json!({"now":now.timestamp(),"error":error_text})
+                json!({"now":now.timestamp(),"error":error_text,"neverSent":result["certificate"]==true})
             };
             s.finish_send(account, &id, status, settlement)?;
             if status == "ok" {

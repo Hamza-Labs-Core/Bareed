@@ -13805,10 +13805,16 @@ impl Store {
             }
             "permanent" => {
                 draft["deliveryNote"] = sent["error"].clone();
+                if sent["neverSent"] == true {
+                    draft["deliveryNeverSent"] = json!(true);
+                } else {
+                    draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                }
                 tx.put(k, self.pack(&draft))?;
             }
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
+                draft.as_object_mut().unwrap().remove("deliveryNeverSent");
                 tx.put(k, self.pack(&draft))?;
             }
             _ => tx.put(k, self.pack(&draft))?,

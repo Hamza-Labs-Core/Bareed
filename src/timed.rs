@@ -159,6 +159,7 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "retryAt",
             "attempt",
             "deliveryNote",
+            "deliveryNeverSent",
         ] {
             fields.remove(key);
         }
