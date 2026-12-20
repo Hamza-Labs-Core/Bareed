@@ -73,12 +73,11 @@ fn version_text(version: &Value) -> String {
     let mut parts = vec![
         version_line(version),
         crate::bidi::safe_identity(&crate::store::display_rule_name(rule)),
-        crate::i18n::tr(if rule["enabled"] == true {
-            "Enabled"
+        if rule["enabled"] == true {
+            crate::i18n::tr("Enabled").to_owned()
         } else {
-            "Disabled"
-        })
-        .to_owned(),
+            crate::i18n::tr("Disabled").to_owned()
+        },
     ];
     if !when.is_empty() {
         parts.push(crate::i18n::tr("When it runs:").to_owned());
