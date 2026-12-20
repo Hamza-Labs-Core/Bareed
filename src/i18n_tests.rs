@@ -3896,7 +3896,7 @@ fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
         assert!(count >= 1 && count <= total, "width={width}: count={count} out of 1..={total}");
         assert!(labels >= 1 && labels <= count, "width={width}: labels={labels} out of 1..={count}");
         let thresholds: Vec<f32> = ui.get_ribbon_thresholds().iter().collect();
-        assert_eq!(thresholds.len(), 15);
+        assert_eq!(thresholds.len(), 17);
         for pair in thresholds.windows(2) {
             assert!(pair[1] >= pair[0], "width={width}: ribbon thresholds must be monotonic: {thresholds:?}");
         }

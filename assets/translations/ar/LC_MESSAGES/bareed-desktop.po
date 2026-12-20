@@ -6497,6 +6497,42 @@ msgstr[3] "وُضعت علامة مقروء على {} رسائل."
 msgstr[4] "وُضعت علامة مقروء على {} رسالة."
 msgstr[5] "وُضعت علامة مقروء على {} رسالة."
 
+msgid "Event"
+msgstr "حدث"
+
+msgid "Contact"
+msgstr "جهة اتصال"
+
+msgid "Task"
+msgstr "مهمة"
+
+msgid "Manage rules"
+msgstr "إدارة القواعد"
+
+msgid "Create rule"
+msgstr "إنشاء قاعدة"
+
+msgid "Report junk or phishing"
+msgstr "إبلاغ عن بريد عشوائي أو تصيّد"
+
+msgid "Undo the last action"
+msgstr "التراجع عن آخر إجراء"
+
+msgid "Archive the message"
+msgstr "أرشفة الرسالة"
+
+msgid "Unpin from ribbon"
+msgstr "إلغاء التثبيت من الشريط"
+
+msgid "Customize ribbon"
+msgstr "تخصيص الشريط"
+
+msgid "Reset ribbon"
+msgstr "إعادة ضبط الشريط"
+
+msgid "Ribbon options"
+msgstr "خيارات الشريط"
+
 # --- Windows uninstaller (BareedUninstall.exe) ---
 
 msgid "Uninstall Bareed"
