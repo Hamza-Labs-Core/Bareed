@@ -5922,6 +5922,7 @@ impl Store {
         Ok((count, recorded))
     }
 
+    #[cfg(test)]
     pub fn undo_mail(&self, account: &str) -> Result<usize> {
         self.undo_mail_and_server(account).map(|(count, _)| count)
     }
