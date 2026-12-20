@@ -6946,6 +6946,7 @@ Signed contract body.\r\n";
             "smtpPort": smtp_port.to_string(),
             "smtpTls": "STARTTLS",
             "certificate": cert.pem,
+            "testPinnedTls": true,
         });
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::open(tmp.path()).unwrap();
