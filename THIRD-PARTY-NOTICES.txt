@@ -24,6 +24,9 @@ Noto Naskh Arabic font (Nosos, nosos-text/fonts) (OFL-1.1)
 Noto Emoji font (Nosos, nosos-text/fonts) (OFL-1.1)
 Noto Sans Symbols 2 font (Nosos, nosos-text/fonts) (OFL-1.1)
 Preset shape data (Rosoom, rosoom-core/src/presets.xml) (MIT)
+Foxit base PDF fonts (hayro-font, assets) (BSD-3-Clause)
+Adobe CMap resources (hayro-cmap, assets/cmaps.brotli) (BSD-3-Clause)
+American English hyphenation patterns (hyphenation, patterns/hyph-en-us) (hyph-en-us)
 Microsoft.Web.WebView2 1.0.3800.47 (WebView2LoaderStatic.lib, linked into Bareed.exe on Windows; via webview2-com-sys 0.39.1) (Microsoft WebView2 SDK licence (BSD-style))
 ab_glyph 0.2.33 (Apache-2.0)
 ab_glyph_rasterizer 0.1.10 (Apache-2.0)
@@ -1188,30 +1191,6 @@ License: SIL-OFL-1.1
  DEALINGS IN THE FONT SOFTWARE.
  .
 
-Files: debian/*
-Copyright:
- 2008 Alan Baghumian <alan@technotux.org>
- 2008-2018 Holger Levsen <holger@debian.org>
- 2009-2012 Christian Perrier <bubulle@debian.org>
- 2011-2018 Fabian Greffrath <fabian@debian.org>
- 2018 Rene Engelhard <rene@debian.org>
-License: GPL-2+
- This package is free software; you can redistribute it and/or modify
- it under the terms of the GNU General Public License as published by
- the Free Software Foundation; either version 2 of the License, or
- (at your option) any later version.
- .
- This package is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
- .
- You should have received a copy of the GNU General Public License
- along with this program. If not, see <https://www.gnu.org/licenses/>
- .
- On Debian systems, the complete text of the GNU General
- Public License version 2 can be found in "/usr/share/common-licenses/GPL-2".
-
 
 ================================================================
 Noto Naskh Arabic font (Nosos, nosos-text/fonts)
@@ -1539,6 +1518,91 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+================================================================
+Foxit base PDF fonts (hayro-font, assets)
+License: BSD-3-Clause
+================================================================
+
+// Copyright 2014 PDFium Authors. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+================================================================
+Adobe CMap resources (hayro-cmap, assets/cmaps.brotli)
+License: BSD-3-Clause
+================================================================
+
+Copyright 1990-2023 Adobe. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors may be
+used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+================================================================
+American English hyphenation patterns (hyphenation, patterns/hyph-en-us)
+License: hyph-en-us
+================================================================
+
+American English hyphenation patterns (hyph-en-us), carried by the
+hyphenation crate from the TeX hyph-utf8 collection
+(https://github.com/hyphenation/tex-hyphen, hyph-en-us.tex).
+
+Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken.
+
+Copying and distribution of this file, with or without modification,
+are permitted in any medium without royalty provided the copyright
+notice and this notice are preserved.
 
 
 ================================================================
