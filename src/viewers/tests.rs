@@ -714,7 +714,8 @@ fn a_real_picture_is_laid_on_white_and_never_blown_up() {
 
 /// Every package the viewer engines pull in, by name, from Cargo.lock.
 fn engine_packages() -> BTreeSet<String> {
-    let lock = include_str!("../../Cargo.lock");
+    let lock = include_str!("../../Cargo.lock").replace("\r\n", "\n");
+    let lock = lock.as_str();
     // name -> (version, dependencies as written)
     let mut packages: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
     for block in lock.split("[[package]]").skip(1) {
@@ -793,7 +794,8 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     // saves, copies or prints. It has no way to the network, starts no
     // program itself, and reaches the browser in one place: the link the
     // reader was shown and chose to open.
-    let pane = include_str!("../viewer_pane.rs");
+    let pane = include_str!("../viewer_pane.rs").replace("\r\n", "\n");
+    let pane = pane.as_str();
     for banned in [
         "std::net", "std::process", "TcpStream", "UdpSocket", "open_browser", "provider::", "reqwest", "Command::new",
         "attachments::launch", "std::fs", "File::",
@@ -1168,7 +1170,8 @@ fn a_file_is_printed_from_a_process_of_its_own() {
 
 #[test]
 fn the_engine_process_is_bareed_itself_and_does_nothing_else() {
-    let child = include_str!("child.rs");
+    let child = include_str!("child.rs").replace("\r\n", "\n");
+    let child = child.as_str();
     for banned in [
         "std::net", "std::fs", "TcpStream", "UdpSocket", "open_browser", "reqwest", "File::", "open_link",
         "attachments::", "provider::", "handoff",
@@ -1184,7 +1187,8 @@ fn the_engine_process_is_bareed_itself_and_does_nothing_else() {
     assert_eq!(child.matches("Command::new(").count(), 2);
     assert_eq!(child.matches("Command::new(std::env::current_exe()?)").count(), 2);
     // The app turns into the engine process before it does anything else.
-    let main = include_str!("../main.rs");
+    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = main.as_str();
     let start = main.find("\nfn main() {").expect("main");
     let viewer = main[start..].find("\"--viewer\"").expect("the engine process's way in");
     for later in ["install_diagnostics();", "start()", "provider::main()", "umask"] {

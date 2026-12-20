@@ -1129,7 +1129,8 @@ mod tests {
 
     #[test]
     fn only_linux_hands_the_job_to_another_program() {
-        let source = include_str!("spool.rs");
+        let source = include_str!("spool.rs").replace("\r\n", "\n");
+        let source = source.as_str();
         let call = ["Command::", "new("].concat();
         assert_eq!(source.matches(&call).count(), 1);
         let at = source.find(&call).unwrap();
