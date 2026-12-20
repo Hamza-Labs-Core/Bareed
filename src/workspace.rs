@@ -481,6 +481,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 mod rules_view;
+mod rules_import;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -4983,6 +4984,9 @@ impl Workspace {
         self.refresh(ui)
     }
     pub fn row_context(&self, i: usize) -> Vec<&'static str> {
+        if self.section == "Rules" {
+            return self.rule_row_context(i);
+        }
         if self.section != "Mail" || self.loading.rows_stale() {
             return vec![];
         }
@@ -5035,6 +5039,9 @@ impl Workspace {
         if !self.row_context(i).contains(&action) {
             tracing::debug!("Ignoring stale message menu");
             return Ok(None);
+        }
+        if self.section == "Rules" {
+            return self.rule_row_command(i, action, ui);
         }
         let deferred = matches!(
             action,
@@ -5783,6 +5790,10 @@ impl Workspace {
                         } else {
                             rules_view::show_rule_parts(ui, if on { "on" } else { "off" }, when, then);
                         }
+                        // A copy of a server rule says what it left out.
+                        if let Some(note) = rules_import::left_out(&v) {
+                            body = note;
+                        }
                     }
                     _ => {}
                 }
@@ -6151,6 +6162,8 @@ impl Workspace {
         self.server.editor=None;
         self.reconnect_account = None;
         ui.set_form_message("".into());
+        ui.set_form_check_text("".into());
+        ui.set_form_check(false);
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -6322,6 +6335,8 @@ impl Workspace {
         self.server.seed=None;
         self.reconnect_account = None;
         ui.set_form_message("".into());
+        ui.set_form_check_text("".into());
+        ui.set_form_check(false);
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -6478,6 +6493,9 @@ impl Workspace {
         }
         if action == "Create rule from this message" && self.section == "Mail" {
             return self.rule_from_message(ui);
+        }
+        if let Some(done) = self.rules_import_command(action, ui) {
+            return done;
         }
         if let Some(done) = self.rules_view_command(action, ui) {
             return done;
@@ -7427,6 +7445,9 @@ impl Workspace {
         }
         if ui.get_form() == "Change rules" {
             return self.submit_rule_batch(action, ui);
+        }
+        if ui.get_form() == rules_import::FORM {
+            return self.submit_rule_copy(action, ui);
         }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
@@ -12486,6 +12507,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod kit_shots;
+    mod rules_copy;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};

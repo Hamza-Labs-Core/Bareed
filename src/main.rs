@@ -368,6 +368,8 @@ impl WorkQueues {
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "server-rules" | "server-rules-batch" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
+            // Copying server rules reaches the server only to turn them off there.
+            Some("import-server-rules") => work.request["turnOff"] == true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
@@ -1130,6 +1132,10 @@ fn workers(
                     }
                     if matches!(op.as_str(), "rules-batch" | "server-rules-batch") {
                         w.finish_rule_batch(&account, result.map_err(|e| e.to_string()), &ui);
+                        return;
+                    }
+                    if op == "import-server-rules" {
+                        w.finish_rule_copy(&account, result.map_err(|e| e.to_string()), &ui);
                         return;
                     }
                     if op == "server-rules" {

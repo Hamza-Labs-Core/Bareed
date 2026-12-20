@@ -1,0 +1,266 @@
+//! Copy to Bareed rules, as the Rules screen offers and tells it.
+use super::super::rules_import::{COPY, COPY_ALL, FORM, SHOW};
+use super::*;
+
+fn english() -> crate::i18n::test_support::ScopedLang {
+    crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En)
+}
+fn pick(v: &mut View, id: &str) {
+    let i = rule_index(v, id);
+    v.w.pick(i, &v.ui).unwrap();
+    v.run(Lane::Detail);
+}
+/// Asks to copy every server rule of the account and confirms it.
+fn confirmed(v: &mut View) -> Value {
+    pick(v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    assert_eq!(v.ui.get_form(), FORM);
+    v.w.submit("Copy", &v.ui)
+        .unwrap()
+        .expect("a request to copy the rules")
+}
+/// Runs a confirmed copy as the app does, and tells the screen it finished.
+fn copied(v: &mut View, request: Value) -> Value {
+    let result = crate::jobs::execute(&v.store, "a", request).unwrap();
+    v.w.finish_rule_copy("a", Ok(result.clone()), &v.ui);
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    result
+}
+
+#[test]
+fn bareed_rules_say_they_run_on_this_account() {
+    let _lang = english();
+    let v = rules_layout_view();
+    let source =
+        v.w.entries
+            .iter()
+            .find(|e| e.id == "@rules/")
+            .expect("the Bareed rules source");
+    assert_eq!(
+        source.subtitle,
+        "Run in Bareed while it's open, on this account."
+    );
+}
+
+#[test]
+fn server_rules_offer_a_copy_to_bareed_rules() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a/r0");
+    assert!(v.tools().iter().any(|t| t == COPY), "{:?}", v.tools());
+    assert!(!v.tools().iter().any(|t| t == COPY_ALL), "{:?}", v.tools());
+    assert_eq!(v.w.row_context(rule_index(&v, "@rules/a/r0")), [COPY]);
+    pick(&mut v, "@rules/a");
+    assert!(v.tools().iter().any(|t| t == COPY_ALL), "{:?}", v.tools());
+    assert!(!v.tools().iter().any(|t| t == COPY), "{:?}", v.tools());
+    assert_eq!(v.w.row_context(rule_index(&v, "@rules/a")), [COPY_ALL]);
+    // Bareed rules are already Bareed rules.
+    pick(&mut v, "@rules/");
+    assert!(
+        !v.tools().iter().any(|t| t == COPY || t == COPY_ALL),
+        "{:?}",
+        v.tools()
+    );
+    assert!(v.w.row_context(rule_index(&v, "@rules/")).is_empty());
+}
+
+#[test]
+fn copying_asks_once_with_what_copies_in_full_and_in_part() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    assert_eq!(v.ui.get_form(), FORM);
+    assert_eq!(v.ui.get_form_title(), "Copy 10 rules to Bareed rules?");
+    assert_eq!(
+        v.ui.get_form_message(),
+        "9 rules copy in full.\n1 rule copies in part, and its copy will be turned off.\nBareed rules run only while Bareed is open."
+    );
+    // Seven of the nine are turned on, on the server.
+    assert_eq!(
+        v.ui.get_form_check_text(),
+        "Turn off the 7 server rules that copy in full"
+    );
+    assert!(
+        !v.ui.get_form_check(),
+        "turning server rules off is never chosen for the reader"
+    );
+    assert_eq!(
+        v.ui.get_form_actions()
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>(),
+        ["Cancel", "Copy"]
+    );
+    let request =
+        v.w.submit("Copy", &v.ui)
+            .unwrap()
+            .expect("a request to copy the rules");
+    assert_eq!(request["op"], "import-server-rules");
+    assert_eq!(request["account"], "a");
+    assert_eq!(request["turnOff"], false);
+    assert_eq!(request["rules"].as_array().map(Vec::len), Some(10));
+    assert_eq!(request["names"][7], "Invoices and receipts");
+    assert_eq!(v.ui.get_form(), "");
+    assert_eq!(v.ui.get_form_check_text(), "");
+}
+
+#[test]
+fn one_picked_rule_is_copied_alone_and_the_tick_asks_to_turn_it_off() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a/r1");
+    v.command(COPY).unwrap();
+    assert_eq!(v.ui.get_form_title(), "Copy 1 rule to Bareed rules?");
+    assert_eq!(
+        v.ui.get_form_check_text(),
+        "Turn off the 1 server rule that copies in full"
+    );
+    v.ui.set_form_check(true);
+    let request =
+        v.w.submit("Copy", &v.ui)
+            .unwrap()
+            .expect("a request to copy the rule");
+    assert_eq!(request["turnOff"], true);
+    assert_eq!(request["rules"].as_array().map(Vec::len), Some(1));
+    assert_eq!(request["rules"][0]["id"], "r1");
+    assert!(
+        !v.ui.get_form_check(),
+        "the tick does not stay for the next question"
+    );
+}
+
+#[test]
+fn a_server_that_cannot_turn_rules_off_is_not_offered_to() {
+    let _lang = english();
+    for capability in ["toggle", "singleActive"] {
+        let mut v = rules_layout_view();
+        // Gmail filters have no off; a server that runs one script turns the others off itself.
+        v.w.server.cache.get_mut("a").unwrap().1["capabilities"][capability] =
+            json!(capability == "singleActive");
+        pick(&mut v, "@rules/a");
+        v.command(COPY_ALL).unwrap();
+        assert_eq!(v.ui.get_form(), FORM, "{capability}");
+        assert_eq!(v.ui.get_form_check_text(), "", "{capability}");
+        v.ui.set_form_check(true);
+        let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+        assert_eq!(request["turnOff"], false, "{capability}");
+    }
+}
+
+#[test]
+fn copies_follow_the_rules_already_there_and_the_result_is_told_in_a_bar() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    let result = copied(&mut v, request);
+    assert_eq!(result["import"]["copied"], 9);
+    assert_eq!(result["import"]["partial"], 1);
+    let status = v.ui.get_status().to_string();
+    assert_eq!(status, "Copied 10 rules to Bareed rules. 1 needs a look.");
+    assert_eq!(v.ui.get_status_bar_for(), status.as_str());
+    assert_eq!(v.ui.get_status_action(), SHOW);
+    // After the three already there, in the order the server runs them.
+    let names: Vec<String> = v
+        .store
+        .rules("a")
+        .unwrap()
+        .iter()
+        .map(|r| val(r, "/name"))
+        .collect();
+    assert_eq!(names.len(), 13, "{names:?}");
+    assert_eq!(names[3], "Messages from FedEx Case Reply");
+    assert_eq!(names[10], "Invoices and receipts");
+    assert_eq!(names[12], "Old newsletters");
+    let rules = v.store.rules("a").unwrap();
+    // On as the server rule is; the one copied in part is off and says why.
+    assert_eq!(rules[3]["enabled"], true);
+    assert_eq!(rules[3]["source"]["account"], "a");
+    assert_eq!(rules[3]["source"]["serverId"], "r0");
+    assert_eq!(
+        rules[7]["enabled"], false,
+        "Kickstarter's rule is off on the server"
+    );
+    assert_eq!(rules[10]["enabled"], false);
+    assert_eq!(
+        rules[10]["source"]["gaps"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(rules[12]["enabled"], false);
+}
+
+#[test]
+fn show_lists_the_copies_that_need_a_look() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    copied(&mut v, request);
+    v.command(SHOW).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.section, "Rules");
+    assert_eq!(v.w.server.view.filter, "With problems");
+    assert_eq!(v.w.row_id, "@rules/");
+    let listed = rule_titles(&v);
+    assert!(
+        listed.iter().any(|t| t == "Invoices and receipts"),
+        "{listed:?}"
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|t| t == "Travel bookings" || t == "Sweep"),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn a_second_copy_skips_what_was_already_copied() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    let request = confirmed(&mut v);
+    copied(&mut v, request);
+    let request = confirmed(&mut v);
+    let result = copied(&mut v, request);
+    assert_eq!(result["import"]["copied"], 0);
+    assert_eq!(result["import"]["already"], 10);
+    assert_eq!(v.store.rules("a").unwrap().len(), 13);
+    assert_eq!(
+        v.ui.get_status(),
+        "No rules were copied. 10 were already copied."
+    );
+    assert_eq!(v.ui.get_status_action(), "");
+}
+
+#[test]
+fn a_failed_copy_says_so() {
+    let _lang = english();
+    let mut v = rules_layout_view();
+    confirmed(&mut v);
+    v.w.finish_rule_copy("a", Err("The disk is full.".into()), &v.ui);
+    assert_eq!(
+        v.ui.get_status(),
+        "Couldn't copy the rules. The disk is full."
+    );
+}
+
+#[test]
+fn the_question_and_the_result_are_told_in_arabic() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    let mut v = rules_layout_view();
+    pick(&mut v, "@rules/a");
+    v.command(COPY_ALL).unwrap();
+    assert_eq!(v.ui.get_form_title(), "نسخ 10 قواعد إلى قواعد بريد؟");
+    assert!(v
+        .ui
+        .get_form_message()
+        .contains("تعمل قواعد بريد فقط ما دام بريد مفتوحًا."));
+    assert_eq!(v.ui.get_form_check_text(), "إيقاف 7 قواعد خادم تُنسخ كاملة");
+    let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
+    copied(&mut v, request);
+    assert_eq!(
+        v.ui.get_status(),
+        "نُسخت 10 قواعد إلى قواعد بريد. واحدة تحتاج إلى مراجعة."
+    );
+}

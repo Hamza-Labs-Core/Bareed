@@ -3871,6 +3871,61 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             result["batch"] = json!({"done":done,"failed":failed});
             return Ok(result);
         }
+        // Server rules copied to the same account's Bareed rules, in the
+        // order they run on the server and after the rules already there;
+        // then, when asked, the ones copied whole are turned off there.
+        "import-server-rules" => {
+            use crate::server_rules::to_local;
+            let config = s.config(account)?;
+            let folders = to_local::folders(&config);
+            let cx = to_local::Context {
+                account,
+                imap: config["provider"] == "imap",
+                folders: &folders,
+                labels: &req["labels"],
+            };
+            let rules = req["rules"].as_array().cloned().unwrap_or_default();
+            let names: Vec<String> = req["names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| n.as_str().unwrap_or_default().to_owned())
+                .collect();
+            let mut existing = s.rules(account)?;
+            // Each copy is stored after the one before it, so they list in the server's order.
+            let mut last = String::new();
+            let mut save = |rule: &Value| -> Result<String> {
+                for _ in 0..50 {
+                    let id = s.save_item(account, "Rules", rule.clone())?;
+                    if id > last {
+                        last = id.clone();
+                        return Ok(id);
+                    }
+                    s.remove(account, "Rules", &id)?;
+                }
+                Err(crate::i18n::tr("Couldn't save the rule in order.").into())
+            };
+            let outcome = to_local::copy_all(&rules, &names, &cx, &mut existing, &mut save);
+            let mut result = json!({});
+            let mut turned_off = 0;
+            let mut still_on = vec![];
+            if req["turnOff"] == true && !outcome.whole.is_empty() {
+                for &k in &outcome.whole {
+                    let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
+                    match call(s, &config, json!({"op":"server-rules","change":change})) {
+                        Ok(_) => turned_off += 1,
+                        Err(e) => still_on.push(json!({"label": names.get(k).cloned().unwrap_or_default(), "problem": e.to_string()})),
+                    }
+                }
+                result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
+                    .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+            }
+            let mut report = outcome.report;
+            report["turnedOff"] = json!(turned_off);
+            report["stillOn"] = json!(still_on);
+            result["import"] = report;
+            return Ok(result);
+        }
         // A rule's row turns it on or off as Toggle does, whether or not
         // the rule has been read into the reading pane yet.
         "toggle-rule" => {

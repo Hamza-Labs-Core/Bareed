@@ -158,7 +158,7 @@ enum Token {
     Advanced,
     Text,
 }
-fn friendly(key: &str) -> String {
+pub(super) fn friendly(key: &str) -> String {
     match key {
         "valid_notify_method" => "Valid notification method".into(),
         "notify_method_capability" => "Notification capability".into(),

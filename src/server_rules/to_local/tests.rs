@@ -1,0 +1,674 @@
+use super::*;
+use crate::i18n::{test_support::ScopedLang, Lang};
+
+fn folders() -> Vec<Folder> {
+    [
+        ("inbox-id", "Inbox", "inbox"),
+        ("trash-id", "Trash", "trash"),
+        ("junk-id", "Junk", "junk"),
+        ("archive-id", "Archive", "archive"),
+        ("f-ship", "Shipping", ""),
+        ("f-work", "Work", ""),
+    ]
+    .into_iter()
+    .map(|(id, name, role)| Folder {
+        id: id.into(),
+        name: name.into(),
+        role: role.into(),
+    })
+    .collect()
+}
+fn labels() -> Value {
+    json!({"Label_1": "Shipping", "Label_2": "Nowhere", "Label_3": "Work"})
+}
+/// The one Bareed rule `rule` is copied as.
+fn one(rule: Value) -> Copy {
+    let mut copies = all(rule);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    copies.remove(0)
+}
+fn all(rule: Value) -> Vec<Copy> {
+    let (folders, labels) = (folders(), labels());
+    let cx = Context {
+        account: "a",
+        imap: false,
+        folders: &folders,
+        labels: &labels,
+    };
+    map(&rule, "Named", &cx)
+}
+/// What was left out, as English tells it; a Microsoft part by its key.
+fn told(copy: &Copy) -> Vec<String> {
+    copy.gaps
+        .iter()
+        .map(|g| gap_text(g, &|key| key.to_owned()))
+        .collect()
+}
+fn graph(conditions: Value, actions: Value) -> Value {
+    json!({"id": "g1", "displayName": "Named", "isEnabled": true, "conditions": conditions, "actions": actions})
+}
+fn gmail(criteria: Value, action: Value) -> Value {
+    json!({"id": "f1", "criteria": criteria, "action": action})
+}
+fn sieve(script: &str) -> Value {
+    json!({"id": "s1", "script": script, "enabled": true})
+}
+
+#[test]
+fn a_microsoft_rule_that_fits_is_copied_whole_and_on() {
+    let c = one(graph(
+        json!({"senderContains": ["fedex.com"]}),
+        json!({"moveToFolder": "f-ship", "markAsRead": true, "stopProcessingRules": true}),
+    ));
+    assert_eq!(c.fit, Fit::Full);
+    assert!(c.gaps.is_empty());
+    assert_eq!(c.name, "Named");
+    assert_eq!(c.server_id, "g1");
+    assert_eq!(c.rule["name"], "Named");
+    assert_eq!(c.rule["enabled"], true);
+    assert_eq!(c.rule["stop"], true);
+    assert_eq!(c.rule["mode"], "all");
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "sender", "op": "contains", "value": "fedex.com"}])
+    );
+    // The move comes after what marks the message.
+    assert_eq!(
+        c.rule["actions"],
+        json!([{"type": "mark read"}, {"type": "move", "value": "f-ship"}])
+    );
+    assert_eq!(c.rule["source"]["account"], "a");
+    assert_eq!(c.rule["source"]["serverId"], "g1");
+    assert_eq!(c.rule["source"]["fingerprint"], c.fingerprint.as_str());
+    assert!(c.rule["source"]["gaps"].is_null());
+}
+
+#[test]
+fn a_microsoft_rule_that_is_off_is_copied_off() {
+    let mut rule = graph(
+        json!({"subjectContains": ["invoice"]}),
+        json!({"markAsRead": true}),
+    );
+    rule["isEnabled"] = json!(false);
+    let c = one(rule);
+    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(c.rule["enabled"], false);
+}
+
+#[test]
+fn microsoft_conditions_become_the_same_matches() {
+    let conditions =
+        |c: Value| one(graph(c, json!({"markAsRead": true}))).rule["conditions"].clone();
+    assert_eq!(
+        conditions(json!({"fromAddresses": [{"emailAddress": {"address": "boss@x.test"}}]})),
+        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+    );
+    assert_eq!(
+        conditions(json!({"bodyOrSubjectContains": ["booking"]})),
+        json!([
+            {"field": "subject", "op": "contains", "value": "booking"},
+            {"field": "body", "op": "contains", "value": "booking"}
+        ])
+    );
+    assert_eq!(
+        conditions(json!({"hasAttachments": true})),
+        json!([{"field": "attachments", "op": "equals", "value": "yes"}])
+    );
+    // Any of the values of one condition holding is the rule holding.
+    let c = one(graph(
+        json!({"senderContains": ["a.test", "b.test"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(c.rule["mode"], "any");
+    assert_eq!(c.rule["conditions"].as_array().map(Vec::len), Some(2));
+    // An exception holds the rule back.
+    let mut rule = graph(
+        json!({"subjectContains": ["invoice"]}),
+        json!({"markAsRead": true}),
+    );
+    rule["exceptions"] = json!({"senderContains": ["boss@x.test"]});
+    let c = one(rule);
+    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(
+        c.rule["exceptions"],
+        json!([{"field": "sender", "op": "contains", "value": "boss@x.test"}])
+    );
+}
+
+#[test]
+fn what_only_a_server_can_do_is_left_out_and_the_copy_is_off() {
+    let _lang = ScopedLang::new(Lang::En);
+    let c = one(graph(
+        json!({"senderContains": ["fedex.com"]}),
+        json!({"moveToFolder": "f-ship", "forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(
+        c.rule["enabled"], false,
+        "a copy that leaves something out waits for a look"
+    );
+    assert_eq!(
+        c.rule["actions"],
+        json!([{"type": "move", "value": "f-ship"}])
+    );
+    assert_eq!(
+        told(&c),
+        ["forwardTo boss@x.test isn't available in Bareed rules"]
+    );
+    assert_eq!(c.rule["source"]["gaps"], json!(c.gaps));
+    for server_only in [
+        "permanentDelete",
+        "redirectTo",
+        "forwardAsAttachmentTo",
+        "copyToFolder",
+        "markImportance",
+    ] {
+        let mut actions = json!({"markAsRead": true});
+        actions[server_only] = if server_only == "copyToFolder" {
+            json!("f-work")
+        } else {
+            json!(true)
+        };
+        let c = one(graph(json!({"subjectContains": ["x"]}), actions));
+        assert_eq!(c.fit, Fit::Partial, "{server_only}");
+        assert_eq!(c.rule["enabled"], false, "{server_only}");
+    }
+}
+
+#[test]
+fn a_match_bareed_cannot_make_is_never_loosened() {
+    let _lang = ScopedLang::new(Lang::En);
+    // Beside another condition, several values can't be kept as "any of".
+    let c = one(graph(
+        json!({"senderContains": ["a.test", "b.test"], "subjectContains": ["invoice"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(told(&c), ["senderContains a.test; b.test can't be combined with the other conditions in Bareed rules"]);
+    // A condition Bareed has no match for is named, not guessed at.
+    let c = one(graph(
+        json!({"subjectContains": ["invoice"], "headerContains": ["X-List"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "subject", "op": "contains", "value": "invoice"}])
+    );
+    assert_eq!(
+        told(&c),
+        ["headerContains X-List isn't available in Bareed rules"]
+    );
+}
+
+#[test]
+fn a_rule_with_nothing_bareed_can_run_is_not_copied() {
+    let _lang = ScopedLang::new(Lang::En);
+    // No condition Bareed can match.
+    let c = one(graph(
+        json!({"headerContains": ["X-List"]}),
+        json!({"markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::None);
+    assert!(c.rule.is_null());
+    assert_eq!(
+        told(&c),
+        ["headerContains X-List isn't available in Bareed rules"]
+    );
+    // Nothing Bareed can do.
+    let c = one(graph(
+        json!({"subjectContains": ["x"]}),
+        json!({"forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+    ));
+    assert_eq!(c.fit, Fit::None);
+    assert!(c.rule.is_null());
+    // It runs on all mail.
+    let c = one(graph(json!({}), json!({"markAsRead": true})));
+    assert_eq!(c.fit, Fit::None);
+    assert_eq!(
+        told(&c),
+        ["It runs on every message, and Bareed rules need a condition"]
+    );
+}
+
+#[test]
+fn a_folder_that_is_gone_is_a_gap() {
+    let _lang = ScopedLang::new(Lang::En);
+    let c = one(graph(
+        json!({"subjectContains": ["x"]}),
+        json!({"moveToFolder": "gone", "markAsRead": true}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["actions"], json!([{"type": "mark read"}]));
+    assert_eq!(
+        told(&c),
+        ["The folder it moves mail to wasn't found on this account"]
+    );
+    let c = one(graph(
+        json!({"subjectContains": ["x"]}),
+        json!({"moveToFolder": "gone"}),
+    ));
+    assert_eq!(c.fit, Fit::None);
+    // Gmail names the label, and a Sieve script the mailbox.
+    let c = one(gmail(
+        json!({"from": "news@shop.example"}),
+        json!({"addLabelIds": ["Label_2"], "removeLabelIds": ["INBOX", "UNREAD"]}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(
+        told(&c),
+        ["The folder Nowhere wasn't found on this account"]
+    );
+    let c = one(sieve(
+        "require [\"fileinto\", \"imap4flags\"];\nif header :contains \"Subject\" \"x\" {\n    addflag \"\\\\Seen\";\n    fileinto \"Nope\";\n}\n",
+    ));
+    assert_eq!(c.fit, Fit::Partial, "{:?}", told(&c));
+    assert_eq!(told(&c), ["The folder Nope wasn't found on this account"]);
+    assert_eq!(c.rule["actions"], json!([{"type": "mark read"}]));
+}
+
+#[test]
+fn gmail_labels_become_moves_categories_and_marks() {
+    let actions = |action: Value| {
+        let c = one(gmail(json!({"from": "news@shop.example"}), action));
+        assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
+        // A Gmail filter is on for as long as it exists.
+        assert_eq!(c.rule["enabled"], true);
+        c.rule["actions"].clone()
+    };
+    // A label with Skip the Inbox files the message in the label's folder.
+    assert_eq!(
+        actions(json!({"addLabelIds": ["Label_1"], "removeLabelIds": ["INBOX"]})),
+        json!([{"type": "move", "value": "f-ship"}])
+    );
+    // A label alone is a category.
+    assert_eq!(
+        actions(json!({"addLabelIds": ["Label_1"]})),
+        json!([{"type": "categorize", "value": "Shipping"}])
+    );
+    assert_eq!(
+        actions(json!({"removeLabelIds": ["UNREAD"]})),
+        json!([{"type": "mark read"}])
+    );
+    assert_eq!(
+        actions(json!({"addLabelIds": ["STARRED"]})),
+        json!([{"type": "flag"}])
+    );
+    assert_eq!(
+        actions(json!({"addLabelIds": ["TRASH"]})),
+        json!([{"type": "move", "value": "trash-id"}])
+    );
+    assert_eq!(
+        actions(json!({"addLabelIds": ["SPAM"]})),
+        json!([{"type": "move", "value": "junk-id"}])
+    );
+    // Skip the Inbox alone archives.
+    assert_eq!(
+        actions(json!({"removeLabelIds": ["INBOX"]})),
+        json!([{"type": "move", "value": "archive-id"}])
+    );
+    // One label is the folder, the next a category; the move comes last.
+    assert_eq!(
+        actions(
+            json!({"addLabelIds": ["Label_1", "Label_3", "STARRED"], "removeLabelIds": ["INBOX", "UNREAD"]})
+        ),
+        json!([
+            {"type": "categorize", "value": "Work"},
+            {"type": "mark read"},
+            {"type": "flag"},
+            {"type": "move", "value": "f-ship"}
+        ])
+    );
+}
+
+#[test]
+fn gmail_criteria_become_matches_only_when_they_mean_the_same() {
+    let _lang = ScopedLang::new(Lang::En);
+    let read = json!({"removeLabelIds": ["UNREAD"]});
+    let c = one(gmail(json!({"from": "news@shop.example"}), read.clone()));
+    assert_eq!(c.name, "Named");
+    assert_eq!(c.server_id, "f1");
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "sender", "op": "equals", "value": "news@shop.example"}])
+    );
+    // A domain is its mail and the mail of its parts.
+    let c = one(gmail(json!({"from": "shop.example"}), read.clone()));
+    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(c.rule["mode"], "any");
+    assert_eq!(
+        c.rule["conditions"],
+        json!([
+            {"field": "sender", "op": "ends with", "value": "@shop.example"},
+            {"field": "sender", "op": "ends with", "value": ".shop.example"}
+        ])
+    );
+    // Every word of a subject, or its quoted phrase.
+    let c = one(gmail(json!({"subject": "weekly report"}), read.clone()));
+    assert_eq!(c.fit, Fit::Full);
+    assert_eq!(c.rule["mode"], "all");
+    assert_eq!(
+        c.rule["conditions"],
+        json!([
+            {"field": "subject", "op": "contains", "value": "weekly"},
+            {"field": "subject", "op": "contains", "value": "report"}
+        ])
+    );
+    let c = one(gmail(json!({"subject": "\"weekly report\""}), read.clone()));
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "subject", "op": "contains", "value": "weekly report"}])
+    );
+    // A search is Gmail's own: left out, and with nothing else to match, not copied.
+    let c = one(gmail(
+        json!({"from": "news@shop.example", "query": "has:drive larger:5M"}),
+        read.clone(),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(
+        told(&c),
+        ["Has the words has:drive larger:5M isn't available in Bareed rules"]
+    );
+    let c = one(gmail(json!({"query": "has:drive"}), read.clone()));
+    assert_eq!(c.fit, Fit::None);
+    // A name is not an address.
+    let c = one(gmail(json!({"from": "John"}), read.clone()));
+    assert_eq!(c.fit, Fit::None);
+    assert_eq!(told(&c), ["From John isn't available in Bareed rules"]);
+    // Forwarding is the server's.
+    let c = one(gmail(
+        json!({"from": "news@shop.example"}),
+        json!({"removeLabelIds": ["UNREAD"], "forward": "me@other.test"}),
+    ));
+    assert_eq!(c.fit, Fit::Partial);
+    assert_eq!(
+        told(&c),
+        ["Forward it to me@other.test isn't available in Bareed rules"]
+    );
+}
+
+const TWO_BLOCKS: &str = "require [\"fileinto\", \"imap4flags\"];\nif header :contains \"Subject\" \"invoice\" {\n    fileinto \"Shipping\";\n    stop;\n}\nelsif address :is \"From\" \"boss@x.test\" {\n    addflag \"\\\\Flagged\";\n}\n";
+
+#[test]
+fn a_sieve_script_is_one_rule_for_each_block() {
+    let copies = all(sieve(TWO_BLOCKS));
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let (first, second) = (&copies[0], &copies[1]);
+    assert_eq!(first.fit, Fit::Full, "{:?}", first.gaps);
+    assert_eq!(first.name, "Named (1)");
+    assert_eq!(first.server_id, "s1#1");
+    assert_eq!(first.rule["enabled"], true);
+    assert_eq!(first.rule["stop"], true);
+    assert_eq!(
+        first.rule["conditions"],
+        json!([{"field": "subject", "op": "contains", "value": "invoice"}])
+    );
+    assert_eq!(
+        first.rule["actions"],
+        json!([{"type": "move", "value": "f-ship"}])
+    );
+    // The second runs only when the first did not match.
+    assert_eq!(second.fit, Fit::Full, "{:?}", second.gaps);
+    assert_eq!(second.name, "Named (2)");
+    assert_eq!(second.server_id, "s1#2");
+    assert_eq!(
+        second.rule["conditions"],
+        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+    );
+    assert_eq!(
+        second.rule["exceptions"],
+        json!([{"field": "subject", "op": "contains", "value": "invoice"}])
+    );
+    assert_eq!(second.rule["actions"], json!([{"type": "flag"}]));
+    assert_ne!(first.fingerprint, second.fingerprint);
+}
+
+#[test]
+fn a_sieve_script_with_one_block_keeps_its_name() {
+    let mut rule = sieve("require \"fileinto\";\nif address :domain :is \"From\" \"shop.example\" {\n    fileinto \"Work\";\n}\n");
+    let c = one(rule.clone());
+    assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
+    assert_eq!(c.name, "Named");
+    assert_eq!(c.server_id, "s1");
+    assert_eq!(c.rule["enabled"], true);
+    assert_eq!(
+        c.rule["conditions"],
+        json!([{"field": "sender", "op": "ends with", "value": "@shop.example"}])
+    );
+    assert_eq!(
+        c.rule["actions"],
+        json!([{"type": "move", "value": "f-work"}])
+    );
+    // A script that is not the active one is copied off.
+    rule["enabled"] = json!(false);
+    assert_eq!(one(rule).rule["enabled"], false);
+}
+
+#[test]
+fn what_sieve_does_on_the_server_is_left_out() {
+    let _lang = ScopedLang::new(Lang::En);
+    for server_only in [
+        "redirect \"me@other.test\";",
+        "vacation \"Away\";",
+        "reject \"No\";",
+        "discard;",
+    ] {
+        let script = format!("if header :contains \"Subject\" \"x\" {{\n    fileinto \"Work\";\n    {server_only}\n}}\n");
+        let c = one(sieve(&script));
+        assert_eq!(c.fit, Fit::Partial, "{server_only}: {:?}", told(&c));
+        assert_eq!(c.rule["enabled"], false, "{server_only}");
+        let told = told(&c);
+        assert_eq!(told.len(), 1, "{server_only}: {told:?}");
+        assert!(
+            told[0].ends_with(" isn't available in Bareed rules"),
+            "{told:?}"
+        );
+        assert!(
+            told[0].starts_with(server_only.split([' ', ';']).next().unwrap()),
+            "{told:?}"
+        );
+    }
+    // A match Bareed rules can't make is not turned into "contains".
+    let c = one(sieve(
+        "require \"regex\";\nif header :regex \"Subject\" \"inv.*\" {\n    fileinto \"Work\";\n}\n",
+    ));
+    assert_eq!(c.fit, Fit::None);
+    assert!(c.rule.is_null());
+    // A command outside any test runs on all mail.
+    let c = one(sieve("require \"fileinto\";\nfileinto \"Work\";\n"));
+    assert_eq!(c.fit, Fit::None);
+}
+
+fn microsoft_set() -> (Vec<Value>, Vec<String>) {
+    let mut off = graph(
+        json!({"subjectContains": ["newsletter"]}),
+        json!({"markAsRead": true}),
+    );
+    off["id"] = json!("g-off");
+    off["isEnabled"] = json!(false);
+    let mut part = graph(
+        json!({"subjectContains": ["invoice"]}),
+        json!({"markAsRead": true, "markImportance": "high"}),
+    );
+    part["id"] = json!("g-part");
+    let mut none = graph(
+        json!({"subjectContains": ["x"]}),
+        json!({"permanentDelete": true}),
+    );
+    none["id"] = json!("g-none");
+    let rules = vec![
+        graph(
+            json!({"senderContains": ["fedex.com"]}),
+            json!({"moveToFolder": "f-ship"}),
+        ),
+        part,
+        off,
+        none,
+    ];
+    let names = ["FedEx", "Invoices", "Newsletters", "Purge"]
+        .map(String::from)
+        .to_vec();
+    (rules, names)
+}
+/// Copies `rules`, storing each copy in `stored` under a new ID.
+fn copy_into(rules: &[Value], names: &[String], stored: &mut Vec<Value>) -> Outcome {
+    let (folders, labels) = (folders(), labels());
+    let cx = Context {
+        account: "a",
+        imap: false,
+        folders: &folders,
+        labels: &labels,
+    };
+    let mut next = stored.len();
+    let mut save = |_: &Value| -> crate::Result<String> {
+        next += 1;
+        Ok(format!("id{next:03}"))
+    };
+    copy_all(rules, names, &cx, stored, &mut save)
+}
+
+#[test]
+fn copies_keep_the_servers_order_and_only_whole_ones_are_turned_off() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (rules, names) = microsoft_set();
+    let mut stored = vec![json!({"id": "id000", "name": "Mine"})];
+    let outcome = copy_into(&rules, &names, &mut stored);
+    assert_eq!(outcome.report["copied"], 2);
+    assert_eq!(outcome.report["partial"], 1);
+    assert_eq!(outcome.report["already"], 0);
+    assert_eq!(outcome.report["skipped"].as_array().map(Vec::len), Some(1));
+    assert_eq!(outcome.report["skipped"][0]["label"], "Purge");
+    assert_eq!(outcome.report["failed"], json!([]));
+    let stored_names: Vec<String> = stored.iter().map(|r| val(r, "/name")).collect();
+    assert_eq!(stored_names, ["Mine", "FedEx", "Invoices", "Newsletters"]);
+    // Only a rule copied whole that is on is turned off on the server:
+    // not the one copied in part, the one already off, or the one not copied.
+    assert_eq!(outcome.whole, [0]);
+}
+
+#[test]
+fn a_rule_copied_before_is_skipped_and_a_changed_one_is_copied_anew() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (mut rules, names) = microsoft_set();
+    let mut stored = vec![];
+    copy_into(&rules, &names, &mut stored);
+    assert_eq!(stored.len(), 3);
+    let again = copy_into(&rules, &names, &mut stored);
+    assert_eq!(again.report["copied"], 0);
+    assert_eq!(again.report["partial"], 0);
+    assert_eq!(again.report["already"], 3);
+    assert_eq!(stored.len(), 3, "nothing is copied twice");
+    // The rule changed on the server: a new copy, and the old one is kept.
+    rules[0]["actions"]["markAsRead"] = json!(true);
+    let changed = copy_into(&rules, &names, &mut stored);
+    assert_eq!(changed.report["copied"], 1);
+    assert_eq!(changed.report["already"], 2);
+    assert_eq!(stored.len(), 4);
+    assert_eq!(stored[0]["name"], "FedEx");
+    assert_eq!(
+        stored[0]["actions"],
+        json!([{"type": "move", "value": "f-ship"}])
+    );
+    assert_eq!(stored[3]["name"], "FedEx (updated)");
+    assert_eq!(stored[3]["source"]["serverId"], "g1");
+    // A server that lists a rule's fields in another order has not changed it.
+    let reordered: Value = serde_json::from_str(
+        r#"{"actions":{"markAsRead":true,"moveToFolder":"f-ship"},"conditions":{"senderContains":["fedex.com"]},"isEnabled":true,"displayName":"Named","id":"g1"}"#,
+    )
+    .unwrap();
+    rules[0] = reordered;
+    assert_eq!(copy_into(&rules, &names, &mut stored).report["already"], 3);
+}
+
+#[test]
+fn a_copy_that_cannot_be_stored_is_told_and_the_rest_go_on() {
+    let (rules, names) = microsoft_set();
+    let (folders, labels) = (folders(), labels());
+    let cx = Context {
+        account: "a",
+        imap: false,
+        folders: &folders,
+        labels: &labels,
+    };
+    let mut stored = vec![];
+    let mut calls = 0;
+    let mut save = |_: &Value| -> crate::Result<String> {
+        calls += 1;
+        if calls == 1 {
+            Err("The disk is full.".into())
+        } else {
+            Ok(format!("id{calls}"))
+        }
+    };
+    let outcome = copy_all(&rules, &names, &cx, &mut stored, &mut save);
+    assert_eq!(
+        outcome.report["failed"],
+        json!([{"label": "FedEx", "problem": "The disk is full."}])
+    );
+    assert_eq!(outcome.report["copied"], 1);
+    assert_eq!(outcome.report["partial"], 1);
+    assert!(
+        outcome.whole.is_empty(),
+        "a rule that was not stored stays on, on the server"
+    );
+}
+
+#[test]
+fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
+    let _lang = ScopedLang::new(Lang::Ar);
+    let (folders, labels) = (folders(), labels());
+    let cx = Context {
+        account: "a",
+        imap: false,
+        folders: &folders,
+        labels: &labels,
+    };
+    let rule = graph(
+        json!({"subjectContains": ["فاتورة"]}),
+        json!({"markAsRead": true, "forwardTo": [{"emailAddress": {"address": "boss@x.test"}}]}),
+    );
+    let c = map(&rule, "فواتير المورّدين", &cx).remove(0);
+    assert_eq!(c.name, "فواتير المورّدين");
+    assert_eq!(c.rule["name"], "فواتير المورّدين");
+    assert_eq!(c.rule["conditions"][0]["value"], "فاتورة");
+    let told = gap_text(&c.gaps[0], &|_| "إعادة التوجيه إلى".to_owned());
+    assert_eq!(told, "إعادة التوجيه إلى boss@x.test غير متاح في قواعد بريد");
+    // A changed rule's new copy is named in Arabic too.
+    let mut stored = vec![json!({"source": {"serverId": "g1", "fingerprint": "old"}})];
+    let mut save = |_: &Value| -> crate::Result<String> { Ok("id1".into()) };
+    copy_all(
+        &[rule],
+        &["فواتير المورّدين".to_owned()],
+        &cx,
+        &mut stored,
+        &mut save,
+    );
+    assert_eq!(stored[1]["name"], "فواتير المورّدين (محدَّثة)");
+    for template in GAP_TEMPLATES {
+        let arabic = crate::i18n::tr_str(template);
+        assert_ne!(arabic, template, "no Arabic for {template:?}");
+        assert_eq!(
+            arabic.contains("{}"),
+            template.contains("{}"),
+            "{template:?}"
+        );
+        assert!(gap_template_known(template), "{template:?}");
+    }
+}
+/// Every listed sentence is one `gap_template` gives.
+fn gap_template_known(template: &str) -> bool {
+    [
+        "folder",
+        "combine",
+        "branch",
+        "always",
+        "nothing",
+        "unread",
+        "unavailable",
+    ]
+    .iter()
+    .any(|kind| gap_template(kind, true) == template || gap_template(kind, false) == template)
+}

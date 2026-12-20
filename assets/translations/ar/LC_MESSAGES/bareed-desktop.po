@@ -3965,8 +3965,8 @@ msgstr "عودة"
 msgid "Rule contains an error"
 msgstr "يوجد خطأ في القاعدة"
 
-msgid "Run in Bareed while it's open, on all accounts."
-msgstr "تعمل على جميع الحسابات ما دام تطبيق بريد مفتوحًا."
+msgid "Run in Bareed while it's open, on this account."
+msgstr "تعمل على هذا الحساب ما دام تطبيق بريد مفتوحًا."
 
 msgid "Run on %1's servers, even when Bareed is closed."
 msgstr "تعمل على خوادم %1 حتى عند إغلاق بريد."
@@ -5262,8 +5262,8 @@ msgstr "لا يشارك Proton Mail Bridge الفلاتر مع التطبيقا�
 msgid "This server doesn't offer server rules. Use Bareed rules instead. They run while Bareed is open."
 msgstr "لا يوفّر هذا الخادم قواعد خادم. استخدم قواعد بريد بدلًا منها، فهي تعمل ما دام بريد مفتوحًا."
 
-msgid "Bareed rules run on this computer while Bareed is open, for all your accounts. Choose New to create one."
-msgstr "تعمل قواعد بريد على هذا الجهاز ما دام بريد مفتوحًا، لجميع حساباتك. اختر «جديد» لإنشاء قاعدة."
+msgid "Bareed rules run on this computer while Bareed is open, for this account. Choose New to create one."
+msgstr "تعمل قواعد بريد على هذا الجهاز ما دام بريد مفتوحًا، لهذا الحساب. اختر «جديد» لإنشاء قاعدة."
 
 msgid "No server rules yet. Choose New to create a rule that runs on {}'s servers even when Bareed is closed."
 msgstr "لا توجد قواعد خادم بعد. اختر «جديد» لإنشاء قاعدة تعمل على خوادم {} حتى عندما يكون بريد مغلقًا."
@@ -5531,3 +5531,168 @@ msgstr "إيقاف معالجة القواعد التالية"
 
 msgid "Except {}"
 msgstr "باستثناء {}"
+
+msgid "Show"
+msgstr "عرض"
+
+msgid "Show the copied rules that need a look"
+msgstr "عرض القواعد المنسوخة التي تحتاج إلى مراجعة"
+
+msgid "Rule actions"
+msgstr "إجراءات القاعدة"
+
+msgid "Copy to Bareed rules"
+msgstr "نسخ إلى قواعد بريد"
+
+msgid "Copy all to Bareed rules"
+msgstr "نسخ الكل إلى قواعد بريد"
+
+msgid "Copy rules"
+msgstr "نسخ القواعد"
+
+msgid "Couldn't save the rule in order."
+msgstr "تعذّر حفظ القاعدة في ترتيبها."
+
+msgid "{} (updated)"
+msgstr "{} (محدَّثة)"
+
+msgid "Copied from a server rule. Left out:"
+msgstr "منسوخة من قاعدة خادم. لم يُنسخ منها:"
+
+msgid "Check the rule before you turn it on."
+msgstr "راجع القاعدة قبل تشغيلها."
+
+msgid "None of these rules can be copied to Bareed rules."
+msgstr "لا يمكن نسخ أي من هذه القواعد إلى قواعد بريد."
+
+msgid "Bareed rules run only while Bareed is open."
+msgstr "تعمل قواعد بريد فقط ما دام بريد مفتوحًا."
+
+msgid "Copying the rules…"
+msgstr "جارٍ نسخ القواعد…"
+
+msgid "Couldn't copy the rules. {}"
+msgstr "تعذّر نسخ القواعد. {}"
+
+msgid "No rules were copied."
+msgstr "لم تُنسخ أي قاعدة."
+
+msgid "{} couldn't be copied."
+msgstr "تعذّر نسخ {}."
+
+msgid "The folder {} wasn't found on this account"
+msgstr "المجلد {} غير موجود في هذا الحساب"
+
+msgid "The folder it moves mail to wasn't found on this account"
+msgstr "المجلد الذي تنقل إليه الرسائل غير موجود في هذا الحساب"
+
+msgid "{} can't be combined with the other conditions in Bareed rules"
+msgstr "لا يمكن جمع {} مع الشروط الأخرى في قواعد بريد"
+
+msgid "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep"
+msgstr "تعمل فقط عندما لا يتطابق جزء سابق من البرنامج، وهذا ما لا تحفظه قواعد بريد"
+
+msgid "It runs on every message, and Bareed rules need a condition"
+msgstr "تعمل على كل رسالة، وقواعد بريد تحتاج إلى شرط"
+
+msgid "Nothing it does is available in Bareed rules"
+msgstr "لا شيء مما تفعله متاح في قواعد بريد"
+
+msgid "Bareed couldn't read this script"
+msgstr "تعذّر على بريد قراءة هذا البرنامج"
+
+msgid "{} isn't available in Bareed rules"
+msgstr "{} غير متاح في قواعد بريد"
+
+msgid "Part of it isn't available in Bareed rules"
+msgstr "جزء منها غير متاح في قواعد بريد"
+
+msgid "{0} rule copies in full."
+msgid_plural "{0} rules copy in full."
+msgstr[0] "لا قواعد تُنسخ كاملة."
+msgstr[1] "قاعدة واحدة تُنسخ كاملة."
+msgstr[2] "قاعدتان تُنسخان كاملتين."
+msgstr[3] "{0} قواعد تُنسخ كاملة."
+msgstr[4] "{0} قاعدة تُنسخ كاملة."
+msgstr[5] "{0} قاعدة تُنسخ كاملة."
+
+msgid "{0} rule copies in part, and its copy will be turned off."
+msgid_plural "{0} rules copy in part, and their copies will be turned off."
+msgstr[0] "لا قواعد تُنسخ جزئيًا."
+msgstr[1] "قاعدة واحدة تُنسخ جزئيًا، وستكون نسختها متوقفة."
+msgstr[2] "قاعدتان تُنسخان جزئيًا، وستكون نسختاهما متوقفتين."
+msgstr[3] "{0} قواعد تُنسخ جزئيًا، وستكون نسخها متوقفة."
+msgstr[4] "{0} قاعدة تُنسخ جزئيًا، وستكون نسخها متوقفة."
+msgstr[5] "{0} قاعدة تُنسخ جزئيًا، وستكون نسخها متوقفة."
+
+msgid "{0} rule can't be copied."
+msgid_plural "{0} rules can't be copied."
+msgstr[0] "لا قواعد يتعذّر نسخها."
+msgstr[1] "قاعدة واحدة لا يمكن نسخها."
+msgstr[2] "قاعدتان لا يمكن نسخهما."
+msgstr[3] "{0} قواعد لا يمكن نسخها."
+msgstr[4] "{0} قاعدة لا يمكن نسخها."
+msgstr[5] "{0} قاعدة لا يمكن نسخها."
+
+msgid "Copy {0} rule to Bareed rules?"
+msgid_plural "Copy {0} rules to Bareed rules?"
+msgstr[0] "نسخ القواعد إلى قواعد بريد؟"
+msgstr[1] "نسخ قاعدة واحدة إلى قواعد بريد؟"
+msgstr[2] "نسخ قاعدتين إلى قواعد بريد؟"
+msgstr[3] "نسخ {0} قواعد إلى قواعد بريد؟"
+msgstr[4] "نسخ {0} قاعدة إلى قواعد بريد؟"
+msgstr[5] "نسخ {0} قاعدة إلى قواعد بريد؟"
+
+msgid "Turn off the {0} server rule that copies in full"
+msgid_plural "Turn off the {0} server rules that copy in full"
+msgstr[0] "إيقاف قواعد الخادم التي تُنسخ كاملة"
+msgstr[1] "إيقاف قاعدة الخادم الواحدة التي تُنسخ كاملة"
+msgstr[2] "إيقاف قاعدتي الخادم اللتين تُنسخان كاملتين"
+msgstr[3] "إيقاف {0} قواعد خادم تُنسخ كاملة"
+msgstr[4] "إيقاف {0} قاعدة خادم تُنسخ كاملة"
+msgstr[5] "إيقاف {0} قاعدة خادم تُنسخ كاملة"
+
+msgid "Copied {0} rule to Bareed rules."
+msgid_plural "Copied {0} rules to Bareed rules."
+msgstr[0] "لم تُنسخ أي قاعدة إلى قواعد بريد."
+msgstr[1] "نُسخت قاعدة واحدة إلى قواعد بريد."
+msgstr[2] "نُسخت قاعدتان إلى قواعد بريد."
+msgstr[3] "نُسخت {0} قواعد إلى قواعد بريد."
+msgstr[4] "نُسخت {0} قاعدة إلى قواعد بريد."
+msgstr[5] "نُسخت {0} قاعدة إلى قواعد بريد."
+
+msgid "{0} needs a look."
+msgid_plural "{0} need a look."
+msgstr[0] "لا شيء يحتاج إلى مراجعة."
+msgstr[1] "واحدة تحتاج إلى مراجعة."
+msgstr[2] "اثنتان تحتاجان إلى مراجعة."
+msgstr[3] "{0} تحتاج إلى مراجعة."
+msgstr[4] "{0} تحتاج إلى مراجعة."
+msgstr[5] "{0} تحتاج إلى مراجعة."
+
+msgid "{0} was already copied."
+msgid_plural "{0} were already copied."
+msgstr[0] "لا شيء منسوخ من قبل."
+msgstr[1] "واحدة منسوخة من قبل."
+msgstr[2] "اثنتان منسوختان من قبل."
+msgstr[3] "{0} منسوخة من قبل."
+msgstr[4] "{0} منسوخة من قبل."
+msgstr[5] "{0} منسوخة من قبل."
+
+msgid "Turned off {0} server rule."
+msgid_plural "Turned off {0} server rules."
+msgstr[0] "لم تُوقَف أي قاعدة خادم."
+msgstr[1] "أُوقفت قاعدة خادم واحدة."
+msgstr[2] "أُوقفت قاعدتا خادم."
+msgstr[3] "أُوقفت {0} قواعد خادم."
+msgstr[4] "أُوقفت {0} قاعدة خادم."
+msgstr[5] "أُوقفت {0} قاعدة خادم."
+
+msgid "{0} server rule couldn't be turned off."
+msgid_plural "{0} server rules couldn't be turned off."
+msgstr[0] "لا قواعد خادم تعذّر إيقافها."
+msgstr[1] "تعذّر إيقاف قاعدة خادم واحدة."
+msgstr[2] "تعذّر إيقاف قاعدتي خادم."
+msgstr[3] "تعذّر إيقاف {0} قواعد خادم."
+msgstr[4] "تعذّر إيقاف {0} قاعدة خادم."
+msgstr[5] "تعذّر إيقاف {0} قاعدة خادم."
