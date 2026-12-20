@@ -19500,7 +19500,7 @@ fn a_leftover_outlook_draft_is_removed_on_the_next_try() {
                 let range = head.split("content-range: bytes ").nth(1).unwrap().split("\r\n").next().unwrap().to_owned();
                 let (span, total) = range.split_once('/').unwrap();
                 let end: u64 = span.split_once('-').unwrap().1.parse().unwrap();
-                if end + 1 < total.trim().parse().unwrap() {
+                if end + 1 < total.trim().parse::<u64>().unwrap() {
                     (200, json!({"nextExpectedRanges":[format!("{}-", end + 1)]}).to_string())
                 } else {
                     (201, "{}".into())
