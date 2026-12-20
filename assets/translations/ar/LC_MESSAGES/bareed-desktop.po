@@ -2599,6 +2599,18 @@ msgstr "إجمالي حجم المرفقات {}. الحد الأقصى هو {} �
 msgid "This message is too large to download. Open it on your mail provider's website to see all of it."
 msgstr "هذه الرسالة أكبر من أن يتم تنزيلها. افتحها على موقع مزوّد بريدك لرؤيتها كاملة."
 
+msgid "This message is built in an unusual way, so Bareed shows only the first part of it."
+msgstr "هذه الرسالة مبنية بطريقة غير معتادة، لذلك يعرض بريد الجزء الأول منها فقط."
+
+msgid "This message is very long, so Bareed shows its text without formatting."
+msgstr "هذه الرسالة طويلة جدًا، لذلك يعرض بريد نصها من دون تنسيق."
+
+msgid "This message is very long, so Bareed shows only the first part of its text."
+msgstr "هذه الرسالة طويلة جدًا، لذلك يعرض بريد الجزء الأول من نصها فقط."
+
+msgid "Bareed couldn't read this message, so there is only what arrived with it, such as its sender and date. Open it on your mail provider's website to see all of it."
+msgstr "تعذّر على بريد قراءة هذه الرسالة، لذلك لا يظهر إلا ما وصل معها مثل المرسل والتاريخ. افتحها على موقع مزوّد بريدك لرؤيتها كاملة."
+
 msgid "This message has too many attachments, so Bareed kept only the first ones."
 msgstr "تحتوي هذه الرسالة على مرفقات كثيرة جدًا، لذلك احتفظ بريد بالمرفقات الأولى فقط."
 

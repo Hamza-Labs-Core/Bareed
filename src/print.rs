@@ -652,6 +652,13 @@ mod tests {
             assert!(!copy.contains("<script") && !copy.contains("javascript"), "{copy}");
             assert_eq!(copy, mime::safe_html(&copy), "{html}");
         }
+        // Nor anything else: a mark taken out after cleaning used to leave a
+        // line break that a browser drops, so the page was not what was cleaned.
+        let html = "<pre>\u{202E}\nkept</pre>";
+        let copy = body(html);
+        assert_eq!(copy, mime::safe_html(&copy));
+        let before = crate::bidi::strip_bidi_controls(&mime::safe_html(html));
+        assert_ne!(before, mime::safe_html(&before));
     }
 
     #[test]

@@ -1291,12 +1291,14 @@ fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> i
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 #[cfg(test)]
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
-    sync_with_options(io, config, c, folders, cursors, false)
+    sync_with_options(io, config, c, folders, cursors, false, &Value::Null)
 }
 
 /// Streams every folder to the desktop process. When `policy_backfill` is true,
 /// unchanged-MODSEQ folders are still scanned so cached messages lacking current
 /// picture-policy header evidence are backfilled before the marker advances.
+/// `skip` names messages that stopped an earlier process, and how often: of
+/// those only the headers are read.
 pub fn sync_with_options(
     io: &mut Io,
     config: &Value,
@@ -1304,6 +1306,7 @@ pub fn sync_with_options(
     folders: &[Value],
     cursors: &Value,
     policy_backfill: bool,
+    skip: &Value,
 ) -> Result<()> {
     let proton = config["provider"] == "proton";
     let mut labels = Sha256::new();
@@ -1531,24 +1534,7 @@ pub fn sync_with_options(
                         "remote": remote_key(&fid, validity, uid as u64),
                         "folder": fid,
                     });
-                    let mut pairs: Vec<(String, String)> = Vec::new();
-                    if !raw.is_empty() {
-                        let mut buf = raw.to_vec();
-                        if !buf.ends_with(b"\r\n\r\n") {
-                            buf.extend_from_slice(b"\r\n\r\n");
-                        }
-                        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
-                            for h in parsed.headers() {
-                                if let Some(val) = parsed
-                                    .raw_message()
-                                    .get(h.offset_start as usize..h.offset_end as usize)
-                                    .and_then(|b| std::str::from_utf8(b).ok())
-                                {
-                                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                                }
-                            }
-                        }
-                    }
+                    let pairs = mime::header_lines(raw);
                     crate::pictures::apply_policy_headers(
                         &mut patch,
                         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
@@ -1560,10 +1546,17 @@ pub fn sync_with_options(
             // message travels alone. Servers omitting SIZE get small batches.
             // One too large to download is kept as its headers and first text,
             // so that it never stops the rest of the folder.
-            let (large, uids): (Vec<u32>, Vec<u32>) = uids.into_iter().partition(|&uid| too_large(uid, &fetched));
+            let attempt = |uid: u32| skip[remote_key(&fid, validity, uid as u64)].as_u64();
+            let (large, uids): (Vec<u32>, Vec<u32>) =
+                uids.into_iter().partition(|&uid| too_large(uid, &fetched) || attempt(uid).is_some());
             let whole = body_batches(&uids, &fetched).map(|batch| (batch, "BODY.PEEK[]"));
             for (batch, body) in whole.chain(large.chunks(1).map(|batch| (batch, LARGE_BODY))) {
                 let labels = if has_gm_labels { " X-GM-LABELS" } else { "" };
+                // Bareed is told which message is under way. If this process
+                // ends or hangs on it, the next one skips it.
+                if let [uid] = batch {
+                    io.emit(&json!({"reading":remote_key(&fid, validity, *uid as u64)}))?;
+                }
                 let bodies = c.fetch(batch, &format!("({body} FLAGS INTERNALDATE{labels})"))?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
@@ -1573,9 +1566,11 @@ pub fn sync_with_options(
                         None if msg_size.is_some() => &[],
                         None => return Err("Missing IMAP body".into()),
                     };
-                    let mut msg = match msg_size {
-                        Some(size) => mime::read_large(raw, size, received(&row)),
-                        None => mime::read(raw, received(&row)),
+                    io.emit(&json!({"reading":remote_key(&fid, validity, uid as u64)}))?;
+                    let mut msg = match (attempt(uid), msg_size) {
+                        (Some(attempt), _) => mime::read_skipped(raw, attempt, received(&row)),
+                        (_, Some(size)) => mime::read_large(raw, size, received(&row)),
+                        _ => mime::read(raw, received(&row)),
                     };
                     msg["size"] = json!(msg_size.unwrap_or(raw.len() as u64));
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());

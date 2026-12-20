@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 mod clean;
+mod limits;
+pub(crate) use limits::within;
+pub(crate) use clean::shown_text;
 #[cfg(test)]
 pub(crate) use clean::document_dir;
 pub(crate) use clean::stored_html;
@@ -189,62 +192,59 @@ fn ids(v: &mail_parser::HeaderValue) -> String {
 pub const MAX_MESSAGE_BYTES: usize = crate::attachments::MESSAGE_DOWNLOAD_LIMIT as usize;
 /// The most files kept of one message.
 const MAX_PARTS: usize = 500;
-/// The most parts the parser is ever given. Each costs far more memory than
-/// the few bytes a sender spends on it.
-const MAX_BOUNDARIES: usize = 20_000;
 /// The longest text, and the longest HTML, kept of one message.
 const MAX_TEXT: usize = 8 << 20;
 /// What is read of a message too large to keep.
 const LARGE_HEAD: usize = 256 * 1024;
 
-/// The message up to the part that is one too many for the parser. The
-/// boundaries a message names are looked for wherever they are, as the parser
-/// does, so this may count more than there are, never fewer of a plain or
-/// quoted boundary.
-fn within_parts(raw: &[u8]) -> &[u8] {
-    const NAME: &[u8] = b"boundary=";
-    let mut known: std::collections::HashSet<&[u8]> = Default::default();
-    let mut lengths: Vec<usize> = vec![];
-    let mut count = 0;
-    let mut at = 0;
-    while at < raw.len() {
-        let rest = &raw[at..];
-        if matches!(rest[0], b'b' | b'B') && rest.get(..NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(NAME)) {
-            let value = rest[NAME.len()..].trim_ascii_start();
-            let value = match value.strip_prefix(b"\"") {
-                Some(quoted) => quoted.split(|&b| matches!(b, b'"' | b'\n')).next(),
-                None => value.split(|b| b.is_ascii_whitespace() || *b == b';').next(),
-            }
-            .unwrap_or_default();
-            if !value.is_empty() && value.len() <= 1024 && known.len() < MAX_BOUNDARIES {
-                known.insert(value);
-                if !lengths.contains(&value.len()) && lengths.len() < 64 {
-                    lengths.push(value.len());
-                }
-            }
-            at += NAME.len();
-        } else if !lengths.is_empty() && rest.starts_with(b"--") {
-            let found = lengths.iter().find(|&&n| rest.get(2..2 + n).is_some_and(|name| known.contains(name)));
-            if let Some(n) = found {
-                count += 1;
-                if count > MAX_BOUNDARIES {
-                    return &raw[..at];
-                }
-                at += n + 2;
-            } else {
-                at += 1;
-            }
-        } else {
-            at += 1;
-        }
+/// The headers of a message, or of its first lines, as they are written.
+pub fn header_lines(raw: &[u8]) -> Vec<(String, String)> {
+    let mut raw = raw.to_vec();
+    if !raw.ends_with(b"\r\n\r\n") {
+        raw.extend_from_slice(b"\r\n\r\n");
     }
-    raw
+    let Some(parsed) = MessageParser::default().parse_headers(within(&raw)) else { return vec![] };
+    parsed.headers_raw().map(|(name, value)| (name.to_owned(), value.to_owned())).collect()
 }
 
 /// Says on the record what was left out, where the reader lists the files.
 /// Forwarding the whole message is refused while something is missing.
-fn left_out(record: &mut Value, note: &str) {
-    record["attachmentsSkipped"] = json!([note]);
+pub(super) fn left_out(record: &mut Value, notes: &[&str]) {
+    if !notes.is_empty() {
+        record["attachmentsSkipped"] = json!(notes);
+    }
+}
+
+/// The record of a message that stopped the mail process: its headers, or at
+/// the second `attempt` nothing a sender wrote, and why there is no more.
+pub fn read_skipped(raw: &[u8], attempt: u64, received: DateTime<FixedOffset>) -> Value {
+    #[cfg(test)]
+    trip(raw, attempt);
+    let raw = &raw[..raw.len().min(64 * 1024)];
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |at| at + 4);
+    let mut record = read_whole(if attempt > 1 { b"" } else { &raw[..end] }, received);
+    record["attachments"] = json!([]);
+    record["hasAttachments"] = json!(false);
+    left_out(&mut record, &[skipped_note()]);
+    record
+}
+
+pub fn skipped_note() -> &'static str {
+    crate::i18n::tr("Bareed couldn't read this message, so there is only what arrived with it, such as its sender and date. Open it on your mail provider's website to see all of it.")
+}
+
+/// Messages of tests that stop the process that reads them, at the first
+/// attempt or also at the next one.
+#[cfg(test)]
+pub(super) fn trip(raw: &[u8], attempt: u64) {
+    let has = |mark: &str| raw.windows(mark.len()).any(|w| w == mark.as_bytes());
+    let last = if has("test-trip-twice") { 1 } else { 0 };
+    if attempt <= last && has("test-trip-crash") {
+        panic!("a message that ends the mail process");
+    }
+    if attempt <= last && has("test-trip-hang") {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
 }
 
 /// The record for a message too large to download: its headers and what
@@ -256,13 +256,15 @@ pub fn read_large(head: &[u8], size: u64, received: DateTime<FixedOffset>) -> Va
     record["hasAttachments"] = json!(true);
     record["tooLarge"] = json!(true);
     record["size"] = json!(size);
-    left_out(&mut record, crate::i18n::tr("This message is too large to download. Open it on your mail provider's website to see all of it."));
+    left_out(&mut record, &[crate::i18n::tr("This message is too large to download. Open it on your mail provider's website to see all of it.")]);
     record
 }
 
 /// The record Bareed stores for a downloaded message, in the same shape as a
 /// Microsoft Graph message.
 pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
+    #[cfg(test)]
+    trip(raw, 0);
     if raw.len() > MAX_MESSAGE_BYTES {
         return read_large(raw, raw.len() as u64, received);
     }
@@ -276,25 +278,34 @@ fn bounded(mut text: String) -> String {
 }
 
 fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
-    let raw = within_parts(whole);
+    let raw = within(whole);
+    let cut = raw.len() < whole.len();
+    let unusual = crate::i18n::tr("This message is built in an unusual way, so Bareed shows only the first part of it.");
     let Some(m) = MessageParser::default().parse(raw) else {
-        return json!({"subject":"","body":{"contentType":"text","content":bounded(String::from_utf8_lossy(raw).into_owned())},
+        let mut record = json!({"subject":"","body":{"contentType":"text","content":bounded(String::from_utf8_lossy(raw).into_owned())},
             "receivedDateTime":received.with_timezone(&Utc).to_rfc3339(),"hasAttachments":false,"attachments":[],
             "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
+        left_out(&mut record, if cut { &[unusual] } else { &[] });
+        return record;
     };
-    let (html, pictures) = if m.html_body_count() > 0
-        && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html"))
-    {
-        m.body_html(0).filter(|h| h.len() <= MAX_TEXT).map(|h| stored_html(&h))
-            .filter(|(html, _)| html.len() <= MAX_TEXT).unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let mut notes = vec![];
+    let formatted = m
+        .body_html(0)
+        .filter(|_| m.html_body_count() > 0 && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html")));
+    let stored = formatted.as_deref().filter(|h| h.len() <= MAX_TEXT).map(stored_html).filter(|(html, _)| html.len() <= MAX_TEXT);
+    if formatted.is_some() && stored.is_none() {
+        notes.push(crate::i18n::tr("This message is very long, so Bareed shows its text without formatting."));
+    }
+    let (html, pictures) = stored.unwrap_or_default();
     // Rules, search and notifications read the text the reader shows. A
     // sender can put another one in the plain part.
-    let shown = crate::rich::plain(&html);
+    let shown = shown_text(&html, &pictures);
     let body = if shown.trim().is_empty() {
-        bounded(m.body_text(0).map(|t| t.to_string()).unwrap_or_default())
+        let text = m.body_text(0).map(|t| t.to_string()).unwrap_or_default();
+        if text.len() > MAX_TEXT {
+            notes.push(crate::i18n::tr("This message is very long, so Bareed shows only the first part of its text."));
+        }
+        bounded(text)
     } else {
         shown
     };
@@ -340,7 +351,11 @@ fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
             Some(file)
         })
         .collect();
-    let partial = raw.len() < whole.len() || attachments.len() < files;
+    if attachments.len() < files {
+        notes.push(crate::i18n::tr("This message has too many attachments, so Bareed kept only the first ones."));
+    } else if cut {
+        notes.push(unusual);
+    }
     let importance = m
         .header_raw("Importance")
         .map(|s| s.trim().to_lowercase())
@@ -362,9 +377,7 @@ fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
         "attachments": attachments,
         "importance": if importance.is_empty() { "normal".into() } else { importance },
     });
-    if partial {
-        left_out(&mut record, crate::i18n::tr("This message has too many attachments, so Bareed kept only the first ones."));
-    }
+    left_out(&mut record, &notes);
     if m.header_raw("List-Unsubscribe")
         .or_else(|| m.header_raw("List-Unsubscribe-Post"))
         .is_some_and(|s| !s.trim().is_empty())
@@ -419,7 +432,7 @@ pub fn bridge_key(raw: &[u8]) -> String {
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(raw.len());
     let internal = MessageParser::default()
-        .parse_headers(&raw[..end])
+        .parse_headers(within(&raw[..end]))
         .and_then(|h| h.header_raw("X-Pm-Internal-Id").map(|v| v.trim().to_owned()))
         .filter(|v| !v.is_empty());
     let mut digest = Sha256::new();
@@ -719,7 +732,7 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
         let few = read(parts(MAX_PARTS, "").as_bytes(), when());
         assert_eq!(few["attachments"].as_array().unwrap().len(), MAX_PARTS);
         assert!(few["attachmentsSkipped"].is_null());
-        for (count, quote) in [(600, ""), (600, "\""), (MAX_BOUNDARIES + 1000, "\"")] {
+        for (count, quote) in [(600, ""), (600, "\""), (21_000, "\"")] {
             let raw = parts(count, quote);
             let m = read(raw.as_bytes(), when());
             assert_eq!(m["attachments"].as_array().unwrap().len(), MAX_PARTS, "{count}");
@@ -730,8 +743,7 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
             assert_eq!(m["size"], raw.len());
             assert!(m.to_string().len() < 8 << 20);
         }
-        let hostile = parts(MAX_BOUNDARIES + 1000, "");
-        assert!(within_parts(hostile.as_bytes()).len() < hostile.len());
+        assert!(within(parts(21_000, "").as_bytes()).len() < parts(21_000, "").len());
 
         // A 120 MiB file: the headers and the text, and why there is no more.
         let mut raw = b"From: a@b.test\r\nSubject: film\r\nMessage-ID: <f@b.test>\r\n\
@@ -750,9 +762,70 @@ Content-Type: video/mp4; name=film.mp4\r\nContent-Transfer-Encoding: base64\r\n\
         for kind in ["plain", "html"] {
             let mut raw = format!("Subject: long\r\nContent-Type: text/{kind}\r\n\r\n").into_bytes();
             raw.resize(60 << 20, b'a');
-            assert!(read(&raw, when()).to_string().len() < 3 * MAX_TEXT, "{kind}");
+            let m = read(&raw, when());
+            assert!(m.to_string().len() < 3 * MAX_TEXT, "{kind}");
+            // And it says so.
+            let notes = m["attachmentsSkipped"].to_string();
+            assert!(notes.contains("only the first part of its text"), "{notes}");
+            assert_eq!(notes.contains("without formatting"), kind == "html", "{notes}");
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    }
+    #[test]
+    fn a_message_full_of_dashed_lines_loses_nothing() {
+        let start = std::time::Instant::now();
+        let mut raw = String::from(
+            "Subject: log\r\nContent-Type: multipart/mixed; boundary=\"----=_Part_1\"\r\n\r\n------=_Part_1\r\n\r\n",
+        );
+        for n in 0..60_000 {
+            raw.push_str(["--\r\n", "----------------\r\n", "-----BEGIN-----\r\n", "--boundary=x\r\n", "------=_Part_2\r\n"][n % 5]);
+        }
+        raw.push_str("the last line\r\n------=_Part_1\r\nContent-Type: application/pdf; name=z.pdf\r\n\r\nfile\r\n------=_Part_1--\r\n");
+        let m = read(raw.as_bytes(), when());
+        let text = m["body"]["content"].as_str().unwrap();
+        assert_eq!(text.lines().count(), 60_001);
+        assert!(text.trim_end().ends_with("the last line"));
+        assert_eq!((m["attachments"].as_array().unwrap().len(), &m["attachments"][0]["name"]), (1, &json!("z.pdf")));
+        assert!(m["attachmentsSkipped"].is_null());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+    #[test]
+    fn very_many_headers_take_little_and_say_so() {
+        let start = std::time::Instant::now();
+        let raw = format!("From: a@b.test\r\nSubject: many\r\n{}\r\nhi", "a:\r\n".repeat(1_000_000));
+        let m = read(raw.as_bytes(), when());
+        assert_eq!((&m["subject"], &m["from"]["emailAddress"]["address"]), (&json!("many"), &json!("a@b.test")));
+        assert!(m["attachmentsSkipped"].to_string().contains("only the first part"));
+        assert!(m.to_string().len() < 1 << 20);
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    }
+    #[test]
+    fn rules_and_search_do_not_read_what_the_reader_hides() {
+        let text = |html: &str| {
+            let m = read(format!("Subject: s\r\nContent-Type: text/html\r\n\r\n{html}").as_bytes(), when());
+            m["body"]["content"].as_str().unwrap().to_owned()
+        };
+        for hide in [
+            "display:none", "visibility:hidden", "opacity:0", "font-size:0", "max-height:0;overflow:hidden",
+            "color:#ffffff;font-size:1px", "mso-hide:all;font-size:1px",
+        ] {
+            for tag in ["div", "span"] {
+                let shown = text(&format!(
+                    "<table width=\"600\"><tr><td style=\"padding:8px\"><ul><li>One</li><li>Two</li></ul><{tag} style=\"{hide}\">SECRET <a href=\"https://hidden.test/\">LINK</a><br></{tag}>\
+                     <a href=\"https://a.test/\">Pay</a></td></tr></table>"
+                ));
+                assert!(!shown.contains("SECRET") && !shown.contains("LINK") && !shown.contains("hidden.test"), "{hide}: {shown}");
+                assert!(["One", "Two", "Pay", "https://a.test/"].iter().all(|word| shown.contains(word)), "{hide}: {shown}");
+            }
+        }
+        // By a rule of the page, and shown again inside.
+        let page = "<html><head><style>.n{display:none}</style></head><body><table><tr><td style=\"padding:8px\">Shown<p class=\"n\">SECRET</p>\
+                    <div style=\"visibility:hidden\">SECRET<b style=\"visibility:visible\">Back</b></div></td></tr></table></body></html>";
+        let shown = text(page);
+        assert!(shown.contains("Shown") && shown.contains("Back") && !shown.contains("SECRET"), "{shown}");
+        // Where nothing is hidden the text is what it was.
+        let plain = "<table><tr><td style=\"padding:8px\"><h1>Title</h1><p>A &lt;b&gt; &amp; c<br>d</p><ol start=\"3\"><li>x</li></ol></td></tr></table>";
+        assert_eq!(text(plain), crate::rich::plain(&safe_html(plain)));
     }
     #[test]
     fn html_only_mail_gets_a_text_body_and_bad_charsets_do_not_fail() {

@@ -452,7 +452,7 @@ impl Client {
             let (html, pictures) = mime::stored_html(&body);
             patch["html"] = json!(html);
             patch["pictureHtml"] = json!(pictures);
-            patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
+            patch["body"]["content"] = json!(mime::shown_text(&val(&patch, "/html"), &val(&patch, "/pictureHtml")));
         }
         apply_proton_headers(m, &mut patch);
         Ok(patch)
@@ -460,6 +460,8 @@ impl Client {
 
     fn mime_body(&self, m: &Value, raw: &[u8], outer: &str) -> Result<Value> {
         use mail_parser::{MessageParser, MimeHeaders, PartType};
+        let whole = raw;
+        let raw = mime::within(whole);
         let parsed = MessageParser::default()
             .parse(raw)
             .ok_or("Malformed Proton MIME body.")?;
@@ -498,7 +500,7 @@ impl Client {
                 }
             }
         }
-        let mut patch = mime::read(raw, chrono::Utc::now().fixed_offset());
+        let mut patch = mime::read(whole, chrono::Utc::now().fixed_offset());
         patch["protonSignature"] = json!(status);
         if let Some(files) = patch["attachments"].as_array_mut() {
             files.retain(|f| f["contentType"] != "application/pgp-signature");
@@ -535,19 +537,7 @@ fn apply_proton_headers(m: &Value, patch: &mut Value) {
     // Only raw RFC 5322 `Header` preserves top-to-bottom wire order and the
     // external-Received boundary. Unordered `ParsedHeaders` maps are treated as missing.
     if let Some(raw_header) = m["Header"].as_str().filter(|s| !s.trim().is_empty()) {
-        let mut raw = raw_header.as_bytes().to_vec();
-        raw.extend_from_slice(b"\r\n\r\n");
-        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
-            for h in parsed.headers() {
-                if let Some(val) = parsed
-                    .raw_message()
-                    .get(h.offset_start as usize..h.offset_end as usize)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                {
-                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                }
-            }
-        }
+        pairs = mime::header_lines(raw_header.as_bytes());
     }
     crate::pictures::apply_policy_headers(
         patch,

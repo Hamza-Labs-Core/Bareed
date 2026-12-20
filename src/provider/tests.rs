@@ -33,6 +33,8 @@ fn events(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
+        // Which message is under way is for the process that started this one.
+        .filter(|event: &Value| event.get("reading").is_none())
         .collect()
 }
 /// Runs one provider request in-process; returns every event it emitted.
@@ -135,6 +137,91 @@ fn a_message_too_large_to_download_does_not_stop_the_sync() {
         crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
         assert_eq!(fetched(&state.lock().unwrap()).len(), asked.len());
     }
+}
+
+/// A message that ends the mail process, or keeps it busy without end, costs
+/// its own text and nothing else: the folder is synced to its end at once.
+#[test]
+fn a_message_that_stops_the_mail_process_does_not_stop_the_folder() {
+    let cert = cert();
+    let mail = |name: &str, text: &str| {
+        format!("From: Ann <ann@b.test>\r\nSubject: {name}\r\nMessage-ID: <{name}@b.test>\r\nContent-Type: text/html\r\n\r\n<p>{text}</p>").into_bytes()
+    };
+    for (trip, bridge) in [
+        ("test-trip-crash", false), ("test-trip-crash", true), ("test-trip-hang", false), ("test-trip-crash test-trip-twice", false),
+    ] {
+        let state = Arc::new(Mutex::new(ImapState {
+            extra: vec![
+                ("INBOX".into(), 8, mail("before", "Hi"), INVOICE_DATE.into()),
+                ("INBOX".into(), 9, mail("bad", trip), INVOICE_DATE.into()),
+                ("INBOX".into(), 10, mail("after", "Hi"), INVOICE_DATE.into()),
+            ],
+            ..Default::default()
+        }));
+        let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+        if !bridge {
+            config["provider"] = json!("imap");
+            config["testPinnedTls"] = json!(true);
+        }
+        if trip.contains("hang") {
+            config["testEnv"] = json!({"ipcTimeoutMs":4000});
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let account = db.connect_account(config).unwrap();
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        let record = |uid: u64| {
+            let id = db.remote_id(&account, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+            db.record(&account, "Mail", &id).unwrap()
+        };
+        let subjects: Vec<_> = [7, 8, 10].iter().map(|&uid| record(uid)["subject"].clone()).collect();
+        assert_eq!(subjects, ["Invoice-07.pdf", "before", "after"], "{trip}");
+        let bad = record(9);
+        let twice = trip.contains("twice");
+        assert_eq!(bad["subject"], if twice { "" } else { "bad" }, "{trip}");
+        assert_eq!(val(&bad, "/from/emailAddress/address"), if twice { "" } else { "ann@b.test" });
+        assert_eq!(bad["receivedDateTime"], record(8)["receivedDateTime"]);
+        assert_eq!((&bad["html"], val(&bad, "/body/content").trim()), (&json!(""), ""));
+        assert_eq!(bad["attachmentsSkipped"], json!([mime::skipped_note()]));
+        assert!(record(10)["attachmentsSkipped"].is_null());
+        // The next sync has every message and asks for none.
+        let asked = |state: &ImapState| state.commands.iter().filter(|c| c.contains("BODY.PEEK[]")).count();
+        let before = asked(&state.lock().unwrap());
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        assert_eq!(asked(&state.lock().unwrap()), before, "{trip}");
+    }
+}
+
+#[test]
+fn a_graph_message_that_stops_the_mail_process_does_not_stop_the_folder() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, _) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let mail = |id: &str, text: &str| json!({"id":id,"subject":id,"receivedDateTime":"2026-12-10T08:00:00Z",
+            "body":{"contentType":"html","content":format!("<p>{text}</p>")}});
+        match r.path.as_str() {
+            p if p.contains("/messages/delta") => (200, json!({
+                "value":[mail("one", "Hi"), mail("bad", "test-trip-crash"), mail("two", "Hi")],
+                "@odata.deltaLink":format!("{base}/v1.0/done")}).to_string()),
+            p if p.starts_with("/v1.0/me/mailFolders") && !p.contains("messages") && !p.contains("childFolders") =>
+                (200, json!({"value":[{"id":"inbox","displayName":"Inbox","wellKnownName":"inbox"}]}).to_string()),
+            _ => (200, json!({"value":[]}).to_string()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(outlook(&url, &url)).unwrap();
+    crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+    let record = |remote: &str| {
+        let id = db.remote_id(&account, remote).unwrap().unwrap();
+        db.record(&account, "Mail", &id).unwrap()
+    };
+    assert_eq!((val(&record("one"), "/body/content"), val(&record("two"), "/body/content")), ("Hi".into(), "Hi".into()));
+    let bad = record("bad");
+    assert_eq!((&bad["subject"], &bad["html"]), (&json!("bad"), &json!("")));
+    assert_eq!(bad["attachmentsSkipped"], json!([mime::skipped_note()]));
 }
 
 #[test]
@@ -4982,6 +5069,7 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
         &[json!({"id": "INBOX"})],
         &cursor,
         true,
+        &Value::Null,
     )
     .unwrap();
     let evs = events(&out);

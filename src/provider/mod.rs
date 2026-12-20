@@ -945,7 +945,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Err(_) => {}
                         }
                     }
-                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], |io| {
+                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], &data["skip"], |io| {
                         io.refresh(&mut config, false, |c| oauth::access(c, env))?;
                         Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
                     })?;
@@ -1054,6 +1054,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         &folders,
                         &data["cursors"],
                         data["policyBackfill"] == true,
+                        &data["skip"],
                     )?;
                     io.emit(&json!({"ok":true}))
                 }
