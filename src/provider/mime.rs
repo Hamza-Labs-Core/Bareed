@@ -285,7 +285,9 @@ fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
         let mut record = json!({"subject":"","body":{"contentType":"text","content":bounded(String::from_utf8_lossy(raw).into_owned())},
             "receivedDateTime":received.with_timezone(&Utc).to_rfc3339(),"hasAttachments":false,"attachments":[],
             "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
-        left_out(&mut record, if cut { &[unusual] } else { &[] });
+        if cut {
+            left_out(&mut record, &[unusual]);
+        }
         return record;
     };
     let mut notes = vec![];

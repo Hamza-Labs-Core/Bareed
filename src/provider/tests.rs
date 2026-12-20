@@ -192,36 +192,35 @@ fn a_message_that_stops_the_mail_process_does_not_stop_the_folder() {
     }
 }
 
+/// Microsoft's mail is read the same way: the message under way is named,
+/// and one named to skip is kept without its body, then without its headers.
 #[test]
-fn a_graph_message_that_stops_the_mail_process_does_not_stop_the_folder() {
+fn a_graph_message_that_stopped_the_mail_process_is_kept_without_its_body() {
     let base = Arc::new(Mutex::new(String::new()));
     let b2 = base.clone();
-    let (url, _) = http(move |r| {
+    let (url, _) = http(move |_| {
         let base = b2.lock().unwrap().clone();
-        let mail = |id: &str, text: &str| json!({"id":id,"subject":id,"receivedDateTime":"2026-12-10T08:00:00Z",
-            "body":{"contentType":"html","content":format!("<p>{text}</p>")}});
-        match r.path.as_str() {
-            p if p.contains("/messages/delta") => (200, json!({
-                "value":[mail("one", "Hi"), mail("bad", "test-trip-crash"), mail("two", "Hi")],
-                "@odata.deltaLink":format!("{base}/v1.0/done")}).to_string()),
-            p if p.starts_with("/v1.0/me/mailFolders") && !p.contains("messages") && !p.contains("childFolders") =>
-                (200, json!({"value":[{"id":"inbox","displayName":"Inbox","wellKnownName":"inbox"}]}).to_string()),
-            _ => (200, json!({"value":[]}).to_string()),
-        }
+        let mail = |id: &str| json!({"id":id,"subject":id,"body":{"contentType":"html","content":"<p>Hi</p>"},
+            "internetMessageHeaders":[{"name":"X-Spam-Flag","value":"YES"}]});
+        (200, json!({"value":[mail("one"), mail("bad"), mail("worse")],"@odata.deltaLink":format!("{base}/v1.0/done")}).to_string())
     });
     *base.lock().unwrap() = url.clone();
-    let dir = tempfile::tempdir().unwrap();
-    let db = crate::store::Store::open(dir.path()).unwrap();
-    let account = db.connect_account(outlook(&url, &url)).unwrap();
-    crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
-    let record = |remote: &str| {
-        let id = db.remote_id(&account, remote).unwrap().unwrap();
-        db.record(&account, "Mail", &id).unwrap()
-    };
-    assert_eq!((val(&record("one"), "/body/content"), val(&record("two"), "/body/content")), ("Hi".into(), "Hi".into()));
-    let bad = record("bad");
-    assert_eq!((&bad["subject"], &bad["html"]), (&json!("bad"), &json!("")));
-    assert_eq!(bad["attachmentsSkipped"], json!([mime::skipped_note()]));
+    let g = graph::Graph::new("live", &test_env(&url));
+    let (mut io, out) = capture(&[]);
+    graph::sync_pages(&mut io, &mut g.clone(), &[json!({"id":"inbox","role":"inbox"})], &json!({}),
+        &json!({"bad":1,"worse":2}), |_| Err("no token".into())).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let named: Vec<_> = lines.iter().filter_map(|e| e["reading"].as_str()).collect();
+    assert_eq!(named, ["one", "bad", "worse"]);
+    let message = |id: &str| lines.iter().find(|e| e["message"]["id"] == id).unwrap()["message"].clone();
+    assert_eq!(message("one")["body"]["content"], "Hi");
+    for id in ["bad", "worse"] {
+        let m = message(id);
+        assert_eq!((&m["subject"], &m["html"], &m["body"]["content"]), (&json!(id), &json!(""), &json!("")));
+        assert_eq!(m["attachmentsSkipped"], json!([mime::skipped_note()]));
+    }
+    assert_eq!(message("bad")["spamFlag"], message("one")["spamFlag"]);
+    assert!(message("worse")["spamFlag"].is_null());
 }
 
 #[test]
@@ -4790,7 +4789,7 @@ fn large_sync_graph_resumes_stream_after_pipe_closes() {
             let line = line.unwrap();
             assert!(line.len()<512);
             serde_json::from_str::<Value>(&line).unwrap()
-        }))
+        }).filter(|event| event.get("reading").is_none()))
     };
     let (worker,mut rows) = stream(Value::Null);
     assert_eq!(rows.next().unwrap()["begin"],"inbox");
@@ -4893,7 +4892,7 @@ fn large_sync_refreshes_graph_token_on_the_interrupted_page() {
     let mut g = graph::Graph::new("old",&test_env(&url));
     let (mut io, _) = capture(&[]);
     graph::sync_pages(&mut io,&mut g,&[json!({"id":"inbox"})],
-        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}),
+        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}), &Value::Null,
         |_| Ok(graph::Graph::new("new",&test_env(&url)))).unwrap();
     let requests = log.lock().unwrap();
     assert_eq!(requests.len(),2);
