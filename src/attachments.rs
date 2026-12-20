@@ -338,6 +338,17 @@ pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
     let name = safe_name(name);
     let (stem, ext) = split(&name);
+    // Written whole under a name of its own first, in the same folder, so
+    // that a crash or a full disk never leaves half a file under the
+    // file's name.
+    let part = folder.join(format!(".{}.bareed-part", new_id()));
+    let mut created = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+    if let Err(e) = created.write_all(bytes).and_then(|()| created.sync_all()) {
+        drop(created);
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
+    drop(created);
     for copy in 1..1000 {
         let file = match (copy, ext.is_empty()) {
             (1, _) => name.clone(),
@@ -345,23 +356,44 @@ pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
             (_, false) => format!("{stem} ({copy}).{ext}"),
         };
         let path = folder.join(file);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut created) => {
-                // A file that could not be written whole is not left behind.
-                if let Err(e) = created.write_all(bytes).and_then(|()| created.sync_all()) {
-                    drop(created);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e.into());
-                }
-                drop(created);
+        match place(&part, &path) {
+            Ok(()) => {
                 let _ = mark_downloaded(&path);
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(e.into());
+            }
         }
     }
+    let _ = std::fs::remove_file(&part);
     Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
+}
+
+/// Gives the finished file `part` the name `path`, in the same folder,
+/// never replacing a file that is already there. `AlreadyExists` if one
+/// is, with `part` left for the next name to try.
+fn place(part: &Path, path: &Path) -> std::io::Result<()> {
+    // A second name for the same file exists only if nothing has that name.
+    match std::fs::hard_link(part, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(part);
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        // A disk without second names (FAT, some network shares): below.
+        Err(_) => {}
+    }
+    // Take the name with an empty file of our own, then move the finished
+    // file onto it: the name never holds half a file.
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(e) = std::fs::rename(part, path) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Marks a file as downloaded from the internet: the Mark of the Web on
@@ -977,5 +1009,35 @@ mod tests {
         let missing = dir.path().join("missing");
         assert!(write_new(&missing, "a.txt", b"x").is_err());
         assert!(!missing.exists());
+        // Nothing but the saved files is left: no half-written copies.
+        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|entry| name(&entry.unwrap().path())).collect();
+        left.sort();
+        assert_eq!(left, ["README", "README (2)", "evil (2).txt", "evil.txt", "report (2).pdf", "report (3).pdf", "report.pdf"]);
+    }
+
+    #[test]
+    fn a_finished_file_takes_its_name_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, path) = (dir.path().join(".x.bareed-part"), dir.path().join("report.pdf"));
+        // The name is taken: the file there is untouched, and the finished
+        // one is kept for the next name.
+        std::fs::write(&path, b"theirs").unwrap();
+        std::fs::write(&part, b"ours").unwrap();
+        assert_eq!(place(&part, &path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&part).unwrap(), b"ours");
+        // A free name: the whole file is under it, and only under it.
+        let free = dir.path().join("report (2).pdf");
+        place(&part, &free).unwrap();
+        assert_eq!(std::fs::read(&free).unwrap(), b"ours");
+        assert!(!part.exists());
+        // Saving is one whole write under a name of its own, then a move:
+        // the file's own name is never opened for writing.
+        let source = include_str!("attachments.rs");
+        let start = source.find("pub fn write_new(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains(".bareed-part") && body.contains("sync_all") && body.contains("place(&part, &path)"));
+        assert_eq!(body.matches("create_new(true).open(&part)").count(), 1);
+        assert!(!body.contains(".open(&path)"));
     }
 }

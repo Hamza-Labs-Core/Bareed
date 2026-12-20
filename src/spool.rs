@@ -5,11 +5,12 @@
 //! print panel, GTK's print dialog on Linux.
 //!
 //! On Windows the pages are drawn onto the printer through GDI. On macOS
-//! and Linux they are put into one PDF of pictures: macOS takes it through
-//! its own printing calls (Core Printing), with no other program started;
-//! Linux hands it to the print service (`lp`). Either way the printer gets
-//! pictures Bareed drew itself: nothing from the file is run, opened or
-//! fetched.
+//! and Linux they go, a page at a time, into one PDF of pictures: macOS
+//! takes it through its own printing calls (Core Printing), with no other
+//! program started; Linux writes it straight to the print service (`lp`).
+//! Either way the printer gets pictures Bareed drew itself: nothing from
+//! the file is run, opened or fetched, and only one page is held in memory
+//! at once.
 //! Tests never reach a printer: they count the pages instead.
 use crate::viewers::Frame;
 
@@ -76,65 +77,113 @@ impl Drop for Job {
 }
 
 /// A PDF whose pages are JPEG pictures, each as large as fits an A4 page
-/// (turned on its side for a picture wider than it is tall). Nothing else
+/// (turned on its side for a picture wider than it is tall), written out a
+/// page at a time so that no more than one page is ever held. Nothing else
 /// is in it: no text, no links, no scripts.
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
-pub fn pdf(pages: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
-    let mut out: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
-    // Object 1 is the catalogue, 2 the page list; each page then takes
-    // three: the page, what it draws, and its picture.
-    let mut offsets = vec![0usize; 3 + pages.len() * 3];
-    let mut begin = |out: &mut Vec<u8>, id: usize| {
-        offsets[id] = out.len();
-        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-    };
-    begin(&mut out, 1);
-    out.extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    begin(&mut out, 2);
-    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
-    out.extend_from_slice(
-        format!("<< /Type /Pages /Count {} /Kids [{}] >>\nendobj\n", pages.len(), kids.join(" ")).as_bytes(),
-    );
-    for (i, (width, height, jpeg)) in pages.iter().enumerate() {
+pub struct Pdf<W: std::io::Write> {
+    out: W,
+    /// Bytes written so far.
+    at: usize,
+    /// Where each object starts, by its number. Object 1 is the catalogue
+    /// and 2 the page list, both written last; each page takes three: the
+    /// page, what it draws, and its picture.
+    offsets: Vec<usize>,
+    pages: usize,
+}
+
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
+impl<W: std::io::Write> Pdf<W> {
+    pub fn new(out: W) -> std::io::Result<Pdf<W>> {
+        let mut pdf = Pdf { out, at: 0, offsets: vec![0; 3], pages: 0 };
+        pdf.put(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
+        Ok(pdf)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.at += bytes.len();
+        Ok(())
+    }
+
+    fn begin(&mut self, id: usize) -> std::io::Result<()> {
+        if self.offsets.len() <= id {
+            self.offsets.resize(id + 1, 0);
+        }
+        self.offsets[id] = self.at;
+        self.put(format!("{id} 0 obj\n").as_bytes())
+    }
+
+    /// Adds a page: a JPEG of this many pixels.
+    pub fn page(&mut self, width: u32, height: u32, jpeg: &[u8]) -> std::io::Result<()> {
+        let i = self.pages;
         let (page, content, image) = (3 + i * 3, 4 + i * 3, 5 + i * 3);
-        let (w, h) = ((*width).max(1) as f32, (*height).max(1) as f32);
+        let (w, h) = (width.max(1) as f32, height.max(1) as f32);
         // A4 in points, with a small margin all round.
         let (paper_w, paper_h) = if w > h { (842.0f32, 595.0f32) } else { (595.0, 842.0) };
         let fit = ((paper_w - 36.0) / w).min((paper_h - 36.0) / h);
         let (draw_w, draw_h) = (w * fit, h * fit);
         let (x, y) = ((paper_w - draw_w) / 2.0, (paper_h - draw_h) / 2.0);
-        begin(&mut out, page);
-        out.extend_from_slice(
+        self.begin(page)?;
+        self.put(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {paper_w} {paper_h}] /Contents {content} 0 R \
 /Resources << /XObject << /P {image} 0 R >> >> >>\nendobj\n"
             )
             .as_bytes(),
-        );
+        )?;
         let draw = format!("q {draw_w:.2} 0 0 {draw_h:.2} {x:.2} {y:.2} cm /P Do Q\n");
-        begin(&mut out, content);
-        out.extend_from_slice(format!("<< /Length {} >>\nstream\n{draw}endstream\nendobj\n", draw.len()).as_bytes());
-        begin(&mut out, image);
-        out.extend_from_slice(
+        self.begin(content)?;
+        self.put(format!("<< /Length {} >>\nstream\n{draw}endstream\nendobj\n", draw.len()).as_bytes())?;
+        self.begin(image)?;
+        self.put(
             format!(
                 "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB \
 /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
                 jpeg.len()
             )
             .as_bytes(),
-        );
-        out.extend_from_slice(jpeg);
-        out.extend_from_slice(b"\nendstream\nendobj\n");
+        )?;
+        self.put(jpeg)?;
+        self.put(b"\nendstream\nendobj\n")?;
+        self.pages += 1;
+        Ok(())
     }
-    let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
-    for offset in &offsets[1..] {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+
+    /// How many pages were added.
+    pub fn pages(&self) -> usize {
+        self.pages
     }
-    out.extend_from_slice(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len()).as_bytes(),
-    );
-    out
+
+    /// Writes the page list, the catalogue and the table of where
+    /// everything is, and gives back what it was written to.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.begin(1)?;
+        self.put(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
+        self.begin(2)?;
+        let kids: Vec<String> = (0..self.pages).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
+        self.put(format!("<< /Type /Pages /Count {} /Kids [{}] >>\nendobj\n", self.pages, kids.join(" ")).as_bytes())?;
+        let xref = self.at;
+        let count = self.offsets.len();
+        self.put(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes())?;
+        for id in 1..count {
+            let offset = self.offsets[id];
+            self.put(format!("{offset:010} 00000 n \n").as_bytes())?;
+        }
+        self.put(format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes())?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// The whole PDF of these pages at once.
+#[cfg(test)]
+pub fn pdf(pages: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut pdf = Pdf::new(Vec::new()).expect("memory takes every byte");
+    for (width, height, jpeg) in pages {
+        pdf.page(*width, *height, jpeg).expect("memory takes every byte");
+    }
+    pdf.finish().expect("memory takes every byte")
 }
 
 /// A page's picture as a JPEG, without its (opaque) fourth channel.
@@ -187,8 +236,10 @@ mod sys {
 
 #[cfg(all(target_os = "macos", not(test)))]
 mod sys {
-    use super::{Fault, Frame};
+    use super::{Fault, Frame, Pdf};
     use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::{Seek, SeekFrom};
 
     /// Core Printing's "all is well".
     const OK: i32 = 0;
@@ -198,13 +249,22 @@ mod sys {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFStringCreateWithBytes(allocator: *const c_void, bytes: *const u8, length: isize, encoding: u32, external: u8) -> *const c_void;
-        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
         fn CFRelease(object: *const c_void);
+    }
+
+    /// How the print system reads the PDF from us (`CGDataProviderSequentialCallbacks`).
+    #[repr(C)]
+    struct Reading {
+        version: u32,
+        get: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> usize,
+        skip: unsafe extern "C" fn(*mut c_void, i64) -> i64,
+        rewind: unsafe extern "C" fn(*mut c_void),
+        release: unsafe extern "C" fn(*mut c_void),
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
-        fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
+        fn CGDataProviderCreateSequential(info: *mut c_void, calls: *const Reading) -> *const c_void;
         fn PMCreateSession(session: *mut *const c_void) -> i32;
         fn PMCreatePrintSettings(settings: *mut *const c_void) -> i32;
         fn PMSessionDefaultPrintSettings(session: *const c_void, settings: *const c_void) -> i32;
@@ -308,23 +368,92 @@ mod sys {
         }
     }
 
+    // What the print system calls to read the PDF. `info` is the file,
+    // boxed by `reader` below and freed by `release`. None of them panics.
+    unsafe extern "C" fn get(info: *mut c_void, buffer: *mut c_void, count: usize) -> usize {
+        use std::io::Read;
+        let file = &mut *(info as *mut File);
+        let out = std::slice::from_raw_parts_mut(buffer as *mut u8, count);
+        let mut done = 0;
+        while done < count {
+            match file.read(&mut out[done..]) {
+                Ok(0) => break,
+                Ok(read) => done += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        done
+    }
+
+    unsafe extern "C" fn skip(info: *mut c_void, count: i64) -> i64 {
+        let file = &mut *(info as *mut File);
+        match file.seek(SeekFrom::Current(count)) {
+            Ok(_) => count,
+            Err(_) => 0,
+        }
+    }
+
+    unsafe extern "C" fn rewind(info: *mut c_void) {
+        let file = &mut *(info as *mut File);
+        let _ = file.seek(SeekFrom::Start(0));
+    }
+
+    unsafe extern "C" fn release(info: *mut c_void) {
+        drop(Box::from_raw(info as *mut File));
+    }
+
+    static READING: Reading = Reading { version: 0, get, skip, rewind, release };
+
+    /// The PDF in `file`, from its start, as something the print system
+    /// reads a piece at a time. The file is closed when it is done with it.
+    fn reader(mut file: File) -> Option<Held> {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let info = Box::into_raw(Box::new(file));
+        // SAFETY: `info` is a file of our own; the calls above are the only
+        // ones that touch it, and `release` frees it exactly once.
+        let made = unsafe { CGDataProviderCreateSequential(info.cast(), &READING) };
+        if made.is_null() {
+            // SAFETY: nothing took the file: it is still ours to free.
+            drop(unsafe { Box::from_raw(info) });
+            return None;
+        }
+        Some(Held(made))
+    }
+
     fn string(text: &str) -> Option<Held> {
         // SAFETY: the bytes are valid UTF-8 of the given length and are copied.
         let made = unsafe { CFStringCreateWithBytes(std::ptr::null(), text.as_ptr(), text.len() as isize, UTF8, 0) };
         (!made.is_null()).then_some(Held(made))
     }
 
+    /// The PDF is written, a page at a time, to a file with no name that
+    /// the system removes when it is closed; the print system reads it
+    /// from there. One page is in memory at a time.
     pub struct Job {
         title: String,
-        pages: Vec<(u32, u32, Vec<u8>)>,
+        pdf: Option<Pdf<File>>,
         /// What the reader chose in the print panel (a print info), or 0
         /// for the default printer.
         chosen: usize,
     }
 
     impl Job {
+        fn new(title: &str, chosen: usize) -> Result<Job, Fault> {
+            let pdf = tempfile::tempfile().and_then(Pdf::new);
+            let mut job = Job { title: title.to_owned(), pdf: None, chosen };
+            match pdf {
+                Ok(pdf) => job.pdf = Some(pdf),
+                Err(_) => {
+                    job.forget_choice();
+                    return Err(Fault::Failed);
+                }
+            }
+            Ok(job)
+        }
+
         pub fn start(title: &str) -> Result<Job, Fault> {
-            Ok(Job { title: title.to_owned(), pages: Vec::new(), chosen: 0 })
+            Job::new(title, 0)
         }
 
         pub fn choose(title: &str) -> Result<Job, Fault> {
@@ -334,13 +463,13 @@ mod sys {
             })
             .map_err(|_| Fault::NoDialog)?;
             let chosen = told.recv().map_err(|_| Fault::NoDialog)??;
-            Ok(Job { title: title.to_owned(), pages: Vec::new(), chosen })
+            Job::new(title, chosen)
         }
 
         pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
             let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
-            self.pages.push((frame.width, frame.height, jpeg));
-            Ok(())
+            let pdf = self.pdf.as_mut().ok_or(Fault::Failed)?;
+            pdf.page(frame.width, frame.height, &jpeg).map_err(|_| Fault::Failed)
         }
 
         fn forget_choice(&mut self) {
@@ -351,98 +480,67 @@ mod sys {
             }
         }
 
-        /// Gives the PDF to the printer through Core Printing: no file is
-        /// written and no program is started.
+        /// Gives the PDF to the printer through Core Printing: no program
+        /// is started. To the printer and with the settings the reader
+        /// chose in the panel, or to the default printer with no window.
         pub fn finish(&mut self) -> Result<(), Fault> {
-            let sent = if self.chosen == 0 { self.send_to_default() } else { self.send_to_chosen() };
+            let sent = self.send();
             self.forget_choice();
             sent
         }
 
-        /// To the printer, with the settings, the reader chose in the panel.
-        fn send_to_chosen(&mut self) -> Result<(), Fault> {
-            if self.pages.is_empty() {
-                return Err(Fault::Failed);
-            }
-            let document = super::pdf(&self.pages);
-            self.pages.clear();
+        fn send(&mut self) -> Result<(), Fault> {
+            let pdf = self.pdf.take().filter(|pdf| pdf.pages() > 0).ok_or(Fault::Failed)?;
+            let file = pdf.finish().map_err(|_| Fault::Failed)?;
             let (name, mime) = (string(&self.title).ok_or(Fault::Failed)?, string("application/pdf").ok_or(Fault::Failed)?);
-            // SAFETY: the print info is this job's; what it hands out stays
-            // its own and is not released here; every pointer is checked.
+            // SAFETY: every pointer handed over was just made or asked for
+            // here and is checked; each call's result is checked before the
+            // next; what was made here is released by its holder. What a
+            // print info hands out stays its own, and a session's printer
+            // belongs to the session: neither is released.
             unsafe {
-                let info = self.chosen as *mut c_void;
-                let session = ask(info, c"PMPrintSession") as *const c_void;
-                let settings = ask(info, c"PMPrintSettings") as *const c_void;
-                let format = ask(info, c"PMPageFormat") as *const c_void;
-                if session.is_null() || settings.is_null() || format.is_null() {
-                    return Err(Fault::Failed);
-                }
+                // Held until the job has gone, when there is no print info.
+                let mut made_here = Vec::new();
+                let (session, settings, format) = if self.chosen != 0 {
+                    let info = self.chosen as *mut c_void;
+                    let session = ask(info, c"PMPrintSession") as *const c_void;
+                    let settings = ask(info, c"PMPrintSettings") as *const c_void;
+                    let format = ask(info, c"PMPageFormat") as *const c_void;
+                    if session.is_null() || settings.is_null() || format.is_null() {
+                        return Err(Fault::Failed);
+                    }
+                    (session, settings, format)
+                } else {
+                    let mut session = std::ptr::null();
+                    if PMCreateSession(&mut session) != OK || session.is_null() {
+                        return Err(Fault::NoPrinter);
+                    }
+                    made_here.push(Printing(session));
+                    let mut settings = std::ptr::null();
+                    if PMCreatePrintSettings(&mut settings) != OK || settings.is_null() {
+                        return Err(Fault::Failed);
+                    }
+                    made_here.push(Printing(settings));
+                    let mut format = std::ptr::null();
+                    if PMCreatePageFormat(&mut format) != OK || format.is_null() {
+                        return Err(Fault::Failed);
+                    }
+                    made_here.push(Printing(format));
+                    if PMSessionDefaultPrintSettings(session, settings) != OK || PMSessionDefaultPageFormat(session, format) != OK {
+                        return Err(Fault::Failed);
+                    }
+                    (session, settings, format)
+                };
                 let mut printer = std::ptr::null();
                 if PMSessionGetCurrentPrinter(session, &mut printer) != OK || printer.is_null() {
                     return Err(Fault::NoPrinter);
                 }
-                let _ = PMPrintSettingsSetJobName(settings, name.0);
-                let data = Held(CFDataCreate(std::ptr::null(), document.as_ptr(), document.len() as isize));
-                if data.0.is_null() {
-                    return Err(Fault::Failed);
-                }
-                let provider = Held(CGDataProviderCreateWithCFData(data.0));
-                if provider.0.is_null() {
-                    return Err(Fault::Failed);
-                }
-                if PMPrinterPrintWithProvider(printer, settings, format, mime.0, provider.0) != OK {
-                    return Err(Fault::Failed);
-                }
-            }
-            Ok(())
-        }
-
-        /// To the default printer: no window is shown.
-        fn send_to_default(&mut self) -> Result<(), Fault> {
-            if self.pages.is_empty() {
-                return Err(Fault::Failed);
-            }
-            let document = super::pdf(&self.pages);
-            self.pages.clear();
-            let (name, mime) = (string(&self.title).ok_or(Fault::Failed)?, string("application/pdf").ok_or(Fault::Failed)?);
-            // SAFETY: every pointer handed over was just made here and is
-            // checked; each call's result is checked before the next; what
-            // was made is released by its holder. The session's printer
-            // belongs to the session and is not released.
-            unsafe {
-                let mut made = std::ptr::null();
-                if PMCreateSession(&mut made) != OK || made.is_null() {
-                    return Err(Fault::NoPrinter);
-                }
-                let session = Printing(made);
-                let mut printer = std::ptr::null();
-                if PMSessionGetCurrentPrinter(session.0, &mut printer) != OK || printer.is_null() {
-                    return Err(Fault::NoPrinter);
-                }
-                let mut made = std::ptr::null();
-                if PMCreatePrintSettings(&mut made) != OK || made.is_null() {
-                    return Err(Fault::Failed);
-                }
-                let settings = Printing(made);
-                let mut made = std::ptr::null();
-                if PMCreatePageFormat(&mut made) != OK || made.is_null() {
-                    return Err(Fault::Failed);
-                }
-                let format = Printing(made);
-                if PMSessionDefaultPrintSettings(session.0, settings.0) != OK || PMSessionDefaultPageFormat(session.0, format.0) != OK {
-                    return Err(Fault::Failed);
-                }
                 // A job without its name still prints.
-                let _ = PMPrintSettingsSetJobName(settings.0, name.0);
-                let data = Held(CFDataCreate(std::ptr::null(), document.as_ptr(), document.len() as isize));
-                if data.0.is_null() {
-                    return Err(Fault::Failed);
-                }
-                let provider = Held(CGDataProviderCreateWithCFData(data.0));
-                if provider.0.is_null() {
-                    return Err(Fault::Failed);
-                }
-                if PMPrinterPrintWithProvider(printer, settings.0, format.0, mime.0, provider.0) != OK {
+                let _ = PMPrintSettingsSetJobName(settings, name.0);
+                let provider = reader(file).ok_or(Fault::Failed)?;
+                let sent = PMPrinterPrintWithProvider(printer, settings, format, mime.0, provider.0);
+                drop(made_here);
+                if sent != OK {
                     return Err(Fault::Failed);
                 }
             }
@@ -450,7 +548,7 @@ mod sys {
         }
 
         pub fn abort(&mut self) {
-            self.pages.clear();
+            self.pdf = None;
             self.forget_choice();
         }
     }
@@ -458,39 +556,199 @@ mod sys {
 
 #[cfg(all(unix, not(target_os = "macos"), not(test)))]
 mod sys {
-    use super::{Fault, Frame};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use super::{Fault, Frame, Pdf};
+    use std::io::Read;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    pub struct Job {
-        title: String,
-        pages: Vec<(u32, u32, Vec<u8>)>,
-        /// Show GTK's print dialog instead of using the default printer.
-        ask: bool,
+    /// The longest a whole job may take, and the longest the print service
+    /// may take to say yes or no once it has every page. Past either it is
+    /// stopped: a print service that hangs cannot hold Bareed.
+    const JOB_TIMEOUT: Duration = Duration::from_secs(600);
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// The print service, running, with the PDF going down its standard
+    /// input a page at a time: no file is written, no shell reads the
+    /// job's name, and only one page is held at once.
+    pub struct Lp {
+        child: Arc<Mutex<Child>>,
+        /// Set when the job is over, for the thread that watches the clock.
+        over: Arc<AtomicBool>,
+        pdf: Option<Pdf<ChildStdin>>,
+    }
+
+    impl Lp {
+        pub fn start(title: &str) -> Result<Lp, Fault> {
+            let mut child = Command::new("lp")
+                .args(["-s", "-o", "fit-to-page", "-t"])
+                .arg(title)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|_| Fault::NoPrinter)?;
+            let stdin = child.stdin.take();
+            let child = Arc::new(Mutex::new(child));
+            let over = Arc::new(AtomicBool::new(false));
+            let (watched, done) = (child.clone(), over.clone());
+            let watching = std::thread::Builder::new().name("print-clock".into()).spawn(move || {
+                let end = Instant::now() + JOB_TIMEOUT;
+                while !done.load(Ordering::Relaxed) {
+                    if Instant::now() >= end {
+                        let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let mut job = Lp { child, over, pdf: None };
+            if watching.is_err() {
+                job.abort();
+                return Err(Fault::Failed);
+            }
+            match stdin.map(Pdf::new) {
+                Some(Ok(pdf)) => job.pdf = Some(pdf),
+                // It left at once: no printer, most likely. It says which.
+                _ => return Err(job.settle().err().unwrap_or(Fault::Failed)),
+            }
+            Ok(job)
+        }
+
+        pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
+            let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
+            let Some(pdf) = self.pdf.as_mut() else { return Err(Fault::Failed) };
+            if pdf.page(frame.width, frame.height, &jpeg).is_err() {
+                // The print service stopped reading: it says why.
+                return Err(self.settle().err().unwrap_or(Fault::Failed));
+            }
+            Ok(())
+        }
+
+        /// Ends the PDF, closes the print service's input and waits for
+        /// its answer.
+        pub fn finish(&mut self) -> Result<(), Fault> {
+            let Some(pdf) = self.pdf.take() else { return Err(Fault::Failed) };
+            if pdf.pages() == 0 {
+                self.abort();
+                return Err(Fault::Failed);
+            }
+            // The input closes when what `finish` gives back is dropped.
+            let whole = pdf.finish().is_ok();
+            self.settle()?;
+            if whole {
+                Ok(())
+            } else {
+                Err(Fault::Failed)
+            }
+        }
+
+        /// Closes the print service's input and waits, not for ever, for
+        /// it to leave. Ok if it took the job.
+        fn settle(&mut self) -> Result<(), Fault> {
+            self.pdf = None;
+            let end = Instant::now() + EXIT_TIMEOUT;
+            let status = loop {
+                {
+                    let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) if Instant::now() < end => {}
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            self.over.store(true, Ordering::Relaxed);
+            let Some(status) = status else { return Err(Fault::Failed) };
+            if status.success() {
+                return Ok(());
+            }
+            // It has left, so what it said is all there: a short line.
+            let mut said = String::new();
+            if let Some(errors) = self.child.lock().unwrap_or_else(|e| e.into_inner()).stderr.take() {
+                let _ = errors.take(4096).read_to_string(&mut said);
+            }
+            let said = said.to_lowercase();
+            Err(if said.contains("default destination") || said.contains("no default") {
+                Fault::NoPrinter
+            } else {
+                Fault::Failed
+            })
+        }
+
+        /// Calls the job off: the print service is stopped before it has
+        /// the whole PDF, so nothing is printed.
+        pub fn abort(&mut self) {
+            if self.over.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(child);
+            self.pdf = None;
+        }
+    }
+    /// The pages of a job whose printer is picked in GTK's print dialog.
+    /// GTK asks for them one at a time once the reader presses Print, so
+    /// they wait in a file with no name, which the system removes when it
+    /// is closed: one page is in memory at a time here too.
+    #[cfg(target_os = "linux")]
+    pub struct Kept {
+        file: std::fs::File,
+        /// Where each page's JPEG starts, and how long it is.
+        pages: Vec<(u64, usize)>,
+        end: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Kept {
+        fn new() -> std::io::Result<Kept> {
+            Ok(Kept { file: tempfile::tempfile()?, pages: Vec::new(), end: 0 })
+        }
+
+        fn push(&mut self, jpeg: &[u8]) -> std::io::Result<()> {
+            use std::io::{Seek, SeekFrom, Write};
+            self.file.seek(SeekFrom::Start(self.end))?;
+            self.file.write_all(jpeg)?;
+            self.pages.push((self.end, jpeg.len()));
+            self.end += jpeg.len() as u64;
+            Ok(())
+        }
+
+        fn page(&mut self, number: usize) -> Option<Vec<u8>> {
+            use std::io::{Seek, SeekFrom};
+            let (start, length) = *self.pages.get(number)?;
+            let mut jpeg = vec![0u8; length];
+            self.file.seek(SeekFrom::Start(start)).ok()?;
+            self.file.read_exact(&mut jpeg).ok()?;
+            Some(jpeg)
+        }
     }
 
     /// GTK's print dialog, then the pages drawn for the printer chosen
     /// there. Runs on GTK's own thread.
     #[cfg(target_os = "linux")]
-    fn dialog(title: &str, pages: &[(u32, u32, Vec<u8>)]) -> Result<(), Fault> {
+    fn dialog(title: &str, kept: Kept) -> Result<(), Fault> {
         use gtk::gdk_pixbuf::prelude::*;
         use gtk::prelude::*;
-        let mut pictures = Vec::with_capacity(pages.len());
-        for (_, _, jpeg) in pages {
-            let loader = gtk::gdk_pixbuf::PixbufLoader::new();
-            let read = loader.write(jpeg);
-            let closed = loader.close();
-            match (read, closed, loader.pixbuf()) {
-                (Ok(()), Ok(()), Some(picture)) => pictures.push(picture),
-                _ => return Err(Fault::Failed),
-            }
-        }
-        let count = pictures.len() as i32;
+        let count = kept.pages.len() as i32;
+        let kept = std::cell::RefCell::new(kept);
         let job = gtk::PrintOperation::new();
         job.set_job_name(title);
         job.set_n_pages(count);
         job.connect_draw_page(move |_, paper, number| {
-            let Some(picture) = usize::try_from(number).ok().and_then(|number| pictures.get(number)) else { return };
+            let Some(jpeg) = usize::try_from(number).ok().and_then(|number| kept.borrow_mut().page(number)) else { return };
+            let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+            let read = loader.write(&jpeg);
+            let closed = loader.close();
+            let (Ok(()), Ok(()), Some(picture)) = (read, closed, loader.pixbuf()) else { return };
             let Some(paint) = paper.cairo_context() else { return };
             let (width, height) = (picture.width() as f64, picture.height() as f64);
             if width <= 0.0 || height <= 0.0 {
@@ -500,7 +758,7 @@ mod sys {
             let fit = (paper.width() / width).min(paper.height() / height);
             paint.translate((paper.width() - width * fit) / 2.0, 0.0);
             paint.scale(fit, fit);
-            paint.set_source_pixbuf(picture, 0.0, 0.0);
+            paint.set_source_pixbuf(&picture, 0.0, 0.0);
             let _ = paint.paint();
         });
         match job.run(gtk::PrintOperationAction::PrintDialog, None::<&gtk::Window>) {
@@ -510,9 +768,17 @@ mod sys {
         }
     }
 
+    /// A job for the default printer, through the print service, or for
+    /// the printer picked in GTK's dialog.
+    pub enum Job {
+        Service(Lp),
+        #[cfg(target_os = "linux")]
+        Dialog { title: String, kept: Option<Kept> },
+    }
+
     impl Job {
         pub fn start(title: &str) -> Result<Job, Fault> {
-            Ok(Job { title: title.to_owned(), pages: Vec::new(), ask: false })
+            Lp::start(title).map(Job::Service)
         }
 
         /// GTK's dialog is shown by `finish`, once the pages are ready:
@@ -522,7 +788,8 @@ mod sys {
             if !gtk::is_initialized() {
                 return Err(Fault::NoDialog);
             }
-            Ok(Job { title: title.to_owned(), pages: Vec::new(), ask: true })
+            let kept = Kept::new().map_err(|_| Fault::Failed)?;
+            Ok(Job::Dialog { title: title.to_owned(), kept: Some(kept) })
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -531,52 +798,38 @@ mod sys {
         }
 
         pub fn page(&mut self, frame: &Frame) -> Result<(), Fault> {
-            let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
-            self.pages.push((frame.width, frame.height, jpeg));
-            Ok(())
+            match self {
+                Job::Service(lp) => lp.page(frame),
+                #[cfg(target_os = "linux")]
+                Job::Dialog { kept, .. } => {
+                    let jpeg = super::jpeg(frame).ok_or(Fault::Failed)?;
+                    kept.as_mut().ok_or(Fault::Failed)?.push(&jpeg).map_err(|_| Fault::Failed)
+                }
+            }
         }
 
-        /// Hands the PDF to the print service on its standard input: no
-        /// file is written, and no shell reads the job's name.
         pub fn finish(&mut self) -> Result<(), Fault> {
-            if self.pages.is_empty() {
-                return Err(Fault::Failed);
+            match self {
+                Job::Service(lp) => lp.finish(),
+                #[cfg(target_os = "linux")]
+                Job::Dialog { title, kept } => {
+                    let kept = kept.take().filter(|kept| !kept.pages.is_empty()).ok_or(Fault::Failed)?;
+                    let title = title.clone();
+                    let (tell, told) = std::sync::mpsc::channel();
+                    gtk::glib::idle_add_once(move || {
+                        let _ = tell.send(dialog(&title, kept));
+                    });
+                    told.recv().map_err(|_| Fault::Failed)?
+                }
             }
-            #[cfg(target_os = "linux")]
-            if self.ask {
-                let (title, pages) = (self.title.clone(), std::mem::take(&mut self.pages));
-                let (tell, told) = std::sync::mpsc::channel();
-                gtk::glib::idle_add_once(move || {
-                    let _ = tell.send(dialog(&title, &pages));
-                });
-                return told.recv().map_err(|_| Fault::Failed)?;
-            }
-            let _ = self.ask;
-            let document = super::pdf(&self.pages);
-            self.pages.clear();
-            let mut child = Command::new("lp")
-                .args(["-s", "-o", "fit-to-page", "-t"])
-                .arg(&self.title)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|_| Fault::NoPrinter)?;
-            let written = child.stdin.take().map(|mut stdin| stdin.write_all(&document));
-            let output = child.wait_with_output().map_err(|_| Fault::Failed)?;
-            if output.status.success() && matches!(written, Some(Ok(()))) {
-                return Ok(());
-            }
-            let said = String::from_utf8_lossy(&output.stderr).to_lowercase();
-            Err(if said.contains("default destination") || said.contains("no default") {
-                Fault::NoPrinter
-            } else {
-                Fault::Failed
-            })
         }
 
         pub fn abort(&mut self) {
-            self.pages.clear();
+            match self {
+                Job::Service(lp) => lp.abort(),
+                #[cfg(target_os = "linux")]
+                Job::Dialog { kept, .. } => *kept = None,
+            }
         }
     }
 }
@@ -870,6 +1123,8 @@ mod tests {
         assert_eq!(source.matches(&call).count(), 1);
         let at = source.find(&call).unwrap();
         let module = source[..at].rfind("\nmod sys {").unwrap();
+        // It is stopped if it hangs, and when the job is called off.
+        assert!(source[module..].contains("child.kill()") && source[module..].contains("EXIT_TIMEOUT"));
         let guard = source[..module].lines().last().unwrap();
         assert_eq!(guard, r#"#[cfg(all(unix, not(target_os = "macos"), not(test)))]"#);
         // The Mac's own printing calls and its own print panel.
@@ -877,7 +1132,9 @@ mod tests {
         let mac = &source[mac..module];
         assert!(mac.contains(&["PMPrinterPrint", "WithProvider("].concat()));
         assert!(mac.contains("NSPrintPanel"));
-        for banned in ["std::process", "std::fs", "std::net", "NSOpenPanel", "NSWorkspace"] {
+        // The PDF waits in a file with no name; no named file is written.
+        assert!(mac.contains("tempfile::tempfile()"));
+        for banned in ["std::process", "std::net", "File::create", "fs::write", "NamedTempFile", "NSOpenPanel", "NSWorkspace"] {
             assert!(!mac.contains(banned), "{banned}");
         }
     }
@@ -919,6 +1176,56 @@ mod tests {
         assert_eq!(read.page_count(), 2);
         let (first, second) = (read.page_info(0).unwrap(), read.page_info(1).unwrap());
         assert!(first.height > first.width && second.width > second.height);
+    }
+
+    /// What takes a PDF a few bytes at a time, as a pipe does, and counts
+    /// the most it was ever handed at once.
+    struct Trickle {
+        all: Vec<u8>,
+        largest: usize,
+        /// Refuses everything once this many bytes are in.
+        full_at: usize,
+    }
+
+    impl std::io::Write for Trickle {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.all.len() >= self.full_at {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let take = bytes.len().min(7);
+            self.largest = self.largest.max(bytes.len());
+            self.all.extend_from_slice(&bytes[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_print_document_is_written_a_page_at_a_time() {
+        let pages: Vec<(u32, u32, Vec<u8>)> =
+            (0..40u32).map(|i| (40 + i, 60, jpeg(&frame(40 + i, 60)).unwrap())).collect();
+        let largest_page = pages.iter().map(|page| page.2.len()).max().unwrap();
+        let mut pdf = Pdf::new(Trickle { all: Vec::new(), largest: 0, full_at: usize::MAX }).unwrap();
+        for (width, height, jpeg) in &pages {
+            pdf.page(*width, *height, jpeg).unwrap();
+        }
+        assert_eq!(pdf.pages(), 40);
+        let written = pdf.finish().unwrap();
+        // Never more than one page's picture in one piece, however many pages.
+        assert!(written.largest <= largest_page, "{} > {largest_page}", written.largest);
+        // Byte for byte what writing it all at once gives, and the PDF
+        // engine reads every page of it.
+        assert_eq!(written.all, super::pdf(&pages));
+        let read = wathaeq_core::Document::open(written.all, wathaeq_core::Limits::attachment()).unwrap();
+        assert_eq!(read.page_count(), 40);
+        // What it is written to stops taking it: said at once, not hidden.
+        let mut pdf = Pdf::new(Trickle { all: Vec::new(), largest: 0, full_at: 300 }).unwrap();
+        assert!(pdf.page(40, 60, &pages[0].2).is_err());
+        // A document with no pages still ends properly.
+        let empty = Pdf::new(Vec::new()).unwrap().finish().unwrap();
+        assert!(String::from_utf8_lossy(&empty).contains("/Count 0"));
     }
 
     #[test]

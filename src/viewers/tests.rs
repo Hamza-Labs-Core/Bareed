@@ -861,6 +861,46 @@ fn a_room(limit: u64) -> &'static Room {
 }
 
 #[test]
+fn a_file_closed_while_it_waits_for_room_is_never_opened() {
+    // Room for one small file, and a long wait for it.
+    let room: &'static Room = Box::leak(Box::new(Room::new(weight(0), Duration::from_secs(20))));
+    let (first, heard_first) = roomed(room, 0, |f| f);
+    opened(&heard_first);
+    // A second file waits for the room there is, and is closed while it waits.
+    let asked = Arc::new(AtomicBool::new(false));
+    let saw = asked.clone();
+    let opener: Opener = Box::new(move |_, _, _| {
+        saw.store(true, Ordering::SeqCst);
+        Err(Refusal::Unreadable)
+    });
+    let closed = Arc::new(AtomicBool::new(false));
+    let second = Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "b.pdf".into(), Vec::new(), |_| {});
+    std::thread::sleep(Duration::from_millis(100));
+    drop(second);
+    // The room comes free: the closed file takes nothing and its engine is never asked.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    settles(room, 0);
+    assert!(!asked.load(Ordering::SeqCst), "a closed file was opened");
+    // And the room is there for the next file.
+    let (third, heard_third) = roomed(room, 0, |f| f);
+    opened(&heard_third);
+    drop(third);
+    settles(room, 0);
+}
+
+#[test]
+fn a_print_is_counted_until_its_thread_ends() {
+    // Other tests print too: only what this one holds is asserted.
+    let run = PrintRun::begin();
+    assert!(printing());
+    let second = PrintRun::begin();
+    drop(run);
+    assert!(printing());
+    drop(second);
+}
+
+#[test]
 fn open_files_are_limited_by_memory_not_by_number() {
     let small = weight(0);
     let room = a_room(10 * small);

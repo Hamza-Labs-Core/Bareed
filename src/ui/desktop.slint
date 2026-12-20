@@ -1179,13 +1179,18 @@ component FilePane inherits Rectangle {
             }
             // A link the reader clicked: the site it goes to on a line of its
             // own, then its whole address, and the question.
+            // The whole address can be read: it wraps, and a long one scrolls.
             if root.view.ask != "": Rectangle { height: 112px; background: Colors.toolbar;
                 Rectangle { y: 0px; height: 1px; background: Colors.edge; }
                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height: 112px; padding-left: 12px; padding-right: 12px; spacing: 8px;
                     VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
                         Label { text: @tr("This link goes to:"); font-size: 11px; color: Colors.muted; height: 16px; }
                         Label { text: root.view.ask-host; font-weight: 700; font-size: 14px; height: 22px; }
-                        Text { text: root.view.ask; color: Colors.muted; font-size: 11.5px; height: 48px; wrap: char-wrap; overflow: elide; horizontal-alignment: left; vertical-alignment: top; }
+                        ask-scroll := Flickable {
+                            height: 48px;
+                            viewport-width: self.width; viewport-height: max(48px, ask-text.preferred-height);
+                            ask-text := Text { x: 0px; y: 0px; width: ask-scroll.width; height: self.preferred-height; text: root.view.ask; color: Colors.muted; font-size: 11.5px; wrap: char-wrap; horizontal-alignment: left; vertical-alignment: top; }
+                        }
                     }
                     Action { primary: true; text: @tr("Open link"); hint: @tr("Open link"); height: 30px; trigger => { root.action("link-open"); } }
                     Action { text: @tr("Cancel"); hint: @tr("Cancel"); height: 30px; trigger => { root.action("link-cancel"); } }
