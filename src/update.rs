@@ -1460,11 +1460,17 @@ mod tests {
             crate::holders::waiting_reason(&[], std::sync::Arc::strong_count(&store) - 1),
             "Waiting for 1 background tasks"
         );
+        let mailbox = std::sync::Arc::downgrade(&store);
         assert_eq!(
             release(store, Duration::from_millis(500)).err().as_deref(),
             Some("Waiting for recipient suggestions")
         );
+        // Close the mailbox on this thread. If the suggestions worker closed it
+        // while the process exits, RocksDB could lock a mutex already destroyed.
+        let store = mailbox.upgrade().unwrap();
         drop(crate::AUTOCOMPLETE.with(|c| c.borrow_mut().take()));
+        assert!(settles(|| std::sync::Arc::strong_count(&store) == 1));
+        drop(store);
     }
 
     #[test]
