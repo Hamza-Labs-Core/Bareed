@@ -2606,7 +2606,7 @@ export component Desktop inherits Window {
                             }
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
-                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
@@ -2632,7 +2632,7 @@ export component Desktop inherits Window {
                             Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
                             for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
-                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }

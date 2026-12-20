@@ -17,6 +17,15 @@ pub struct Reply {
 }
 #[derive(Debug)]
 pub struct Permanent(pub(super) String);
+/// A 4xx answer: the server can't take the message now but may later.
+#[derive(Debug)]
+pub struct Deferred(pub(super) String);
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Deferred {}
 impl std::fmt::Display for Permanent {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -29,6 +38,8 @@ impl Reply {
         let message = format!("The outgoing mail server {context}: {} {}", self.code, self.text);
         if (500..600).contains(&self.code) {
             Box::new(Permanent(message))
+        } else if (400..500).contains(&self.code) {
+            Box::new(Deferred(message))
         } else {
             message.into()
         }
@@ -41,7 +52,10 @@ impl Smtp {
         loop {
             let mut line = String::new();
             if (&mut self.conn).take(4096).read_line(&mut line)? == 0 {
-                return Err("The outgoing mail server closed the connection.".into());
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "The outgoing mail server closed the connection.",
+                )));
             }
             let line = line.trim_end();
             if line.len() < 3 {
@@ -222,7 +236,7 @@ pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
             .decode(encoded)
             .map_err(|_| "Redirected message payload is damaged.")?
     } else {
-        mime::build(&from, draft)?
+        mime::build_as(&mime::Identity::of(config), &from, draft)?
     };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {

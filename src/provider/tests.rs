@@ -4989,3 +4989,69 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
     assert_eq!(srv.moved_to.as_deref(), Some("Archive"));
     c.logout();
 }
+
+/// Which failed sends wait in the Outbox and are tried again: only those that
+/// certainly sent nothing and may work later without any change.
+#[test]
+fn only_failures_that_may_clear_up_wait_in_the_outbox() {
+    let boxed = |e: Box<dyn std::error::Error>| transient(e.as_ref());
+    // No connection, or a server that can't be reached or looked up.
+    assert!(boxed(Box::new(net::Unreachable("Could not find smtp.example.test.".into()))));
+    for kind in [
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::ConnectionRefused,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::NetworkUnreachable,
+    ] {
+        assert!(boxed(Box::new(std::io::Error::new(kind, "down"))), "{kind:?}");
+    }
+    assert!(boxed(Box::new(ureq::Error::HostNotFound)));
+    assert!(boxed(Box::new(ureq::Error::ConnectionFailed)));
+    // A 4xx answer from the mail server, or Microsoft throttling.
+    assert!(boxed(Box::new(smtp::Deferred("451 try later".into()))));
+    assert!(boxed(Box::new(graph::Status(429, String::new()))));
+    assert!(boxed(Box::new(graph::Status(403, "ErrorExceededMessageLimit".into()))));
+    // Final refusals, unknown outcomes and anything Bareed can't tell stop.
+    assert!(!boxed(Box::new(smtp::Permanent("550 no such user".into()))));
+    assert!(!boxed(Box::new(Uncertain("Delivery is uncertain.".into()))));
+    assert!(!boxed(Box::new(graph::Status(400, "ErrorInvalidRecipients".into()))));
+    assert!(!boxed("Enter a recipient.".into()));
+    assert!(!boxed(Box::new(ureq::Error::BadUri("x".into()))));
+    // The answer the desktop reads carries the same verdict.
+    let answer = provider_error(&net::Unreachable("offline".into()));
+    assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(true), json!(false)));
+    let answer = provider_error(&smtp::Permanent("535 authentication failed".into()));
+    assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(false), json!(true)));
+}
+
+/// A closed port and a hostname that does not resolve are both "unreachable",
+/// with the same text as before.
+#[test]
+fn unreachable_servers_are_typed_and_keep_their_message() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let err = net::Stream::connect("127.0.0.1", closed).unwrap_err();
+    assert!(err.is::<net::Unreachable>(), "{err}");
+    assert!(transient(err.as_ref()));
+    let err = net::Stream::connect("no-such-host.invalid", 465).unwrap_err();
+    assert!(err.is::<net::Unreachable>(), "{err}");
+}
+
+/// Microsoft sends under the mailbox's own name (Bareed sets no From), and
+/// the Reply-To from the account settings goes along when one is set.
+#[test]
+fn graph_sends_the_account_reply_to_and_leaves_the_name_to_microsoft() {
+    let (url, log) = http(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1.0/me/sendMail") => (202, String::new()),
+        _ => (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    g.send(&json!({"to":"a@x.test","subject":"Hi","body":"b","senderReplyTo":"Team <team@x.test>"})).unwrap();
+    g.send(&json!({"to":"a@x.test","subject":"Hi","body":"b"})).unwrap();
+    let reqs = log.lock().unwrap().clone();
+    let first: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(first["message"]["replyTo"], json!([{"emailAddress":{"name":"Team","address":"team@x.test"}}]));
+    assert!(first["message"].get("from").is_none());
+    let second: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert!(second["message"].get("replyTo").is_none());
+}

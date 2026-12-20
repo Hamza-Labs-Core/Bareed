@@ -1210,6 +1210,12 @@ impl Graph {
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
         }
+        // Microsoft sends under the mailbox's own display name; a Reply-To
+        // set in the account settings goes with every message.
+        let reply_to = val(draft, "/senderReplyTo");
+        if !reply_to.trim().is_empty() {
+            msg["replyTo"] = mime::graph_recipients(&reply_to)?;
+        }
         if let Some(at) = draft["sendAt"].as_i64() {
             let time = chrono::DateTime::from_timestamp(at, 0).ok_or("Invalid scheduled time")?;
             msg["singleValueExtendedProperties"] =

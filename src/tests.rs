@@ -18871,3 +18871,217 @@ fn native_legacy_profile_frames() {
     let lang = std::env::var_os("BAREED_FRAME_LANG").unwrap();
     crate::start_with_args(["--data-dir".into(), root, "--lang".into(), lang].into_iter()).unwrap();
 }
+
+/// An IMAP/SMTP mailbox for the Outbox tests, sending as an Arabic name with
+/// a Reply-To; `smtp` is the outgoing port (a closed one means offline).
+fn outbox_mailbox(s: &Store, smtp: u16, imap: u16, pem: &str) -> Value {
+    let config = json!({"id":"box","provider":"imap","email":"hamza@box.example","username":"local","password":"fixture",
+        "displayName":"حمزة العلي","replyTo":"team@box.example",
+        "imapHost":"127.0.0.1","imapPort":imap,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":smtp.to_string(),"smtpTls":"STARTTLS",
+        "certificate":pem,"testPinnedTls":true});
+    s.save_config("box", &config).unwrap();
+    config
+}
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+fn reconnect_smtp(s: &Store, config: &mut Value, port: u16) {
+    config["smtpPort"] = json!(port.to_string());
+    s.save_config("box", config).unwrap();
+}
+fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(1_760_000_000 + seconds, 0).unwrap()
+}
+/// Sends while the server can't be reached: the message must wait in the Outbox.
+fn send_offline(s: &Store, subject: &str) -> String {
+    let r = jobs::run_at(s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":subject,"body":"Hello"}}), at(0)).unwrap();
+    assert_eq!(r["queued"], true, "{r}");
+    assert!(r["error"].is_null(), "a queued send is not an error: {r}");
+    val(&r, "/id")
+}
+fn outbox_rows(s: &Store) -> Vec<(String, String)> {
+    s.items("box", "waiting", "", 0, &|| false).unwrap().into_iter().map(|e| (e.title, e.subtitle)).collect()
+}
+
+#[test]
+fn offline_send_waits_in_the_outbox_and_goes_once_when_the_connection_returns() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+
+    let id = send_offline(&s, "Offline hello");
+    let queued = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(queued["outbox"], true);
+    assert!(crate::timed::outbox_waiting(&queued));
+    let message_id = val(&queued, "/messageId");
+    assert!(message_id.starts_with('<') && message_id.ends_with("@box.example>"), "{message_id}");
+    // It shows in the Outbox only, with its status, and the folder counts it.
+    let rows = outbox_rows(&s);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1.starts_with("Waiting to send"), "{rows:?}");
+    assert!(s.items("box", "drafts", "", 0, &|| false).unwrap().is_empty());
+    assert!(s.items("box", "scheduled", "", 0, &|| false).unwrap().is_empty());
+    assert_eq!(s.outbox_count("box"), 1);
+    assert_eq!(s.accounts().unwrap()[0].outbox_count, 1);
+
+    // Still offline when it comes due: tried again quietly, with a longer wait.
+    let notice = Clock::mail_due(&s, "box", at(61)).unwrap();
+    assert!(notice["notice"].is_null(), "a retry says nothing: {notice}");
+    let again = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(again["attempt"], 2);
+    assert!(again["retryAt"].as_i64().unwrap() > at(61).timestamp() + 60);
+    assert_eq!(s.outbox_count("box"), 1);
+
+    // The connection returns. Before the backoff ends nothing goes...
+    reconnect_smtp(&s, &mut config, smtp_port);
+    Clock::mail_due(&s, "box", at(70)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 0);
+    // ...until a successful sync says the server answers again.
+    assert_eq!(s.wake_outbox("box", at(70).timestamp()).unwrap(), 1);
+    let notice = Clock::mail_due(&s, "box", at(70)).unwrap();
+    assert!(val(&notice, "/notice").contains("from the Outbox"), "{notice}");
+    let state = smtp.lock().unwrap();
+    assert_eq!(state.submissions, 1);
+    let sent = mail_parser::MessageParser::default().parse(&state.message[..]).unwrap();
+    assert_eq!(format!("<{}>", sent.message_id().unwrap()), message_id, "the Message-ID stays the same");
+    let from = sent.from().unwrap().first().unwrap();
+    assert_eq!((from.name(), from.address()), (Some("حمزة العلي"), Some("hamza@box.example")));
+    assert_eq!(sent.reply_to().unwrap().first().unwrap().address(), Some("team@box.example"));
+    drop(state);
+    assert_eq!(s.outbox_count("box"), 0);
+    assert!(outbox_rows(&s).is_empty());
+    // Sent once only.
+    Clock::mail_due(&s, "box", at(100_000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+#[test]
+fn a_busy_server_answer_waits_in_the_outbox_too() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState { defer_once: true, ..Default::default() }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+    // 451 at DATA: nothing was accepted, so it waits rather than failing.
+    let id = send_offline(&s, "Busy");
+    assert_eq!(smtp.lock().unwrap().submissions, 0);
+    assert!(val(&s.record("box", "drafts", &id).unwrap(), "/outboxReason").contains("451"));
+    Clock::mail_due(&s, "box", at(61)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+    assert_eq!(s.outbox_count("box"), 0);
+}
+
+#[test]
+fn a_permanent_failure_stays_in_the_outbox_with_its_reason_until_retried_or_deleted() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState { reject_data: true, ..Default::default() }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+    let id = send_offline(&s, "Bounce");
+    reconnect_smtp(&s, &mut config, smtp_port);
+    s.wake_outbox("box", at(5).timestamp()).unwrap();
+    // The server refuses it for good: the user hears once, with the reason.
+    let notice = val(&Clock::mail_due(&s, "box", at(5)).unwrap(), "/notice");
+    assert!(notice.contains("Couldn't send") && notice.contains("554"), "{notice}");
+    let failed = s.record("box", "drafts", &id).unwrap();
+    assert_eq!((failed["outbox"].clone(), failed["deliveryNeverSent"].clone()), (json!(true), json!(true)));
+    assert!(!crate::timed::outbox_waiting(&failed));
+    let rows = outbox_rows(&s);
+    assert!(rows[0].1.starts_with("Not sent.") && rows[0].1.contains("554"), "{rows:?}");
+    assert_eq!(s.outbox_count("box"), 1);
+    assert!(s.due("box", "outbox", i64::MAX).unwrap().is_empty(), "no automatic retry");
+    assert!(Clock::mail_due(&s, "box", at(100_000)).unwrap()["notice"].is_null(), "notified once");
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+
+    // Retry, once the cause is fixed, sends it as it is.
+    jobs::outbox_retry_ready(&failed).unwrap();
+    smtp.lock().unwrap().reject_data = false;
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":failed["revision"]}), at(200)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(smtp.lock().unwrap().submissions, 2);
+    assert_eq!(s.outbox_count("box"), 0);
+
+    // Retry that fails for good again keeps it in the Outbox; Delete removes it.
+    reconnect_smtp(&s, &mut config, closed_port());
+    let other = send_offline(&s, "Second");
+    reconnect_smtp(&s, &mut config, smtp_port);
+    smtp.lock().unwrap().reject_data = true;
+    let rev = s.record("box", "drafts", &other).unwrap()["revision"].clone();
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":other,"revision":rev}), at(300)).unwrap();
+    assert_eq!(r["permanent"], true, "{r}");
+    assert_eq!(s.outbox_count("box"), 1);
+    s.remove("box", "drafts", &other).unwrap();
+    assert_eq!(s.outbox_count("box"), 0);
+    assert!(s.due("box", "outbox", i64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn a_send_whose_outcome_is_unknown_is_never_sent_twice() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState { drop_after_data: true, ..Default::default() }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+    let id = send_offline(&s, "Maybe");
+    reconnect_smtp(&s, &mut config, smtp_port);
+    s.wake_outbox("box", at(5).timestamp()).unwrap();
+    // The server hung up after the message: it may have been delivered.
+    let notice = val(&Clock::mail_due(&s, "box", at(5)).unwrap(), "/notice");
+    assert!(notice.contains("may have been sent"), "{notice}");
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+    let unsure = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(unsure["outbox"], true);
+    assert!(unsure["deliveryNote"].is_string() && unsure["deliveryNeverSent"].is_null());
+    assert_eq!(s.outbox_count("box"), 1);
+    // Neither the timer, nor a reconnect, nor Retry sends it again.
+    smtp.lock().unwrap().drop_after_data = false;
+    assert_eq!(s.wake_outbox("box", at(10).timestamp()).unwrap(), 0);
+    Clock::mail_due(&s, "box", at(100_000)).unwrap();
+    assert!(jobs::outbox_retry_ready(&unsure).is_err());
+    let err = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(100_001)).unwrap_err();
+    assert!(err.to_string().contains("may have been sent"), "{err}");
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+#[test]
+fn rule_scheduled_and_permanent_immediate_sends_keep_their_old_paths() {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState { reject_data: true, ..Default::default() }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+    // A final refusal while the form is open is shown there, as before.
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Now","body":"x"}}), at(0)).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("554"), "{r}");
+    assert!(r["queued"].is_null());
+    assert_eq!(s.outbox_count("box"), 0);
+    // A send scheduled for later stays in Scheduled while it waits.
+    reconnect_smtp(&s, &mut config, closed_port());
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Later","body":"x","sendAt":at(3600).timestamp()}}), at(0)).unwrap();
+    assert_eq!(r["scheduled"], true, "{r}");
+    assert_eq!(s.items("box", "scheduled", "", 0, &|| false).unwrap().len(), 1);
+    assert_eq!(s.outbox_count("box"), 0);
+}

@@ -173,6 +173,17 @@ pub fn pinned_tls(pem: &str) -> Result<Arc<ClientConfig>> {
     ))
 }
 
+/// The server could not be looked up or reached: no connection, or a
+/// network that may come back. Nothing was sent.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unreachable {}
+
 /// A mail connection that starts in plain text and may be upgraded by STARTTLS.
 pub enum Stream {
     Plain(TcpStream),
@@ -181,7 +192,8 @@ pub enum Stream {
 impl Stream {
     pub fn connect(host: &str, port: u16) -> Result<TcpStream> {
         let mut last = None;
-        for addr in (host, port).to_socket_addrs()? {
+        let addrs = (host, port).to_socket_addrs().map_err(|e| Unreachable(e.to_string()))?;
+        for addr in addrs {
             match TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT) {
                 Ok(s) => {
                     s.set_read_timeout(Some(SOCKET_TIMEOUT))?;
@@ -191,10 +203,9 @@ impl Stream {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| format!("Could not find {host}."))
-            .into())
+        Err(Box::new(Unreachable(
+            last.map(|e| e.to_string()).unwrap_or_else(|| format!("Could not find {host}.")),
+        )))
     }
     pub fn tls(tcp: TcpStream, host: &str, config: Arc<ClientConfig>) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid server name.")?;

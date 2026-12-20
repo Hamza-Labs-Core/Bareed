@@ -309,12 +309,69 @@ fn watch_parent() {
     });
 }
 
+/// Whether a failed send certainly sent nothing and may work later without
+/// any change: no connection, a server that can't be reached or looked up,
+/// a connection that dropped before the message was handed over, a 4xx
+/// answer, or throttling. These wait in the Outbox and are tried again.
+/// An uncertain or permanent failure, and a certificate problem, never are.
+pub fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+    let e = unwrap_not_executed(e);
+    if e.is::<Uncertain>() || e.is::<smtp::Permanent>() || net::is_certificate_error(e) {
+        return false;
+    }
+    let io_kind = |k: ErrorKind| {
+        matches!(
+            k,
+            ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+        )
+    };
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = next {
+        if err.is::<net::Unreachable>() || err.is::<smtp::Deferred>() {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if io_kind(io.kind()) {
+                return true;
+            }
+        }
+        if let Some(http) = err.downcast_ref::<ureq::Error>() {
+            match http {
+                ureq::Error::Io(io) if io_kind(io.kind()) => return true,
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
+                    return false
+                }
+                other if net::never_sent(other) => return true,
+                _ => {}
+            }
+        }
+        if let Some(status) = err.downcast_ref::<graph::Status>() {
+            return status.0 == 429 || (matches!(status.0, 400 | 403) && throttled(&status.1));
+        }
+        next = err.source();
+    }
+    false
+}
+
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
     let e = unwrap_not_executed(e);
     let certificate = net::is_certificate_error(e);
     json!({
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
+        "transient":transient(e),
         "status":graph::status_of(e),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
@@ -768,6 +825,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             };
             match op.as_str() {
                 "send" => {
+                    let mut data = data.clone();
+                    let reply_to = mime::Identity::of(&config).reply_to;
+                    if !reply_to.is_empty() && data["body"].is_object() {
+                        data["body"]["senderReplyTo"] = json!(reply_to);
+                    }
                     if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
                         let remote = g.schedule(&data["body"], |remote| {
                             if data["checkpoint"] == true {

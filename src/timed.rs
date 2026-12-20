@@ -149,6 +149,30 @@ pub(crate) fn schedule_label(draft: &Value) -> String {
     }
 }
 
+/// A message in the Outbox that Bareed will try to send again: it could
+/// not reach the server, and nothing since says it failed for good or may
+/// have gone.
+pub(crate) fn outbox_waiting(draft: &Value) -> bool {
+    draft["outbox"] == true && !draft["deliveryNote"].is_string() && !draft["sendAt"].is_number()
+}
+
+/// What the Outbox list says about a message, as Outlook's status column does.
+pub(crate) fn outbox_label(draft: &Value) -> String {
+    if draft["delivery"] == "sending" {
+        crate::i18n::tr("Sending...").into()
+    } else if let Some(note) = draft["deliveryNote"].as_str() {
+        if draft["deliveryNeverSent"] == true {
+            crate::i18n::tr1("Not sent. {}", &note)
+        } else {
+            crate::i18n::tr_str(note)
+        }
+    } else if draft["retryAt"].is_i64() {
+        crate::i18n::tr1("Waiting to send · next try {}", &display(&draft["retryAt"]))
+    } else {
+        crate::i18n::tr("Waiting to send").into()
+    }
+}
+
 pub(crate) fn clear_schedule(draft: &mut Value) {
     if let Some(fields) = draft.as_object_mut() {
         for key in [
@@ -160,6 +184,8 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "attempt",
             "deliveryNote",
             "deliveryNeverSent",
+            "outbox",
+            "outboxReason",
         ] {
             fields.remove(key);
         }
@@ -214,6 +240,9 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         return s.mail_retries.run(account, &id, now.timestamp(), || {
             jobs::reconcile_schedule(s, account, d)
         });
+    }
+    if d["outbox"] == true {
+        return outbox_send(s, account, d, now);
     }
     let at = d["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
@@ -280,6 +309,28 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         crate::i18n::tr("Scheduled message submitted.").into()
     };
     Ok(Some(notice))
+}
+
+/// Tries a message waiting in the Outbox again. A failure that may clear up
+/// keeps it waiting without a word; the user hears once when it goes, stops
+/// for good, or may have gone.
+fn outbox_send(s: &Store, account: &str, d: Value, now: DateTime<Utc>) -> Result<Option<String>> {
+    let subject = crate::bidi::safe_identity(&val(&d, "/subject"));
+    let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
+    let Some(error) = result["error"].as_str() else {
+        let sent = crate::i18n::tr1("Sent \"{}\" from the Outbox.", &subject);
+        return Ok(Some(match result["notice"].as_str().filter(|n| !n.is_empty()) {
+            Some(note) => format!("{sent} {note}"),
+            None => sent,
+        }));
+    };
+    Ok(if result["retry"] == true {
+        None
+    } else if result["uncertain"] == true {
+        Some(crate::i18n::tr2("\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}", &subject, &error))
+    } else {
+        Some(crate::i18n::tr2("Couldn't send \"{}\". It stays in the Outbox. {}", &subject, &error))
+    })
 }
 
 #[test]

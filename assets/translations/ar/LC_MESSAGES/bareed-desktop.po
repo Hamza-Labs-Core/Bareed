@@ -6349,3 +6349,81 @@ msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخاد
 
 msgid "The copy changed while Bareed was checking the server. Check it and try again."
 msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."
+
+msgid "Outbox"
+msgstr "صندوق الصادر"
+
+msgid "Sending..."
+msgstr "جارٍ الإرسال..."
+
+msgid "Waiting to send"
+msgstr "في انتظار الإرسال"
+
+msgid "Waiting to send · next try {}"
+msgstr "في انتظار الإرسال · المحاولة التالية {}"
+
+msgid "Not sent. {}"
+msgstr "لم تُرسَل. {}"
+
+msgid "Sent \"{}\" from the Outbox."
+msgstr "أُرسلت \"{}\" من صندوق الصادر."
+
+msgid "\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}"
+msgstr "ربما أُرسلت \"{}\". ستبقى في صندوق الصادر: تحقّق من العناصر المرسلة قبل إعادة الإرسال. {}"
+
+msgid "Couldn't send \"{}\". It stays in the Outbox. {}"
+msgstr "تعذّر إرسال \"{}\". ستبقى في صندوق الصادر. {}"
+
+msgid "The Outbox is busy sending. Try again shortly."
+msgstr "صندوق الصادر مشغول بالإرسال. حاول مرة أخرى بعد قليل."
+
+msgid "This message is no longer in the Outbox."
+msgstr "لم تعد هذه الرسالة في صندوق الصادر."
+
+msgid "This message may have been sent. Check Sent, then choose Edit to send it again."
+msgstr "ربما أُرسلت هذه الرسالة. تحقّق من العناصر المرسلة، ثم اختر تحرير لإرسالها مرة أخرى."
+
+msgid "Still can't send. The message stays in the Outbox and Bareed will try again. {}"
+msgstr "لا يزال الإرسال متعذّرًا. ستبقى الرسالة في صندوق الصادر وسيحاول بريد مرة أخرى. {}"
+
+msgid "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns."
+msgstr "تعذّر الوصول إلى خادم البريد. الرسالة في انتظار الإرسال في صندوق الصادر وسيرسلها بريد عند عودة الاتصال."
+
+msgid "Sender name"
+msgstr "اسم المرسِل"
+
+msgid "Sender name for {}"
+msgstr "اسم المرسِل لـ {}"
+
+msgid "Sender name saved."
+msgstr "حُفظ اسم المرسِل."
+
+msgid "Your name"
+msgstr "اسمك"
+
+msgid "Reply-to address (optional)"
+msgstr "عنوان الرد (اختياري)"
+
+msgid "Enter one reply-to address."
+msgstr "أدخل عنوان رد واحدًا."
+
+msgid "Proton Mail sends under the display name set in your Proton account settings."
+msgstr "يرسل Proton Mail باسم العرض المحدد في إعدادات حسابك في Proton."
+
+msgid "Microsoft sends under the name on your Microsoft account. Replies go to the reply-to address, if you set one."
+msgstr "ترسل Microsoft بالاسم المسجّل في حساب Microsoft الخاص بك. تذهب الردود إلى عنوان الرد إن حدّدته."
+
+msgid "People see this name next to your address. Replies go to the reply-to address, if you set one."
+msgstr "يرى الناس هذا الاسم بجانب عنوانك. تذهب الردود إلى عنوان الرد إن حدّدته."
+
+msgid "Exit Bareed?"
+msgstr "الخروج من بريد؟"
+
+msgid "{} message is still in the Outbox. If you exit now, Bareed sends it the next time it starts."
+msgid_plural "{} messages are still in the Outbox. If you exit now, Bareed sends them the next time it starts."
+msgstr[0] "لا توجد رسائل في صندوق الصادر."
+msgstr[1] "لا تزال رسالة واحدة في صندوق الصادر. إن خرجت الآن، فسيرسلها بريد عند تشغيله في المرة القادمة."
+msgstr[2] "لا تزال رسالتان في صندوق الصادر. إن خرجت الآن، فسيرسلهما بريد عند تشغيله في المرة القادمة."
+msgstr[3] "لا تزال {} رسائل في صندوق الصادر. إن خرجت الآن، فسيرسلها بريد عند تشغيله في المرة القادمة."
+msgstr[4] "لا تزال {} رسالة في صندوق الصادر. إن خرجت الآن، فسيرسلها بريد عند تشغيله في المرة القادمة."
+msgstr[5] "لا تزال {} رسالة في صندوق الصادر. إن خرجت الآن، فسيرسلها بريد عند تشغيله في المرة القادمة."
