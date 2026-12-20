@@ -890,7 +890,7 @@ fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
         json!({"subjectContains": ["boss"]}),
         json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
     );
-    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx, &[])
+    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx)
         .into_iter()
         .flatten()
         .collect();
@@ -911,7 +911,7 @@ fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
         json!({"subjectContains": ["boss"], "bodyContains": ["urgent"]}),
         json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}], "stopProcessingRules": true}),
     );
-    let copies: Vec<Copy> = plan(&[a, b.clone()], &names, &[], &cx, &[])
+    let copies: Vec<Copy> = plan(&[a, b.clone()], &names, &[], &cx)
         .into_iter()
         .flatten()
         .collect();
@@ -928,31 +928,262 @@ fn a_microsoft_rule_that_stops_the_others_is_kept_out_of_their_way() {
         json!({"subjectContains": ["boss"]}),
         json!({"markAsRead": true, "stopProcessingRules": true}),
     );
-    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx, &[])
+    let copies: Vec<Copy> = plan(&[a.clone(), b.clone()], &names, &[], &cx)
         .into_iter()
         .flatten()
         .collect();
+    // B passes over A's mail by itself all the same: A's copy may be
+    // turned off, fail to be stored, or come after B among the Bareed rules.
+    let unless = json!([{"field": "subject", "op": "contains", "value": "boss"}]);
     assert_eq!(copies[0].rule["stop"], true);
-    assert_eq!(copies[1].rule["exceptions"], json!([]));
+    assert_eq!(copies[1].rule["exceptions"], unless);
     assert_eq!(done(&copies, &both), [json!({"type": "mark read"})]);
+    assert!(done(&copies[1..], &both).is_empty());
     // B copied alone: A is not among the Bareed rules, and still counts.
-    let alone = plan(&[b.clone()], &names[1..], &[a.clone(), b.clone()], &cx, &[]).remove(0);
-    assert_eq!(alone[0].name, "B");
-    assert_eq!(
-        alone[0].rule["exceptions"],
-        json!([{"field": "subject", "op": "contains", "value": "boss"}])
-    );
-    // Unless A's copy is already there and on.
-    let mut stored = copies[0].rule.clone();
     let rest = [a.clone(), b.clone()];
-    let alone = plan(&[b.clone()], &names[1..], &rest, &cx, &[stored.clone()]).remove(0);
-    assert_eq!(alone[0].rule["exceptions"], json!([]));
-    stored["enabled"] = json!(false);
-    let alone = plan(&[b], &names[1..], &rest, &cx, &[stored]).remove(0);
+    let alone = plan(&[b.clone()], &names[1..], &rest, &cx).remove(0);
+    assert_eq!(alone[0].name, "B");
+    assert_eq!(alone[0].rule["exceptions"], unless);
+    // Copied alone or with the others, it is the same copy.
+    assert_eq!(alone[0].fingerprint, copies[1].fingerprint);
     assert_eq!(
-        alone[0].rule["exceptions"],
+        alone[0].rule["source"]["fingerprint"],
+        copies[1].fingerprint.as_str()
+    );
+}
+
+#[test]
+fn a_copy_made_before_a_rule_began_to_stop_the_others_is_not_the_same_copy() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let mut a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    a["isEnabled"] = json!(false);
+    let b = stopping(
+        "g-b",
+        json!({"senderContains": ["shop"]}),
+        json!({"delete": true}),
+    );
+    // A is off on the server: B is copied alone, on, and holds nothing back.
+    let mut stored = vec![];
+    let mut next = 0;
+    let mut save = |_: &Value| -> crate::Result<String> {
+        next += 1;
+        Ok(format!("id{next:03}"))
+    };
+    let all = [a.clone(), b.clone()];
+    let first = copy_all(&[b.clone()], &names[1..], &all, &cx, &mut stored, &mut save);
+    assert_eq!(first.whole, [0]);
+    assert_eq!(stored[0]["enabled"], true);
+    assert_eq!(stored[0]["exceptions"], json!([]));
+    // A is turned on: B's copy no longer says what the server does, so it
+    // does not stand in for B, and B is copied again, turned off.
+    a["isEnabled"] = json!(true);
+    let all = [a.clone(), b.clone()];
+    let planned = plan(&all, &names, &[], &cx);
+    assert_eq!(
+        known(
+            &planned[1][0],
+            &stored,
+            &[planned[1][0].fingerprint.clone()]
+        ),
+        Known::Changed
+    );
+    assert!(!turn_off_ok(&b, &planned[1], &stored));
+    let second = copy_all(&all, &names, &[], &cx, &mut stored, &mut save);
+    assert!(second.whole.is_empty(), "{:?}", second.whole);
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[2]["name"], "B (updated)");
+    assert_eq!(stored[2]["enabled"], false);
+    assert_eq!(
+        stored[2]["exceptions"],
         json!([{"field": "subject", "op": "contains", "value": "boss"}])
     );
+}
+
+#[test]
+fn a_rule_that_stops_the_others_is_turned_off_only_with_all_of_them() {
+    let _lang = ScopedLang::new(Lang::En);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let a = stopping(
+        "g-a",
+        json!({"fromAddresses": [{"emailAddress": {"address": "boss@x.test"}}]}),
+        json!({"moveToFolder": "f-work", "stopProcessingRules": true}),
+    );
+    // B forwards, which only the server does: it stays on there, and with
+    // A turned off it would start forwarding the boss's invoices.
+    let b = stopping(
+        "g-b",
+        json!({"subjectContains": ["invoice"]}),
+        json!({"forwardTo": [{"emailAddress": {"address": "me@other.test"}}]}),
+    );
+    let outcome = copy_into(&[a.clone(), b.clone()], &names, &mut vec![]);
+    assert_eq!(outcome.report["copied"], 1);
+    assert!(outcome.whole.is_empty(), "{:?}", outcome.whole);
+    // With every later rule that is on turned off too, A may be.
+    let c = stopping(
+        "g-c",
+        json!({"subjectContains": ["x"]}),
+        json!({"markAsRead": true}),
+    );
+    let rules = [a.clone(), c.clone()];
+    assert_eq!(copy_into(&rules, &names, &mut vec![]).whole, [0, 1]);
+    // A later rule that is off on the server runs on nothing either way.
+    let mut off = b.clone();
+    off["isEnabled"] = json!(false);
+    assert_eq!(copy_into(&[a.clone(), off], &names, &mut vec![]).whole, [0]);
+    // A later rule that is not copied at all counts as well.
+    assert!(turn_off_set(&[a.clone()], &[a.clone(), b.clone()], &[0]).is_empty());
+    assert_eq!(turn_off_set(&[c.clone()], &[a, c], &[0]), [0]);
+}
+
+#[test]
+fn a_stopping_rule_that_could_not_be_stored_is_still_kept_out_of_the_way() {
+    let _lang = ScopedLang::new(Lang::En);
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let a = stopping(
+        "g-a",
+        json!({"subjectContains": ["boss"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let b = stopping(
+        "g-b",
+        json!({"senderContains": ["shop"]}),
+        json!({"delete": true}),
+    );
+    let mut stored = vec![];
+    let mut calls = 0;
+    let mut save = |_: &Value| -> crate::Result<String> {
+        calls += 1;
+        if calls == 1 {
+            Err("The disk is full.".into())
+        } else {
+            Ok(format!("id{calls}"))
+        }
+    };
+    let outcome = copy_all(&[a, b], &names, &[], &cx, &mut stored, &mut save);
+    assert_eq!(outcome.report["failed"][0]["label"], "A");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["name"], "B");
+    assert!(
+        crate::rules::actions(&stored, &mail("Shop", "orders@shop.test", "boss asks")).is_empty()
+    );
+}
+
+#[test]
+fn a_return_outside_any_test_ends_the_script() {
+    let c = one(sieve(
+        "require [\"fileinto\", \"imap4flags\", \"include\"];\nif header :contains \"subject\" \"a\" {\n    addflag \"\\\\Flagged\";\n}\nreturn;\nif header :contains \"subject\" \"b\" {\n    fileinto \"Work\";\n}\n",
+    ));
+    assert_eq!(c.fit, Fit::Full, "{:?}", c.gaps);
+    assert_eq!(c.name, "Named");
+    assert_eq!(c.rule["actions"], json!([{"type": "flag"}]));
+}
+
+#[test]
+fn a_reply_that_the_rule_may_still_be_on_is_not_a_rule_turned_off() {
+    let _lang = ScopedLang::new(Lang::En);
+    assert_eq!(toggle_problem(&json!({"rules": []})), None);
+    assert_eq!(toggle_problem(&json!({"conflict": false})), None);
+    assert_eq!(
+        toggle_problem(&json!({"outcomeUnknown": true, "detail": "timeout"})).as_deref(),
+        Some("The server didn't say whether the rule was turned off. Check it there.")
+    );
+    assert_eq!(
+        toggle_problem(&json!({"notApplied": true, "detail": "Busy"})).as_deref(),
+        Some("Busy")
+    );
+    assert_eq!(
+        toggle_problem(&json!({"conflict": true})).as_deref(),
+        Some("The server didn't turn the rule off.")
+    );
+}
+
+#[test]
+fn letters_the_server_folds_differently_are_not_matched_more_loosely() {
+    let _lang = ScopedLang::new(Lang::En);
+    let block = |test: &str| {
+        one(sieve(&format!(
+            "if {test} {{\n    fileinto \"Work\";\n}}\n"
+        )))
+    };
+    // The server's default comparator tells "Über" from "über".
+    assert_eq!(
+        block("header :contains \"subject\" \"Über\"").fit,
+        Fit::None
+    );
+    assert_eq!(block("body :contains \"über\"").fit, Fit::None);
+    // Asked to fold every letter, it matches as Bareed rules do.
+    let c = block("header :comparator \"i;unicode-casemap\" :contains \"subject\" \"Über\"");
+    assert_eq!(c.fit, Fit::Full, "{:?}", told(&c));
+    // Letters without case, and ASCII ones, are the same either way.
+    for value in ["فاتورة", "Invoice 7"] {
+        let c = block(&format!("header :contains \"subject\" \"{value}\""));
+        assert_eq!(c.fit, Fit::Full, "{value}: {:?}", told(&c));
+        assert_eq!(c.rule["conditions"][0]["value"], value);
+    }
+}
+
+#[test]
+fn a_category_never_holds_a_rule_back() {
+    let _lang = ScopedLang::new(Lang::En);
+    // "Except if it has the category": an earlier rule may have given it,
+    // and that is not on the message Bareed rules are run on.
+    let mut rule = graph(
+        json!({"subjectContains": ["x"]}),
+        json!({"markAsRead": true}),
+    );
+    rule["exceptions"] = json!({"categories": ["Work"]});
+    let c = one(rule);
+    assert_eq!(c.fit, Fit::Partial, "{:?}", told(&c));
+    assert_eq!(c.rule["enabled"], false);
+    assert_eq!(c.rule["exceptions"], json!([]));
+    // The same for a rule that stops the others when the mail has a category.
+    let (folders, labels) = (folders(), labels());
+    let cx = context(&folders, &labels);
+    let names = ["A".to_owned(), "B".to_owned()];
+    let a = stopping(
+        "g-a",
+        json!({"categories": ["Work"]}),
+        json!({"markAsRead": true, "stopProcessingRules": true}),
+    );
+    let b = stopping(
+        "g-b",
+        json!({"senderContains": ["shop"]}),
+        json!({"delete": true}),
+    );
+    let copies = plan(&[a, b], &names, &[], &cx);
+    assert_eq!(copies[0][0].fit, Fit::Full);
+    assert_eq!(copies[1][0].fit, Fit::Partial);
+    assert_eq!(copies[1][0].rule["enabled"], false);
+    assert_eq!(copies[1][0].rule["exceptions"], json!([]));
+}
+
+#[test]
+fn rules_are_copied_as_the_server_has_them_now() {
+    let was = |id: &str, word: &str| {
+        stopping(
+            id,
+            json!({"subjectContains": [word]}),
+            json!({"markAsRead": true}),
+        )
+    };
+    let picked = [was("g1", "a"), was("g2", "b"), was("g3", "c")];
+    let names = ["One", "Two", "Three"].map(String::from);
+    // Since the question: g2 is gone, g3 runs first and has changed, and
+    // there is a new rule nobody picked.
+    let now = [was("g3", "changed"), was("g9", "new"), was("g1", "a")];
+    let (rules, named, gone) = refreshed(&picked, &names, &now);
+    assert_eq!(rules, [now[0].clone(), now[2].clone()]);
+    assert_eq!(named, ["Three", "One"]);
+    assert_eq!(gone, ["Two"]);
 }
 
 #[test]

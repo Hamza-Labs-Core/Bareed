@@ -104,6 +104,17 @@ impl Copy {
             None => self.add_gap(gap("stopped", "", "", "")),
         }
     }
+    /// The stopping rules before the server rule (`context`, their
+    /// fingerprints) are part of what this copy is.
+    fn after(&mut self, context: &str) {
+        if context.is_empty() {
+            return;
+        }
+        self.fingerprint = fnv(&format!("{}\n{context}", self.fingerprint));
+        if self.rule.is_object() {
+            self.rule["source"]["fingerprint"] = json!(self.fingerprint);
+        }
+    }
 }
 /// Whether a copy of the same server rule is already among `existing`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,19 +277,18 @@ fn stops(r: &Value) -> bool {
 }
 /// The Bareed rules each of `rules` would be copied as, in the order given.
 /// `all` is every rule of the account in the order the server runs them
-/// (empty when `rules` is all of them): a rule that stops the rules after
-/// it, and whose copy won't be there and on to do the same, is kept out of
-/// the later copies' way, or they say they can't tell its mail.
-pub fn plan(
-    rules: &[Value],
-    names: &[String],
-    all: &[Value],
-    cx: &Context,
-    existing: &[Value],
-) -> Vec<Vec<Copy>> {
+/// (empty when `rules` is all of them). A rule that is on and stops the
+/// rules after it keeps its mail from them on the server: every later copy
+/// passes over that mail by itself, as an exception, whether or not the
+/// stopping rule is copied, is on, or runs first among the Bareed rules.
+/// Where its mail can't be said as an exception, the later copies say so.
+/// The stopping rules before a rule are part of what its copy is: a change
+/// to them makes it another copy.
+pub fn plan(rules: &[Value], names: &[String], all: &[Value], cx: &Context) -> Vec<Vec<Copy>> {
     let all = if all.is_empty() { rules } else { all };
     let mut out: Vec<Option<Vec<Copy>>> = rules.iter().map(|_| None).collect();
     let mut earlier: Vec<Option<Vec<Value>>> = vec![];
+    let mut context = String::new();
     for r in all {
         let id = rule_id(r);
         let at = rules
@@ -287,25 +297,17 @@ pub fn plan(
             .filter(|&k| out[k].is_none());
         let name = at.and_then(|k| names.get(k)).map_or("", String::as_str);
         let mut copies = map(r, name, cx);
-        if at.is_some() {
-            for c in &mut copies {
-                for when in &earlier {
-                    c.hold_back(when);
-                }
+        for c in &mut copies {
+            for when in &earlier {
+                c.hold_back(when);
             }
+            c.after(&context);
         }
         if stops(r) {
-            let current = fingerprints(&copies);
-            // Its copy stops the later copies as it does, while it is on.
-            let kept = copies.len() == 1
-                && copies[0].fit == Fit::Full
-                && match known(&copies[0], existing, &current) {
-                    Known::New => at.is_some(),
-                    Known::Same => stored(&copies[0], existing).is_some_and(on_and_whole),
-                    Known::Changed => false,
-                };
-            if !kept {
-                earlier.push(copies.first().and_then(|c| c.only_when.clone()));
+            earlier.push(copies.first().and_then(|c| c.only_when.clone()));
+            for c in &copies {
+                context.push_str(&c.fingerprint);
+                context.push('\n');
             }
         }
         if let Some(k) = at {
@@ -318,6 +320,74 @@ pub fn plan(
             copies.unwrap_or_else(|| map(&rules[k], names.get(k).map_or("", String::as_str), cx))
         })
         .collect()
+}
+/// The rules picked when the question was asked (`rules`, with `names`), as
+/// the server lists them `now`: in the order it runs them, each as it is
+/// now. With them, the names of those that are no longer there.
+pub fn refreshed(
+    rules: &[Value],
+    names: &[String],
+    now: &[Value],
+) -> (Vec<Value>, Vec<String>, Vec<String>) {
+    let name = |k: usize| names.get(k).cloned().unwrap_or_default();
+    let mut found = vec![false; rules.len()];
+    let (mut fresh, mut named) = (vec![], vec![]);
+    for r in now {
+        let id = rule_id(r);
+        let at = rules
+            .iter()
+            .position(|p| !id.is_empty() && rule_id(p) == id)
+            .filter(|&k| !found[k]);
+        if let Some(k) = at {
+            found[k] = true;
+            fresh.push(r.clone());
+            named.push(name(k));
+        }
+    }
+    let gone = (0..rules.len()).filter(|&k| !found[k]).map(name).collect();
+    (fresh, named, gone)
+}
+/// Of the rules that could be turned off (`ok`, by their place in `rules`),
+/// those that are: a rule that stops the rules after it is turned off only
+/// when every later rule that is on is turned off with it, or those would
+/// start running on its mail.
+pub fn turn_off_set(rules: &[Value], all: &[Value], ok: &[usize]) -> Vec<usize> {
+    let all = if all.is_empty() { rules } else { all };
+    let mut later_off = true;
+    let mut out = vec![];
+    for r in all.iter().rev().filter(|r| enabled(r)) {
+        let id = rule_id(r);
+        let at = ok
+            .iter()
+            .copied()
+            .find(|&k| !id.is_empty() && rule_id(&rules[k]) == id);
+        match at {
+            Some(k) if !stops(r) || later_off => out.push(k),
+            _ => later_off = false,
+        }
+    }
+    out.sort_unstable();
+    out
+}
+/// What the server said to turning a rule off, when that is not that it
+/// is off now.
+pub fn toggle_problem(reply: &Value) -> Option<String> {
+    if reply["outcomeUnknown"] == true {
+        return Some(
+            crate::i18n::tr(
+                "The server didn't say whether the rule was turned off. Check it there.",
+            )
+            .to_string(),
+        );
+    }
+    if reply["notApplied"] == true || reply["conflict"] == true {
+        let detail = val(reply, "/detail");
+        return Some(match detail.trim() {
+            "" => crate::i18n::tr("The server didn't turn the rule off.").to_string(),
+            said => said.to_owned(),
+        });
+    }
+    None
 }
 /// What copying `rules` did, and the rules (by their place in `rules`) that
 /// were copied whole and can be turned off on the server.
@@ -340,13 +410,13 @@ pub fn copy_all(
     let mut skipped = vec![];
     let mut failed = vec![];
     let mut whole = vec![];
-    let planned = plan(rules, names, all, cx, existing);
+    let planned = plan(rules, names, all, cx);
     for (k, (r, copies)) in rules.iter().zip(planned).enumerate() {
         let current = fingerprints(&copies);
-        let mut all = !copies.is_empty();
+        let mut fits = !copies.is_empty();
         for mut c in copies {
             if c.fit == Fit::None {
-                all = false;
+                fits = false;
                 skipped.push(json!({"label": c.name, "gaps": c.gaps}));
                 continue;
             }
@@ -356,7 +426,7 @@ pub fn copy_all(
                 // A copy turned off, or one that left something out, does
                 // not stand in for the server rule.
                 if !(c.exact && stored(&c, existing).is_some_and(on_and_whole)) {
-                    all = false;
+                    fits = false;
                 }
                 continue;
             }
@@ -367,7 +437,7 @@ pub fn copy_all(
                 c.rule["name"] = json!(crate::i18n::tr1("{} (updated)", &c.name));
             }
             if c.fit == Fit::Partial || !c.exact {
-                all = false;
+                fits = false;
             }
             let mut rule = c.rule.clone();
             match save(&rule) {
@@ -381,18 +451,18 @@ pub fn copy_all(
                     }
                 }
                 Err(e) => {
-                    all = false;
+                    fits = false;
                     failed.push(json!({"label": c.name, "problem": e.to_string()}));
                 }
             }
         }
-        if all && enabled(r) && r["isReadOnly"] != true && r["hasError"] != true {
+        if fits && enabled(r) && r["isReadOnly"] != true && r["hasError"] != true {
             whole.push(k);
         }
     }
     Outcome {
         report: json!({"copied": copied, "partial": partial, "already": already, "skipped": skipped, "failed": failed}),
-        whole,
+        whole: turn_off_set(rules, all, &whole),
     }
 }
 fn rule_id(r: &Value) -> &str {
@@ -540,6 +610,9 @@ impl Draft {
             && !self.inexact
             && self.exceptions.is_empty()
             && !conditions.is_empty()
+            // A category an earlier rule gave is not on the message the
+            // rules are run on, so it can't hold a later rule back.
+            && !conditions.iter().any(|c| c["field"] == "category")
             && (conditions.len() == 1 || mode == "any"))
             .then(|| conditions.clone());
         let fit = if conditions.is_empty() || self.actions.is_empty() {
@@ -654,9 +727,11 @@ fn graph(r: &Value, name: &str, cx: &Context) -> Copy {
         if !is_set(v) {
             continue;
         }
-        // The rule holds back when any exception holds, as a Bareed rule does.
+        // The rule holds back when any exception holds, as a Bareed rule
+        // does. Not for a category: one an earlier rule gave is not on the
+        // message the rules are run on.
         let found = graph_conditions(k, v);
-        if found.is_empty() {
+        if found.is_empty() || k == "categories" {
             d.lossy = true;
             d.gaps.push(gap("unavailable", k, "", &shown(v)));
         } else {
@@ -976,6 +1051,17 @@ fn snippet(ast: &Script, n: &Node) -> String {
         text
     }
 }
+/// Whether Bareed rules look for `value` as the server does. They drop the
+/// spaces around it, and fold the case of every letter where the server
+/// (`ascii`) folds only that of ASCII letters: either would match more mail.
+fn same_value(value: &str, ascii: bool) -> bool {
+    !value.trim().is_empty()
+        && value.trim().len() == value.len()
+        && !(ascii
+            && value
+                .chars()
+                .any(|c| !c.is_ascii() && (c.is_lowercase() || c.is_uppercase())))
+}
 /// The conditions a Sieve test is in Bareed rules: any of them holding is
 /// the test holding. None when Bareed rules can't make the same match. With
 /// them, whether they find the very mail the test does: false when they
@@ -1001,6 +1087,9 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
     if vars && has_variable(&o) {
         return None;
     }
+    // The server's default comparator folds the case of ASCII letters
+    // only, and Bareed rules that of every letter.
+    let ascii = o.comparator != "i;unicode-casemap";
     let has = |t: &str| o.tags.iter().any(|x| x == t);
     let kind = [":contains", ":matches", ":is"]
         .into_iter()
@@ -1028,9 +1117,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                     _ => return None,
                 };
                 for value in &o.lists[1] {
-                    // Bareed rules look for a value without the spaces around
-                    // it, which would match more mail than the server does.
-                    if value.trim().is_empty() || value.trim().len() != value.len() {
+                    if !same_value(value, ascii) {
                         return None;
                     }
                     let (op, text) = if !address && field != "subject" {
@@ -1063,7 +1150,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                 return None;
             }
             for value in &o.lists[0] {
-                if value.trim().is_empty() || value.trim().len() != value.len() {
+                if !same_value(value, ascii) {
                     return None;
                 }
                 out.push(cond("body", "contains", value));
@@ -1371,7 +1458,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
             "require" | "keep" => {}
             "set" if dollar_helper(&ast, n) => {}
             // Nothing after it runs.
-            "stop" => break,
+            "stop" | "return" => break,
             "if" | "elsif" | "else" => {
                 loose = false;
                 if n.key == "if" {

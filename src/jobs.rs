@@ -797,6 +797,23 @@ fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
 }
+/// The account's server rules as the server lists them now, for a copy to
+/// Bareed rules.
+#[cfg(not(test))]
+fn fresh_server_rules(s: &Store, config: &Value, _req: &Value) -> Result<Value> {
+    call(s, config, json!({"op":"server-rules","change":{"kind":"list"}}))
+}
+/// There is no server in tests: it lists the rules the request holds.
+#[cfg(test)]
+fn fresh_server_rules(_s: &Store, _config: &Value, req: &Value) -> Result<Value> {
+    let rules = req["all"]
+        .as_array()
+        .filter(|all| !all.is_empty())
+        .or_else(|| req["rules"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(json!({"rules": rules, "capabilities": req["capabilities"]}))
+}
 
 /// Executes a single contact/directory photo fetch through the provider transport
 /// under the account lifecycle lock so concurrent account removal never races.
@@ -3884,13 +3901,25 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 folders: &folders,
                 labels: &req["labels"],
             };
-            let rules = req["rules"].as_array().cloned().unwrap_or_default();
-            let names: Vec<String> = req["names"]
+            let picked = req["rules"].as_array().cloned().unwrap_or_default();
+            let picked_names: Vec<String> = req["names"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|n| n.as_str().unwrap_or_default().to_owned())
                 .collect();
+            // The rules are copied as the server has them now, not as they
+            // were when the question was asked: one may have changed since,
+            // or one that stops the others may have been added or turned on.
+            let fresh = fresh_server_rules(s, &config, &req)?;
+            let Some(now) = fresh["rules"].as_array() else {
+                let detail = val(&fresh, "/detail");
+                return Err(match detail.trim() {
+                    "" => crate::i18n::tr("Couldn't read the rules on the server.").into(),
+                    said => said.to_owned().into(),
+                });
+            };
+            let (rules, names, gone) = to_local::refreshed(&picked, &picked_names, now);
             let mut existing = s.rules(account)?;
             // Each copy is stored after the one before it, so they list in the server's order.
             let mut last = String::new();
@@ -3905,23 +3934,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 Err(crate::i18n::tr("Couldn't save the rule in order.").into())
             };
-            // Every rule of the account in the order the server runs them,
-            // when only some are copied.
-            let all = req["all"].as_array().cloned().unwrap_or_default();
-            let outcome = to_local::copy_all(&rules, &names, &all, &cx, &mut existing, &mut save);
+            let mut outcome = to_local::copy_all(&rules, &names, now, &cx, &mut existing, &mut save);
+            if let Some(failed) = outcome.report["failed"].as_array_mut() {
+                for label in gone {
+                    failed.push(json!({"label": label, "problem": crate::i18n::tr("The rule is no longer on the server.")}));
+                }
+            }
             let mut result = json!({});
             let mut turned_off = 0;
             let mut still_on = vec![];
             if req["turnOff"] == true && !outcome.whole.is_empty() {
-                // What the server can do is asked of the server, not taken
-                // from the question: where a rule can't be turned off alone,
-                // none is.
-                let listed = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}));
-                let problem = match &listed {
-                    Ok(v) if to_local::can_turn_off(&v["capabilities"]) => None,
-                    Ok(_) => Some(crate::i18n::tr("This server can't turn off one rule and leave the others on.").to_string()),
-                    Err(e) => Some(e.to_string()),
-                };
+                // What the server can do is what it said just now, not what
+                // the question took it to be: where a rule can't be turned
+                // off alone, none is.
+                let problem = (!to_local::can_turn_off(&fresh["capabilities"]))
+                    .then(|| crate::i18n::tr("This server can't turn off one rule and leave the others on.").to_string());
                 for &k in &outcome.whole {
                     let label = names.get(k).cloned().unwrap_or_default();
                     if let Some(problem) = &problem {
@@ -3929,17 +3956,18 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         continue;
                     }
                     let change = json!({"kind":"toggle","enabled":false,"before":rules[k]});
-                    match call(s, &config, json!({"op":"server-rules","change":change})) {
-                        Ok(_) => turned_off += 1,
-                        Err(e) => still_on.push(json!({"label": label, "problem": e.to_string()})),
+                    // A reply that the change was not made, or that the
+                    // server didn't say, is not a rule turned off.
+                    let said = call(s, &config, json!({"op":"server-rules","change":change}))
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| to_local::toggle_problem(&v).map_or(Ok(()), Err));
+                    match said {
+                        Ok(()) => turned_off += 1,
+                        Err(problem) => still_on.push(json!({"label": label, "problem": problem})),
                     }
                 }
-                result = if turned_off > 0 {
-                    call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
-                        .unwrap_or_else(|e| json!({"listError": e.to_string()}))
-                } else {
-                    listed.unwrap_or_else(|e| json!({"listError": e.to_string()}))
-                };
+                result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
+                    .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             }
             let mut report = outcome.report;
             report["turnedOff"] = json!(turned_off);

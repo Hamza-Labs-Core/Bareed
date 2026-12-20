@@ -108,7 +108,6 @@ impl Workspace {
         account: &str,
         rules: &[Value],
         all: &[Value],
-        existing: &[Value],
     ) -> Option<(Vec<String>, Vec<Vec<to_local::Copy>>)> {
         let a = self.accounts.iter().find(|a| a.id == account)?;
         let folders: Vec<to_local::Folder> = a
@@ -129,7 +128,7 @@ impl Workspace {
             labels: &labels,
         };
         let names: Vec<String> = rules.iter().map(server::label).collect();
-        let copies = to_local::plan(rules, &names, all, &cx, existing);
+        let copies = to_local::plan(rules, &names, all, &cx);
         Some((names, copies))
     }
     /// Gmail's label names, as the account's server last listed them.
@@ -199,7 +198,7 @@ impl Workspace {
             return Ok(None);
         };
         let existing = self.copied_before(&account);
-        let Some((names, copies)) = self.copy_plan(&account, &rules, &others, &existing) else {
+        let Some((names, copies)) = self.copy_plan(&account, &rules, &others) else {
             return Ok(None);
         };
         // Server rules are counted, as the reader picked them: a script
@@ -242,11 +241,11 @@ impl Workspace {
         // Gmail filters can't be turned off, and a server that runs one
         // script has it turned off on its own.
         let whole = if to_local::can_turn_off(&caps) {
-            rules
-                .iter()
-                .zip(&copies)
-                .filter(|(r, c)| to_local::turn_off_ok(r, c, &existing))
-                .count()
+            let ok: Vec<usize> = (0..rules.len())
+                .filter(|&k| to_local::turn_off_ok(&rules[k], &copies[k], &existing))
+                .collect();
+            // A rule that stops the others stays on unless they all go off.
+            to_local::turn_off_set(&rules, &others, &ok).len()
         } else {
             0
         };

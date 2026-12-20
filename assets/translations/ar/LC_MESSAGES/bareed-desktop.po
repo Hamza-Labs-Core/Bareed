@@ -5720,3 +5720,15 @@ msgstr[2] "ستُنشأ قاعدتان في بريد."
 msgstr[3] "ستُنشأ {0} قواعد في بريد."
 msgstr[4] "ستُنشأ {0} قاعدة في بريد."
 msgstr[5] "ستُنشأ {0} قاعدة في بريد."
+
+msgid "The server didn't say whether the rule was turned off. Check it there."
+msgstr "لم يؤكّد الخادم إيقاف القاعدة. تحقّق منها هناك."
+
+msgid "The server didn't turn the rule off."
+msgstr "لم يوقف الخادم القاعدة."
+
+msgid "The rule is no longer on the server."
+msgstr "لم تعد القاعدة موجودة على الخادم."
+
+msgid "Couldn't read the rules on the server."
+msgstr "تعذّرت قراءة القواعد على الخادم."

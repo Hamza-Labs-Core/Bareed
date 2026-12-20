@@ -76,10 +76,12 @@ fn copying_asks_once_with_what_copies_in_full_and_in_part() {
         v.ui.get_form_message(),
         "9 rules copy in full.\n1 rule copies in part, and its copy will be turned off.\nBareed rules run only while Bareed is open."
     );
-    // Seven of the nine are turned on, on the server.
+    // Seven of the nine are turned on, on the server. The first of them
+    // stops the rules after it, and one of those stays on there (it copies
+    // in part): turned off, it would let that one run on its mail.
     assert_eq!(
         v.ui.get_form_check_text(),
-        "Turn off the 7 server rules that copy in full"
+        "Turn off the 6 server rules that copy in full"
     );
     assert!(
         !v.ui.get_form_check(),
@@ -255,7 +257,7 @@ fn the_question_and_the_result_are_told_in_arabic() {
         .ui
         .get_form_message()
         .contains("تعمل قواعد بريد فقط ما دام بريد مفتوحًا."));
-    assert_eq!(v.ui.get_form_check_text(), "إيقاف 7 قواعد خادم تُنسخ كاملة");
+    assert_eq!(v.ui.get_form_check_text(), "إيقاف 6 قواعد خادم تُنسخ كاملة");
     let request = v.w.submit("Copy", &v.ui).unwrap().unwrap();
     copied(&mut v, request);
     assert_eq!(
@@ -299,7 +301,7 @@ fn the_tick_and_show_work_from_the_window() {
     v.ui.window().set_size(slint::PhysicalSize::new(1770, 1110));
     v.ui.show().unwrap();
     slint::platform::update_timers_and_animations();
-    ElementHandle::find_by_accessible_label(&v.ui, "Turn off the 7 server rules that copy in full")
+    ElementHandle::find_by_accessible_label(&v.ui, "Turn off the 6 server rules that copy in full")
         .next()
         .expect("the tick is in the question")
         .invoke_accessible_default_action();
@@ -409,10 +411,10 @@ fn a_server_rule_whose_copy_was_turned_off_is_not_offered_to_be_turned_off() {
     v.run(Lane::List);
     pick(&mut v, "@rules/a");
     v.command(COPY_ALL).unwrap();
-    // Seven are on, on the server; one of them has no copy that is on.
+    // Six could be turned off; one of them has no copy that is on.
     assert_eq!(
         v.ui.get_form_check_text(),
-        "Turn off the 6 server rules that copy in full"
+        "Turn off the 5 server rules that copy in full"
     );
 }
 
