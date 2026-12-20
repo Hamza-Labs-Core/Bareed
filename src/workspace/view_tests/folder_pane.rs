@@ -50,7 +50,7 @@ fn menus_follow_outlooks_order_per_folder_type() {
         ids(&own),
         [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY, ADD_FAVORITE, SORT, PROPERTIES]
     );
-    assert!(own.iter().all(|m| m.enabled), "{own:?}");
+    assert!(own.iter().all(|m| m.enabled));
     // Groups as Outlook's: edit, contents, place, Favorites, Properties.
     let dividers: Vec<_> = own.iter().filter(|m| m.divider).map(|m| m.id.to_string()).collect();
     assert_eq!(dividers, [EMPTY, MOVE, ADD_FAVORITE, PROPERTIES]);
