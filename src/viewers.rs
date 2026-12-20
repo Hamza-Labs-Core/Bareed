@@ -2,16 +2,16 @@
 //! PDFs and drawings, drawn by the Maktab engines (Nosos, Jadawel, Shara2e7,
 //! Wathaeq, Rosoom) into pictures the reading pane shows, and pictures.
 //!
-//! Nothing here touches the disk, the network, the browser or another
-//! program. A file's bytes come from the stored message and go to one engine
-//! thread; only finished pictures and a few facts (page count, sheet names)
-//! come back. A file that is too large, too slow or unreadable is refused
+//! Nothing here touches the disk, the network or the browser. A file's
+//! bytes come from the stored message and go to an engine in a process of
+//! its own ([`child`]), which Bareed can end at any moment; only finished
+//! pictures and a few facts (page count, sheet names) come back. A file that is too large, too slow or unreadable is refused
 //! with one plain sentence, and the reading pane offers Save instead.
-use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub mod child;
 pub mod engines;
 
 /// The largest file Bareed shows.
@@ -28,9 +28,14 @@ pub const MAX_SIDE: u32 = 4096;
 /// The zoom range: 1.0 fits a page to the pane's width; in a sheet it is 100%.
 pub const MIN_ZOOM: f32 = 0.5;
 pub const MAX_ZOOM: f32 = 4.0;
-/// How many files the engines hold open at once: the reading pane's and one
-/// window's. A file past that waits a moment for room, then is refused.
-pub const MAX_ENGINES: usize = 2;
+/// The memory an open file is counted as using: this much for the engine
+/// process itself, and this many times the file's size for what the engine
+/// builds from it. There is no limit on how many files are open, only on
+/// what they come to: see [`memory_limit`].
+pub const ENGINE_WEIGHT: u64 = 48 << 20;
+pub const FILE_WEIGHT: u64 = 6;
+/// The least all open files together may be counted as using.
+pub const MIN_MEMORY_LIMIT: u64 = 1 << 30;
 /// The most text one selection copies, and the most places one search lists.
 pub const TEXT_LIMIT: usize = 4 << 20;
 pub const FIND_LIMIT: usize = 1000;
@@ -110,7 +115,7 @@ pub enum Refusal {
     TooSlow,
     /// A newer request took its place. Never shown.
     Cancelled,
-    /// [`MAX_ENGINES`] files are open already.
+    /// The files open already come to [`memory_limit`].
     Busy,
 }
 
@@ -130,7 +135,7 @@ impl Refusal {
             Refusal::Protected => crate::i18n::tr("This file needs a password, so Bareed can't show it.").into(),
             Refusal::TooSlow => crate::i18n::tr("This file took too long to show.").into(),
             Refusal::Busy => {
-                crate::i18n::tr("Bareed is already showing two files. Close one of them to show this one.").into()
+                crate::i18n::tr("There isn't enough memory to show another file. Close one of the open files first.").into()
             }
         }
     }
@@ -570,72 +575,73 @@ enum Task {
     Text(Ask, Arc<AtomicBool>),
 }
 
-/// Room for a fixed number of open files, and the files whose engine has
-/// stopped answering. A stuck file is not opened a second time while the
-/// first try still runs: that would only start a second stuck thread.
-pub struct Gate {
-    cap: usize,
-    wait: Duration,
-    open: Mutex<usize>,
-    freed: Condvar,
-    stuck: Mutex<Vec<[u8; 32]>>,
+/// What an open file of this size is counted as using.
+pub fn weight(bytes: u64) -> u64 {
+    ENGINE_WEIGHT.saturating_add(bytes.saturating_mul(FILE_WEIGHT))
 }
 
-static ENGINES: Gate = Gate::new(MAX_ENGINES, Duration::from_secs(2));
+/// What all open files together may be counted as using on a computer with
+/// this much memory: a quarter of it, and never less than
+/// [`MIN_MEMORY_LIMIT`].
+pub fn memory_limit(physical: Option<u64>) -> u64 {
+    physical.map_or(MIN_MEMORY_LIMIT, |all| (all / 4).max(MIN_MEMORY_LIMIT))
+}
 
-impl Gate {
-    pub const fn new(cap: usize, wait: Duration) -> Gate {
-        Gate { cap, wait, open: Mutex::new(0), freed: Condvar::new(), stuck: Mutex::new(Vec::new()) }
+/// Room for open files, by what they are counted as using. A file that does
+/// not fit waits a moment for room, then is refused. One file alone always
+/// fits.
+pub struct Room {
+    limit: u64,
+    wait: Duration,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+static ENGINES: OnceLock<Room> = OnceLock::new();
+
+fn engines_room() -> &'static Room {
+    ENGINES.get_or_init(|| Room::new(memory_limit(child::physical_memory()), Duration::from_secs(2)))
+}
+
+impl Room {
+    pub const fn new(limit: u64, wait: Duration) -> Room {
+        Room { limit, wait, used: Mutex::new(0), freed: Condvar::new() }
     }
 
-    /// Takes a place, waiting up to `wait` for one to come free: a preview
-    /// that was just closed gives its place up a moment later.
-    fn enter(&'static self) -> Option<Pass> {
+    /// Takes room for a file, waiting up to `wait` for it to come free: a
+    /// preview that was just closed gives its room up a moment later.
+    fn enter(&'static self, weight: u64) -> Option<Pass> {
         let until = Instant::now() + self.wait;
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        while *open >= self.cap {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && used.saturating_add(weight) > self.limit {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
-            open = self.freed.wait_timeout(open, left).unwrap_or_else(|e| e.into_inner()).0;
+            used = self.freed.wait_timeout(used, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        *open += 1;
-        Some(Pass { gate: self, file: None })
+        *used = used.saturating_add(weight);
+        Some(Pass { room: self, weight })
     }
 
-    fn is_stuck(&self, file: &[u8; 32]) -> bool {
-        self.stuck.lock().unwrap_or_else(|e| e.into_inner()).contains(file)
-    }
-
-    fn set_stuck(&self, file: &[u8; 32], stuck: bool) {
-        let mut all = self.stuck.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|f| f != file);
-        if stuck {
-            all.push(*file);
-        }
-    }
-
-    /// How many files are open now.
+    /// What the files open now are counted as using.
     #[cfg(test)]
-    pub fn open(&self) -> usize {
-        *self.open.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-/// A place in a [`Gate`], given back when the engine thread ends.
+/// A file's room, given back when its engine has ended.
 struct Pass {
-    gate: &'static Gate,
-    file: Option<[u8; 32]>,
+    room: &'static Room,
+    weight: u64,
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        if let Some(file) = &self.file {
-            self.gate.set_stuck(file, false);
-        }
-        *self.gate.open.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.gate.freed.notify_all();
+        let mut used = self.room.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.weight);
+        self.room.freed.notify_all();
     }
 }
 
@@ -652,19 +658,24 @@ impl Default for Deadlines {
     }
 }
 
-/// One file being shown. The parsed file lives on an engine thread; a
-/// second thread hands it the newest view asked for, one at a time, and
-/// watches the clock. Dropping the session ends both: a draw in progress is
-/// told to stop, and its thread ends when it does. No thread is killed.
+/// One file being shown. The parsed file lives in an engine process, with
+/// a thread here that speaks to it; a second thread hands over the newest
+/// view asked for, one at a time, and watches the clock. Dropping the
+/// session ends all three: the engine process is killed, whatever it is
+/// doing.
 pub struct Session {
     tx: mpsc::Sender<Msg>,
+    /// Set when the session is dropped.
+    closed: Arc<AtomicBool>,
 }
 
 impl Session {
-    /// Opens `bytes` as `kind` with the Maktab engines. `sink` is called on
-    /// a background thread with what happens.
+    /// Opens `bytes` as `kind` with the Maktab engines, in an engine process
+    /// of its own. `sink` is called on a background thread with what happens.
     pub fn start(kind: Kind, name: String, bytes: Vec<u8>, sink: impl Fn(Event) + Send + 'static) -> Session {
-        Self::start_in(Some(&ENGINES), Box::new(engines::open), Deadlines::default(), kind, name, bytes, sink)
+        let closed = Arc::new(AtomicBool::new(false));
+        let opener = child::opener(child::Options::new(closed.clone()));
+        Self::start_in(Some(engines_room()), opener, Deadlines::default(), closed, kind, name, bytes, sink)
     }
 
     /// As [`Session::start`], with the engine and the deadlines given, and
@@ -677,14 +688,17 @@ impl Session {
         bytes: Vec<u8>,
         sink: impl Fn(Event) + Send + 'static,
     ) -> Session {
-        Self::start_in(None, opener, deadlines, kind, name, bytes, sink)
+        Self::start_in(None, opener, deadlines, Arc::new(AtomicBool::new(false)), kind, name, bytes, sink)
     }
 
-    /// As [`Session::start_with`], taking a place in `gate` first.
+    /// As [`Session::start_with`], taking room in `room` first. `closed` is
+    /// set when the session is dropped, for an opener that watches it.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_in(
-        gate: Option<&'static Gate>,
+        room: Option<&'static Room>,
         opener: Opener,
         deadlines: Deadlines,
+        closed: Arc<AtomicBool>,
         kind: Kind,
         name: String,
         bytes: Vec<u8>,
@@ -693,25 +707,15 @@ impl Session {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (to_engine, from_session) = mpsc::channel::<Task>();
         let engine_tx = tx.clone();
-        // Which file this is, once the engine thread has worked it out.
-        let file = Arc::new(OnceLock::<[u8; 32]>::new());
-        let named = file.clone();
         let spawned = std::thread::Builder::new().name("viewer-engine".into()).stack_size(8 << 20).spawn(move || {
-            let _pass = match gate {
+            // Declared before the engine, so given back after the engine has ended.
+            let _pass = match room {
                 None => None,
-                Some(gate) => {
-                    let Some(mut pass) = gate.enter() else {
+                Some(room) => {
+                    let Some(pass) = room.enter(weight(bytes.len() as u64)) else {
                         let _ = engine_tx.send(Msg::Opened(Err(Refusal::Busy)));
                         return;
                     };
-                    let mut id = [0u8; 32];
-                    id.copy_from_slice(&Sha256::digest(&bytes));
-                    if gate.is_stuck(&id) {
-                        let _ = engine_tx.send(Msg::Opened(Err(Refusal::TooSlow)));
-                        return;
-                    }
-                    pass.file = Some(id);
-                    let _ = named.set(id);
                     Some(pass)
                 }
             };
@@ -770,8 +774,8 @@ impl Session {
         }
         let _ = std::thread::Builder::new()
             .name("viewer-session".into())
-            .spawn(move || conduct(rx, to_engine, deadlines, gate.map(|gate| (gate, file)), sink));
-        Session { tx }
+            .spawn(move || conduct(rx, to_engine, deadlines, sink));
+        Session { tx, closed }
     }
 
     /// Asks for a picture of `view`. Only the newest view asked for is
@@ -802,6 +806,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Close);
     }
 }
@@ -819,17 +824,8 @@ fn conduct(
     rx: mpsc::Receiver<Msg>,
     to_engine: mpsc::Sender<Task>,
     deadlines: Deadlines,
-    gate: Option<(&'static Gate, Arc<OnceLock<[u8; 32]>>)>,
     sink: impl Fn(Event),
 ) {
-    // The engine has stopped answering in time, or answers again.
-    let stuck = |stuck: bool| {
-        if let Some((gate, file)) = &gate {
-            if let Some(file) = file.get() {
-                gate.set_stuck(file, stuck);
-            }
-        }
-    };
     let inside = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
     let open_by = Instant::now() + deadlines.open;
     let mut opened = false;
@@ -848,9 +844,8 @@ fn conduct(
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !opened {
-                        // The engine thread is left to finish within its own
-                        // budgets; what it opens is dropped with this session.
-                        stuck(true);
+                        // The engine process is ended by its own clock, and
+                        // with this session.
                         sink(Event::Failed(Refusal::TooSlow));
                         return;
                     }
@@ -858,7 +853,6 @@ fn conduct(
                         draw.cancel.store(true, Ordering::Relaxed);
                         draw.deadline = None;
                         draw.dropped = true;
-                        stuck(true);
                         // Also when a newer view waits behind it: the engine
                         // is busy, and the reader should not wait unanswered.
                         sink(Event::PageFailed(Refusal::TooSlow));
@@ -938,10 +932,6 @@ fn conduct(
             Msg::Drawn(id, result) => {
                 if drawing.as_ref().is_some_and(|d| d.id == id) {
                     let draw = drawing.take().expect("checked above");
-                    if draw.deadline.is_none() {
-                        // Late, but it came back.
-                        stuck(false);
-                    }
                     if !draw.dropped {
                         match result {
                             Ok(frame) => sink(Event::Frame(frame)),
@@ -983,12 +973,18 @@ pub const PRINT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const QUICK_PRINT_PAGES: usize = 500;
 pub const QUICK_PRINT_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// An opener for a file nobody can close: it is drawn in an engine process
+/// of its own all the same, ended when the drawing is done or out of time.
+fn own_process() -> Opener {
+    child::opener(child::Options::new(Arc::new(AtomicBool::new(false))))
+}
+
 /// Every page of a file as a picture, for a print view: pages at paper
 /// width, a sheet as the screens that cover its rows. Stops at
 /// [`PRINT_PAGES`] pictures or [`PRINT_TIMEOUT`]; the flag says pages were
 /// left out. Call it off the UI thread.
 pub fn print_pictures(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<(Vec<Frame>, bool), Refusal> {
-    print_pictures_with(Box::new(engines::open), kind, name, bytes)
+    print_pictures_with(own_process(), kind, name, bytes)
 }
 
 pub fn print_pictures_with(
@@ -1019,7 +1015,7 @@ pub fn print_each(
     bytes: Vec<u8>,
     each: impl FnMut(Frame) -> bool + Send + 'static,
 ) -> Result<(usize, bool), Refusal> {
-    print_each_with(Box::new(engines::open), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
+    print_each_with(own_process(), kind, name, bytes, QUICK_PRINT_PAGES, QUICK_PRINT_TIMEOUT, each)
 }
 
 pub fn print_each_with(

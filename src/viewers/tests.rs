@@ -813,90 +813,326 @@ fn a_grouped_import_of_the_disk_or_the_network_is_seen() {
     assert_eq!(grouped_imports("use std::sync::{mpsc, Arc};\nuse std::time::Duration;").len(), 0);
 }
 
-fn gated(
-    gate: &'static Gate,
-    deadlines: Deadlines,
+fn roomed(
+    room: &'static Room,
+    bytes: usize,
     make: impl FnOnce(Fake) -> Fake + Send + 'static,
 ) -> (Session, mpsc::Receiver<Event>) {
     let (events, heard) = mpsc::channel();
     let (log, _) = mpsc::channel();
     let opener: Opener = Box::new(move |_, _, _| Ok(Box::new(make(Fake::new(log))) as Box<dyn Engine>));
     let events = Mutex::new(events);
-    let session = Session::start_in(Some(gate), opener, deadlines, Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
-        let _ = events.lock().unwrap().send(event);
-    });
+    let closed = Arc::new(AtomicBool::new(false));
+    let session =
+        Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "a.pdf".into(), vec![0; bytes], move |event| {
+            let _ = events.lock().unwrap().send(event);
+        });
     (session, heard)
 }
 
-/// Waits for a gate to hold this many files.
-fn settles(gate: &Gate, open: usize) {
+/// Waits for the files open in a room to come to this much.
+fn settles(room: &Room, used: u64) {
     let until = Instant::now() + WAIT;
-    while gate.open() != open {
-        assert!(Instant::now() < until, "{} files stayed open", gate.open());
+    while room.used() != used {
+        assert!(Instant::now() < until, "{} stayed in use", room.used());
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-#[test]
-fn only_so_many_files_are_open_at_once() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(2, Duration::from_millis(50))));
-    let (first, heard_first) = gated(gate, quick(), |f| f);
-    let (second, heard_second) = gated(gate, quick(), |f| f);
-    opened(&heard_first);
-    opened(&heard_second);
-    assert_eq!(gate.open(), 2);
-    // A third is told so in one sentence, and takes nothing.
-    let (third, heard_third) = gated(gate, quick(), |f| f);
-    assert_eq!(next(&heard_third), Event::Failed(Refusal::Busy));
-    drop(third);
-    assert_eq!(gate.open(), 2);
-    // Closing one makes room.
-    drop(first);
-    settles(gate, 1);
-    let (fourth, heard_fourth) = gated(gate, quick(), |f| f);
-    opened(&heard_fourth);
-    fourth.show(view(0));
-    assert_eq!(page_of(next(&heard_fourth)), 0);
-    drop((second, fourth));
-    settles(gate, 0);
+fn a_room(limit: u64) -> &'static Room {
+    Box::leak(Box::new(Room::new(limit, Duration::from_millis(50))))
 }
 
 #[test]
-fn a_file_that_is_refused_or_panics_gives_its_place_back() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_millis(50))));
+fn open_files_are_limited_by_memory_not_by_number() {
+    let small = weight(0);
+    let room = a_room(10 * small);
+    // Ten files at once, where two used to be the limit.
+    let mut open: Vec<_> = (0..10).map(|_| roomed(room, 0, |f| f)).collect();
+    for (_, heard) in &open {
+        opened(heard);
+    }
+    assert_eq!(room.used(), 10 * small);
+    // The one that does not fit is told so in one sentence, and takes nothing.
+    let (extra, heard_extra) = roomed(room, 0, |f| f);
+    assert_eq!(next(&heard_extra), Event::Failed(Refusal::Busy));
+    drop(extra);
+    assert_eq!(room.used(), 10 * small);
+    // Closing one makes room.
+    drop(open.pop());
+    settles(room, 9 * small);
+    let (again, heard_again) = roomed(room, 0, |f| f);
+    opened(&heard_again);
+    again.show(view(0));
+    assert_eq!(page_of(next(&heard_again)), 0);
+    drop((open, again));
+    settles(room, 0);
+}
+
+#[test]
+fn a_large_file_counts_for_more_and_one_file_alone_always_fits() {
+    let large = 1 << 20;
+    let room = a_room(weight(large as u64) + weight(0));
+    let (first, heard_first) = roomed(room, large, |f| f);
+    opened(&heard_first);
+    assert_eq!(room.used(), weight(large as u64));
+    // A second large one does not fit beside it; a small one does.
+    let (second, heard_second) = roomed(room, large, |f| f);
+    assert_eq!(next(&heard_second), Event::Failed(Refusal::Busy));
+    let (third, heard_third) = roomed(room, 0, |f| f);
+    opened(&heard_third);
+    drop((first, second, third));
+    settles(room, 0);
+    // Room for less than one file still shows one file.
+    let tight = a_room(1);
+    let (only, heard_only) = roomed(tight, large, |f| f);
+    opened(&heard_only);
+    let (next_one, heard_next) = roomed(tight, 0, |f| f);
+    assert_eq!(next(&heard_next), Event::Failed(Refusal::Busy));
+    drop((only, next_one));
+    settles(tight, 0);
+}
+
+#[test]
+fn the_memory_limit_follows_the_computer() {
+    assert_eq!(weight(0), ENGINE_WEIGHT);
+    assert_eq!(weight(MAX_BYTES), ENGINE_WEIGHT + FILE_WEIGHT * MAX_BYTES);
+    assert_eq!(weight(u64::MAX), u64::MAX);
+    assert_eq!(memory_limit(None), MIN_MEMORY_LIMIT);
+    assert_eq!(memory_limit(Some(2 << 30)), MIN_MEMORY_LIMIT);
+    assert_eq!(memory_limit(Some(16 << 30)), 4 << 30);
+    // On an ordinary computer dozens of ordinary files fit, and the largest
+    // file Bareed shows fits on the smallest.
+    assert!(memory_limit(Some(16 << 30)) / weight(100 << 10) >= 80);
+    assert!(weight(MAX_BYTES) <= MIN_MEMORY_LIMIT);
+    let here = child::physical_memory().expect("this computer says how much memory it has");
+    assert!(here > (256 << 20) && here < (1 << 50), "{here}");
+}
+
+#[test]
+fn a_file_that_is_refused_or_panics_gives_its_room_back() {
+    let room = a_room(weight(0));
     for _ in 0..3 {
         let (events, heard) = mpsc::channel();
         let events = Mutex::new(events);
         let opener: Opener = Box::new(|_, _, _| panic!("a broken file"));
-        let _session = Session::start_in(Some(gate), opener, quick(), Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+        let closed = Arc::new(AtomicBool::new(false));
+        let _session =
+            Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+                let _ = events.lock().unwrap().send(event);
+            });
+        assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+        settles(room, 0);
+    }
+}
+
+/// The test runner started as an engine process: see `child::command`. Run
+/// any other way, this does nothing.
+#[test]
+fn child_entry() {
+    let Some(mode) = std::env::var_os(child::MODE) else { return };
+    if mode == "real" {
+        child::run(Box::new(engines::open));
+    }
+    child::run(Box::new(|_, name, _| {
+        let (log, did) = mpsc::channel();
+        std::mem::forget(did);
+        match name {
+            "hang.pdf" => loop {
+                std::thread::sleep(Duration::from_secs(1));
+            },
+            "crash.pdf" => std::process::exit(3),
+            "protected.pdf" => Err(Refusal::Protected),
+            // Page 1 never finishes, and cannot be told to stop.
+            _ => Ok(Box::new(Fake {
+                delay: Duration::from_secs(3600),
+                obedient: false,
+                slow_only: Some(1),
+                ..Fake::new(log)
+            }) as Box<dyn Engine>),
+        }
+    }));
+}
+
+/// A file opened in an engine process of its own, with what the session
+/// says and a flag that is set once that process is gone.
+fn separate(
+    mode: &'static str,
+    name: &str,
+    bytes: &[u8],
+    deadlines: Deadlines,
+    limits: child::Limits,
+) -> (Session, mpsc::Receiver<Event>, Arc<AtomicBool>) {
+    let closed = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode });
+    let (events, heard) = mpsc::channel();
+    let events = Mutex::new(events);
+    let kind = Kind::of_name(name).expect("a name Bareed shows");
+    let session = Session::start_in(None, opener, deadlines, closed, kind, name.into(), bytes.to_vec(), move |event| {
+        let _ = events.lock().unwrap().send(event);
+    });
+    (session, heard, gone)
+}
+
+/// Limits nothing in a test reaches.
+fn patient() -> child::Limits {
+    child::Limits { open: Duration::from_secs(600), draw: Duration::from_secs(600), text: Duration::from_secs(600) }
+}
+
+/// Waits for an engine process to be gone, and says how long that took.
+fn ends(gone: &AtomicBool) -> Duration {
+    let started = Instant::now();
+    while !gone.load(Ordering::Relaxed) {
+        assert!(started.elapsed() < WAIT, "the engine process is still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    started.elapsed()
+}
+
+#[test]
+fn every_family_is_read_and_drawn_in_a_process_of_its_own() {
+    for (name, bytes) in samples() {
+        let kind = detect(name, &bytes).unwrap();
+        // The way the reading pane opens a file.
+        let (events, heard) = mpsc::channel();
+        let events = Mutex::new(events);
+        let session = Session::start(kind, name.into(), bytes, move |event| {
             let _ = events.lock().unwrap().send(event);
         });
-        assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
-        settles(gate, 0);
+        let facts = match next(&heard) {
+            Event::Opened(facts) => facts,
+            other => panic!("{name} did not open: {other:?}"),
+        };
+        assert!(facts.pages >= 1, "{name}");
+        session.show(view(0));
+        let frame = match next(&heard) {
+            Event::Frame(frame) => frame,
+            other => panic!("{name} was not drawn: {other:?}"),
+        };
+        assert_eq!(frame.rgba.len() as u64, frame.width as u64 * frame.height as u64 * 4, "{name}");
+        assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio") {
+            let first = &frame.rgba[..4];
+            assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
+        }
     }
 }
 
 #[test]
-fn a_file_whose_engine_is_stuck_is_not_opened_a_second_time() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(4, Duration::from_millis(50))));
-    let deadlines = Deadlines { open: Duration::from_secs(30), draw: Duration::from_millis(50) };
-    let (stuck, heard) = gated(gate, deadlines, |f| Fake { delay: Duration::from_millis(1500), obedient: false, ..f });
+fn text_is_found_and_selected_across_the_processes() {
+    let (session, heard, gone) = separate("real", "a.docx", &word_sample(), Deadlines::default(), child::Limits::default());
+    let Event::Opened(facts) = next(&heard) else { panic!("the document did not open") };
+    assert!(facts.text);
+    session.find("Bareed".into(), 3);
+    let Event::Found(found) = next(&heard) else { panic!("the search said nothing") };
+    assert_eq!(found.serial, 3);
+    assert!(!found.hits.is_empty() && !found.hits[0].is_empty());
+    session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 4);
+    let Event::Selected(selection) = next(&heard) else { panic!("the selection said nothing") };
+    assert_eq!(selection.serial, 4);
+    assert!(selection.text.contains("Bareed"), "{:?}", selection.text);
+    drop(session);
+    ends(&gone);
+}
+
+#[test]
+fn an_engine_process_that_hangs_on_a_page_is_killed_and_the_next_open_starts_a_fresh_one() {
+    let deadlines = Deadlines { open: Duration::from_secs(60), draw: Duration::from_millis(100) };
+    let limits = child::Limits { draw: Duration::from_millis(400), ..patient() };
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", deadlines, limits);
     opened(&heard);
-    stuck.show(view(0));
+    session.show(view(0));
+    assert_eq!(page_of(next(&heard)), 0);
+    // The reader is told at the page's deadline; the process is killed soon after.
+    session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
-    // The same file again, while the first try still runs: refused at once,
-    // with no second engine started on it.
-    let (again, heard_again) = gated(gate, quick(), |f| f);
-    assert_eq!(next(&heard_again), Event::Failed(Refusal::TooSlow));
+    ends(&gone);
+    // It is not started again behind the reader's back: the file stays
+    // refused until it is opened again.
+    session.show(view(0));
+    assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    drop(session);
+    let (again, heard_again, gone_again) = separate("fake", "stuck.pdf", b"%PDF-", deadlines, limits);
+    opened(&heard_again);
+    again.show(view(0));
+    assert_eq!(page_of(next(&heard_again)), 0);
+    assert!(!gone_again.load(Ordering::Relaxed));
     drop(again);
-    settles(gate, 1);
-    // Closed, and its engine done: the file can be tried again.
-    drop(stuck);
-    settles(gate, 0);
-    let (later, heard_later) = gated(gate, quick(), |f| f);
-    opened(&heard_later);
-    drop(later);
-    settles(gate, 0);
+    ends(&gone_again);
+}
+
+#[test]
+fn closing_a_file_kills_its_engine_process_at_once() {
+    // In the middle of a page that would never finish.
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", quick(), patient());
+    opened(&heard);
+    session.show(view(1));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!gone.load(Ordering::Relaxed));
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+    // While it is still opening.
+    let (session, heard, gone) = separate("fake", "hang.pdf", b"%PDF-", quick(), patient());
+    assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(!gone.load(Ordering::Relaxed));
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+    // And when it is doing nothing at all.
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", quick(), patient());
+    opened(&heard);
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+}
+
+#[test]
+fn an_engine_process_that_hangs_or_dies_while_opening_is_a_plain_refusal() {
+    let deadlines = Deadlines { open: Duration::from_millis(300), draw: Duration::from_secs(60) };
+    let limits = child::Limits { open: Duration::from_millis(300), ..patient() };
+    let (_hung, heard, gone) = separate("fake", "hang.pdf", b"%PDF-", deadlines, limits);
+    assert_eq!(next(&heard), Event::Failed(Refusal::TooSlow));
+    ends(&gone);
+    let (_crashed, heard, gone) = separate("fake", "crash.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+    ends(&gone);
+    // What the engine says about a file comes across as it is.
+    let (_locked, heard, gone) = separate("fake", "protected.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Protected));
+    ends(&gone);
+}
+
+#[test]
+fn a_file_is_printed_from_a_process_of_its_own() {
+    let bytes = word_sample();
+    let (pages, _) = print_pictures(Kind::Document, "a.docx", bytes).unwrap();
+    assert!(!pages.is_empty());
+    assert!(pages.iter().all(|page| page.rgba.len() as u64 == page.width as u64 * page.height as u64 * 4));
+}
+
+#[test]
+fn the_engine_process_is_bareed_itself_and_does_nothing_else() {
+    let child = include_str!("child.rs");
+    for banned in [
+        "std::net", "std::fs", "TcpStream", "UdpSocket", "open_browser", "reqwest", "File::", "open_link",
+        "attachments::", "provider::", "handoff",
+    ] {
+        assert!(!child.contains(banned), "src/viewers/child.rs uses {banned}");
+    }
+    for statement in grouped_imports(child) {
+        let words: Vec<&str> = statement.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        assert!(!words.contains(&"fs") && !words.contains(&"net"), "{statement}");
+    }
+    // One program is ever started, and it is this one: once in the app,
+    // once for the tests.
+    assert_eq!(child.matches("Command::new(").count(), 2);
+    assert_eq!(child.matches("Command::new(std::env::current_exe()?)").count(), 2);
+    // The app turns into the engine process before it does anything else.
+    let main = include_str!("../main.rs");
+    let start = main.find("\nfn main() {").expect("main");
+    let viewer = main[start..].find("\"--viewer\"").expect("the engine process's way in");
+    for later in ["install_diagnostics();", "start()", "provider::main()", "umask"] {
+        assert!(viewer < main[start..].find(later).expect(later), "{later} runs before the engine process starts");
+    }
 }
 
 #[test]

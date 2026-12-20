@@ -5855,8 +5855,8 @@ msgstr "جارٍ تجهيز الملف للطباعة…"
 msgid "Part of this file is not in this print view. Open or save it to print all of it."
 msgstr "جزء من هذا الملف غير موجود في عرض الطباعة هذا. افتحه أو احفظه لطباعته كاملًا."
 
-msgid "Bareed is already showing two files. Close one of them to show this one."
-msgstr "يعرض بريد ملفين بالفعل. أغلق أحدهما لعرض هذا الملف."
+msgid "There isn't enough memory to show another file. Close one of the open files first."
+msgstr "لا توجد ذاكرة كافية لعرض ملف آخر. أغلق أحد الملفات المفتوحة أولًا."
 
 msgid "Searching…"
 msgstr "جارٍ البحث…"
