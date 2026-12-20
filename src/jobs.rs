@@ -4349,7 +4349,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }
                     // The check, the delete and the keep are one step, on
                     // both rules as they are stored at that moment.
-                    s.keep_one_rule(account, &id, &asked, |rule, other| {
+                    s.keep_one_rule(account, &id, &asked, |rule, other, rules| {
                         let twin = val(rule, "/source/twin");
                         if rule["source"]["drift"] != "duplicate" || twin.is_empty() {
                             return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
@@ -4379,6 +4379,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                             || !same_part
                         {
                             return Err(crate::i18n::tr("The other copy is no longer the one shown. Check the rules and choose again.").into());
+                        }
+                        // Whatever paired them, the one copy that is as
+                        // a part of the server rule is now never goes:
+                        // by the parts last listed, and not at all when
+                        // none are.
+                        if linked::only_copy_of_a_part(rule, other, rules) {
+                            return Err(crate::i18n::tr("This copy is the only one of a server rule part, so Bareed kept both.").into());
                         }
                         linked::keep_copy(rule);
                         Ok(true)

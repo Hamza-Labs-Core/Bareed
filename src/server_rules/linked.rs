@@ -99,6 +99,10 @@ pub struct Flag {
     /// The other copy of the same part of the server rule, for one of two:
     /// the one rule Keep this copy deletes.
     pub twin: Option<String>,
+    /// The twin is the only copy that is as a part of the server rule is
+    /// now: it is never deleted to keep this one, so Keep this copy is not
+    /// offered here.
+    pub only: bool,
 }
 /// The copies among `rules` (the Bareed rules of `account`, in their order)
 /// that need a look, given what the server lists now.
@@ -133,6 +137,7 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 to,
                 server: server.to_owned(),
                 twin: twin.map(|t| val(&rules[t], "/id")),
+                only: false,
             })
         };
         let Some(current) = listed.iter().find(|(id, _)| id == sid).map(|(_, f)| f) else {
@@ -272,14 +277,52 @@ pub fn flags(account: &str, rules: &[Value], listed: &Listed) -> Vec<Flag> {
                 None => found[i] = flag(i, Drift::Deleted, None, &sign, None),
             }
         }
+        // Whether `go` is the only copy that is as a part of the rule is
+        // now: keeping another copy must not delete it.
+        let only = |go: usize| {
+            let print = fingerprint(&rules[go]);
+            current.iter().any(|part| part.as_str() == print)
+                && !group
+                    .iter()
+                    .any(|&j| j != go && fingerprint(&rules[j]) == print)
+        };
         for (a, b) in pairs {
             if found[a].is_none() {
                 found[a] = flag(a, Drift::Duplicate, None, &sign, Some(b));
+                if let Some(f) = found[a].as_mut() {
+                    f.only = only(b);
+                }
             }
             found[b] = flag(b, Drift::Duplicate, None, &sign, Some(a));
+            if let Some(f) = found[b].as_mut() {
+                f.only = only(a);
+            }
         }
     }
     found.into_iter().flatten().collect()
+}
+/// Whether deleting copy `go` to keep copy `keep` would leave a part of
+/// their server rule without the one copy that is as that part is now.
+/// `listed` holds the parts the rule had when it was last listed, as the
+/// listing wrote them with `keep` (see `signature`), and `rules` the Bareed
+/// rules there are. With no listing to go by, nothing is known to be safe.
+pub fn only_copy_of_a_part(keep: &Value, go: &Value, rules: &[Value]) -> bool {
+    let listed = keep["source"]["server"].as_str().unwrap_or_default();
+    let parts: Vec<&str> = listed.split(',').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let print = fingerprint(go);
+    if !parts.contains(&print) {
+        return false;
+    }
+    let same_rule = |r: &Value| {
+        server_id(r) == server_id(go) && r["source"]["account"] == go["source"]["account"]
+    };
+    fingerprint(keep) != print
+        && !rules
+            .iter()
+            .any(|r| r["id"] != go["id"] && r["id"] != keep["id"] && same_rule(r) && fingerprint(r) == print)
 }
 /// `name` without the mark 0.6.49 put after the name of a copy it made
 /// beside an earlier one ("... (updated)"), in whatever language Bareed
@@ -328,7 +371,7 @@ pub fn made_beside(a: &Value, b: &Value) -> bool {
 }
 /// What a listing writes with a copy and a version leaves out: how the copy
 /// stood with its server rule when the rules were last listed.
-const TOLD: [&str; 5] = ["drift", "server", "to", "twin", "paired"];
+const TOLD: [&str; 6] = ["drift", "server", "to", "twin", "paired", "twinOnly"];
 /// How copies are paired as two copies of one part, as a listing writes it
 /// beside `twin`: Keep this copy trusts no pairing made another way.
 pub const PAIRING: u64 = 2;
@@ -480,6 +523,10 @@ pub fn set_flag(rule: &mut Value, flag: Option<&Flag>) -> bool {
             match f.twin {
                 Some(_) => source.insert("paired".into(), json!(PAIRING)),
                 None => source.remove("paired"),
+            };
+            match f.only {
+                true => source.insert("twinOnly".into(), json!(true)),
+                false => source.remove("twinOnly"),
             };
         }
         None => {

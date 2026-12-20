@@ -5946,6 +5946,12 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
 
+msgid "This copy is the only one of a server rule part, so Bareed kept both."
+msgstr "هذه النسخة هي الوحيدة لجزء من قاعدة الخادم، لذلك أبقى بريد النسختين."
+
+msgid "Another Bareed rule is the only copy of this server rule as it is now, and this copy is an earlier one. Choose Keep as unlinked to keep both as separate rules, or delete this copy."
+msgstr "توجد قاعدة أخرى في بريد هي النسخة الوحيدة من قاعدة الخادم كما هي الآن، وهذه نسخة أقدم. اختر «الإبقاء دون ربط» لإبقاء النسختين قاعدتين مستقلتين، أو احذف هذه النسخة."
+
 msgid "Server rule part removed"
 msgstr "أُزيل جزء من قاعدة الخادم"
 

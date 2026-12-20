@@ -1141,3 +1141,68 @@ fn a_copy_is_not_kept_at_the_cost_of_a_block_put_before_its_own() {
     assert!(by_id(&v, &u).is_some());
     assert_eq!(v.store.rules("a").unwrap().len(), 7);
 }
+
+#[test]
+fn no_keep_deletes_the_only_copy_of_a_part_the_server_rule_has() {
+    use crate::server_rules::linked::listed as parts;
+    use crate::server_rules::to_local::tests::sieve;
+    let _lang = english();
+    let v = rules_layout_view();
+    let head = "require [\"fileinto\", \"imap4flags\"];\n";
+    let block = |word: &str, flag: &str| {
+        format!("if header :contains \"subject\" \"{word}\" {{\n    addflag \"\\\\{flag}\";\n}}\n")
+    };
+    // The script was [a, b]. Both are rewritten and c is put between
+    // them: [a2, c, b2]. 0.6.49 copied a2 and c beside the copies it had,
+    // under the places they stand in; nothing in the copies shows that
+    // "F (2)" and "F (2) (updated)" are copies of different blocks.
+    let was = parts(&[sieve(&format!("{head}{}{}", block("a", "Flagged"), block("b", "Seen")))]);
+    let between = "if header :contains \"subject\" \"c\" {\n    fileinto \"Work\";\n}\n";
+    let script = sieve(&format!(
+        "{head}{}{between}{}",
+        block("aa", "Flagged"),
+        block("bb", "Seen")
+    ));
+    let now = parts(std::slice::from_ref(&script));
+    assert_eq!(now[0].1.len(), 3);
+    let server = was[0].0.clone();
+    let p = copy_of(&v, "F (1)", &server, &was[0].1[0], false);
+    let q = copy_of(&v, "F (2)", &server, &was[0].1[1], false);
+    let u = copy_of(&v, "F (1) (updated)", &server, &now[0].1[0], true);
+    let c = copy_of(&v, "F (2) (updated)", &server, &now[0].1[1], true);
+    let mut result = json!({"rules": [script]});
+    crate::jobs::link_server_rules(&v.store, "a", &mut result, None).unwrap();
+    // The copy of b is taken for another copy of c. It is told the other
+    // copy stays, and is not offered to keep itself in its place.
+    let told = by_id(&v, &q).unwrap();
+    assert_eq!(told["source"]["twin"], c.as_str(), "{}", told["source"]);
+    assert_eq!(told["source"]["twinOnly"], true);
+    let offered = super::super::rules_link::tools(&told);
+    assert!(!offered.contains(&KEEP_COPY) && offered.contains(&KEEP_UNLINKED), "{offered:?}");
+    assert!(super::super::rules_link::tools(&by_id(&v, &c).unwrap()).contains(&KEEP_COPY));
+    // Every keep there is to ask for is asked for, the unsafe ones first.
+    let keep = |id: &str| {
+        let twin = by_id(&v, id).map(|rule| val(&rule, "/source/twin")).unwrap_or_default();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op": "rule-link", "action": "keep-copy", "id": id, "twin": twin}),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let only = "This copy is the only one of a server rule part, so Bareed kept both.";
+    assert_eq!(keep(&p).unwrap_err(), only);
+    assert_eq!(keep(&q).unwrap_err(), only);
+    assert_eq!(v.store.rules("a").unwrap().len(), 7);
+    let _ = keep(&u);
+    let _ = keep(&c);
+    // Whatever was paired with what, each part that had a copy has it still.
+    let left = v.store.rules("a").unwrap();
+    for part in &now[0].1[..2] {
+        assert!(
+            left.iter().any(|r| r["source"]["fingerprint"] == part.as_str()),
+            "the only copy of a part the rule has was deleted"
+        );
+    }
+    assert!(by_id(&v, &u).is_some() && by_id(&v, &c).is_some());
+}

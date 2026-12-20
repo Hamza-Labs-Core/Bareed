@@ -769,3 +769,45 @@ fn a_kept_copy_whose_part_another_copy_has_takes_no_part_from_a_copy_behind() {
     assert_eq!(ids(&found), [("S", Drift::Changed)]);
     assert_eq!(found[0].to.as_deref(), Some("y"));
 }
+
+#[test]
+fn a_pair_says_when_its_other_copy_is_the_only_one_of_a_part() {
+    let _lang = ScopedLang::new(Lang::En);
+    // a and b rewritten in place: each earlier copy is beside the one copy
+    // of its part as it is now. Keeping the earlier one must not delete it.
+    let stored = vec![
+        left_by_0649("P", "F (1)", "a", false),
+        left_by_0649("Q", "F (2)", "b", false),
+        left_by_0649("U", "F (1) (updated)", "a2", true),
+        left_by_0649("V", "F (2) (updated)", "b2", true),
+    ];
+    let now = parts_now(&["a2", "b2"]);
+    let found = flags("a", &stored, &now);
+    let only: Vec<(&str, bool)> = found.iter().map(|f| (f.id.as_str(), f.only)).collect();
+    assert_eq!(only, [("P", true), ("Q", true), ("U", false), ("V", false)]);
+    let mut told = stored.clone();
+    for (rule, flag) in told.iter_mut().zip(&found) {
+        set_flag(rule, Some(flag));
+    }
+    assert_eq!(told[0]["source"]["twinOnly"], true);
+    assert!(told[2]["source"].get("twinOnly").is_none());
+    // Keeping P would delete U, the only copy of a2; keeping U deletes P,
+    // which is a copy of nothing the rule has now.
+    assert!(only_copy_of_a_part(&told[0], &told[2], &told));
+    assert!(!only_copy_of_a_part(&told[2], &told[0], &told));
+    // Two copies of one part as it is now: either may go.
+    let twice = vec![
+        left_by_0649("U", "F (1)", "a2", false),
+        left_by_0649("X", "F (1)", "a2", false),
+    ];
+    let found = flags("a", &twice, &now);
+    assert!(found.iter().all(|f| f.drift == Drift::Duplicate && !f.only), "{found:?}");
+    let mut told = twice.clone();
+    for (rule, flag) in told.iter_mut().zip(&found) {
+        set_flag(rule, Some(flag));
+    }
+    assert!(!only_copy_of_a_part(&told[0], &told[1], &told));
+    assert!(!only_copy_of_a_part(&told[1], &told[0], &told));
+    // With no listing to go by, nothing is known to be safe.
+    assert!(only_copy_of_a_part(&twice[0], &twice[1], &twice));
+}

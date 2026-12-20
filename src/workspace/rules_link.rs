@@ -39,6 +39,10 @@ pub(super) fn tools(rule: &Value) -> Vec<&'static str> {
         match val(rule, "/source/drift").as_str() {
             "changed" => tools.extend([UPDATE, KEEP, OPEN_SERVER, UNLINK]),
             "deleted" => tools.push(KEEP_UNLINKED),
+            // The other copy is the only one of its part: it stays.
+            "duplicate" if rule["source"]["twinOnly"] == true => {
+                tools.extend([KEEP_UNLINKED, OPEN_SERVER])
+            }
             "duplicate" => tools.extend([KEEP_COPY, OPEN_SERVER, UNLINK]),
             _ => tools.extend([OPEN_SERVER, UNLINK]),
         }
@@ -148,6 +152,10 @@ impl Workspace {
                 "deleted" => Some((
                     crate::i18n::tr("Server rule deleted"),
                     crate::i18n::tr("The server rule is no longer on the server, and the copy keeps running in Bareed. Choose Keep as unlinked to keep it as a rule of its own, or delete it."),
+                )),
+                "duplicate" if rule["source"]["twinOnly"] == true => Some((
+                    crate::i18n::tr("Two copies of this server rule"),
+                    crate::i18n::tr("Another Bareed rule is the only copy of this server rule as it is now, and this copy is an earlier one. Choose Keep as unlinked to keep both as separate rules, or delete this copy."),
                 )),
                 "duplicate" => Some((
                     crate::i18n::tr("Two copies of this server rule"),

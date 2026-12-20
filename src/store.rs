@@ -11021,7 +11021,7 @@ impl Store {
     /// Keeps Bareed rule `id` and removes rule `other`, with its versions,
     /// in one step. Both rules are held, in the order of their keys, from
     /// the read to the write: `choose` is handed `id` as it is stored and
-    /// `other` if it is still there, changes the one to keep, and answers
+    /// `other` if it is still there, with all the account's rules, changes the one to keep, and answers
     /// whether the other is to go. Neither changes when it says no or
     /// fails, so the two can never both end up gone.
     pub fn keep_one_rule(
@@ -11029,7 +11029,7 @@ impl Store {
         account: &str,
         id: &str,
         other: &str,
-        mut choose: impl FnMut(&mut Value, Option<&Value>) -> Result<bool>,
+        mut choose: impl FnMut(&mut Value, Option<&Value>, &[Value]) -> Result<bool>,
     ) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
@@ -11051,7 +11051,10 @@ impl Store {
                 stored["id"] = json!(other);
                 twin = Some(stored);
             }
-            if !choose(&mut rule, twin.as_ref())? {
+            // The account's rules as they are with the two held, so what
+            // is decided of the one that goes holds when it goes.
+            let all = self.rules(account)?;
+            if !choose(&mut rule, twin.as_ref(), &all)? {
                 return Ok(false);
             }
             rule["id"] = json!(id);
