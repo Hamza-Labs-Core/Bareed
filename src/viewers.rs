@@ -370,8 +370,22 @@ fn hidden(c: char) -> bool {
 /// programs' schemes) is never offered.
 pub fn safe_link(url: &str) -> Option<String> {
     let url = url.trim();
-    let clean = crate::provider::net::link_allowed(url)?;
-    (clean != "mailto:" && clean.is_ascii() && !url.chars().any(hidden)).then_some(clean)
+    if url.is_empty() || url.len() > crate::rich::MAX_LINK || url.chars().any(hidden) {
+        return None;
+    }
+    // Written into files as they are, and refused by what opens a link.
+    let encoded: String = url
+        .chars()
+        .map(|c| {
+            if matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}') {
+                format!("%{:02X}", c as u32)
+            } else {
+                c.into()
+            }
+        })
+        .collect();
+    let clean = crate::provider::net::clean_link(&encoded).ok()?;
+    (clean != "mailto:" && clean.is_ascii() && !clean.chars().any(hidden)).then_some(clean)
 }
 
 /// Where a [`safe_link`] address goes, to show on a line of its own: the

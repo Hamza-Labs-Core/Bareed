@@ -142,6 +142,8 @@ pub struct ImapState {
     pub work_uids: Vec<u32>,
     pub disconnect_at_one: bool,
     pub body_size: Option<u64>,
+    /// The RFC822.SIZE a scan is told for these UIDs.
+    pub sizes: std::collections::BTreeMap<u32, u64>,
     pub inbox_validity: Option<u64>,
     pub modseq: Option<u64>,
     pub xoauth: Vec<String>,
@@ -666,7 +668,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             let (offset,len) = range.split('>').next().unwrap().split_once('.').unwrap();
                             let start = offset.parse::<usize>().unwrap();
                             let data = &raw[start.min(raw.len())..(start + len.parse::<usize>().unwrap()).min(raw.len())];
-                            c.say(&format!("* {n} FETCH (UID {uid} BODY[]<{start}> {{{}}}",data.len()));
+                            let asked = if upper.contains("INTERNALDATE") { format!("FLAGS ({flags}) INTERNALDATE \"{date}\" ") } else { String::new() };
+                            c.say(&format!("* {n} FETCH (UID {uid} {asked}BODY[]<{start}> {{{}}}",data.len()));
                             c.send(data);
                             c.say(")");
                         } else if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
@@ -742,7 +745,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.send(&raw);
                             c.say(")");
                         } else {
-                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}))"));
+                            let size = s.sizes.get(&uid).filter(|_| upper.contains("RFC822.SIZE"))
+                                .map(|size| format!(" RFC822.SIZE {size}")).unwrap_or_default();
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}){size})"));
                         }
                     }
                 }

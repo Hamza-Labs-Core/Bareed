@@ -18538,6 +18538,11 @@ fn maximize_hit_testing_yields_only_to_overlays_covering_the_caption() {
     assert!(ui.get_maximize_covered());
     ui.set_update_busy(false);
     assert!(!ui.get_maximize_covered());
+
+    ui.set_key_tips(true);
+    assert!(ui.get_maximize_covered());
+    ui.set_key_tips(false);
+    assert!(!ui.get_maximize_covered());
 }
 
 #[test]

@@ -157,7 +157,7 @@ impl Editor {
                 (!typed.chars().any(char::is_control))
                     .then(|| crate::rich::url(typed))
                     .flatten()
-                    .and_then(|link| crate::provider::net::link_allowed(&link))
+                    .and_then(|link| crate::provider::net::clean_link(&link).ok())
                     .ok_or("Enter an https://, http:// or mailto: link.")?,
             )
         } else {

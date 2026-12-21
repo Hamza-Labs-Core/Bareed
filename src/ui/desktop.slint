@@ -1257,7 +1257,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
+    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1775,7 +1775,7 @@ export component Desktop inherits Window {
         return root.rtl && delay != "" ? "\u{2066}" + delay + "\u{2069}" : delay;
     }
     public function open-menu(name: string, pos: length) {
-        if (name != "Compose" && name != "Ribbon button" && name != "Customize ribbon" && tools.length == 0) { return; }
+        if (name != "Compose" && name != "Ribbon button" && name != "Customize ribbon" && name != "Rules" && tools.length == 0) { return; }
         key-tips = false;
         if (menu-name != "Reader" || flyout.length == 0) { menu-top = 80px; }
         menu-index = -1;
@@ -1792,6 +1792,21 @@ export component Desktop inherits Window {
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
+    }
+    // Runs a command from Customize ribbon as More runs it: one with a menu
+    // opens that menu.
+    public function ribbon-run(item: string) {
+        if (!root.command-enabled(item)) { return; }
+        Tips.dismiss();
+        if (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Forward" || item == "Report" || item == "Rules" || item == "Trash") {
+            root.open-menu(item, root.anchor);
+        } else {
+            root.cat-from-reader = false;
+            Modal.opener = "";
+            root.cmd(item);
+            root.flyout = [];
+        }
     }
     public function activate-menu-item(item: string) {
         if (menu-name == "Customize ribbon") {
@@ -5073,6 +5088,12 @@ export component Desktop inherits Window {
             }
         }
     } }
+    // A click anywhere puts the key letters away, as in Outlook. The click
+    // only does that: it never lands on something the user was not looking
+    // at while the letters covered the ribbon.
+    if root.key-tips: TouchArea {
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.key-tips = false; } }
+    }
     if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
@@ -5082,7 +5103,7 @@ export component Desktop inherits Window {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
-        close => { root.flyout = []; shortcuts.focus(); }
+        close => { Tips.dismiss(); root.flyout = []; shortcuts.focus(); }
         activate(i) => {
             if (root.menu-enabled(i)) { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
         }
@@ -5098,6 +5119,18 @@ export component Desktop inherits Window {
             divider: root.menu-divider(item, j);
             opacity: self.applies ? 1 : 0.5; accessible-enabled: self.applies;
             trigger => { if (self.applies) { root.activate-menu-item(item); } }
+            // The command itself can run from the list, pinned or not.
+            if self.pins: Rectangle {
+                x: root.rtl ? 2px : parent.width - self.width - 2px; y: 2px; width: 28px; height: 28px;
+                // Absorb clicks when disabled so they never fall through to MenuRow and toggle pin/unpin.
+                TouchArea {}
+                Action {
+                    width: 100%; height: 100%;
+                    icon: Icons.run; hint: @tr("Run {}", root.caption(item));
+                    enabled: root.command-enabled(item);
+                    trigger => { root.ribbon-run(item); }
+                }
+            }
         }
         if root.picture-menu-command != "": MenuRow {
             item-index: root.flyout.length; item-count: menu.count;

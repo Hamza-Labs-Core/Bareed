@@ -5,7 +5,7 @@
 //! the picture worker can resolve them without knowing the tree.
 use super::super::{tokens, StartTag, Token};
 use super::css::{self, color, unit, Unit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HtmlDir {
@@ -1447,6 +1447,7 @@ struct Open {
     anchor: usize,
     marker: String,
     skipped: bool,
+    wrap_link: bool,
     id: usize,
 }
 
@@ -1492,6 +1493,8 @@ struct Flow {
     boxes: usize,
     spacers: usize,
     body: Style,
+    /// When asked for, the markup of what is shown, without its styles.
+    shown: Option<String>,
 }
 
 /// Empty lines in a row. Nobody writes more; a flood of them is a
@@ -1730,6 +1733,7 @@ impl Flow {
                 if style.hidden || style.size <= 0. {
                     return Some(());
                 }
+                self.keep(|| t.replace('&', "&amp;").replace('<', "&lt;"));
                 // Letters in lines too close to hold them are drawn over
                 // the line before, with no margin that says so: they are
                 // held against the links before them as what comes after
@@ -1890,6 +1894,9 @@ impl Flow {
                     }
                 } else if name == "br" {
                     self.part();
+                    if !self.current().hidden {
+                        self.keep(|| "<br>".into());
+                    }
                     self.line_break()?;
                 } else if name == "hr" {
                     // A rule has no end tag and no content.
@@ -1898,6 +1905,7 @@ impl Flow {
                     }
                     let style = self.styled(&tag);
                     if !style.hidden {
+                        self.keep(|| "<hr>".into());
                         // A rule paints as any box does, wherever it is pulled.
                         if style.paints() {
                             self.painted(&style);
@@ -1945,6 +1953,33 @@ impl Flow {
                                 spans: Vec::new(),
                             });
                         }
+                    }
+                    if !style.hidden {
+                        let has_href = tag.attrs.iter().any(|a| &*a.name.local == "href");
+                        if !has_href {
+                            if let Some(pos) = self.stack.iter().rposition(|open| open.anchor > 0) {
+                                if self.stack[pos].skipped
+                                    && !self.stack[pos].link.is_empty()
+                                    && !self.stack[pos].wrap_link
+                                {
+                                    let href = self.stack[pos]
+                                        .link
+                                        .replace('&', "&amp;")
+                                        .replace('"', "&quot;")
+                                        .replace('>', "&gt;");
+                                    self.keep(|| format!("<a href=\"{href}\">"));
+                                    self.stack[pos].wrap_link = true;
+                                }
+                            }
+                        }
+                        self.keep(|| {
+                            let mut open = format!("<{name}");
+                            for attr in tag.attrs.iter().filter(|a| matches!(&*a.name.local, "href" | "start")) {
+                                let value = attr.value.replace('&', "&amp;").replace('"', "&quot;").replace('>', "&gt;");
+                                open.push_str(&format!(" {}=\"{value}\"", attr.name.local));
+                            }
+                            open + ">"
+                        });
                     }
                     let boxed = style.display != Display::Inline;
                     // A box that is shown parts the words. One that is not
@@ -2035,6 +2070,7 @@ impl Flow {
                         link,
                         marker,
                         skipped: style.hidden,
+                        wrap_link: false,
                         id: self.boxes,
                     });
                     // The run that starts in a table of a quirks document
@@ -2058,6 +2094,13 @@ impl Flow {
             _ => (),
         }
         Some(())
+    }
+
+    /// Adds to the markup of what is shown.
+    fn keep(&mut self, markup: impl FnOnce() -> String) {
+        if let Some(shown) = &mut self.shown {
+            shown.push_str(&markup());
+        }
     }
 
     /// The style of an element that opens here. The first margin below
@@ -2170,8 +2213,15 @@ impl Flow {
             anchor,
             marker,
             skipped,
+            wrap_link,
             id,
         } = self.stack.pop()?;
+        if !skipped {
+            self.keep(|| format!("</{name}>"));
+        }
+        if wrap_link {
+            self.keep(|| "</a>".into());
+        }
         // The markup a table of a quirks document cut off is open again
         // after it. Nothing is in the run yet but markup.
         if name == "table" && self.dirs.quirks && boxed && !skipped {
@@ -2310,8 +2360,60 @@ pub(crate) fn parse(html: &str) -> Option<(Tree, Vec<Leaf>)> {
 /// The same for a pane of one width: the rules the message keeps for
 /// narrow panes take hold in a pane no wider than they say.
 pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
+    read(html, pane, None).map(|(tree, leaves, _)| (tree, leaves))
+}
+
+/// The markup of what the page shows, without its styles and what they hide.
+/// Mirrors `Document::read` by also evaluating up to `NARROW_KEPT` breakpoints
+/// from `@media (max-width: ...)` rules so narrow-only text and links stay in
+/// `shown_text()`. None when the caller shows rich text instead, which hides nothing.
+pub(crate) fn shown(html: &str) -> Option<String> {
+    let (tree, _, wide) = read(html, f32::INFINITY, Some(String::new()))?;
+    let mut out = wide?;
+    if tree.breaks.is_empty() {
+        return Some(out);
+    }
+    let wide_plain = crate::rich::plain(&out);
+    let mut text_bytes = wide_plain.len();
+    let mut seen: HashSet<String> = wide_plain
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut previous = out.clone();
+    for width in tree.breaks.iter().copied().take(super::NARROW_KEPT) {
+        if text_bytes >= crate::rich::MAX_LEN {
+            break;
+        }
+        let Some((_, _, Some(narrow))) = read(html, width, Some(String::new())) else {
+            continue;
+        };
+        if narrow == previous || narrow.is_empty() {
+            continue;
+        }
+        previous = narrow.clone();
+        for line in crate::rich::plain(&narrow).lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if seen.contains(line) {
+                continue;
+            }
+            let need = line.len().saturating_add(2);
+            if text_bytes.saturating_add(need) > crate::rich::MAX_LEN {
+                continue;
+            }
+            seen.insert(line.to_owned());
+            text_bytes += need;
+            out.push_str("<p>");
+            out.push_str(&line.replace('&', "&amp;").replace('<', "&lt;"));
+            out.push_str("</p>");
+        }
+    }
+    Some(out)
+}
+
+fn read(html: &str, pane: f32, shown: Option<String>) -> Option<(Tree, Vec<Leaf>, Option<String>)> {
     let read = css::Pane::of(pane);
-    let mut flow = Flow::default();
+    let mut flow = Flow { shown, ..Flow::default() };
     flow.dirs.quirks = prelude(html).0.contains_key("!quirks");
     // Browsers give the body an eight pixel margin unless the author resets it.
     flow.body.display = Display::Block;
@@ -2405,5 +2507,5 @@ pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
         id: 0,
     };
     let breaks = read.breaks().into_iter().map(|width| width as f32).collect();
-    Some((Tree { root, anchors: flow.said, breaks }, flow.leaves))
+    Some((Tree { root, anchors: flow.said, breaks }, flow.leaves, flow.shown))
 }
