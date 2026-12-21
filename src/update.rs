@@ -294,40 +294,41 @@ fn check_from(current: &str, cache: &std::path::Path) -> Result<Option<Update>> 
     }
     verify(&data, &source.1, current, cache)
 }
-fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<tempfile::TempPath> {
-    crate::security::directory(folder)?;
-    let mut file = tempfile::Builder::new()
-        .prefix("BareedSetup-")
-        .suffix(std::env::consts::EXE_SUFFIX)
-        .tempfile_in(folder)?;
+/// Checks the whole of `file` against the signed size and checksum, and lets
+/// only its owner run it.
+fn seal(file: &mut fs::File, asset: &Asset) -> Result<()> {
+    file.seek(SeekFrom::Start(0))?;
     let mut digest = Sha256::new();
-    let mut buf = [0u8; 65536];
-    let mut input = reader.take(asset.size + 1);
-    let mut count = 0;
-    loop {
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        count += n as u64;
-        digest.update(&buf[..n]);
-        file.write_all(&buf[..n])?;
-    }
+    let count = std::io::copy(&mut (&mut *file).take(asset.size + 1), &mut digest)?;
     if count != asset.size || format!("{:x}", digest.finalize()) != asset.sha256 {
         return Err(crate::i18n::tr("Installer verification failed").into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
-    file.as_file().sync_all()?;
-    Ok(file.into_temp_path())
+    file.sync_all()?;
+    Ok(())
 }
+
+/// A sealed setup with `reader`'s bytes in `folder`, for tests.
+#[cfg(test)]
+fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<PathBuf> {
+    crate::security::directory(folder)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("BareedSetup-")
+        .suffix(std::env::consts::EXE_SUFFIX)
+        .tempfile_in(folder)?;
+    std::io::copy(&mut reader.take(asset.size + 1), &mut file)?;
+    seal(file.as_file_mut(), asset)?;
+    Ok(file.into_temp_path().keep()?)
+}
+/// A verified setup. Its file is the download kept in the cache, which goes
+/// when Bareed runs that version or a later one.
 struct Ready {
     version: String,
-    path: tempfile::TempPath,
+    path: PathBuf,
     asset: Asset,
 }
 
@@ -336,19 +337,22 @@ struct Ready {
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 /// Data unasked downloads may use for one version, in sizes of its setup.
 const BACKGROUND_SHARE: u64 = 3;
-/// How much may arrive before the record of it is saved again.
+/// How much data the record counts ahead of what arrived.
 const SAVE_EVERY: u64 = 4 * 1024 * 1024;
 
 fn partial_file(cache: &Path) -> PathBuf {
-    cache.join("BareedSetup-partial")
+    // Windows runs only files named as programs.
+    cache.join(format!("BareedSetup-partial{}", std::env::consts::EXE_SUFFIX))
 }
 fn partial_record(cache: &Path) -> PathBuf {
     cache.join("BareedSetup-partial.json")
 }
 
-/// What is known about the setup in `partial_file`. The file stays until
-/// Bareed runs that version, so closing Bareed doesn't cost a new download.
-#[derive(Debug, Serialize, Deserialize)]
+/// What is known about the setup in `partial_file`. Once complete, that file
+/// is the one setup runs from, so the cache never holds two copies. It stays
+/// until Bareed runs that version, so closing Bareed doesn't cost a new
+/// download.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Partial {
     version: String,
     sha256: String,
@@ -387,6 +391,26 @@ impl Partial {
 fn forget_partial(cache: &Path) {
     let _ = fs::remove_file(partial_file(cache));
     let _ = fs::remove_file(partial_record(cache));
+}
+
+/// Deletes a kept setup for `running` or an earlier version: it has nothing
+/// left to install.
+fn forget_installed(cache: &Path, running: &str) {
+    let Ok(record) = open_private_existing(&partial_record(cache)) else { return };
+    let kept = serde_json::from_reader::<_, Partial>(record.take(4096)).ok();
+    let older = |kept: &Partial| {
+        Version::parse(&kept.version).ok().zip(Version::parse(running).ok()).is_none_or(|(k, r)| k <= r)
+    };
+    if kept.as_ref().is_none_or(older) {
+        forget_partial(cache);
+    }
+}
+
+fn open_private_existing(path: &Path) -> Result<fs::File> {
+    if !crate::security::plain(path, false)? {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    open_private(path)
 }
 
 fn header<'a, T>(response: &'a ureq::http::Response<T>, name: &str) -> Option<&'a str> {
@@ -441,7 +465,7 @@ fn transfer(
     cache: &Path,
     asked: &AtomicBool,
     idle: Duration,
-) -> std::result::Result<tempfile::TempPath, Failure> {
+) -> std::result::Result<PathBuf, Failure> {
     let rejected = || Failure {
         reason: crate::i18n::tr("Installer verification failed").into(),
         cause: Cause::Settled,
@@ -460,6 +484,10 @@ fn transfer(
         }
         fresh = have == 0;
         if have < asset.size {
+            // Before asking, so a used-up share costs no request at all.
+            if !asked.load(Ordering::Acquire) && partial.used >= asset.size * BACKGROUND_SHARE {
+                return Err(Failure { reason: String::new(), cause: Cause::Paused });
+            }
             let response = match request(url, have, partial.tag.as_deref(), idle) {
                 Err(ureq::Error::StatusCode(416)) if !fresh => {
                     fresh = true;
@@ -484,9 +512,8 @@ fn transfer(
             }
             receive(response.into_body().into_reader(), &mut file, have, asset, &mut partial, cache, asked)?;
         }
-        file.seek(SeekFrom::Start(0))?;
-        match stage(&file, asset, cache) {
-            Ok(path) => return Ok(path),
+        match seal(&mut file, asset) {
+            Ok(()) => return Ok(partial_file(cache)),
             // The disk failed, not the data.
             Err(e) if e.is::<std::io::Error>() => return Err(e.into()),
             Err(_) => {
@@ -513,7 +540,9 @@ fn receive(
     file.seek(SeekFrom::Start(have))?;
     let share = asset.size * BACKGROUND_SHARE;
     let mut buf = [0u8; 65536];
-    let mut saved = have;
+    // The record counts data before it arrives, a little at a time, so
+    // stopping at any moment, or a full disk, never counts too little.
+    let mut counted = partial.used;
     let end = loop {
         // One byte more than expected is enough to reject the file.
         if have > asset.size {
@@ -529,15 +558,15 @@ fn receive(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => break Err(Failure { reason: e.to_string(), cause: Cause::Stalled }),
         };
-        file.write_all(&buf[..n])?;
-        have += n as u64;
         if unasked {
             partial.used += n as u64;
+            if partial.used > counted {
+                counted = partial.used + SAVE_EVERY;
+                Partial { used: counted, ..partial.clone() }.save(cache)?;
+            }
         }
-        if have - saved >= SAVE_EVERY {
-            partial.save(cache)?;
-            saved = have;
-        }
+        file.write_all(&buf[..n])?;
+        have += n as u64;
     };
     partial.save(cache)?;
     end
@@ -653,8 +682,6 @@ impl Ready {
             cmd.arg(format!("{}:{}", self.asset.sha256, self.asset.size));
             Ok(cmd.spawn()?)
         })?;
-        #[cfg(windows)]
-        let _ = self.path.keep();
         Ok(child)
     }
 }
@@ -865,6 +892,27 @@ fn clock() -> Duration {
     }
 }
 
+/// Time since some fixed moment, not counting time asleep. Its difference from
+/// `clock` is how long the computer slept.
+fn awake() -> Duration {
+    #[cfg(windows)]
+    {
+        let mut time = 0u64;
+        unsafe { windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut time) };
+        Duration::from_nanos(time.saturating_mul(100))
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        #[cfg(not(target_os = "linux"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(CLOCK, &mut time) };
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+}
+
 /// What the UI says about the updater when a background check is due.
 #[derive(Clone, Copy, Debug, Default)]
 struct Gate {
@@ -893,16 +941,19 @@ struct Recheck {
     retry: bool,
     /// Checks in a row that couldn't reach the server.
     failures: u32,
-    /// The last look at the clock.
-    seen: Option<Duration>,
+    /// The last look at both clocks.
+    seen: Option<(Duration, Duration)>,
 }
 
 impl Recheck {
-    /// Whether the next check is due. Called every RECHECK_TICK; a much
-    /// longer gap means the computer slept, so a retry no longer waits.
-    fn due(&mut self, now: Duration) -> bool {
-        let woke = self.seen.is_some_and(|seen| now.saturating_sub(seen) > RECHECK_TICK * 3);
-        self.seen = Some(now);
+    /// Whether the next check is due, at `now` on `clock` and `awake` on
+    /// `awake`. After the computer slept a retry no longer waits. A timer the
+    /// system held back, as macOS does for apps in the background, is no sleep.
+    fn due(&mut self, now: Duration, awake: Duration) -> bool {
+        let woke = self.seen.is_some_and(|(then, was)| {
+            now.saturating_sub(then).saturating_sub(awake.saturating_sub(was)) > RECHECK_TICK * 2
+        });
+        self.seen = Some((now, awake));
         if woke && self.retry {
             self.failures = 0;
             self.next = Some(now);
@@ -1118,7 +1169,7 @@ fn background_check(ui: &Desktop, cache: &std::path::Path) {
 fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
     slint::Timer::single_shot(RECHECK_TICK, move || {
         let Some(ui) = weak.upgrade() else { return };
-        if RECHECK.with(|r| r.borrow_mut().due(clock())) {
+        if RECHECK.with(|r| r.borrow_mut().due(clock(), awake())) {
             background_check(&ui, &cache);
         }
         schedule_recheck(weak, cache);
@@ -1132,6 +1183,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
         return;
     }
     let cache = profile.join("updates");
+    forget_installed(&cache, CURRENT);
     let weak = ui.as_weak();
     let manual_cache = cache.clone();
     ui.on_update(move |install| {
@@ -1194,6 +1246,7 @@ fn clean(cache: &std::path::Path) {
             let name = name.to_string_lossy();
             if name.starts_with("BareedSetup-")
                 && name.ends_with(".exe")
+                && file.path() != partial_file(cache)
                 && file.file_type().is_ok_and(|t| t.is_file())
             {
                 // In-use Windows executables remain locked until setup exits.
@@ -1269,16 +1322,17 @@ mod tests {
             let wait = MINUTE * minutes;
             // Looks at the clock as often as the timer does.
             for passed in 0..minutes {
-                assert!(!recheck.due(now + MINUTE * passed), "{minutes}: {passed}");
+                let then = now + MINUTE * passed;
+                assert!(!recheck.due(then, then), "{minutes}: {passed}");
             }
             now += wait;
-            assert!(recheck.due(now), "{minutes}");
+            assert!(recheck.due(now, now), "{minutes}");
             assert_eq!(recheck.background(now, ready()), Ok(()));
         }
         assert_eq!(retry_delay(u32::MAX), RETRY_LONGEST);
         // An answer ends the retries, and the usual wait and floor are back.
         recheck.plan(now, Cause::Settled, 0);
-        assert!(!recheck.due(now + MINUTE));
+        assert!(!recheck.due(now + MINUTE, now + MINUTE));
         assert_eq!(recheck.background(now + MINUTE, ready()), Err(Skip::TooSoon));
         assert_eq!(recheck.next, Some(now + recheck_delay(0)));
         // So does reaching the data limit. A broken download waits longer than
@@ -1304,31 +1358,50 @@ mod tests {
 
     #[test]
     fn waking_from_sleep_checks_at_once_when_due() {
+        // `due` takes the time with sleep, then the time awake.
         let start = clock();
         // Asleep past the 4 hours: the first look after waking checks.
         let mut recheck = Recheck::default();
         recheck.plan(start, Cause::Settled, 0);
-        assert!(!recheck.due(start + MINUTE));
-        assert!(recheck.due(start + MINUTE * 8 * 60));
+        assert!(!recheck.due(start + MINUTE, start + MINUTE));
+        assert!(recheck.due(start + MINUTE * 8 * 60, start + MINUTE * 2));
         // A short sleep is not a reason to check by itself.
         recheck.plan(start, Cause::Settled, 0);
-        recheck.due(start);
-        assert!(!recheck.due(start + MINUTE * 30));
+        recheck.due(start, start);
+        assert!(!recheck.due(start + MINUTE * 30, start));
         // But it ends a long wait to retry, and the backoff starts over.
         for _ in 0..6 {
             recheck.plan(start, Cause::Offline, 0);
         }
-        recheck.due(start);
-        assert!(!recheck.due(start + MINUTE));
-        let woke = start + MINUTE * 10;
-        assert!(recheck.due(woke));
+        recheck.due(start, start);
+        assert!(!recheck.due(start + MINUTE, start + MINUTE));
+        let (woke, awake) = (start + MINUTE * 10, start + MINUTE);
+        assert!(recheck.due(woke, awake));
         assert_eq!(recheck.background(woke, ready()), Ok(()));
         recheck.plan(woke, Cause::Offline, 0);
         assert_eq!(recheck.next, Some(woke + MINUTE));
         // A broken download also continues on waking.
         recheck.plan(woke, Cause::Stalled, 0);
-        recheck.due(woke);
-        assert!(!recheck.due(woke + MINUTE) && recheck.due(woke + MINUTE * 10));
+        recheck.due(woke, awake);
+        assert!(!recheck.due(woke + MINUTE, awake + MINUTE));
+        assert!(recheck.due(woke + MINUTE * 10, awake + MINUTE));
+    }
+
+    #[test]
+    fn a_held_back_timer_is_no_sleep() {
+        // macOS can run a background app's timer minutes late. The time awake
+        // moves with it, so retries keep backing off.
+        let mut recheck = Recheck::default();
+        let mut now = clock();
+        recheck.due(now, now);
+        for failures in 1..=6 {
+            recheck.plan(now, Cause::Offline, 0);
+            assert_eq!(recheck.failures, failures);
+            now += MINUTE * 40;
+            assert!(recheck.due(now, now));
+            assert_eq!(recheck.background(now, ready()), Ok(()));
+        }
+        assert_eq!(recheck.next, Some(now - MINUTE * 40 + RETRY_LONGEST));
     }
 
     #[cfg(unix)]
@@ -1346,6 +1419,17 @@ mod tests {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         assert_eq!(unsafe { libc::clock_gettime(AWAKE, &mut time) }, 0);
         assert!(clock().as_secs() + 1 >= time.tv_sec as u64);
+        assert!(awake().as_secs() <= time.tv_sec as u64 + 1 && awake() <= clock() + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_awake_clock_runs_and_never_passes_the_other() {
+        let (before, with_sleep) = (awake(), clock());
+        std::thread::sleep(Duration::from_millis(30));
+        let passed = awake() - before;
+        assert!(passed >= Duration::from_millis(20) && passed < Duration::from_secs(30), "{passed:?}");
+        // Only differences count: awake never moves faster than the clock.
+        assert!(passed <= clock() - with_sleep + Duration::from_millis(20));
     }
 
     #[test]
@@ -1508,11 +1592,11 @@ mod tests {
         fn folder(&self) -> PathBuf {
             self.cache.path().join("updates")
         }
-        fn get(&self, server: &Server, asked: bool) -> std::result::Result<tempfile::TempPath, Failure> {
+        fn get(&self, server: &Server, asked: bool) -> std::result::Result<PathBuf, Failure> {
             transfer(&server.url, "1.0.0", &self.asset, &self.folder(), &AtomicBool::new(asked), IDLE)
         }
         /// One background try against a server that takes `steps`.
-        fn run(&self, steps: Vec<Step>) -> (std::result::Result<tempfile::TempPath, Failure>, Vec<String>) {
+        fn run(&self, steps: Vec<Step>) -> (std::result::Result<PathBuf, Failure>, Vec<String>) {
             let server = Server::start(steps);
             let result = self.get(&server, false);
             (result, server.thread.join().unwrap())
@@ -1524,7 +1608,7 @@ mod tests {
             assert!(!requests[0].contains("range:"));
             assert_eq!(fs::metadata(partial_file(&self.folder())).unwrap().len(), HALF as u64);
         }
-        fn verified(&self, result: std::result::Result<tempfile::TempPath, Failure>) {
+        fn verified(&self, result: std::result::Result<PathBuf, Failure>) {
             assert!(fs::read(result.unwrap()).unwrap() == *self.body);
         }
         fn used(&self) -> u64 {
@@ -1572,6 +1656,16 @@ mod tests {
         // Opened again before installing: no new download at all.
         let (result, _) = fetch.run(vec![]);
         fetch.verified(result);
+        // The setup to run is the download itself; there is no second copy.
+        let (result, _) = fetch.run(vec![]);
+        assert_eq!(result.unwrap(), partial_file(&fetch.folder()));
+        let files: Vec<_> = fs::read_dir(fetch.folder()).unwrap().flatten().map(|f| f.path()).collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        // Once Bareed runs this version or a later one, it goes.
+        forget_installed(&fetch.folder(), "0.9.0");
+        assert!(partial_file(&fetch.folder()).is_file());
+        forget_installed(&fetch.folder(), "1.0.0");
+        assert!(!partial_file(&fetch.folder()).exists() && !partial_record(&fetch.folder()).exists());
         // Another release starts from nothing.
         assert_eq!(Partial::load(&fetch.folder(), "1.0.1", &fetch.asset).unwrap().used, 0);
         assert!(!partial_file(&fetch.folder()).exists());
@@ -1617,7 +1711,7 @@ mod tests {
         assert_eq!((error.cause, error.reason.as_str()), (Cause::Settled, "Installer verification failed"));
         assert_eq!(fs::metadata(partial_file(&fetch.folder())).unwrap().len(), 0);
         let setups = fs::read_dir(fetch.folder()).unwrap().flatten()
-            .filter(|f| f.file_name() != "BareedSetup-partial" && f.file_name() != "BareedSetup-partial.json");
+            .filter(|f| f.path() != partial_file(&fetch.folder()) && f.path() != partial_record(&fetch.folder()));
         assert_eq!(setups.count(), 0);
     }
 
@@ -1652,6 +1746,10 @@ mod tests {
             assert!(tries < 10);
         };
         assert_eq!((stopped.cause, tries), (Cause::Paused, 4));
+        // After that, not even a request.
+        let (again, requests) = fetch.run(vec![]);
+        assert_eq!(again.unwrap_err().cause, Cause::Paused);
+        assert!(requests.is_empty());
         let used = fetch.used();
         assert!(used <= fetch.asset.size * BACKGROUND_SHARE + 65536, "{used}");
         // Asked for, it goes on and doesn't count.
@@ -1659,6 +1757,45 @@ mod tests {
         fetch.verified(fetch.get(&server, true));
         server.thread.join().unwrap();
         assert_eq!(fetch.used(), used);
+    }
+
+    /// Stopped at any moment, the record has counted at least what arrived.
+    #[test]
+    fn data_used_is_counted_before_it_arrives() {
+        struct Breaks(u32);
+        impl Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0 > 0, "a crash this test makes on purpose");
+                self.0 -= 1;
+                buf.fill(7);
+                Ok(buf.len())
+            }
+        }
+        let fetch = Fetch::new();
+        let folder = fetch.folder();
+        crate::security::directory(&folder).unwrap();
+        let mut partial = Partial::load(&folder, "1.0.0", &fetch.asset).unwrap();
+        let mut file = open_private(&partial_file(&folder)).unwrap();
+        let asked = AtomicBool::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            receive(Breaks(2), &mut file, 0, &fetch.asset, &mut partial, &folder, &asked)
+        }));
+        assert!(result.is_err());
+        let arrived = fs::metadata(partial_file(&folder)).unwrap().len();
+        assert_eq!(arrived, 2 * 65536);
+        assert!(fetch.used() >= arrived, "{} < {arrived}", fetch.used());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleaning_up_keeps_the_download() {
+        let fetch = Fetch::new();
+        let folder = fetch.folder();
+        crate::security::directory(&folder).unwrap();
+        fs::write(partial_file(&folder), b"kept").unwrap();
+        fs::write(folder.join("BareedSetup-a1b2c3.exe"), b"old copy").unwrap();
+        clean(&folder);
+        assert!(partial_file(&folder).is_file() && !folder.join("BareedSetup-a1b2c3.exe").exists());
     }
 
     #[test]
