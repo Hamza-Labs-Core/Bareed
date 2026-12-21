@@ -1160,12 +1160,12 @@ mod tests {
         // 5. Single-image regression: 9 decoy NonUrl QRs + 10th URL QR in ONE
         //    image (past the old per-image .take(8) cap; 10*3 = 30 <= 32 finders)
         //    must still detect UrlHost within budget.
-        let (dw, dh, small_decoy) = make_qr_v2_l_rgba(b"DECOY PLAIN TEXT", 2);
-        let (pw, ph, small_phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 2);
+        let (dw, dh, small_decoy) = make_qr_v2_l_rgba(b"DECOY PLAIN TEXT", 3);
+        let (pw, ph, small_phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 3);
         assert_eq!((dw, dh), (pw, ph));
         let cols = 4usize;
         let rows = 3usize;
-        let pad = 6usize;
+        let pad = 12usize;
         let cell_w = dw as usize + pad;
         let cell_h = dh as usize + pad;
         let sheet_w = cols * cell_w + pad;
@@ -1189,6 +1189,18 @@ mod tests {
                     .copy_from_slice(&src[s_off..s_off + (dw as usize) * 4]);
             }
         }
+        // Confirm rqrr genuinely detects all 10 grids in this single image so
+        // the test would fail if the old `.take(8)` cap were restored.
+        let mut check_prep =
+            rqrr::PreparedImage::prepare_from_greyscale(sheet_w, sheet_h, |x, y| {
+                ten_in_one[(y * sheet_w + x) * 4]
+            });
+        let detected_grids = check_prep.detect_grids();
+        assert!(
+            detected_grids.len() >= 10,
+            "expected >= 10 grids in composite image, got {}",
+            detected_grids.len()
+        );
         let budget_start = std::time::Instant::now();
         let single_img_outcome = scan_qr_rgba_with_deadline(
             sheet_w as u32,
