@@ -717,16 +717,18 @@ fn read_selected(
                     };
                     let (mut rows, incomplete) = store.search_mail_checked(&account, &scope, &filter, start, &cancelled)?;
                     search_incomplete = incomplete;
-                    // Name each result's folder in a search of all of them.
-                    let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
-                    for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
-                        let name = match names.iter().find(|f| f.0 == row.folder) {
-                            Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
-                            // Waiting for the server's Snoozed folder.
-                            None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
-                            None => row.folder.clone(),
-                        };
-                        row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
+                    if all_folders {
+                        // Name each result's folder in a search of all of them.
+                        let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
+                        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
+                            let name = match names.iter().find(|f| f.0 == row.folder) {
+                                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
+                                // Waiting for the server's Snoozed folder.
+                                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
+                                None => row.folder.clone(),
+                            };
+                            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
+                        }
                     }
                     rows
                 }

@@ -1009,14 +1009,20 @@ impl Imap {
         }
         Ok(None)
     }
+    /// Creates a mailbox; returns `true` when the server confirmed a brand-new
+    /// mailbox was created, or `false` when it already existed (RFC 5530 [ALREADYEXISTS]).
+    pub fn create_checked(&mut self, name: &str) -> Result<bool> {
+        let encoded = utf7_encode(name);
+        match self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())]) {
+            Ok(_) => Ok(true),
+            Err(e) if has_code(e.as_ref(), "ALREADYEXISTS") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
     /// Creates a mailbox; one that exists already (RFC 5530 [ALREADYEXISTS])
     /// is no failure.
     pub fn create(&mut self, name: &str) -> Result<()> {
-        let encoded = utf7_encode(name);
-        match self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())]) {
-            Err(e) if has_code(e.as_ref(), "ALREADYEXISTS") => Ok(()),
-            other => other.map(drop),
-        }
+        self.create_checked(name).map(drop)
     }
     pub fn logout(mut self) {
         let _ = self.command(&[Arg::Raw("LOGOUT")]);
@@ -1156,10 +1162,26 @@ pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
     out
 }
 pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
+    let listed = c.list()?;
+    build_folders(config, c, listed)
+}
+
+/// Like [`folders`], but uses [`Imap::list_checked`] and fails closed if any
+/// `LIST` line is malformed so post-mutation refreshes never prune unrelated
+/// cached folders from an incomplete server response.
+pub fn folders_checked(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
+    let listed = checked_list(c)?;
+    build_folders(config, c, listed)
+}
+
+fn build_folders(
+    config: &Value,
+    c: &mut Imap,
+    listed: Vec<(Vec<String>, String, String)>,
+) -> Result<Vec<Value>> {
     let proton = config["provider"] == "proton";
     let has_gmail_ext = config["provider"] == "imap" && c.has("X-GM-EXT-1");
     let (prefix, _) = c.namespace()?;
-    let listed = c.list()?;
     // Pass 1: collect selectable folders and record which special-use roles the server
     // explicitly advertised via RFC 6154 flags so a user-created folder named "Sent" or
     // "Drafts" can NEVER usurp or duplicate a server-assigned role.
@@ -2581,19 +2603,39 @@ pub fn sent_duplicates(config: &Value, copies: &[Value]) -> Result<Vec<Value>> {
     c.logout();
     Ok(done)
 }
-pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
-    if config["provider"] == "proton" {
-        c.create(&format!("Folders/{name}"))
+/// Authoritative outcome of an IMAP folder command so callers never guess
+/// created or renamed folder IDs by diffing cached vs refreshed listings.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct FolderCommandResult {
+    pub created: bool,
+    pub created_id: Option<String>,
+    /// `(old_id, new_id, hierarchy_delimiter)` when a rename or move changed a folder's ID.
+    pub renamed: Option<(String, String, String)>,
+}
+
+pub fn create_folder_checked(config: &Value, c: &mut Imap, name: &str) -> Result<(String, bool)> {
+    let target = if config["provider"] == "proton" {
+        format!("Folders/{name}")
     } else {
-        c.create(name)
+        name.to_owned()
+    };
+    let created = c.create_checked(&target)?;
+    Ok((target, created))
+}
+
+fn checked_list(c: &mut Imap) -> Result<Vec<(Vec<String>, String, String)>> {
+    let (listed, malformed) = c.list_checked()?;
+    if malformed > 0 {
+        return Err(crate::i18n::tr("The mail server returned an incomplete folder list.").into());
     }
+    Ok(listed)
 }
 
 /// Where a folder's own name starts under `parent`: the parent, then the
 /// server's hierarchy delimiter. No parent: the top of the account's own
 /// folders (Proton Bridge keeps them under "Folders/").
 fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, String)> {
-    let listed = c.list()?;
+    let listed = checked_list(c)?;
     let delim = listed
         .iter()
         .find(|f| !parent.is_empty() && f.2 == parent)
@@ -2615,7 +2657,7 @@ fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, St
 /// delete, move under another folder and copy. IMAP renames move a folder
 /// with everything under it; DELETE takes the mail in it for good, so the
 /// folders under it go first. Gmail labels nest by name in the same way.
-pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<()> {
+pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<FolderCommandResult> {
     let id = val(data, "/id");
     let mut parent = val(data, "/parent");
     let mut op = op;
@@ -2628,37 +2670,75 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
         }
         op = "folder-move";
     }
+    if let Some(expected_validity) = data["expectedValidity"].as_u64() {
+        if matches!(op, "folder-rename" | "folder-delete" | "folder-move") && !id.is_empty() {
+            let meta = c.select(&id, true)?;
+            if meta.validity != expected_validity {
+                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            }
+        }
+    }
     match op {
         "folder" => {
             if parent.is_empty() {
-                return create_folder(config, c, &val(data, "/name"));
+                let (target, created) = create_folder_checked(config, c, &val(data, "/name"))?;
+                return Ok(FolderCommandResult {
+                    created,
+                    created_id: created.then_some(target),
+                    renamed: None,
+                });
             }
             let (base, _) = folder_base(config, c, &parent)?;
-            c.create(&format!("{base}{}", val(data, "/name")))
+            let target = format!("{base}{}", val(data, "/name"));
+            let created = c.create_checked(&target)?;
+            Ok(FolderCommandResult {
+                created,
+                created_id: created.then_some(target),
+                renamed: None,
+            })
         }
         "folder-rename" => {
-            let listed = c.list()?;
+            let listed = checked_list(c)?;
             let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
             let base = match (delim.is_empty(), id.rsplit_once(delim.as_str())) {
                 (false, Some((up, _))) => format!("{up}{delim}"),
                 _ => String::new(),
             };
-            c.rename(&id, &format!("{base}{}", val(data, "/name")))
+            let new_id = format!("{base}{}", val(data, "/name"));
+            c.rename(&id, &new_id)?;
+            Ok(FolderCommandResult {
+                created: false,
+                created_id: None,
+                renamed: Some((id, new_id, delim)),
+            })
         }
         "folder-delete" => {
-            let listed = c.list()?;
+            let listed = checked_list(c)?;
             let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
             let mut under: Vec<String> = listed
                 .iter()
                 .filter(|f| !delim.is_empty() && f.2.starts_with(&format!("{id}{delim}")))
                 .map(|f| f.2.clone())
                 .collect();
+            // IMAP cannot atomically guarantee a folder stays empty and childless
+            // between LIST/SELECT and DELETE (TOCTOU race with delivery or subfolder
+            // creation), so fail closed whenever `ifEmpty` is requested.
+            if data["ifEmpty"] == true {
+                if !under.is_empty() || c.select(&id, true)?.exists != Some(0) {
+                    return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+                }
+                return Err(crate::i18n::tr(
+                    "This mail server can't safely confirm the folder is empty before deleting it, so it was kept.",
+                )
+                .into());
+            }
             // The deepest first: a server may refuse a folder with children.
             under.sort_by_key(|n| std::cmp::Reverse(n.len()));
             for name in under {
                 c.delete(&name)?;
             }
-            c.delete(&id)
+            c.delete(&id)?;
+            Ok(FolderCommandResult::default())
         }
         "folder-move" | "folder-copy" => {
             let (base, delim) = folder_base(config, c, &parent)?;
@@ -2668,7 +2748,12 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
             }
             let target = format!("{base}{name}");
             if op == "folder-move" {
-                return c.rename(&id, &target);
+                c.rename(&id, &target)?;
+                return Ok(FolderCommandResult {
+                    created: false,
+                    created_id: None,
+                    renamed: Some((id, target, delim)),
+                });
             }
             // The whole tree: the folder and every selectable folder under it,
             // parents first, each with its mail. `\Noselect`/`\NonExistent`
@@ -2677,7 +2762,7 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
             let tree = if delim.is_empty() {
                 vec![(id.clone(), target)]
             } else {
-                let listed = c.list()?;
+                let listed = checked_list(c)?;
                 folder_copy_plan(&id, &target, &delim, &listed)
             };
             for (from, to) in tree {
@@ -2687,7 +2772,7 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
                     c.copy_all(&to)?;
                 }
             }
-            Ok(())
+            Ok(FolderCommandResult::default())
         }
         _ => Err("Unknown provider operation.".into()),
     }

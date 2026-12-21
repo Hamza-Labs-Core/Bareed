@@ -100,6 +100,7 @@ fn rotate_once_and_revoke() {
             "/auth/v4" => json!({"Code":1000}),
             "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Code":1000,"Labels":[]}),
             "/core/v4/labels" => json!({"Code":1000}),
+            "/mail/v4/filters" => json!({"Code":1000,"Filters":[]}),
             _ => return (404, "{}".into()),
         };
         (200, result.to_string())
@@ -108,10 +109,15 @@ fn rotate_once_and_revoke() {
     let store = Store::open(tmp.path()).unwrap();
     store.save_config("a", &config(&base)).unwrap();
     std::thread::scope(|scope| {
-        for name in ["One", "Two"] {
+        for _ in 0..2 {
             let s = &store;
             scope.spawn(move || {
-                jobs::execute(s, "a", json!({"op":"folder","body":{"name":name}})).unwrap();
+                jobs::execute(
+                    s,
+                    "a",
+                    json!({"op":"rule-check","change":{"kind":"list"}}),
+                )
+                .unwrap();
             });
         }
     });
@@ -1565,4 +1571,30 @@ fn folder_pane_commands_rewrite_proton_folders() {
     // A system folder has no label to change.
     let refused = jobs::execute(&store, "a", json!({"op":"folder-rename","body":{"id":"0","name":"Mine"}}));
     assert!(refused.is_err());
+}
+
+#[test]
+fn proton_native_refuses_if_empty_folder_delete_without_deleting_label() {
+    let (base, log) = fixtures::http(|r| {
+        let result = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/labels?Type=3") => json!({"Code":1000,"Labels":[
+                {"ID":"f1","Name":"Trips","Path":"Trips","Color":"#123456","ParentID":null}]}),
+            ("GET", "/core/v4/labels?Type=1") => json!({"Code":1000,"Labels":[]}),
+            _ => json!({"Code":1000}),
+        };
+        (200, result.to_string())
+    });
+    let (_, res) = crate::provider::tests::run_with(
+        json!({"config":config(&base),"op":"folder-delete","id":"f1","permanent":true,"ifEmpty":true}),
+        &[],
+    );
+    assert!(res.is_err(), "native Proton must refuse ifEmpty deletion");
+    let deletes: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE")
+        .cloned()
+        .collect();
+    assert!(deletes.is_empty(), "native Proton must not issue DELETE on ifEmpty: {deletes:?}");
 }

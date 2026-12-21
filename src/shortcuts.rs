@@ -92,6 +92,8 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if calendar && shiftless && t == "3" => Some("Calendar week"),
             _ if calendar && shiftless && t == "4" => Some("Calendar month"),
             _ if calendar && shiftless && t == "5" => Some("Calendar agenda"),
+            _ if mail && p.shift && is(t, Key::UpArrow) => Some("Extend selection up"),
+            _ if mail && p.shift && is(t, Key::DownArrow) => Some("Extend selection down"),
             _ if !has_list(c.mode) || !shiftless => None,
             _ if is(t, Key::UpArrow) => Some("Previous item"),
             _ if is(t, Key::DownArrow) => Some("Next item"),
@@ -137,6 +139,17 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     }
     if a {
         return None;
+    }
+    if mail && !s {
+        if is(p.text, Key::UpArrow) {
+            return Some("Move selection cursor up");
+        }
+        if is(p.text, Key::DownArrow) {
+            return Some("Move selection cursor down");
+        }
+        if p.text == " " {
+            return Some("Toggle row selection");
+        }
     }
     match (letter.as_str(), s) {
         ("n", false) => Some(new_item(c.mode)),

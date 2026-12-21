@@ -212,6 +212,8 @@ pub struct ImapState {
     /// LIST answers with exactly these lines instead of the fixture's own
     /// (with `listed` and `created`), such as none at all.
     pub list_only: Option<Vec<String>>,
+    /// Queued per-call LIST responses (popped one per LIST command when non-empty).
+    pub list_replies: std::collections::VecDeque<Vec<String>>,
     /// EXAMINE and SELECT of these folders answer NO.
     pub refuse_open: Vec<String>,
     /// FETCH of headers answers without the headers.
@@ -356,6 +358,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("LIST", _) if !s.list_replies.is_empty() => {
+                    for line in s.list_replies.pop_front().unwrap() {
+                        c.say(&format!("* LIST {line}"));
+                    }
+                }
                 ("LIST", _) if s.list_only.is_some() => {
                     for line in s.list_only.clone().unwrap() {
                         c.say(&format!("* LIST {line}"));

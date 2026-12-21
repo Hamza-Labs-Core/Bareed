@@ -186,7 +186,9 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-layout",
     "folder-coverage",
     "folder-job",
+    "folder-relocate",
     "folder-target",
+    "folder-tokens",
     "from",
     "from-ready",
     "focused-reindex",
@@ -600,7 +602,8 @@ pub struct Entry {
     pub sender_name: String,
     /// Effective Focused/Other tab of the row's representative message.
     pub tab: String,
-    /// The message's folder, in a search of all folders; empty otherwise.
+    /// The message's physical folder when known (populated in mail lists,
+    /// virtual views, and cross-folder searches; empty in single-folder searches).
     pub folder: String,
     /// True on a conversation summary row whose messages come from more than one
     /// distinct sender (so a single verified checkmark never implies every
@@ -997,6 +1000,8 @@ struct UndoGroup {
     /// The change that takes back a rule the same action made on the server.
     /// Only the server can make it, so it is handed back by `undo_mail_and_server`.
     server: Option<Value>,
+    /// A folder change: the folder job that undoes it.
+    folder: Option<Value>,
 }
 impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
@@ -1013,6 +1018,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod folders;
 mod ribbon;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
@@ -1060,6 +1066,10 @@ pub struct Store {
     /// after locking the hinted `record(Mail, id)` and before locking `remote`.
     #[cfg(test)]
     pub remote_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot hook run inside `clean_up` right before the write transaction
+    /// locks candidate and superseding messages, for concurrency tests.
+    #[cfg(test)]
+    pub cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -1790,6 +1800,8 @@ impl Store {
             #[cfg(test)]
             remote_hook: Mutex::new(None),
             #[cfg(test)]
+            cleanup_hook: Mutex::new(None),
+            #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             #[cfg(test)]
             fail_index_id: Mutex::new(None),
@@ -1874,6 +1886,8 @@ impl Store {
                 #[cfg(test)]
                 remote_hook,
                 #[cfg(test)]
+                cleanup_hook,
+                #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
                 fail_index_id,
@@ -1948,6 +1962,8 @@ impl Store {
                 ack_hook,
                 #[cfg(test)]
                 remote_hook,
+                #[cfg(test)]
+                cleanup_hook,
                 #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
@@ -2027,6 +2043,7 @@ impl Store {
         store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
         for account in store.accounts()? {
+            store.resume_folder_relocation(&account.id)?;
             store.recover_folders(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
@@ -3269,28 +3286,6 @@ impl Store {
         Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
     }
 
-    /// Keeps the Favorites and the sorted folders of `account` through a
-    /// rename or a move that gave folders new IDs: `pins` and `sorted` are
-    /// the lists as they were before the folders changed.
-    pub fn rename_folder_settings(
-        &self,
-        account: &str,
-        pins: Option<Vec<String>>,
-        sorted: Option<Vec<String>>,
-        renamed: &std::collections::HashMap<String, String>,
-    ) -> Result<()> {
-        let map = |ids: Vec<String>| -> Vec<String> {
-            ids.into_iter().map(|id| renamed.get(&id).cloned().unwrap_or(id)).collect()
-        };
-        if let Some(pins) = pins {
-            self.save_favorite_folders(account, &map(pins))?;
-        }
-        if let Some(sorted) = sorted {
-            self.save_folder_sort(account, &map(sorted))?;
-        }
-        Ok(())
-    }
-
     /// Saves [`Self::folder_sort`], never for an account already removed.
     pub fn save_folder_sort(&self, account: &str, ids: &[String]) -> Result<()> {
         self.retrying(|| {
@@ -3306,7 +3301,15 @@ impl Store {
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
         let tx = self.tx();
-        tx.put(key(&["account", id]), self.pack(config))?;
+        let ak = key(&["account", id]);
+        let prior = tx
+            .get_for_update(&ak, true)?
+            .and_then(|raw| self.unpack(&raw).ok())
+            .map(|c| c["folders"].clone());
+        tx.put(ak, self.pack(config))?;
+        if config["folders"].is_array() {
+            self.sync_folder_tokens_in_tx(&tx, id, prior.as_ref(), &config["folders"], &[])?;
+        }
         self.commit(tx)
     }
     /// Saves rotated sign-in tokens from a provider job into the account
@@ -3500,6 +3503,9 @@ impl Store {
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
+            if next_cfg["folders"].is_array() {
+                self.sync_folder_tokens_in_tx(&tx, &id, None, &next_cfg["folders"], &[])?;
+            }
             self.commit(tx)?;
             Ok(id)
         })
@@ -3661,6 +3667,13 @@ impl Store {
                         layout.revision += 1;
                         tx.put(layout_key, self.pack(&json!(layout)))?;
                     }
+                    self.sync_folder_tokens_in_tx(
+                        &tx,
+                        account,
+                        Some(&original["folders"]),
+                        &config["folders"],
+                        &[],
+                    )?;
                 }
                 tx.put(k, self.pack(&config))?;
                 self.commit(tx)?;
@@ -5730,6 +5743,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -5791,6 +5805,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -6101,6 +6116,30 @@ impl Store {
         self.edit_mail(account, Some((folder, tag)), ids, action, None, undo_order())
     }
 
+    /// A toolbar command on several picked rows at once: each message
+    /// matching `folder` (or, when `folder` is empty for cross-folder search /
+    /// virtual views, each message matching its own expected physical folder
+    /// in `message_folders`) changes as one Undo group.
+    pub fn selection_action(
+        &self,
+        account: &str,
+        folder: &str,
+        message_folders: Option<&std::collections::HashMap<String, String>>,
+        ids: &[String],
+        action: &Value,
+    ) -> Result<(usize, bool)> {
+        if !matches!(
+            val(action, "/type").as_str(),
+            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize" | "classify" | "snooze" | "wake"
+        ) {
+            return Err(crate::i18n::tr("This command works on one item at a time.").into());
+        }
+        if ids.is_empty() {
+            return Err(crate::i18n::tr("Select an item first.").into());
+        }
+        self.edit_mail_with_folders(account, Some((folder, "")), message_folders, ids, action, None, undo_order())
+    }
+
     fn history(&self, account: &str) -> MailHistory {
         self.mail_history.lock().unwrap_or_else(|e| e.into_inner())
             .entry(account.to_owned()).or_default().clone()
@@ -6142,6 +6181,19 @@ impl Store {
 
     pub(crate) fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
         rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
+        self.edit_mail_with_folders(account, conversation, None, ids, action, rule, order)
+    }
+
+    pub(crate) fn edit_mail_with_folders(
+        &self,
+        account: &str,
+        conversation: Option<(&str, &str)>,
+        message_folders: Option<&std::collections::HashMap<String, String>>,
+        ids: &[String],
+        action: &Value,
+        rule: Option<Value>,
+        order: u64,
+    ) -> Result<(usize, bool)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = ids.to_vec();
@@ -6165,7 +6217,8 @@ impl Store {
             }
             // The row's conversation may have been merged into another since;
             // locked, as `root` locks, so no merge moves it until this commits.
-            let target = conversation.map(|(_, tag)|
+            // An empty tag: rows the user picked, not one conversation.
+            let target = conversation.filter(|(_, tag)| !tag.is_empty()).map(|(_, tag)|
                 self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)).transpose()?;
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
@@ -6175,6 +6228,20 @@ impl Store {
                 if action["type"] == "quick" && action["originalFolder"].is_string()
                     && old["folder"] != action["originalFolder"] {
                     return Err(crate::i18n::tr("The message has moved since the reply was started.").into());
+                }
+                if let Some((folder, "")) = conversation {
+                    let folder_ok = if folder == "@snoozed" && action["type"] == "wake" {
+                        old["wakeAt"].is_number()
+                    } else if let Some(expected) = message_folders.and_then(|m| m.get(*id)) {
+                        !expected.is_empty() && old["folder"] == expected.as_str()
+                    } else if folder.is_empty() {
+                        false
+                    } else {
+                        old["folder"] == folder
+                    };
+                    if old["pendingPurge"].is_string() || !folder_ok {
+                        continue;
+                    }
                 }
                 if let (Some((folder, _)), Some(tag)) = (conversation, &target) {
                     if old["pendingPurge"].is_string() || old["folder"] != folder || &self.group(&tx, account, id, old)? != tag {
@@ -6203,7 +6270,7 @@ impl Store {
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule, previous_rule: None, server: None }.record(&mut stack);
+            UndoGroup { order, edits: changes, rule, previous_rule: None, server: None, folder: None }.record(&mut stack);
         }
         Ok((count, recorded))
     }
@@ -6757,6 +6824,16 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            if flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8") {
+                entry.folder = val(&v, "/folder");
+                if entry.folder.is_empty() {
+                    if let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &entry.id))? {
+                        if let Ok(m) = self.unpack(&raw) {
+                            entry.folder = val(&m, "/folder");
+                        }
+                    }
+                }
+            }
             entry.categories = self.brief_categories(&snapshot, account, &v)?;
             entry.cursor = Some(Cursor(tail));
             out.push(entry);
@@ -7308,29 +7385,33 @@ impl Store {
             let mut entry = Self::entry(&v);
             entry.categories = categories;
             entry.cursor = Some(Cursor(sort));
-            if *scope == Scope::All {
-                entry.folder = match v["folder"].as_str() {
-                    Some(f) => f.to_owned(),
-                    None => {
-                        // Stored before summaries named their folder: the
-                        // key names it, except a flagged message's (@star),
-                        // whose folder is on the message itself.
-                        let parts = split_key(&k);
-                        let ns = parts.first().copied();
-                        let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
-                        if folder == "@star"
-                            || ns == Some(b"deferred".as_slice())
-                            || ns == Some(b"unmigrated".as_slice())
-                        {
-                            match whole(&entry.id)? {
-                                Some(m) => val(&m, "/folder"),
-                                None => continue,
-                            }
-                        } else {
-                            folder
+            let need_folder = *scope == Scope::All
+                || matches!(scope, Scope::Label(_))
+                || matches!(scope, Scope::Folder(f) if f == "@star")
+                || matches!(scope, Scope::Folder(f) if !entry.folder.is_empty() && entry.folder != *f);
+            if need_folder {
+                if entry.folder.is_empty() {
+                    // Stored before summaries named their folder: the
+                    // key names it, except a flagged message's (@star) or label's,
+                    // whose folder is on the message itself.
+                    let parts = split_key(&k);
+                    let ns = parts.first().copied();
+                    let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
+                    if folder == "@star"
+                        || ns == Some(b"label".as_slice())
+                        || ns == Some(b"deferred".as_slice())
+                        || ns == Some(b"unmigrated".as_slice())
+                    {
+                        match whole(&entry.id)? {
+                            Some(m) => entry.folder = val(&m, "/folder"),
+                            None => continue,
                         }
+                    } else {
+                        entry.folder = folder;
                     }
-                };
+                }
+            } else {
+                entry.folder.clear();
             }
             out.push(entry);
             if out.len() > PAGE {

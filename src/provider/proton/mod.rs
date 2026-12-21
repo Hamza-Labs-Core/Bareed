@@ -514,7 +514,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
                     .iter()
                     .any(|f| val(f, "/name").eq_ignore_ascii_case(&val(data, "/name")))
                 {
-                    return io.emit(&json!({"folders":folders}));
+                    return io.emit(&json!({"folders":folders,"created":false}));
                 }
             }
             let mut label = json!({"Name":data["name"],"Type":3,"Color":"#808080"});
@@ -522,14 +522,27 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             if !parent.is_empty() {
                 label["ParentID"] = json!(parent);
             }
-            api.request("POST", "/core/v4/labels", label)?;
-            io.emit(&json!({"folders":api.labels()?.0}))
+            let resp = api.request("POST", "/core/v4/labels", label)?;
+            let created_id = val(&resp, "/Label/ID");
+            let created = !created_id.is_empty();
+            let mut out = json!({"folders":api.labels()?.0,"created":created});
+            if created {
+                out["createdId"] = json!(created_id);
+            }
+            io.emit(&out)
         }
         // Proton's own folders are labels of type 3: renaming and moving
         // one rewrites it, deleting one removes it for good (its mail
         // stays in All Mail). System folders have numeric IDs and no label.
         "folder-rename" | "folder-move" | "folder-delete" => {
             let id = required(data, "/id")?;
+            // Native Proton has no conditional empty-only label deletion; fail closed.
+            if op == "folder-delete" && data["ifEmpty"] == true {
+                return Err(crate::i18n::tr(
+                    "This mail server can't safely confirm the folder is empty before deleting it, so it was kept.",
+                )
+                .into());
+            }
             let listed = api.get("/core/v4/labels?Type=3")?;
             let label = listed["Labels"]
                 .as_array()

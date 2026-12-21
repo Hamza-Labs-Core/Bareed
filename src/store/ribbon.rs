@@ -786,7 +786,7 @@ impl Store {
         let mut edits = Vec::new();
         let result = self.apply_rule(account, &config, &rule, &pick, now, |_| Ok(Before::Go), &mut edits);
         if !edits.is_empty() {
-            UndoGroup { order, edits, rule: None, previous_rule: None, server: None }.record(&mut stack);
+            UndoGroup { order, edits, rule: None, previous_rule: None, server: None, folder: None }.record(&mut stack);
         }
         result
     }
@@ -847,7 +847,7 @@ impl Store {
         }
         let server = spec.get("serverUndo").filter(|u| u.is_object()).cloned();
         if !edits.is_empty() || saved || server.is_some() {
-            UndoGroup { order, edits, rule: saved.then(|| rule.clone()), previous_rule: if saved { previous } else { None }, server }
+            UndoGroup { order, edits, rule: saved.then(|| rule.clone()), previous_rule: if saved { previous } else { None }, server, folder: None }
                 .record(&mut stack);
         }
         result.map(|(count, _)| count)
@@ -857,7 +857,7 @@ impl Store {
     pub(crate) fn record_server_undo(&self, account: &str, change: Value) {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
-        UndoGroup { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: Some(change) }.record(&mut stack);
+        UndoGroup { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: Some(change), folder: None }.record(&mut stack);
     }
 
     /// The messages changed since the rules last went over the mail: each

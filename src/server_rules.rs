@@ -380,6 +380,52 @@ pub fn highlight(source: &str) -> slint::StyledText {
 pub fn tokens(s: &str) -> Result<Vec<Range<usize>>> {
     lex(s)
 }
+/// The script with each `fileinto` that files into a folder of `names`
+/// (old name to new) filing into the new name instead; `None` when no
+/// `fileinto` names one. Only those strings change, byte for byte.
+pub fn rename_fileinto(script: &str, names: &[(String, String)]) -> Option<String> {
+    let t = lex(script).ok()?;
+    let text = |i: usize| &script[t[i].clone()];
+    let mut edits = vec![];
+    let mut i = 0;
+    while i < t.len() {
+        if !text(i).eq_ignore_ascii_case("fileinto") {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut mailbox = None;
+        while i < t.len() && text(i) != ";" {
+            let tok = text(i);
+            if [":flags", ":mailboxid", ":specialuse"].iter().any(|tag| tok.eq_ignore_ascii_case(tag)) {
+                // The tag's own argument: a string or a list of them.
+                i += 1;
+                if i < t.len() && text(i) == "[" {
+                    while i < t.len() && text(i) != "]" {
+                        i += 1;
+                    }
+                }
+            } else if tok.starts_with('"') {
+                mailbox = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(m) = mailbox {
+            let name = decode(text(m));
+            if let Some((_, new)) = names.iter().find(|(old, _)| *old == name) {
+                edits.push((t[m].clone(), quote(new)));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = script.to_owned();
+    for (range, new) in edits.into_iter().rev() {
+        out.replace_range(range, &new);
+    }
+    Some(out)
+}
 pub fn separator(s: &str) -> Result<usize> {
     lex(s)?
         .into_iter()
@@ -747,4 +793,16 @@ pub use evaluate::outcome;
 #[cfg(test)]
 pub fn preview(rule: &Value, m: &Value) -> Option<bool> {
     outcome(rule, m).ok()
+}
+#[cfg(test)]
+mod folder_rename_tests {
+    #[test]
+    fn fileinto_follows_a_renamed_folder_and_keeps_the_rest() {
+        let names = vec![("Projects".to_owned(), "Work/Projects".to_owned())];
+        let script = "require [\"fileinto\", \"imap4flags\"];\n# Projects stay\nif header :contains \"subject\" \"Projects\" {\n  fileinto :flags [\"\\\\Seen\"] \"Projects\";\n}\nfileinto \"Other\";\n";
+        let out = super::rename_fileinto(script, &names).unwrap();
+        assert_eq!(out, script.replace("[\"\\\\Seen\"] \"Projects\"", "[\"\\\\Seen\"] \"Work/Projects\""));
+        assert!(super::rename_fileinto(&out, &names).is_none());
+        assert!(super::rename_fileinto("fileinto :mailboxid \"Projects\" \"Inbox\";", &names).is_none());
+    }
 }

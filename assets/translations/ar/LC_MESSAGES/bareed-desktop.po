@@ -7272,3 +7272,165 @@ msgstr "هذه تسمية، وليست مجلدًا قائمًا بذاته."
 
 msgid "Run {}"
 msgstr "تشغيل {}"
+
+msgid "Mail is in this folder now, so it was kept."
+msgstr "يوجد بريد في هذا المجلد الآن، لذا تم الإبقاء عليه."
+
+msgid "Folder change undone."
+msgstr "تم التراجع عن تغيير المجلد."
+
+msgid "Updated {} rule that names this folder."
+msgid_plural "Updated {} rules that name this folder."
+msgstr[0] "لم يتم تحديث أي قاعدة تذكر هذا المجلد."
+msgstr[1] "تم تحديث قاعدة واحدة تذكر هذا المجلد."
+msgstr[2] "تم تحديث قاعدتين تذكران هذا المجلد."
+msgstr[3] "تم تحديث {} قواعد تذكر هذا المجلد."
+msgstr[4] "تم تحديث {} قاعدة تذكر هذا المجلد."
+msgstr[5] "تم تحديث {} قاعدة تذكر هذا المجلد."
+
+msgid "{} server rule still names the old folder; check it in Rules."
+msgid_plural "{} server rules still name the old folder; check them in Rules."
+msgstr[0] "لا توجد قواعد على الخادم تذكر المجلد القديم."
+msgstr[1] "لا تزال قاعدة واحدة على الخادم تذكر المجلد القديم؛ راجعها في القواعد."
+msgstr[2] "لا تزال قاعدتان على الخادم تذكران المجلد القديم؛ راجعهما في القواعد."
+msgstr[3] "لا تزال {} قواعد على الخادم تذكر المجلد القديم؛ راجعها في القواعد."
+msgstr[4] "لا تزال {} قاعدة على الخادم تذكر المجلد القديم؛ راجعها في القواعد."
+msgstr[5] "لا تزال {} قاعدة على الخادم تذكر المجلد القديم؛ راجعها في القواعد."
+
+msgid "Don't restore"
+msgstr "عدم الاستعادة"
+
+msgid "Pick at least one item to restore."
+msgstr "اختر عنصراً واحداً على الأقل لاستعادته."
+
+msgid "Nothing to recover: no items were deleted from Deleted Items recently."
+msgstr "لا يوجد ما يمكن استعادته: لم يُحذف أي عنصر من العناصر المحذوفة مؤخراً."
+
+msgid "The newest {} of {} recoverable items. Pick the ones to put back in Deleted Items."
+msgstr "أحدث {} من {} عنصراً قابلاً للاستعادة. اختر ما تريد إعادته إلى العناصر المحذوفة."
+
+msgid "{} item can be recovered. Pick it to put it back in Deleted Items."
+msgid_plural "{} items can be recovered. Pick the ones to put back in Deleted Items."
+msgstr[0] "لا توجد عناصر يمكن استعادتها."
+msgstr[1] "يمكن استعادة عنصر واحد. اختره لإعادته إلى العناصر المحذوفة."
+msgstr[2] "يمكن استعادة عنصرين. اختر ما تريد إعادته إلى العناصر المحذوفة."
+msgstr[3] "يمكن استعادة {} عناصر. اختر ما تريد إعادته إلى العناصر المحذوفة."
+msgstr[4] "يمكن استعادة {} عنصراً. اختر ما تريد إعادته إلى العناصر المحذوفة."
+msgstr[5] "يمكن استعادة {} عنصر. اختر ما تريد إعادته إلى العناصر المحذوفة."
+
+msgid "Clean up folder"
+msgstr "تنظيف المجلد"
+
+msgid "Deleted Items is not cleaned up."
+msgstr "لا يتم تنظيف مجلد العناصر المحذوفة."
+
+msgid "Move to Deleted Items"
+msgstr "نقل إلى العناصر المحذوفة"
+
+msgid "Pick at least one message to move."
+msgstr "اختر رسالة واحدة على الأقل لنقلها."
+
+msgid "Nothing to clean up: every message here has text no later reply quotes."
+msgstr "لا يوجد ما يمكن تنظيفه: كل رسالة هنا تحتوي على نص لا يقتبسه أي رد لاحق."
+
+msgid "{} message is quoted whole in a later reply. It goes to Deleted Items, not away."
+msgid_plural "{} messages are quoted whole in later replies. They go to Deleted Items, not away."
+msgstr[0] "لا توجد رسائل مقتبسة بالكامل في ردود لاحقة."
+msgstr[1] "رسالة واحدة مقتبسة بالكامل في رد لاحق. ستُنقل إلى العناصر المحذوفة ولن تُحذف نهائياً."
+msgstr[2] "رسالتان مقتبستان بالكامل في ردود لاحقة. ستُنقلان إلى العناصر المحذوفة ولن تُحذفا نهائياً."
+msgstr[3] "{} رسائل مقتبسة بالكامل في ردود لاحقة. ستُنقل إلى العناصر المحذوفة ولن تُحذف نهائياً."
+msgstr[4] "{} رسالة مقتبسة بالكامل في ردود لاحقة. ستُنقل إلى العناصر المحذوفة ولن تُحذف نهائياً."
+msgstr[5] "{} رسالة مقتبسة بالكامل في ردود لاحقة. ستُنقل إلى العناصر المحذوفة ولن تُحذف نهائياً."
+
+msgid "Moved {} redundant message to Deleted Items."
+msgid_plural "Moved {} redundant messages to Deleted Items."
+msgstr[0] "لم تُنقل أي رسائل مكررة إلى العناصر المحذوفة."
+msgstr[1] "نُقلت رسالة مكررة واحدة إلى العناصر المحذوفة."
+msgstr[2] "نُقلت رسالتان مكررتان إلى العناصر المحذوفة."
+msgstr[3] "نُقلت {} رسائل مكررة إلى العناصر المحذوفة."
+msgstr[4] "نُقلت {} رسالة مكررة إلى العناصر المحذوفة."
+msgstr[5] "نُقلت {} رسالة مكررة إلى العناصر المحذوفة."
+
+msgid "This command works on one item at a time."
+msgstr "يعمل هذا الأمر على عنصر واحد في كل مرة."
+
+msgid "{} item selected."
+msgid_plural "{} items selected."
+msgstr[0] "لم يتم تحديد أي عنصر."
+msgstr[1] "تم تحديد عنصر واحد."
+msgstr[2] "تم تحديد عنصرين."
+msgstr[3] "تم تحديد {} عناصر."
+msgstr[4] "تم تحديد {} عنصراً."
+msgstr[5] "تم تحديد {} عنصر."
+
+msgid "The mail server returned an incomplete folder list."
+msgstr "أعاد خادم البريد قائمة مجلدات غير مكتملة."
+
+msgid "This mail server can't safely confirm the folder is empty before deleting it, so it was kept."
+msgstr "لا يمكن لخادم البريد التأكد بأمان من خلو المجلد قبل حذفه، لذلك تم الإبقاء عليه."
+
+msgid "This mailbox is syncing right now. Try the folder change again shortly."
+msgstr "يجري مزامنة صندوق البريد الآن. حاول تغيير المجلد مرة أخرى بعد قليل."
+
+msgid "This folder has changed, so the undo was skipped."
+msgstr "لقد تغير هذا المجلد، لذلك تم تخطي التراجع."
+
+msgid "Could not check server rules for the old folder; check them in Rules."
+msgstr "تعذر التحقق من قواعد الخادم للمجلد القديم؛ راجعها في القواعد."
+
+msgid "The mail server returned an unexpected renamed folder."
+msgstr "أعاد خادم البريد مجلداً مُعاداً تسميته غير متوقع."
+
+msgid "Another message already uses the destination folder's server identity."
+msgstr "تستخدم رسالة أخرى بالفعل معرّف الخادم الخاص بالمجلد الوجهة."
+
+msgid "Recovered {} of {} items to Deleted Items. {} could not be recovered; retry the remaining items."
+msgstr "تمت استعادة {} من {} عنصراً إلى العناصر المحذوفة. تعذرت استعادة {}؛ أعد محاولة العناصر المتبقية."
+
+msgid "Could not recover {} item. Try restoring it again."
+msgid_plural "Could not recover {} items. Try restoring them again."
+msgstr[0] "لم تتعذر استعادة أي عنصر."
+msgstr[1] "تعذرت استعادة عنصر واحد. حاول استعادته مرة أخرى."
+msgstr[2] "تعذرت استعادة عنصرين. حاول استعادتهما مرة أخرى."
+msgstr[3] "تعذرت استعادة {} عناصر. حاول استعادتها مرة أخرى."
+msgstr[4] "تعذرت استعادة {} عنصراً. حاول استعادتها مرة أخرى."
+msgstr[5] "تعذرت استعادة {} عنصر. حاول استعادتها مرة أخرى."
+
+msgid "{}, selected"
+msgstr "{}، محدد"
+
+msgid "Changed {} message."
+msgid_plural "Changed {} messages."
+msgstr[0] "لم تتغير أي رسالة."
+msgstr[1] "تم تغيير رسالة واحدة."
+msgstr[2] "تم تغيير رسالتين."
+msgstr[3] "تم تغيير {} رسائل."
+msgstr[4] "تم تغيير {} رسالة."
+msgstr[5] "تم تغيير {} رسالة."
+
+msgid "This item is no longer available to recover."
+msgstr "لم يعد هذا العنصر متاحاً للاستعادة."
+
+msgid "Recovered {} of {} items to Deleted Items. {} could not be recovered."
+msgstr "تمت استعادة {} من {} عنصراً إلى العناصر المحذوفة. تعذرت استعادة {}."
+
+msgid "Could not recover {} item."
+msgid_plural "Could not recover {} items."
+msgstr[0] "لم تتعذر استعادة أي عنصر."
+msgstr[1] "تعذرت استعادة عنصر واحد."
+msgstr[2] "تعذرت استعادة عنصرين."
+msgstr[3] "تعذرت استعادة {} عناصر."
+msgstr[4] "تعذرت استعادة {} عنصراً."
+msgstr[5] "تعذرت استعادة {} عنصر."
+
+msgid "{}, selected, focus cursor"
+msgstr "{}، محدد، مؤشر التركيز"
+
+msgid "{}, focus cursor"
+msgstr "{}، مؤشر التركيز"
+
+msgid "Focus cursor on {}, selected"
+msgstr "مؤشر التركيز على {}، محدد"
+
+msgid "Focus cursor on {}, not selected"
+msgstr "مؤشر التركيز على {}، غير محدد"
