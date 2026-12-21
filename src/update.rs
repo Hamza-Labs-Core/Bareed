@@ -266,11 +266,10 @@ fn failed_request(e: ureq::Error) -> Box<dyn std::error::Error> {
 
 /// A small file, all of it within `seconds`.
 fn get(url: &str, seconds: u64) -> Result<impl Read> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent = crate::provider::net::agent(ureq::Agent::config_builder()
         .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
         .timeout_global(Some(Duration::from_secs(seconds)))
-        .build()
-        .into();
+        .build());
     let response = agent.get(url).call().map_err(failed_request)?;
     Ok(Network(response.into_body().into_reader()))
 }
@@ -438,15 +437,14 @@ fn request(
     tag: Option<&str>,
     idle: Duration,
 ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent = crate::provider::net::agent(ureq::Agent::config_builder()
         .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
         .timeout_resolve(Some(idle))
         .timeout_connect(Some(idle))
         .timeout_recv_response(Some(idle))
         .timeout_per_read(Some(idle))
         .timeout_per_write(Some(idle))
-        .build()
-        .into();
+        .build());
     let mut request = agent.get(url);
     if let (Some(tag), true) = (tag, have > 0) {
         // A server whose file changed, or that can't resume, sends it whole.

@@ -504,8 +504,35 @@ pub fn flags(marks: &[String]) -> Value {
     })
 }
 
+/// A sender name or Reply-To as one safe header value: no line breaks or
+/// other control characters, single spaces, at most 128 characters.
+pub fn clean_name(name: &str) -> String {
+    let flat: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    flat.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(128).collect()
+}
+/// Who an account's mail comes from: the name it sends under (empty for a
+/// bare address) and the Reply-To address, if one is set.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub reply_to: String,
+}
+impl Identity {
+    /// The identity an account config names (`displayName`, `replyTo`).
+    pub fn of(config: &Value) -> Self {
+        Self {
+            name: clean_name(config["displayName"].as_str().unwrap_or("")),
+            reply_to: config["replyTo"].as_str().unwrap_or("").trim().to_owned(),
+        }
+    }
+}
 /// Builds the outgoing message for SMTP. Bcc recipients go in the envelope only.
 pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
+    build_as(&Identity::default(), from, draft)
+}
+/// Builds the outgoing message from `"Name" <from>`. mail-builder encodes a
+/// name with non-ASCII letters (Arabic included) as an RFC 2047 encoded word.
+pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8>> {
     let field = |k: &str| draft[k].as_str().unwrap_or("").to_owned();
     for k in ["to", "cc", "bcc", "subject"] {
         if field(k).contains(['\r', '\n']) {
@@ -513,14 +540,33 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
         }
     }
     let list = |k: &str| -> Result<Vec<(String, String)>> { recipients(&field(k)) };
+    let name = clean_name(&identity.name);
+    let sender = if name.is_empty() {
+        mail_builder::headers::address::Address::new_address(None::<String>, from.to_owned())
+    } else {
+        mail_builder::headers::address::Address::new_address(Some(name.clone()), from.to_owned())
+    };
     let mut b = mail_builder::MessageBuilder::new()
-        .from(from.to_owned())
+        .from(sender)
         .to(list("to")?)
         .subject(field("subject"));
+    if !identity.reply_to.trim().is_empty() {
+        let reply_to = recipients(&identity.reply_to)?;
+        let [(_, address)] = reply_to.as_slice() else {
+            return Err("Enter one reply-to address.".into());
+        };
+        b = b.reply_to(mail_builder::headers::address::Address::new_address(
+            (!name.is_empty()).then(|| name.clone()),
+            address.clone(),
+        ));
+    }
     if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(&field("originalDate")) {
         b = b.date(stamp.timestamp());
     }
-    if let Some(id) = crate::store::message_ids(&field("originalId")).first()
+    // A queued message keeps one Message-ID across every attempt, so a
+    // receiving server or client can tell a repeat from a new message.
+    let stable = if field("originalId").trim().is_empty() { field("messageId") } else { field("originalId") };
+    if let Some(id) = crate::store::message_ids(&stable).first()
         .filter(|id| !id.contains(['\r', '\n', '<', '>'])) {
         b = b.message_id(id.clone());
     }
@@ -594,6 +640,44 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The sender's name goes out as Outlook sends it, `"Name" <addr>`, with
+    /// non-ASCII names (Arabic included) as RFC 2047 encoded words.
+    #[test]
+    fn sender_name_and_reply_to_are_encoded() {
+        let draft = json!({"to":"friend@example.test","subject":"Hi","body":"Hello","messageId":"<q1@example.test>"});
+        let parse = |raw: &[u8]| {
+            let m = MessageParser::default().parse(raw).unwrap();
+            let from = m.from().and_then(|a| a.first()).map(|a| (a.name().map(str::to_owned), a.address().map(str::to_owned)));
+            let reply = m.reply_to().and_then(|a| a.first()).map(|a| (a.name().map(str::to_owned), a.address().map(str::to_owned)));
+            (from, reply, m.message_id().map(str::to_owned))
+        };
+        let plain = build_as(&Identity { name: "Ann Lee".into(), reply_to: String::new() }, "ann@example.test", &draft).unwrap();
+        let text = String::from_utf8_lossy(&plain);
+        assert!(text.contains("From: \"Ann Lee\" <ann@example.test>\r\n"), "{text}");
+        assert!(!text.contains("Reply-To"), "{text}");
+        let arabic = Identity { name: "حمزة العلي".into(), reply_to: "replies@example.test".into() };
+        let raw = build_as(&arabic, "hamza@example.test", &draft).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let from_line = text.lines().find(|l| l.starts_with("From:")).unwrap();
+        assert!(from_line.is_ascii() && from_line.contains("=?utf-8?"), "{from_line}");
+        let (from, reply, id) = parse(&raw);
+        assert_eq!(from, Some((Some("حمزة العلي".to_owned()), Some("hamza@example.test".to_owned()))));
+        assert_eq!(reply, Some((Some("حمزة العلي".to_owned()), Some("replies@example.test".to_owned()))));
+        // Every attempt of a queued message carries the same Message-ID.
+        assert_eq!(id.as_deref(), Some("q1@example.test"));
+        assert_eq!(parse(&build_as(&arabic, "hamza@example.test", &draft).unwrap()).2, id);
+        // No name: the bare address, as before.
+        let bare = build("me@example.test", &draft).unwrap();
+        assert!(String::from_utf8_lossy(&bare).contains("From: <me@example.test>\r\n"));
+        // A name can't break the header; two reply-to addresses are refused.
+        let sneaky = Identity { name: "Eve\r\nBcc: x@evil.test".into(), reply_to: String::new() };
+        let text = String::from_utf8_lossy(&build_as(&sneaky, "eve@example.test", &draft).unwrap()).into_owned();
+        assert!(!text.contains("\r\nBcc:"), "{text}");
+        let two = Identity { name: String::new(), reply_to: "a@x.test, b@x.test".into() };
+        assert!(build_as(&two, "me@example.test", &draft).is_err());
+        assert_eq!(Identity::of(&json!({"displayName":"  Ann\t Lee ","replyTo":" r@x.test "})),
+            Identity { name: "Ann Lee".into(), reply_to: "r@x.test".into() });
+    }
     fn when() -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339("2026-12-10T08:00:00+00:00").unwrap()
     }

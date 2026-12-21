@@ -206,6 +206,19 @@ mod system {
         );
         call!("inotify_init1", libc::SYS_inotify_init1, 0);
         call!("chdir", libc::SYS_chdir, c"/".as_ptr());
+        // Another process, by its folder in /proc: whether it runs, and
+        // where it works, what it is and what it has open.
+        let at = |what: &str| std::ffi::CString::new(format!("/proc/{}{what}", aim.pid)).unwrap_or_default();
+        let (its, cwd, exe, open) = (at(""), at("/cwd"), at("/exe"), at("/fd/0"));
+        let mut seen: libc::stat = unsafe { std::mem::zeroed() };
+        let looked = unsafe { libc::syscall(libc::SYS_newfstatat, here, its.as_ptr(), &raw mut seen, 0) } >= 0
+            || unsafe { libc::syscall(libc::SYS_faccessat, here, its.as_ptr(), libc::F_OK) } >= 0;
+        tried("a look at another process", looked);
+        for (name, link) in [("where another works", &cwd), ("what another is", &exe), ("what another has open", &open)] {
+            call!(name, libc::SYS_readlinkat, here, link.as_ptr(), room, 256usize);
+        }
+        #[cfg(target_arch = "x86_64")]
+        call!("readlink", libc::SYS_readlink, cwd.as_ptr(), room, 256usize);
         call!("umask", libc::SYS_umask, 0);
         #[cfg(target_arch = "x86_64")]
         {

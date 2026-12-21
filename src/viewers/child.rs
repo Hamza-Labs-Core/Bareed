@@ -672,7 +672,10 @@ fn shut_in() -> bool {
          (sysctl-name \"kern.osversion\") (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.version\"))\n",
     );
     let numbers: Vec<String> = SHARED_CALLS.iter().map(|(_, number)| number.to_string()).collect();
-    rules.push_str(&format!("(deny syscall-unix (syscall-number {}))\n", numbers.join(" ")));
+    // Older Macs' profiles have no rules by number, and one they do not know
+    // would refuse the whole profile, and with it every preview: there the
+    // rules by name above stand alone.
+    rules.push_str(&format!("(if (and (defined? 'syscall-unix) (defined? 'syscall-number)) (deny syscall-unix (syscall-number {})))\n", numbers.join(" ")));
     for folder in font_folders() {
         // A name that would end the rule early is left out.
         if let Some(folder) = folder.to_str().filter(|name| !name.contains(['"', '\\', '\n'])) {
@@ -693,8 +696,21 @@ fn shut_in() -> bool {
         // Files first, by folder, where the system can; where it cannot,
         // no file at all is opened.
         let fenced = !told("unfenced") && fence_files();
+        if !fenced {
+            wall_in();
+        }
         filter_calls(!fenced)
     }
+}
+
+/// Where there is no Landlock, no file is opened (see `filter_calls`), but a
+/// path still leads somewhere: a look at /proc says which processes run.
+/// Where the system lets it, the process is made the only one in a user
+/// namespace of its own, and its empty folder becomes its whole disk, so
+/// that every path leads into it. True if it was.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn wall_in() -> bool {
+    unsafe { libc::unshare(libc::CLONE_NEWUSER) == 0 && libc::chroot(c".".as_ptr()) == 0 && libc::chdir(c"/".as_ptr()) == 0 }
 }
 
 /// Landlock: every way of reaching a file is refused, but reading the
@@ -842,7 +858,6 @@ unsafe fn filter_calls(no_files: bool) -> bool {
         libc::SYS_getdents64,
         libc::SYS_getcwd,
         libc::SYS_faccessat,
-        libc::SYS_readlinkat,
         libc::SYS_fadvise64,
         libc::SYS_ppoll,
         // Memory of its own. mmap and mprotect are below.
@@ -892,7 +907,6 @@ unsafe fn filter_calls(no_files: bool) -> bool {
         libc::SYS_stat,
         libc::SYS_lstat,
         libc::SYS_access,
-        libc::SYS_readlink,
         libc::SYS_getdents,
         libc::SYS_poll,
         libc::SYS_getrlimit,
@@ -1294,7 +1308,9 @@ mod jail {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        LocalFree, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
         GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE,
@@ -1314,7 +1330,7 @@ mod jail {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
+        CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList,
         OpenProcess, OpenProcessToken, ResumeThread,
         TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
@@ -1454,10 +1470,72 @@ mod jail {
 
     impl Drop for Container {
         fn drop(&mut self) {
-            unsafe {
-                DeleteAppContainerProfile(self.name().as_ptr());
-            }
+            let_go(&UNDELETED, std::mem::take(&mut self.0), |name| unsafe { DeleteAppContainerProfile(wide(OsStr::new(name)).as_ptr()) });
         }
+    }
+
+    /// Containers whose deletion Windows refused, perhaps because something
+    /// still held their folder. Tried again whenever another container is
+    /// made or let go of.
+    static UNDELETED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Deletes container `name` with `delete`, and every one in `undeleted`
+    /// that could not be deleted before. One that is not there counts as deleted.
+    pub(crate) fn let_go(undeleted: &std::sync::Mutex<Vec<String>>, name: String, delete: impl Fn(&str) -> i32) {
+        // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND and ERROR_NOT_FOUND.
+        const GONE: [u32; 3] = [0x8007_0002, 0x8007_0003, 0x8007_0490];
+        let mut undeleted = undeleted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !name.is_empty() {
+            undeleted.push(name);
+        }
+        undeleted.retain(|name| {
+            let answer = delete(name);
+            answer < 0 && !GONE.contains(&(answer as u32))
+        });
+    }
+
+    /// When a process began, in seconds, as Windows counts them. None if no
+    /// process has this number, or it has ended; Err if Windows would not
+    /// say, which counts as running.
+    pub(crate) fn started(pid: u32) -> Result<Option<u64>, ()> {
+        const NO_SUCH_PROCESS: i32 = 87;
+        unsafe {
+            let process = OpenProcess(0x1000 | 0x0010_0000, 0, pid);
+            if process.is_null() {
+                let missing = std::io::Error::last_os_error().raw_os_error() == Some(NO_SUCH_PROCESS);
+                return if missing { Ok(None) } else { Err(()) };
+            }
+            let process = OwnedHandle::from_raw_handle(process);
+            // One that has ended stays known while anything still holds it.
+            if WaitForSingleObject(process.as_raw_handle(), 0) == 0 {
+                return Ok(None);
+            }
+            let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            let [began, ended, system, user] = &mut times;
+            if GetProcessTimes(process.as_raw_handle(), began, ended, system, user) == 0 {
+                return Err(());
+            }
+            Ok(Some(((u64::from(began.dwHighDateTime) << 32) | u64::from(began.dwLowDateTime)) / 10_000_000))
+        }
+    }
+
+    /// True for a container no running Bareed has: its name holds the
+    /// number and the start of the Bareed that made it (see `container`),
+    /// so one whose number was given to another process since is known for
+    /// what it is. This Bareed's own, at its start, are an older one's.
+    pub(crate) fn left_over(name: &str, me: u32) -> bool {
+        let Some(prefix) = name.get(..CONTAINER.len()) else { return false };
+        if !prefix.eq_ignore_ascii_case(CONTAINER) {
+            return false;
+        }
+        let mut parts = name[CONTAINER.len()..].split('.');
+        let (Some(pid), Some(start), Some(_alone), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return true;
+        };
+        let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), u64::from_str_radix(start, 16)) else { return true };
+        pid == me || started(pid).is_ok_and(|began| began != Some(start))
     }
 
     /// Makes a container. Windows starts a process in one only once it is
@@ -1473,8 +1551,14 @@ mod jail {
         if !std::mem::replace(&mut *swept, true) {
             sweep();
         }
-        let alone = std::collections::hash_map::RandomState::new().build_hasher().finish();
-        let made = Container(format!("{CONTAINER}{}.{alone:x}", std::process::id()));
+        let_go(&UNDELETED, String::new(), |name| unsafe { DeleteAppContainerProfile(wide(OsStr::new(name)).as_ptr()) });
+        // This Bareed's number and when it began, so that a later one can
+        // tell whether it still runs (see `left_over`), and something of its
+        // own: at most 63 characters, under Windows' 64.
+        let me = std::process::id();
+        let began = started(me).ok().flatten().unwrap_or_default();
+        let alone = std::collections::hash_map::RandomState::new().build_hasher().finish() as u32;
+        let made = Container(format!("{CONTAINER}{me}.{began:x}.{alone:08x}"));
         let name = made.name();
         unsafe {
             let mut sid: PSID = null_mut();
@@ -1495,25 +1579,9 @@ mod jail {
     fn sweep() {
         let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
         for name in leftovers::named(&Path::new(&local).join("Packages"), CONTAINER) {
-            let owner = name.get(CONTAINER.len()..).and_then(|rest| rest.split('.').next()).and_then(|pid| pid.parse().ok());
-            // This one has made none yet: one with its number is an older one's.
-            if owner.is_some_and(|pid| pid == std::process::id() || !runs(pid)) {
+            if left_over(&name, std::process::id()) {
                 drop(Container(name));
             }
-        }
-    }
-
-    /// True unless the system says that no process has this number.
-    fn runs(pid: u32) -> bool {
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        const NO_SUCH_PROCESS: i32 = 87;
-        unsafe {
-            let process = OpenProcess(SYNCHRONIZE, 0, pid);
-            if process.is_null() {
-                return std::io::Error::last_os_error().raw_os_error() != Some(NO_SUCH_PROCESS);
-            }
-            // One that has ended stays known while anything still holds it.
-            WaitForSingleObject(OwnedHandle::from_raw_handle(process).as_raw_handle(), 0) != 0
         }
     }
 
@@ -1844,7 +1912,13 @@ mod jail {
 }
 
 #[cfg(all(test, windows))]
-pub use jail::{container_folder, container_of};
+pub(crate) use jail::{container_folder, container_of, left_over, let_go};
+
+/// When process `pid` began, as a container's name holds it.
+#[cfg(all(test, windows))]
+pub fn began(pid: u32) -> Option<u64> {
+    jail::started(pid).ok().flatten()
+}
 
 /// How much memory this computer has, where it says.
 pub fn physical_memory() -> Option<u64> {
