@@ -7037,6 +7037,16 @@ impl Store {
     pub fn inbox_unread_counts(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
         self.inbox_unread_counts_cancellable(account, folder, &|| false)
     }
+    /// A folder's `(total, unread)` from the counts the store keeps, without
+    /// reading its messages.
+    pub fn folder_totals(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
+        let mut out = (0, 0);
+        for tab in [crate::focused::FOCUSED, crate::focused::OTHER] {
+            let (t, u) = counts(self.db.get(key(&["tabstat", account, folder, tab]))?);
+            out = (out.0 + t, out.1 + u);
+        }
+        Ok(out)
+    }
     /// Exact `(total, unread)` counts from `tabstat` for `(account, folder, tab)`.
     #[cfg(test)]
     pub fn tab_counts(&self, account: &str, folder: &str, tab: &str) -> Result<(u64, u64)> {

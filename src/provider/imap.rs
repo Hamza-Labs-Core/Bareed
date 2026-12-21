@@ -2461,7 +2461,17 @@ fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, St
 /// folders under it go first. Gmail labels nest by name in the same way.
 pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<()> {
     let id = val(data, "/id");
-    let parent = val(data, "/parent");
+    let mut parent = val(data, "/parent");
+    let mut op = op;
+    // Deleted, not for good: into Trash, with everything under it, as
+    // Outlook does.
+    if op == "folder-delete" && data["permanent"] != true {
+        parent = val(data, "/trash");
+        if parent.is_empty() {
+            return Err(crate::i18n::tr("This mailbox has no Deleted Items folder.").into());
+        }
+        op = "folder-move";
+    }
     match op {
         "folder" => {
             if parent.is_empty() {
@@ -2504,10 +2514,24 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
             if op == "folder-move" {
                 return c.rename(&id, &target);
             }
-            c.create(&target)?;
-            // An empty folder has nothing to copy.
-            if c.select(&id, true)?.exists != Some(0) {
-                c.copy_all(&target)?;
+            // The whole tree: the folder and every folder under it, parents
+            // first, each with its mail.
+            let mut tree = vec![(id.clone(), target)];
+            if !delim.is_empty() {
+                let mut under: Vec<String> =
+                    c.list()?.into_iter().map(|f| f.2).filter(|n| n.starts_with(&format!("{id}{delim}"))).collect();
+                under.sort_by_key(|n| n.len());
+                for n in under {
+                    let rest = n[id.len()..].to_owned();
+                    tree.push((n, format!("{}{rest}", tree[0].1)));
+                }
+            }
+            for (from, to) in tree {
+                c.create(&to)?;
+                // An empty folder has nothing to copy.
+                if c.select(&from, true)?.exists != Some(0) {
+                    c.copy_all(&to)?;
+                }
             }
             Ok(())
         }

@@ -818,6 +818,10 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         let mut req = json!({"op":op,"id":id,"name":b["name"],"parent":b["parent"]});
         if b["permanent"] == true {
             req["permanent"] = json!(true);
+        } else if op == "folder-delete" {
+            // Deleted into Deleted Items: the provider needs to know which.
+            req["trash"] = json!(config["folders"].as_array().into_iter().flatten()
+                .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default());
         }
         call(s, &config, req)?["folders"].clone()
     };
@@ -4262,24 +4266,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .find(|f| f["id"] == folder.as_str())
                 .map(|f| crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role")))
                 .unwrap_or_else(|| crate::i18n::format_folder_name(&folder, &folder, ""));
-            let (mut total, mut unread, mut size) = (0u64, 0u64, 0u64);
-            for id in s.folder_message_ids(account, &folder)? {
-                let Some(m) = s.record_if_present(account, "Mail", &id)? else { continue };
-                total += 1;
-                if m["isRead"] == false {
-                    unread += 1;
-                }
-                size += m["size"].as_u64().unwrap_or(0);
-            }
-            let mut note = crate::i18n::tr_fmt(
+            // The counts the store keeps: no message is opened.
+            let (total, unread) = s.folder_totals(account, &folder)?;
+            let note = crate::i18n::tr_fmt(
                 "{}: {} items, {} unread.",
                 &[&crate::bidi::safe_identity(&name), &total, &unread],
             );
-            if size > 0 {
-                note.push(' ');
-                note.push_str(&crate::i18n::tr1("Size: {} KB.", &size.div_ceil(1024)));
-            }
-            return Ok(json!({"ok":true,"note":note,"total":total,"unread":unread,"size":size}));
+            return Ok(json!({"ok":true,"note":note,"total":total,"unread":unread}));
         }
         "recover-deleted" => {
             let config = s.config(account)?;

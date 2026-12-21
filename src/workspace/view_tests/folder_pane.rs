@@ -145,13 +145,14 @@ fn commands_open_outlooks_dialogs_and_queue_the_provider_jobs() {
     v.w.fields[0].value = "Year".into();
     let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
     assert_eq!(job, json!({"op":"folder-rename","body":{"id":"Projects/2026","name":"Year"}}));
-    // Delete folder confirms first; IMAP deletes for good.
+    // Delete folder confirms first; IMAP moves it into Trash, as Outlook
+    // moves it into Deleted Items.
     run(&mut v, "Clients", DELETE).unwrap();
     assert_eq!(v.ui.get_form(), DELETE_FORM);
     let status = crate::bidi::strip_bidi_controls(&v.ui.get_status());
-    assert!(status.contains("permanently delete \"Clients\""), "{status}");
+    assert!(status.contains("delete \"Clients\" and move all its contents into the Deleted Items"), "{status}");
     let job = v.w.submit("Delete", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"folder-delete","body":{"id":"Clients","permanent":true}}));
+    assert_eq!(job, json!({"op":"folder-delete","body":{"id":"Clients","permanent":false}}));
     // Move: never into itself or its own subfolders.
     run(&mut v, "Projects", MOVE).unwrap();
     assert_eq!(v.ui.get_form(), MOVE_FORM);
@@ -199,6 +200,50 @@ fn microsoft_deletes_into_deleted_items_and_recovers() {
     assert_eq!(v.w.submit("Delete", &v.ui).unwrap().unwrap()["body"]["permanent"], true);
     run(&mut v, "Trash", RECOVER).unwrap();
     assert_eq!(v.w.submit("Restore", &v.ui).unwrap().unwrap(), json!({"op":"recover-deleted"}));
+}
+
+#[test]
+fn microsofts_own_folders_stay_in_place_with_the_reason() {
+    let _l = english();
+    let mut v = pane();
+    v.w.accounts[0].provider = "outlook".into();
+    for id in ["Conversation History", "Sync Issues", "Sync Issues / Conflicts", "Scheduled", "RSS Feeds"] {
+        v.w.accounts[0].folders.push((id.into(), id.into(), String::new(), false));
+    }
+    for id in ["Conversation History", "Sync Issues", "Sync Issues / Conflicts", "Scheduled", "RSS Feeds"] {
+        let m = menu(&mut v, id);
+        for cmd in [RENAME, DELETE, MOVE] {
+            assert!(!find(&m, cmd).enabled, "{id} {cmd}");
+            assert_eq!(find(&m, cmd).tip, "Outlook keeps this special folder in place.");
+        }
+    }
+    // A folder of the user's that only starts the same way is theirs.
+    assert!(find(&menu(&mut v, "Projects"), DELETE).enabled);
+}
+
+#[test]
+fn imap_deletes_into_trash_and_gmail_says_mail_stays_in_all_mail() {
+    let _l = english();
+    let mut v = pane();
+    v.w.accounts[0].provider = "imap".into();
+    run(&mut v, "Projects", DELETE).unwrap();
+    assert_eq!(
+        crate::bidi::strip_bidi_controls(&v.ui.get_status()),
+        "Are you sure you want to delete \"Projects\" and move all its contents into the Deleted Items folder?"
+    );
+    assert_eq!(v.w.submit("Delete", &v.ui).unwrap().unwrap()["body"]["permanent"], false);
+    // A folder already in Trash goes for good, and says so.
+    v.w.accounts[0].folders.push(("Trash/Old".into(), "Trash/Old".into(), String::new(), false));
+    run(&mut v, "Trash/Old", DELETE).unwrap();
+    assert!(crate::bidi::strip_bidi_controls(&v.ui.get_status()).contains("permanently delete"));
+    assert_eq!(v.w.submit("Delete", &v.ui).unwrap().unwrap()["body"]["permanent"], true);
+    // Gmail labels go, their mail stays: say so, not "cannot be undone".
+    v.w.accounts[0].gmail = true;
+    run(&mut v, "Projects", DELETE).unwrap();
+    assert_eq!(
+        crate::bidi::strip_bidi_controls(&v.ui.get_status()),
+        "Delete \"Projects\"? Its messages are not deleted: they stay in All Mail."
+    );
 }
 
 #[test]
@@ -274,14 +319,37 @@ fn drops_move_folders_and_messages() {
     assert!(v.w.drop_folder(&child, &projects, &v.ui).unwrap().job.is_none());
     // Messages: moved as Move moves them (undoable), or copied with Ctrl.
     let archive = at(&v, "Archive");
+    v.w.begin_row_drag(0, &v.ui);
     let job = v.w.drop_rows(0, &archive, false, &v.ui).unwrap().unwrap();
     assert_eq!(job["op"], "mail");
+    assert_eq!(job["id"], "a");
     assert_eq!(job["body"]["type"], "move");
     assert_eq!(job["body"]["value"], "Archive");
+    v.w.begin_row_drag(0, &v.ui);
     let job = v.w.drop_rows(0, &archive, true, &v.ui).unwrap().unwrap();
     assert_eq!(job, json!({"op":"copy-message","id":"a","body":{"value":"Archive"}}));
-    // Onto its own folder: nothing.
+    // Onto its own folder: nothing; and a drop with nothing picked up does nothing.
+    v.w.begin_row_drag(0, &v.ui);
     assert!(v.w.drop_rows(0, &inbox, false, &v.ui).unwrap().is_none());
+    assert!(v.w.drop_rows(0, &archive, false, &v.ui).unwrap().is_none());
+}
+
+#[test]
+fn a_drag_moves_the_message_picked_up_even_when_new_mail_arrives_meanwhile() {
+    let _l = english();
+    let mut v = pane();
+    assert_eq!(v.rows(), ["a"]);
+    v.w.begin_row_drag(0, &v.ui);
+    // New mail lands at the top of the list while the row is held.
+    v.store.ingest("a", "new", message("Urgent", "Zed", "2026-12-10T09:00:00Z", "<new@x>", ""), &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.rows(), ["new", "a"]);
+    let shown_before = v.w.selected_id.clone();
+    let job = v.w.drop_rows(0, &at(&v, "Archive"), false, &v.ui).unwrap().unwrap();
+    assert_eq!(job["id"], "a", "the message picked up, not the one now in its place");
+    // The drop opens nothing.
+    assert_eq!(v.w.selected_id, shown_before);
 }
 
 fn shown(v: &View) {
@@ -352,6 +420,10 @@ fn right_click_menu_key_and_shift_f10_open_the_folder_menu() {
         press_keys(&v, &[Key::Delete.into()]);
         press_keys(&v, &[Key::DownArrow.into(), Key::F2.into()]);
         let next = at(&v, "Projects/2026");
+        // A screen reader hears the folder the keys moved to.
+        let fkeys = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::fkeys").next().unwrap();
+        let name = v.ui.get_folders().iter().find(|f| f.id == "Projects/2026").unwrap().name;
+        assert_eq!(fkeys.accessible_label().unwrap(), name);
         assert_eq!(*keys.borrow(), [format!("{projects} F2"), format!("{projects} Delete"), format!("{next} F2")]);
         // A left click opens the folder and gives the keys back to the message
         // list, so Delete there never asks to delete the folder.
@@ -444,11 +516,46 @@ fn sample_mailbox_folder_jobs_rename_move_copy_delete_and_mark_read() {
     }
     let props = run("folder-properties", json!({"folder":"Inbox"})).unwrap();
     assert_eq!((props["total"].as_u64(), props["unread"].as_u64()), (Some(3), Some(3)));
-    assert_eq!(crate::bidi::strip_bidi_controls(props["note"].as_str().unwrap()), "Inbox: 3 items, 3 unread. Size: 6 KB.");
+    assert_eq!(crate::bidi::strip_bidi_controls(props["note"].as_str().unwrap()), "Inbox: 3 items, 3 unread.");
     let read = run("mark-folder-read", json!({"folders":["Inbox"]})).unwrap();
     assert_eq!(read["note"], "Marked 3 messages as read.");
     let props = run("folder-properties", json!({"folder":"Inbox"})).unwrap();
     assert_eq!(props["unread"], 0);
+}
+
+#[test]
+fn two_thousand_folders_open_their_menus_and_dialogs_quickly() {
+    let _l = english();
+    let mut v = pane();
+    // 1,800 subfolders of one folder, and a chain 200 deep.
+    let mut ids: Vec<String> = (0..1800).map(|i| format!("Projects/{i:04}")).collect();
+    let mut deep = "Clients".to_owned();
+    for i in 0..200 {
+        deep = format!("{deep}/{i}");
+        ids.push(deep.clone());
+    }
+    for id in &ids {
+        v.w.accounts[0].folders.push((id.clone(), id.clone(), String::new(), false));
+    }
+    v.w.folder_sort.insert(v.w.current().id.clone(), vec!["Projects".into(), String::new()]);
+    let started = std::time::Instant::now();
+    v.w.refresh(&v.ui).unwrap();
+    let projects = menu(&mut v, "Projects");
+    assert!(find(&projects, SORT).enabled);
+    let leaf = menu(&mut v, &deep);
+    assert!(!find(&leaf, SORT).enabled);
+    run(&mut v, "Clients", MOVE).unwrap();
+    let choices = v.w.fields[0].choice_keys.row_count();
+    assert!(choices > 1800 && choices < ids.len(), "{choices}");
+    v.w.close_form(&v.ui);
+    let err = v.w.drop_folder(&at(&v, "Clients"), &at(&v, &deep), &v.ui).unwrap_err();
+    assert!(err.to_string().contains("inside itself"));
+    assert_eq!(v.w.folder_descendants("Clients").len(), 200);
+    assert_eq!(v.w.folder_parent(&deep).unwrap(), deep.rsplit_once('/').unwrap().0);
+    // Each of these once walked every folder for every folder: minutes at
+    // this size. Now the tree is built once for the whole list.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
 }
 
 #[test]

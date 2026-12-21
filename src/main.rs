@@ -3218,6 +3218,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_begin_row_drag({
+        let weak = ui.as_weak();
+        move |row| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.begin_row_drag(row.max(0) as usize, &ui));
+            }
+        }
+    });
     ui.on_drop_rows({
         let weak = ui.as_weak();
         let send = send.clone();

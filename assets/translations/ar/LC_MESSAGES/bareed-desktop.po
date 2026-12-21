@@ -6606,3 +6606,9 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "This mailbox has no Deleted Items folder."
+msgstr "لا يحتوي صندوق البريد هذا على مجلد العناصر المحذوفة."
+
+msgid "Delete \"{}\"? Its messages are not deleted: they stay in All Mail."
+msgstr "هل تريد حذف \"{}\"؟ لن تُحذف رسائله: ستبقى في كل البريد."

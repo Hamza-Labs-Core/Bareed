@@ -1307,6 +1307,17 @@ export component Desktop inherits Window {
         return "folder:" + (at - 1 - (root.favorites-open ? root.favorites.length : 0));
     }
     property <int> folder-rows: 1 + (root.favorites-open ? root.favorites.length : 0) + root.folders.length;
+    // What a screen reader says for the row the pane's keys are on: its
+    // name and unread count, as the row itself reads.
+    pure function folder-at-label(at: int) -> string {
+        if (at <= 0) { return root.account-name; }
+        if (root.favorites-open && at <= root.favorites.length) {
+            return root.favorites[at - 1].unread > 0 ? @tr("{}, {} unread", root.favorites[at - 1].name, root.favorites[at - 1].unread) : root.favorites[at - 1].name;
+        }
+        let i = at - 1 - (root.favorites-open ? root.favorites.length : 0);
+        if (i >= root.folders.length) { return ""; }
+        return root.folders[i].unread > 0 ? @tr("{}, {} unread", root.folders[i].name, root.folders[i].unread) : root.folders[i].name;
+    }
     function show-folder-menu(target: string, x: length, y: length) {
         if (root.form != "" || root.help-open || root.cat-manage-open) { return; }
         Tips.dismiss();
@@ -1350,6 +1361,9 @@ export component Desktop inherits Window {
     // message row ("row"), dropped on the row under the pointer.
     callback drop-folder(string, string);
     callback drop-rows(int, string, bool);
+    // A row picked up: its messages are kept, so mail arriving meanwhile
+    // never takes its place.
+    callback begin-row-drag(int);
     in-out property <string> drag-kind;
     in-out property <string> drag-from;
     in-out property <int> drag-row;
@@ -2861,6 +2875,11 @@ export component Desktop inherits Window {
                     // renames and Delete deletes, as in Outlook.
                     fkeys := FocusScope { vertical-stretch: 1;
                         enabled: !Modal.open;
+                        // Announces the folder the arrow keys are on.
+                        accessible-role: list-item;
+                        accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
+                        accessible-item-selectable: true;
+                        accessible-item-selected: self.has-focus;
                         property <int> tick: root.folder-focus-tick;
                         changed tick => { self.focus(); }
                         changed has-focus => {
@@ -3202,7 +3221,7 @@ export component Desktop inherits Window {
                                     moved => {
                                         if (root.mode == "Mail" && self.pressed && root.drag-kind == ""
                                             && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
-                                            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i;
+                                            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i; root.begin-row-drag(mailrow.i);
                                         }
                                         if (root.drag-kind == "row") { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     }

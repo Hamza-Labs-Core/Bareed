@@ -47,6 +47,46 @@ pub struct FolderOutcome {
     pub save: Option<String>,
 }
 
+/// Each folder's parent and subfolders, by ID.
+#[derive(Default, Debug)]
+pub(crate) struct FolderTree {
+    pub parent: std::collections::HashMap<String, String>,
+    pub children: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl FolderTree {
+    /// A folder's parent is the folder whose name is its own up to the last
+    /// separator; views have no subfolders.
+    fn build(provider: &str, folders: &[(String, String, String, bool)]) -> Self {
+        let seps: &[&str] = match provider {
+            "outlook" | "sample" | "graph" => &[" / "],
+            "proton-native" => &["/"],
+            _ => &["/", "."],
+        };
+        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for f in folders.iter().filter(|f| !f.3) {
+            by_name.entry(f.1.as_str()).or_insert(f.0.as_str());
+        }
+        let mut tree = Self::default();
+        for f in folders {
+            let parent = seps
+                .iter()
+                .filter_map(|sep| {
+                    let (up, leaf) = f.1.rsplit_once(sep)?;
+                    let id = by_name.get(up).filter(|id| **id != f.0 && !leaf.is_empty())?;
+                    Some((up.len(), *id))
+                })
+                .max_by_key(|(len, _)| *len)
+                .map(|(_, id)| id.to_owned());
+            if let Some(parent) = parent {
+                tree.children.entry(parent.clone()).or_default().push(f.0.clone());
+                tree.parent.insert(f.0.clone(), parent);
+            }
+        }
+        tree
+    }
+}
+
 /// One folder of the pane, as the menus see it.
 #[derive(Clone, Debug)]
 pub(crate) struct PaneFolder {
@@ -62,7 +102,18 @@ pub(crate) struct PaneFolder {
 /// deleted or moved.
 fn special(f: &PaneFolder, provider: &str) -> bool {
     matches!(f.role.as_str(), "inbox" | "sent" | "drafts" | "trash" | "junk" | "spam" | "archive" | "outbox" | "all" | "starred")
-        || (provider == "outlook" && f.role.is_empty() && f.name.eq_ignore_ascii_case("Outbox"))
+        || (provider == "outlook" && f.role.is_empty() && microsoft_builtin(&f.name))
+}
+
+/// The folders Microsoft makes and keeps itself, which Outlook never
+/// lets the user rename, move or delete.
+fn microsoft_builtin(name: &str) -> bool {
+    const KEPT: [&str; 7] =
+        ["Outbox", "Conversation History", "Sync Issues", "Scheduled", "RSS Feeds", "RSS Subscriptions", "Clutter"];
+    KEPT.iter().any(|k| {
+        name.eq_ignore_ascii_case(k)
+            || name.get(..k.len()).is_some_and(|head| head.eq_ignore_ascii_case(k)) && name[k.len()..].starts_with(" / ")
+    })
 }
 
 fn tr(s: &str) -> SharedString {
@@ -92,29 +143,33 @@ impl Workspace {
             .collect()
     }
 
+    /// The account's folders as a tree, built once for each folder list
+    /// and kept until the list changes, so menus, dialogs, drops and
+    /// sorting never walk the whole list for each folder.
+    pub(crate) fn folder_tree(&self) -> std::rc::Rc<FolderTree> {
+        use std::hash::{Hash, Hasher};
+        let acc = self.current();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // Cheap to check on every lookup: the list changes only by being
+        // read again, grown, or renamed in `folders_changed`, which forgets
+        // the tree.
+        (&acc.id, &acc.provider, acc.folders.len(), acc.folders.as_ptr() as usize).hash(&mut h);
+        let stamp = h.finish();
+        if let Some((at, tree)) = &*self.folder_tree.borrow() {
+            if *at == stamp {
+                return tree.clone();
+            }
+        }
+        let tree = std::rc::Rc::new(FolderTree::build(&acc.provider, &acc.folders));
+        *self.folder_tree.borrow_mut() = Some((stamp, tree.clone()));
+        tree
+    }
+
     /// The folder a subfolder sits in: its name is the parent's and then
     /// the server's separator (Outlook " / ", IMAP's hierarchy delimiter,
     /// Proton's "/") and its own name.
     pub(crate) fn folder_parent(&self, id: &str) -> Option<String> {
-        let acc = self.current();
-        let me = acc.folders.iter().find(|f| f.0 == id)?;
-        let seps: &[&str] = match acc.provider.as_str() {
-            "outlook" | "sample" | "graph" => &[" / "],
-            "proton-native" => &["/"],
-            _ => &["/", "."],
-        };
-        acc.folders
-            .iter()
-            .filter(|g| g.0 != me.0 && !g.3)
-            .filter(|g| {
-                seps.iter().any(|sep| {
-                    me.1.strip_prefix(g.1.as_str())
-                        .and_then(|rest| rest.strip_prefix(sep))
-                        .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains(sep))
-                })
-            })
-            .max_by_key(|g| g.1.len())
-            .map(|g| g.0.clone())
+        self.folder_tree().parent.get(id).cloned()
     }
 
     /// The folder's own name, without the folders it is in.
@@ -132,17 +187,21 @@ impl Workspace {
 
     /// Every folder under `id`, at any depth.
     pub(crate) fn folder_descendants(&self, id: &str) -> Vec<String> {
+        let tree = self.folder_tree();
         let mut out = vec![];
         let mut queue = vec![id.to_owned()];
         while let Some(p) = queue.pop() {
-            for f in &self.current().folders {
-                if !out.contains(&f.0) && self.folder_parent(&f.0).as_deref() == Some(p.as_str()) {
-                    out.push(f.0.clone());
-                    queue.push(f.0.clone());
-                }
+            for child in tree.children.get(&p).into_iter().flatten() {
+                out.push(child.clone());
+                queue.push(child.clone());
             }
         }
         out
+    }
+
+    /// Whether `id` has any subfolder.
+    pub(crate) fn has_subfolders(&self, id: &str) -> bool {
+        self.folder_tree().children.get(id).is_some_and(|c| !c.is_empty())
     }
 
     /// Whether `id` sits in Deleted Items (Outlook deletes a folder there
@@ -161,7 +220,18 @@ impl Workspace {
     /// Whether deleting moves the folder into Deleted Items, as Outlook
     /// does with Microsoft accounts; elsewhere it goes for good.
     pub(crate) fn delete_moves_to_trash(&self, id: &str) -> bool {
-        self.current().provider == "outlook" && !self.in_trash(id)
+        let acc = self.current();
+        // Outlook moves a deleted folder into Deleted Items; so does Bareed
+        // on a plain IMAP server with a Trash folder.
+        let imap_trash = acc.provider == "imap" && !acc.gmail && !acc.bridge && acc.folders.iter().any(|f| f.2 == "trash");
+        (acc.provider == "outlook" || imap_trash) && !self.in_trash(id)
+    }
+
+    /// Whether deleting this account's folder leaves its mail in All Mail:
+    /// Gmail labels and Proton folders and labels.
+    fn delete_keeps_all_mail(&self) -> bool {
+        let acc = self.current();
+        acc.gmail || acc.bridge || matches!(acc.provider.as_str(), "proton" | "proton-native")
     }
 
     /// Applies the account's Sort A to Z choices to the pane's order: the
@@ -169,21 +239,23 @@ impl Workspace {
     /// the account) take each other's places in alphabetical order.
     pub(crate) fn sort_sidebar(&self, folders: &mut [(String, String, String)]) {
         let Some(sorted) = self.folder_sort.get(&self.current().id) else { return };
+        let tree = self.folder_tree();
+        let own: std::collections::HashSet<&str> = self.current().folders.iter().map(|a| a.0.as_str()).collect();
         for parent in sorted {
             let slots: Vec<usize> = folders
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| {
-                    let up = self.folder_parent(&f.0).unwrap_or_default();
+                    let up = tree.parent.get(&f.0).cloned().unwrap_or_default();
                     up == *parent
                         && !f.0.starts_with('@')
                         && (!parent.is_empty() || f.2.is_empty())
-                        && self.current().folders.iter().any(|a| a.0 == f.0)
+                        && own.contains(f.0.as_str())
                 })
                 .map(|(i, _)| i)
                 .collect();
             let mut picked: Vec<_> = slots.iter().map(|&i| folders[i].clone()).collect();
-            picked.sort_by_key(|f| self.folder_leaf(&f.0).to_lowercase());
+            picked.sort_by_cached_key(|f| self.folder_leaf(&f.0).to_lowercase());
             for (slot, f) in slots.into_iter().zip(picked) {
                 folders[slot] = f;
             }
@@ -275,7 +347,7 @@ impl Workspace {
             None
         };
         let mark = if view { view_reason() } else { None };
-        let has_children = !self.folder_descendants(id).is_empty();
+        let has_children = self.has_subfolders(id);
         let sort_reason = if has_children { None } else { Some(crate::i18n::tr("This folder has no subfolders.").to_owned()) };
 
         let mut items = vec![
@@ -381,6 +453,8 @@ impl Workspace {
                 ui.set_status(
                     if trash {
                         crate::i18n::tr1("Are you sure you want to delete \"{}\" and move all its contents into the Deleted Items folder?", &name)
+                    } else if self.delete_keeps_all_mail() {
+                        crate::i18n::tr1("Delete \"{}\"? Its messages are not deleted: they stay in All Mail.", &name)
                     } else {
                         crate::i18n::tr1("Are you sure you want to permanently delete \"{}\" and all its contents? This cannot be undone.", &name)
                     }
@@ -446,7 +520,7 @@ impl Workspace {
     /// The folders a folder can go into: the top of the mailbox first,
     /// then every mail folder but itself, the folders under it and labels.
     fn folder_destinations(&self, id: &str, moving: bool) -> Vec<(String, String)> {
-        let below = self.folder_descendants(id);
+        let below: std::collections::HashSet<String> = self.folder_descendants(id).into_iter().collect();
         let parent = self.folder_parent(id).unwrap_or_default();
         let mut pairs = vec![];
         if !moving || !parent.is_empty() {
@@ -543,6 +617,7 @@ impl Workspace {
             list.iter_mut().for_each(renamed);
         }
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
+        *self.folder_tree.borrow_mut() = None;
         // Until the accounts are read again, so no refresh drops the new names.
         for f in &mut acc.folders {
             if v["renamed"][f.0.as_str()].is_string() {
@@ -609,15 +684,26 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Messages of list row `row` dropped onto a folder of the pane: moved
-    /// there, as the Move command moves them (and undone in the same way),
-    /// or copied with Ctrl.
-    pub fn drop_rows(&mut self, row: usize, onto: &str, copy: bool, ui: &Desktop) -> Result<Option<Value>> {
-        if self.section != "Mail" || row >= self.entries.len() {
+    /// A list row picked up to drag: what it stands for now is kept, so the
+    /// drop moves these messages even if new mail shifts the list.
+    pub fn begin_row_drag(&mut self, row: usize, _ui: &Desktop) {
+        self.row_drag = self.entries.get(row).filter(|_| self.section == "Mail").and_then(|e| {
+            let target = list_target(&self.section, &self.entries, &e.id, e.child, &self.selected_id, &self.selected)?;
+            let source = if e.folder.is_empty() { self.folder.clone() } else { e.folder.clone() };
+            Some((target, e.id.clone(), source))
+        });
+    }
+
+    /// The messages picked up by [`Self::begin_row_drag`] dropped onto a
+    /// folder of the pane: moved there, as the Move command moves them (and
+    /// undone in the same way), or copied with Ctrl. The row is not opened.
+    pub fn drop_rows(&mut self, _row: usize, onto: &str, copy: bool, _ui: &Desktop) -> Result<Option<Value>> {
+        let Some((target, id, source)) = self.row_drag.take() else { return Ok(None) };
+        if self.section != "Mail" {
             return Ok(None);
         }
         let Some(dest) = self.folder_target(onto).filter(|f| !f.is_empty()) else { return Ok(None) };
-        if dest == self.folder {
+        if dest == source {
             return Ok(None);
         }
         let action = if copy { "Copy to" } else { "Move" };
@@ -629,15 +715,9 @@ impl Workspace {
             }
             .into());
         }
-        self.open_row(row, ui)?;
         if copy {
-            let id = self.selected_id.clone();
-            if id.is_empty() || self.selected["pendingPurge"].is_string() {
-                return Err(crate::i18n::tr("Select an available message first.").into());
-            }
             return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":dest}})));
         }
-        let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-        Ok(Some(target.job(&self.folder, move_action(self.current(), &dest))))
+        Ok(Some(target.job(&source, move_action(self.current(), &dest))))
     }
 }

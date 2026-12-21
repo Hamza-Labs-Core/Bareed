@@ -831,6 +831,11 @@ pub struct Workspace {
     folder_menu: Option<String>,
     /// The folder a folder dialog acts on.
     folder_action: String,
+    /// The messages of a list row being dragged, the message a Ctrl drop
+    /// copies, and the folder they were in.
+    row_drag: Option<(ListTarget, String, String)>,
+    /// The folder tree of the account shown, and what it was built from.
+    folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -997,6 +1002,8 @@ impl Workspace {
             folder_sort: Default::default(),
             folder_menu: None,
             folder_action: String::new(),
+            row_drag: None,
+            folder_tree: Default::default(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
