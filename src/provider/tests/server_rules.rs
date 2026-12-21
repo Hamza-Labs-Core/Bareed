@@ -2094,3 +2094,469 @@ fn gmail_app_password_accounts_report_unsupported() {
     .unwrap();
     assert_eq!(reply, json!({"unsupported":true,"reason":"gmail-app-password"}));
 }
+
+#[test]
+fn sweep_server_rules_map_and_link_for_graph_gmail_proton_and_managesieve() {
+    use crate::server_rules::{linked, to_local};
+    use crate::store::Account;
+    use crate::workspace::sweep::build_server_sweep_change;
+
+    // 1. Microsoft Graph (Outlook): "Move all ... and any future messages" -> messageRules POST.
+    let created_graph = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cg = created_graph.clone();
+    let (graph_url, graph_log) = http(move |req| {
+        if req.path == "/token" {
+            return review_token();
+        }
+        let mut list = cg.lock().unwrap();
+        if req.method == "POST" && req.path.ends_with("/messageRules") {
+            let mut body: Value = serde_json::from_str(&req.body).unwrap();
+            body["id"] = json!(format!("gr-{}", list.len() + 1));
+            list.push(body.clone());
+            return (201, body.to_string());
+        }
+        (200, json!({"value": *list}).to_string())
+    });
+    let outlook_acct = Account {
+        id: "ms".into(),
+        email: "me@outlook.com".into(),
+        provider: "outlook".into(),
+        folders: vec![
+            ("inbox-id".into(), "Inbox".into(), "inbox".into(), false),
+            ("trash-id".into(), "Deleted Items".into(), "trash".into(), false),
+            ("arch-id".into(), "Archive".into(), "archive".into(), false),
+        ],
+        ..Default::default()
+    };
+    let (ch_trash, act1) = build_server_sweep_change(
+        &outlook_acct,
+        "news@shop.test",
+        "trash-id",
+        "Deleted Items",
+        "trash",
+        None,
+    )
+    .unwrap();
+    assert!(!act1);
+    let res = request(outlook(&graph_url, &graph_url), ch_trash).unwrap();
+    assert_eq!(res["created"], true);
+    assert_eq!(res["rules"][0]["displayName"], "Sweep: news@shop.test");
+    assert_eq!(res["rules"][0]["actions"]["delete"], true);
+    assert!(graph_log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.method == "POST" && r.path.ends_with("/messageRules")));
+    // Verify Graph Sweep rule round-trips cleanly through to_local & linked.
+    let g_folders = vec![
+        to_local::Folder { id: "inbox-id".into(), name: "Inbox".into(), role: "inbox".into() },
+        to_local::Folder { id: "trash-id".into(), name: "Deleted Items".into(), role: "trash".into() },
+        to_local::Folder { id: "arch-id".into(), name: "Archive".into(), role: "archive".into() },
+    ];
+    let g_cx = to_local::Context { account: "ms", imap: false, folders: &g_folders, labels: &Value::Null };
+    let copies = to_local::map(&res["rules"][0], "Sweep: news@shop.test", &g_cx);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].fit, to_local::Fit::Full);
+    assert!(linked::linked(&copies[0].rule));
+    assert!(linked::flags("ms", &[copies[0].rule.clone()], &linked::listed(res["rules"].as_array().unwrap())).is_empty());
+
+    // Archive destination uses moveToFolder on Graph.
+    let (ch_arch, _) = build_server_sweep_change(
+        &outlook_acct,
+        "digest@shop.test",
+        "arch-id",
+        "Archive",
+        "archive",
+        Some(&res),
+    )
+    .unwrap();
+    let res2 = request(outlook(&graph_url, &graph_url), ch_arch).unwrap();
+    assert_eq!(res2["rules"][1]["actions"]["moveToFolder"], "arch-id");
+    assert_eq!(res2["rules"][1]["sequence"], 2);
+
+    // 2. Gmail: uses existing GMAIL_FILTERS_SCOPE, never adds any new OAuth scope.
+    let gmail_filters = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let gf = gmail_filters.clone();
+    let (gmail_url, gmail_log) = http(move |req| {
+        let (method, path, _, body) = parts(req);
+        let Some(rest) = path.strip_prefix(GMAIL_API) else {
+            return (404, "{}".into());
+        };
+        let mut list = gf.lock().unwrap();
+        match (method.as_str(), rest) {
+            ("GET", "/labels") => (
+                200,
+                json!({"labels":[{"id":"Label_7","name":"Newsletters"}]}).to_string(),
+            ),
+            ("GET", "/settings/filters") => (200, json!({"filter": *list}).to_string()),
+            ("POST", "/settings/filters") => {
+                let mut f = body;
+                f["id"] = json!(format!("gf-{}", list.len() + 1));
+                list.push(f.clone());
+                (200, f.to_string())
+            }
+            _ => (400, "{}".into()),
+        }
+    });
+    let gmail_acct = Account {
+        id: "gm".into(),
+        email: "me@gmail.com".into(),
+        provider: "imap".into(),
+        google: true,
+        gmail: true,
+        folders: vec![
+            ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+            ("[Gmail]/Trash".into(), "Trash".into(), "trash".into(), false),
+            ("[Gmail]/All Mail".into(), "All Mail".into(), "all".into(), false),
+            ("Newsletters".into(), "Newsletters".into(), "".into(), false),
+        ],
+        ..Default::default()
+    };
+    let gm_cache = json!({"capabilities":{"gmail":true,"labels":{"Label_7":"Newsletters"}}});
+    let (gm_ch, _) = build_server_sweep_change(
+        &gmail_acct,
+        "promo@store.test",
+        "Newsletters",
+        "Newsletters",
+        "",
+        Some(&gm_cache),
+    )
+    .unwrap();
+    // Without GMAIL_FILTERS_SCOPE, existing consent flow asks to reconnect (no write sent).
+    let no_scope = request(gmail_config(&gmail_url, "https://mail.google.com/"), gm_ch.clone()).unwrap();
+    assert_eq!(no_scope["needsConsent"], true, "{no_scope}");
+    assert_eq!(no_scope["notApplied"], true, "{no_scope}");
+    assert!(gmail_log.lock().unwrap().is_empty());
+
+    // With existing GMAIL_FILTERS_SCOPE, filter is created and links cleanly.
+    let gm_res = request(gmail_config(&gmail_url, GMAIL_SCOPE), gm_ch).unwrap();
+    assert_eq!(gm_res["created"], true);
+    assert_eq!(gm_res["rules"][0]["criteria"]["from"], "promo@store.test");
+    assert_eq!(gm_res["rules"][0]["action"]["addLabelIds"], json!(["Label_7"]));
+    assert_eq!(gm_res["rules"][0]["action"]["removeLabelIds"], json!(["INBOX"]));
+    let gm_folders = vec![
+        to_local::Folder { id: "INBOX".into(), name: "Inbox".into(), role: "inbox".into() },
+        to_local::Folder { id: "[Gmail]/Trash".into(), name: "Trash".into(), role: "trash".into() },
+        to_local::Folder { id: "[Gmail]/All Mail".into(), name: "All Mail".into(), role: "all".into() },
+        to_local::Folder { id: "Newsletters".into(), name: "Newsletters".into(), role: "".into() },
+    ];
+    let gm_cx = to_local::Context {
+        account: "gm",
+        imap: true,
+        folders: &gm_folders,
+        labels: &gm_res["capabilities"]["labels"],
+    };
+    let gm_copies = to_local::map(&gm_res["rules"][0], "Sweep: promo@store.test", &gm_cx);
+    assert_eq!(gm_copies[0].fit, to_local::Fit::Full);
+    assert!(linked::flags("gm", &[gm_copies[0].rule.clone()], &linked::listed(gm_res["rules"].as_array().unwrap())).is_empty());
+
+    // 3. Proton native: validated via PUT /mail/v4/filters/check then POST /mail/v4/filters.
+    let proton_filters = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let pf = proton_filters.clone();
+    let (proton_url, proton_log) = http(move |req| {
+        let mut list = pf.lock().unwrap();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/core/v4/users") => (200, json!({"Code":1000,"User":{"Subscribed":1}}).to_string()),
+            ("PUT", "/mail/v4/filters/check") => {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                let script = body["Sieve"].as_str().unwrap_or("");
+                assert!(crate::server_rules::Script::parse(script).is_ok(), "invalid Sieve: {script}");
+                (200, json!({"Code":1000}).to_string())
+            }
+            ("POST", "/mail/v4/filters") => {
+                let mut f: Value = serde_json::from_str(&req.body).unwrap();
+                f["ID"] = json!(format!("pf-{}", list.len() + 1));
+                f["Priority"] = json!(list.len() + 1);
+                list.push(f.clone());
+                (200, json!({"Code":1000,"Filter":f}).to_string())
+            }
+            ("GET", "/mail/v4/filters") => (200, json!({"Code":1000,"Filters":*list}).to_string()),
+            _ => (200, json!({"Code":1000}).to_string()),
+        }
+    });
+    let proton_acct = Account {
+        id: "pr".into(),
+        email: "me@proton.me".into(),
+        provider: "proton-native".into(),
+        folders: vec![
+            ("0".into(), "Inbox".into(), "inbox".into(), false),
+            ("3".into(), "Trash".into(), "trash".into(), false),
+            ("6".into(), "Archive".into(), "archive".into(), false),
+            ("fld-1".into(), "Receipts".into(), "".into(), false),
+        ],
+        ..Default::default()
+    };
+    let (pr_ch, _) = build_server_sweep_change(
+        &proton_acct,
+        "alerts@bank.test",
+        "3",
+        "Trash",
+        "trash",
+        None,
+    )
+    .unwrap();
+    let pr_res = request(
+        json!({"provider":"proton-native","testEnv":{"proton":proton_url},"oauth":{"uid":"mock","accessToken":"test"}}),
+        pr_ch,
+    )
+    .unwrap();
+    assert_eq!(pr_res["created"], true);
+    let plog = proton_log.lock().unwrap();
+    assert!(plog.iter().any(|r| r.method == "PUT" && r.path == "/mail/v4/filters/check"));
+    assert!(plog.iter().any(|r| r.method == "POST" && r.path == "/mail/v4/filters"));
+    let pr_folders = vec![
+        to_local::Folder { id: "0".into(), name: "Inbox".into(), role: "inbox".into() },
+        to_local::Folder { id: "3".into(), name: "Trash".into(), role: "trash".into() },
+        to_local::Folder { id: "6".into(), name: "Archive".into(), role: "archive".into() },
+    ];
+    let pr_cx = to_local::Context { account: "pr", imap: false, folders: &pr_folders, labels: &Value::Null };
+    let pr_copies = to_local::map(&pr_res["rules"][0], "Sweep: alerts@bank.test", &pr_cx);
+    assert_eq!(pr_copies.len(), 1);
+    assert_eq!(pr_copies[0].fit, to_local::Fit::Full, "Proton fileinto trash must copy cleanly: {:?}", pr_copies[0].gaps);
+    assert!(linked::flags("pr", &[pr_copies[0].rule.clone()], &linked::listed(pr_res["rules"].as_array().unwrap())).is_empty());
+
+    // 4. IMAP ManageSieve: appends to an active script via PUTSCRIPT after CHECKSCRIPT.
+    let cert = cert();
+    let stored_script = Arc::new(Mutex::new(
+        "require [\"fileinto\"];\r\nif header :is \"Subject\" \"old\" { fileinto \"Archive\"; }\r\n".to_owned(),
+    ));
+    let ss = stored_script.clone();
+    let ms_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mc = ms_cmds.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if !c.line().unwrap_or_default().starts_with("STARTTLS") {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"VERSION\" \"1.0\"");
+        c.say("\"SIEVE\" \"fileinto imap4flags\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            mc.lock().unwrap().push(line.clone());
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    c.say("\"main\" ACTIVE");
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    let s = ss.lock().unwrap().clone();
+                    c.say(&format!("{{{}}}", s.len()));
+                    c.say(&s);
+                    c.say("OK");
+                }
+                "CHECKSCRIPT" => {
+                    let len: usize = line
+                        .rsplit_once('{')
+                        .and_then(|(_, rest)| rest.trim().trim_end_matches("+}").parse().ok())
+                        .unwrap_or(0);
+                    let _ = c.read_exact(len);
+                    let _ = c.line();
+                    c.say("OK");
+                }
+                "PUTSCRIPT" => {
+                    let len: usize = line
+                        .rsplit_once('{')
+                        .and_then(|(_, rest)| rest.trim().trim_end_matches("+}").parse().ok())
+                        .unwrap_or(0);
+                    let buf = c.read_exact(len);
+                    let _ = c.line();
+                    *ss.lock().unwrap() = String::from_utf8(buf).unwrap();
+                    c.say("OK");
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut sieve_cfg = proton(&cert, port, port);
+    sieve_cfg["provider"] = json!("imap");
+    sieve_cfg["testPinnedTls"] = json!(true);
+    sieve_cfg["testEnv"] = json!({"sievePort": port});
+    let sieve_acct = Account {
+        id: "im".into(),
+        email: "me@fastmail.test".into(),
+        provider: "imap".into(),
+        folders: vec![
+            ("INBOX".into(), "Inbox".into(), "inbox".into(), false),
+            ("Trash".into(), "Trash".into(), "trash".into(), false),
+            ("Archive".into(), "Archive".into(), "archive".into(), false),
+        ],
+        ..Default::default()
+    };
+    let active_cache = json!({
+        "capabilities": {"sieve": "fileinto imap4flags", "singleActive": true},
+        "rules": [{"id": "main", "enabled": true, "script": stored_script.lock().unwrap().clone(), "structured": true}]
+    });
+    let (sv_ch, act_after) = build_server_sweep_change(
+        &sieve_acct,
+        "deals@vendor.test",
+        "Trash",
+        "Trash",
+        "trash",
+        Some(&active_cache),
+    )
+    .unwrap();
+    assert!(!act_after, "appending to an active script should not re-activate");
+    let sv_res = request(sieve_cfg, sv_ch).unwrap();
+    let final_script = sv_res["rules"][0]["script"].as_str().unwrap();
+    assert!(final_script.contains("deals@vendor.test"), "{final_script}");
+    assert!(final_script.contains("fileinto \"Trash\""), "{final_script}");
+    assert!(ms_cmds.lock().unwrap().iter().any(|l| l.starts_with("PUTSCRIPT")));
+}
+
+type SieveScripts = Arc<Mutex<Vec<(String, String, bool)>>>;
+
+/// A mail account whose server keeps `first` as its scripts (name, text,
+/// whether it runs). `activates` is whether it does what it is asked to.
+fn sieve_account(first: &[(&str, &str, bool)], activates: bool) -> (Cert, SieveScripts, Value) {
+    let cert = cert();
+    let scripts: SieveScripts = Arc::new(Mutex::new(first.iter().map(|(n, s, on)| (n.to_string(), s.to_string(), *on)).collect()));
+    let state = scripts.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if !c.line().unwrap_or_default().starts_with("STARTTLS") { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"VERSION\" \"1.0\"");
+        c.say("\"SIEVE\" \"fileinto imap4flags\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            let name = line.split('"').nth(1).unwrap_or("").to_owned();
+            let len = || line.rsplit_once('{').and_then(|(_, r)| r.trim().trim_end_matches("+}").parse::<usize>().ok()).unwrap_or(0);
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" | "HAVESPACE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    for (n, _, on) in state.lock().unwrap().iter() {
+                        c.say(&format!("\"{n}\"{}", if *on { " ACTIVE" } else { "" }));
+                    }
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    let s = state.lock().unwrap().iter().find(|s| s.0 == name).map(|s| s.1.clone()).unwrap_or_default();
+                    c.say(&format!("{{{}}}", s.len()));
+                    c.say(&s);
+                    c.say("OK");
+                }
+                "CHECKSCRIPT" => { let n = len(); let _ = c.read_exact(n); let _ = c.line(); c.say("OK"); }
+                "PUTSCRIPT" => {
+                    let n = len();
+                    let buf = String::from_utf8(c.read_exact(n)).unwrap();
+                    let _ = c.line();
+                    let mut state = state.lock().unwrap();
+                    match state.iter_mut().find(|s| s.0 == name) {
+                        Some(s) => s.1 = buf,
+                        None => state.push((name, buf, false)),
+                    }
+                    c.say("OK");
+                }
+                "SETACTIVE" => {
+                    if activates {
+                        for s in state.lock().unwrap().iter_mut() { s.2 = s.0 == name; }
+                    }
+                    c.say("OK");
+                }
+                "DELETESCRIPT" => {
+                    state.lock().unwrap().retain(|s| s.0 != name);
+                    c.say("OK");
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut cfg = proton(&cert, port, port);
+    cfg["id"] = json!("im");
+    cfg["provider"] = json!("imap");
+    cfg["testPinnedTls"] = json!(true);
+    cfg["testEnv"] = json!({"sievePort": port});
+    cfg["folders"] = json!([{"id":"INBOX","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"}]);
+    (cert, scripts, cfg)
+}
+
+/// Runs the server Sweep of d@v.test's mail to Trash as the dialog asks for it
+/// when it has no list of the server's rules.
+fn sieve_sweep(store: &crate::store::Store, cfg: &Value) -> crate::Result<Value> {
+    let acct = crate::store::Account { id: "im".into(), provider: "imap".into(), ..Default::default() };
+    let (change, activate) = crate::workspace::sweep::build_server_sweep_change(&acct, "d@v.test", "Trash", "Trash", "trash", None).unwrap();
+    store.save_config("im", cfg).unwrap();
+    crate::jobs::execute(store, "im", json!({"op":"sweep-server","account":"im","change":change,"activateAfterCreate":activate,
+        "body":{"folder":"INBOX","destination":"Trash","sender":"d@v.test","scope":"All messages","always":false}}))
+}
+
+#[test]
+fn review_sieve_sweep_without_a_loaded_list_never_claims_a_rule_that_is_off() {
+    let (_cert, scripts, cfg) = sieve_account(&[("main", "keep;\r\n", true)], true);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    let res = sieve_sweep(&store, &cfg);
+    let now = scripts.lock().unwrap().clone();
+    let running = now.iter().any(|(_, body, on)| *on && body.contains("d@v.test"));
+    let claims = res.as_ref().is_ok_and(|v| v["ok"] == true);
+    assert!(!claims || running);
+}
+
+fn sieve_mail(store: &crate::store::Store, cfg: &Value) {
+    store.save_config("im", cfg).unwrap();
+    store.ingest("im", "m", json!({"folder":"INBOX","subject":"x","receivedDateTime":"2026-12-01T00:00:00Z",
+        "from":{"emailAddress":{"name":"D","address":"d@v.test"}}}), &[]).unwrap();
+}
+
+/// The Sweep joins the script the server runs, and one Undo takes both the
+/// mail and the rule back, leaving that script as it was.
+#[test]
+fn undoing_a_server_sweep_takes_the_server_rule_back_too() {
+    for (first, left) in [(vec![("main", "keep;\r\n", true)], 1), (vec![], 0)] {
+        let (_cert, scripts, cfg) = sieve_account(&first, true);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(tmp.path()).unwrap();
+        sieve_mail(&store, &cfg);
+        let res = sieve_sweep(&store, &cfg).unwrap();
+        assert_eq!((&res["ok"], &res["undoable"], &res["count"]), (&json!(true), &json!(true), &json!(1)));
+        assert!(scripts.lock().unwrap().iter().any(|(_, body, on)| *on && body.contains("d@v.test")));
+        assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "Trash");
+        let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-mail"})).unwrap();
+        assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "INBOX");
+        let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-server-rule","change":undone["serverUndo"]})).unwrap();
+        assert_eq!(undone["ok"], true);
+        let now = scripts.lock().unwrap().clone();
+        assert_eq!(now.len(), left);
+        assert!(now.iter().all(|(_, body, on)| *on && body.trim() == "keep;"));
+    }
+}
+
+/// A server that takes the rule but doesn't turn it on: said as it is, and no
+/// mail is moved on the strength of it.
+#[test]
+fn a_server_sweep_that_is_not_on_moves_nothing_and_says_so() {
+    let (_cert, _scripts, cfg) = sieve_account(&[], false);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    sieve_mail(&store, &cfg);
+    let res = sieve_sweep(&store, &cfg).unwrap();
+    assert_eq!(res["ok"], false);
+    assert!(val(&res, "/detail").contains("isn't on"));
+    assert_eq!(store.record("im", "Mail", "m").unwrap()["folder"], "INBOX");
+    assert!(store.undo_mail("im").is_err());
+}
+
+/// When the script was changed since, Undo leaves the server alone and says
+/// that the rule stays.
+#[test]
+fn undo_says_when_the_server_rule_stays() {
+    let (_cert, scripts, cfg) = sieve_account(&[("main", "keep;\r\n", true)], true);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    sieve_mail(&store, &cfg);
+    sieve_sweep(&store, &cfg).unwrap();
+    scripts.lock().unwrap()[0].1.push_str("# mine\r\n");
+    let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-mail"})).unwrap();
+    let undone = crate::jobs::execute(&store, "im", json!({"op":"undo-server-rule","change":undone["serverUndo"]})).unwrap();
+    assert_eq!(undone["ok"], false);
+    assert!(val(&undone, "/note").contains("stays on"));
+    assert!(scripts.lock().unwrap()[0].1.contains("# mine"));
+}

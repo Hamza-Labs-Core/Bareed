@@ -520,6 +520,7 @@ impl Graph {
             ("sentitems", "sent"),
             ("archive", "archive"),
             ("drafts", "drafts"),
+            ("outbox", "outbox"),
         ] {
             match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id,displayName")], None) {
                 Ok(r) => {
@@ -532,11 +533,13 @@ impl Graph {
                     }
                 }
                 Err(e) if status_of(e.as_ref()) == Some(404) && role != "inbox" => {}
+                // Only keeps rules out of it, which its name does too.
+                Err(_) if role == "outbox" => {}
                 Err(e) => return Err(e),
             }
         }
         let mut out = vec![];
-        self.visit("/me/mailFolders", "", &roles, &mut out)?;
+        self.visit("/me/mailFolders", "", "", &roles, &mut out)?;
         // If Graph resolved the well-known junkemail folder to its real ID but
         // `/me/mailFolders` didn't list it (for instance a hidden folder), keep
         // the real folder ID rather than falling back to the synthetic alias.
@@ -552,6 +555,7 @@ impl Graph {
         &self,
         path: &str,
         prefix: &str,
+        parent: &str,
         roles: &std::collections::HashMap<String, &str>,
         out: &mut Vec<Value>,
     ) -> Result<()> {
@@ -560,7 +564,7 @@ impl Graph {
             let id = val(&f, "/id");
             let name = format!("{prefix}{}", val(&f, "/displayName"));
             let role = roles.get(&id).copied().unwrap_or("");
-            let mut row = json!({"id":id,"name":name,"role":role});
+            let mut row = json!({"id":id,"name":name,"role":role,"parentFolderId":parent});
             if !role.is_empty() {
                 row["roleSource"] = json!("provider");
             }
@@ -578,6 +582,7 @@ impl Graph {
             self.visit(
                 &format!("/me/mailFolders/{}/childFolders", quote(&id)),
                 &format!("{name} / "),
+                &id,
                 roles,
                 out,
             )?;

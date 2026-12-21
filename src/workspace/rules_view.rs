@@ -75,26 +75,48 @@ pub(super) fn show_rule_parts(ui: &Desktop, kind: &str, when: Vec<String>, then:
 }
 /// A Bareed rule as the reading pane lists it: when it runs, and what it does.
 pub(super) fn local_when_do(v: &Value) -> (Vec<String>, Vec<String>) {
+    local_when_do_for(v, "", &[])
+}
+
+/// A Bareed rule with its account and folder scope shown in the reading pane.
+pub(super) fn local_when_do_for(
+    v: &Value,
+    account_email: &str,
+    folders: &[(String, String, String, bool)],
+) -> (Vec<String>, Vec<String>) {
     let rows = |key: &str| -> Vec<String> {
         v[key]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|row| {
-                ["field", "op", "type", "value"].iter().filter_map(|k| row[*k].as_str()).collect::<Vec<_>>().join(" ")
-            })
+            .map(crate::rules::format_condition_summary)
             .filter(|s| !s.trim().is_empty())
             .collect()
     };
-    let mut when = rows("conditions");
+    let mut when = Vec::new();
+    if !account_email.is_empty() {
+        when.push(crate::i18n::tr1(
+            "Account: {}",
+            &crate::bidi::safe_address(account_email),
+        ));
+    }
+    let applies = crate::rules::format_rule_folder_scope(v, folders);
+    when.push(crate::i18n::tr1(
+        "Applies to: {}",
+        &crate::bidi::safe_identity(&applies),
+    ));
+    when.extend(rows("conditions"));
     when.extend(rows("exceptions").into_iter().map(|x| crate::i18n::tr1("Except {}", &x)));
-    let then: Vec<String> = v["actions"]
+    let mut then: Vec<String> = v["actions"]
         .as_array()
         .into_iter()
         .flatten()
         .map(crate::rules::format_action_summary)
         .filter(|s| !s.trim().is_empty())
         .collect();
+    if v["stop"] == true {
+        then.push(crate::i18n::tr("Stop processing more rules").to_owned());
+    }
     (when, then)
 }
 
@@ -308,8 +330,14 @@ impl Workspace {
             v.sort = SORTS.iter().copied().find(|x| *x == s)?;
             v.page.set(0);
             // Move up and Move down are offered only in run order.
-            if let Some(p) = self.picked_row().filter(|&p| self.entries[p].tab == "rule") {
-                return Some(self.show_rule_section(p, ui).map(|()| None));
+            if let Some(p) = self.picked_row() {
+                if self.entries[p].tab == "rule" {
+                    return Some(self.show_rule_section(p, ui).map(|()| None));
+                } else if !self.entries[p].id.starts_with("@rules/") {
+                    let can_reorder = self.server.view.sort == "Run order";
+                    let rule_tools = super::rules_link::tools(&self.selected, can_reorder);
+                    sync_tools(ui, rule_tools.as_slice());
+                }
             }
         } else if let Some(n) = action.strip_prefix("Rules page size:") {
             v.page_size = n.parse().ok().filter(|n| PAGE_SIZES.contains(n))?;

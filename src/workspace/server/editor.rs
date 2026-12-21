@@ -1,6 +1,13 @@
 use super::*;
 use std::ops::Range;
 mod sieve;
+pub(in crate::workspace::server) fn append_sieve_rule(
+    existing: &str,
+    addition: &str,
+    caps: &str,
+) -> Result<String> {
+    sieve::append_rule(existing, addition, caps)
+}
 #[derive(Clone)]
 struct CheckedSnapshot {
     script: String,
