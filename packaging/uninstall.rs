@@ -147,7 +147,7 @@ pub fn register(dir: &Path, scope: &Scope) -> Result<()> {
 /// Python providers 0.4 and earlier installed. Not the install lock, which
 /// goes last, and nothing setup did not put there.
 pub fn program_files(base: &Path) -> Vec<PathBuf> {
-    let fixed = ["current", ".bareed-previous", ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
+    let fixed = ["current", ".bareed-previous", ".bareed-unfinished-uninstall", ".bareed-quit", ".bareed-update-failed", ".bareed-recover", "providers"];
     let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
     let mut found: Vec<_> = entries
         .flatten()
@@ -209,6 +209,7 @@ pub const TEXT: &[&str] = &[
     "Unable to delete the attachment viewer's container. {0}",
     "Windows answered {0}.",
     "Bareed could not be taken off the list of installed apps. {0}",
+    "Windows could not finish this step.",
 ];
 
 /// What uninstall left behind.
@@ -258,9 +259,18 @@ impl Plan {
         match e.raw_os_error() {
             Some(32 | 33) => (self.say)("another program is using it", ""),
             Some(5) => (self.say)("access was denied", ""),
-            _ => {
+            Some(_) => {
                 let text = e.to_string();
                 (self.say)(text.split(" (os error ").next().unwrap_or_default().trim(), "")
+            }
+            None if e.kind() == io::ErrorKind::PermissionDenied => (self.say)("access was denied", ""),
+            // An error worded by a library rather than by Windows: in Arabic,
+            // a general sentence rather than English.
+            None => {
+                const GENERAL: &str = "Windows could not finish this step.";
+                let text = e.to_string();
+                let said = (self.say)(&text, "");
+                if said == text && (self.say)(GENERAL, "") != GENERAL { (self.say)(GENERAL, "") } else { said }
             }
         }
     }
@@ -573,7 +583,7 @@ pub fn run(
     if let Some(lock) = lock {
         drop(lock);
         let _ = fs::remove_file(base.join(".bareed-install.lock"));
-        let _ = fs::remove_dir(base);
+        remove_empty_parent(base);
     }
     #[cfg(windows)]
     unsafe {
@@ -596,13 +606,35 @@ fn park(path: &Path, worker: &Path) -> io::Result<PathBuf> {
     if fs::rename(path, &beside).is_ok() {
         return Ok(beside);
     }
-    // <here>/Bareed/current/BareedUninstall.exe
-    let here = path.ancestors().nth(3).ok_or(io::ErrorKind::NotFound)?;
-    let folder = tempfile::Builder::new().prefix(WORKER).tempdir_in(here)?;
-    let parked = folder.path().join(&name);
-    patient(|| fs::rename(path, &parked))?;
-    let _ = folder.keep();
-    Ok(parked)
+    // <programs>/Bareed/current/BareedUninstall.exe. When Bareed is a link to
+    // another drive, the top of that drive is on the uninstaller's drive. The
+    // folder the link points to and the one around it are not used: a folder
+    // left there would keep them, and the link, from going.
+    let base = path.ancestors().nth(2).ok_or(io::ErrorKind::NotFound)?;
+    let mut places: Vec<PathBuf> = base.parent().map(Path::to_owned).into_iter().collect();
+    if let Ok(real) = fs::canonicalize(base) {
+        let top = real.ancestors().last().unwrap_or(&real);
+        if top != real && Some(top) != real.parent() {
+            places.push(top.to_owned());
+        }
+    }
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for place in places {
+        let folder = place.join(format!("{WORKER}{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = fs::create_dir(&folder) {
+            last = e;
+            continue;
+        }
+        let parked = folder.join(&name);
+        match patient(|| fs::rename(path, &parked)) {
+            Ok(()) => return Ok(parked),
+            Err(e) => {
+                let _ = fs::remove_dir(&folder);
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Removes the folder `park` made next to the install, once it is empty.
@@ -643,7 +675,10 @@ pub fn relocate(dir: &Path) -> Result<Option<i32>> {
     if !inside {
         return Ok(None);
     }
-    let folder = tempfile::Builder::new().prefix(WORKER).tempdir()?.keep();
+    // Made here rather than by a library, so a failure keeps Windows' own
+    // wording, in the user's language.
+    let folder = env::temp_dir().join(format!("{WORKER}{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&folder)?;
     let copy = folder.join(UNINSTALLER);
     fs::copy(&exe, &copy)?;
     let status = std::process::Command::new(&copy)
@@ -1180,6 +1215,57 @@ mod tests {
         drop(running);
         assert!(cleanup(&system_folder().unwrap(), &[folder.to_owned()]).unwrap().status().unwrap().success());
         assert!(!folder.exists());
+    }
+
+    /// %LOCALAPPDATA%\Programs\Bareed is a link to another drive.
+    #[cfg(windows)]
+    #[test]
+    fn finishes_when_the_install_is_a_link_to_another_drive() {
+        let build = env::current_exe().unwrap().parent().unwrap().to_owned();
+        let drive = |p: &Path| p.canonicalize().unwrap().components().next().unwrap().as_os_str().to_ascii_lowercase();
+        if drive(&build) == drive(&env::temp_dir()) {
+            eprintln!("The build folder and %TEMP% share a drive; not run.");
+            return;
+        }
+        let other = tempfile::tempdir_in(build).unwrap();
+        let sandbox = Sandbox::new();
+        let base = sandbox.plan.dir.parent().unwrap();
+        let moved = other.path().join("Apps/Bareed");
+        fs::create_dir(other.path().join("Apps")).unwrap();
+        fs::rename(base, &moved).or_else(|_| {
+            // Across drives, copy what the sandbox put there.
+            fixture(&moved.join("current"));
+            fs::remove_dir_all(base)
+        }).unwrap();
+        fs::write(moved.join("current/README.md"), b"read me").unwrap();
+        junction(base, &moved);
+        let running = sandbox.start_uninstaller();
+        let done = sandbox.run().unwrap();
+        let parked = done.parked.unwrap();
+        let folder = parked.parent().unwrap().to_owned();
+        let top = other.path().canonicalize().unwrap().ancestors().last().unwrap().to_owned();
+        assert_eq!(folder.parent(), Some(top.as_path()), "{parked:?}");
+        // The folder the link pointed to and the link are gone.
+        assert!(sandbox.gone() && !moved.exists() && !base.is_symlink());
+        drop(running);
+        assert!(cleanup(&system_folder().unwrap(), &[folder.clone()]).unwrap().status().unwrap().success());
+        assert!(!folder.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn errors_without_a_windows_code_are_worded_too() {
+        let mut plan = Sandbox::new().plan;
+        let library = io::Error::other("failed to create temporary directory at C:\\x");
+        assert_eq!(plan.reason(&library), library.to_string());
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "at C:\\x");
+        assert_eq!(plan.reason(&denied), "access was denied");
+        plan.say = |text, arg| {
+            let arabic = [("Windows could not finish this step.", "عربي"), ("access was denied", "مرفوض")];
+            arabic.iter().find(|(e, _)| *e == text).map_or(text.replace("{0}", arg), |(_, a)| a.to_string())
+        };
+        assert_eq!(plan.reason(&library), "عربي");
+        assert_eq!(plan.reason(&denied), "مرفوض");
     }
 
     /// Runs where the build folder and %TEMP% are on different drives, as on
