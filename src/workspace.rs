@@ -6026,7 +6026,11 @@ impl Workspace {
                                 }
                             }
                         }
-                        body = crate::bidi::strip_bidi_controls(&val(&v, "/body/content"));
+                        if let Some(refused) = v["protonRefused"].as_str().filter(|s| !s.is_empty()) {
+                            body = crate::i18n::tr_str(refused);
+                        } else {
+                            body = crate::bidi::strip_bidi_controls(&val(&v, "/body/content"));
+                        }
                         let msg_folder = val(&v, "/folder");
                         let is_junk = crate::pictures::record_is_hard_junk(
                             &v,
@@ -6552,6 +6556,7 @@ impl Workspace {
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
+        ui.set_form_key_changes(model(vec![]));
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -6740,6 +6745,7 @@ impl Workspace {
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
+        ui.set_form_key_changes(model(vec![]));
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -7248,6 +7254,15 @@ impl Workspace {
         }
         change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
+        if form.as_str() == "IMAP / SMTP"
+            && self
+                .setup_keys
+                .get(i)
+                .is_some_and(|k| matches!(*k, "imapHost" | "smtpHost" | "email"))
+        {
+            self.refresh_setup_note(ui);
+            return;
+        }
         if form.as_str() == "Run rule now" {
             self.queue_run_rule_now_preview(ui);
             return;
@@ -9503,21 +9518,34 @@ impl Workspace {
         if !who.is_empty() {
             ui.set_form_title(crate::i18n::tr1("Connect {}", &crate::bidi::safe_address(&who)).into());
         }
-        ui.set_status(
-            if !note.is_empty() {
-                crate::i18n::tr_str(&note)
-            } else if proton {
-                crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
-            } else if known {
-                crate::provider::autoconfig::known_servers_note(
-                    &val(&self.setup, "/imapHost"),
-                    &val(&self.setup, "/smtpHost"),
-                )
-            } else {
-                crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
-            }
-            .into(),
-        );
+        if !proton {
+            self.refresh_setup_note(ui);
+        } else {
+            ui.set_status(
+                if !note.is_empty() {
+                    crate::i18n::tr_str(&note)
+                } else {
+                    crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
+                }
+                .into(),
+            );
+        }
+    }
+    /// Recomputes the IMAP / SMTP setup status note from the live values
+    /// `Connect` will actually use (`imapHost`, `smtpHost`, `email`).
+    fn refresh_setup_note(&self, ui: &Desktop) {
+        let values = self.setup_values();
+        let note = val(&values, "/note");
+        let imap = val(&values, "/imapHost");
+        let smtp = val(&values, "/smtpHost");
+        let status = if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
+            crate::provider::autoconfig::current_setup_note(&values, &self.setup_email)
+        } else if !imap.trim().is_empty() && !smtp.trim().is_empty() {
+            crate::provider::autoconfig::known_servers_note(&imap, &smtp)
+        } else {
+            crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
+        };
+        ui.set_status(status.into());
     }
     /// Current setup values: the hidden settings overlaid with what the form shows.
     fn setup_values(&self) -> Value {
@@ -9533,15 +9561,32 @@ impl Workspace {
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
-                v["note"] = json!(crate::provider::autoconfig::setup_note(&v, &self.setup_email));
+                if val(&v, "/autoconfigImapHost").is_empty() {
+                    v["autoconfigImapHost"] = v["imapHost"].clone();
+                }
+                if val(&v, "/autoconfigSmtpHost").is_empty() {
+                    v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                }
                 v
             }
-            Ok(v) if v["imapHost"].is_string() => v,
-            _ => guess_servers(&self.setup_email),
+            Ok(v) if v["imapHost"].is_string() => {
+                let mut v = v;
+                v["autoconfigFailed"] = json!(true);
+                v["autoconfigImapHost"] = v["imapHost"].clone();
+                v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                v
+            }
+            _ => {
+                let mut v = guess_servers(&self.setup_email);
+                v["autoconfigFailed"] = json!(true);
+                v["autoconfigImapHost"] = v["imapHost"].clone();
+                v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                v
+            }
         };
-        let found = settings["note"].is_string();
+        let found = settings["found"] == true;
         if !found {
-            settings["note"] = json!(crate::i18n::tr("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."));
+            settings["autoconfigFailed"] = json!(true);
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
@@ -10152,6 +10197,13 @@ impl Workspace {
             return;
         }
         job["acceptKeyChanges"] = crate::proton_keys::accept_map_from_changes(&changes);
+        let rows: Vec<crate::KeyChangeRow> = crate::proton_keys::change_rows(&changes)
+            .into_iter()
+            .map(|(recipient, detail)| crate::KeyChangeRow {
+                recipient: recipient.into(),
+                detail: detail.into(),
+            })
+            .collect();
         self.dialog(
             ui,
             "Recipient key changed",
@@ -10160,6 +10212,9 @@ impl Workspace {
             &["Cancel", "Trust new key & send"],
         );
         self.draft_base = job;
+        let height = (250.0 + (rows.len().min(5) as f32) * 62.0).clamp(320.0, 560.0);
+        ui.set_form_height(height);
+        ui.set_form_key_changes(model(rows));
         ui.set_status(crate::proton_keys::change_prompt(&changes).into());
     }
 

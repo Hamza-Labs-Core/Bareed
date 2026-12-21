@@ -7417,6 +7417,10 @@ fn send_for_rules(
                 continue;
             }
         }
+        if msg["protonRefused"].is_string() {
+            report.skipped += send_pairs.len();
+            continue;
+        }
 
         let mut paused_in_msg = HashSet::new();
         let mut claimed_in_msg = HashSet::new();

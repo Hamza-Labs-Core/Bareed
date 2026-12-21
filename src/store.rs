@@ -11228,6 +11228,7 @@ impl Store {
                 "body",
                 "html",
                 "pictureHtml",
+                "protonRefused",
                 "protonSignature",
                 "attachments",
                 "hasAttachments",
@@ -15183,14 +15184,17 @@ impl Store {
         Self::mark_outbox(&tx, account, id, None)?;
         self.commit(tx)
     }
-    /// Returns the encrypted per-account map of pinned Proton recipient key
-    /// fingerprints (`normalized email -> sorted uppercase hex fingerprints`).
-    pub fn proton_key_pins(&self, account: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    /// Returns the encrypted per-account map of pinned Proton recipient keys
+    /// (`normalized email -> PinEntry`), loading both current and legacy formats.
+    pub fn proton_key_pins(
+        &self,
+        account: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::proton_keys::PinEntry>> {
         let Some(bytes) = self.db.get(key(&["proton-key-pins", account]))? else {
             return Ok(std::collections::BTreeMap::new());
         };
         let v = self.unpack(&bytes)?;
-        Ok(crate::proton_keys::parse_accept_map(&v))
+        Ok(crate::proton_keys::parse_pin_table(&v))
     }
 
     #[cfg(test)]
@@ -15198,8 +15202,15 @@ impl Store {
         self.db.get(key(parts)).ok().flatten()
     }
 
+    #[cfg(test)]
+    pub(crate) fn save_raw_proton_pins_for_test(&self, account: &str, v: &Value) -> Result<()> {
+        let tx = self.tx();
+        tx.put(key(&["proton-key-pins", account]), self.pack(v))?;
+        self.commit(tx)
+    }
+
     /// Checks observed Proton recipient keys against this account's encrypted
-    /// pin table and atomically persists first-seen or explicitly accepted pins.
+    /// pin table and atomically persists first-seen, narrowed, or accepted pins.
     pub fn check_and_save_proton_key_pins(
         &self,
         account: &str,
@@ -15210,18 +15221,14 @@ impl Store {
             let tx = self.tx();
             let k = key(&["proton-key-pins", account]);
             let mut pinned = match tx.get_for_update(&k, true)? {
-                Some(bytes) => crate::proton_keys::parse_accept_map(&self.unpack(&bytes)?),
+                Some(bytes) => crate::proton_keys::parse_pin_table(&self.unpack(&bytes)?),
                 None => std::collections::BTreeMap::new(),
             };
             let decision = crate::proton_keys::compare_pins(&pinned, observed, accepted);
             if let crate::proton_keys::PinDecision::Proceed { ref updates } = decision {
                 if !updates.is_empty() {
-                    for (email, fps) in updates {
-                        if fps.is_empty() {
-                            pinned.remove(email);
-                        } else {
-                            pinned.insert(email.clone(), fps.clone());
-                        }
+                    for (email, entry) in updates {
+                        pinned.insert(email.clone(), entry.clone());
                     }
                     tx.put(&k, self.pack(&json!(pinned)))?;
                     self.commit(tx)?;

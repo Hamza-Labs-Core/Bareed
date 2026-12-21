@@ -416,6 +416,7 @@ export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
+export struct KeyChangeRow { recipient: string, detail: string }
 
 component Avatar inherits Rectangle {
     in property <length> size: 36px;
@@ -2439,6 +2440,7 @@ export component Desktop inherits Window {
     // none when its text is empty.
     in property <string> form-check-text;
     in-out property <bool> form-check: false;
+    in property <[KeyChangeRow]> form-key-changes;
     in property <bool> form-lock-dismiss: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
@@ -2745,6 +2747,7 @@ export component Desktop inherits Window {
         if (id == "Sender name") { return @tr("Sender name"); }
         if (id == "Retry") { return @tr("Retry"); }
         if (id == "Send again") { return @tr("Send again"); }
+        if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
@@ -7165,6 +7168,55 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
                                 Action{modal:true;text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
+                            }
+                        }
+                    }
+                }
+                if root.form == "Recipient key changed" && root.form-key-changes.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    background: Colors.list;
+                    border-width: 1px;
+                    border-color: Colors.edge;
+                    border-radius: 6px;
+                    ScrollView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 8px;
+                            spacing: 6px;
+                            for item in root.form-key-changes: Rectangle {
+                                border-radius: 4px;
+                                background: Colors.paper;
+                                border-width: 1px;
+                                border-color: Colors.edge;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 2px;
+                                    Label {
+                                        text: item.recipient;
+                                        color: Colors.ink;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                        accessible-role: text;
+                                        accessible-label: item.recipient;
+                                    }
+                                    Label {
+                                        text: item.detail;
+                                        color: Colors.body;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                        accessible-role: text;
+                                        accessible-label: item.detail;
+                                    }
+                                }
                             }
                         }
                     }

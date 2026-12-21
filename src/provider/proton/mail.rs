@@ -316,6 +316,7 @@ impl Client {
                         "pictureHtml",
                         "attachments",
                         "attachmentsSkipped",
+                        "protonRefused",
                         "protonSignature",
                         "authHeaders",
                         "authResults",

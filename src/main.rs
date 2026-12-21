@@ -36,6 +36,8 @@ mod search;
 mod fuzz_corpus_tests;
 #[cfg(test)]
 mod sec09_corpus_tests;
+#[cfg(test)]
+mod sec_b5_review_tests;
 mod security;
 mod shortcuts;
 mod signature;

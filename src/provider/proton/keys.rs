@@ -36,13 +36,23 @@ fn unlock_one(k: &Value, pass: &[u8]) -> Result<SignedSecretKey> {
     }
     Ok(secret)
 }
+pub(super) const UNAUTHENTICATED: &str = "Unauthenticated Proton message refused.";
+#[derive(Debug)]
+struct Unauthenticated;
+impl std::fmt::Display for Unauthenticated {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(UNAUTHENTICATED)
+    }
+}
+impl std::error::Error for Unauthenticated {}
+
 fn ensure_authenticated(msg: &Message<'_>) -> Result<()> {
     match msg {
         Message::Encrypted {
             edata: pgp::composed::Edata::SymEncryptedProtectedData { .. },
             ..
         } => Ok(()),
-        _ => Err("Unauthenticated Proton message refused.".into()),
+        _ => Err(Unauthenticated.into()),
     }
 }
 fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>> {
@@ -50,7 +60,7 @@ fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>
     let mut msg = msg.decrypt_with_keys(vec![&Password::empty()], keys.iter().collect())?;
     for _ in 0..8 {
         if matches!(msg, Message::Encrypted { .. }) {
-            return Err("Unauthenticated Proton message refused.".into());
+            return Err(Unauthenticated.into());
         }
         if msg.literal_data_header()?.is_some() {
             return Ok(msg);
@@ -433,7 +443,27 @@ impl Client {
             return self.files(m, &keys);
         }
         let armored = required(m, "/Body")?;
-        let mut msg = decrypt(Message::from_string(&armored)?.0, &keys.addresses)?;
+        let parsed_msg = Message::from_string(&armored)?.0;
+        let mut msg = match decrypt(parsed_msg, &keys.addresses) {
+            Ok(msg) => msg,
+            Err(e) if e.is::<Unauthenticated>() => {
+                // Cache the refusal on the message record so Bareed shows the
+                // translated reason without fetching the message in a loop or
+                // blocking other messages in the same mailbox or thread.
+                let mut patch = json!({
+                    "protonRefused": UNAUTHENTICATED,
+                    "protonSignature": "Unsigned",
+                    "body": {"contentType": "text", "content": ""},
+                    "html": "",
+                    "pictureHtml": "",
+                    "attachments": [],
+                    "hasAttachments": false,
+                });
+                apply_proton_headers(m, &mut patch);
+                return Ok(patch);
+            }
+            Err(e) => return Err(e),
+        };
         let bytes = read(&mut msg)?;
         let status = if msg.is_signed() {
             match self.lookup(&required(m, "/Sender/Address")?, false) {

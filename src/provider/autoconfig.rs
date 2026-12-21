@@ -131,33 +131,107 @@ pub fn outside_hosts(
 /// IMAP and SMTP hosts the password will be sent to and noting (without
 /// blocking) any host outside both the email domain and the ISPDB entry.
 pub fn setup_note(settings: &Value, email: &str) -> String {
-    let source = crate::bidi::safe_identity(&val(settings, "/source"));
-    let imap = val(settings, "/imapHost");
-    let smtp = val(settings, "/smtpHost");
+    current_setup_note(settings, email)
+}
+
+/// Computes the live account setup status note directly from the form values
+/// `Connect` will actually use (`imapHost`, `smtpHost`, `email`), so editing a
+/// host in Server settings immediately updates where the password will go and
+/// whether any host sits outside the email domain and ISPDB entry.
+pub fn current_setup_note(values: &Value, fallback_email: &str) -> String {
+    let email = val(values, "/email");
+    let email = if email.trim().is_empty() {
+        fallback_email
+    } else {
+        email.as_str()
+    };
+    let imap = val(values, "/imapHost").trim().to_owned();
+    let smtp = val(values, "/smtpHost").trim().to_owned();
+    if imap.is_empty() || smtp.is_empty() {
+        if values["autoconfigFailed"] == true
+            && val(values, "/autoconfigImapHost").is_empty()
+            && val(values, "/autoconfigSmtpHost").is_empty()
+        {
+            return crate::i18n::tr(
+                "Couldn't find settings for this address automatically. These are common defaults; check them with your email provider.",
+            )
+            .to_owned();
+        }
+        return crate::i18n::tr(
+            "Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.",
+        )
+        .to_owned();
+    }
     let safe_imap = crate::bidi::safe_identity(&imap);
     let safe_smtp = crate::bidi::safe_identity(&smtp);
-    let mut note = if imap.eq_ignore_ascii_case(&smtp) {
-        crate::i18n::tr2(
-            "Found settings published by {}. Your password will be sent to {}.",
-            &source,
-            &safe_imap,
-        )
+
+    let orig_imap = val(values, "/autoconfigImapHost");
+    let orig_smtp = val(values, "/autoconfigSmtpHost");
+    let unchanged_autoconfig = values["found"] == true
+        && (orig_imap.is_empty() || orig_imap.eq_ignore_ascii_case(&imap))
+        && (orig_smtp.is_empty() || orig_smtp.eq_ignore_ascii_case(&smtp));
+    let unchanged_guess = values["autoconfigFailed"] == true
+        && orig_imap.eq_ignore_ascii_case(&imap)
+        && orig_smtp.eq_ignore_ascii_case(&smtp);
+
+    let mut note = if unchanged_autoconfig && !val(values, "/source").is_empty() {
+        let source = crate::bidi::safe_identity(&val(values, "/source"));
+        if imap.eq_ignore_ascii_case(&smtp) {
+            crate::i18n::tr2(
+                "Found settings published by {}. Your password will be sent to {}.",
+                &source,
+                &safe_imap,
+            )
+        } else {
+            crate::i18n::tr_fmt(
+                "Found settings published by {}. Your password will be sent to {} (IMAP) and {} (SMTP).",
+                &[&source, &safe_imap, &safe_smtp],
+            )
+        }
+    } else if unchanged_guess {
+        let base = crate::i18n::tr(
+            "Couldn't find settings for this address automatically. These are common defaults; check them with your email provider.",
+        );
+        let dest = if imap.eq_ignore_ascii_case(&smtp) {
+            crate::i18n::tr1("Your password will be sent to {}.", &safe_imap)
+        } else {
+            crate::i18n::tr2(
+                "Your password will be sent to {} (IMAP) and {} (SMTP).",
+                &safe_imap,
+                &safe_smtp,
+            )
+        };
+        format!("{base} {dest}")
+    } else if imap.eq_ignore_ascii_case(&smtp) {
+        crate::i18n::tr1("Your password will be sent to {}.", &safe_imap)
     } else {
-        crate::i18n::tr_fmt(
-            "Found settings published by {}. Your password will be sent to {} (IMAP) and {} (SMTP).",
-            &[&source, &safe_imap, &safe_smtp],
+        crate::i18n::tr2(
+            "Your password will be sent to {} (IMAP) and {} (SMTP).",
+            &safe_imap,
+            &safe_smtp,
         )
     };
-    let outside: Vec<String> = if let Some(arr) = settings["outsideHosts"].as_array() {
+
+    let ispdb_hosts: Option<Vec<String>> = values["ispdbHosts"].as_array().map(|arr| {
         arr.iter()
             .filter_map(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .collect()
-    } else if settings["ispdb"] == true {
+    });
+    let outside: Vec<String> = if unchanged_autoconfig && values["outsideHosts"].is_array() {
+        values["outsideHosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else if unchanged_autoconfig && values["ispdb"] == true {
         vec![]
     } else {
-        outside_hosts(&imap, &smtp, email, None)
+        outside_hosts(&imap, &smtp, email, ispdb_hosts.as_deref())
     };
     match outside.as_slice() {
         [one] => {
@@ -341,12 +415,12 @@ fn lookup_with(
         let mut v = Value::Object(found);
         let imap = val(&v, "/imapHost");
         let smtp = val(&v, "/smtpHost");
-        let outside = if is_ispdb {
-            vec![]
+        let (outside, ispdb_hosts) = if is_ispdb {
+            (vec![], Some(vec![imap.clone(), smtp.clone()]))
         } else {
             let initial = outside_hosts(&imap, &smtp, email, None);
             if initial.is_empty() {
-                vec![]
+                (vec![], None)
             } else {
                 // Check whether Mozilla's ISPDB entry for this domain names the same host(s).
                 let ispdb_hosts = match try_parse(fetch(agent, &endpoints.ispdb, deadline)).0 {
@@ -363,13 +437,19 @@ fn lookup_with(
                     }
                     None => None,
                 };
-                outside_hosts(&imap, &smtp, email, ispdb_hosts.as_deref())
+                let out = outside_hosts(&imap, &smtp, email, ispdb_hosts.as_deref());
+                (out, ispdb_hosts)
             }
         };
         v["found"] = json!(true);
         v["source"] = json!(source_url.split('/').nth(2).unwrap_or(""));
         v["ispdb"] = json!(is_ispdb);
         v["outsideHosts"] = json!(outside);
+        v["autoconfigImapHost"] = json!(imap);
+        v["autoconfigSmtpHost"] = json!(smtp);
+        if let Some(hosts) = ispdb_hosts {
+            v["ispdbHosts"] = json!(hosts);
+        }
         return v;
     }
 
@@ -553,6 +633,7 @@ mod tests {
         assert_eq!(parsed["smtpHost"], "smtp.bank.test");
         assert_eq!(outside_hosts("evil.test", "smtp.bank.test", "ann@bank.test", None), vec!["evil.test"]);
         let mut v = parsed;
+        v["found"] = json!(true);
         v["source"] = json!("autoconfig.bank.test");
         let note = setup_note(&v, "ann@bank.test");
         assert!(note.contains("evil.test"), "note must name evil.test: {note}");
@@ -562,6 +643,7 @@ mod tests {
         // Same-domain hosts do not trigger the outside-domain note.
         let same = Value::Object(parse(&sample_xml("imap.bank.test", "993", "smtp.bank.test", "587"), "ann@bank.test").unwrap());
         let mut same = same;
+        same["found"] = json!(true);
         same["source"] = json!("autoconfig.bank.test");
         let note = setup_note(&same, "ann@bank.test");
         assert!(note.contains("imap.bank.test") && note.contains("smtp.bank.test"), "{note}");

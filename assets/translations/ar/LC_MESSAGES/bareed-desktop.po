@@ -7488,3 +7488,27 @@ msgstr "تغيّر مفتاح المستلم"
 
 msgid "Trust new key & send"
 msgstr "الوثوق بالمفتاح الجديد والإرسال"
+
+msgid "No encryption key returned (removed: {})"
+msgstr "لم يُرجَع مفتاح تشفير (أُزيل: {})"
+
+msgid "Added: {} · Removed: {}"
+msgstr "أُضيف: {} · أُزيل: {}"
+
+msgid "Added: {}"
+msgstr "أُضيف: {}"
+
+msgid "Removed: {}"
+msgstr "أُزيل: {}"
+
+msgid "Proton no longer returned an encryption key for one or more recipients. Sending would not be end-to-end encrypted. Review the changes below before sending."
+msgstr "لم تعد Proton تُرجع مفتاح تشفير لواحد أو أكثر من المستلمين. لن تكون الرسالة مشفّرة من طرف إلى طرف. راجع التغييرات أدناه قبل الإرسال."
+
+msgid "Recipient Proton encryption keys changed. This is normal after a key rotation, or could mean a key was altered. Review the changes below before sending."
+msgstr "تغيّرت مفاتيح تشفير Proton للمستلمين. هذا طبيعي بعد تدوير المفاتيح، أو قد يعني أنه تم تعديل أحد المفاتيح. راجع التغييرات أدناه قبل الإرسال."
+
+msgid "Your password will be sent to {}."
+msgstr "ستُرسل كلمة المرور إلى {}."
+
+msgid "Your password will be sent to {} (IMAP) and {} (SMTP)."
+msgstr "ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
