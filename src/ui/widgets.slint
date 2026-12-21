@@ -14,7 +14,7 @@ export global Toolbar {
     in property <bool> mac;
     public pure function dropdown(name: string) -> bool {
         return name == "Move" || name == "Quick steps" || name == "Categorize" || name == "Snooze"
-            || name == "Junk" || name == "Not junk";
+            || name == "Junk" || name == "Not junk" || name == "Report" || name == "Rules";
     }
     public pure function button-width(label-width: length, menu: bool, primary: bool) -> length {
         return ActionMetrics.ribbon-width(label-width, menu, primary);
@@ -25,13 +25,13 @@ export global Toolbar {
         if (name == "Duplicate") { return { icon: Icons.new, hint: @tr("Duplicate") }; }
         if (name == "Move up") { return { icon: Icons.move, hint: @tr("Move up") }; }
         if (name == "Move down") { return { icon: Icons.move, hint: @tr("Move down") }; }
-        if (name == "Compose") { return { icon: Icons.compose, hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Compose") { return { icon: Icons.compose, hint: @tr("New mail") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
         if (name == "New folder") { return { icon: Icons.new-folder, hint: @tr("New folder") }; }
         if (name == "Reply") { return { icon: Dir.rtl ? Icons.forward : Icons.reply, hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
         if (name == "Reply all") { return { icon: Dir.rtl ? Icons.reply-all-rtl : Icons.reply-all, hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
         if (name == "Forward") { return { icon: Dir.rtl ? Icons.reply : Icons.forward, hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
         if (name == "Categorize") { return { icon: Icons.categorize, hint: @tr("Categorize") }; }
-        if (name == "Archive") { return { icon: Icons.archive, hint: @tr("action" => "Archive") }; }
+        if (name == "Archive") { return { icon: Icons.archive, hint: @tr("action" => "Archive") + (mac ? "" : " (Backspace)") }; }
         if (name == "Trash") { return { icon: Icons.delete, hint: @tr("Delete") + " (Del)" }; }
         if (name == "More") { return { icon: Icons.more, hint: @tr("More") }; }
         if (name == "Accept") { return { icon: Icons.accept, hint: @tr("Accept") }; }
@@ -72,7 +72,9 @@ export global Toolbar {
         if (name == "Mark read") { return { icon: Icons.read, hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
         if (name == "Mark unread") { return { icon: Icons.unread, hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
         if (name == "Pin" || name == "Unpin") { return { icon: Icons.pin, hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
-        if (name == "Undo") { return { icon: Dir.rtl ? Icons.undo-rtl : Icons.undo, hint: @tr("Undo") }; }
+        if (name == "Undo") { return { icon: Dir.rtl ? Icons.undo-rtl : Icons.undo, hint: @tr("Undo") + (mac ? " (Cmd+Z)" : " (Ctrl+Z)") }; }
+        if (name == "Report") { return { icon: Icons.junk, hint: @tr("Report junk or phishing") }; }
+        if (name == "Rules") { return { icon: Icons.rules, hint: @tr("Rules") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: Icons.clock, hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
         if (name == "Quick steps") { return { icon: Icons.quick, hint: @tr("Quick steps") }; }
         if (name == "Sweep") { return { icon: Icons.sweep, hint: @tr("Sweep") }; }
