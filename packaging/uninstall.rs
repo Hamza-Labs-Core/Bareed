@@ -42,6 +42,17 @@ fn windows_path(path: &Path) -> String {
     path.display().to_string().replace('/', "\\")
 }
 
+/// A path for the command prompt, without the `\\?\` a resolved one starts
+/// with, which some of its commands don't take.
+#[cfg(windows)]
+fn prompt_path(path: &Path) -> String {
+    let path = windows_path(path);
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => path,
+    }
+}
+
 /// Bareed's entry in the Uninstall key, for an install in `dir` taking
 /// `size` KiB.
 pub fn entry(dir: &Path, size: u32) -> Vec<(&'static str, Value)> {
@@ -86,11 +97,21 @@ pub struct Scope {
     pub container: bool,
     /// The desktop, for a Bareed shortcut the user made there.
     pub desktop: Option<PathBuf>,
+    /// The user's own folders, where the running uninstaller may wait when
+    /// the install is a link to another drive.
+    pub own: Vec<PathBuf>,
 }
 
 impl Scope {
     pub fn isolated() -> Scope {
-        Scope { registry: None, container: false, desktop: None }
+        Scope { registry: None, container: false, desktop: None, own: Vec::new() }
+    }
+
+    /// The key whose commands Windows runs once as this user next signs in:
+    /// RunOnce, beside the Uninstall key.
+    pub fn run_once(&self) -> Option<String> {
+        let (parent, _) = self.registry.as_ref()?.rsplit_once('\\')?;
+        Some(format!(r"{parent}\RunOnce"))
     }
 
     #[cfg(windows)]
@@ -98,11 +119,19 @@ impl Scope {
         use windows_sys::Win32::UI::Shell::FOLDERID_Desktop;
         match env::var(TEST_ROOT) {
             Ok(root) => Scope { registry: test_parent(&root), ..Scope::isolated() },
-            Err(_) => Scope {
-                registry: Some(UNINSTALL_KEY.into()),
-                container: true,
-                desktop: known(&FOLDERID_Desktop),
-            },
+            Err(_) => {
+                use windows_sys::Win32::UI::Shell::{
+                    FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile,
+                    FOLDERID_RoamingAppData,
+                };
+                let own = [&FOLDERID_LocalAppData, &FOLDERID_RoamingAppData, &FOLDERID_Profile, &FOLDERID_Documents, &FOLDERID_Downloads];
+                Scope {
+                    registry: Some(UNINSTALL_KEY.into()),
+                    container: true,
+                    desktop: known(&FOLDERID_Desktop),
+                    own: own.into_iter().filter_map(known).collect(),
+                }
+            }
         }
     }
 }
@@ -477,7 +506,7 @@ fn finish(plan: &Plan) -> Result<Option<PathBuf>> {
     let parked = if running.is_file() {
         // The uninstaller Settings started waits for the copy this is, so
         // its image is still in use: it can be moved but not deleted.
-        Some(park(&running, &plan.worker).map_err(|e| failed(&running, &e))?)
+        Some(park(&running, &plan.worker, &plan.scope.own).map_err(|e| failed(&running, &e))?)
     } else {
         None
     };
@@ -512,6 +541,12 @@ fn finish(plan: &Plan) -> Result<Option<PathBuf>> {
         let gone = fs::remove_file(parked).is_ok();
         if gone {
             unpark(parked, &plan.worker);
+        }
+        #[cfg(windows)]
+        if !gone {
+            if let Some(folder) = parked.parent().filter(|f| *f != plan.worker) {
+                remove_at_sign_in(&plan.scope, folder);
+            }
         }
         !gone
     }))
@@ -604,22 +639,30 @@ pub fn run(
 /// Moves a running image out of the install folder, which Windows allows only
 /// on the same drive: into the folder this copy runs from, so it goes with
 /// it, or, when that is on another drive, into a new folder next to the
-/// install. Returns where it went.
-fn park(path: &Path, worker: &Path) -> io::Result<PathBuf> {
+/// install, in one of the user's own folders, or at the top of the drive.
+/// Returns where it went.
+fn park(path: &Path, worker: &Path, own: &[PathBuf]) -> io::Result<PathBuf> {
     let name = format!("{WORKER}{}.exe", uuid::Uuid::new_v4().simple());
     let beside = worker.join(&name);
     if fs::rename(path, &beside).is_ok() {
         return Ok(beside);
     }
     // <programs>/Bareed/current/BareedUninstall.exe. When Bareed is a link to
-    // another drive, the top of that drive is on the uninstaller's drive. The
-    // folder the link points to and the one around it are not used: a folder
-    // left there would keep them, and the link, from going.
+    // another drive, a folder of the user's own on that drive, or else its
+    // top, is on the uninstaller's drive. The folder the link points to and
+    // the one around it are not used: a folder left there would keep them,
+    // and the link, from going.
     let base = path.ancestors().nth(2).ok_or(io::ErrorKind::NotFound)?;
     let mut places: Vec<PathBuf> = base.parent().map(Path::to_owned).into_iter().collect();
     if let Ok(real) = fs::canonicalize(base) {
         let top = real.ancestors().last().unwrap_or(&real);
-        if top != real && Some(top) != real.parent() {
+        let allowed = |place: &Path| !place.starts_with(&real) && Some(place) != real.parent();
+        for place in own.iter().filter_map(|p| fs::canonicalize(p).ok()) {
+            if place.starts_with(top) && allowed(&place) && !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        if top != real && allowed(top) {
             places.push(top.to_owned());
         }
     }
@@ -710,17 +753,56 @@ fn system_folder() -> Option<PathBuf> {
     (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
 }
 
-/// The hidden command prompt that removes `folders` after a few seconds. It
-/// names programs by their full path and starts in System32: a command prompt
-/// looks for a bare name in its working folder first, and anything running as
-/// this user can put a ping.exe in %TEMP%.
+/// Formats the HKCU `RunOnce` cleanup command, disabling delayed expansion
+/// (`/v:off`) to match `cleanup` and enforcing Windows' 260 UTF-16 code-unit
+/// limit.
 #[cfg(windows)]
-fn cleanup(system: &Path, folders: &[PathBuf]) -> Option<std::process::Command> {
+fn run_once_command(system: &Path, folder: &Path) -> Option<String> {
+    let line = format!(
+        "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
+        windows_path(&system.join("cmd.exe")),
+        prompt_path(folder)
+    );
+    if line.contains('%') || line.encode_utf16().count() > 260 {
+        return None;
+    }
+    Some(line)
+}
+
+/// Asks Windows to remove a folder `park` made outside %TEMP% when this user
+/// next signs in, in case the clean-up as uninstall exits cannot. That
+/// clean-up takes the request back once the folder is gone.
+#[cfg(windows)]
+fn remove_at_sign_in(scope: &Scope, folder: &Path) {
+    let (Some(key), Some(system), Some(name)) = (scope.run_once(), system_folder(), folder.file_name()) else {
+        return;
+    };
+    let Some(line) = run_once_command(&system, folder) else {
+        return;
+    };
+    let (parent, key) = key.rsplit_once('\\').unwrap();
+    let _ = registry::write(parent, key, &[(&name.to_string_lossy(), Value::Text(line))]);
+}
+
+/// The hidden command prompt that removes `folders` after a few seconds, and
+/// for each one that went, the request `remove_at_sign_in` left under
+/// `run_once`. It names programs by their full path and starts in System32:
+/// a command prompt looks for a bare name in its working folder first, and
+/// anything running as this user can put a ping.exe in %TEMP%.
+#[cfg(windows)]
+fn cleanup(system: &Path, folders: &[PathBuf], run_once: Option<&str>) -> Option<std::process::Command> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut line = format!("\"{}\" -n 6 127.0.0.1 >nul", windows_path(&system.join("ping.exe")));
     for folder in folders {
-        line.push_str(&format!(" & rd /s /q \"{}\"", windows_path(folder)));
+        let folder = prompt_path(folder);
+        line.push_str(&format!(" & rd /s /q \"{folder}\""));
+        if let (Some(key), Some((_, name))) = (run_once, folder.rsplit_once('\\')) {
+            line.push_str(&format!(
+                " & (if not exist \"{folder}\" \"{}\" delete \"HKCU\\{key}\" /v \"{name}\" /f >nul 2>nul)",
+                windows_path(&system.join("reg.exe"))
+            ));
+        }
     }
     if line.contains('%') {
         return None;
@@ -735,9 +817,9 @@ fn cleanup(system: &Path, folders: &[PathBuf]) -> Option<std::process::Command> 
 
 /// Run by the copy in %TEMP% as it exits: removes its folder, and the one
 /// holding the uninstaller that started it if that had to be moved elsewhere,
-/// once both programs are gone.
+/// once both programs are gone. `run_once` is `Scope::run_once`.
 #[cfg(windows)]
-pub fn leave(parked: Option<&Path>) {
+pub fn leave(parked: Option<&Path>, run_once: Option<&str>) {
     let mut folders: Vec<_> = worker().into_iter().collect();
     if let Some(folder) = parked.and_then(Path::parent) {
         let ours = folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORKER));
@@ -752,7 +834,7 @@ pub fn leave(parked: Option<&Path>) {
         delete_at_restart(folder);
     }
     if !folders.is_empty() {
-        if let Some(mut command) = system_folder().and_then(|system| cleanup(&system, &folders)) {
+        if let Some(mut command) = system_folder().and_then(|system| cleanup(&system, &folders, run_once)) {
             let _ = command.spawn();
         }
     }
@@ -1053,14 +1135,14 @@ mod tests {
         fs::create_dir_all(packages.join("HamzaLabs.Bareed.AttachmentViewer.4242.0123456789abcdef").join("AC")).unwrap();
         fs::create_dir_all(packages.join(format!("{CONTAINER}s"))).unwrap();
         // Registered as install and update do.
-        let scope = Scope { registry: Some(parent.clone()), container: false, desktop: Some(desktop.clone()) };
+        let scope = Scope { registry: Some(parent.clone()), desktop: Some(desktop.clone()), ..Scope::isolated() };
         register(&dir, &scope).unwrap();
         assert_eq!(registry::read(&parent, NAME, "EstimatedSize"), Some(Value::Number(size(&dir))));
         // The uninstaller Settings started is still running from the app
         // folder: here a copy of cmd.exe that waits on its input.
         fs::copy(system_folder().unwrap().join("cmd.exe"), dir.join(UNINSTALLER)).unwrap();
         let _running = Running(
-            std::process::Command::new(dir.join(UNINSTALLER))
+            std::process::Command::new(windows_path(&dir.join(UNINSTALLER)))
                 .arg("/d")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
@@ -1161,7 +1243,7 @@ mod tests {
         fn start_uninstaller(&self) -> Running {
             let exe = self.plan.dir.join(UNINSTALLER);
             fs::copy(system_folder().unwrap().join("cmd.exe"), &exe).unwrap();
-            waiting(std::process::Command::new(exe).arg("/d"))
+            waiting(std::process::Command::new(windows_path(&exe)).arg("/d"))
         }
     }
 
@@ -1219,12 +1301,12 @@ mod tests {
             .status()
             .unwrap();
         fs::remove_file(&ran).unwrap();
-        let mut command = cleanup(&system, &folders).unwrap();
+        let mut command = cleanup(&system, &folders, None).unwrap();
         assert_eq!(command.get_current_dir(), Some(system.as_path()));
         assert!(command.env("PATH", &planted).status().unwrap().success());
         assert!(!ran.exists(), "the planted ping ran");
         assert!(!folders[0].exists() && !folders[1].exists());
-        assert!(cleanup(&system, &[temp.path().join("%PATH%")]).is_none());
+        assert!(cleanup(&system, &[temp.path().join("%PATH%")], None).is_none());
     }
 
     #[cfg(windows)]
@@ -1238,10 +1320,52 @@ mod tests {
         let parked = done.parked.unwrap();
         let folder = parked.parent().unwrap();
         assert_eq!(folder.parent().unwrap(), sandbox.temp.path().join("Local/Programs"));
-        assert!(folder.file_name().unwrap().to_string_lossy().starts_with(WORKER));
+        let name = folder.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(WORKER));
+        // Windows removes it at the next sign-in, unless the clean-up as
+        // uninstall exits does first. That one tries while the uninstaller
+        // still runs, and again after.
+        let run_once = sandbox.plan.scope.run_once().unwrap();
+        let (key, value) = (run_once.rsplit_once('\\').unwrap(), name.as_ref());
+        let asked = || registry::read(key.0, key.1, value);
+        assert_eq!(
+            asked(),
+            Some(Value::Text(format!(
+                "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
+                windows_path(&system_folder().unwrap().join("cmd.exe")),
+                windows_path(folder)
+            )))
+        );
+        let clean = || cleanup(&system_folder().unwrap(), &[folder.to_owned()], Some(&run_once)).unwrap().status().unwrap();
+        assert!(clean().success());
+        assert!(folder.exists() && asked().is_some());
         drop(running);
-        assert!(cleanup(&system_folder().unwrap(), &[folder.to_owned()]).unwrap().status().unwrap().success());
-        assert!(!folder.exists());
+        assert!(clean().success());
+        assert!(!folder.exists() && asked().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_once_command_disables_delayed_expansion_and_counts_utf16_units() {
+        let system = Path::new(r"C:\Windows\System32");
+        let bang = Path::new(r"C:\Users\me!here\AppData\Local\Programs\.bareed-uninstaller-1");
+        let cmd = run_once_command(system, bang).unwrap();
+        assert!(cmd.contains(" /v:off "));
+        assert!(cmd.contains("me!here"));
+
+        // Construct a Unicode path whose UTF-8 byte length exceeds 260 while
+        // its UTF-16 code-unit length stays within Windows' 260-char limit.
+        let prefix = r"C:\Users\";
+        let arabic = "مجلد".repeat(30); // 120 UTF-16 units, 240 UTF-8 bytes
+        let unicode_path = PathBuf::from(format!("{prefix}{arabic}"));
+        let unicode_cmd = run_once_command(system, &unicode_path)
+            .expect("UTF-16 <= 260 must be accepted even when UTF-8 bytes > 260");
+        assert!(unicode_cmd.len() > 260);
+        assert!(unicode_cmd.encode_utf16().count() <= 260);
+
+        // Exceeding 260 UTF-16 code units must still be rejected.
+        let too_long = PathBuf::from(format!("{prefix}{}", "a".repeat(240)));
+        assert!(run_once_command(system, &too_long).is_none());
     }
 
     /// %LOCALAPPDATA%\Programs\Bareed is a link to another drive.
@@ -1254,8 +1378,23 @@ mod tests {
             eprintln!("The build folder and %TEMP% share a drive; not run.");
             return;
         }
+        // A folder of the user's own on that drive comes first; the top of
+        // the drive only when there is none.
+        for own in [true, false] {
+            link_to_another_drive(&build, own);
+        }
+    }
+
+    #[cfg(windows)]
+    fn link_to_another_drive(build: &Path, own: bool) {
         let other = tempfile::tempdir_in(build).unwrap();
-        let sandbox = Sandbox::new();
+        let mut sandbox = Sandbox::new();
+        let documents = other.path().join("Documents");
+        if own {
+            fs::create_dir(&documents).unwrap();
+            // Elsewhere, or the folder the link points to: never used.
+            sandbox.plan.scope.own = vec![env::temp_dir(), other.path().join("Apps/Bareed"), documents.clone()];
+        }
         let base = sandbox.plan.dir.parent().unwrap();
         let moved = other.path().join("Apps/Bareed");
         fs::create_dir(other.path().join("Apps")).unwrap();
@@ -1271,12 +1410,17 @@ mod tests {
         let parked = done.parked.unwrap();
         let folder = parked.parent().unwrap().to_owned();
         let top = other.path().canonicalize().unwrap().ancestors().last().unwrap().to_owned();
-        assert_eq!(folder.parent(), Some(top.as_path()), "{parked:?}");
+        let place = if own { documents.canonicalize().unwrap() } else { top };
+        assert_eq!(folder.parent(), Some(place.as_path()), "{parked:?}");
         // The folder the link pointed to and the link are gone.
         assert!(sandbox.gone() && !moved.exists() && !base.is_symlink());
         drop(running);
-        assert!(cleanup(&system_folder().unwrap(), &[folder.clone()]).unwrap().status().unwrap().success());
-        assert!(!folder.exists());
+        let run_once = sandbox.plan.scope.run_once().unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        let (parent, key) = run_once.rsplit_once('\\').unwrap();
+        assert!(registry::read(parent, key, &name).is_some());
+        assert!(cleanup(&system_folder().unwrap(), &[folder.clone()], Some(&run_once)).unwrap().status().unwrap().success());
+        assert!(!folder.exists() && registry::read(parent, key, &name).is_none());
     }
 
     #[cfg(windows)]

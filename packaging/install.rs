@@ -2,11 +2,12 @@
 use std::path::PathBuf;
 use crate::{closing::{close, settle, Hold}, paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
+#[cfg(any(windows, test))]
+use std::thread;
 use std::{
     fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::Duration,
 };
 
@@ -33,7 +34,7 @@ pub use crate::paths::managed_version as version;
 /// Where switch keeps what an unfinished uninstall left while it installs:
 /// beside the app's folder, under a name the stage sweep never matches.
 fn aside(current: &Path) -> std::path::PathBuf {
-    current.with_file_name(".bareed-unfinished-uninstall")
+    set_aside(current)
 }
 
 /// Undoes a switch that stopped after setting the leftover uninstaller aside:
@@ -105,12 +106,43 @@ fn switch(
     // here or when setup next starts (see the top of this function and
     // `recover`), so Settings > Apps can still run it.
     let unfinished = unfinished_uninstall(current);
+    let given = next;
+    let mut next = next.to_owned();
     if unfinished {
-        settle(current, false, hold, || fs::rename(current, aside(current)))?;
+        // Wait for Windows to release the new copy while the uninstaller is
+        // still in place, so being stopped then leaves Settings > Apps
+        // something to run. Moved once, the copy moves again at once.
+        let ready = next.with_file_name("ready");
+        settle(&next, true, hold, || fs::rename(&next, &ready))?;
+        next = ready;
+        if let Err(e) = settle(current, false, hold, || fs::rename(current, aside(current))) {
+            if let Err(restore_err) = settle(&next, true, hold, || fs::rename(&next, given)) {
+                return Err(format!("{e}; could not restore staged copy: {restore_err}").into());
+            }
+            return Err(e.into());
+        }
     }
-    let result = replace(current, next, &previous, &desired, register, hold);
+    let result = replace(current, &next, &previous, &desired, register, hold);
     if unfinished {
-        restore_aside(current)?;
+        let rollback_err = if result.is_err() && next.exists() {
+            settle(&next, true, hold, || fs::rename(&next, given)).err()
+        } else {
+            None
+        };
+        let aside_err = restore_aside(current).err();
+        if let Err(orig) = result {
+            let mut msg = orig.to_string();
+            if let Some(re) = rollback_err {
+                msg.push_str(&format!("; could not restore staged copy: {re}"));
+            }
+            if let Some(ae) = aside_err {
+                msg.push_str(&format!("; could not restore previous uninstaller: {ae}"));
+            }
+            return Err(msg.into());
+        }
+        if let Some(ae) = aside_err {
+            return Err(ae.into());
+        }
     }
     result
 }
@@ -581,9 +613,10 @@ fn installs_over_what_an_unfinished_uninstall_left() {
     }
 }
 
-/// Setup stopped right after setting the leftover uninstaller aside: the
-/// uninstaller is not in the app's folder, but the next setup puts it back
-/// before anything else, also when that setup fails too.
+/// Setup stopped while it waits for the new copy keeps the uninstaller in
+/// place. Stopped right after setting it aside, the uninstaller is not in
+/// the app's folder, but the next setup puts it back before anything else,
+/// also when that setup fails too.
 #[cfg(windows)]
 #[test]
 fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
@@ -627,7 +660,10 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(3));
-        assert!(!dir.exists() && tmp.path().join(".bareed-unfinished-uninstall/BareedUninstall.exe").is_file());
+        assert_eq!(fs::read(dir.join("BareedUninstall.exe")).unwrap(), b"uninstaller");
+        assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
+        // The two moves after that take no wait; stopped between them:
+        fs::rename(&dir, tmp.path().join(".bareed-unfinished-uninstall")).unwrap();
     };
     let uninstaller = || fs::read(dir.join("BareedUninstall.exe")).unwrap();
     let next = tmp.path().join(".bareed-stage-xY7z42/app");

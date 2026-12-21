@@ -175,7 +175,7 @@ mod windows {
         } else {
             interactive(&dir, &mut plan)
         };
-        uninstall::leave(result.as_ref().ok().and_then(|p| p.as_deref()));
+        uninstall::leave(result.as_ref().ok().and_then(|p| p.as_deref()), plan.scope.run_once().as_deref());
         result.map(|_| ())
     }
 
