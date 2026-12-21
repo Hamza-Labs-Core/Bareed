@@ -556,6 +556,19 @@ fn workspace_available(ui: &Desktop) -> bool {
     ui.get_form().is_empty() && !ui.get_cat_manage_open()
 }
 
+fn dispatch_held_invite_rsvp(
+    send: &WorkQueues,
+    w: &mut Workspace,
+    ui: &Desktop,
+    event_id: &str,
+    response: &str,
+) {
+    if let Some((account, mut request)) = w.held_invite_rsvp_request(event_id, response) {
+        request["account"] = json!(account);
+        dispatch(send, w, ui, Ok(Some(request)));
+    }
+}
+
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
     match req {
@@ -2591,19 +2604,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     ui.on_respond_held_invite({
+        let send = send.clone();
         let weak = ui.as_weak();
         move |event_id, response| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 let id = event_id.to_string();
                 let resp = response.to_string();
-                let mut req = None;
-                with_state(|w| req = w.held_invite_rsvp_request(&id, &resp));
-                if let Some((account, request)) = req {
-                    if !background(&account, request) {
-                        ui.set_status(i18n::tr("Busy. Try again in a moment.").into());
-                    }
-                }
+                with_state(|w| dispatch_held_invite_rsvp(&send, w, &ui, &id, &resp));
             }
         }
     });
@@ -4115,4 +4123,50 @@ fn startup_panic_becomes_visible_error() {
 fn setup_close_respects_restart() {
     assert!(!can_close_for_setup(true, true));
     assert!(can_close_for_setup(true, false));
+}
+
+#[test]
+fn sec21_held_invite_rsvp_dispatches_in_foreground_not_background() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(store::Store::open(dir.path()).unwrap());
+    store
+        .save_config(
+            "a",
+            &json!({"id": "a", "provider": "outlook", "email": "me@outlook.com"}),
+        )
+        .unwrap();
+    let ui = Desktop::new().unwrap();
+    let reader = reader::Reader::new(store.clone(), ui.as_weak());
+    let mut w = Workspace::new(reader, store.accounts().unwrap()).unwrap();
+    let (sign_in, _) = mpsc::sync_channel(4);
+    let (local, _) = mpsc::sync_channel(4);
+    let (provider, provider_rx) = mpsc::sync_channel(4);
+    let (inspect, _) = mpsc::sync_channel(4);
+    let (toggles, _) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        sign_in,
+        local,
+        provider,
+        inspect,
+        toggles,
+    };
+
+    dispatch_held_invite_rsvp(&queues, &mut w, &ui, "ev-held-1", "decline");
+    let work = provider_rx
+        .try_recv()
+        .expect("held-invite RSVP must be submitted to the provider queue");
+    assert_ne!(
+        work.view,
+        u64::MAX,
+        "held-invite RSVP must dispatch in foreground so completion refreshes UI and modal"
+    );
+    assert_eq!(work.view, w.view_version);
+    assert_eq!(work.form, w.form_version);
+    assert_eq!(work.account, "a");
+    assert_eq!(work.request["op"], "rsvp");
+    assert_eq!(work.request["body"]["event"], "ev-held-1");
+    assert_eq!(work.request["body"]["response"], "decline");
+    assert_eq!(work.request["body"]["sendResponse"], false);
+    assert_eq!(ui.get_status().as_str(), i18n::tr("Working..."));
 }

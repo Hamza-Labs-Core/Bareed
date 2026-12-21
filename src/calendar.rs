@@ -269,6 +269,9 @@ pub struct HeldInvite {
     pub id: String,
     pub subject: String,
     pub when: String,
+    /// Raw RFC 3339 start timestamp for chronological sorting independent of locale formatting.
+    pub start_ts: Option<i64>,
+    pub start_raw: String,
     pub organizer_name: String,
     pub organizer_address: String,
     pub location: String,
@@ -278,9 +281,11 @@ impl HeldInvite {
     pub fn from_event(v: &Value) -> Self {
         let subject = val(v, "/subject");
         let start_raw = val(v, "/start/dateTime");
-        let when = chrono::DateTime::parse_from_rfc3339(&start_raw)
+        let parsed = chrono::DateTime::parse_from_rfc3339(&start_raw).ok();
+        let start_ts = parsed.map(|d| d.timestamp());
+        let when = parsed
             .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
-            .unwrap_or_else(|_| start_raw.chars().take(16).collect());
+            .unwrap_or_else(|| start_raw.chars().take(16).collect());
         Self {
             id: val(v, "/id"),
             subject: if subject.trim().is_empty() {
@@ -289,6 +294,8 @@ impl HeldInvite {
                 crate::bidi::strip_bidi_controls(&subject)
             },
             when,
+            start_ts,
+            start_raw,
             organizer_name: crate::bidi::strip_bidi_controls(&val(v, "/organizer/emailAddress/name")),
             organizer_address: val(v, "/organizer/emailAddress/address").trim().to_owned(),
             location: crate::bidi::strip_bidi_controls(&val(v, "/location/displayName")),

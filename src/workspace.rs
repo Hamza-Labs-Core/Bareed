@@ -4303,7 +4303,7 @@ impl Workspace {
                     "event": event_id,
                     "response": response,
                     "comment": "",
-                    "sendResponse": true,
+                    "sendResponse": response != "decline",
                 }
             }),
         ))
@@ -31319,6 +31319,76 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert!(
             status.contains("2 rule sends are waiting to retry."),
             "sync_status must report retrying sends: {status}"
+        );
+    }
+
+    #[test]
+    fn sec21_held_invite_rsvp_suppresses_decline_receipt_and_refresh_updates_modal() {
+        let mut v = View::new(false, &[]);
+        v.store
+            .save_config(
+                "a",
+                &json!({
+                    "id": "a",
+                    "provider": "outlook",
+                    "email": "me@outlook.com"
+                }),
+            )
+            .unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+
+        // 1. Declining a held unknown-organizer invite MUST send sendResponse=false
+        //    so spammers receive no confirmation; Accept/Tentative still send true.
+        let (acct, decline) = v.w.held_invite_rsvp_request("ev-1", "decline").unwrap();
+        assert_eq!(acct, "a");
+        assert_eq!(decline["op"], "rsvp");
+        assert_eq!(decline["body"]["event"], "ev-1");
+        assert_eq!(decline["body"]["sendResponse"], false);
+
+        let (_, accept) = v.w.held_invite_rsvp_request("ev-1", "accept").unwrap();
+        assert_eq!(accept["body"]["sendResponse"], true);
+
+        let (_, tentative) = v.w.held_invite_rsvp_request("ev-1", "tentativelyAccept").unwrap();
+        assert_eq!(tentative["body"]["sendResponse"], true);
+
+        // 2. Responding to the held invite and refreshing the Calendar view updates
+        //    cal_held_invites, clears the banner, and closes the held-invites modal.
+        let day = chrono::Local::now().date_naive();
+        let start = format!("{}T10:00:00Z", day.format("%Y-%m-%d"));
+        let end = format!("{}T11:00:00Z", day.format("%Y-%m-%d"));
+        v.store
+            .save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "ev-held",
+                    "subject": "Unknown Invite",
+                    "calendarId": "primary",
+                    "isOrganizer": false,
+                    "isCancelled": false,
+                    "responseRequested": true,
+                    "responseStatus": {"response": "notResponded"},
+                    "organizer": {"emailAddress": {"name": "Stranger", "address": "stranger@outside.test"}},
+                    "start": {"dateTime": start, "timeZone": "UTC"},
+                    "end": {"dateTime": end, "timeZone": "UTC"}
+                }),
+            )
+            .unwrap();
+        v.w.section("Calendar", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_cal_held_invites().row_count(), 1);
+        assert!(!v.ui.get_cal_held_banner().is_empty());
+
+        // User opens the held-invites modal, then declines (store removes event).
+        v.ui.set_cal_held_open(true);
+        v.store.remove("a", "calendar", "ev-held").unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_cal_held_invites().row_count(), 0);
+        assert!(v.ui.get_cal_held_banner().is_empty());
+        assert!(
+            !v.ui.get_cal_held_open(),
+            "held-invites modal must close when the last held invite is answered"
         );
     }
 }

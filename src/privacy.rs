@@ -22,18 +22,20 @@ pub enum PictureFetchRoute {
 ///
 /// Empty input returns `Ok(PictureFetchRoute::Direct)` (proxy off).
 /// `socks5://` is normalized to `socks5h://` so DNS queries resolve through the
-/// proxy instead of leaking locally.
+/// proxy instead of leaking locally. IDN hosts are punycoded and validated with
+/// `ureq::Proxy::new` so any URL rejected at fetch time is rejected on save.
 pub fn parse_picture_proxy(raw: &str) -> Result<PictureFetchRoute, String> {
+    let bad_url = || {
+        tr("Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080.").to_owned()
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(PictureFetchRoute::Direct);
     }
     if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(tr("Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080.").to_owned());
+        return Err(bad_url());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|_| {
-        tr("Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080.").to_owned()
-    })?;
+    let parsed = url::Url::parse(trimmed).map_err(|_| bad_url())?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
         return Err(
@@ -49,12 +51,37 @@ pub fn parse_picture_proxy(raw: &str) -> Result<PictureFetchRoute, String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(tr("Enter a proxy address without query parameters.").to_owned());
     }
-    let normalized = if scheme == "socks5" {
-        format!("socks5h://{}", &trimmed[9..])
+    // For socks5/socks5h (non-special schemes in WHATWG URL), re-parse authority
+    // under `http://` so IDN hosts are punycoded identically to `http://`/`https://`.
+    let out_scheme = if scheme == "socks5" {
+        "socks5h"
     } else {
-        trimmed.to_owned()
+        scheme.as_str()
     };
+    let normalized = if matches!(scheme.as_str(), "socks5" | "socks5h") {
+        let rest = trimmed
+            .split_once("://")
+            .map(|(_, r)| r)
+            .ok_or_else(bad_url)?;
+        let as_http = url::Url::parse(&format!("http://{rest}")).map_err(|_| bad_url())?;
+        let http_norm = as_http.as_str().trim_end_matches('/');
+        let authority = http_norm.strip_prefix("http://").ok_or_else(bad_url)?;
+        format!("{out_scheme}://{authority}")
+    } else {
+        parsed.as_str().trim_end_matches('/').to_owned()
+    };
+    ureq::Proxy::new(&normalized).map_err(|_| bad_url())?;
     Ok(PictureFetchRoute::UserProxy(normalized))
+}
+
+/// Resolves a persisted picture-proxy string into a fetch route, failing closed
+/// (`None`) whenever a non-empty stored value is malformed or rejected by
+/// `parse_picture_proxy` instead of silently falling back to `Direct`.
+pub fn resolve_stored_picture_proxy(raw: &str) -> Option<PictureFetchRoute> {
+    if raw.trim().is_empty() {
+        return Some(PictureFetchRoute::Direct);
+    }
+    parse_picture_proxy(raw).ok()
 }
 
 /// Checks that a picture target URL is a public HTTPS destination before
@@ -145,14 +172,6 @@ const TRACKER_HOST_SUFFIXES: &[&str] = &[
     "readnotify.com",
     "pixel.monitor1.returnpath.net",
     "pixel.app.returnpath.net",
-    "list-manage.com",
-    "sendgrid.net",
-    "mandrillapp.com",
-    "mailgun.org",
-    "postmarkapp.com",
-    "sparkpostmail.com",
-    "customeriomail.com",
-    "intercom-mail.com",
     "r.superhuman.com",
     "t.dripemail2.com",
     "t.yesware.com",
@@ -278,7 +297,7 @@ fn parse_px(raw: &str) -> Option<u32> {
     if num.is_empty() {
         return None;
     }
-    num.parse::<u32>().ok().filter(|&n| n > 0)
+    num.parse::<u32>().ok()
 }
 
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -328,14 +347,175 @@ pub enum QrFinding {
     NonUrl,
 }
 
-/// Maximum scan edge for bounded QR detection (caps work on 12 MP images).
-const MAX_QR_SCAN_DIM: u32 = 1024;
+/// Maximum scan edge for bounded QR detection (caps grayscale buffer at 256 KiB).
+const MAX_QR_SCAN_DIM: u32 = 512;
+
+/// Maximum distinct `1:1:3:1:1` QR finder-pattern clusters allowed before
+/// invoking `rqrr::PreparedImage::detect_grids()` (guards against `O(C^3)`
+/// capstone-grouping blowup on crafted finder-grid images while allowing up to
+/// ~10 genuine QR codes in one image).
+const MAX_QR_FINDER_CANDIDATES: usize = 32;
+
+/// Returns `true` when 5 consecutive dark/light/dark/light/dark run lengths
+/// match the `1:1:3:1:1` QR finder-pattern ratio within ±50% per module.
+#[inline]
+fn matches_finder_ratio(r: [usize; 5]) -> bool {
+    let t = r[0] + r[1] + r[2] + r[3] + r[4];
+    if t < 7 {
+        return false;
+    }
+    let unit_ok = |x: usize| {
+        let v = x * 14;
+        v >= t && v <= 3 * t
+    };
+    let center_ok = {
+        let v = r[2] * 14;
+        v >= 3 * t && v <= 9 * t
+    };
+    unit_ok(r[0]) && unit_ok(r[1]) && center_ok && unit_ok(r[3]) && unit_ok(r[4])
+}
+
+/// Fast `O(W * H)` pre-scan counting distinct 2D `1:1:3:1:1` finder-pattern
+/// candidates. Aborts early and returns `true` as soon as more than
+/// `MAX_QR_FINDER_CANDIDATES` distinct finder clusters are found.
+fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
+    // Compute 8x8-tile adaptive mean threshold (matches rqrr's binarization).
+    const TILES: usize = 8;
+    let tw = (w / TILES).max(1);
+    let th = (h / TILES).max(1);
+    let gx = w.div_ceil(tw);
+    let gy = h.div_ceil(th);
+    let mut tile_thresh = vec![128u8; gx * gy];
+    for ty in 0..gy {
+        let y0 = ty * th;
+        let y1 = (y0 + th).min(h);
+        for tx in 0..gx {
+            let x0 = tx * tw;
+            let x1 = (x0 + tw).min(w);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = &luma[y * w + x0..y * w + x1];
+                for &v in row {
+                    sum += u64::from(v);
+                }
+                count += row.len() as u64;
+            }
+            if count > 0 {
+                tile_thresh[ty * gx + tx] = (sum / count) as u8;
+            }
+        }
+    }
+    let is_dark = |x: usize, y: usize| -> bool {
+        let thr = tile_thresh[(y / th).min(gy - 1) * gx + (x / tw).min(gx - 1)];
+        luma[y * w + x] < thr
+    };
+    let vertical_finder_at = |cx: usize, cy: usize, max_span: usize| -> bool {
+        if !is_dark(cx, cy) {
+            return false;
+        }
+        let mut up = cy;
+        let mut center_up = 0usize;
+        while up > 0 && center_up < max_span && is_dark(cx, up - 1) {
+            up -= 1;
+            center_up += 1;
+        }
+        let mut down = cy;
+        let mut center_down = 0usize;
+        while down + 1 < h && center_down < max_span && is_dark(cx, down + 1) {
+            down += 1;
+            center_down += 1;
+        }
+        let r2 = center_up + 1 + center_down;
+        let mut r1 = 0usize;
+        let mut p = up;
+        while p > 0 && r1 < max_span && !is_dark(cx, p - 1) {
+            p -= 1;
+            r1 += 1;
+        }
+        let mut r0 = 0usize;
+        while p > 0 && r0 < max_span && is_dark(cx, p - 1) {
+            p -= 1;
+            r0 += 1;
+        }
+        let mut r3 = 0usize;
+        let mut q = down + 1;
+        while q < h && r3 < max_span && !is_dark(cx, q) {
+            q += 1;
+            r3 += 1;
+        }
+        let mut r4 = 0usize;
+        while q < h && r4 < max_span && is_dark(cx, q) {
+            q += 1;
+            r4 += 1;
+        }
+        matches_finder_ratio([r0, r1, r2, r3, r4])
+    };
+
+    let mut centers: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_QR_FINDER_CANDIDATES + 1);
+    for y in 0..h {
+        let mut runs = [0usize; 5];
+        let mut state = 0usize; // 0:d, 1:l, 2:d, 3:l, 4:d
+        let mut x = 0usize;
+        while x < w {
+            let dark = is_dark(x, y);
+            let want_dark = (state & 1) == 0;
+            if dark == want_dark {
+                runs[state] += 1;
+            } else if state == 4 {
+                if matches_finder_ratio(runs) {
+                    let total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
+                    let cx = x - runs[4] - runs[3] - runs[2] / 2;
+                    let rad = (total / 2).max(2);
+                    let already = centers.iter().any(|&(px, py, prad)| {
+                        let d = rad.max(prad);
+                        cx.abs_diff(px) <= d && y.abs_diff(py) <= d
+                    });
+                    if !already && vertical_finder_at(cx, y, total) {
+                        centers.push((cx, y, rad));
+                        if centers.len() > MAX_QR_FINDER_CANDIDATES {
+                            return true;
+                        }
+                    }
+                }
+                // Shift dark-light-dark tail into runs[0..3] and start light run.
+                runs[0] = runs[2];
+                runs[1] = runs[3];
+                runs[2] = runs[4];
+                runs[3] = 1;
+                runs[4] = 0;
+                state = 3;
+            } else if runs[state] > 0 {
+                state += 1;
+                runs[state] = 1;
+            }
+            x += 1;
+        }
+        if state == 4 && matches_finder_ratio(runs) {
+            let total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
+            let cx = w - runs[4] - runs[3] - runs[2] / 2;
+            let rad = (total / 2).max(2);
+            let already = centers.iter().any(|&(px, py, prad)| {
+                let d = rad.max(prad);
+                cx.abs_diff(px) <= d && y.abs_diff(py) <= d
+            });
+            if !already && vertical_finder_at(cx, y, total) {
+                centers.push((cx, y, rad));
+                if centers.len() > MAX_QR_FINDER_CANDIDATES {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Bounded QR code scan on an RGBA8 pixel buffer (SEC-23).
 ///
-/// Downsamples large images (e.g. 12-megapixel photos) to at most `1024x1024`
-/// grayscale before scanning, keeping scan time tightly bounded. Returns `None`
-/// for plain photos without a QR code.
+/// Downsamples large images (e.g. 12-megapixel photos) to at most `512x512`
+/// grayscale, runs a linear-time finder-pattern density pre-scan to prevent
+/// `O(C^3)` capstone blowups on crafted images, and scans remaining grids for
+/// `UrlHost` rather than early-returning on a decoy `NonUrl` QR.
 pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
     if width < 21 || height < 21 {
         return None;
@@ -376,12 +556,16 @@ pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
             luma.push(y_val);
         }
     }
+    if exceeds_finder_candidate_limit(dst_w as usize, dst_h as usize, &luma) {
+        return None;
+    }
     let mut prepared =
         rqrr::PreparedImage::prepare_from_greyscale(dst_w as usize, dst_h as usize, |x, y| {
             luma[y * (dst_w as usize) + x]
         });
     let grids = prepared.detect_grids();
-    for grid in grids.into_iter().take(4) {
+    let mut fallback: Option<QrFinding> = None;
+    for grid in grids.into_iter().take(8) {
         if let Ok((_meta, content)) = grid.decode() {
             let trimmed = content.trim();
             if trimmed.is_empty() {
@@ -394,10 +578,10 @@ pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
                     }
                 }
             }
-            return Some(QrFinding::NonUrl);
+            fallback.get_or_insert(QrFinding::NonUrl);
         }
     }
-    None
+    fallback
 }
 
 #[cfg(test)]
@@ -426,6 +610,25 @@ mod tests {
         assert!(parse_picture_proxy("ftp://proxy.example:21").is_err());
         assert!(parse_picture_proxy("not a url").is_err());
         assert!(parse_picture_proxy("http://proxy.example:8080/path").is_err());
+        // Invalid percent-encoded userinfo rejected by ureq::Proxy::new is rejected on save.
+        assert!(parse_picture_proxy("http://user:%ZZ@proxy.example:8080").is_err());
+        // IDN proxy hosts are normalized to Punycode consistently.
+        assert_eq!(
+            parse_picture_proxy("http://prüxy.example:8080").unwrap(),
+            PictureFetchRoute::UserProxy("http://xn--prxy-0ra.example:8080".into())
+        );
+        assert_eq!(
+            parse_picture_proxy("socks5://prüxy.example:8080").unwrap(),
+            PictureFetchRoute::UserProxy("socks5h://xn--prxy-0ra.example:8080".into())
+        );
+        // Stored proxy resolution fails closed on non-empty corrupt strings (never falls back to Direct).
+        assert_eq!(resolve_stored_picture_proxy(""), Some(PictureFetchRoute::Direct));
+        assert_eq!(resolve_stored_picture_proxy("   "), Some(PictureFetchRoute::Direct));
+        assert_eq!(
+            resolve_stored_picture_proxy("http://user:%ZZ@proxy.example:8080"),
+            None
+        );
+        assert_eq!(resolve_stored_picture_proxy("invalid://corrupt"), None);
     }
 
     #[test]
@@ -465,6 +668,12 @@ mod tests {
         ));
         assert!(html_has_tracking_picture(
             r#"<img src="https://cdn.example.com/o.gif" width="1" height="1">"#
+        ));
+        assert!(html_has_tracking_picture(
+            r#"<img src="https://cdn.example.com/o.gif" width="0" height="0">"#
+        ));
+        assert!(html_has_tracking_picture(
+            r#"<img src="https://cdn.example.com/o.gif" style="width:0px;height:0px">"#
         ));
         assert!(!html_has_tracking_picture(
             r#"<img src="https://cdn.example.com/photo.jpg" width="600" height="400">"#
@@ -665,6 +874,66 @@ mod tests {
             started.elapsed().as_secs() < 2,
             "12MP scan took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn qr_scanner_bounds_crafted_finder_grid_and_detects_url_past_decoy() {
+        // 1. Crafted 20x20 grid of 7x7 QR finder patterns (400 finders) must abort
+        //    linearly before rqrr's O(C^3) capstone grouping and finish quickly.
+        let cell = 9usize; // 7x7 finder + 2px white gap
+        let grid_n = 20usize;
+        let dim = cell * grid_n + 4;
+        let mut rgba = vec![255u8; dim * dim * 4];
+        for gy in 0..grid_n {
+            for gx in 0..grid_n {
+                let ox = 2 + gx * cell;
+                let oy = 2 + gy * cell;
+                for dr in 0..7usize {
+                    for dc in 0..7usize {
+                        let dark = dr == 0
+                            || dr == 6
+                            || dc == 0
+                            || dc == 6
+                            || ((2..=4).contains(&dr) && (2..=4).contains(&dc));
+                        if dark {
+                            let idx = ((oy + dr) * dim + (ox + dc)) * 4;
+                            rgba[idx] = 0;
+                            rgba[idx + 1] = 0;
+                            rgba[idx + 2] = 0;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(scan_qr_rgba(dim as u32, dim as u32, &rgba), None);
+        assert!(
+            started.elapsed().as_millis() < 200,
+            "crafted 20x20 finder grid took {:?}",
+            started.elapsed()
+        );
+
+        // 2. Decoy plain-text QR paired with a phishing URL QR in the same image
+        //    must not early-return NonUrl and must still report UrlHost.
+        let (w1, h1, decoy) = make_qr_v2_l_rgba(b"HELLO PLAIN TEXT", 4);
+        let (w2, h2, phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 4);
+        assert_eq!((w1, h1), (w2, h2));
+        let gap = 16usize;
+        let total_w = w1 as usize + gap + w2 as usize;
+        let total_h = h1 as usize;
+        let mut combined = vec![255u8; total_w * total_h * 4];
+        for y in 0..total_h {
+            let src1 = &decoy[y * (w1 as usize) * 4..(y + 1) * (w1 as usize) * 4];
+            combined[y * total_w * 4..y * total_w * 4 + (w1 as usize) * 4].copy_from_slice(src1);
+            let src2 = &phish[y * (w2 as usize) * 4..(y + 1) * (w2 as usize) * 4];
+            let dst2_off = (y * total_w + w1 as usize + gap) * 4;
+            combined[dst2_off..dst2_off + (w2 as usize) * 4].copy_from_slice(src2);
+        }
+        assert_eq!(
+            scan_qr_rgba(total_w as u32, total_h as u32, &combined),
+            Some(QrFinding::UrlHost("evil.test".into()))
         );
     }
 }

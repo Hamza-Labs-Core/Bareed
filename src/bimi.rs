@@ -4803,8 +4803,17 @@ impl Worker {
                 || store
                     .junk_senders(&probe.account)
                     .is_ok_and(|s| s.is_safe(&authenticated_sender));
+            let written_or_allowed = store
+                .is_correspondent(&probe.account, &authenticated_sender)
+                .unwrap_or(false)
+                || store
+                    .pictures_allowed(&probe.account, &authenticated_sender, false)
+                    .unwrap_or(false);
+            let ask_all = store.ask_before_pictures().unwrap_or(false);
+            let ask_unknown = store.ask_pictures_unknown_senders().unwrap_or(false);
             let allow_network = (probe.network_allowed || sender_trusted)
-                && !store.ask_before_pictures().unwrap_or(false);
+                && !ask_all
+                && (!ask_unknown || written_or_allowed);
             if !allow_network {
                 if let Some(cached) = load_cached(&store, &target.cache_key, now) {
                     let cached_corrupt = cached.rgba_png.as_deref().map(png_digest).is_some_and(|d| {

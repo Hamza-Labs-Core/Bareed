@@ -1576,11 +1576,15 @@ impl Store {
             .get(key(&["settings", "ask-pictures-unknown-senders"]))?
             .as_deref()
             == Some(b"1");
-        let picture_proxy_val = db
-            .get(key(&["settings", "picture-proxy"]))?
-            .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(|s| cipher.decrypt(s).ok()))
-            .and_then(|plain| serde_json::from_slice::<String>(&plain).ok())
-            .unwrap_or_default();
+        let picture_proxy_val = match db.get(key(&["settings", "picture-proxy"]))? {
+            None => String::new(),
+            Some(raw) => std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| cipher.decrypt(s).ok())
+                .and_then(|plain| serde_json::from_slice::<String>(&plain).ok())
+                // Fail closed if a stored proxy entry exists but is corrupt.
+                .unwrap_or_else(|| "invalid://corrupt-picture-proxy".to_owned()),
+        };
         let show_logos = db
             .get(key(&["settings", "show-sender-logos"]))?
             .as_deref()
@@ -7297,7 +7301,13 @@ impl Store {
             }
             visible.push(Ok(v));
         }
-        held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
+        held_invites.sort_by(|a, b| {
+            a.start_ts
+                .unwrap_or(i64::MAX)
+                .cmp(&b.start_ts.unwrap_or(i64::MAX))
+                .then_with(|| a.start_raw.cmp(&b.start_raw))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut month=crate::calendar::month(date,query,visible.into_iter())?;
         month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
         month.held_invites = held_invites;
@@ -7332,7 +7342,13 @@ impl Store {
             }
             visible.push(Ok(v));
         }
-        held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
+        held_invites.sort_by(|a, b| {
+            a.start_ts
+                .unwrap_or(i64::MAX)
+                .cmp(&b.start_ts.unwrap_or(i64::MAX))
+                .then_with(|| a.start_raw.cmp(&b.start_raw))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
         range.calendars = calendars
             .iter()
@@ -8024,6 +8040,7 @@ impl Store {
     pub fn publish_ask_pictures_unknown_senders(&self, ask: bool) -> u64 {
         self.ask_pictures_unknown_senders.store(ask, Ordering::Release);
         self.bump_picture_policy_epoch();
+        self.bump_bimi_policy_epoch();
         self.ask_pictures_unknown_senders_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
     pub fn persist_ask_pictures_unknown_senders(&self, ask: bool, rev: u64) -> Result<()> {
@@ -8874,7 +8891,7 @@ impl Store {
         if keys.is_empty() {
             return Ok(());
         }
-        self.retrying(|| {
+        let changed = self.retrying(|| {
             let tx = self.tx();
             let mut added = false;
             for k in &keys {
@@ -8886,8 +8903,12 @@ impl Store {
             if added {
                 tx.commit()?;
             }
-            Ok(())
-        })
+            Ok(added)
+        })?;
+        if changed {
+            self.calendar_changed();
+        }
+        Ok(())
     }
     pub fn items(
         &self,
@@ -9197,6 +9218,7 @@ impl Store {
             self.commit(tx)?;
             self.bump_picture_policy_epoch();
             self.bump_bimi_sender_stamp(account, &sender);
+            self.calendar_changed();
             Ok(allow)
         })
     }
@@ -9387,6 +9409,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, &out.0);
+        self.calendar_changed();
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
@@ -18313,5 +18336,42 @@ mod folder_checks {
         let store = Store::open(dir.path()).unwrap();
         assert!(!store.ask_pictures_unknown_senders().unwrap());
         assert_eq!(store.picture_proxy().unwrap(), "");
+    }
+
+    #[test]
+    fn sec21_held_invites_sort_chronologically_by_rfc3339_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = "work";
+        store
+            .save_config(
+                acct,
+                &json!({"id": acct, "email": "me@contoso.test", "provider": "outlook"}),
+            )
+            .unwrap();
+        let mk = |id: &str, start: &str, end: &str| {
+            json!({
+                "id": id,
+                "subject": id,
+                "calendarId": "primary",
+                "isOrganizer": false,
+                "isCancelled": false,
+                "responseRequested": true,
+                "responseStatus": {"response": "notResponded"},
+                "organizer": {"emailAddress": {"name": "Stranger", "address": "stranger@outside.test"}},
+                "start": {"dateTime": start, "timeZone": "UTC"},
+                "end": {"dateTime": end, "timeZone": "UTC"}
+            })
+        };
+        store.save_item(acct, "calendar", mk("ev-jan", "2027-01-05T09:00:00Z", "2027-01-05T10:00:00Z")).unwrap();
+        store.save_item(acct, "calendar", mk("ev-dec-early", "2026-12-21T08:00:00Z", "2026-12-21T09:00:00Z")).unwrap();
+        store.save_item(acct, "calendar", mk("ev-dec-late", "2026-12-21T15:00:00Z", "2026-12-21T16:00:00Z")).unwrap();
+
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let range = store
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .unwrap();
+        let ids: Vec<&str> = range.held_invites.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["ev-dec-early", "ev-dec-late", "ev-jan"]);
     }
 }
