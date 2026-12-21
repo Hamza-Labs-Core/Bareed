@@ -1186,6 +1186,7 @@ impl Workspace {
             pi.own_domain = self.current().own_domain.clone();
             pi.own_tenant = self.current().own_tenant.clone();
             pi.own_addresses = self.current_own_addresses();
+            pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
             pi.trusted_auth_host = self.current().trusted_auth_host.clone();
             return avatar::AuthorshipVerdict::from_authorship(&crate::pictures::authorship(&pi));
         }
@@ -1469,14 +1470,23 @@ impl Workspace {
         pi.own_domain = self.current().own_domain.clone();
         pi.own_tenant = self.current().own_tenant.clone();
         pi.own_addresses = self.current_own_addresses();
+        pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
         pi.trusted_auth_host = self.current().trusted_auth_host.clone();
         crate::pictures::classify_message_policy(&pi).0
     }
     fn current_own_addresses(&self) -> Vec<String> {
         let acct = self.current();
+        if let Some(loader) = &self.avatars {
+            if let Ok(addrs) = loader.store().own_addresses(&acct.id) {
+                if !addrs.is_empty() {
+                    return addrs;
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut push = |raw: &str| {
-            let norm = raw.trim().to_lowercase();
+            let norm = crate::junk::normalize_address(raw)
+                .unwrap_or_else(|| raw.trim().to_lowercase());
             if !norm.is_empty() && !out.contains(&norm) {
                 out.push(norm);
             }
@@ -31292,5 +31302,47 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             status.contains("2 rule sends are waiting to retry."),
             "sync_status must report retrying sends: {status}"
         );
+    }
+
+    #[test]
+    fn self_sent_signed_mail_gets_consistent_authorship_in_store_workspace_and_message_view() {
+        let mut v = View::new(false, &[]);
+        let cfg = json!({
+            "provider": "imap",
+            "email": "me@company.test",
+            "imapHost": "mx.company.test",
+            "aliases": ["alias@company.test"],
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox", "roleSource": "server"},
+                {"id": "Sent", "name": "Sent", "role": "sent", "roleSource": "server"}
+            ]
+        });
+        v.store.save_config("a", &cfg).unwrap();
+        let raw = concat!(
+            "Authentication-Results: mx.company.test; dkim=pass header.d=company.test; dmarc=pass header.from=company.test\r\n",
+            "From: Me <me@company.test>\r\n",
+            "To: Colleague <colleague@other.test>\r\n",
+            "Subject: Project update\r\n",
+            "Message-ID: <sent-1@company.test>\r\n\r\n",
+            "Hi colleague"
+        );
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z").unwrap();
+        let mut rec = crate::provider::mime::read(raw.as_bytes(), when);
+        rec["folder"] = json!("Sent");
+        rec["id"] = json!("m-sent-1");
+        v.store.ingest("a", "m-sent-1", rec.clone(), &[]).unwrap();
+
+        // 1. Store brief authorship is Signed.
+        let list = v.store.mail("a", "Sent", "", 0, false, false, &|| false).unwrap();
+        let entry = list.iter().find(|e| e.id == "m-sent-1").unwrap();
+        assert_eq!(entry.authorship, avatar::AuthorshipVerdict::Signed);
+
+        // 2. Workspace record_authorship agrees (Signed).
+        v.w.accounts = v.store.accounts().unwrap();
+        assert_eq!(v.w.record_authorship(&rec), avatar::AuthorshipVerdict::Signed);
+
+        // 3. Message-details inspection agrees (Signed with signedDomain = company.test).
+        let details = crate::message_view::details(raw.as_bytes(), &rec, &cfg).unwrap();
+        assert_eq!(details["auth"]["signedDomain"], "company.test");
     }
 }

@@ -5007,6 +5007,7 @@ impl Worker {
             .unwrap_or_default();
         policy.own_tenant = store.account_tenant(&probe.account).ok().flatten();
         policy.own_addresses = store.own_addresses(&probe.account).unwrap_or_default();
+        policy.own_sender = crate::pictures::is_own_sender(&policy.sender, &policy.own_addresses);
         if let Ok(senders) = store.junk_senders(&probe.account) {
             policy.sender_blocked = senders.is_blocked(&policy.sender);
         }

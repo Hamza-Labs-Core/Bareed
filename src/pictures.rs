@@ -3009,6 +3009,18 @@ impl Authorship {
         }
     }
 
+    /// The From domain's registrable domain when the message carried an aligned
+    /// passing DKIM signature without a DMARC failure — including forwarded /
+    /// replayed messages (`NotAddressedToYou`) where the verified badge is
+    /// hidden (SEC-11) while legitimate brand link-tracking exceptions remain
+    /// intact so pictures stay unchanged.
+    pub(crate) fn dkim_aligned_domain(&self) -> Option<&str> {
+        match self {
+            Self::Signed(domain) | Self::NotAddressedToYou { domain } => Some(domain),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn is_verified(&self) -> bool {
         self.signed_domain().is_some()
@@ -3219,15 +3231,91 @@ fn foreign_tenant(input: &PolicyInput, from_domain: &str) -> Option<(String, boo
     Some((org.cloned().unwrap_or_default(), relayed))
 }
 
+fn canonical_address_exact(raw: &str) -> Option<(String, String)> {
+    let cleaned = raw.trim().trim_matches(['<', '>']).trim().to_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let (local, dom) = cleaned.rsplit_once('@')?;
+    let dom = dom.trim_end_matches('.');
+    if local.is_empty() || dom.is_empty() {
+        return None;
+    }
+    let ascii_dom = idna::domain_to_ascii(dom)
+        .ok()
+        .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| dom.to_owned());
+    Some((local.to_owned(), ascii_dom))
+}
+
+/// Extracts all normalized email addresses belonging to an account from its
+/// config JSON (primary email, `@`-containing username, and configured or
+/// provider-synced aliases/addresses), deduplicating by canonical ASCII-domain
+/// address so Unicode IDN and Punycode forms are treated equivalently.
+pub(crate) fn own_addresses_from_config(config: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut push = |raw: &str| {
+        let norm = crate::junk::normalize_address(raw).unwrap_or_else(|| {
+            let e = crate::avatar::normalize_email(raw);
+            if e.contains('@') { e } else { String::new() }
+        });
+        if norm.is_empty() {
+            return;
+        }
+        if let Some(canon) = canonical_address_exact(&norm) {
+            if seen.insert(canon) {
+                out.push(norm);
+            }
+        } else if !out.contains(&norm) {
+            out.push(norm);
+        }
+    };
+    if let Some(email) = config["email"].as_str() {
+        push(email);
+    }
+    if let Some(username) = config["username"].as_str() {
+        if username.contains('@') {
+            push(username);
+        }
+    }
+    for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
+        for item in config[field].as_array().into_iter().flatten() {
+            if let Some(s) = item.as_str() {
+                push(s);
+            } else if item.is_object() {
+                for key_name in ["address", "email", "Email"] {
+                    if let Some(s) = item.get(key_name).and_then(Value::as_str) {
+                        push(s);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when `sender` is a clean, photo-eligible address matching one of the
+/// account's own addresses (with IDN/punycode domain equivalence).
+pub(crate) fn is_own_sender(sender: &str, own_addresses: &[String]) -> bool {
+    if !crate::avatar::address_photo_eligible(sender) {
+        return false;
+    }
+    let Some(sender_canon) = canonical_address_exact(sender) else {
+        return false;
+    };
+    own_addresses
+        .iter()
+        .any(|own| canonical_address_exact(own).as_ref() == Some(&sender_canon))
+}
+
 fn address_matches_own(recipient: &str, own_addresses: &[String]) -> bool {
     let rec = recipient.trim().to_lowercase();
     if rec.is_empty() {
         return false;
     }
-    let rec_base = rec.split_once('@').map(|(local, dom)| {
-        let bare_local = local.split_once('+').map(|(l, _)| l).unwrap_or(local);
-        (bare_local, dom)
-    });
+    let rec_canon = canonical_address_exact(&rec);
     own_addresses.iter().any(|own| {
         let own_norm = own.trim().to_lowercase();
         if own_norm.is_empty() {
@@ -3236,9 +3324,12 @@ fn address_matches_own(recipient: &str, own_addresses: &[String]) -> bool {
         if rec == own_norm {
             return true;
         }
-        if let (Some((rl, rd)), Some((ol, od))) = (rec_base, own_norm.split_once('@')) {
-            let bare_own = ol.split_once('+').map(|(l, _)| l).unwrap_or(ol);
-            rl == bare_own && rd == od
+        if let (Some((rl, rd)), Some((ol, od))) =
+            (rec_canon.as_ref(), canonical_address_exact(&own_norm))
+        {
+            let bare_rec = rl.split_once('+').map(|(l, _)| l).unwrap_or(rl);
+            let bare_own = ol.split_once('+').map(|(l, _)| l).unwrap_or(ol.as_str());
+            bare_rec == bare_own && *rd == od
         } else {
             false
         }
@@ -4558,9 +4649,11 @@ fn suspicion_reason(
     // A brand may route its own links through a tracker, but only a message the
     // brand's domain signed earns that exception. A path-only pass or missing
     // authentication says nothing about who wrote the link text, and a mailbox
-    // provider's signature covers every one of its users.
+    // provider's signature covers every one of its users. Forwarded signed mail
+    // (`NotAddressedToYou`) still carries the brand's aligned DKIM signature, so
+    // it preserves this link-tracking exception while hiding the verified mark.
     let own_domain = authorship
-        .signed_domain()
+        .dkim_aligned_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
     // A deceptive link comes before what the provider said of the message,
     // however the link was found: the warning names the link.
@@ -4611,9 +4704,10 @@ fn decide_pictures_with_authorship(
     // A brand may route its own links through a tracker, but only a message the
     // brand's domain signed earns that exception. A path-only pass or missing
     // authentication says nothing about who wrote the link text, and a mailbox
-    // provider's signature covers every one of its users.
+    // provider's signature covers every one of its users. Forwarded signed mail
+    // (`NotAddressedToYou`) preserves this exception so pictures stay unchanged.
     let own_domain = authorship
-        .signed_domain()
+        .dkim_aligned_domain()
         .filter(|domain| !is_shared_mailbox_domain(domain));
     let deceptive = || deceptive_link(input, own_domain);
     if input.picture_blocked {
@@ -4693,6 +4787,7 @@ pub(crate) fn early_block(
     if policy.own_addresses.is_empty() {
         policy.own_addresses = store.own_addresses(account).unwrap_or_default();
     }
+    policy.own_sender = is_own_sender(&policy.sender, &policy.own_addresses);
     let allowed = store.pictures_allowed(account, sender, false).ok()?;
     let verdict = judge_pictures(&policy, |account, address| {
         allowed
@@ -6047,13 +6142,10 @@ impl Worker {
                         policy.folder_role_source = store
                             .folder_role_source(&job.account, &policy.folder)
                             .unwrap_or(RoleSource::NameInferred);
-                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
-                            && store
-                                .is_own_address(&job.account, &policy.sender)
-                                .unwrap_or(false);
                         if policy.own_addresses.is_empty() {
                             policy.own_addresses = store.own_addresses(&job.account).unwrap_or_default();
                         }
+                        policy.own_sender = is_own_sender(&policy.sender, &policy.own_addresses);
                         let own =
                             policy.own_sender && is_own_mail_role(&policy.folder_role, policy.folder_role_source);
                         let auth = if junk {
@@ -6161,13 +6253,10 @@ impl Worker {
                         policy.folder_role_source = store
                             .folder_role_source(&job.account, &policy.folder)
                             .unwrap_or(RoleSource::NameInferred);
-                        policy.own_sender = crate::avatar::address_photo_eligible(&policy.sender)
-                            && store
-                                .is_own_address(&job.account, &policy.sender)
-                                .unwrap_or(false);
                         if policy.own_addresses.is_empty() {
                             policy.own_addresses = store.own_addresses(&job.account).unwrap_or_default();
                         }
+                        policy.own_sender = is_own_sender(&policy.sender, &policy.own_addresses);
 
                         let hard_junk = is_junk_folder(
                             &policy.folder,
@@ -12787,5 +12876,96 @@ mod authorship_published {
             PathHints::default(),
         );
         assert_eq!(decide_pictures(&p_german, |_, _| false), Decision::Allow);
+    }
+
+    #[test]
+    fn sec11_forwarded_signed_airline_newsletter_keeps_pictures_allowed() {
+        let mut forwarded = PolicyInput {
+            sender: "x@airline-example.test".into(),
+            trusted_auth_host: "mx.test".into(),
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.test; dkim=pass header.d=airline-example.test; dmarc=pass header.from=airline-example.test".into(),
+                above_boundary: true,
+            }],
+            html: r#"<a href="https://click.tracker-example.test/abc">www.airline-example.test/offers</a>"#.into(),
+            recipients_present: true,
+            recipients: vec!["original-subscriber@other.test".into()],
+            own_addresses: vec!["forwarded-reader@example.test".into()],
+            ..Default::default()
+        };
+        let verdict = judge_pictures(&forwarded, |_, _| false);
+        assert_eq!(
+            verdict.authorship,
+            Authorship::NotAddressedToYou {
+                domain: "airline-example.test".into()
+            },
+            "forwarded signed newsletter must show the replay/not-addressed notice"
+        );
+        assert!(verdict.authorship.signed_domain().is_none());
+        assert_eq!(
+            verdict.decision,
+            Decision::Allow,
+            "forwarded signed airline newsletter pictures must stay allowed"
+        );
+        assert!(
+            !classify_message_policy(&forwarded).0,
+            "classify_message_policy must not mark forwarded signed brand tracking link suspicious"
+        );
+
+        // A deceptive link claiming an UNRELATED domain must STILL be blocked even when signed.
+        forwarded.html =
+            r#"<a href="https://click.tracker-example.test/abc">payments-example.test</a>"#.into();
+        let spoof = judge_pictures(&forwarded, |_, _| false);
+        assert_eq!(spoof.decision, Decision::Block(BlockReason::LinkDomainMismatch));
+    }
+
+    #[test]
+    fn sec11_idn_and_punycode_recipient_addresses_match_own_account() {
+        let check = |own: &str, rec: &str, should_match: bool| {
+            let pi = PolicyInput {
+                sender: "news@brand-example.test".into(),
+                trusted_auth_host: "mx.test".into(),
+                auth_headers: vec![AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.test; dkim=pass header.d=brand-example.test; dmarc=pass header.from=brand-example.test".into(),
+                    above_boundary: true,
+                }],
+                recipients_present: true,
+                recipients: vec![rec.into()],
+                own_addresses: vec![own.into()],
+                ..Default::default()
+            };
+            let got = authorship(&pi);
+            if should_match {
+                assert_eq!(
+                    got,
+                    Authorship::Signed("brand-example.test".into()),
+                    "own={own} rec={rec} must match as Signed"
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    Authorship::NotAddressedToYou {
+                        domain: "brand-example.test".into()
+                    },
+                    "own={own} rec={rec} must NOT match"
+                );
+            }
+        };
+        // Latin IDN <-> Punycode equivalence in both directions and with +tag.
+        check("info@bücher.de", "info@xn--bcher-kva.de", true);
+        check("info@xn--bcher-kva.de", "info@bücher.de", true);
+        check("info@bücher.de", "info+news@XN--BCHER-KVA.DE", true);
+
+        // Arabic IDN <-> Punycode equivalence in both directions.
+        let arabic_ascii = idna::domain_to_ascii("مثال.السعودية").unwrap();
+        let arabic_puny_addr = format!("user@{arabic_ascii}");
+        check("user@مثال.السعودية", &arabic_puny_addr, true);
+        check(&arabic_puny_addr, "user@مثال.السعودية", true);
+        check("user@مثال.السعودية", &format!("user+tag@{arabic_ascii}"), true);
+
+        // Different recipient still triggers NotAddressedToYou.
+        check("info@bücher.de", "other@xn--bcher-kva.de", false);
     }
 }

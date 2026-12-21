@@ -151,26 +151,8 @@ fn inspection_policy(
     policy.has_list_id = m
         .header_raw("List-Id")
         .is_some_and(|s| !s.trim().is_empty());
-    let mut own_addresses = Vec::new();
-    let email = val(config, "/email").trim().to_lowercase();
-    if !email.is_empty() {
-        own_addresses.push(email);
-    }
-    for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
-        for item in config[field].as_array().into_iter().flatten() {
-            let raw = item
-                .as_str()
-                .or_else(|| item["Email"].as_str())
-                .or_else(|| item["email"].as_str())
-                .or_else(|| item["address"].as_str());
-            if let Some(a) = raw.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-                if !own_addresses.contains(&a) {
-                    own_addresses.push(a);
-                }
-            }
-        }
-    }
-    policy.own_addresses = own_addresses;
+    policy.own_addresses = pictures::own_addresses_from_config(config);
+    policy.own_sender = pictures::is_own_sender(&policy.sender, &policy.own_addresses);
     policy.trusted_auth_host = host.unwrap_or_default().to_owned();
     policy.own_domain = pictures::address_domain(&val(config, "/email")).unwrap_or_default();
     policy.own_tenant = pictures::OwnTenant::from_config(config);
@@ -842,5 +824,32 @@ pub(crate) mod auth_tests {
             assert!(d["auth"]["signedDomain"].is_null(), "{property}");
             assert!(!auth_chip(&d["auth"], "dkim").green);
         }
+    }
+
+    #[test]
+    fn self_sent_signed_mail_stays_signed_in_message_details() {
+        let raw = concat!(
+            "Authentication-Results: mx.company.test; dkim=pass header.d=company.test; dmarc=pass header.from=company.test\r\n",
+            "From: Me <me@company.test>\r\n",
+            "To: Colleague <colleague@other.test>\r\n",
+            "Subject: Self sent\r\n\r\n",
+            "Hello"
+        );
+        let config = json!({
+            "provider": "imap",
+            "email": "me@company.test",
+            "imapHost": "mx.company.test"
+        });
+        let m = mail_parser::MessageParser::default()
+            .parse_headers(raw.as_bytes())
+            .unwrap();
+        let (policy, _) = inspection_policy(&m, &config, Some("mx.company.test")).unwrap();
+        assert!(policy.own_sender);
+        assert_eq!(
+            pictures::authorship(&policy),
+            pictures::Authorship::Signed("company.test".into())
+        );
+        let d = details(raw.as_bytes(), &json!({}), &config).unwrap();
+        assert_eq!(d["auth"]["signedDomain"], "company.test");
     }
 }

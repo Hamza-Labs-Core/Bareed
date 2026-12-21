@@ -252,6 +252,18 @@ pub fn name_skeleton(name: &str) -> String {
     skel.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Normalizes a display name for exact-spelling negative control:
+/// NFC-composes combining marks, Unicode-lowercases, and collapses whitespace,
+/// without mapping confusable scripts to Latin or stripping invisible format
+/// characters.
+pub fn normalized_display_name(name: &str) -> String {
+    let nfc: String = name.nfc().collect();
+    nfc.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_confusable_bicameral_script(s: Script) -> bool {
     matches!(
         s,
@@ -636,11 +648,19 @@ pub fn lookalike_host(
     let ascii_reg = registrable_ascii(&ascii);
     let (unicode_reg_raw, _) = idna::domain_to_unicode(&ascii_reg);
     let unicode_reg = unicode_reg_raw.trim_end_matches('.').to_lowercase();
+    // Whole-script confusable checks apply only when the registrable domain
+    // itself is an IDN (not an ASCII registrable domain under an IDN subdomain
+    // such as `أخبار.chase.org`).
+    if unicode_reg == ascii_reg {
+        return None;
+    }
     let sld_unicode = unicode_reg.split('.').next().unwrap_or("");
     let sld_skel = skeleton(sld_unicode);
 
     // 2. Whole-script confusable of a bundled top brand.
-    if !sld_skel.is_empty() && sld_skel.is_ascii() {
+    // Only flag when the registrable label itself uses non-ASCII confusable
+    // letters (not when the SLD is already literal ASCII).
+    if !sld_unicode.is_ascii() && !sld_skel.is_empty() && sld_skel.is_ascii() {
         for brand in BRANDS {
             if brand.tokens.contains(&sld_skel.as_str()) && !brand_owns_domain(brand, &ascii_reg) {
                 return Some(LookalikeHost {
@@ -772,12 +792,13 @@ pub fn display_name_matches_contact_lookalike<'a>(
     if target.is_empty() {
         return None;
     }
+    let sender_norm = normalized_display_name(display_name);
     for contact in contact_names {
         let trimmed = contact.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if name_skeleton(trimmed) == target {
+        if name_skeleton(trimmed) == target && normalized_display_name(trimmed) != sender_norm {
             return Some(trimmed.to_owned());
         }
     }
@@ -1079,5 +1100,65 @@ mod tests {
             brand_impersonated("فريق الدعم الفني", "support@موقع.السعودية", None),
             None
         );
+    }
+
+    #[test]
+    fn identical_cyrillic_and_greek_contact_names_do_not_false_flag() {
+        let contacts = ["Анна", "Αλέξης", "Anna"];
+        // Exact same Cyrillic and Greek spellings (including case/whitespace variations)
+        // must NOT trigger a look-alike warning.
+        assert_eq!(
+            display_name_matches_contact_lookalike("Анна", false, contacts),
+            None
+        );
+        assert_eq!(
+            display_name_matches_contact_lookalike("  анна  ", false, contacts),
+            None
+        );
+        assert_eq!(
+            display_name_matches_contact_lookalike("Αλέξης", false, contacts),
+            None
+        );
+        assert_eq!(
+            display_name_matches_contact_lookalike("αλέξης", false, contacts),
+            None
+        );
+
+        // Genuine cross-script spoofs MUST still be flagged:
+        // Latin 'A' + Cyrillic 'нна' spoofing Cyrillic 'Анна'.
+        assert_eq!(
+            display_name_matches_contact_lookalike("A\u{043D}\u{043D}\u{0430}", false, contacts),
+            Some("Анна".into())
+        );
+        // Cyrillic 'А' + Latin 'nna' spoofing Latin 'Anna'.
+        assert_eq!(
+            display_name_matches_contact_lookalike("\u{0410}nna", false, contacts),
+            Some("Anna".into())
+        );
+        // Latin 'A' + Greek 'λέξης' spoofing Greek 'Αλέξης'.
+        assert_eq!(
+            display_name_matches_contact_lookalike("A\u{03BB}\u{03AD}\u{03BE}\u{03B7}\u{03C2}", false, contacts),
+            Some("Αλέξης".into())
+        );
+    }
+
+    #[test]
+    fn arabic_subdomain_on_ascii_registrable_brand_domain_not_flagged() {
+        // Legitimate Arabic subdomain on a literal ASCII registrable domain
+        // must NOT report confusable letters.
+        assert_eq!(lookalike_host("أخبار.chase.org", |_, _| false), None);
+        assert_eq!(lookalike_host("أخبار.paypal.org", |_, _| false), None);
+        assert_eq!(lookalike_host("chase.рф", |_, _| false), None);
+
+        // Real confusable registrable label MUST still be flagged:
+        // Mixed-script Cyrillic 'с' + Latin 'h' + Cyrillic 'а' + Latin 'se.org'.
+        let mixed = lookalike_host("\u{0441}h\u{0430}se.org", |_, _| false);
+        assert!(mixed.is_some());
+        assert_eq!(mixed.unwrap().reason, LookalikeReason::MixedScript);
+
+        // Whole-script Cyrillic confusable 'сһаѕе.org' -> ConfusableBrand.
+        let whole = lookalike_host("\u{0441}\u{04BB}\u{0430}\u{0455}\u{0435}.org", |_, _| false);
+        assert!(whole.is_some());
+        assert_eq!(whole.unwrap().reason, LookalikeReason::ConfusableBrand);
     }
 }

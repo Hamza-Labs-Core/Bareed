@@ -496,11 +496,12 @@ fn read_selected(
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
+                        let domain_matcher = store.known_domain_matcher(&account);
                         let lookalike_hit = sender_addr
                             .rsplit_once('@')
                             .and_then(|(_, d)| {
                                 crate::lookalike::lookalike_host(d, |s, a| {
-                                    store.known_domain_matches_skeleton(&account, s, a)
+                                    domain_matcher.matches(s, a)
                                 })
                             })
                             .map(|h| ("sender", h.display))
@@ -511,7 +512,7 @@ fn read_selected(
                             })
                             .or_else(|| {
                                 crate::lookalike::first_lookalike_link(link_html, &plain_body, |s, a| {
-                                    store.known_domain_matches_skeleton(&account, s, a)
+                                    domain_matcher.matches(s, a)
                                 })
                                 .map(|h| ("link", h.display))
                             });
@@ -543,6 +544,8 @@ fn read_selected(
                                 store.account_domain(&account).ok().flatten().unwrap_or_default();
                             policy.own_tenant = store.account_tenant(&account).ok().flatten();
                             policy.own_addresses = store.own_addresses(&account).unwrap_or_default();
+                            policy.own_sender =
+                                crate::pictures::is_own_sender(&policy.sender, &policy.own_addresses);
                             if provider == crate::pictures::ReceivingProvider::Generic {
                                 policy.trusted_auth_host = store
                                     .trusted_auth_host(&account)
@@ -610,8 +613,8 @@ fn read_selected(
                                 store.account_domain(&account).ok().flatten().unwrap_or_default();
                             pi.own_tenant = store.account_tenant(&account).ok().flatten();
                             pi.own_addresses = store.own_addresses(&account).unwrap_or_default();
-                            pi.own_sender = crate::avatar::address_photo_eligible(&pi.sender)
-                                && store.is_own_address(&account, &pi.sender).unwrap_or(false);
+                            pi.own_sender =
+                                crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
                             if provider == crate::pictures::ReceivingProvider::Generic {
                                 pi.trusted_auth_host = store
                                     .trusted_auth_host(&account)
