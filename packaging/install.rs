@@ -18,6 +18,7 @@ pub fn marker(dir: &Path) -> PathBuf {
     return dir.join(".bareed-version");
 }
 pub fn recover(dir:&Path) -> Result<()> {
+    restore_aside(dir)?;
     let previous = dir.parent().unwrap().join(".bareed-previous");
     if !dir.try_exists()? {
         version(&previous)?;
@@ -29,12 +30,64 @@ pub fn recover(dir:&Path) -> Result<()> {
 
 pub use crate::paths::managed_version as version;
 
+/// Where switch keeps what an unfinished uninstall left while it installs:
+/// beside the app's folder, under a name the stage sweep never matches.
+fn aside(current: &Path) -> std::path::PathBuf {
+    current.with_file_name(".bareed-unfinished-uninstall")
+}
+
+/// Undoes a switch that stopped after setting the leftover uninstaller aside:
+/// puts it back if nothing took its place, and otherwise deletes it.
+fn restore_aside(current: &Path) -> std::io::Result<()> {
+    let aside = aside(current);
+    if !plain(&aside, true) {
+        return Ok(());
+    }
+    if !current.try_exists()? && !current.is_symlink() {
+        if unfinished_uninstall(&aside) {
+            settle(current, false, &mut |_, _, _| false, || fs::rename(&aside, current))?;
+        }
+    } else if version(current).is_ok() {
+        let _ = fs::remove_dir_all(&aside);
+    }
+    Ok(())
+}
+
+/// Whether `dir` is what an uninstall that stopped near the end leaves: the
+/// uninstaller, and perhaps the version mark, and nothing else.
+fn unfinished_uninstall(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(entries) = fs::read_dir(dir) else { return false };
+        if !plain(dir, true) {
+            return false;
+        }
+        let mut uninstaller = false;
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
+            if !plain(&entry.path(), false) || !(is(crate::uninstall::UNINSTALLER) || is(".bareed-version")) {
+                return false;
+            }
+            uninstaller |= is(crate::uninstall::UNINSTALLER);
+        }
+        uninstaller
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 fn switch(
     current: &Path,
     next: &Path,
     register: impl FnOnce() -> Result<()>,
     hold: Hold,
 ) -> Result<()> {
+    restore_aside(current)?;
     let previous = current.parent().unwrap().join(".bareed-previous");
     if previous.try_exists()? || previous.is_symlink() {
         version(&previous)?;
@@ -46,9 +99,35 @@ fn switch(
     if desired.to_string() != VERSION {
         return Err("Installer payload version mismatch".into());
     }
+    // What an unfinished uninstall left is no install to upgrade or keep as a
+    // backup. It is set aside next to the app's folder and goes once the new
+    // copy is in place. If that fails, or setup is stopped, it comes back,
+    // here or when setup next starts (see the top of this function and
+    // `recover`), so Settings > Apps can still run it.
+    let unfinished = unfinished_uninstall(current);
+    if unfinished {
+        settle(current, false, hold, || fs::rename(current, aside(current)))?;
+    }
+    let result = replace(current, next, &previous, &desired, register, hold);
+    if unfinished {
+        restore_aside(current)?;
+    }
+    result
+}
+
+/// Moves the new copy in, keeping the current one as `previous` until it is
+/// registered.
+fn replace(
+    current: &Path,
+    next: &Path,
+    previous: &Path,
+    desired: &semver::Version,
+    register: impl FnOnce() -> Result<()>,
+    hold: Hold,
+) -> Result<()> {
     let upgrade = current.try_exists()? || current.is_symlink();
     if upgrade {
-        if version(current)? > desired {
+        if version(current)? > *desired {
             return Err("A newer version is already installed.".into());
         }
         if previous.try_exists()? {
@@ -454,6 +533,127 @@ mod tests {
         assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err());
         assert_eq!(fs::read_to_string(executable(&dir)).unwrap(), "99.0.0");
     }
+}
+
+/// After an uninstall that stopped near the end, only the uninstaller is
+/// left in the app's folder: setup installs over it.
+#[cfg(windows)]
+#[test]
+fn installs_over_what_an_unfinished_uninstall_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("current");
+    let next = tmp.path().join("stage/app");
+    let leftover = |marker: bool| {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("BareedUninstall.exe"), b"uninstaller").unwrap();
+        if marker {
+            fs::write(dir.join(".bareed-version"), "0.6.53").unwrap();
+        }
+    };
+    let payload = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(executable(dir), "new").unwrap();
+        fs::write(dir.join(".bareed-version"), VERSION).unwrap();
+        fs::write(dir.join("BareedUninstall.exe"), b"new uninstaller").unwrap();
+    };
+    for marker in [false, true] {
+        // A failure puts the uninstaller back for Settings > Apps.
+        leftover(marker);
+        payload(&next);
+        assert!(switch(&dir, &next, || Err("shortcut failed".into()), &mut |_, _, _| false).is_err());
+        assert_eq!(fs::read(dir.join("BareedUninstall.exe")).unwrap(), b"uninstaller");
+        assert!(!executable(&dir).exists());
+        switch(&dir, &next, || Ok(()), &mut |_, _, _| false).unwrap();
+        assert_eq!(version(&dir).unwrap().to_string(), VERSION);
+        assert_eq!(fs::read(dir.join("BareedUninstall.exe")).unwrap(), b"new uninstaller");
+        assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
+        assert!(!tmp.path().join(".bareed-previous").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    // Anything else in the folder still stops setup.
+    for other in ["notes.txt", "Bareed.exe"] {
+        leftover(false);
+        fs::write(dir.join(other), b"x").unwrap();
+        payload(&next);
+        assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err(), "{other}");
+        assert_eq!(fs::read(dir.join(other)).unwrap(), b"x");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Setup stopped right after setting the leftover uninstaller aside: the
+/// uninstaller is not in the app's folder, but the next setup puts it back
+/// before anything else, also when that setup fails too.
+#[cfg(windows)]
+#[test]
+fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
+    const CHILD: &str = "BAREED_TEST_STOP_SWITCH";
+    let payload = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(executable(dir), "new").unwrap();
+        fs::write(dir.join(".bareed-version"), VERSION).unwrap();
+        fs::write(dir.join("BareedUninstall.exe"), b"new uninstaller").unwrap();
+    };
+    if let Some(dir) = std::env::var_os(CHILD) {
+        // The child: a setup that is killed while it waits for the new copy,
+        // which this handle keeps from moving.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = PathBuf::from(dir);
+        let next = dir.with_file_name(".bareed-stage-aB3dE9").join("app");
+        payload(&next);
+        let _held = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&next)
+            .unwrap();
+        let _ = switch(&dir, &next, || Ok(()), &mut |_, _, tries| {
+            if tries > 0 {
+                std::process::exit(3);
+            }
+            false
+        });
+        std::process::exit(4);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("current");
+    let stop = || {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("BareedUninstall.exe"), b"uninstaller").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["install::a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing", "--exact", "--nocapture"])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert!(!dir.exists() && tmp.path().join(".bareed-unfinished-uninstall/BareedUninstall.exe").is_file());
+    };
+    let uninstaller = || fs::read(dir.join("BareedUninstall.exe")).unwrap();
+    let next = tmp.path().join(".bareed-stage-xY7z42/app");
+    // The next setup sweeps the old stage and fails as well.
+    stop();
+    let sweep = run_bounded(&dir, &[], &AtomicBool::new(false), false, None, |_, _| {});
+    assert!(sweep.is_err() && !tmp.path().join(".bareed-stage-aB3dE9").exists());
+    payload(&next);
+    assert!(switch(&dir, &next, || Err("shortcut failed".into()), &mut |_, _, _| false).is_err());
+    assert_eq!(uninstaller(), b"uninstaller");
+    // Or it gets the app back on its own, as Bareed does when it starts.
+    fs::remove_dir_all(&dir).unwrap();
+    stop();
+    recover(&dir).unwrap_err();
+    assert_eq!(uninstaller(), b"uninstaller");
+    // Then setup installs over it as usual.
+    switch(&dir, &next, || Ok(()), &mut |_, _, _| false).unwrap();
+    assert_eq!(uninstaller(), b"new uninstaller");
+    assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
+    // A switch stopped after the new copy was in leaves only a stale copy
+    // aside, which the next start deletes.
+    fs::create_dir(tmp.path().join(".bareed-unfinished-uninstall")).unwrap();
+    fs::write(tmp.path().join(".bareed-unfinished-uninstall/BareedUninstall.exe"), b"old").unwrap();
+    recover(&dir).unwrap();
+    assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
+    assert_eq!(uninstaller(), b"new uninstaller");
 }
 
 #[test]

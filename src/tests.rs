@@ -18524,6 +18524,11 @@ fn maximize_hit_testing_yields_only_to_overlays_covering_the_caption() {
     assert!(ui.get_maximize_covered());
     ui.set_update_busy(false);
     assert!(!ui.get_maximize_covered());
+
+    ui.set_key_tips(true);
+    assert!(ui.get_maximize_covered());
+    ui.set_key_tips(false);
+    assert!(!ui.get_maximize_covered());
 }
 
 #[test]
@@ -19537,7 +19542,6 @@ fn a_leftover_outlook_draft_is_removed_on_the_next_try() {
     assert_eq!(log.iter().filter(|r| r.path.ends_with("/send")).count(), 1);
     assert!(!log.iter().any(|r| r.method == "DELETE" && r.path.contains("/d2")), "the message itself is left alone");
 }
-
 /// A message marked "may have been sent" that shows up in Sent went: it
 /// leaves Drafts and the Outbox. Each provider finds it its own way.
 #[test]

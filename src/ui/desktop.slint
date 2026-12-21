@@ -102,6 +102,8 @@ export struct MailUnder { link:string, host:string, tip:string, text:bool }
 export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
 // viewable: Bareed can show it itself. menu: the actions its arrow lists.
 export struct Attachment { name: string, size: string, risky: bool, viewable: bool, menu: [string] }
+// A file offered by "Save all attachments", and whether it is ticked.
+export struct SaveChoice { name: string, picked: bool }
 // A file shown inside Bareed, in the reading pane or in a window of its own.
 // state: "loading", "ready" or "failed". picture: the part of a sheet in
 // view; picture-width is also how wide every page is. ask: the address of a
@@ -330,6 +332,14 @@ component StateIcon inherits StatusIcon { }
 component StateButton inherits StatusButton { }
 // Measure with the visible button's typeface and spacing. Keeping the prefix
 // independent of the window width avoids layout feedback when labels collapse.
+// The letter of a ribbon button, shown after Alt or F10.
+component KeyTip inherits Rectangle {
+    in property <string> text;
+    width: max(15px, letter.preferred-width + 6px); height: 15px; border-radius: 3px;
+    background: Colors.ink;
+    letter := Text { text: root.text; color: Colors.paper; font-size: 10px; font-weight: 700;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+}
 component RibbonMeasure inherits Label {
     visible: false; font-size: Dir.rtl ? 12px : 13px; font-weight: 400;
     in property <length> prefix;
@@ -1246,7 +1256,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
+    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1563,6 +1573,18 @@ export component Desktop inherits Window {
     callback file-resized(length, length);
     // The menu belongs to one file of one message: when the files change, it goes.
     changed attachments => { root.file-menu-index = -1; }
+    // Save all attachments: the files to choose from, before a folder is asked for.
+    in property <[SaveChoice]> save-all-files;
+    in property <int> save-all-picked;
+    in-out property <bool> save-all-open;
+    callback save-all-toggle(int);
+    callback save-all-every(bool);
+    callback save-all-done(bool);
+    changed save-all-open => { root.kb-nav = false; Tips.dismiss(); if (!root.save-all-open) { shortcuts.focus(); } }
+    // The row whose file is being shown. Back puts the keys back on it.
+    out property <int> file-return: -1;
+    out property <int> file-return-tick;
+    function file-preview(i: int) { root.file-return = i; root.attachment("Preview", i); }
     // The menu of an attachment's arrow: whose it is, where, and the row the keys are on.
     property <int> file-menu-index: -1;
     property <int> file-menu-at;
@@ -1583,6 +1605,7 @@ export component Desktop inherits Window {
     }
     function file-menu-close() { root.file-menu-index = -1; shortcuts.focus(); }
     function file-menu-take(at: int) {
+        if (root.attachments[root.file-menu-index].menu[at] == "Preview") { root.file-return = root.file-menu-index; }
         root.attachment(root.attachments[root.file-menu-index].menu[at], root.file-menu-index);
         root.file-menu-close();
     }
@@ -1617,7 +1640,9 @@ export component Desktop inherits Window {
     // True only while the Categorize menu was opened from the Reader menu,
     // the one case where it keeps the Reader position instead of 80px.
     property <bool> cat-from-reader;
-    out property <int> overflow-count: menu-name == "More" ? max(0, ribbon-commands.length - ribbon-count) : 0;
+    // How many rows at the top of the More menu are spilled ribbon commands.
+    // Set when the menu opens: what does not fit, and what was unpinned.
+    in-out property <int> overflow-count;
     callback menu-search(string, int, bool) -> int;
     callback menu-character(string) -> bool;
     in property <bool> ribbon-purge;
@@ -1627,13 +1652,56 @@ export component Desktop inherits Window {
     in property <[string]> quick-steps;
     in property <[string]> ribbon-recents;
     in property <string> ribbon-snooze;
+    // Outlook's Home tab (Simplified ribbon), in its order and groups:
+    // New | Delete, Archive, Report, Sweep, Move to | Reply, Reply all, Forward
+    // | Read/Unread, Flag, Pin, Snooze, Categorize | Quick steps, Rules | Print.
+    // Every command stays in place; one that does not apply is disabled.
+    out property <[string]> ribbon-all: ["Compose", "Trash", "Archive", "Report", "Sweep", "Move", "Reply", "Reply all", "Forward",
+        ribbon-unread ? "Mark read" : "Mark unread", "Toggle star", ribbon-pinned ? "Unpin" : "Pin",
+        ribbon-snooze == "" ? "Snooze" : ribbon-snooze, "Categorize", "Quick steps", "Rules", "Print", "Undo"];
+    // The commands the user unpinned, by slot ("Mark read" also stands for
+    // "Mark unread"). They are kept at the top of the More menu.
+    in property <[string]> ribbon-hidden;
+    pure callback ribbon-shown([string], [string]) -> [string];
+    pure callback ribbon-hides([string], string) -> bool;
+    callback ribbon-pin(string, bool);
+    callback ribbon-hidden-changed();
+    out property <[string]> ribbon-commands: ribbon-hidden.length == 0 ? ribbon-all : ribbon-shown(ribbon-all, ribbon-hidden);
+    // The button the ribbon's own menu was opened on.
+    in-out property <string> ribbon-target;
+    // Key tips, as in Office: Alt or F10 shows a letter on every button, and
+    // the letter presses it. Office on a Mac has none.
+    in-out property <bool> key-tips;
+    property <bool> key-tips-armed;
+    property <bool> key-tips-allowed: !Toolbar.mac && mode == "Mail" && has-account && form == "" && !help-open && !cat-manage-open && !modal-open;
+    changed key-tips-allowed => { if (!key-tips-allowed) { key-tips = false; } }
+    // The command whose letter was typed; its button answers the tick.
+    property <string> key-tip-command;
+    property <int> key-tip-tick;
+    pure callback key-tip(string) -> string;
+    callback key-tip-typed(string) -> string;
     // Detail reads temporarily clear tools even though the list still has a selection.
-    out property <[string]> ribbon-commands: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose") ? ["Compose", "New folder", "Undo"] :
-        ribbon-snooze == "" ?
-        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", "Print", "Undo"] :
-        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
+    property <bool> nothing-picked: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose");
+    public pure function command-enabled(name: string) -> bool {
+        if (name == "Compose" || name == "Rules" || name == "Undo") { return true; }
+        if (nothing-picked) { return false; }
+        if (name == "Snooze") { return ribbon-snooze == "Snooze"; }
+        if (name == "Sweep") { return !ribbon-virtual; }
+        return true;
+    }
+    // The group of a command. A rule is drawn where the group changes.
+    public pure function group-of(name: string) -> int {
+        if (name == "Compose") { return 0; }
+        if (name == "Trash" || name == "Archive" || name == "Report" || name == "Sweep" || name == "Move") { return 1; }
+        if (name == "Reply" || name == "Reply all" || name == "Forward") { return 2; }
+        if (name == "Quick steps" || name == "Rules") { return 4; }
+        if (name == "Print" || name == "Undo") { return 5; }
+        return 3;
+    }
+    // A spilled command that does not apply is dimmed in More, not left out.
+    public pure function menu-enabled(i: int) -> bool {
+        return menu-name != "More" || i >= overflow-count || command-enabled(flyout[i]);
+    }
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
     // Match the primary label metrics. Reserve its icon, gaps, padding and
@@ -1642,7 +1710,7 @@ export component Desktop inherits Window {
     property <length> ribbon-overhead: max(256px, compose-label.preferred-width + 191px);
     // The commands before Print fit without its 7px extra separator.
     // Never spend that saving on Print itself or on the following Undo action.
-    property <int> before-print: min(ribbon-commands.length - 2, 1 + floor((root.width - ribbon-overhead + 7px) / 47px));
+    property <int> before-print: ribbon-hidden.length > 0 ? 1 : min(ribbon-commands.length - 2, 1 + floor((root.width - ribbon-overhead + 7px) / 47px));
     out property <int> ribbon-count: clamp(max(before-print, 1 + floor((root.width - ribbon-overhead) / 47px)), 1, ribbon-commands.length);
     property <length> compact-width: ribbon-overhead + (ribbon-commands.length - 1) * 47px;
     pure function command-at(i: int) -> string { return i < ribbon-commands.length ? ribbon-commands[i] : ""; }
@@ -1661,15 +1729,19 @@ export component Desktop inherits Window {
     m13 := RibbonMeasure { command: root.command-at(13); text: root.caption(self.command); prefix: m12.threshold; }
     m14 := RibbonMeasure { command: root.command-at(14); text: root.caption(self.command); prefix: m13.threshold; }
     m15 := RibbonMeasure { command: root.command-at(15); text: root.caption(self.command); prefix: m14.threshold; }
+    m16 := RibbonMeasure { command: root.command-at(16); text: root.caption(self.command); prefix: m15.threshold; }
+    m17 := RibbonMeasure { command: root.command-at(17); text: root.caption(self.command); prefix: m16.threshold; }
     out property <[length]> ribbon-thresholds: [
         m1.threshold, m2.threshold, m3.threshold, m4.threshold, m5.threshold, m6.threshold, m7.threshold, m8.threshold,
-        m9.threshold, m10.threshold, m11.threshold, m12.threshold, m13.threshold, m14.threshold, m15.threshold];
+        m9.threshold, m10.threshold, m11.threshold, m12.threshold, m13.threshold, m14.threshold, m15.threshold,
+        m16.threshold, m17.threshold];
     out property <int> ribbon-labels: min(ribbon-count,
         root.width < m1.threshold ? 1 : root.width < m2.threshold ? 2 : root.width < m3.threshold ? 3 :
         root.width < m4.threshold ? 4 : root.width < m5.threshold ? 5 : root.width < m6.threshold ? 6 :
         root.width < m7.threshold ? 7 : root.width < m8.threshold ? 8 : root.width < m9.threshold ? 9 :
         root.width < m10.threshold ? 10 : root.width < m11.threshold ? 11 : root.width < m12.threshold ? 12 :
-        root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 : 16);
+        root.width < m13.threshold ? 13 : root.width < m14.threshold ? 14 : root.width < m15.threshold ? 15 :
+        root.width < m16.threshold ? 16 : root.width < m17.threshold ? 17 : 18);
     in-out property <[string]> flyout;
     changed flyout => {
         if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
@@ -1689,7 +1761,8 @@ export component Desktop inherits Window {
         return root.rtl && delay != "" ? "\u{2066}" + delay + "\u{2069}" : delay;
     }
     public function open-menu(name: string, pos: length) {
-        if (name != "Compose" && tools.length == 0) { return; }
+        if (name != "Compose" && name != "Ribbon button" && name != "Customize ribbon" && name != "Rules" && tools.length == 0) { return; }
+        key-tips = false;
         if (menu-name != "Reader" || flyout.length == 0) { menu-top = 80px; }
         menu-index = -1;
         menu-labels = name == "Move" ? ribbon-recents : name == "Quick steps" ? quick-steps : [];
@@ -1698,7 +1771,7 @@ export component Desktop inherits Window {
         root.mail-menu = [];
         anchor = pos;
         menu-name = name;
-        if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        if (name == "Compose") { flyout = ["Compose", "New event", "New contact", "New task"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Rules filter") { flyout = ["Rules filter:All", "Rules filter:Enabled", "Rules filter:Disabled", "Rules filter:With problems"]; }
         else if (name == "Rules sort") { flyout = ["Rules sort:Run order", "Rules sort:Name", "Rules sort:Enabled state"]; }
@@ -1706,9 +1779,35 @@ export component Desktop inherits Window {
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
     }
+    // Runs a command from Customize ribbon as More runs it: one with a menu
+    // opens that menu.
+    public function ribbon-run(item: string) {
+        if (!root.command-enabled(item)) { return; }
+        Tips.dismiss();
+        if (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Forward" || item == "Report" || item == "Rules" || item == "Trash") {
+            root.open-menu(item, root.anchor);
+        } else {
+            root.cat-from-reader = false;
+            Modal.opener = "";
+            root.cmd(item);
+            root.flyout = [];
+        }
+    }
     public function activate-menu-item(item: string) {
-        if ((menu-name == "More" || menu-name == "Reader") && (item == "Toggle star" || item == "Snooze" || item == "Move"
-            || item == "Quick steps" || item == "Reply" || item == "Trash")) {
+        if (menu-name == "Customize ribbon") {
+            // The list stays open, so several buttons can be changed.
+            root.ribbon-pin(item, root.ribbon-hides(root.ribbon-hidden, item));
+            root.ribbon-hidden-changed();
+        }
+        else if (item == "Unpin from ribbon") {
+            root.ribbon-pin(root.ribbon-target, false);
+            root.ribbon-hidden-changed();
+            root.flyout = [];
+        }
+        else if (item == "Customize ribbon") { root.open-menu(item, root.anchor); }
+        else if ((menu-name == "More" || menu-name == "Reader") && (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Forward" || item == "Report" || item == "Rules" || item == "Trash")) {
             root.open-menu(item, root.anchor);
         }
         else {
@@ -1721,7 +1820,18 @@ export component Desktop inherits Window {
     }
     public pure function menu-label(item: string, i: int) -> string {
         if (i < menu-labels.length) { return menu-labels[i]; }
+        if (menu-name == "Customize ribbon") { return caption(item); }
         if (menu-name == "Move" && item == "Move") { return @tr("Other folder..."); }
+        if (menu-name == "Compose") {
+            if (item == "Compose") { return @tr("Mail"); }
+            if (item == "New event") { return @tr("Event"); }
+            if (item == "New contact") { return @tr("Contact"); }
+            if (item == "New task") { return @tr("Task"); }
+        }
+        if (menu-name == "Rules") {
+            if (item == "Rules") { return @tr("Manage rules"); }
+            if (item == "Create rule from this message") { return @tr("Create rule"); }
+        }
         if (menu-name == "Snooze" && item == "Snooze") { return @tr("Custom..."); }
         if (item == "Mark read") { return @tr("Mark as read"); }
         if (item == "Mark unread") { return @tr("Mark as unread"); }
@@ -1747,17 +1857,24 @@ export component Desktop inherits Window {
         if (item == "Ignore conversation") { return Icons.ignore; }
         if (item == "Delete permanently" || item == "Empty folder") { return Icons.trash; }
         if (item == "Retry placing") { return Icons.refresh; }
+        if (item == "Unpin from ribbon") { return Icons.pin; }
+        if (item == "Customize ribbon") { return Icons.settings; }
+        if (item == "Reset ribbon") { return Icons.refresh; }
         if (item == "New contact") { return Icons.people; }
         if (item == "New task") { return Icons.tasks; }
+        if (item == "Compose") { return Icons.compose; }
         if (item == "Create rule from this message") { return Icons.rules; }
         return Toolbar.lookup(item).icon;
     }
-    pure function menu-divider(item: string, i: int) -> bool {
+    public pure function menu-divider(item: string, i: int) -> bool {
         if (i == 0) { return false; }
+        if (item == "Customize ribbon" || item == "Reset ribbon") { return true; }
+        if (menu-name == "Customize ribbon") { return group-of(item) != group-of(flyout[i - 1]); }
         if (menu-name == "More" || menu-name == "Reader") {
             return i == overflow-count || (i > overflow-count && (item == "Move" || item == "Junk" || item == "Not junk"
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
+        if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -1787,6 +1904,12 @@ export component Desktop inherits Window {
         if (name == "Create rule from this message") { return @tr("Create rule from this message"); }
         if (name == "Sweep") { return @tr("Sweep"); }
         if (name == "Report phishing") { return @tr("Report phishing"); }
+        if (name == "Report") { return @tr("Report"); }
+        if (name == "Unpin from ribbon") { return @tr("Unpin from ribbon"); }
+        if (name == "Customize ribbon") { return @tr("Customize ribbon"); }
+        if (name == "Reset ribbon") { return @tr("Reset ribbon"); }
+        if (name == "Ribbon button") { return @tr("Ribbon options"); }
+        if (name == "Rules") { return @tr("Rules"); }
         if (name == "Junk") { return @tr("Report junk"); }
         if (name == "Not junk") { return @tr("Not junk"); }
         if (name == "Reply") { return @tr("Reply"); }
@@ -2090,7 +2213,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
+    property <bool> modal-open: root.help-open || root.notices-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -2339,7 +2462,29 @@ export component Desktop inherits Window {
             if (self.has-focus) { root.mail-toured = false; }
             else { root.kb-nav = false; if (root.mail-ring-doc > 0 && root.mail-menu.length == 0) { root.mail-command("Leave links"); } }
         }
+        key-released(e) => {
+            // Alt pressed and let go on its own, as in Office.
+            if (e.text == Key.Alt && root.key-tips-armed) {
+                root.key-tips-armed = false;
+                if (root.key-tips-allowed) { Tips.dismiss(); root.flyout = []; root.key-tips = true; return accept; }
+            }
+            return reject;
+        }
         key-pressed(e) => {
+        root.key-tips-armed = e.text == Key.Alt && !root.key-tips && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.meta;
+        if (root.key-tips) {
+            if (e.text == Key.Shift || e.text == Key.Control) { return accept; }
+            root.key-tips = false;
+            if (e.text != Key.Escape && e.text != Key.Alt && e.text != Key.F10) {
+                root.key-tip-command = root.key-tip-typed(e.text);
+                root.key-tip-tick += 1;
+            }
+            return accept;
+        }
+        if (e.text == Key.F10 && root.key-tips-allowed && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) {
+            Tips.dismiss(); root.flyout = []; root.key-tips = true;
+            return accept;
+        }
         // The menu of the message takes the focus and its own keys. Until
         // it has, they are answered here in the same way: Enter takes the
         // item they are on, and never the link behind it. A menu that is
@@ -2488,8 +2633,7 @@ export component Desktop inherits Window {
                     if i < root.ribbon-count && name != "": FlexboxLayout {
                         flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                         if i > 0: Rectangle {
-                            property <bool> separator: name == "Trash" || name == "Move" || name == "Reply"
-                                || name == "Mark read" || name == "Mark unread" || name == "Print";
+                            property <bool> separator: root.group-of(name) != root.group-of(root.ribbon-commands[i - 1]);
                             width: separator ? 11px : 4px;
                             if self.separator: Rectangle { width: 1px; height: 20px; background: Colors.edge; }
                         }
@@ -2501,19 +2645,32 @@ export component Desktop inherits Window {
                             background: !main.joined ? transparent
                                 : main.primary ? (pressed ? Colors.accent.darker(0.18) : hot ? Colors.accent.darker(0.09) : Colors.accent)
                                 : pressed ? Colors.hover.darker(0.1) : hot ? Colors.hover : transparent;
+                            property <int> tip-tick: root.key-tip-tick;
+                            changed tip-tick => { if (root.key-tip-command == name && main.enabled) { unit.press(); } }
+                            // What the button's own click does.
+                            function press() {
+                                Tips.dismiss();
+                                main.focus();
+                                if (!Modal.open) { Modal.opener = name; Modal.pending-restore = ""; }
+                                main.trigger();
+                            }
                             FlexboxLayout {
                                 flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                                 main := Action {
                                     focus-id: name;
-                                    joined: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
+                                    joined: name == "Compose" || name == "Forward" || name == "Toggle star" || name == "Trash";
+                                    enabled: root.command-enabled(name);
                                     menu-indicator: Toolbar.dropdown(name);
                                     ribbon: true; primary: name == "Compose"; height: 32px; width: self.ribbon-width;
                                     text: i < root.ribbon-labels ? root.caption(name) : "";
                                     icon: Toolbar.lookup(name).icon;
-                                    tint: name == "Trash" || name == "Toggle star" || name == "Junk" || name == "Report phishing" ? (Colors.dark ? #ff9288 : #af2933)
-                                        : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
-                                        : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
-                                    hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
+                                    tint: name == "Trash" || name == "Toggle star" || name == "Report" ? (Colors.dark ? #ff9288 : #af2933)
+                                        : name == "Archive" ? (Colors.dark ? #74e0af : #10754a)
+                                        : name == "Reply" || name == "Reply all" || name == "Forward" || name == "Categorize" ? Colors.accent
+                                        : (Colors.dark ? #8acaff : #1261a4);
+                                    hint: name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
+                                    native-hovered: over.has-hover && !over.on-arrow;
+                                    native-pressed: over.pressed && !over.on-arrow;
                                     trigger => {
                                         if (main.menu-indicator && name != "Categorize") { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                         else {
@@ -2527,12 +2684,35 @@ export component Desktop inherits Window {
                                     background: !unit.hot ? transparent : main.primary ? Colors.paper.transparentize(0.5) : Colors.edge;
                                 }
                                 arrow := Action {
-                                    visible: main.joined; joined: true; chevron: true;
+                                    visible: main.joined; joined: true; chevron: true; enabled: main.enabled;
                                     width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
                                     icon: Icons.drop; hint: @tr("{} options", root.caption(name));
+                                    native-hovered: over.has-hover && over.on-arrow;
+                                    native-pressed: over.pressed && over.on-arrow;
                                     trigger => { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                 }
                             }
+                            // Takes the pointer for both halves, so the right
+                            // button reaches the ribbon's own menu, also on a
+                            // button that does not apply.
+                            over := TouchArea {
+                                property <bool> on-arrow: main.joined && (root.rtl ? self.mouse-x < 16px : self.mouse-x >= self.width - 16px);
+                                mouse-cursor: main.enabled ? pointer : default;
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.down) { Tips.dismiss(); root.key-tips = false; }
+                                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                        root.ribbon-target = name;
+                                        root.open-menu("Ribbon button", root.menu-start(unit.absolute-position.x, unit.width));
+                                    }
+                                }
+                                clicked => {
+                                    if (main.enabled) {
+                                        if (self.on-arrow) { arrow.focus(); arrow.trigger(); }
+                                        else { unit.press(); }
+                                    }
+                                }
+                            }
+                            if root.key-tips: KeyTip { text: root.key-tip(name); opacity: main.enabled ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
                         }
                     }
                 }
@@ -2540,7 +2720,11 @@ export component Desktop inherits Window {
                 more := IconAction { command: "More"; hint: @tr("More actions");
                     // Empty folders still offer New event and Junk email options.
                     enabled: root.rows.length > 0 || (root.tools.length > 0 && root.tools[0] == "Compose");
-                    trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); } }
+                    trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); }
+                    property <int> tip-tick: root.key-tip-tick;
+                    changed tip-tick => { if (root.key-tip-command == "More" && self.enabled) { self.focus(); self.trigger(); } }
+                    if root.key-tips: KeyTip { text: root.key-tip("More"); opacity: more.enabled ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
+                }
             }
         }
         if root.update-blocked && root.update-status != "": InfoBar {
@@ -4066,7 +4250,7 @@ export component Desktop inherits Window {
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
                                     // As in Outlook: a click shows the file here, a double click opens it in its app.
                                     filehit := TouchArea { enabled: a.viewable || !a.risky; mouse-cursor: a.viewable ? pointer : default;
-                                        clicked => { if (a.viewable) { root.attachment("Preview", i); } }
+                                        clicked => { if (a.viewable) { root.file-preview(i); } }
                                         double-clicked => { if (!a.risky) { root.attachment("Open", i); } }
                                     }
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
@@ -4075,7 +4259,10 @@ export component Desktop inherits Window {
                                             Label {text:a.name;font-weight:600;height:18px;}
                                             Label {text:a.risky && !a.viewable ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
-                                        if a.viewable: Action {text:@tr("Preview");hint:@tr("Show {} here", a.name);height:30px;trigger=>{root.attachment("Preview",i);}}
+                                        if a.viewable: Action {text:@tr("Preview");hint:@tr("Show {} here", a.name);height:30px;
+                                            property <int> back-tick: root.file-return-tick;
+                                            changed back-tick => { if (root.file-return == i) { self.focus(); } }
+                                            trigger=>{root.file-preview(i);}}
                                         if !a.risky: Action {text:@tr("Open");hint:@tr("Open {}", a.name);height:30px;trigger=>{root.attachment("Open",i);}}
                                         Action {text:@tr("Save");hint:@tr("Save {}", a.name);height:30px;trigger=>{root.attachment("Save",i);}}
                                         if a.menu.length > 0: Action {icon:Icons.drop;chevron:true;hint:@tr("More actions for {}", a.name);height:30px;width:30px;
@@ -4705,6 +4892,8 @@ export component Desktop inherits Window {
                     action(name) => {
                         if (name == "back" || name == "window") { shortcuts.focus(); }
                         root.file-action(name);
+                        // Back to the message: the keys go to the row the file came from.
+                        if (name == "back") { root.file-return-tick += 1; }
                     }
                     tab(i) => { root.file-tab(i); }
                     scroll(dx, dy) => { root.file-scroll(dx, dy); }
@@ -4763,6 +4952,12 @@ export component Desktop inherits Window {
             }
         }
     } }
+    // A click anywhere puts the key letters away, as in Outlook. The click
+    // only does that: it never lands on something the user was not looking
+    // at while the letters covered the ribbon.
+    if root.key-tips: TouchArea {
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.key-tips = false; } }
+    }
     if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
@@ -4772,14 +4967,34 @@ export component Desktop inherits Window {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
-        close => { root.flyout = []; shortcuts.focus(); }
-        activate(i) => { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
+        close => { Tips.dismiss(); root.flyout = []; shortcuts.focus(); }
+        activate(i) => {
+            if (root.menu-enabled(i)) { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
+        }
         for item[j] in root.flyout: MenuRow {
             item-index: j; item-count: menu.count;
             rtl: root.rtl; active: menu.current == j; hover => { menu.current = j; }
-            text: root.menu-label(item, j); icon: root.menu-icon(item);
+            property <bool> pins: root.menu-name == "Customize ribbon" && item != "Reset ribbon";
+            property <bool> pinned: self.pins && !root.ribbon-hides(root.ribbon-hidden, item);
+            property <bool> applies: root.menu-enabled(j);
+            text: root.menu-label(item, j);
+            icon: !self.pins ? root.menu-icon(item) : self.pinned ? Icons.accept : root.no-image;
+            checkable: self.pins; checked: self.pinned;
             divider: root.menu-divider(item, j);
-            trigger => { root.activate-menu-item(item); }
+            opacity: self.applies ? 1 : 0.5; accessible-enabled: self.applies;
+            trigger => { if (self.applies) { root.activate-menu-item(item); } }
+            // The command itself can run from the list, pinned or not.
+            if self.pins: Rectangle {
+                x: root.rtl ? 2px : parent.width - self.width - 2px; y: 2px; width: 28px; height: 28px;
+                // Absorb clicks when disabled so they never fall through to MenuRow and toggle pin/unpin.
+                TouchArea {}
+                Action {
+                    width: 100%; height: 100%;
+                    icon: Icons.run; hint: @tr("Run {}", root.caption(item));
+                    enabled: root.command-enabled(item);
+                    trigger => { root.ribbon-run(item); }
+                }
+            }
         }
         if root.picture-menu-command != "": MenuRow {
             item-index: root.flyout.length; item-count: menu.count;
@@ -5951,6 +6166,65 @@ export component Desktop inherits Window {
                             Text{text:k.keys;width:200px;color:Colors.ink;font-size:12px;font-weight:600;wrap:word-wrap;horizontal-alignment:Dir.start;}
                             Text{text:k.action;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-stretch:1;horizontal-alignment:Dir.start;}
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Save all attachments: every file ticked to begin with, as in Outlook.
+    // Escape, Cancel or a click outside leaves without saving.
+    if root.save-all-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
+        TouchArea { clicked => { root.save-all-done(false); } }
+        FloatingCard { width:min(520px,parent.width - 60px);height:min(parent.height - 60px, 176px + 36px * min(root.save-all-files.length, 10));background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
+            save-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { root.save-all-done(false); return accept; }
+                    if (e.text == Key.Return) { if (root.save-all-picked > 0) { root.save-all-done(true); } return accept; }
+                    // Keys do not reach the window behind the dialog.
+                    return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
+                }
+                VerticalLayout{padding:20px;spacing:10px;
+                    Label{text:@tr("Save all attachments");font-size:20px;font-weight:600;height:30px;}
+                    Label{text:@tr("Choose the files to save.");color:Colors.muted;height:18px;}
+                    ListView { vertical-stretch:1; accessible-label:@tr("Files to save");
+                        for f[i] in root.save-all-files: Rectangle { height:36px;
+                            Rectangle { y:1px; height:34px; border-radius:5px;
+                                background: pick-hit.has-hover ? Colors.hover : transparent;
+                                border-width: pick-keys.has-focus ? 2px : 0px; border-color: Colors.accent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: f.picked;
+                                accessible-label: f.name;
+                                accessible-action-default => { root.save-all-toggle(i); }
+                                forward-focus: pick-keys;
+                                pick-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if (e.text == " ") { root.save-all-toggle(i); return accept; }
+                                        return reject;
+                                    }
+                                }
+                                pick-hit := TouchArea { clicked => { pick-keys.focus(); root.save-all-toggle(i); } }
+                                Rectangle {
+                                    x: Dir.rtl ? parent.width - 8px - self.width : 8px; y: 9px; width: 16px; height: 16px;
+                                    border-radius: 4px; border-width: 1.5px;
+                                    border-color: f.picked ? Colors.accent : Colors.muted;
+                                    background: f.picked ? Colors.accent : transparent;
+                                    if f.picked: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                Label { x: Dir.rtl ? 8px : 34px; width: max(0px, parent.width - 42px); height: parent.height; text: f.name; horizontal-alignment: Dir.rtl ? right : left; }
+                            }
+                        }
+                    }
+                    FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
+                        Action{modal:true;text:@tr("Select all");hint:@tr("Tick every file");trigger=>{root.save-all-every(true);}}
+                        Action{modal:true;text:@tr("Clear all");hint:@tr("Untick every file");trigger=>{root.save-all-every(false);}}
+                        Rectangle{horizontal-stretch:1;}
+                        Action{modal:true;text:@tr("Cancel");hint:@tr("Close without saving");trigger=>{root.save-all-done(false);}}
+                        Action{modal:true;primary:true;enabled:root.save-all-picked > 0;text:@tr("Save");hint:@tr("Save the ticked files");trigger=>{root.save-all-done(true);}}
                     }
                 }
             }

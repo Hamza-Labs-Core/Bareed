@@ -2614,6 +2614,9 @@ msgstr "لا يستطيع محرك الأقراص هذا وضع علامة عل�
 msgid "Bareed didn't open this link. It opens only safe web and email addresses."
 msgstr "لم يفتح بريد هذا الرابط. لا يفتح إلا عناوين الويب والبريد الإلكتروني الآمنة."
 
+msgid "This link is too long for this computer to open from Bareed. Copy it and paste it into your browser."
+msgstr "هذا الرابط أطول من أن يفتحه هذا الكمبيوتر من بريد. انسخه والصقه في متصفحك."
+
 msgid "No app on this computer opens this kind of file. Use Save instead."
 msgstr "لا يوجد تطبيق على هذا الكمبيوتر يفتح هذا النوع من الملفات. استخدم حفظ بدلًا من ذلك."
 
@@ -5999,6 +6002,12 @@ msgstr "هذا الملف أكبر من أن يُعرض في بريد. الحد 
 msgid "This file isn't what its name says, so Bareed won't show it."
 msgstr "محتوى هذا الملف لا يطابق اسمه، لذا لن يعرضه بريد."
 
+msgid "Bareed couldn't set up a safe place to open this file, so it didn't open it. Save it to use it."
+msgstr "تعذّر على بريد تجهيز مكان آمن لفتح هذا الملف، لذلك لم يفتحه. احفظه لاستخدامه."
+
+msgid "There is too much in this file to show it in Bareed. Save it to use it."
+msgstr "محتوى هذا الملف أكثر من أن يُعرض في بريد. احفظه لاستخدامه."
+
 msgid "Bareed couldn't read this file. It may be damaged."
 msgstr "تعذّر على بريد قراءة هذا الملف. قد يكون تالفًا."
 
@@ -6010,6 +6019,9 @@ msgstr "استغرق عرض هذا الملف وقتًا طويلًا جدًا."
 
 msgid "Part of this file is not shown here. Open or save it to see all of it."
 msgstr "جزء من هذا الملف غير معروض هنا. افتحه أو احفظه لرؤيته كاملًا."
+
+msgid "This file contains macros, which were not run."
+msgstr "يحتوي هذا الملف على وحدات ماكرو، ولم تُشغَّل."
 
 msgid "Slide {} of {}"
 msgstr "الشريحة {} من {}"
@@ -6038,8 +6050,8 @@ msgstr "جارٍ تجهيز الملف للطباعة…"
 msgid "Part of this file is not in this print view. Open or save it to print all of it."
 msgstr "جزء من هذا الملف غير موجود في عرض الطباعة هذا. افتحه أو احفظه لطباعته كاملًا."
 
-msgid "Bareed is already showing two files. Close one of them to show this one."
-msgstr "يعرض بريد ملفين بالفعل. أغلق أحدهما لعرض هذا الملف."
+msgid "There isn't enough memory to show another file. Close one of the open files first."
+msgstr "لا توجد ذاكرة كافية لعرض ملف آخر. أغلق أحد الملفات المفتوحة أولًا."
 
 msgid "Searching…"
 msgstr "جارٍ البحث…"
@@ -6100,6 +6112,30 @@ msgstr "طباعة…"
 
 msgid "Show {} here"
 msgstr "عرض {} هنا"
+
+msgid "Choose the files to save."
+msgstr "اختر الملفات التي تريد حفظها."
+
+msgid "Files to save"
+msgstr "الملفات المراد حفظها"
+
+msgid "Select all"
+msgstr "تحديد الكل"
+
+msgid "Tick every file"
+msgstr "تحديد كل الملفات"
+
+msgid "Clear all"
+msgstr "إلغاء تحديد الكل"
+
+msgid "Untick every file"
+msgstr "إلغاء تحديد كل الملفات"
+
+msgid "Close without saving"
+msgstr "إغلاق بدون حفظ"
+
+msgid "Save the ticked files"
+msgstr "حفظ الملفات المحددة"
 
 msgid "Server rule changed"
 msgstr "تغيّرت قاعدة الخادم"
@@ -6284,6 +6320,9 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
 
+msgid "Nothing was printed."
+msgstr "لم يُطبع شيء."
+
 msgid "Automatic rule send paused after reaching the hourly limit."
 msgstr "أُوقف الإرسال التلقائي للقاعدة مؤقتًا بعد بلوغ الحدّ الساعي."
 
@@ -6461,6 +6500,42 @@ msgstr[3] "ستُحذف {} رسائل في صندوق الصادر دون إرس
 msgstr[4] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
 msgstr[5] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
 
+msgid "Event"
+msgstr "حدث"
+
+msgid "Contact"
+msgstr "جهة اتصال"
+
+msgid "Task"
+msgstr "مهمة"
+
+msgid "Manage rules"
+msgstr "إدارة القواعد"
+
+msgid "Create rule"
+msgstr "إنشاء قاعدة"
+
+msgid "Report junk or phishing"
+msgstr "إبلاغ عن بريد عشوائي أو تصيّد"
+
+msgid "Undo the last action"
+msgstr "التراجع عن آخر إجراء"
+
+msgid "Archive the message"
+msgstr "أرشفة الرسالة"
+
+msgid "Unpin from ribbon"
+msgstr "إلغاء التثبيت من الشريط"
+
+msgid "Customize ribbon"
+msgstr "تخصيص الشريط"
+
+msgid "Reset ribbon"
+msgstr "إعادة ضبط الشريط"
+
+msgid "Ribbon options"
+msgstr "خيارات الشريط"
+
 # --- Windows uninstaller (BareedUninstall.exe) ---
 
 msgid "Uninstall Bareed"
@@ -6529,8 +6604,14 @@ msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({
 msgid "Missing {0} directory"
 msgstr "المجلد {0} غير موجود"
 
+msgid "Windows could not finish this step."
+msgstr "تعذّر على Windows إكمال هذه الخطوة."
+
 msgid "An update is ready to download. Choose Check for updates to get it."
 msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه."
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "Run {}"
+msgstr "تشغيل {}"
