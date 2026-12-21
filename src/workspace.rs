@@ -846,7 +846,7 @@ pub struct Workspace {
     extra_rows: Vec<(String, bool)>,
     /// Keyboard range/cursor index for Shift+Up/Down and Ctrl+Up/Down/Space
     /// multi-selection in Mail.
-    range_head: Option<usize>,
+    range_head: Option<(String, bool)>,
     /// The messages of a list row being dragged, the message a Ctrl drop
     /// copies, and the folder they were in.
     row_drag: Option<(ListTarget, String, String)>,
@@ -11606,16 +11606,13 @@ impl Workspace {
                     }
                     return Ok(None);
                 };
-                let cur = self
-                    .range_head
-                    .filter(|&h| h < self.entries.len())
-                    .unwrap_or(anchor);
+                let cur = self.range_head_row().unwrap_or(anchor);
                 let next = if command == "Extend selection down" {
                     (cur + 1).min(self.entries.len().saturating_sub(1))
                 } else {
                     cur.saturating_sub(1)
                 };
-                self.range_head = Some(next);
+                self.set_range_head(next);
                 self.pick_with(next, false, true, ui)?;
                 self.reveal(next, ui);
             }
@@ -11627,16 +11624,13 @@ impl Workspace {
                     }
                     return Ok(None);
                 };
-                let cur = self
-                    .range_head
-                    .filter(|&h| h < self.entries.len())
-                    .unwrap_or(anchor);
+                let cur = self.range_head_row().unwrap_or(anchor);
                 let next = if command == "Move selection cursor down" {
                     (cur + 1).min(self.entries.len().saturating_sub(1))
                 } else {
                     cur.saturating_sub(1)
                 };
-                self.range_head = Some(next);
+                self.set_range_head(next);
                 self.sync_selection_cursor(ui);
                 self.announce_selection_cursor(next, ui);
                 self.reveal(next, ui);
@@ -11645,10 +11639,7 @@ impl Workspace {
                 let Some(anchor) = self.picked_row() else {
                     return Ok(None);
                 };
-                let target = self
-                    .range_head
-                    .filter(|&h| h < self.entries.len())
-                    .unwrap_or(anchor);
+                let target = self.range_head_row().unwrap_or(anchor);
                 if target != anchor {
                     self.pick_with(target, true, false, ui)?;
                     self.announce_selection_cursor(target, ui);
@@ -11748,29 +11739,22 @@ impl Workspace {
                 .iter()
                 .any(|(id, child)| *id == row.id && *child == row.child)
     }
-    /// Syncs the keyboard multi-selection cursor row index to `Desktop`.
-    fn sync_selection_cursor(&self, ui: &Desktop) {
-        let idx = if self.section == "Mail" {
-            self.range_head
-                .filter(|&h| h < self.entries.len())
-                .map(|h| h as i32)
-                .unwrap_or(-1)
-        } else {
-            -1
-        };
-        if ui.get_selection_cursor() != idx {
-            ui.set_selection_cursor(idx);
-        }
-        if idx < 0 && !ui.get_selection_cursor_announcement().is_empty() {
-            ui.set_selection_cursor_announcement("".into());
-        }
+    /// Resolves the tracked keyboard selection cursor row identity to its
+    /// current index in `self.entries`, if still present.
+    fn range_head_row(&self) -> Option<usize> {
+        let (id, child) = self.range_head.as_ref()?;
+        self.entries
+            .iter()
+            .position(|e| e.id == *id && e.child == *child)
     }
-    /// Announces the keyboard selection cursor target (`Ctrl+Up/Down`) via the
-    /// polite live region so screen readers report which row `Ctrl+Space` acts on.
-    fn announce_selection_cursor(&self, row: usize, ui: &Desktop) {
+    /// Sets the keyboard selection cursor target to row `i`'s identity.
+    fn set_range_head(&mut self, i: usize) {
+        self.range_head = self.entries.get(i).map(|e| (e.id.clone(), e.child));
+    }
+    /// Formats the polite live-region announcement text for selection cursor row `row`.
+    fn selection_cursor_announcement_text(&self, row: usize) -> String {
         let Some(entry) = self.entries.get(row) else {
-            ui.set_selection_cursor_announcement("".into());
-            return;
+            return String::new();
         };
         let label = if !entry.subtitle.is_empty() && !entry.title.is_empty() {
             format!("{} {}", entry.subtitle, entry.title)
@@ -11779,11 +11763,36 @@ impl Workspace {
         } else {
             entry.subtitle.clone()
         };
-        let text = if self.is_row_selected(row) {
+        if self.is_row_selected(row) {
             crate::i18n::tr1("Focus cursor on {}, selected", &label)
         } else {
             crate::i18n::tr1("Focus cursor on {}, not selected", &label)
-        };
+        }
+    }
+    /// Syncs the keyboard multi-selection cursor row index and live announcement
+    /// to `Desktop`, keeping them aligned with the tracked row identity across
+    /// refreshes and clearing both if the tracked row vanished.
+    fn sync_selection_cursor(&self, ui: &Desktop) {
+        let row = (self.section == "Mail").then(|| self.range_head_row()).flatten();
+        let idx = row.map(|h| h as i32).unwrap_or(-1);
+        if ui.get_selection_cursor() != idx {
+            ui.set_selection_cursor(idx);
+        }
+        if let Some(r) = row {
+            if !ui.get_selection_cursor_announcement().is_empty() {
+                let text = self.selection_cursor_announcement_text(r);
+                if ui.get_selection_cursor_announcement().as_str() != text {
+                    ui.set_selection_cursor_announcement(text.into());
+                }
+            }
+        } else if !ui.get_selection_cursor_announcement().is_empty() {
+            ui.set_selection_cursor_announcement("".into());
+        }
+    }
+    /// Announces the keyboard selection cursor target (`Ctrl+Up/Down`) via the
+    /// polite live region so screen readers report which row `Ctrl+Space` acts on.
+    fn announce_selection_cursor(&self, row: usize, ui: &Desktop) {
+        let text = self.selection_cursor_announcement_text(row);
         ui.set_selection_cursor_announcement(text.into());
     }
     /// Clears multi-selection extras and resets keyboard range cursor.
@@ -11796,8 +11805,9 @@ impl Workspace {
             self.sync_selection_cursor(ui);
         }
     }
-    /// Reconciles `extra_rows` against the current `self.entries` model,
-    /// dropping vanished rows, anchor duplicates, and duplicate entries.
+    /// Reconciles `extra_rows` and `range_head` against the current
+    /// `self.entries` model, dropping vanished rows, anchor duplicates, and
+    /// duplicate entries.
     fn reconcile_extra_rows(&mut self, ui: &Desktop) {
         if self.section != "Mail" {
             self.clear_extra_rows(ui);
@@ -11816,7 +11826,7 @@ impl Workspace {
             }
             seen.insert((id.clone(), *child))
         });
-        if self.range_head.is_some_and(|h| h >= self.entries.len()) {
+        if self.range_head.is_some() && self.range_head_row().is_none() {
             self.range_head = None;
         }
         self.sync_multi(ui);
@@ -11891,14 +11901,14 @@ impl Workspace {
                 .filter(|j| *j != anchor)
                 .map(|j| (self.entries[j].id.clone(), self.entries[j].child))
                 .collect();
-            self.range_head = Some(i);
+            self.set_range_head(i);
         } else if i != anchor {
             if let Some(at) = self.extra_rows.iter().position(|r| *r == key) {
                 self.extra_rows.remove(at);
             } else {
                 self.extra_rows.push(key);
             }
-            self.range_head = Some(i);
+            self.set_range_head(i);
         }
         self.reconcile_extra_rows(ui);
         self.sync_ribbon(ui);

@@ -9382,3 +9382,140 @@ fn recover_deleted_reports_missing_requested_ids_as_failed() {
     assert_eq!(res["failed"][0]["missing"], true);
     assert_eq!(res["items"], json!([]), "missing items are not offered in retry dialog");
 }
+
+#[test]
+fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change() {
+    use crate::provider::fixtures::{cert, imap, ImapState};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        list_replies: VecDeque::from([
+            // Pre-rename LIST
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Projects""#.into(),
+            ],
+            // Post-rename LIST
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Work""#.into(),
+            ],
+            // Pre-rename LIST (matching validity happy-path)
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Work""#.into(),
+            ],
+            // Post-rename LIST (matching validity happy-path)
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Done""#.into(),
+            ],
+            // Undo pre-rename LIST
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Done""#.into(),
+            ],
+            // Undo post-rename LIST
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Work""#.into(),
+            ],
+        ]),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let cfg = json!({
+        "provider": "imap",
+        "email": "local@example.test",
+        "username": "local",
+        "password": "fixture",
+        "imapHost": "127.0.0.1",
+        "imapPort": port,
+        "imapTls": "STARTTLS",
+        "smtpHost": "127.0.0.1",
+        "smtpPort": "1",
+        "smtpTls": "STARTTLS",
+        "certificate": cert.pem,
+        "testPinnedTls": true,
+        "folders": [
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Projects","name":"Projects","role":""}
+        ]
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(cfg).unwrap();
+
+    // Save IMAP cursor through the production Store::set_cursor API (nested under cursor["value"]["validity"]).
+    s.set_cursor(&acct, "Projects", &json!({"validity": 42, "keywords": true}))
+        .unwrap();
+    assert_eq!(s.folder_cursor_validity(&acct, "Projects").unwrap(), Some(42));
+
+    // Rename Projects -> Work with undo recorded; cursor migrates to Work and stamps expectedValidity=42.
+    let ren = execute(
+        &s,
+        &acct,
+        json!({"op":"folder-rename","body":{"id":"Projects","name":"Work","undo":{"name":"Projects"}}}),
+    )
+    .unwrap();
+    assert_eq!(ren["undoable"], true);
+    assert_eq!(s.folder_cursor_validity(&acct, "Work").unwrap(), Some(42));
+
+    // Peek at recorded undo inverse to verify expectedValidity was stamped from the real nested cursor.
+    let recorded = s.take_folder_undo(&acct).expect("folder undo should be recorded");
+    assert_eq!(recorded["body"]["expectedValidity"], 42);
+    s.record_folder_undo(&acct, recorded);
+
+    // Server returns UIDVALIDITY 99 on EXAMINE "Work" (simulating delete+recreate on another device
+    // while local cursor still holds 42). Undo MUST reject server-side and send no second RENAME!
+    let renames_before = state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("RENAME "))
+        .count();
+    let err = execute(&s, &acct, json!({"op":"undo-mail"}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("changed"), "undo must reject server UIDVALIDITY mismatch: {err}");
+    let renames_after = state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("RENAME "))
+        .count();
+    assert_eq!(renames_before, renames_after, "server must not execute RENAME when UIDVALIDITY changed");
+    assert!(
+        s.config(&acct).unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "Work"),
+        "Work folder must remain untouched after rejected undo"
+    );
+
+    // When cursor UIDVALIDITY matches server (99), folder rename + undo succeeds cleanly.
+    s.set_cursor(&acct, "Work", &json!({"validity": 99, "keywords": true}))
+        .unwrap();
+    execute(
+        &s,
+        &acct,
+        json!({"op":"folder-rename","body":{"id":"Work","name":"Done","undo":{"name":"Work"}}}),
+    )
+    .unwrap();
+    assert_eq!(s.folder_cursor_validity(&acct, "Done").unwrap(), Some(99));
+    execute(&s, &acct, json!({"op":"undo-mail"})).unwrap();
+    assert!(
+        s.config(&acct).unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "Work"),
+        "undo should restore Work when UIDVALIDITY matches"
+    );
+}

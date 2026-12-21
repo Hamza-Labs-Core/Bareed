@@ -55,9 +55,12 @@ fn line_tokens(line: &str) -> Vec<String> {
 }
 
 /// Plain text lines of a message body.
+/// Only parses `/body/content` as HTML when `/body/contentType` is explicitly
+/// `"html"`; plain-text bodies are returned verbatim so characters like `<`
+/// (e.g. `Budget < 1000`) are never stripped or truncated.
 fn body_plain_text(msg: &Value) -> String {
     let content = val(msg, "/body/content");
-    if val(msg, "/body/contentType").eq_ignore_ascii_case("html") || content.contains('<') {
+    if val(msg, "/body/contentType").eq_ignore_ascii_case("html") {
         crate::rich::plain(&content)
     } else {
         content
@@ -73,14 +76,14 @@ fn message_lines(msg: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Extracts inner HTML of top-level `<blockquote>...</blockquote>` elements.
+/// Extracts inner HTML of every `<blockquote>...</blockquote>` element
+/// (both top-level and nested, skipping self-closing `<blockquote/>`).
 fn html_blockquotes(html: &str) -> Vec<String> {
     let lower = html.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
     let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut content_start = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &lower[i..];
@@ -91,10 +94,9 @@ fn html_blockquotes(html: &str) -> Vec<String> {
                     .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
             {
                 if let Some(close) = rest.find('>') {
-                    if depth == 0 {
-                        content_start = i + close + 1;
+                    if !rest[..close].trim_end().ends_with('/') {
+                        stack.push(i + close + 1);
                     }
-                    depth += 1;
                     i += close + 1;
                     continue;
                 }
@@ -105,9 +107,8 @@ fn html_blockquotes(html: &str) -> Vec<String> {
                     .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
             {
                 if let Some(close) = rest.find('>') {
-                    if depth > 0 {
-                        depth -= 1;
-                        if depth == 0 && content_start <= i {
+                    if let Some(content_start) = stack.pop() {
+                        if content_start <= i {
                             out.push(html[content_start..i].to_owned());
                         }
                     }
@@ -133,6 +134,20 @@ fn strip_quote_prefix(line: &str) -> (bool, &str) {
     (quoted, rest)
 }
 
+/// Strips leading `>` and `rich::plain`'s nested-blockquote `│` markers from a
+/// line produced by rendering an HTML `<blockquote>` element.
+fn strip_html_quote_prefix(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix('>').or_else(|| rest.strip_prefix('│')) {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
 /// Whether a line inside a quoted block is a standard reply attribution header
 /// (e.g. `On Monday Ann wrote:`, `From: ...`, `Sent: ...`, `Date: ...`, `To: ...`, `Subject: ...`).
 fn is_quote_header_line(line: &str) -> bool {
@@ -149,21 +164,30 @@ fn is_quote_header_line(line: &str) -> bool {
 }
 
 /// Extracts quoted blocks from a reply message: each block is a list of
-/// `(raw_stripped_line, tokenized_words)` from an explicit quotation marker
-/// (`<blockquote>` in HTML or contiguous `>`-prefixed lines in plain text).
+/// `(raw_stripped_line, tokenized_words)` from an explicit quotation marker:
+/// (a) `<blockquote>` elements in the message's HTML (`mail["html"]`, or
+///     `/body/content` only when `/body/contentType` is explicitly `"html"`),
+/// (b) contiguous `>`-prefixed lines in plain text.
 /// Unprefixed inline reply text after attribution headers like `On ... wrote:`
-/// is NEVER treated as quoted.
+/// is NEVER treated as quoted, and `<` in plain text is NEVER guessed as HTML.
 fn quoted_blocks(msg: &Value) -> Vec<Vec<(String, Vec<String>)>> {
     let mut blocks = Vec::new();
-    let content = val(msg, "/body/content");
-    let is_html = val(msg, "/body/contentType").eq_ignore_ascii_case("html") || content.contains('<');
-    if is_html {
-        for bq in html_blockquotes(&content) {
+    let stored_html = val(msg, "/html");
+    let body_content = val(msg, "/body/content");
+    let html_source = if !stored_html.is_empty() {
+        Some(stored_html.as_str())
+    } else if val(msg, "/body/contentType").eq_ignore_ascii_case("html") {
+        Some(body_content.as_str())
+    } else {
+        None
+    };
+    if let Some(html) = html_source {
+        for bq in html_blockquotes(html) {
             let plain = crate::rich::plain(&bq);
             let lines: Vec<(String, Vec<String>)> = plain
                 .lines()
                 .map(|l| {
-                    let (_, stripped) = strip_quote_prefix(l);
+                    let stripped = strip_html_quote_prefix(l);
                     (stripped.trim().to_owned(), line_tokens(stripped))
                 })
                 .filter(|(_, t)| !t.is_empty())
@@ -787,7 +811,9 @@ impl Store {
             return Ok(None);
         };
         let cursor = self.unpack(&raw)?;
-        Ok(cursor["validity"].as_u64())
+        Ok(cursor["value"]["validity"]
+            .as_u64()
+            .or_else(|| cursor["validity"].as_u64()))
     }
 
     /// Pre-checks every message in `moves` (`old -> new`) AND every pending /
@@ -2085,5 +2111,97 @@ mod tests {
 
         // Journal must now be cleared (calling resume again returns false).
         assert_eq!(s.resume_folder_relocation("a").unwrap(), (false, 0));
+    }
+
+    #[test]
+    fn cleanup_preserves_plain_text_less_than_and_matches_provider_html_blockquotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","provider":"outlook","folders":[
+                {"id":"Inbox","name":"Inbox","role":"inbox"},
+                {"id":"Trash","name":"Deleted Items","role":"trash"}
+            ]}),
+        )
+        .unwrap();
+
+        // 1. Plain-text message containing `<` ("Budget < 1000") must NEVER be
+        //    misinterpreted as HTML or truncated to "Budget" and matched by `> Budget`.
+        s.ingest(
+            "a",
+            "pt1",
+            json!({
+                "folder":"Inbox","subject":"Q4 Plan","isRead":true,
+                "receivedDateTime":"2026-12-01T09:00:00Z","internetMessageId":"<pt1@x>",
+                "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},
+                "body":{"contentType":"text","content":"Budget < 1000"},
+                "html":""
+            }),
+            &[],
+        )
+        .unwrap();
+        s.ingest(
+            "a",
+            "pt2",
+            json!({
+                "folder":"Inbox","subject":"Re: Q4 Plan","isRead":true,
+                "receivedDateTime":"2026-12-01T10:00:00Z","internetMessageId":"<pt2@x>","inReplyTo":"<pt1@x>",
+                "from":{"emailAddress":{"name":"Bob","address":"bob@x.test"}},
+                "body":{"contentType":"text","content":"Let us review.\n> Budget"},
+                "html":""
+            }),
+            &[],
+        )
+        .unwrap();
+
+        // 2. Real provider HTML records (matching graph.rs:html_body / mime.rs:read_whole):
+        //    sanitized HTML stored in `msg["html"]` with `<blockquote>...</blockquote>`,
+        //    and `body` rendered via `crate::rich::plain` (using `│ ` prefix, no `>`).
+        let h1 = "<p>Meet at <b>five</b>? Budget &lt; 1000</p>";
+        let b1 = crate::rich::plain(h1);
+        let h2 = "<p>Sounds good.</p><blockquote><p>On Monday Ann wrote:</p><p>Meet at <b>five</b>? Budget &lt; 1000</p></blockquote>";
+        let b2 = crate::rich::plain(h2);
+        assert!(b2.contains('│'), "rich::plain renders blockquote with │: {b2:?}");
+        assert!(!b2.contains('>'), "provider HTML reply plain text has no `>` quote prefix: {b2:?}");
+        s.ingest(
+            "a",
+            "ht1",
+            json!({
+                "folder":"Inbox","subject":"HTML Thread","isRead":true,
+                "receivedDateTime":"2026-12-02T09:00:00Z","internetMessageId":"<ht1@x>",
+                "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},
+                "body":{"contentType":"text","content":b1},
+                "html":h1
+            }),
+            &[],
+        )
+        .unwrap();
+        s.ingest(
+            "a",
+            "ht2",
+            json!({
+                "folder":"Inbox","subject":"Re: HTML Thread","isRead":true,
+                "receivedDateTime":"2026-12-02T10:00:00Z","internetMessageId":"<ht2@x>","inReplyTo":"<ht1@x>",
+                "from":{"emailAddress":{"name":"Bob","address":"bob@x.test"}},
+                "body":{"contentType":"text","content":b2},
+                "html":h2
+            }),
+            &[],
+        )
+        .unwrap();
+
+        let found = s.redundant_messages("a", "Inbox").unwrap();
+        let ids: Vec<String> = found.iter().map(|m| val(m, "/id")).collect();
+        assert_eq!(
+            ids,
+            vec!["ht1".to_owned()],
+            "plain text `Budget < 1000` must NOT match `> Budget`, while real HTML blockquote MUST match ht1"
+        );
+        let moved = s.clean_up("a", "Inbox", &["pt1".into(), "ht1".into()]).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(s.record("a", "Mail", "pt1").unwrap()["folder"], "Inbox");
+        assert_eq!(s.record("a", "Mail", "ht1").unwrap()["folder"], "Trash");
+        assert_eq!(s.record("a", "Mail", "ht2").unwrap()["folder"], "Inbox");
     }
 }

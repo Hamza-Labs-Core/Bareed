@@ -509,7 +509,8 @@ pub struct Entry {
     pub sender_name: String,
     /// Effective Focused/Other tab of the row's representative message.
     pub tab: String,
-    /// The message's folder, in a search of all folders; empty otherwise.
+    /// The message's physical folder when known (populated in mail lists,
+    /// virtual views, and cross-folder searches; empty in single-folder searches).
     pub folder: String,
     /// True on a conversation summary row whose messages come from more than one
     /// distinct sender (so a single verified checkmark never implies every
@@ -5594,6 +5595,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        folder: val(&v, "/folder"),
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -5655,6 +5657,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
+                        folder: val(&v, "/folder"),
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -5968,8 +5971,7 @@ impl Store {
     /// A toolbar command on several picked rows at once: each message
     /// matching `folder` (or, when `folder` is empty for cross-folder search /
     /// virtual views, each message matching its own expected physical folder
-    /// if provided in `message_folders`, or any physical folder otherwise)
-    /// changes as one Undo group.
+    /// in `message_folders`) changes as one Undo group.
     pub fn selection_action(
         &self,
         account: &str,
@@ -6083,9 +6085,9 @@ impl Store {
                     let folder_ok = if folder == "@snoozed" && action["type"] == "wake" {
                         old["wakeAt"].is_number()
                     } else if let Some(expected) = message_folders.and_then(|m| m.get(*id)) {
-                        old["folder"] == expected.as_str()
+                        !expected.is_empty() && old["folder"] == expected.as_str()
                     } else if folder.is_empty() {
-                        !val(old, "/folder").is_empty()
+                        false
                     } else {
                         old["folder"] == folder
                     };
@@ -6674,6 +6676,15 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            if entry.folder.is_empty()
+                && (flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8"))
+            {
+                if let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &entry.id))? {
+                    if let Ok(m) = self.unpack(&raw) {
+                        entry.folder = val(&m, "/folder");
+                    }
+                }
+            }
             entry.categories = self.brief_categories(&snapshot, account, &v)?;
             entry.cursor = Some(Cursor(tail));
             out.push(entry);
@@ -6697,6 +6708,7 @@ impl Store {
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
             tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
+            folder: val(v, "/folder"),
             suspicious: v["suspicious"] == true,
             verdict_known: v["verdictKnown"] == true,
             authorship: crate::avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
@@ -7225,29 +7237,33 @@ impl Store {
             let mut entry = Self::entry(&v);
             entry.categories = categories;
             entry.cursor = Some(Cursor(sort));
-            if *scope == Scope::All {
-                entry.folder = match v["folder"].as_str() {
-                    Some(f) => f.to_owned(),
-                    None => {
-                        // Stored before summaries named their folder: the
-                        // key names it, except a flagged message's (@star),
-                        // whose folder is on the message itself.
-                        let parts = split_key(&k);
-                        let ns = parts.first().copied();
-                        let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
-                        if folder == "@star"
-                            || ns == Some(b"deferred".as_slice())
-                            || ns == Some(b"unmigrated".as_slice())
-                        {
-                            match whole(&entry.id)? {
-                                Some(m) => val(&m, "/folder"),
-                                None => continue,
-                            }
-                        } else {
-                            folder
+            let need_folder = *scope == Scope::All
+                || matches!(scope, Scope::Label(_))
+                || matches!(scope, Scope::Folder(f) if f == "@star")
+                || matches!(scope, Scope::Folder(f) if !entry.folder.is_empty() && entry.folder != *f);
+            if need_folder {
+                if entry.folder.is_empty() {
+                    // Stored before summaries named their folder: the
+                    // key names it, except a flagged message's (@star) or label's,
+                    // whose folder is on the message itself.
+                    let parts = split_key(&k);
+                    let ns = parts.first().copied();
+                    let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
+                    if folder == "@star"
+                        || ns == Some(b"label".as_slice())
+                        || ns == Some(b"deferred".as_slice())
+                        || ns == Some(b"unmigrated".as_slice())
+                    {
+                        match whole(&entry.id)? {
+                            Some(m) => entry.folder = val(&m, "/folder"),
+                            None => continue,
                         }
+                    } else {
+                        entry.folder = folder;
                     }
-                };
+                }
+            } else {
+                entry.folder.clear();
             }
             out.push(entry);
             if out.len() > PAGE {

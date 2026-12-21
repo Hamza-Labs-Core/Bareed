@@ -384,3 +384,153 @@ fn ctrl_up_down_shows_visual_cursor_and_announces_target_before_ctrl_space() {
     assert_eq!(v.ui.get_selection_cursor_announcement(), "");
     v.ui.hide().unwrap();
 }
+
+#[test]
+fn starred_and_label_multi_selection_skips_message_moved_out_of_physical_folder() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut a_msg = message("Starred Inbox", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "");
+    a_msg["flagged"] = json!(true);
+    a_msg["categories"] = json!(["Red"]);
+    let mut b_msg = message("Starred Projects", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "");
+    b_msg["folder"] = json!("Projects");
+    b_msg["flagged"] = json!(true);
+    b_msg["categories"] = json!(["Red"]);
+
+    let mut v = View::new(false, &[("a", a_msg), ("b", b_msg)]);
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Projects","name":"Projects","role":""},
+        {"id":"Work","name":"Work","role":""},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Trash","name":"Trash","role":"trash"},
+        {"id":"Red","name":"Red","role":"label","virtual":true}
+    ]);
+    v.store.change_folders("a", Some(&folders), None).unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+
+    // 1. Starred view (`@star`): entries must carry each message's physical folder.
+    v.w.set_test_folder("@star");
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["a", "b"]);
+    assert_eq!(v.w.entries[0].folder, "Inbox");
+    assert_eq!(v.w.entries[1].folder, "Projects");
+
+    // Select both rows in @star, then move `b` out of Projects BEFORE executing Archive.
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    let arch_req = v.command("Archive").unwrap().unwrap();
+    assert_eq!(arch_req["op"], "selection");
+    assert_eq!(arch_req["body"]["folder"], "");
+    assert_eq!(arch_req["body"]["folders"]["a"], "Inbox");
+    assert_eq!(arch_req["body"]["folders"]["b"], "Projects");
+
+    v.store
+        .mail_action("a", "b", json!({"type":"move","value":"Work"}))
+        .unwrap();
+    let done = run_job(&v, arch_req);
+    assert_eq!(done["messages"], 1, "moved message b must be skipped while unmoved a is archived");
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Archive");
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Work");
+
+    // Restore `a` -> Inbox and `b` -> Projects for label view test.
+    v.store
+        .mail_action("a", "a", json!({"type":"move","value":"Inbox"}))
+        .unwrap();
+    v.store
+        .mail_action("a", "b", json!({"type":"move","value":"Projects"}))
+        .unwrap();
+
+    // 2. Label view (`Red`): entries must carry physical folders, and moving `b`
+    //    before Trash skips `b` while trashing `a`.
+    v.w.set_test_folder("Red");
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["a", "b"]);
+    assert_eq!(v.w.entries[0].folder, "Inbox");
+    assert_eq!(v.w.entries[1].folder, "Projects");
+
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    let trash_req = v.command("Trash").unwrap().unwrap();
+    assert_eq!(trash_req["op"], "selection");
+    assert_eq!(trash_req["body"]["folders"]["a"], "Inbox");
+    assert_eq!(trash_req["body"]["folders"]["b"], "Projects");
+
+    v.store
+        .mail_action("a", "b", json!({"type":"move","value":"Work"}))
+        .unwrap();
+    let done = run_job(&v, trash_req);
+    assert_eq!(done["messages"], 1, "moved message b must not be trashed from label view");
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Trash");
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Work");
+
+    // 3. Backend guard: cross-folder selection (`folder: ""`) without per-message
+    //    expected folders must refuse/skip messages rather than accepting any folder.
+    let unguarded = run_job(
+        &v,
+        json!({"op":"selection","body":{"folder":"","messages":["b"],"action":{"type":"move","value":"Trash"}}}),
+    );
+    assert_eq!(unguarded["messages"], 0);
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Work");
+}
+
+#[test]
+fn selection_cursor_tracks_message_across_reorder_and_clears_on_removal() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = three();
+    assert_eq!(v.rows(), ["a", "b", "c"]);
+    v.w.pick(0, &v.ui).unwrap();
+
+    // Move keyboard cursor via Ctrl+Down to `b` (row 1).
+    v.w.shortcut("Move selection cursor down", &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_cursor(), 1);
+    let ann_before = v.ui.get_selection_cursor_announcement().to_string();
+    assert!(ann_before.contains("Second") && ann_before.contains("not selected"), "{ann_before:?}");
+
+    // Refresh with a newly arrived top message `z`: rows reorder to ["z", "a", "b", "c"].
+    // Cursor MUST follow `b` to its new index (2), keeping announcement and Ctrl+Space consistent!
+    v.store
+        .ingest(
+            "a",
+            "z",
+            message("Newest", "Zoe", "2026-12-10T09:00:00Z", "<z@x>", ""),
+            &[],
+        )
+        .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["z", "a", "b", "c"]);
+    assert_eq!(v.ui.get_selection_cursor(), 2, "selection cursor must track `b` to index 2");
+    let ann_after_reorder = v.ui.get_selection_cursor_announcement().to_string();
+    assert!(
+        ann_after_reorder.contains("Second") && ann_after_reorder.contains("not selected"),
+        "announcement must still match `b`: {ann_after_reorder:?}"
+    );
+
+    // Ctrl+Space must toggle `b` (row 2), NOT `a` (old index 1).
+    v.w.shortcut("Toggle row selection", &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, false, true, false]);
+    let ann_selected = v.ui.get_selection_cursor_announcement().to_string();
+    assert!(
+        ann_selected.contains("Second") && ann_selected.contains("selected") && !ann_selected.contains("not selected"),
+        "expected selected announcement for `b`, got: {ann_selected:?}"
+    );
+
+    // Now remove `b` from Inbox and refresh: rows become ["z", "a", "c"].
+    // Cursor and live announcement MUST clear cleanly, and Ctrl+Space must NOT toggle `c`.
+    v.store
+        .mail_action("a", "b", json!({"type":"move","value":"Trash"}))
+        .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["z", "a", "c"]);
+    assert_eq!(v.ui.get_selection_cursor(), -1, "vanished cursor target must clear selection-cursor");
+    assert_eq!(
+        v.ui.get_selection_cursor_announcement(),
+        "",
+        "vanished cursor target must clear live announcement"
+    );
+    v.w.shortcut("Toggle row selection", &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, false, false], "Ctrl+Space after cursor vanished must not toggle `c`");
+}
