@@ -100,9 +100,13 @@ pub(crate) struct PaneFolder {
 
 /// Whether Outlook keeps this folder in place: it is never renamed,
 /// deleted or moved.
+fn is_special(role: &str, name: &str, provider: &str) -> bool {
+    matches!(role, "inbox" | "sent" | "drafts" | "trash" | "junk" | "spam" | "archive" | "outbox" | "all" | "starred")
+        || (provider == "outlook" && role.is_empty() && microsoft_builtin(name))
+}
+
 fn special(f: &PaneFolder, provider: &str) -> bool {
-    matches!(f.role.as_str(), "inbox" | "sent" | "drafts" | "trash" | "junk" | "spam" | "archive" | "outbox" | "all" | "starred")
-        || (provider == "outlook" && f.role.is_empty() && microsoft_builtin(&f.name))
+    is_special(&f.role, &f.name, provider)
 }
 
 /// The folders Microsoft makes and keeps itself, which Outlook never
@@ -138,7 +142,14 @@ impl Workspace {
             .into_iter()
             .map(|f| {
                 let virt = acc.folders.iter().find(|a| a.0 == f.0).map(|a| a.3).unwrap_or(true);
-                PaneFolder { view: f.0.starts_with('@') || virt, id: f.0, name: f.1, role: f.2 }
+                // Proton Bridge labels carry `virtual: true` so mail isn't moved
+                // into them as folders, yet they are real labels the user can
+                // rename, delete, empty and mark read. Conversely, native Proton's
+                // Starred and All Mail are views even without `virtual: true`.
+                let view = f.0.starts_with('@')
+                    || matches!(f.2.as_str(), "all" | "starred" | "search")
+                    || (virt && f.2 != "label");
+                PaneFolder { view, id: f.0, name: f.1, role: f.2 }
             })
             .collect()
     }
@@ -236,26 +247,79 @@ impl Workspace {
 
     /// Applies the account's Sort A to Z choices to the pane's order: the
     /// subfolders of a sorted folder (or the account's own folders, for
-    /// the account) take each other's places in alphabetical order.
+    /// the account) take each other's places in alphabetical order, keeping
+    /// each folder's entire descendant subtree attached to it.
     pub(crate) fn sort_sidebar(&self, folders: &mut [(String, String, String)]) {
         let Some(sorted) = self.folder_sort.get(&self.current().id) else { return };
+        if sorted.is_empty() {
+            return;
+        }
         let tree = self.folder_tree();
-        let own: std::collections::HashSet<&str> = self.current().folders.iter().map(|a| a.0.as_str()).collect();
+        let acc = self.current();
+        let own: std::collections::HashSet<&str> = acc.folders.iter().map(|a| a.0.as_str()).collect();
+        let names: std::collections::HashMap<&str, &str> = acc.folders.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect();
+        let leaf_key = |id: &str| -> String {
+            let Some(&full) = names.get(id) else { return String::new() };
+            let leaf = match tree.parent.get(id).and_then(|p| names.get(p.as_str())) {
+                Some(&parent) if full.len() >= parent.len() => full[parent.len()..]
+                    .trim_start_matches(" / ")
+                    .trim_start_matches(['/', '.']),
+                _ => full,
+            };
+            leaf.to_lowercase()
+        };
+        fn collect_subtree(
+            id: &str,
+            tree: &FolderTree,
+            pos: &std::collections::HashMap<String, usize>,
+            seen: &mut std::collections::HashSet<usize>,
+            out: &mut Vec<usize>,
+        ) {
+            let Some(&idx) = pos.get(id) else { return };
+            if !seen.insert(idx) {
+                return;
+            }
+            out.push(idx);
+            if let Some(kids) = tree.children.get(id) {
+                let mut kid_ids: Vec<(usize, &str)> = kids
+                    .iter()
+                    .filter_map(|k| pos.get(k).map(|&i| (i, k.as_str())))
+                    .collect();
+                kid_ids.sort_by_key(|&(i, _)| i);
+                for (_, k) in kid_ids {
+                    collect_subtree(k, tree, pos, seen, out);
+                }
+            }
+        }
         for parent in sorted {
-            let slots: Vec<usize> = folders
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| {
-                    let up = tree.parent.get(&f.0).cloned().unwrap_or_default();
-                    up == *parent
-                        && !f.0.starts_with('@')
-                        && (!parent.is_empty() || f.2.is_empty())
-                        && own.contains(f.0.as_str())
-                })
-                .map(|(i, _)| i)
+            let pos: std::collections::HashMap<String, usize> =
+                folders.iter().enumerate().map(|(i, f)| (f.0.clone(), i)).collect();
+            let mut groups: Vec<(String, Vec<usize>)> = vec![];
+            let mut seen = std::collections::HashSet::new();
+            for f in folders.iter() {
+                let up = tree.parent.get(&f.0).map(String::as_str).unwrap_or("");
+                if up == parent.as_str()
+                    && !f.0.starts_with('@')
+                    && (!parent.is_empty() || f.2.is_empty())
+                    && own.contains(f.0.as_str())
+                {
+                    let mut group = vec![];
+                    collect_subtree(&f.0, &tree, &pos, &mut seen, &mut group);
+                    if !group.is_empty() {
+                        groups.push((f.0.clone(), group));
+                    }
+                }
+            }
+            if groups.len() < 2 {
+                continue;
+            }
+            let mut slots: Vec<usize> = groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
+            slots.sort_unstable();
+            groups.sort_by_cached_key(|(id, _)| leaf_key(id));
+            let picked: Vec<_> = groups
+                .into_iter()
+                .flat_map(|(_, g)| g.into_iter().map(|i| folders[i].clone()))
                 .collect();
-            let mut picked: Vec<_> = slots.iter().map(|&i| folders[i].clone()).collect();
-            picked.sort_by_cached_key(|f| self.folder_leaf(&f.0).to_lowercase());
             for (slot, f) in slots.into_iter().zip(picked) {
                 folders[slot] = f;
             }
@@ -323,7 +387,7 @@ impl Workspace {
             Some(crate::i18n::tr("Proton labels can't have subfolders.").to_owned())
         } else if special && acc.gmail {
             Some(crate::i18n::tr("Gmail can't nest labels under its system labels.").to_owned())
-        } else if special && matches!(provider, "proton" | "proton-native") {
+        } else if special && (acc.bridge || matches!(provider, "proton" | "proton-native")) {
             Some(crate::i18n::tr("Proton Mail keeps subfolders under your own folders only.").to_owned())
         } else {
             None
@@ -387,7 +451,7 @@ impl Workspace {
             recover.divider = true;
             items.push(recover);
         }
-        let mut properties = item(PROPERTIES, None);
+        let mut properties = item(PROPERTIES, if view { view_reason() } else { None });
         properties.divider = true;
         items.push(properties);
         items
@@ -518,16 +582,26 @@ impl Workspace {
     }
 
     /// The folders a folder can go into: the top of the mailbox first,
-    /// then every mail folder but itself, the folders under it and labels.
+    /// then every mail folder that can hold subfolders, excluding itself,
+    /// the folders under it, labels, views, and system folders on providers
+    /// that disallow nesting under them (Gmail and Proton).
     fn folder_destinations(&self, id: &str, moving: bool) -> Vec<(String, String)> {
+        let acc = self.current();
         let below: std::collections::HashSet<String> = self.folder_descendants(id).into_iter().collect();
         let parent = self.folder_parent(id).unwrap_or_default();
+        let no_system_children = acc.gmail || acc.bridge || matches!(acc.provider.as_str(), "proton" | "proton-native");
         let mut pairs = vec![];
         if !moving || !parent.is_empty() {
-            pairs.push((String::new(), crate::i18n::tr1("Top of {}", &crate::bidi::safe_address(&self.current().email)).to_owned()));
+            pairs.push((String::new(), crate::i18n::tr1("Top of {}", &crate::bidi::safe_address(&acc.email)).to_owned()));
         }
-        for f in &self.current().folders {
-            if f.0 == id || below.contains(&f.0) || f.3 || f.2 == "label" || (moving && f.0 == parent) {
+        for f in &acc.folders {
+            if f.0 == id
+                || below.contains(&f.0)
+                || f.3
+                || matches!(f.2.as_str(), "label" | "all" | "starred" | "search")
+                || (no_system_children && is_special(&f.2, &f.1, &acc.provider))
+                || (moving && f.0 == parent)
+            {
                 continue;
             }
             pairs.push((f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)));
@@ -694,6 +768,11 @@ impl Workspace {
         });
     }
 
+    /// Cancels an active row drag without performing any move or copy.
+    pub fn cancel_row_drag(&mut self) {
+        self.row_drag = None;
+    }
+
     /// The messages picked up by [`Self::begin_row_drag`] dropped onto a
     /// folder of the pane: moved there, as the Move command moves them (and
     /// undone in the same way), or copied with Ctrl. The row is not opened.
@@ -706,14 +785,12 @@ impl Workspace {
         if dest == source {
             return Ok(None);
         }
+        if copy && !matches!(self.current().provider.as_str(), "outlook" | "imap") {
+            return Err(crate::i18n::tr("Copying needs a Microsoft or IMAP account.").into());
+        }
         let action = if copy { "Copy to" } else { "Move" };
         if !self.destinations(action).iter().any(|f| f.0 == dest) {
-            return Err(if copy {
-                crate::i18n::tr("Copying needs a Microsoft or IMAP account.")
-            } else {
-                crate::i18n::tr("Choose an available folder.")
-            }
-            .into());
+            return Err(crate::i18n::tr("Choose an available folder.").into());
         }
         if copy {
             return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":dest}})));

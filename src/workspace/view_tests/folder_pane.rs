@@ -88,7 +88,8 @@ fn special_folders_and_views_are_dimmed_with_a_reason_never_hidden() {
     // Bareed's views are no folders of their own.
     for id in ["@star", "@draft", "@scheduled", "@snoozed"] {
         let m = menu(&mut v, id);
-        for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY] {
+        for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY, PROPERTIES] {
+            assert!(!find(&m, cmd).enabled, "{id} {cmd}");
             assert_eq!(find(&m, cmd).tip, "This is a view, not a folder of its own.", "{id} {cmd}");
         }
         assert!(m.iter().any(|a| a.enabled && (a.id == ADD_FAVORITE || a.id == REMOVE_FAVORITE)), "{id}");
@@ -96,6 +97,14 @@ fn special_folders_and_views_are_dimmed_with_a_reason_never_hidden() {
     // A dimmed command does nothing but say why.
     assert_eq!(run(&mut v, "Inbox", RENAME).unwrap_err(), "Outlook keeps this special folder in place.");
     assert_eq!(v.ui.get_form(), "");
+    // Properties on Bareed views is dimmed and the backend job also refuses raw @ views.
+    for id in ["@draft", "@star", "@scheduled", "@snoozed"] {
+        assert_eq!(run(&mut v, id, PROPERTIES).unwrap_err(), "This is a view, not a folder of its own.");
+        let err = crate::jobs::execute(&v.store, "a", json!({"op":"folder-properties","body":{"folder":id}}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(id) && !err.contains("0 items"), "{id}: {err}");
+    }
 }
 
 #[test]
@@ -113,18 +122,32 @@ fn provider_limits_dim_what_the_provider_cannot_do() {
     assert_eq!(find(&menu(&mut v, "Inbox"), NEW_SUBFOLDER).tip, "Gmail can't nest labels under its system labels.");
     assert!(find(&menu(&mut v, "Projects"), NEW_SUBFOLDER).enabled);
     v.w.accounts[0].gmail = false;
-    // Proton Bridge labels have no subfolders and stay out of folders.
+    // Proton Bridge labels carry `virtual: true` from imap::folders, yet remain
+    // editable labels (Rename/Delete/Empty/Mark read) while disallowing subfolders
+    // and moving into folders.
     v.w.accounts[0].provider = "proton".into();
-    v.w.accounts[0].folders.push(("Labels/Red".into(), "Labels/Red".into(), "label".into(), false));
+    v.w.accounts[0].folders.push(("Labels/Red".into(), "Labels/Red".into(), "label".into(), true));
     let label = menu(&mut v, "Labels/Red");
     assert_eq!(find(&label, NEW_SUBFOLDER).tip, "Proton labels can't have subfolders.");
     assert_eq!(find(&label, MOVE).tip, "Proton labels can't move into folders.");
-    assert!(find(&label, RENAME).enabled && find(&label, DELETE).enabled);
-    // Native Proton copies no folders and empties Trash and Spam only.
+    for cmd in [RENAME, DELETE, EMPTY, MARK_READ, PROPERTIES] {
+        assert!(find(&label, cmd).enabled, "Proton Bridge label {cmd}");
+    }
+    // Native Proton copies no folders, empties Trash and Spam only, and treats
+    // Starred (10) and All Mail (5) as views even when `virtual` is false.
     v.w.accounts[0].provider = "proton-native".into();
+    v.w.accounts[0].folders.push(("10".into(), "Starred".into(), "starred".into(), false));
+    v.w.accounts[0].folders.push(("5".into(), "All Mail".into(), "all".into(), false));
     let own = menu(&mut v, "Projects");
     assert_eq!(find(&own, COPY).tip, "Proton Mail can't copy folders.");
     assert_eq!(find(&own, EMPTY).tip, "Proton Mail empties only Trash and Spam.");
+    for view_id in ["10", "5"] {
+        let m = menu(&mut v, view_id);
+        for cmd in [NEW_SUBFOLDER, RENAME, DELETE, EMPTY, MARK_READ, MOVE, COPY, PROPERTIES] {
+            assert!(!find(&m, cmd).enabled, "proton-native {view_id} {cmd}");
+            assert_eq!(find(&m, cmd).tip, "This is a view, not a folder of its own.", "proton-native {view_id} {cmd}");
+        }
+    }
 }
 
 #[test]
@@ -287,11 +310,11 @@ fn sort_a_to_z_orders_subfolders_and_persists() {
     let order = |v: &View| v.w.sidebar().into_iter().map(|f| f.0).filter(|f| !f.starts_with('@')).collect::<Vec<_>>();
     assert_eq!(order(&v)[4..], ["Projects", "Projects/2026", "Clients", "Projects/1999"]);
     let out = run(&mut v, "", SORT_ALL).unwrap();
-    // The account's own folders, A to Z, each still in its place.
-    assert_eq!(order(&v)[4..], ["Clients", "Projects/2026", "Projects", "Projects/1999"]);
+    // The account's own folders, A to Z, with each parent's subfolders kept directly under it.
+    assert_eq!(order(&v)[4..], ["Clients", "Projects", "Projects/2026", "Projects/1999"]);
     assert!(find(&menu(&mut v, ""), SORT_ALL).checked);
     run(&mut v, "Projects", SORT).unwrap();
-    assert_eq!(order(&v)[4..], ["Clients", "Projects/1999", "Projects", "Projects/2026"]);
+    assert_eq!(order(&v)[4..], ["Clients", "Projects", "Projects/1999", "Projects/2026"]);
     let account = v.w.current().id.clone();
     let saved = run(&mut v, "Projects", SORT).unwrap().save.unwrap();
     let (acct, list): (String, Vec<String>) = serde_json::from_str(saved.strip_prefix("folder-sort:").unwrap()).unwrap();
@@ -580,4 +603,349 @@ fn the_pane_follows_renamed_and_deleted_folders() {
     assert_eq!(v.w.folder, "Work/2026");
     v.w.folders_changed(&account, &json!({"folders": folders(&["Inbox", "Work"])}));
     assert_eq!(v.w.folder, "Inbox");
+}
+
+#[test]
+fn sort_folders_keeps_subtrees_attached_to_parents() {
+    let _l = english();
+    let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+    for id in ["Projects", "Projects/2026", "Projects/1999", "Clients", "Clients/Acme"] {
+        v.w.accounts[0].folders.push((id.into(), id.into(), String::new(), false));
+    }
+    v.w.refresh(&v.ui).unwrap();
+    let custom = |v: &View| {
+        v.w.sidebar()
+            .into_iter()
+            .map(|f| f.0)
+            .filter(|f| f.starts_with("Projects") || f.starts_with("Clients"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(custom(&v), ["Projects", "Projects/2026", "Projects/1999", "Clients", "Clients/Acme"]);
+    run(&mut v, "", SORT_ALL).unwrap();
+    assert_eq!(custom(&v), ["Clients", "Clients/Acme", "Projects", "Projects/2026", "Projects/1999"]);
+    // Deeper grandchildren stay attached when sorting their parent's siblings.
+    for id in ["Projects/2026/Q2", "Projects/2026/Q1"] {
+        v.w.accounts[0].folders.push((id.into(), id.into(), String::new(), false));
+    }
+    *v.w.folder_tree.borrow_mut() = None;
+    run(&mut v, "Projects", SORT).unwrap();
+    assert_eq!(
+        custom(&v),
+        ["Clients", "Clients/Acme", "Projects", "Projects/1999", "Projects/2026", "Projects/2026/Q2", "Projects/2026/Q1"]
+    );
+}
+
+#[test]
+fn folder_destinations_exclude_gmail_and_proton_system_folders_and_views() {
+    let _l = english();
+    let mut v = pane();
+    // Gmail: system folders and virtual views cannot be Move/Copy/drop targets.
+    v.w.accounts[0].provider = "imap".into();
+    v.w.accounts[0].gmail = true;
+    v.w.accounts[0].folders.push(("[Gmail]/All Mail".into(), "All Mail".into(), "all".into(), true));
+    for action in [MOVE, COPY] {
+        run(&mut v, "Projects", action).unwrap();
+        let choices: Vec<String> = v.w.fields[0].choice_keys.iter().map(|k| k.to_string()).collect();
+        assert!(choices.contains(&"Clients".to_owned()), "Gmail {action}: {choices:?}");
+        for forbidden in ["Inbox", "Trash", "Archive", "[Gmail]/All Mail"] {
+            assert!(!choices.contains(&forbidden.to_owned()), "Gmail {action} included {forbidden}: {choices:?}");
+        }
+        v.w.close_form(&v.ui);
+    }
+    let err = v.w.drop_folder(&at(&v, "Projects"), &at(&v, "Inbox"), &v.ui).unwrap_err().to_string();
+    assert_eq!(err, "Choose an available folder.");
+
+    // Proton Bridge: system folders and labels cannot be targets.
+    v.w.accounts[0].gmail = false;
+    v.w.accounts[0].provider = "proton".into();
+    v.w.accounts[0].folders.push(("Labels/Red".into(), "Labels/Red".into(), "label".into(), true));
+    for action in [MOVE, COPY] {
+        run(&mut v, "Projects", action).unwrap();
+        let choices: Vec<String> = v.w.fields[0].choice_keys.iter().map(|k| k.to_string()).collect();
+        assert!(choices.contains(&"Clients".to_owned()), "Proton Bridge {action}: {choices:?}");
+        for forbidden in ["Inbox", "Trash", "Archive", "Labels/Red"] {
+            assert!(!choices.contains(&forbidden.to_owned()), "Proton Bridge {action} included {forbidden}: {choices:?}");
+        }
+        v.w.close_form(&v.ui);
+    }
+    assert!(v.w.drop_folder(&at(&v, "Projects"), &at(&v, "Inbox"), &v.ui).is_err());
+
+    // Native Proton: system folders and Starred/All Mail views (even with virtual=false) cannot be targets.
+    v.w.accounts[0].provider = "proton-native".into();
+    v.w.accounts[0].folders.push(("10".into(), "Starred".into(), "starred".into(), false));
+    v.w.accounts[0].folders.push(("5".into(), "All Mail".into(), "all".into(), false));
+    run(&mut v, "Projects", MOVE).unwrap();
+    let choices: Vec<String> = v.w.fields[0].choice_keys.iter().map(|k| k.to_string()).collect();
+    assert!(choices.contains(&"Clients".to_owned()), "Native Proton MOVE: {choices:?}");
+    for forbidden in ["Inbox", "Trash", "Archive", "10", "5"] {
+        assert!(!choices.contains(&forbidden.to_owned()), "Native Proton MOVE included {forbidden}: {choices:?}");
+    }
+    v.w.close_form(&v.ui);
+    assert!(v.w.drop_folder(&at(&v, "Projects"), &at(&v, "Inbox"), &v.ui).is_err());
+    assert!(v.w.drop_folder(&at(&v, "Projects"), &at(&v, "5"), &v.ui).is_err());
+}
+
+#[test]
+fn offscreen_scrolled_folder_rows_do_not_hijack_drops_outside_viewport() {
+    let _l = english();
+    let mut v = pane();
+    for i in 0..25 {
+        let id = format!("Folder {i:02}");
+        v.w.accounts[0].folders.push((id.clone(), id, String::new(), false));
+    }
+    v.w.refresh(&v.ui).unwrap();
+    let drops = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = drops.clone();
+    v.ui.on_drop_folder(move |from, onto| log.borrow_mut().push(format!("{from} > {onto}")));
+    v.ui.on_select_folder(|_| {});
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 560));
+    update_timers_and_animations();
+
+    let fkeys = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::fkeys").next().unwrap();
+    let acct = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::acct").next().unwrap();
+    let fk_pos = fkeys.absolute_position();
+    let fk_size = fkeys.size();
+    let acct_pos = acct.absolute_position();
+    let acct_size = acct.size();
+
+    // Scroll the folder pane down until a folder/favorite row is scrolled above `fkeys` (right behind `acct`).
+    let mid_fkeys = slint::LogicalPosition::new(fk_pos.x + 60., fk_pos.y + fk_size.height / 2.);
+    let acct_center = slint::LogicalPosition::new(acct_pos.x + 60., acct_pos.y + acct_size.height / 2.);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: mid_fkeys });
+    let overlaps_acct = || {
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::frow")
+            .chain(i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::favrow"))
+            .any(|e| {
+                let p = e.absolute_position();
+                p.y <= acct_center.y && acct_center.y < p.y + e.size().height
+            })
+    };
+    for _ in 0..30 {
+        if overlaps_acct() {
+            break;
+        }
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: mid_fkeys,
+            delta_x: 0.,
+            delta_y: -20.,
+        });
+        update_timers_and_animations();
+    }
+    assert!(overlaps_acct(), "expected a scrolled-off folder/favorite row behind acct");
+
+    let offscreen_bottom_pos = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::frow")
+        .find_map(|e| {
+            let p = e.absolute_position();
+            let cy = p.y + e.size().height / 2.;
+            (cy >= fk_pos.y + fk_size.height && cy < 550.).then_some(slint::LogicalPosition::new(p.x + 60., cy))
+        })
+        .expect("expected a scrolled-off folder row below fkeys");
+
+    // Pick a folder currently visible inside `fkeys`.
+    let (visible_id, visible_pos) = v
+        .ui
+        .get_folders()
+        .iter()
+        .find_map(|f| {
+            if !f.id.starts_with("Folder ") {
+                return None;
+            }
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &f.name)
+                .filter(|e| e.size().height >= 30.)
+                .find_map(|e| {
+                    let p = e.absolute_position();
+                    let cy = p.y + e.size().height / 2.;
+                    (p.y >= fk_pos.y + 4. && p.y + e.size().height <= fk_pos.y + fk_size.height - 4.)
+                        .then_some((f.id.to_string(), slint::LogicalPosition::new(p.x + 60., cy)))
+                })
+        })
+        .expect("expected a visible Folder row inside fkeys");
+
+    // 1. Dropping onto `acct` must target `"account"`, never the scrolled-off folder behind it.
+    drag(&v, visible_pos, acct_center);
+    update_timers_and_animations();
+    assert_eq!(*drops.borrow(), [format!("{} > account", at(&v, &visible_id))]);
+
+    // 2. Dropping over a scrolled-off row below `fkeys` (over the Accounts area) must NOT drop on that hidden row.
+    drops.borrow_mut().clear();
+    drag(&v, visible_pos, offscreen_bottom_pos);
+    update_timers_and_animations();
+    assert!(drops.borrow().is_empty(), "off-screen bottom row hijacked drop: {:?}", drops.borrow());
+    assert_eq!(v.ui.get_drop_on(), "");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn pointer_cancel_and_escape_cleanly_cancel_active_drags() {
+    let _l = english();
+    let mut v = pane();
+    let drops = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = drops.clone();
+    v.ui.on_drop_folder(move |from, onto| log.borrow_mut().push(format!("{from} > {onto}")));
+    let log = drops.clone();
+    v.ui.on_drop_rows(move |r, onto, copy| log.borrow_mut().push(format!("row {r} > {onto} {copy}")));
+    let cancelled = Rc::new(std::cell::Cell::new(0));
+    let log = cancelled.clone();
+    v.ui.on_cancel_row_drag(move || log.set(log.get() + 1));
+    let began = Rc::new(std::cell::Cell::new(0));
+    let log = began.clone();
+    v.ui.on_begin_row_drag(move |_| log.set(log.get() + 1));
+    let picked = Rc::new(std::cell::Cell::new(0));
+    let log = picked.clone();
+    v.ui.on_select_folder(move |_| log.set(log.get() + 1));
+    shown(&v);
+
+    let clients = row(&v, "Clients");
+    let projects = row(&v, "Projects");
+    let button = PointerEventButton::Left;
+
+    // 1. Folder drag cancelled by Escape while button is still held: clears state,
+    // subsequent movement/release neither restarts drag nor drops nor clicks.
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: clients });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: clients, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: projects });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "folder");
+    assert_eq!(v.ui.get_drop_on(), at(&v, "Projects"));
+    press_keys(&v, &[Key::Escape.into()]);
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "");
+    assert_eq!(v.ui.get_drop_on(), "");
+    // Moving while still pressed and releasing must NOT restart or finish a drag.
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: clients });
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: projects, button });
+    update_timers_and_animations();
+    assert!(drops.borrow().is_empty(), "Escape-cancelled drag still dropped: {:?}", drops.borrow());
+    assert_eq!(v.ui.get_drag_kind(), "");
+
+    // 2. Folder drag cancelled by PointerExited (PointerEventKind.cancel): clears state,
+    // and a follow-up click selects normally without triggering a move.
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: clients });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: clients, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: projects });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "folder");
+    v.ui.window().dispatch_event(WindowEvent::PointerExited);
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "");
+    assert_eq!(v.ui.get_drop_on(), "");
+    assert!(drops.borrow().is_empty());
+    // Stray click after cancel selects the folder normally and never moves anything.
+    picked.set(0);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: projects });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: projects, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: projects, button });
+    update_timers_and_animations();
+    assert!(drops.borrow().is_empty(), "stray click after cancel triggered move: {:?}", drops.borrow());
+    assert_eq!(picked.get(), 1);
+
+    // 3. Message row drag cancelled by Escape and PointerExited clears UI and backend row_drag.
+    let mailrow = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow")
+        .next()
+        .expect("mailrow");
+    let mr = mailrow.absolute_position();
+    let row_pos = slint::LogicalPosition::new(mr.x + 60., mr.y + 20.);
+    let archive = row(&v, "Archive");
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: row_pos });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: row_pos, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: archive });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "row");
+    assert_eq!(began.get(), 1);
+    press_keys(&v, &[Key::Escape.into()]);
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "");
+    assert_eq!(v.ui.get_drop_on(), "");
+    assert_eq!(cancelled.get(), 1);
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: archive, button });
+    update_timers_and_animations();
+    assert!(drops.borrow().is_empty());
+
+    // PointerExited on row drag also invokes cancel_row_drag.
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: row_pos });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: row_pos, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: archive });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "row");
+    v.ui.window().dispatch_event(WindowEvent::PointerExited);
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "");
+    assert_eq!(cancelled.get(), 2);
+    assert!(drops.borrow().is_empty());
+
+    // Backend cancel_row_drag clears Workspace::row_drag so a subsequent drop_rows does nothing.
+    v.w.begin_row_drag(0, &v.ui);
+    v.w.cancel_row_drag();
+    assert!(v.w.drop_rows(0, &at(&v, "Archive"), false, &v.ui).unwrap().is_none());
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn ctrl_drop_onto_view_and_menu_and_account_cleanup() {
+    let _l = english();
+    let mut v = pane();
+    // P3 #9: Ctrl-drop onto a view in Outlook/IMAP says "Choose an available folder.",
+    // while non-Outlook/IMAP providers say "Copying needs a Microsoft or IMAP account.".
+    for provider in ["outlook", "imap"] {
+        v.w.accounts[0].provider = provider.into();
+        v.w.begin_row_drag(0, &v.ui);
+        let err = v.w.drop_rows(0, &at(&v, "@star"), true, &v.ui).unwrap_err().to_string();
+        assert_eq!(err, "Choose an available folder.", "{provider}");
+    }
+    v.w.accounts[0].provider = "proton-native".into();
+    v.w.begin_row_drag(0, &v.ui);
+    let err = v.w.drop_rows(0, &at(&v, "@star"), true, &v.ui).unwrap_err().to_string();
+    assert_eq!(err, "Copying needs a Microsoft or IMAP account.");
+
+    // P3 #8: folder-menu-open is included in maximize-covered and cleared on mode/form/account-name change.
+    shown(&v);
+    assert!(!v.ui.get_maximize_covered());
+    let sample_menu = || {
+        ModelRc::new(VecModel::from(vec![FolderAction {
+            id: "Rename".into(),
+            text: "Rename".into(),
+            enabled: true,
+            ..Default::default()
+        }]))
+    };
+    v.ui.set_folder_menu(sample_menu());
+    update_timers_and_animations();
+    assert!(v.ui.get_maximize_covered());
+    v.ui.set_mode("Calendar".into());
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_folder_menu().row_count(), 0);
+    assert!(!v.ui.get_maximize_covered());
+    v.ui.set_mode("Mail".into());
+    update_timers_and_animations();
+    v.ui.set_folder_menu(sample_menu());
+    update_timers_and_animations();
+    v.ui.set_form("Rename folder".into());
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_folder_menu().row_count(), 0);
+    v.ui.set_form("".into());
+    update_timers_and_animations();
+    v.ui.set_folder_menu(sample_menu());
+    update_timers_and_animations();
+    v.ui.set_account_name("other@example.test".into());
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_folder_menu().row_count(), 0);
+    v.ui.hide().unwrap();
+
+    // P3 #7: set_accounts clears folder_tree and removes folder_sort for removed accounts.
+    let account_id = v.w.accounts[0].id.clone();
+    v.w.folder_sort.insert(account_id.clone(), vec![String::new()]);
+    v.w.folder_sort.insert("gone-account".into(), vec![String::new()]);
+    let _ = v.w.folder_tree();
+    assert!(v.w.folder_tree.borrow().is_some());
+    let kept = v.w.accounts.clone();
+    let mut with_gone = kept.clone();
+    let mut gone = kept[0].clone();
+    gone.id = "gone-account".into();
+    with_gone.push(gone);
+    v.w.accounts = with_gone;
+    let _ = v.w.folder_tree();
+    v.w.set_accounts(kept, vec![], &v.ui);
+    assert!(!v.w.folder_sort.contains_key("gone-account"));
+    assert!(v.w.folder_sort.contains_key(&account_id));
 }

@@ -3781,9 +3781,11 @@ impl Workspace {
         preserve_newer_aliases(&mut accounts, &self.accounts, &mut self.aliases_versions);
         self.local.categories = local;
         self.accounts = accounts;
+        *self.folder_tree.borrow_mut() = None;
         for gone in removed_ids {
             self.purge_account_avatars(&gone);
             self.favorite_folders.remove(&gone);
+            self.folder_sort.remove(&gone);
         }
         for acc in &self.accounts {
             if !acc.folders.is_empty() {

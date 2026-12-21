@@ -1259,7 +1259,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
+    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open || folder-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1366,6 +1366,7 @@ export component Desktop inherits Window {
     // A row picked up: its messages are kept, so mail arriving meanwhile
     // never takes its place.
     callback begin-row-drag(int);
+    callback cancel-row-drag();
     in-out property <string> drag-kind;
     in-out property <string> drag-from;
     in-out property <int> drag-row;
@@ -1373,19 +1374,36 @@ export component Desktop inherits Window {
     property <length> drag-x;
     property <length> drag-y;
     property <bool> drag-ended;
+    property <bool> drag-armed;
     function folder-open(at: int) {
         if (root.favorites-open && at >= 1 && at <= root.favorites.length) { root.select-favorite-folder(at - 1); }
         else if (at > 0) { root.select-folder(at - 1 - (root.favorites-open ? root.favorites.length : 0)); }
     }
     function drag-to(x: length, y: length) { root.drag-x = x; root.drag-y = y; }
     function finish-drag(copy: bool) {
+        let was-row = root.drag-kind == "row";
         if (root.drop-on != "") {
             if (root.drag-kind == "folder") { root.drop-folder(root.drag-from, root.drop-on); }
-            if (root.drag-kind == "row") { root.drop-rows(root.drag-row, root.drop-on, copy); }
+            if (was-row) { root.drop-rows(root.drag-row, root.drop-on, copy); }
+        } else if (was-row) {
+            root.cancel-row-drag();
         }
         root.drag-ended = root.drag-kind != "";
+        root.drag-armed = false;
         root.drag-kind = "";
+        root.drag-from = "";
         root.drop-on = "";
+    }
+    function cancel-drag() {
+        root.drag-armed = false;
+        if (root.drag-kind != "") {
+            let was-row = root.drag-kind == "row";
+            root.drag-ended = true;
+            root.drag-kind = "";
+            root.drag-from = "";
+            root.drop-on = "";
+            if (was-row) { root.cancel-row-drag(); }
+        }
     }
     pure function drop-hit(x: length, y: length, w: length, h: length) -> bool {
         return root.drag-kind != "" && root.drag-x >= x && root.drag-x < x + w && root.drag-y >= y && root.drag-y < y + h;
@@ -2311,12 +2329,12 @@ export component Desktop inherits Window {
     out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
     out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
-    changed account-name => { show-undo = false; flyout = []; root.kb-nav = false; }
+    changed account-name => { show-undo = false; flyout = []; if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; }
     changed rows => { root.kb-nav = false; Tips.dismiss-badge(1); }
     changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { shortcuts.focus(); } }
     changed help-open => {
@@ -2332,6 +2350,8 @@ export component Desktop inherits Window {
     changed form => {
         if (flyout.length > 0) { flyout = []; }
         if (root.mail-menu.length > 0) { root.mail-menu = []; }
+        if (root.folder-menu.length > 0) { root.folder-menu = []; }
+        root.cancel-drag();
         root.kb-nav = false;
         Tips.dismiss();
         if (root.form != "New message") {
@@ -2543,6 +2563,13 @@ export component Desktop inherits Window {
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
     shortcuts := FocusScope {
         enabled: !Modal.open;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape && root.drag-kind != "") {
+                root.cancel-drag();
+                return accept;
+            }
+            return reject;
+        }
         // The links of a message are left when the focus goes elsewhere. When
         // it comes back, Tab may go through them again. Not while the focus
         // is in the menu of a link: the menu is for the link the keys are on.
@@ -2890,6 +2917,7 @@ export component Desktop inherits Window {
                     // renames and Delete deletes, as in Outlook.
                     fkeys := FocusScope { vertical-stretch: 1;
                         enabled: !Modal.open;
+                        property <bool> drag-in-view: root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                         // Announces the folder the arrow keys are on.
                         accessible-role: list-item;
                         accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
@@ -2928,7 +2956,7 @@ export component Desktop inherits Window {
                     ScrollView { width: parent.width; height: parent.height; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
                             if root.favorites.length > 0: favhdr-row := Rectangle { height:28px; border-radius:6px;
-                                property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                 changed drop-hit => { if (self.drop-hit) { root.drop-on = "favorites"; } else if (root.drop-on == "favorites") { root.drop-on = ""; } }
                                 background: favhdr.has-hover || favhdr-row.drop-hit ? Colors.hover : transparent;
                                 border-width: favhdr-row.drop-hit ? 2px : 0px; border-color: Colors.accent;
@@ -2943,7 +2971,7 @@ export component Desktop inherits Window {
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
                                     property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
-                                    property <bool> drop-hit: root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                    property <bool> drop-hit: fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     changed drop-hit => { if (self.drop-hit) { root.drop-on = "favorite:" + i; } else if (root.drop-on == "favorite:" + i) { root.drop-on = ""; } }
                                     property <bool> is-cursor: fkeys.has-focus && root.folder-at == 1 + i;
                                     changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
@@ -2969,16 +2997,21 @@ export component Desktop inherits Window {
                                         x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
                                         mouse-cursor:pointer;
                                         pointer-event(e) => {
-                                            if (e.kind == PointerEventKind.down) { root.drag-ended = false; }
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
                                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                                 root.folder-at = 1 + i; fkeys.focus();
                                                 root.show-folder-menu("favorite:" + i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                             }
-                                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-kind != "") { root.finish-drag(false); }
+                                            if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+                                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                                let armed = root.drag-armed;
+                                                root.drag-armed = false;
+                                                if (armed && root.drag-kind == "folder" && root.drag-from == "favorite:" + i) { root.finish-drag(false); }
+                                            }
                                         }
                                         moved => {
-                                            if (self.pressed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "favorite:" + i; }
-                                            if (root.drag-kind != "") { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                            if (self.pressed && root.drag-armed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "favorite:" + i; }
+                                            if (root.drag-kind == "folder" && root.drag-from == "favorite:" + i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                         }
                                         clicked=>{
                                             if (root.drag-ended) { root.drag-ended = false; }
@@ -2992,7 +3025,7 @@ export component Desktop inherits Window {
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
                                 property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
                                 property <int> at: 1 + (root.favorites-open ? root.favorites.length : 0) + i;
-                                property <bool> drop-hit: root.drag-from != "folder:" + i && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                property <bool> drop-hit: root.drag-from != "folder:" + i && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                 changed drop-hit => { if (self.drop-hit) { root.drop-on = "folder:" + i; } else if (root.drop-on == "folder:" + i) { root.drop-on = ""; } }
                                 property <bool> is-cursor: fkeys.has-focus && root.folder-at == frow.at;
                                 changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
@@ -3018,16 +3051,21 @@ export component Desktop inherits Window {
                                     x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
                                     mouse-cursor:pointer;
                                     pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down) { root.drag-ended = false; }
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                             root.folder-at = frow.at; fkeys.focus();
                                             root.show-folder-menu("folder:" + i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
-                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-kind != "") { root.finish-drag(false); }
+                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                            let armed = root.drag-armed;
+                                            root.drag-armed = false;
+                                            if (armed && root.drag-kind == "folder" && root.drag-from == "folder:" + i) { root.finish-drag(false); }
+                                        }
                                     }
                                     moved => {
-                                        if (self.pressed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "folder:" + i; }
-                                        if (root.drag-kind != "") { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                        if (self.pressed && root.drag-armed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "folder:" + i; }
+                                        if (root.drag-kind == "folder" && root.drag-from == "folder:" + i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     }
                                     clicked=>{
                                         if (root.drag-ended) { root.drag-ended = false; }
@@ -3224,21 +3262,26 @@ export component Desktop inherits Window {
                                 rh := TouchArea {
                                     mouse-cursor: pointer;
                                     pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down) { root.drag-ended = false; }
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                             root.show-row-menu(mailrow.i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
+                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
                                         // Dropped on a folder of the pane: moved there, or copied with Ctrl.
-                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-kind == "row") {
-                                            root.finish-drag(e.modifiers.control);
+                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                            let armed = root.drag-armed;
+                                            root.drag-armed = false;
+                                            if (armed && root.drag-kind == "row" && root.drag-row == mailrow.i) {
+                                                root.finish-drag(e.modifiers.control);
+                                            }
                                         }
                                     }
                                     moved => {
-                                        if (root.mode == "Mail" && self.pressed && root.drag-kind == ""
+                                        if (root.mode == "Mail" && self.pressed && root.drag-armed && root.drag-kind == ""
                                             && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
                                             root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i; root.begin-row-drag(mailrow.i);
                                         }
-                                        if (root.drag-kind == "row") { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                        if (root.drag-kind == "row" && root.drag-row == mailrow.i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     }
                                     clicked => {
                                         if (root.drag-ended) { root.drag-ended = false; }

@@ -4259,11 +4259,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "folder-properties" => {
             let folder = required(b, "/folder")?;
             let config = s.config(account)?;
-            let name = config["folders"]
+            let meta = config["folders"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|f| f["id"] == folder.as_str())
+                .find(|f| f["id"] == folder.as_str());
+            let is_view = folder.starts_with('@')
+                || meta.is_some_and(|f| {
+                    let role = val(f, "/role");
+                    matches!(role.as_str(), "all" | "starred" | "search")
+                        || (f["virtual"] == true && role != "label")
+                });
+            if is_view {
+                return Err(crate::i18n::tr("This is a view, not a folder of its own.").into());
+            }
+            let name = meta
                 .map(|f| crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role")))
                 .unwrap_or_else(|| crate::i18n::format_folder_name(&folder, &folder, ""));
             // The counts the store keeps: no message is opened.

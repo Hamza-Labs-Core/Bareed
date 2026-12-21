@@ -2514,18 +2514,16 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
             if op == "folder-move" {
                 return c.rename(&id, &target);
             }
-            // The whole tree: the folder and every folder under it, parents
-            // first, each with its mail.
-            let mut tree = vec![(id.clone(), target)];
-            if !delim.is_empty() {
-                let mut under: Vec<String> =
-                    c.list()?.into_iter().map(|f| f.2).filter(|n| n.starts_with(&format!("{id}{delim}"))).collect();
-                under.sort_by_key(|n| n.len());
-                for n in under {
-                    let rest = n[id.len()..].to_owned();
-                    tree.push((n, format!("{}{rest}", tree[0].1)));
-                }
-            }
+            // The whole tree: the folder and every selectable folder under it,
+            // parents first, each with its mail. `\Noselect`/`\NonExistent`
+            // intermediate hierarchy placeholders are skipped so SELECT never
+            // aborts the copy.
+            let tree = if delim.is_empty() {
+                vec![(id.clone(), target)]
+            } else {
+                let listed = c.list()?;
+                folder_copy_plan(&id, &target, &delim, &listed)
+            };
             for (from, to) in tree {
                 c.create(&to)?;
                 // An empty folder has nothing to copy.
@@ -2539,9 +2537,64 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
     }
 }
 
+/// Builds the ordered `(from, to)` list of selectable mailboxes to copy for an
+/// IMAP `folder-copy`, skipping `\Noselect` and `\NonExistent` intermediate
+/// hierarchy entries.
+fn folder_copy_plan(
+    id: &str,
+    target: &str,
+    delim: &str,
+    listed: &[(Vec<String>, String, String)],
+) -> Vec<(String, String)> {
+    let noselect = |flags: &[String]| {
+        flags.iter().any(|f| {
+            let tag = f.trim_start_matches('\\');
+            tag.eq_ignore_ascii_case("noselect") || tag.eq_ignore_ascii_case("nonexistent")
+        })
+    };
+    let mut tree = vec![];
+    if !listed.iter().any(|(flags, _, n)| n == id && noselect(flags)) {
+        tree.push((id.to_owned(), target.to_owned()));
+    }
+    if !delim.is_empty() {
+        let prefix = format!("{id}{delim}");
+        let mut under: Vec<&str> = listed
+            .iter()
+            .filter(|(flags, _, n)| n.starts_with(&prefix) && !noselect(flags))
+            .map(|(_, _, n)| n.as_str())
+            .collect();
+        under.sort_by_key(|n| n.len());
+        for n in under {
+            tree.push((n.to_owned(), format!("{target}{}", &n[id.len()..])));
+        }
+    }
+    tree
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_copy_plan_skips_noselect_and_nonexistent_intermediate_folders() {
+        let listed = vec![
+            (vec!["\\HasChildren".into()], "/".into(), "Projects".into()),
+            (vec!["\\Noselect".into(), "\\HasChildren".into()], "/".into(), "Projects/Archive".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Archive/2025".into()),
+            (vec!["\\NonExistent".into()], "/".into(), "Projects/Ghost".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Active".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Other".into()),
+        ];
+        let plan = folder_copy_plan("Projects", "Backup/Projects", "/", &listed);
+        assert_eq!(
+            plan,
+            vec![
+                ("Projects".into(), "Backup/Projects".into()),
+                ("Projects/Active".into(), "Backup/Projects/Active".into()),
+                ("Projects/Archive/2025".into(), "Backup/Projects/Archive/2025".into()),
+            ]
+        );
+    }
+
     #[test]
     fn partial_fetch_nil_at_exact_mib_boundary_is_eof() {
         let rows = Imap::fetches(&[

@@ -3226,6 +3226,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_cancel_row_drag({
+        move || {
+            with_state(|w| w.cancel_row_drag());
+        }
+    });
     ui.on_drop_rows({
         let weak = ui.as_weak();
         let send = send.clone();
