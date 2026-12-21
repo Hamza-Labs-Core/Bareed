@@ -267,10 +267,42 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
 /// Sends the background server rules lists the workspace queued. A list
 /// that can't be queued now is no longer shown as loading: Rules says so.
 fn submit_server_rule_loads(w: &mut Workspace) {
+    let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
+    if let Some(q) = queue.as_ref() {
+        for req in [
+            w.take_pending_sweep_preview(),
+            w.take_pending_sweep_tab_save(),
+            w.take_pending_local_rule_preview(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let account = {
+                let a = store::val(&req, "/account");
+                if a.is_empty() { w.current().id.clone() } else { a }
+            };
+            let provider = w
+                .accounts
+                .iter()
+                .find(|a| a.id == account)
+                .map(|a| a.provider.clone())
+                .unwrap_or_default();
+            let work = Work {
+                pending: None,
+                sign_in: None,
+                account,
+                view: w.view_version,
+                form: w.form_version,
+                request: req,
+                category_toggle: None,
+                _files: vec![],
+            };
+            let _ = q.submit(work, &provider);
+        }
+    }
     if !w.has_pending_server_rule_loads() {
         return;
     }
-    let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
     let ui = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade()));
     for request in w.take_pending_server_rule_loads() {
         let account = store::val(&request, "/account");
@@ -306,7 +338,7 @@ fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
-        | "message-source" | "message-details"
+        | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
         | "folder-properties")
 }
@@ -366,8 +398,10 @@ impl WorkQueues {
         if work.sign_in.is_some() {
             return self.sign_in.try_send(work).is_ok();
         }
+        // Sending takes the network, however long: it must not hold up clicks.
+        let sends = work.request["op"] == "run-rule-now" && work.request["body"]["confirmSends"] == true;
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
+        if !sends && (work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "run-rule-now" | "ignore-conversation" | "run-step"))) {
             return self.toggles.try_send(work).is_ok();
         }
         if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
@@ -376,7 +410,7 @@ impl WorkQueues {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer"
-                | "server-rules" | "server-rules-batch" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
+                | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
@@ -484,6 +518,7 @@ fn schedule_reconcile_timeout(ui: &Desktop, account: String, token: u64) {
         }
     });
 }
+const SERVER_RULE_STAYS: &str = "The messages are back, but the rule on the server stays on. Delete it in Rules.";
 fn dispatch_server_refresh(
     ui: &Desktop,
     account: String,
@@ -493,6 +528,7 @@ fn dispatch_server_refresh(
     request: Value,
 ) {
     let reconcile_token = request["reconcileToken"].as_u64();
+    let undoes = request["op"] == "undo-server-rule";
     let submitted = if let Some((_, queue)) = RULE_CHECKER.with(|c| c.borrow().clone()) {
         queue.submit(
             Work {
@@ -511,6 +547,9 @@ fn dispatch_server_refresh(
         false
     };
     if !submitted {
+        if undoes {
+            ui.set_status(i18n::tr(SERVER_RULE_STAYS).into());
+        }
         if let Some(tok) = reconcile_token {
             with_state(|w| {
                 w.fail_pending_create_reconcile_for_token(&account, tok, "", ui);
@@ -1221,6 +1260,23 @@ fn workers(
                         }
                         return;
                     }
+                    // The mail is back; the server rule of the same action goes
+                    // next, whatever is on screen by now.
+                    if let Some(change) = result.as_ref().ok().filter(|_| op == "undo-mail").map(|v| &v["serverUndo"]).filter(|c| c.is_object()) {
+                        let provider = w.accounts.iter().find(|a| a.id == account).map(|a| a.provider.clone()).unwrap_or_default();
+                        let request = json!({"op":"undo-server-rule","account":account,"change":change});
+                        follow_up_refresh = Some((account.clone(), provider, w.view_version, w.form_version, request));
+                    }
+                    if op == "undo-server-rule" {
+                        match result {
+                            Ok(v) => {
+                                w.undo_server_rule_done(&account, &v["serverRules"], &ui);
+                                ui.set_status(store::val(&v, "/note").into());
+                            }
+                            Err(e) => ui.set_status(i18n::tr_fmt("The messages are back, but the rule on the server stays on. Delete it in Rules. {0}", &[&e]).into()),
+                        }
+                        return;
+                    }
                     if let Ok(v) = &result {
                         if v["folders"].is_array() {
                             w.folders_changed(&account, v);
@@ -1240,6 +1296,32 @@ fn workers(
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
+                    }
+                    if op == "sweep-tab" {
+                        return;
+                    }
+                    if op == "sweep-preview" {
+                        if let Ok(v) = result {
+                            w.finish_sweep_preview(v, &ui);
+                        }
+                        return;
+                    }
+                    if op == "local-rule-preview" {
+                        if !ui.get_cat_manage_open() {
+                            ui.set_busy(false);
+                        }
+                        match result {
+                            Ok(v) => w.finish_local_rule_preview(v, &ui),
+                            Err(e) => ui.set_status(e.into()),
+                        }
+                        return;
+                    }
+                    if op == "sweep-server" {
+                        if !ui.get_cat_manage_open() {
+                            ui.set_busy(false);
+                        }
+                        w.finish_sweep_server(&account, result, &ui);
+                        return;
                     }
                     if op == "rule-preview" {
                         w.server_result(&account, result, &ui);
@@ -1327,6 +1409,18 @@ fn workers(
                         Ok(v) if op == "run" && v["needsConfirm"] == true => {
                             w.confirm_rule_sends(
                                 &store::val(&v, "/folder"),
+                                v["sendCount"].as_u64().unwrap_or(0) as usize,
+                                v["alreadySent"].as_u64().unwrap_or(0) as usize,
+                                &ui,
+                            );
+                        }
+                        Ok(v) if matches!(op.as_str(), "run-rule-now" | "rule") && v["confirmSends"] == true => {
+                            w.confirm_rule_sends_for_rule(
+                                &store::val(&v, "/ruleId"),
+                                &store::val(&v, "/folder"),
+                                v["includeSubfolders"] == true,
+                                &store::val(&v, "/readFilter"),
+                                &v["ids"],
                                 v["sendCount"].as_u64().unwrap_or(0) as usize,
                                 v["alreadySent"].as_u64().unwrap_or(0) as usize,
                                 &ui,
@@ -2465,6 +2559,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.cal_view = cal_view;
                         w.hijri_dates = hijri;
                         w.favorite_folders = favorite_folders;
+                        for acct in &w.accounts {
+                            if let Ok(Some(tab)) = store.sweep_tab(&acct.id) {
+                                w.sweep_tabs.insert(acct.id.clone(), tab);
+                            }
+                        }
                         w.folder_sort = folder_sort;
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
@@ -2892,6 +2991,22 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let check_queue = send.clone();
     RULE_CHECKER.with(|c| *c.borrow_mut() = Some((rule_timer.clone(), check_queue.clone())));
     RULES_UI.with(|c| *c.borrow_mut() = Some(ui.as_weak()));
+    let sweep_ui = ui.as_weak();
+    ui.on_sweep_change(move |kind, val| {
+        if let Some(ui) = sweep_ui.upgrade() {
+            with_state(|w| {
+                w.sweep_change(kind.as_str(), val.as_str(), &ui);
+            });
+        }
+    });
+    let rule_opt_ui = ui.as_weak();
+    ui.on_rule_option_changed(move || {
+        if let Some(ui) = rule_opt_ui.upgrade() {
+            with_state(|w| {
+                w.rule_option_changed(&ui);
+            });
+        }
+    });
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
             let idx = i.max(0) as usize;

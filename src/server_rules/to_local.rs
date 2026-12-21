@@ -802,6 +802,17 @@ fn by_path<'a>(cx: &'a Context, path: &str) -> Option<&'a Folder> {
         .find(|f| f.id == path)
         .or_else(|| cx.folders.iter().find(|f| f.name == path))
         .or_else(|| cx.folders.iter().find(|f| f.id.eq_ignore_ascii_case(path)))
+        .or_else(|| cx.folders.iter().find(|f| f.name.eq_ignore_ascii_case(path)))
+        .or_else(|| {
+            let role = match path.to_ascii_lowercase().as_str() {
+                "trash" => "trash",
+                "archive" => "archive",
+                "spam" | "junk" => "junk",
+                "inbox" => "inbox",
+                _ => return None,
+            };
+            by_role(cx, role)
+        })
 }
 fn move_to(cx: &Context, f: &Folder) -> Value {
     let mut action = json!({"type": "move", "value": f.id});

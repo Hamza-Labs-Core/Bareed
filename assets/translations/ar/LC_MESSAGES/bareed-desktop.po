@@ -3063,7 +3063,6 @@ msgstr "خيار التنظيف مفقود."
 msgid "Unknown Sweep option."
 msgstr "خيار تنظيف غير معروف."
 
-
 # --- Review round 25aaf61: runtime errors, category migration, rules, store & attachments ---
 
 msgid "Category renamed. Updated {} message."
@@ -3293,7 +3292,6 @@ msgstr "تغيّر الوصول إلى المجلد أو هوية الرسالة
 
 msgid "Choose one of the 25 category colours."
 msgstr "اختر واحدًا من ألوان الفئات الـ 25."
-
 
 # --- v0.6.27 Gmail Archive strings ---
 
@@ -6494,6 +6492,374 @@ msgstr "إغلاق قائمة الدعوات"
 msgid "Busy. Try again in a moment."
 msgstr "مشغول حاليًا. حاول مرة أخرى بعد لحظة."
 
+# --- Sweep Two-Tab Dialog & Enhanced Local Rules ---
+
+msgid "Local"
+msgstr "محلي"
+
+msgid "Server"
+msgstr "الخادم"
+
+msgid "Outlook"
+msgstr "Outlook"
+
+msgid "Gmail"
+msgstr "Gmail"
+
+msgid "Proton"
+msgstr "Proton"
+
+msgid "Save locally"
+msgstr "حفظ محليًا"
+
+msgid "Customize in Local tab"
+msgstr "تخصيص في تبويب «محلي»"
+
+msgid "Move all messages from the {} folder"
+msgstr "نقل جميع الرسائل من مجلد {}"
+
+msgid "Move all messages from the {} folder and any future messages"
+msgstr "نقل جميع الرسائل من مجلد {} وأي رسائل مستقبلية"
+
+msgid "Always keep the latest message and move the rest from the {} folder"
+msgstr "الاحتفاظ دائمًا بأحدث رسالة ونقل الباقي من مجلد {}"
+
+msgid "Always move messages older than 10 days from the {} folder"
+msgstr "نقل الرسائل الأقدم من 10 أيام دائمًا من مجلد {}"
+
+msgid "{} can't keep this rule running on its own, so Bareed can save it as a local rule instead."
+msgstr "لا يستطيع {} تشغيل هذه القاعدة تلقائيًا بمفرده، لذا يمكن لبريد حفظها كقاعدة محلية بدلًا من ذلك."
+
+msgid "This server can't keep this rule running on its own, so Bareed can save it as a local rule instead."
+msgstr "لا يستطيع هذا الخادم تشغيل هذه القاعدة تلقائيًا بمفرده، لذا يمكن لبريد حفظها كقاعدة محلية بدلًا من ذلك."
+
+msgid "Condition"
+msgstr "الشرط"
+
+msgid "From is {}"
+msgstr "المرسِل هو {}"
+
+msgid "Match everyone at @{}"
+msgstr "مطابقة الجميع في @{}"
+
+msgid "This folder ({})"
+msgstr "هذا المجلد ({})"
+
+msgid "Every folder"
+msgstr "كل المجلدات"
+
+msgid "What to keep"
+msgstr "ما يتم الاحتفاظ به"
+
+msgid "Keep the latest messages"
+msgstr "الاحتفاظ بأحدث الرسائل"
+
+msgid "Messages older than"
+msgstr "الرسائل الأقدم من"
+
+msgid "Number of messages to keep"
+msgstr "عدد الرسائل للاحتفاظ بها"
+
+msgid "Older than (days)"
+msgstr "الأقدم من (بالأيام)"
+
+msgid "Mark read and move"
+msgstr "تحديد كمقروء ونقل"
+
+msgid "Destination folder"
+msgstr "المجلد الوجهة"
+
+msgid "Now only"
+msgstr "الآن فقط"
+
+msgid "Now and future messages"
+msgstr "الآن والرسائل المستقبلية"
+
+msgid "A Sweep rule already exists ({})."
+msgstr "توجد قاعدة تنظيف بالفعل ({})."
+
+msgid "Update existing Sweep rule"
+msgstr "تحديث قاعدة التنظيف الحالية"
+
+msgid "Counting matching messages…"
+msgstr "جارٍ عدّ الرسائل المطابقة…"
+
+msgid "Couldn't match that folder to a Gmail label. Refresh server rules or choose Trash or Archive."
+msgstr "تعذّرت مطابقة هذا المجلد مع تصنيف Gmail. حدّث قواعد الخادم أو اختر المهملات أو الأرشيف."
+
+msgid "Couldn't save the server rule."
+msgstr "تعذّر حفظ قاعدة الخادم."
+
+msgid "Your active Sieve script couldn't be updated automatically. Use the Local tab or edit it in Rules."
+msgstr "تعذّر تحديث نص Sieve النشط تلقائيًا. استخدم تبويب «محلي» أو عدّله من القواعد."
+
+msgid "This account doesn't support server rules."
+msgstr "لا يدعم هذا الحساب قواعد الخادم."
+
+msgid "Sweep dialog is not open."
+msgstr "نافذة التنظيف غير مفتوحة."
+
+msgid "Unknown Sweep action."
+msgstr "إجراء تنظيف غير معروف."
+
+msgid "This mailbox has no Archive folder."
+msgstr "لا يحتوي صندوق البريد هذا على مجلد أرشيف."
+
+msgid "Destination folder no longer exists."
+msgstr "لم يعد المجلد الوجهة موجودًا."
+
+msgid "Enter a whole number greater than 0."
+msgstr "أدخل عددًا صحيحًا أكبر من 0."
+
+msgid "Apply to"
+msgstr "تطبيق على"
+
+msgid "Account: {}"
+msgstr "الحساب: {}"
+
+msgid "Applies to: {}"
+msgstr "ينطبق على: {}"
+
+msgid "{} · Applies to: {}"
+msgstr "{} · ينطبق على: {}"
+
+msgid "{} (including subfolders)"
+msgstr "{} (بما في ذلك المجلدات الفرعية)"
+
+msgid "Include subfolders"
+msgstr "تضمين المجلدات الفرعية"
+
+msgid "Run in Bareed while it's open, on {}."
+msgstr "تعمل في بريد أثناء فتحه، على {}."
+
+msgid "Type to filter…"
+msgstr "اكتب للتصفية…"
+
+msgid "No matching options"
+msgstr "لا توجد خيارات مطابقة"
+
+msgid "Run rule now"
+msgstr "تشغيل القاعدة الآن"
+
+msgid "Run now"
+msgstr "تشغيل الآن"
+
+msgid "Run rule: {}"
+msgstr "تشغيل القاعدة: {}"
+
+msgid "Select a rule first."
+msgstr "اختر قاعدة أولًا."
+
+msgid "Messages"
+msgstr "الرسائل"
+
+msgid "Read messages only"
+msgstr "الرسائل المقروءة فقط"
+
+msgid "Unread messages only"
+msgstr "الرسائل غير المقروءة فقط"
+
+msgid "No messages match this rule right now."
+msgstr "لا توجد رسائل تطابق هذه القاعدة الآن."
+
+msgid "From domain {}"
+msgstr "من النطاق {}"
+
+msgid "domain"
+msgstr "النطاق"
+
+msgid "regex"
+msgstr "تعبير نمطي"
+
+msgid "delete"
+msgstr "حذف"
+
+msgid "archive"
+msgstr "أرشفة"
+
+msgid "mark read and move"
+msgstr "تحديد كمقروء ونقل"
+
+msgid "Enter a regular expression pattern."
+msgstr "أدخل تعبيرًا نمطيًا."
+
+msgid "That regular expression isn't valid."
+msgstr "هذا التعبير النمطي غير صالح."
+
+msgid "Case-insensitive. Enter \"yes\" for messages with attachments or \"no\" for messages without them."
+msgstr "لا يميّز بين الأحرف الكبيرة والصغيرة. أدخل \"yes\" للرسائل ذات المرفقات أو \"no\" للرسائل دون مرفقات."
+
+msgid "Case-insensitive exact match for the full value. Example: \"news@example.com\"."
+msgstr "مطابقة تامة غير حساسة لحالة الأحرف للقيمة كاملة. مثال: \"news@example.com\"."
+
+msgid "Case-insensitive. Matches values beginning with this text. Example: \"Re:\" or \"alerts@\"."
+msgstr "غير حساس لحالة الأحرف. يطابق القيم التي تبدأ بهذا النص. مثال: \"Re:\" أو \"alerts@\"."
+
+msgid "Case-insensitive. Matches values ending with this text. Example: \"@example.com\"."
+msgstr "غير حساس لحالة الأحرف. يطابق القيم التي تنتهي بهذا النص. مثال: \"@example.com\"."
+
+msgid "Case-insensitive. Use * for any text and ? for one character. Example: \"*invoice*\" or \"order-????\"."
+msgstr "غير حساس لحالة الأحرف. استخدم * لأي نص و ? لحرف واحد. مثال: \"*invoice*\" أو \"order-????\"."
+
+msgid "Case-insensitive exact sender domain (with or without @). Example: \"example.com\" matches anyone@example.com."
+msgstr "مطابقة تامة لنطاق المرسِل دون حساسية لحالة الأحرف (مع @ أو دونها). مثال: \"example.com\" يطابق anyone@example.com."
+
+msgid "Case-insensitive regular expression. Use | for several terms (e.g. \"invoice|receipt\" or \"order #\\d+\"). Click Test rule to see matching messages."
+msgstr "تعبير نمطي غير حساس لحالة الأحرف. استخدم | لعدة كلمات (مثل \"invoice|receipt\" أو \"order #\\d+\"). انقر على «اختبار القاعدة» لعرض الرسائل المطابقة."
+
+msgid "Case-insensitive. Matches anywhere in the text. Example: \"invoice\" matches \"Monthly Invoice #42\". Use regex with | to match several values."
+msgstr "غير حساس لحالة الأحرف. يطابق في أي موضع من النص. مثال: \"invoice\" يطابق \"Monthly Invoice #42\". استخدم التعبير النمطي مع | لمطابقة عدة قيم."
+
+msgid "Keep latest {} message"
+msgid_plural "Keep latest {} messages"
+msgstr[0] "الاحتفاظ بلا رسائل"
+msgstr[1] "الاحتفاظ بأحدث رسالة واحدة"
+msgstr[2] "الاحتفاظ بأحدث رسالتين"
+msgstr[3] "الاحتفاظ بأحدث {} رسائل"
+msgstr[4] "الاحتفاظ بأحدث {} رسالة"
+msgstr[5] "الاحتفاظ بأحدث {} رسالة"
+
+msgid "Older than {} day"
+msgid_plural "Older than {} days"
+msgstr[0] "الأقدم من 0 يوم"
+msgstr[1] "الأقدم من يوم واحد"
+msgstr[2] "الأقدم من يومين"
+msgstr[3] "الأقدم من {} أيام"
+msgstr[4] "الأقدم من {} يومًا"
+msgstr[5] "الأقدم من {} يوم"
+
+msgid "This moves {} message now."
+msgid_plural "This moves {} messages now."
+msgstr[0] "سينقل هذا 0 رسالة الآن."
+msgstr[1] "سينقل هذا رسالة واحدة الآن."
+msgstr[2] "سينقل هذا رسالتين الآن."
+msgstr[3] "سينقل هذا {} رسائل الآن."
+msgstr[4] "سينقل هذا {} رسالة الآن."
+msgstr[5] "سينقل هذا {} رسالة الآن."
+
+msgid "This deletes {} message now."
+msgid_plural "This deletes {} messages now."
+msgstr[0] "سيحذف هذا 0 رسالة الآن."
+msgstr[1] "سيحذف هذا رسالة واحدة الآن."
+msgstr[2] "سيحذف هذا رسالتين الآن."
+msgstr[3] "سيحذف هذا {} رسائل الآن."
+msgstr[4] "سيحذف هذا {} رسالة الآن."
+msgstr[5] "سيحذف هذا {} رسالة الآن."
+
+msgid "This archives {} message now."
+msgid_plural "This archives {} messages now."
+msgstr[0] "سيؤرشف هذا 0 رسالة الآن."
+msgstr[1] "سيؤرشف هذا رسالة واحدة الآن."
+msgstr[2] "سيؤرشف هذا رسالتين الآن."
+msgstr[3] "سيؤرشف هذا {} رسائل الآن."
+msgstr[4] "سيؤرشف هذا {} رسالة الآن."
+msgstr[5] "سيؤرشف هذا {} رسالة الآن."
+
+msgid "This rule matches {} message now."
+msgid_plural "This rule matches {} messages now."
+msgstr[0] "تطابق هذه القاعدة 0 رسالة الآن."
+msgstr[1] "تطابق هذه القاعدة رسالة واحدة الآن."
+msgstr[2] "تطابق هذه القاعدة رسالتين الآن."
+msgstr[3] "تطابق هذه القاعدة {} رسائل الآن."
+msgstr[4] "تطابق هذه القاعدة {} رسالة الآن."
+msgstr[5] "تطابق هذه القاعدة {} رسالة الآن."
+
+msgid "Sweep deleted {} message."
+msgid_plural "Sweep deleted {} messages."
+msgstr[0] "حذف التنظيف 0 رسالة."
+msgstr[1] "حذف التنظيف رسالة واحدة."
+msgstr[2] "حذف التنظيف رسالتين."
+msgstr[3] "حذف التنظيف {} رسائل."
+msgstr[4] "حذف التنظيف {} رسالة."
+msgstr[5] "حذف التنظيف {} رسالة."
+
+msgid "Sweep archived {} message."
+msgid_plural "Sweep archived {} messages."
+msgstr[0] "أرشف التنظيف 0 رسالة."
+msgstr[1] "أرشف التنظيف رسالة واحدة."
+msgstr[2] "أرشف التنظيف رسالتين."
+msgstr[3] "أرشف التنظيف {} رسائل."
+msgstr[4] "أرشف التنظيف {} رسالة."
+msgstr[5] "أرشف التنظيف {} رسالة."
+
+msgid "Sweep moved {} message and saved the server rule."
+msgid_plural "Sweep moved {} messages and saved the server rule."
+msgstr[0] "نقل التنظيف 0 رسالة وحفظ قاعدة الخادم."
+msgstr[1] "نقل التنظيف رسالة واحدة وحفظ قاعدة الخادم."
+msgstr[2] "نقل التنظيف رسالتين وحفظ قاعدة الخادم."
+msgstr[3] "نقل التنظيف {} رسائل وحفظ قاعدة الخادم."
+msgstr[4] "نقل التنظيف {} رسالة وحفظ قاعدة الخادم."
+msgstr[5] "نقل التنظيف {} رسالة وحفظ قاعدة الخادم."
+
+msgid "Rule ran on {} message."
+msgid_plural "Rule ran on {} messages."
+msgstr[0] "نُفّذت القاعدة على 0 رسالة."
+msgstr[1] "نُفّذت القاعدة على رسالة واحدة."
+msgstr[2] "نُفّذت القاعدة على رسالتين."
+msgstr[3] "نُفّذت القاعدة على {} رسائل."
+msgstr[4] "نُفّذت القاعدة على {} رسالة."
+msgstr[5] "نُفّذت القاعدة على {} رسالة."
+
+msgid "Rule saved and ran on {} message."
+msgid_plural "Rule saved and ran on {} messages."
+msgstr[0] "حُفظت القاعدة ونُفّذت على 0 رسالة."
+msgstr[1] "حُفظت القاعدة ونُفّذت على رسالة واحدة."
+msgstr[2] "حُفظت القاعدة ونُفّذت على رسالتين."
+msgstr[3] "حُفظت القاعدة ونُفّذت على {} رسائل."
+msgstr[4] "حُفظت القاعدة ونُفّذت على {} رسالة."
+msgstr[5] "حُفظت القاعدة ونُفّذت على {} رسالة."
+
+msgid "Any folder"
+msgstr "أي مجلد"
+
+msgid "{} (folder not found)"
+msgstr "{} (المجلد غير موجود)"
+
+msgid "Matches any of its conditions"
+msgstr "تكفي مطابقة أي شرط من شروطها"
+
+msgid "This rule also has settings this form doesn't show. They stay when you save: {}"
+msgstr "لهذه القاعدة إعدادات أخرى لا يعرضها هذا النموذج، وستبقى كما هي عند الحفظ: {}"
+
+msgid "Wait until the matching messages are counted."
+msgstr "انتظر حتى ينتهي عدّ الرسائل المطابقة."
+
+msgid "This rule changed. Open Sweep again."
+msgstr "تغيّرت هذه القاعدة. افتح التنظيف من جديد."
+
+msgid "A Sweep rule already exists ({}) for another folder: {}."
+msgstr "توجد قاعدة تنظيف بالفعل ({}) لمجلد آخر: {}."
+
+msgid "Couldn't confirm that the server rule is on, so no messages were moved. Check it in Rules."
+msgstr "تعذّر التأكد من أن القاعدة تعمل على الخادم، لذلك لم تُنقل أي رسالة. تحقق منها في القواعد."
+
+msgid "The rule was saved on the server, but it isn't on, so no messages were moved. Turn it on in Rules."
+msgstr "حُفظت القاعدة على الخادم لكنها غير مفعّلة، لذلك لم تُنقل أي رسالة. فعّلها من القواعد."
+
+msgid "The server rule is on, but the messages here weren't moved: {}"
+msgstr "القاعدة مفعّلة على الخادم، لكن لم تُنقل الرسائل الموجودة هنا: {}"
+
+msgid "Action undone. The rule on the server was removed too."
+msgstr "تم التراجع عن الإجراء، وأُزيلت القاعدة من الخادم أيضًا."
+
+msgid "The messages are back, but the rule on the server stays on. Delete it in Rules."
+msgstr "عادت الرسائل إلى مكانها، لكن القاعدة ما زالت تعمل على الخادم. احذفها من القواعد."
+
+msgid "The messages are back, but the rule on the server stays on. Delete it in Rules. {0}"
+msgstr "عادت الرسائل إلى مكانها، لكن القاعدة ما زالت تعمل على الخادم. احذفها من القواعد. {0}"
+
+msgid "The rule on the server stays on. You can delete it in Rules."
+msgstr "ما زالت القاعدة تعمل على الخادم. يمكنك حذفها من القواعد."
+
+msgid "Running this rule on {0} will send {1} message (forward, redirect, or reply)."
+msgid_plural "Running this rule on {0} will send {1} messages (forward, redirect, or reply)."
+msgstr[0] "لن يرسل تشغيل هذه القاعدة على {0} أي رسالة."
+msgstr[1] "سيرسل تشغيل هذه القاعدة على {0} رسالة واحدة (إعادة توجيه أو تحويل أو رد)."
+msgstr[2] "سيرسل تشغيل هذه القاعدة على {0} رسالتين (إعادة توجيه أو تحويل أو رد)."
+msgstr[3] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسائل (إعادة توجيه أو تحويل أو رد)."
+msgstr[4] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+msgstr[5] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
+
 msgid "Pictures blocked. This message names more than one sender."
 msgstr "حُظرت الصور. تذكر هذه الرسالة أكثر من مرسِل."
 
@@ -6873,6 +7239,12 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "Aimed at a deleted folder"
+msgstr "موجّهة إلى مجلد محذوف"
+
+msgid "That folder is in Deleted Items. Choose another folder."
+msgstr "هذا المجلد ضمن العناصر المحذوفة. اختر مجلدًا آخر."
 
 msgid "This mailbox has no Deleted Items folder."
 msgstr "لا يحتوي صندوق البريد هذا على مجلد العناصر المحذوفة."

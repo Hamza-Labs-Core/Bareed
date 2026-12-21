@@ -1195,6 +1195,7 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
         parsed.push((flags, tags, delim, name, role, role_source));
     }
     let mut out = vec![];
+    let mut separators: Vec<String> = vec![];
     // Folders named like a junk folder at the top of the personal namespace,
     // for a server that marks none \Junk.
     let mut junk_named = vec![];
@@ -1235,6 +1236,24 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             row["virtual"] = json!(true);
         }
         out.push(row);
+        separators.push(delim);
+    }
+    // The folder each one is in, by the separator the server gave for it. A
+    // level that holds no mail isn't listed, so the one above it counts.
+    let names: Vec<String> = out.iter().map(|f| val(f, "/id")).collect();
+    for (row, separator) in out.iter_mut().zip(&separators) {
+        let name = val(row, "/id");
+        let mut parent = "";
+        let mut path = name.as_str();
+        while let Some((above, _)) = path.rsplit_once(separator.as_str()).filter(|_| !separator.is_empty()) {
+            let inbox = above.eq_ignore_ascii_case("inbox");
+            if let Some(found) = names.iter().find(|n| *n == above || (inbox && n.eq_ignore_ascii_case(above))) {
+                parent = found;
+                break;
+            }
+            path = above;
+        }
+        row["parentFolderId"] = json!(parent);
     }
     // The special-use \Junk folder wins; otherwise the first top-level one
     // named like it; otherwise one named in the personal namespace, created
