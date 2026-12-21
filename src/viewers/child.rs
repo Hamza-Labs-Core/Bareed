@@ -1912,7 +1912,7 @@ mod jail {
 }
 
 #[cfg(all(test, windows))]
-pub use jail::{container_folder, container_of, left_over, let_go};
+pub(crate) use jail::{container_folder, container_of, left_over, let_go};
 
 /// When process `pid` began, as a container's name holds it.
 #[cfg(all(test, windows))]

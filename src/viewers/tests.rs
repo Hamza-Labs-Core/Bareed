@@ -1652,9 +1652,9 @@ fn a_leftover_container_is_known_by_its_bareeds_number_and_start() {
     assert!(child::left_over(&name(other.id(), began - 1), me));
     // This one has made none yet, so one with its number is an older one's.
     assert!(child::left_over(&name(me, child::began(me).unwrap()), me));
-    // A name it never made (including a 2-part legacy name whose PID is currently alive).
+    // A name it never made (including a 2-part legacy name whose PID and start match a live process).
     assert!(child::left_over("HamzaLabs.Bareed.AttachmentViewer.1234.abcdef0123456789", me));
-    assert!(child::left_over(&format!("HamzaLabs.Bareed.AttachmentViewer.{}.abcdef0123456789", other.id()), me));
+    assert!(child::left_over(&format!("HamzaLabs.Bareed.AttachmentViewer.{}.{began:x}", other.id()), me));
     // Some other program's is not Bareed's to take, even when at least as long as our prefix.
     assert!(!child::left_over("HamzaLabs.Bareed", me));
     assert!(!child::left_over("Microsoft.WindowsStore_8wekyb3d8bbwe", me));
