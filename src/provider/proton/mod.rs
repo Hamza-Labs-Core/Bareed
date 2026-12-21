@@ -517,11 +517,40 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
                     return io.emit(&json!({"folders":folders}));
                 }
             }
-            api.request(
-                "POST",
-                "/core/v4/labels",
-                json!({"Name":data["name"],"Type":3,"Color":"#808080"}),
-            )?;
+            let mut label = json!({"Name":data["name"],"Type":3,"Color":"#808080"});
+            let parent = val(data, "/parent");
+            if !parent.is_empty() {
+                label["ParentID"] = json!(parent);
+            }
+            api.request("POST", "/core/v4/labels", label)?;
+            io.emit(&json!({"folders":api.labels()?.0}))
+        }
+        // Proton's own folders are labels of type 3: renaming and moving
+        // one rewrites it, deleting one removes it for good (its mail
+        // stays in All Mail). System folders have numeric IDs and no label.
+        "folder-rename" | "folder-move" | "folder-delete" => {
+            let id = required(data, "/id")?;
+            let listed = api.get("/core/v4/labels?Type=3")?;
+            let label = listed["Labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|l| l["ID"] == id.as_str())
+                .cloned()
+                .ok_or(crate::i18n::tr("Proton Mail keeps this folder in place."))?;
+            let path = format!("/core/v4/labels/{}", quote(&id));
+            if op == "folder-delete" {
+                api.request("DELETE", &path, Value::Null)?;
+            } else {
+                let mut change = json!({"Name":label["Name"],"Color":label["Color"],"ParentID":label["ParentID"]});
+                if op == "folder-rename" {
+                    change["Name"] = json!(required(data, "/name")?);
+                } else {
+                    let parent = val(data, "/parent");
+                    change["ParentID"] = if parent.is_empty() { Value::Null } else { json!(parent) };
+                }
+                api.request("PUT", &path, change)?;
+            }
             io.emit(&json!({"folders":api.labels()?.0}))
         }
         _ => Err("This operation isn't available for Proton Mail.".into()),

@@ -1021,6 +1021,21 @@ impl Imap {
     pub fn logout(mut self) {
         let _ = self.command(&[Arg::Raw("LOGOUT")]);
     }
+    /// RENAME: the mailbox and every mailbox under it take the new name.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from, to) = (utf7_encode(from), utf7_encode(to));
+        self.command(&[Arg::Raw("RENAME"), Arg::Str(from.as_bytes()), Arg::Str(to.as_bytes())]).map(drop)
+    }
+    /// DELETE: the mailbox and the mail in it, for good.
+    pub fn delete(&mut self, name: &str) -> Result<()> {
+        let encoded = utf7_encode(name);
+        self.command(&[Arg::Raw("DELETE"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
+    /// Copies every message of the selected mailbox to `target`.
+    pub fn copy_all(&mut self, target: &str) -> Result<()> {
+        let encoded = utf7_encode(target);
+        self.command(&[Arg::Raw("UID COPY 1:*"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
 }
 
 // ---- Account operations -------------------------------------------------------
@@ -2508,9 +2523,168 @@ pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
     }
 }
 
+/// Where a folder's own name starts under `parent`: the parent, then the
+/// server's hierarchy delimiter. No parent: the top of the account's own
+/// folders (Proton Bridge keeps them under "Folders/").
+fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, String)> {
+    let listed = c.list()?;
+    let delim = listed
+        .iter()
+        .find(|f| !parent.is_empty() && f.2 == parent)
+        .or_else(|| listed.first())
+        .map(|f| f.1.clone())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/".into());
+    let base = if !parent.is_empty() {
+        format!("{parent}{delim}")
+    } else if config["provider"] == "proton" {
+        format!("Folders{delim}")
+    } else {
+        c.namespace()?.0
+    };
+    Ok((base, delim))
+}
+
+/// The folder commands of the folder pane: create a subfolder, rename,
+/// delete, move under another folder and copy. IMAP renames move a folder
+/// with everything under it; DELETE takes the mail in it for good, so the
+/// folders under it go first. Gmail labels nest by name in the same way.
+pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<()> {
+    let id = val(data, "/id");
+    let mut parent = val(data, "/parent");
+    let mut op = op;
+    // Deleted, not for good: into Trash, with everything under it, as
+    // Outlook does.
+    if op == "folder-delete" && data["permanent"] != true {
+        parent = val(data, "/trash");
+        if parent.is_empty() {
+            return Err(crate::i18n::tr("This mailbox has no Deleted Items folder.").into());
+        }
+        op = "folder-move";
+    }
+    match op {
+        "folder" => {
+            if parent.is_empty() {
+                return create_folder(config, c, &val(data, "/name"));
+            }
+            let (base, _) = folder_base(config, c, &parent)?;
+            c.create(&format!("{base}{}", val(data, "/name")))
+        }
+        "folder-rename" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let base = match (delim.is_empty(), id.rsplit_once(delim.as_str())) {
+                (false, Some((up, _))) => format!("{up}{delim}"),
+                _ => String::new(),
+            };
+            c.rename(&id, &format!("{base}{}", val(data, "/name")))
+        }
+        "folder-delete" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let mut under: Vec<String> = listed
+                .iter()
+                .filter(|f| !delim.is_empty() && f.2.starts_with(&format!("{id}{delim}")))
+                .map(|f| f.2.clone())
+                .collect();
+            // The deepest first: a server may refuse a folder with children.
+            under.sort_by_key(|n| std::cmp::Reverse(n.len()));
+            for name in under {
+                c.delete(&name)?;
+            }
+            c.delete(&id)
+        }
+        "folder-move" | "folder-copy" => {
+            let (base, delim) = folder_base(config, c, &parent)?;
+            let name = id.rsplit(delim.as_str()).next().unwrap_or(&id).to_owned();
+            if !delim.is_empty() && (parent == id || parent.starts_with(&format!("{id}{delim}"))) {
+                return Err(crate::i18n::tr("A folder can't go inside itself.").into());
+            }
+            let target = format!("{base}{name}");
+            if op == "folder-move" {
+                return c.rename(&id, &target);
+            }
+            // The whole tree: the folder and every selectable folder under it,
+            // parents first, each with its mail. `\Noselect`/`\NonExistent`
+            // intermediate hierarchy placeholders are skipped so SELECT never
+            // aborts the copy.
+            let tree = if delim.is_empty() {
+                vec![(id.clone(), target)]
+            } else {
+                let listed = c.list()?;
+                folder_copy_plan(&id, &target, &delim, &listed)
+            };
+            for (from, to) in tree {
+                c.create(&to)?;
+                // An empty folder has nothing to copy.
+                if c.select(&from, true)?.exists != Some(0) {
+                    c.copy_all(&to)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("Unknown provider operation.".into()),
+    }
+}
+
+/// Builds the ordered `(from, to)` list of selectable mailboxes to copy for an
+/// IMAP `folder-copy`, skipping `\Noselect` and `\NonExistent` intermediate
+/// hierarchy entries.
+fn folder_copy_plan(
+    id: &str,
+    target: &str,
+    delim: &str,
+    listed: &[(Vec<String>, String, String)],
+) -> Vec<(String, String)> {
+    let noselect = |flags: &[String]| {
+        flags.iter().any(|f| {
+            let tag = f.trim_start_matches('\\');
+            tag.eq_ignore_ascii_case("noselect") || tag.eq_ignore_ascii_case("nonexistent")
+        })
+    };
+    let mut tree = vec![];
+    if !listed.iter().any(|(flags, _, n)| n == id && noselect(flags)) {
+        tree.push((id.to_owned(), target.to_owned()));
+    }
+    if !delim.is_empty() {
+        let prefix = format!("{id}{delim}");
+        let mut under: Vec<&str> = listed
+            .iter()
+            .filter(|(flags, _, n)| n.starts_with(&prefix) && !noselect(flags))
+            .map(|(_, _, n)| n.as_str())
+            .collect();
+        under.sort_by_key(|n| n.len());
+        for n in under {
+            tree.push((n.to_owned(), format!("{target}{}", &n[id.len()..])));
+        }
+    }
+    tree
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_copy_plan_skips_noselect_and_nonexistent_intermediate_folders() {
+        let listed = vec![
+            (vec!["\\HasChildren".into()], "/".into(), "Projects".into()),
+            (vec!["\\Noselect".into(), "\\HasChildren".into()], "/".into(), "Projects/Archive".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Archive/2025".into()),
+            (vec!["\\NonExistent".into()], "/".into(), "Projects/Ghost".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Active".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Other".into()),
+        ];
+        let plan = folder_copy_plan("Projects", "Backup/Projects", "/", &listed);
+        assert_eq!(
+            plan,
+            vec![
+                ("Projects".into(), "Backup/Projects".into()),
+                ("Projects/Active".into(), "Backup/Projects/Active".into()),
+                ("Projects/Archive/2025".into(), "Backup/Projects/Archive/2025".into()),
+            ]
+        );
+    }
+
     #[test]
     fn partial_fetch_nil_at_exact_mib_boundary_is_eof() {
         let rows = Imap::fetches(&[
