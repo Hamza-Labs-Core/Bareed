@@ -1,9 +1,11 @@
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
+import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
+export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
@@ -2366,6 +2368,31 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> preview-blocks;
     in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
+    // Non-blocking multi-draft rich text compose state (inline in reading pane).
+    in property <ComposeView> compose-view;
+    in property <[ComposeTab]> compose-tabs;
+    in property <[ComposeRun]> compose-runs;
+    in property <[ComposeDecor]> compose-decor;
+    in property <[ComposeRect]> compose-selection-rects;
+    in property <[ComposePicture]> compose-pictures;
+    in property <[ComposeFileRow]> compose-files;
+    in property <[string]> compose-spell-suggestions;
+    in property <int> open-drafts-count: 0;
+    callback compose-action(string, string);
+    callback compose-switch-tab(int);
+    callback compose-field-edited(string, string);
+    callback compose-key-pressed(string, bool, bool, bool) -> bool;
+    callback compose-pointer-down(length, length, bool, int);
+    callback compose-pointer-move(length, length);
+    callback compose-pointer-up();
+    callback compose-hover-body(bool);
+    callback compose-resized(length);
+    callback compose-focus-changed(bool);
+    callback compose-set-value(string);
+    callback compose-set-selection(int, int);
+    callback compose-remove-file(string);
+    callback compose-apply-spell(string);
+    callback compose-show-inline();
     in property <[string]> alias-chips;
     in property <[string]> provider-alias-chips;
     in property <string> provider-alias-heading;
@@ -5606,6 +5633,52 @@ export component Desktop inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+                // Non-blocking inline compose pane inside the reading pane.
+                if root.compose-view.open && root.mode != "Settings": ComposePane {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 5px;
+                    view: root.compose-view;
+                    tabs: root.compose-tabs;
+                    runs: root.compose-runs;
+                    decor: root.compose-decor;
+                    selection-rects: root.compose-selection-rects;
+                    pictures: root.compose-pictures;
+                    files: root.compose-files;
+                    spell-suggestions: root.compose-spell-suggestions;
+                    action(name, arg) => { root.compose-action(name, arg); }
+                    switch-tab(id) => { root.compose-switch-tab(id); }
+                    field-edited(f, v) => { root.compose-field-edited(f, v); }
+                    key-pressed(t, c, s, a) => { return root.compose-key-pressed(t, c, s, a); }
+                    editor-pointer-down(x, y, s, n) => { root.compose-pointer-down(x, y, s, n); }
+                    editor-pointer-move(x, y) => { root.compose-pointer-move(x, y); }
+                    editor-pointer-up() => { root.compose-pointer-up(); }
+                    editor-hover-body(h) => { root.compose-hover-body(h); }
+                    editor-resized(w) => { root.compose-resized(w); }
+                    editor-focus-changed(f) => { root.compose-focus-changed(f); }
+                    editor-set-value(v) => { root.compose-set-value(v); }
+                    editor-set-selection(a, f) => { root.compose-set-selection(a, f); }
+                    remove-file(fid) => { root.compose-remove-file(fid); }
+                    apply-spell(sug) => { root.compose-apply-spell(sug); }
+                }
+                // Compact pill to jump back to open inline drafts while reading other mail.
+                if !root.compose-view.open && root.compose-tabs.length > 0 && root.mode != "Settings": Rectangle {
+                    x: root.rtl ? 12px : parent.width - self.width - 12px;
+                    y: parent.height - 42px;
+                    height: 30px;
+                    width: draft-pill-btn.preferred-width + 8px;
+                    border-radius: 15px;
+                    background: Colors.paper;
+                    border-width: 1px;
+                    border-color: Colors.accent;
+                    drop-shadow-color: #0003;
+                    drop-shadow-blur: 6px;
+                    draft-pill-btn := Action {
+                        x: 4px; y: 1px; height: 28px;
+                        text: @tr("Open drafts ({})", root.compose-tabs.length);
+                        icon: Icons.compose;
+                        hint: @tr("Return to your open draft");
+                        trigger => { root.compose-show-inline(); }
                     }
                 }
                 // A file of the message, shown in its place until the reader goes back.

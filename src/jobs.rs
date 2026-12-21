@@ -6257,6 +6257,13 @@ pub(crate) fn run_with_clock(
                     if saved["serverSchedule"].is_string() {
                         return Err(crate::i18n::tr("Check delivery in Scheduled before editing or resending.").into());
                     }
+                    if op == "draft"
+                        && (saved["delivery"].is_string()
+                            || saved["outbox"] == true
+                            || saved["sendAt"].is_number())
+                    {
+                        return Err(crate::i18n::tr("This draft is already being sent or scheduled.").into());
+                    }
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
                     }
@@ -6375,7 +6382,7 @@ pub(crate) fn run_with_clock(
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
             if op == "draft" {
-                if config["provider"] == "proton-native" {
+                if config["provider"] == "proton-native" && req["autosave"] != true {
                     let mut outbound = draft.clone();
                     if let Some(obj) = outbound.as_object_mut() {
                         obj.remove("avatarProvenance");

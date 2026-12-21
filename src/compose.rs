@@ -387,6 +387,44 @@ pub fn finish(draft: &mut Value) -> Result<()> {
             fields.remove("quoteText");
         }
     }
+    if draft["richDoc"].is_object() {
+        let doc = crate::rich_editor::RichDocument::open_from_draft(
+            draft["editorText"].as_str().unwrap_or(""),
+            draft,
+        );
+        let mut html = doc.to_html()?;
+        let mut plain = doc.to_plain_text();
+        if let Some(quote) = draft["quoteHtml"].as_str().filter(|s| !s.is_empty()) {
+            html.push_str(&format!(
+                "<br><blockquote>{}</blockquote>",
+                mime::outgoing(quote)
+            ));
+            plain.push_str("\n\n");
+            plain.push_str(&val(draft, "/quoteText"));
+        }
+        for pic_id in doc.pictures() {
+            let file = draft["attachments"]
+                .as_array_mut()
+                .and_then(|files| files.iter_mut().find(|f| f["fileId"] == pic_id))
+                .ok_or("An inline picture is missing. Insert it again.")?;
+            file["isInline"] = json!(true);
+            file["contentId"] = json!(format!("{pic_id}@bareed"));
+        }
+        let ids = crate::pictures::references(&html);
+        if let Some(files) = draft["attachments"].as_array_mut() {
+            files.retain(|f| {
+                crate::pictures::inline_id(f).is_none_or(|cid| ids.contains(&cid.to_ascii_lowercase()))
+            });
+        }
+        if doc.plain_text_mode {
+            draft["plainTextOnly"] = json!(true);
+        } else if let Some(fields) = draft.as_object_mut() {
+            fields.remove("plainTextOnly");
+        }
+        draft["html"] = json!(html);
+        draft["body"] = json!(plain);
+        return Ok(());
+    }
     let Some(text) = draft["editorText"].as_str() else {
         return Ok(());
     };

@@ -1,0 +1,560 @@
+//! Exhaustive headless tests for the rich text editor model, Parley bidi/Arabic
+//! layout, visual caret navigation, undo/redo, IME, clipboard, accessibility,
+//! outgoing HTML sanitization, and legacy/quote/picture/signature preservation.
+
+use super::clipboard::ClipboardPayload;
+use super::html::parse_sanitized_html;
+use super::layout::{BlockMisspelling, DecorKind, EditorLayout};
+use super::{
+    BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign, DEFAULT_FONT_SIZE,
+};
+use serde_json::json;
+use std::collections::HashMap;
+
+#[test]
+fn typing_newlines_backspace_delete_and_word_deletion() {
+    let mut doc = RichDocument::new();
+    assert!(doc.is_empty());
+    let rev0 = doc.revision();
+    doc.insert_text("Hello world");
+    assert!(!doc.is_empty());
+    assert!(doc.revision() > rev0);
+    doc.break_undo_group();
+    doc.move_block_end(false);
+    doc.move_word_logical(false, false);
+    assert_eq!(doc.selection.focus, DocPos::new(0, 6));
+    doc.select_block_at(DocPos::new(0, 2));
+    assert_eq!(doc.selection.focus, DocPos::new(0, 11));
+    doc.move_block_end(false);
+    assert_eq!(doc.to_plain_text(), "Hello world");
+    assert_eq!(doc.selection.focus, DocPos::new(0, 11));
+
+    doc.insert_newline();
+    doc.insert_text("Second line");
+    assert_eq!(doc.blocks.len(), 2);
+    assert_eq!(doc.to_plain_text(), "Hello world\nSecond line");
+
+    // Delete word backward removes "line".
+    doc.delete_word_backward();
+    assert_eq!(doc.blocks[1].text, "Second ");
+
+    // Backspace at start of second block merges it onto the first block.
+    doc.move_block_start(false);
+    doc.backspace();
+    assert_eq!(doc.blocks.len(), 1);
+    assert_eq!(doc.blocks[0].text, "Hello worldSecond ");
+
+    // Delete forward removes characters cleanly.
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
+    doc.delete_forward();
+    assert_eq!(doc.blocks[0].text, "HelloworldSecond ");
+}
+
+#[test]
+fn all_formatting_controls_and_pending_style_at_collapsed_caret() {
+    let mut doc = RichDocument::new();
+    doc.insert_text("Hello ");
+    // Collapsed caret formatting: toggle bold + italic + color + font + size, then type.
+    doc.toggle_bold();
+    doc.toggle_italic();
+    doc.toggle_underline();
+    doc.toggle_strikethrough();
+    doc.set_font_family(Some("Georgia".into()));
+    doc.set_font_size(Some(18));
+    doc.set_color(Some(0xCC0000));
+    doc.set_highlight(Some(0xFFFF00));
+    assert!(doc.active_format().bold);
+    assert!(doc.active_format().italic);
+    assert!(doc.active_format().underline);
+    assert!(doc.active_format().strikethrough);
+    assert_eq!(doc.active_format().font_family, "Georgia");
+    assert_eq!(doc.active_format().font_size, 18);
+    assert_eq!(doc.active_format().color, Some(0xCC0000));
+    assert_eq!(doc.active_format().highlight, Some(0xFFFF00));
+
+    doc.insert_text("World");
+    let html = doc.to_html().unwrap();
+    for needle in [
+        "<b>",
+        "<i>",
+        "<u>",
+        "<s>",
+        "font-family:Georgia",
+        "font-size:18px",
+        "color:#cc0000",
+        "background-color:#ffff00",
+        "World",
+    ] {
+        assert!(html.contains(needle), "missing {needle} in {html}");
+    }
+
+    // Step font size larger and smaller.
+    doc.set_selection(DocSelection {
+        anchor: DocPos::new(0, 6),
+        focus: DocPos::new(0, 11),
+    });
+    doc.step_font_size(1);
+    assert_eq!(doc.active_format().font_size, 20);
+    doc.step_font_size(-1);
+    assert_eq!(doc.active_format().font_size, 18);
+
+    // Clear formatting resets inline & block formatting.
+    doc.clear_formatting();
+    let fmt = doc.active_format();
+    assert!(!fmt.bold && !fmt.italic && !fmt.underline && !fmt.strikethrough);
+    assert_eq!(fmt.font_size, DEFAULT_FONT_SIZE);
+    assert_eq!(fmt.color, None);
+    assert_eq!(fmt.highlight, None);
+}
+
+#[test]
+fn lists_indent_alignment_direction_hr_and_links() {
+    let mut doc = RichDocument::new();
+    doc.insert_text("Item one");
+    doc.toggle_list(BlockKind::BulletItem);
+    assert_eq!(doc.blocks[0].kind, BlockKind::BulletItem);
+    doc.insert_newline();
+    doc.insert_text("Item two");
+    assert_eq!(doc.blocks[1].kind, BlockKind::BulletItem);
+    doc.indent();
+    assert_eq!(doc.blocks[1].indent, 1);
+    doc.outdent();
+    assert_eq!(doc.blocks[1].indent, 0);
+
+    // Enter on an empty bullet exits the list cleanly.
+    doc.insert_newline();
+    assert_eq!(doc.blocks[2].kind, BlockKind::BulletItem);
+    doc.insert_newline();
+    assert_eq!(doc.blocks[2].kind, BlockKind::Paragraph);
+
+    // Numbered list ordinals.
+    doc.insert_text("First");
+    doc.toggle_list(BlockKind::NumberedItem);
+    doc.insert_newline();
+    doc.insert_text("Second");
+    assert_eq!(doc.list_ordinal(2), Some(1));
+    assert_eq!(doc.list_ordinal(3), Some(2));
+
+    // Alignment, direction, horizontal rule.
+    doc.set_align(TextAlign::Center);
+    doc.set_dir(BlockDir::Rtl);
+    doc.insert_horizontal_rule();
+    assert!(doc.blocks.iter().any(|b| b.kind == BlockKind::HorizontalRule));
+
+    // Valid and invalid links.
+    doc.insert_text("Click here");
+    let last = doc.blocks.len() - 1;
+    doc.set_selection(DocSelection {
+        anchor: DocPos::new(last, 0),
+        focus: DocPos::new(last, 10),
+    });
+    assert!(doc.set_link("javascript:alert(1)").is_err());
+    assert!(doc.set_link("file:///etc/passwd").is_err());
+    assert!(doc.set_link("data:text/html,<b>x</b>").is_err());
+    doc.set_link("https://example.test/docs").unwrap();
+
+    let html = doc.to_html().unwrap();
+    assert!(html.contains("<ul>"), "{html}");
+    assert!(html.contains("<ol>"), "{html}");
+    assert!(html.contains("<hr>"), "{html}");
+    assert!(html.contains("text-align:center"), "{html}");
+    assert!(html.contains("dir=\"rtl\""), "{html}");
+    assert!(html.contains("https://example.test/docs"), "{html}");
+}
+
+#[test]
+fn undo_redo_groups_typing_and_restores_formatting_and_pictures() {
+    let mut doc = RichDocument::new();
+    // Single-character typing within one word coalesces into one undo step.
+    for ch in ["H", "e", "l", "l", "o"] {
+        doc.insert_text(ch);
+    }
+    doc.insert_text(" ");
+    for ch in ["W", "o", "r", "l", "d"] {
+        doc.insert_text(ch);
+    }
+    assert_eq!(doc.to_plain_text(), "Hello World");
+
+    // Formatting and picture insertion each get their own undo step.
+    doc.set_selection(DocSelection {
+        anchor: DocPos::new(0, 0),
+        focus: DocPos::new(0, 5),
+    });
+    doc.toggle_bold();
+    doc.move_doc_end(false);
+    doc.insert_picture("pic-1", "Chart", Some(320), Some(200));
+    assert_eq!(doc.pictures(), vec!["pic-1"]);
+
+    // Undo picture -> undo bold -> undo "World" -> undo " " -> undo "Hello".
+    assert!(doc.undo());
+    assert!(doc.pictures().is_empty());
+    assert!(doc.to_html().unwrap().contains("<b>Hello</b>"));
+
+    assert!(doc.undo());
+    assert!(!doc.to_html().unwrap().contains("<b>"));
+
+    assert!(doc.undo());
+    assert_eq!(doc.to_plain_text(), "Hello ");
+
+    assert!(doc.undo());
+    assert_eq!(doc.to_plain_text(), "Hello");
+
+    assert!(doc.undo());
+    assert_eq!(doc.to_plain_text(), "");
+    assert!(!doc.undo());
+
+    // Redo restores all the way back including the inline picture.
+    while doc.redo() {}
+    assert_eq!(doc.pictures(), vec!["pic-1"]);
+    assert!(doc.to_html().unwrap().contains("<b>Hello</b>"));
+    assert!(doc.to_html().unwrap().contains("cid:pic-1@bareed"));
+    assert!(doc.to_html().unwrap().contains("alt=\"Chart\""));
+    assert!(doc.set_picture_alt("pic-1", "Updated chart"));
+    assert!(doc.to_html().unwrap().contains("alt=\"Updated chart\""));
+    assert!(!doc.set_picture_alt("missing", "Nope"));
+}
+
+#[test]
+fn clipboard_copy_cut_paste_rich_plain_and_sanitizes_untrusted_html() {
+    let mut src = RichDocument::new();
+    src.insert_text("Alpha");
+    src.select_all();
+    src.toggle_bold();
+    src.set_color(Some(0x112233));
+    src.move_doc_end(false);
+    src.insert_newline();
+    src.insert_text("Beta");
+    src.select_all();
+
+    let copied: ClipboardPayload = src.copy();
+    assert!(copied.html.contains("<b>Alpha</b>"));
+    assert!(copied.html.contains("color:#112233"));
+
+    let mut dst = RichDocument::new();
+    dst.insert_text("Start ");
+    dst.paste_rich(&copied);
+    assert_eq!(dst.blocks.len(), 2);
+    assert!(dst.to_html().unwrap().contains("<b>Alpha</b>"));
+    assert_eq!(dst.blocks[1].text, "Beta");
+
+    // Plain-text paste strips formatting.
+    let mut plain_dst = RichDocument::new();
+    plain_dst.paste_plain(&copied.plain);
+    assert!(!plain_dst.to_html().unwrap().contains("<b>"));
+
+    // Untrusted external HTML paste strips <script>, event handlers, remote img, unsafe CSS.
+    let hostile = r#"<p><b>Safe</b><script>alert(1)</script><img src="https://tracker.test/p.gif" onerror="evil()"><span style="color:#ff0000;background-image:url(https://spy.test/x);position:fixed">Red</span></p>"#;
+    let parsed = parse_sanitized_html(hostile);
+    let mut clean_doc = RichDocument::new();
+    clean_doc.paste_html(hostile);
+    let out_html = clean_doc.to_html().unwrap();
+    assert!(!parsed.is_empty());
+    assert!(out_html.contains("<b>Safe</b>"), "{out_html}");
+    assert!(out_html.contains("color:#ff0000"), "{out_html}");
+    assert!(!out_html.contains("script"), "{out_html}");
+    assert!(!out_html.contains("tracker.test"), "{out_html}");
+    assert!(!out_html.contains("spy.test"), "{out_html}");
+    assert!(!out_html.contains("onerror"), "{out_html}");
+    assert!(!out_html.contains("position"), "{out_html}");
+}
+
+#[test]
+fn arabic_harakat_backspace_vs_grapheme_navigation_and_zwj_split() {
+    let mut doc = RichDocument::new();
+    // "مَرْحَبًا" has base letters + combining harakat (fatha, sukun, tanwin).
+    doc.insert_text("مَرْحَبًا");
+    assert!(doc.blocks[0].resolved_rtl(false));
+
+    // Logical grapheme step moves over base+diacritic as one cluster.
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    doc.move_logical(true, false);
+    assert_eq!(
+        doc.selection.focus.offset,
+        "مَ".len(),
+        "forward grapheme skips over base letter + fatha together"
+    );
+
+    // Backspace after "مَ" removes only the fatha diacritic first, preserving "م".
+    doc.backspace();
+    assert!(doc.blocks[0].text.starts_with("مرْ"), "got: {}", doc.blocks[0].text);
+
+    // Styling a mid-word Arabic slice preserves joining via ZWJ in paint runs without mutating model text.
+    let mut join_doc = RichDocument::from_plain_text("مرحبا");
+    let start = "م".len();
+    let end = "مرح".len();
+    join_doc.set_selection(DocSelection {
+        anchor: DocPos::new(0, start),
+        focus: DocPos::new(0, end),
+    });
+    join_doc.toggle_bold();
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&join_doc, 400.0, &HashMap::new());
+    let paint = layout.paint(&join_doc, &[]);
+    assert!(paint.runs.len() >= 2, "expected split styled runs");
+    assert!(
+        paint.runs.iter().any(|r| r.text.contains('\u{200D}')),
+        "expected ZWJ joining preservation in split Arabic runs: {:?}",
+        paint.runs
+    );
+    assert!(
+        !join_doc.to_plain_text().contains('\u{200D}'),
+        "ZWJ is paint-only and never leaks into the document model"
+    );
+}
+
+#[test]
+fn arabic_and_mixed_bidi_visual_caret_movement_and_hit_testing() {
+    // 1. Pure Arabic RTL line: logical start (offset 0) is on the visual RIGHT;
+    //    moving visually LEFT advances toward the logical end!
+    let mut rtl_doc = RichDocument::from_plain_text("مرحبا بالعالم");
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&rtl_doc, 500.0, &HashMap::new());
+
+    rtl_doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    let start_caret = layout.caret_rect(rtl_doc.selection.focus);
+    layout.move_visual_left(&mut rtl_doc, false);
+    let after_left = rtl_doc.selection.focus;
+    let left_caret = layout.caret_rect(after_left);
+    assert!(
+        after_left.offset > 0,
+        "in RTL Arabic, visual Left arrow advances logical offset (got {after_left:?})"
+    );
+    assert!(
+        left_caret.x < start_caret.x,
+        "in RTL Arabic, visual Left arrow moves caret x leftward ({} -> {})",
+        start_caret.x,
+        left_caret.x
+    );
+
+    // Moving visually RIGHT returns to offset 0.
+    layout.move_visual_right(&mut rtl_doc, false);
+    assert_eq!(rtl_doc.selection.focus.offset, 0);
+
+    // 2. Mixed Arabic + English + digits bidi line: stepping visually left across the
+    //    entire line never stalls and visits both scripts smoothly.
+    let mut mixed = RichDocument::from_plain_text("مرحبا hello 123 عالم");
+    layout.rebuild(&mixed, 600.0, &HashMap::new());
+    mixed.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    let mut visited = vec![mixed.selection.focus.offset];
+    for _ in 0..40 {
+        let prev = mixed.selection.focus;
+        layout.move_visual_left(&mut mixed, false);
+        if mixed.selection.focus == prev {
+            break;
+        }
+        visited.push(mixed.selection.focus.offset);
+    }
+    assert!(
+        visited.len() >= 10,
+        "visual caret should traverse every cluster in mixed bidi line: {visited:?}"
+    );
+    // Selection geometry on a mixed range produces non-empty visual rectangles.
+    mixed.set_selection(DocSelection {
+        anchor: DocPos::new(0, 0),
+        focus: DocPos::new(0, mixed.blocks[0].text.len()),
+    });
+    let paint = layout.paint(&mixed, &[]);
+    assert!(!paint.selection_rects.is_empty());
+
+    // 3. Hit-testing a point near the left vs right edge of an RTL Arabic line resolves cleanly.
+    let right_hit = layout.hit_test(580.0, 16.0);
+    let left_hit = layout.hit_test(20.0, 16.0);
+    assert_eq!(right_hit.block, 0);
+    assert_eq!(left_hit.block, 0);
+    assert!(
+        left_hit.offset >= right_hit.offset,
+        "in RTL line, clicking further left hits a later logical offset ({right_hit:?} vs {left_hit:?})"
+    );
+}
+
+#[test]
+fn vertical_caret_navigation_across_wrapped_lines_and_blocks() {
+    let mut doc = RichDocument::from_plain_text("First line with enough words to wrap across multiple visual lines easily\nSecond paragraph");
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&doc, 220.0, &HashMap::new());
+    assert!(layout.content_height() > 40.0);
+
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    let y0 = layout.caret_rect(doc.selection.focus).y;
+    layout.move_vertical(&mut doc, true, false);
+    let y1 = layout.caret_rect(doc.selection.focus).y;
+    assert!(y1 > y0, "Down arrow moves to lower visual line ({y0} -> {y1})");
+
+    // Keep moving down until we reach block 1.
+    for _ in 0..10 {
+        if doc.selection.focus.block == 1 {
+            break;
+        }
+        layout.move_vertical(&mut doc, true, false);
+    }
+    assert_eq!(doc.selection.focus.block, 1);
+
+    // Move back up returns to block 0.
+    layout.move_vertical(&mut doc, false, false);
+    assert_eq!(doc.selection.focus.block, 0);
+}
+
+#[test]
+fn ime_preedit_commit_and_cancel_keep_undo_clean() {
+    let mut doc = RichDocument::from_plain_text("Hello ");
+    doc.move_doc_end(false);
+    doc.toggle_bold();
+
+    // Start preedit -> updates inline text transiently without adding undo entries.
+    let undo_before = doc.can_undo();
+    doc.ime_preedit("ni", Some((0, 2)));
+    assert!(doc.is_composing());
+    assert_eq!(doc.to_plain_text(), "Hello ni");
+    assert_eq!(doc.can_undo(), undo_before);
+
+    // Update preedit text.
+    doc.ime_preedit("nihao", Some((2, 5)));
+    assert_eq!(doc.to_plain_text(), "Hello nihao");
+    let comp = doc.ime_composition().unwrap();
+    assert_eq!(comp.0, 0);
+    assert_eq!(comp.1, 6..11);
+
+    // Cancel restores exact pre-composition state.
+    doc.ime_cancel();
+    assert!(!doc.is_composing());
+    assert_eq!(doc.to_plain_text(), "Hello ");
+
+    // New composition committed becomes a single undoable edit.
+    doc.ime_preedit("mar", Some((0, 3)));
+    doc.ime_commit("مرحبا");
+    assert!(!doc.is_composing());
+    assert_eq!(doc.to_plain_text(), "Hello مرحبا");
+    assert!(doc.undo());
+    assert_eq!(doc.to_plain_text(), "Hello ");
+}
+
+#[test]
+fn accessibility_snapshot_roundtrips_selection_and_picture_alt_text() {
+    let mut doc = RichDocument::from_plain_text("Hi ");
+    doc.move_doc_end(false);
+    doc.insert_picture("img-1", "Sunset photo", Some(200), Some(100));
+    doc.insert_text(" there");
+    doc.insert_newline();
+    doc.insert_text("Line two");
+    doc.toggle_list(BlockKind::BulletItem);
+
+    let snap = doc.accessible_snapshot();
+    assert_eq!(snap.value, "Hi [Sunset photo] there\nLine two");
+    assert_eq!(snap.word_count, 6);
+    assert!(snap.active_format_summary.contains("Bulleted list"));
+
+    // Screen reader sets selection across "there" using global UTF-8 byte offsets.
+    let start = snap.value.find("there").unwrap();
+    let end = start + "there".len();
+    doc.accessible_set_selection(start, end);
+    let copied = doc.copy();
+    assert_eq!(copied.plain, "there");
+}
+
+#[test]
+fn draft_roundtrip_legacy_upgrade_quotes_pictures_and_signatures_survive() {
+    // 1. Legacy draft upgrade: preserves bold, list, link, picture, and signature.
+    let legacy_draft = json!({
+        "id": "d-1",
+        "editorText": "Hello [Picture]\nOne\nTwo\n\n-- \nPat",
+        "formats": [
+            {"start": 0, "end": 5, "style": "Bold", "value": ""},
+            {"start": 6, "end": 15, "style": "Picture", "value": "pic42"},
+            {"start": 16, "end": 23, "style": "Bullets", "value": ""}
+        ],
+        "quoted": true,
+        "quoteHtml": "<b>Original</b><script>bad()</script>",
+        "quoteText": "Original",
+        "attachments": [{"fileId": "pic42"}]
+    });
+    let mut doc = RichDocument::open_from_draft(
+        legacy_draft["editorText"].as_str().unwrap(),
+        &legacy_draft,
+    );
+    assert_eq!(doc.pictures(), vec!["pic42"]);
+    assert_eq!(doc.blocks[1].kind, BlockKind::BulletItem);
+    assert_eq!(doc.blocks[2].kind, BlockKind::BulletItem);
+    assert!(doc.to_plain_text().contains("-- \nPat"));
+
+    // Edit and save back into draft JSON; reopen via richDoc and verify full fidelity.
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
+    doc.insert_text(" friend");
+    let mut saved = legacy_draft.clone();
+    doc.save_to_draft(&mut saved);
+    assert!(saved["richDoc"].is_object());
+    assert_eq!(saved["quoteText"], "Original");
+
+    let reopened = RichDocument::open_from_draft(saved["editorText"].as_str().unwrap(), &saved);
+    assert_eq!(reopened.pictures(), vec!["pic42"]);
+    let html = reopened.to_html().unwrap();
+    assert!(html.contains("<b>Hello friend</b>"), "{html}");
+    assert!(html.contains("cid:pic42@bareed"), "{html}");
+    assert!(html.contains("<ul>"), "{html}");
+    assert!(html.contains("-- "), "{html}");
+    assert!(html.contains("Pat"), "{html}");
+
+    // Plain-text mode strips formatting cleanly and omits text/html in MIME output.
+    let mut plain = reopened.clone();
+    plain.set_plain_text_mode(true);
+    let plain_html = plain.to_html().unwrap();
+    assert!(!plain_html.contains("<b>"));
+    assert!(!plain_html.contains("<ul>"));
+    let mut plain_draft = json!({"to": "friend@example.test", "subject": "Plain", "attachments": []});
+    let mut simple_plain = RichDocument::from_plain_text("Just text");
+    simple_plain.set_plain_text_mode(true);
+    simple_plain.save_to_draft(&mut plain_draft);
+    crate::compose::finish(&mut plain_draft).unwrap();
+    assert_eq!(plain_draft["plainTextOnly"], true);
+    let raw_mime = String::from_utf8(
+        crate::provider::mime::build("me@example.test", &plain_draft).unwrap(),
+    )
+    .unwrap();
+    assert!(raw_mime.contains("Just text"));
+    assert!(!raw_mime.contains("text/html"), "plain-text mode must not attach an HTML part: {raw_mime}");
+}
+
+#[test]
+fn typed_html_tags_are_never_interpreted_and_spell_marks_paint_rects() {
+    let mut doc = RichDocument::from_plain_text("Check <script>alert(1)</script> wrngword");
+    let html = doc.to_html().unwrap();
+    assert!(html.contains("&lt;script&gt;"), "{html}");
+    assert!(!html.contains("<script>"), "{html}");
+
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&doc, 500.0, &HashMap::new());
+    let start = doc.blocks[0].text.find("wrngword").unwrap();
+    let end = start + "wrngword".len();
+    let paint = layout.paint(
+        &doc,
+        &[BlockMisspelling {
+            block: 0,
+            start,
+            end,
+            word: "wrngword".into(),
+        }],
+    );
+    assert!(
+        paint.decor.iter().any(|d| d.kind == DecorKind::SpellWave),
+        "misspelled word should emit a SpellWave decoration"
+    );
+    assert_eq!(paint.spell_rects.len(), 1);
+    assert_eq!(paint.spell_rects[0].word, "wrngword");
+
+    // Replacing a misspelled word preserves surrounding text cleanly.
+    assert!(doc.replace_range_in_block(0, start, end, "wrongword"));
+    assert!(doc.blocks[0].text.ends_with("wrongword"));
+}
+
+#[test]
+fn empty_draft_without_rich_doc_or_editor_text_stays_legacy_unmodified_until_edited() {
+    let legacy = json!({"id": "old-1", "body": "Old body", "html": "<b>Old body</b>"});
+    let mut doc = RichDocument::open_from_draft("Old body", &legacy);
+    assert!(doc.legacy_unmodified);
+    let mut out = legacy.clone();
+    doc.save_to_draft(&mut out);
+    assert!(out.get("richDoc").is_none());
+    doc.insert_text("!");
+    assert!(!doc.legacy_unmodified);
+    doc.save_to_draft(&mut out);
+    assert!(out["richDoc"].is_object());
+}

@@ -8,6 +8,7 @@ mod bimi;
 mod calendar;
 mod categories;
 mod compose;
+mod compose_pane;
 mod focused;
 mod hijri;
 mod holders;
@@ -28,12 +29,14 @@ mod provider;
 mod reader;
 mod reminders;
 mod rich;
+mod rich_editor;
 mod rules;
 mod server_rules;
 mod search;
 mod security;
 mod shortcuts;
 mod signature;
+mod spellcheck;
 #[cfg(windows)]
 mod snap;
 mod store;
@@ -154,6 +157,7 @@ fn is_dark(mode: &str) -> bool {
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
     ui.set_dark(is_dark(mode));
+    compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
     #[cfg(windows)]
     window_theme::apply(ui.window(), ui.get_dark());
     #[cfg(unix)]
@@ -621,6 +625,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             EXIT_CONFIRMED.with(|c| c.set(true));
             w.close_form(ui);
             viewer_pane::close_all();
+            compose_pane::close_all();
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
         }
@@ -1128,6 +1133,7 @@ fn workers(
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
+                            compose_pane::close_account(&account);
                         }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
@@ -3073,6 +3079,43 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     viewer_pane::install(&ui, send.clone());
+    compose_pane::install(&ui, {
+        let weak = ui.as_weak();
+        Rc::new(move |session_id, account, req, files, autosave| {
+            let Some(store) = DB.with(|db| db.borrow().clone()) else {
+                compose_pane::on_job_done(
+                    session_id,
+                    req["op"].as_str().unwrap_or("draft"),
+                    autosave,
+                    Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
+                );
+                return;
+            };
+            let op = req["op"].as_str().unwrap_or("draft").to_owned();
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let _held = files;
+                let result = jobs::execute(&store, &account, req).map_err(|e| e.to_string());
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if let Ok(v) = &result {
+                        if let (Some(id), Some(rev)) = (
+                            v["id"].as_str().or_else(|| v["draftId"].as_str()),
+                            v["revision"].as_u64(),
+                        ) {
+                            with_state(|w| w.draft_written(id, rev));
+                        }
+                        if op == "send" || !autosave {
+                            with_state(|w| {
+                                let _ = w.refresh(&ui);
+                            });
+                        }
+                    }
+                    compose_pane::on_job_done(session_id, &op, autosave, result);
+                });
+            });
+        })
+    });
+    ui.on_compose_show_inline(|| compose_pane::show_inline_drafts());
     ui.on_attachment({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -4005,6 +4048,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
+                if !confirmed && compose_pane::has_unsaved_drafts() {
+                    compose_pane::show_inline_drafts();
+                    ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
+                    ui.window().set_minimized(false);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
                 if !confirmed {
                     let waiting = across(store::Store::unsent_count);
@@ -4020,8 +4069,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 }
             }
-            // File windows belong to this one: they do not outlive it.
+            // File and compose windows belong to this one: they do not outlive it.
             viewer_pane::close_all();
+            compose_pane::close_all();
             slint::CloseRequestResponse::HideWindow
         }
     });
@@ -4061,6 +4111,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     let ran = slint::run_event_loop();
     viewer_pane::close_all();
+    compose_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.

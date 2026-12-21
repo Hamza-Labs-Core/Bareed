@@ -609,7 +609,11 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         b = b.references(unique);
     }
     use mail_builder::mime::MimePart;
-    let html = outgoing(&field("html"));
+    let html = if draft["plainTextOnly"] == true {
+        String::new()
+    } else {
+        outgoing(&field("html"))
+    };
     use mail_builder::headers::content_type::ContentType;
     let ids=crate::pictures::references(&html);
     let mut related = vec![];

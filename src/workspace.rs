@@ -8015,6 +8015,36 @@ impl Workspace {
                 if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                     return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                 }
+                if crate::compose_pane::is_installed() {
+                    let body = signed_body("Forward", "", self.current());
+                    let mut draft_base = json!({"attachedMessage": id});
+                    draft_base["quoted"] = json!(false);
+                    crate::compose_pane::open_draft(crate::compose_pane::DraftInit {
+                        account: self.current().id.clone(),
+                        account_label: crate::bidi::safe_address(&self.current().email),
+                        provider: self.current().provider.clone(),
+                        draft_id: None,
+                        draft_base,
+                        to: String::new(),
+                        cc: String::new(),
+                        bcc: String::new(),
+                        subject: format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                        body,
+                        has_quote: false,
+                        quote_summary: String::new(),
+                        files: vec![crate::compose_pane::SessionFile {
+                            id: "original-eml".into(),
+                            name: "Original message.eml".into(),
+                            size: 0,
+                            quoted_picture: false,
+                            picked: None,
+                            preview: None,
+                        }],
+                        default_rtl: crate::i18n::is_rtl(),
+                    });
+                    ui.set_status(crate::i18n::tr("The attached .eml is rebuilt from the saved message when you send or save.").into());
+                    return Ok(None);
+                }
                 self.command("Compose", ui)?;
                 self.fields[3].value = format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))).into();
                 ui.set_fields(model(self.fields.clone()));
@@ -8116,6 +8146,71 @@ impl Workspace {
                     ComposePrefilledInit::None
                 };
                 let body = signed_body(action, &body, self.current());
+                if crate::compose_pane::is_installed() {
+                    let cc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"));
+                    let bcc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"));
+                    let has_quote = self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true;
+                    let quote_summary = if has_quote {
+                        let q = val(&v, "/subject");
+                        if !q.is_empty() {
+                            crate::i18n::tr1("Quoted: {}", &crate::bidi::strip_bidi_controls(&q))
+                        } else {
+                            crate::i18n::tr("Quoted original message included").to_owned()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
+                    let files = if matches!(action, "Forward" | "Edit") {
+                        v["attachmentList"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|a| crate::compose_pane::SessionFile {
+                                id: val(a, "/id"),
+                                name: val(a, "/name"),
+                                size: a["size"].as_u64().unwrap_or(0),
+                                quoted_picture: a["inline"] == true
+                                    && !doc_pics.contains(&val(a, "/id"))
+                                    && (action == "Forward" || self.draft_base["quoted"] == true),
+                                picked: None,
+                                preview: None,
+                            })
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    crate::compose_pane::open_draft(crate::compose_pane::DraftInit {
+                        account: self.current().id.clone(),
+                        account_label: crate::bidi::safe_address(&self.current().email),
+                        provider: self.current().provider.clone(),
+                        draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
+                        draft_base: self.draft_base.clone(),
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body,
+                        has_quote,
+                        quote_summary,
+                        files,
+                        default_rtl: crate::i18n::is_rtl(),
+                    });
+                    if action == "Forward" {
+                        let skipped: Vec<String> = v["attachmentsSkipped"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|n| n.as_str().map(str::to_owned))
+                            .collect();
+                        if !skipped.is_empty() {
+                            ui.set_status(
+                                crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
+                            );
+                        }
+                    }
+                    return Ok(None);
+                }
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);
                 self.dialog_with_prefilled(
                     ui,

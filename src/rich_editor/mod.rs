@@ -1,0 +1,2044 @@
+//! Rich text editor engine for Bareed compose.
+//!
+//! Slint has no built-in rich text editor, so this module provides a complete
+//! headless document model, Parley-backed bidi/Arabic layout & caret engine,
+//! undo/redo history, rich clipboard import/export, IME composition state,
+//! accessibility snapshots, and sanitized outgoing HTML serialization.
+//!
+//! Everything here is tested directly without a window.
+
+pub mod clipboard;
+pub mod html;
+pub mod layout;
+
+#[cfg(test)]
+mod tests;
+
+use crate::bidi::{first_strong_dir, TextDir};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Default body font size in CSS pixels.
+pub const DEFAULT_FONT_SIZE: u16 = 14;
+/// Allowed stepped font sizes for increase/decrease shortcuts (`Ctrl+]` / `Ctrl+[`).
+pub const FONT_SIZE_STEPS: &[u16] = &[10, 12, 14, 16, 18, 20, 24, 28, 36];
+/// Maximum indentation depth.
+pub const MAX_INDENT: u8 = 6;
+/// Maximum number of undo history entries retained per draft.
+const MAX_UNDO: usize = 200;
+/// Maximum number of blocks permitted in one document.
+pub const MAX_BLOCKS: usize = 10_000;
+/// Maximum total UTF-8 bytes permitted in one document.
+pub const MAX_DOC_BYTES: usize = 2 << 20;
+/// Object Replacement Character used to anchor an inline picture inside a block's text.
+pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockKind {
+    #[default]
+    Paragraph,
+    Heading(u8),
+    BulletItem,
+    NumberedItem,
+    Quote,
+    CodeBlock,
+    HorizontalRule,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TextAlign {
+    #[default]
+    Start,
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockDir {
+    #[default]
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PictureSpan {
+    pub id: String,
+    #[serde(default)]
+    pub alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineStyle {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strikethrough: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<PictureSpan>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl InlineStyle {
+    pub fn is_empty(&self) -> bool {
+        !self.bold
+            && !self.italic
+            && !self.underline
+            && !self.strikethrough
+            && !self.code
+            && self.font_family.is_none()
+            && self.font_size.is_none()
+            && self.color.is_none()
+            && self.highlight.is_none()
+            && self.link.is_none()
+            && self.picture.is_none()
+    }
+
+    /// Style without any picture attachment (suitable for newly typed text).
+    pub fn for_typing(&self) -> Self {
+        let mut s = self.clone();
+        s.picture = None;
+        s
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: InlineStyle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Block {
+    #[serde(default)]
+    pub kind: BlockKind,
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default)]
+    pub dir: BlockDir,
+    #[serde(default)]
+    pub indent: u8,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
+}
+
+impl Block {
+    pub fn paragraph(text: impl Into<String>) -> Self {
+        Self {
+            kind: BlockKind::Paragraph,
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn resolved_rtl(&self, fallback_rtl: bool) -> bool {
+        match self.dir {
+            BlockDir::Ltr => false,
+            BlockDir::Rtl => true,
+            BlockDir::Auto => match first_strong_dir(&self.text) {
+                TextDir::Rtl => true,
+                TextDir::Ltr => false,
+                TextDir::Neutral => fallback_rtl,
+            },
+        }
+    }
+
+    /// Returns the inline style at byte offset `offset`. When `inside` is true
+    /// (for the start of a non-collapsed selection), probes the character starting
+    /// at `offset`; otherwise probes the preceding character at a collapsed caret.
+    pub fn style_at(&self, offset: usize) -> InlineStyle {
+        self.style_at_probe(offset, false)
+    }
+
+    pub fn style_at_probe(&self, offset: usize, inside: bool) -> InlineStyle {
+        if self.text.is_empty() {
+            return InlineStyle::default();
+        }
+        let probe = if inside {
+            offset.min(prev_char_boundary(&self.text, self.text.len()))
+        } else if offset > 0 {
+            prev_char_boundary(&self.text, offset.min(self.text.len()))
+        } else {
+            0
+        };
+        for span in &self.spans {
+            if span.start <= probe && probe < span.end {
+                return span.style.for_typing();
+            }
+        }
+        InlineStyle::default()
+    }
+
+    /// Normalizes spans: clamps to valid char boundaries, removes empty/default spans,
+    /// ensures non-overlapping sorted ranges, and merges adjacent spans with equal style.
+    pub fn normalize_spans(&mut self) {
+        let len = self.text.len();
+        let mut cuts = Vec::with_capacity(self.spans.len() * 2 + 2);
+        cuts.push(0);
+        cuts.push(len);
+        let valid: Vec<TextSpan> = self
+            .spans
+            .drain(..)
+            .filter_map(|mut s| {
+                if s.start >= len || s.start >= s.end {
+                    return None;
+                }
+                s.end = s.end.min(len);
+                if !self.text.is_char_boundary(s.start) || !self.text.is_char_boundary(s.end) {
+                    return None;
+                }
+                if s.style.is_empty() {
+                    return None;
+                }
+                if s.style.picture.is_some() {
+                    // Picture spans must match an Object Replacement Character.
+                    if self.text.get(s.start..s.end) != Some("\u{FFFC}") {
+                        return None;
+                    }
+                }
+                cuts.push(s.start);
+                cuts.push(s.end);
+                Some(s)
+            })
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out: Vec<TextSpan> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start >= end {
+                continue;
+            }
+            // Later span wins for conflicting properties; combine non-empty spans covering this slice.
+            let mut merged: Option<InlineStyle> = None;
+            for s in &valid {
+                if s.start <= start && s.end >= end {
+                    merged = Some(s.style.clone());
+                }
+            }
+            let Some(style) = merged else { continue };
+            if style.is_empty() {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                if last.end == start && last.style == style && style.picture.is_none() {
+                    last.end = end;
+                    continue;
+                }
+            }
+            out.push(TextSpan { start, end, style });
+        }
+        self.spans = out;
+    }
+
+    /// Applies `f` to every sub-slice of `range` within this block.
+    pub fn map_style(&mut self, range: std::ops::Range<usize>, mut f: impl FnMut(&mut InlineStyle)) {
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len());
+        if start >= end || !self.text.is_char_boundary(start) || !self.text.is_char_boundary(end) {
+            return;
+        }
+        let mut cuts = vec![0, self.text.len(), start, end];
+        for s in &self.spans {
+            cuts.push(s.start);
+            cuts.push(s.end);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let old = std::mem::take(&mut self.spans);
+        let mut next = Vec::new();
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a >= b {
+                continue;
+            }
+            let mut style = old
+                .iter()
+                .find(|s| s.start <= a && s.end >= b)
+                .map(|s| s.style.clone())
+                .unwrap_or_default();
+            if a >= start && b <= end && style.picture.is_none() {
+                f(&mut style);
+            }
+            if !style.is_empty() {
+                next.push(TextSpan {
+                    start: a,
+                    end: b,
+                    style,
+                });
+            }
+        }
+        self.spans = next;
+        self.normalize_spans();
+    }
+
+    /// Inserts `text` with `style` at byte offset `at`.
+    pub fn insert_styled(&mut self, at: usize, text: &str, style: InlineStyle) {
+        if text.is_empty() {
+            return;
+        }
+        let at = clamp_char_boundary(&self.text, at);
+        let delta = text.len();
+        self.text.insert_str(at, text);
+        let mut next = Vec::with_capacity(self.spans.len() + 2);
+        for s in self.spans.drain(..) {
+            if s.end <= at {
+                next.push(s);
+            } else if s.start >= at {
+                next.push(TextSpan {
+                    start: s.start + delta,
+                    end: s.end + delta,
+                    style: s.style,
+                });
+            } else {
+                // Split span around the insertion point.
+                next.push(TextSpan {
+                    start: s.start,
+                    end: at,
+                    style: s.style.clone(),
+                });
+                next.push(TextSpan {
+                    start: at + delta,
+                    end: s.end + delta,
+                    style: s.style,
+                });
+            }
+        }
+        if !style.is_empty() {
+            next.push(TextSpan {
+                start: at,
+                end: at + delta,
+                style,
+            });
+        }
+        self.spans = next;
+        self.normalize_spans();
+    }
+
+    /// Deletes byte range `start..end` and adjusts span offsets.
+    pub fn delete_range(&mut self, start: usize, end: usize) {
+        let start = clamp_char_boundary(&self.text, start);
+        let end = clamp_char_boundary(&self.text, end);
+        if start >= end {
+            return;
+        }
+        let removed = end - start;
+        self.text.replace_range(start..end, "");
+        let mut next = Vec::with_capacity(self.spans.len());
+        for s in self.spans.drain(..) {
+            if s.end <= start {
+                next.push(s);
+            } else if s.start >= end {
+                next.push(TextSpan {
+                    start: s.start - removed,
+                    end: s.end - removed,
+                    style: s.style,
+                });
+            } else {
+                let ns = s.start.min(start);
+                let ne = if s.end > end {
+                    start + (s.end - end)
+                } else {
+                    start
+                };
+                if ns < ne && s.style.picture.is_none() {
+                    next.push(TextSpan {
+                        start: ns,
+                        end: ne,
+                        style: s.style,
+                    });
+                }
+            }
+        }
+        self.spans = next;
+        self.normalize_spans();
+    }
+
+    /// Extracts a sliced clone of `start..end` as a new `Block` keeping metadata and spans.
+    pub fn slice(&self, start: usize, end: usize) -> Block {
+        let start = clamp_char_boundary(&self.text, start);
+        let end = clamp_char_boundary(&self.text, end);
+        let text = if start < end {
+            self.text[start..end].to_owned()
+        } else {
+            String::new()
+        };
+        let mut spans = Vec::new();
+        for s in &self.spans {
+            let a = s.start.max(start);
+            let b = s.end.min(end);
+            if a < b {
+                spans.push(TextSpan {
+                    start: a - start,
+                    end: b - start,
+                    style: s.style.clone(),
+                });
+            }
+        }
+        let mut out = Block {
+            kind: self.kind,
+            align: self.align,
+            dir: self.dir,
+            indent: self.indent,
+            text,
+            spans,
+        };
+        out.normalize_spans();
+        out
+    }
+
+    /// Appends another block's text and spans onto this block.
+    pub fn append_block(&mut self, other: &Block) {
+        let base = self.text.len();
+        self.text.push_str(&other.text);
+        for s in &other.spans {
+            self.spans.push(TextSpan {
+                start: s.start + base,
+                end: s.end + base,
+                style: s.style.clone(),
+            });
+        }
+        self.normalize_spans();
+    }
+}
+
+/// Logical position inside a `RichDocument`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DocPos {
+    pub block: usize,
+    pub offset: usize,
+}
+
+impl DocPos {
+    pub const fn new(block: usize, offset: usize) -> Self {
+        Self { block, offset }
+    }
+}
+
+/// Document selection with `anchor` (fixed end) and `focus` (caret end).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocSelection {
+    pub anchor: DocPos,
+    pub focus: DocPos,
+}
+
+impl DocSelection {
+    pub const fn collapsed(pos: DocPos) -> Self {
+        Self {
+            anchor: pos,
+            focus: pos,
+        }
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.anchor == self.focus
+    }
+
+    pub fn ordered(&self) -> (DocPos, DocPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
+/// Active formatting state at the caret/selection for toolbar reflection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveFormat {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub font_family: String,
+    pub font_size: u16,
+    pub color: Option<u32>,
+    pub highlight: Option<u32>,
+    pub link: String,
+    pub kind: BlockKind,
+    pub align: TextAlign,
+    pub dir: BlockDir,
+    pub indent: u8,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub plain_text_mode: bool,
+}
+
+/// Accessibility state exported to screen readers and platform accessibility bridges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessibleSnapshot {
+    pub value: String,
+    pub anchor_byte: usize,
+    pub focus_byte: usize,
+    pub word_count: usize,
+    pub char_count: usize,
+    pub active_format_summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocumentState {
+    blocks: Vec<Block>,
+    selection: DocSelection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditGroup {
+    None,
+    TypingWord,
+    Deleting,
+}
+
+#[derive(Clone, Debug)]
+struct ImeState {
+    pre_state: DocumentState,
+    anchor: DocPos,
+    text: String,
+    cursor_range: Option<(usize, usize)>,
+}
+
+/// Full rich-text document with selection, undo/redo, IME composition, and formatting APIs.
+#[derive(Clone, Debug)]
+pub struct RichDocument {
+    pub blocks: Vec<Block>,
+    pub selection: DocSelection,
+    pub pending_style: Option<InlineStyle>,
+    pub plain_text_mode: bool,
+    pub default_rtl: bool,
+    undo_stack: Vec<DocumentState>,
+    redo_stack: Vec<DocumentState>,
+    last_group: EditGroup,
+    ime: Option<ImeState>,
+    revision: u64,
+    /// True when loaded from a legacy draft that has not yet been edited in the rich editor.
+    pub legacy_unmodified: bool,
+}
+
+impl Default for RichDocument {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RichDocument {
+    pub fn new() -> Self {
+        Self {
+            blocks: vec![Block::default()],
+            selection: DocSelection::default(),
+            pending_style: None,
+            plain_text_mode: false,
+            default_rtl: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_group: EditGroup::None,
+            ime: None,
+            revision: 0,
+            legacy_unmodified: false,
+        }
+    }
+
+    pub fn from_plain_text(text: &str) -> Self {
+        let mut doc = Self::new();
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        doc.blocks = normalized.split('\n').map(Block::paragraph).collect();
+        if doc.blocks.is_empty() {
+            doc.blocks.push(Block::default());
+        }
+        doc.selection = DocSelection::collapsed(DocPos::new(0, 0));
+        doc
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.ime.is_some()
+    }
+
+    /// Returns the active IME composition byte range `(block, start..end)` and inner cursor range, if any.
+    pub fn ime_composition(&self) -> Option<(usize, std::ops::Range<usize>, Option<(usize, usize)>)> {
+        let ime = self.ime.as_ref()?;
+        let start = ime.anchor.offset;
+        let end = start + ime.text.len();
+        Some((ime.anchor.block, start..end, ime.cursor_range))
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.blocks.iter().map(|b| b.text.len() + 1).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.len() == 1
+            && self.blocks[0].kind == BlockKind::Paragraph
+            && self.blocks[0].text.trim().is_empty()
+            && self.blocks[0].spans.is_empty()
+    }
+
+    fn snapshot(&self) -> DocumentState {
+        DocumentState {
+            blocks: self.blocks.clone(),
+            selection: self.selection,
+        }
+    }
+
+    fn push_undo(&mut self, group: EditGroup) {
+        let should_push = match (self.last_group, group) {
+            (EditGroup::TypingWord, EditGroup::TypingWord) if !self.undo_stack.is_empty() => false,
+            (EditGroup::Deleting, EditGroup::Deleting) if !self.undo_stack.is_empty() => false,
+            _ => true,
+        };
+        if should_push {
+            if self.undo_stack.len() >= MAX_UNDO {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.snapshot());
+        }
+        self.redo_stack.clear();
+        self.last_group = group;
+        self.legacy_unmodified = false;
+    }
+
+    pub fn break_undo_group(&mut self) {
+        self.last_group = EditGroup::None;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.ime.is_some() {
+            self.ime_cancel();
+            return true;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.blocks = prev.blocks;
+        self.selection = prev.selection;
+        self.pending_style = None;
+        self.last_group = EditGroup::None;
+        self.revision = self.revision.wrapping_add(1);
+        self.clamp_selection();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.snapshot());
+        self.blocks = next.blocks;
+        self.selection = next.selection;
+        self.pending_style = None;
+        self.last_group = EditGroup::None;
+        self.revision = self.revision.wrapping_add(1);
+        self.clamp_selection();
+        true
+    }
+
+    pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
+        if self.blocks.is_empty() {
+            return DocPos::new(0, 0);
+        }
+        let block = pos.block.min(self.blocks.len() - 1);
+        let text = &self.blocks[block].text;
+        let offset = clamp_char_boundary(text, pos.offset);
+        DocPos::new(block, offset)
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.blocks.is_empty() {
+            self.blocks.push(Block::default());
+        }
+        self.selection.anchor = self.clamp_pos(self.selection.anchor);
+        self.selection.focus = self.clamp_pos(self.selection.focus);
+    }
+
+    pub fn set_selection(&mut self, selection: DocSelection) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        let anchor = self.clamp_pos(selection.anchor);
+        let focus = self.clamp_pos(selection.focus);
+        if self.selection.anchor != anchor || self.selection.focus != focus {
+            self.selection = DocSelection { anchor, focus };
+            self.pending_style = None;
+            self.last_group = EditGroup::None;
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        let last = self.blocks.len().saturating_sub(1);
+        let end = self.blocks.get(last).map_or(0, |b| b.text.len());
+        self.set_selection(DocSelection {
+            anchor: DocPos::new(0, 0),
+            focus: DocPos::new(last, end),
+        });
+    }
+
+    /// Logical caret movement (previous/next grapheme cluster) — independent of visual layout.
+    pub fn move_logical(&mut self, forward: bool, extend: bool) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if !extend && !self.selection.is_collapsed() {
+            let (start, end) = self.selection.ordered();
+            let target = if forward { end } else { start };
+            self.set_selection(DocSelection::collapsed(target));
+            return;
+        }
+        let pos = self.selection.focus;
+        let next = if forward {
+            self.next_grapheme_pos(pos)
+        } else {
+            self.prev_grapheme_pos(pos)
+        };
+        let anchor = if extend { self.selection.anchor } else { next };
+        self.set_selection(DocSelection { anchor, focus: next });
+    }
+
+    /// Logical word movement (`Ctrl+Left` / `Ctrl+Right` in LTR, flipped visually in RTL).
+    pub fn move_word_logical(&mut self, forward: bool, extend: bool) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        let pos = self.selection.focus;
+        let next = if forward {
+            self.next_word_pos(pos)
+        } else {
+            self.prev_word_pos(pos)
+        };
+        let anchor = if extend { self.selection.anchor } else { next };
+        self.set_selection(DocSelection { anchor, focus: next });
+    }
+
+    pub fn move_block_start(&mut self, extend: bool) {
+        let pos = DocPos::new(self.selection.focus.block, 0);
+        let anchor = if extend { self.selection.anchor } else { pos };
+        self.set_selection(DocSelection { anchor, focus: pos });
+    }
+
+    pub fn move_block_end(&mut self, extend: bool) {
+        let b = self.selection.focus.block.min(self.blocks.len() - 1);
+        let pos = DocPos::new(b, self.blocks[b].text.len());
+        let anchor = if extend { self.selection.anchor } else { pos };
+        self.set_selection(DocSelection { anchor, focus: pos });
+    }
+
+    pub fn move_doc_start(&mut self, extend: bool) {
+        let pos = DocPos::new(0, 0);
+        let anchor = if extend { self.selection.anchor } else { pos };
+        self.set_selection(DocSelection { anchor, focus: pos });
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        let last = self.blocks.len() - 1;
+        let pos = DocPos::new(last, self.blocks[last].text.len());
+        let anchor = if extend { self.selection.anchor } else { pos };
+        self.set_selection(DocSelection { anchor, focus: pos });
+    }
+
+    pub fn prev_grapheme_pos(&self, pos: DocPos) -> DocPos {
+        let pos = self.clamp_pos(pos);
+        if pos.offset > 0 {
+            let text = &self.blocks[pos.block].text[..pos.offset];
+            let prev = text
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(idx, _)| idx);
+            DocPos::new(pos.block, prev)
+        } else if pos.block > 0 {
+            let prev_b = pos.block - 1;
+            DocPos::new(prev_b, self.blocks[prev_b].text.len())
+        } else {
+            pos
+        }
+    }
+
+    pub fn next_grapheme_pos(&self, pos: DocPos) -> DocPos {
+        let pos = self.clamp_pos(pos);
+        let text = &self.blocks[pos.block].text;
+        if pos.offset < text.len() {
+            let step = text[pos.offset..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len);
+            DocPos::new(pos.block, pos.offset + step)
+        } else if pos.block + 1 < self.blocks.len() {
+            DocPos::new(pos.block + 1, 0)
+        } else {
+            pos
+        }
+    }
+
+    pub fn prev_word_pos(&self, pos: DocPos) -> DocPos {
+        let pos = self.clamp_pos(pos);
+        if pos.offset == 0 {
+            return if pos.block > 0 {
+                let prev_b = pos.block - 1;
+                DocPos::new(prev_b, self.blocks[prev_b].text.len())
+            } else {
+                pos
+            };
+        }
+        let text = &self.blocks[pos.block].text[..pos.offset];
+        let mut target = 0;
+        for (idx, seg) in text.split_word_bound_indices().rev() {
+            if seg.chars().all(char::is_whitespace) {
+                continue;
+            }
+            target = idx;
+            break;
+        }
+        DocPos::new(pos.block, target)
+    }
+
+    pub fn next_word_pos(&self, pos: DocPos) -> DocPos {
+        let pos = self.clamp_pos(pos);
+        let text = &self.blocks[pos.block].text;
+        if pos.offset >= text.len() {
+            return if pos.block + 1 < self.blocks.len() {
+                DocPos::new(pos.block + 1, 0)
+            } else {
+                pos
+            };
+        }
+        let tail = &text[pos.offset..];
+        let mut target = text.len();
+        let mut skipped_first = false;
+        for (idx, seg) in tail.split_word_bound_indices() {
+            let end = pos.offset + idx + seg.len();
+            let is_ws = seg.chars().all(char::is_whitespace);
+            if !skipped_first {
+                skipped_first = true;
+                target = end;
+                if !is_ws {
+                    break;
+                }
+            } else if !is_ws {
+                target = pos.offset + idx;
+                break;
+            } else {
+                target = end;
+            }
+        }
+        DocPos::new(pos.block, target)
+    }
+
+    /// Selects the word containing `pos`.
+    pub fn select_word_at(&mut self, pos: DocPos) {
+        let pos = self.clamp_pos(pos);
+        let text = &self.blocks[pos.block].text;
+        if text.is_empty() {
+            self.set_selection(DocSelection::collapsed(pos));
+            return;
+        }
+        let mut best = (pos.offset, pos.offset);
+        for (idx, seg) in text.split_word_bound_indices() {
+            let end = idx + seg.len();
+            if pos.offset >= idx && pos.offset < end {
+                best = (idx, end);
+                break;
+            }
+            if pos.offset == end {
+                best = (idx, end);
+            }
+        }
+        self.set_selection(DocSelection {
+            anchor: DocPos::new(pos.block, best.0),
+            focus: DocPos::new(pos.block, best.1),
+        });
+    }
+
+    /// Selects the entire paragraph containing `pos`.
+    pub fn select_block_at(&mut self, pos: DocPos) {
+        let pos = self.clamp_pos(pos);
+        let end = self.blocks[pos.block].text.len();
+        self.set_selection(DocSelection {
+            anchor: DocPos::new(pos.block, 0),
+            focus: DocPos::new(pos.block, end),
+        });
+    }
+
+    /// Deletes the active selection without pushing undo (internal helper).
+    fn delete_selection_raw(&mut self) -> DocPos {
+        let (start, end) = self.selection.ordered();
+        if start == end {
+            return start;
+        }
+        if start.block == end.block {
+            self.blocks[start.block].delete_range(start.offset, end.offset);
+        } else {
+            let tail = self.blocks[end.block].slice(end.offset, self.blocks[end.block].text.len());
+            let start_len = self.blocks[start.block].text.len();
+            self.blocks[start.block].delete_range(start.offset, start_len);
+            if self.blocks[start.block].kind == BlockKind::HorizontalRule {
+                self.blocks[start.block].kind = tail.kind;
+            }
+            self.blocks[start.block].append_block(&tail);
+            self.blocks.drain((start.block + 1)..=end.block);
+        }
+        self.selection = DocSelection::collapsed(start);
+        self.clamp_selection();
+        start
+    }
+
+    fn current_typing_style(&self) -> InlineStyle {
+        if self.plain_text_mode {
+            return InlineStyle::default();
+        }
+        if let Some(style) = &self.pending_style {
+            return style.for_typing();
+        }
+        let (start, end) = self.selection.ordered();
+        let b = start.block.min(self.blocks.len() - 1);
+        self.blocks[b].style_at_probe(start.offset, start < end)
+    }
+
+    /// Inserts plain text (possibly multi-line) at the caret/selection.
+    pub fn insert_text(&mut self, raw: &str) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if raw.is_empty() {
+            return;
+        }
+        if self.total_bytes().saturating_add(raw.len()) > MAX_DOC_BYTES {
+            return;
+        }
+        let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let is_single_non_ws =
+            !text.contains('\n') && text.graphemes(true).count() == 1 && !text.chars().all(char::is_whitespace);
+        let group = if is_single_non_ws && self.selection.is_collapsed() {
+            EditGroup::TypingWord
+        } else {
+            EditGroup::None
+        };
+        let style = self.current_typing_style();
+        self.push_undo(group);
+        let mut pos = self.delete_selection_raw();
+        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+            // Typing on an HR inserts a new paragraph right after it.
+            let next_block = pos.block + 1;
+            self.blocks.insert(next_block, Block::default());
+            pos = DocPos::new(next_block, 0);
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        if lines.len() == 1 {
+            self.blocks[pos.block].insert_styled(pos.offset, lines[0], style);
+            let new_pos = DocPos::new(pos.block, pos.offset + lines[0].len());
+            self.selection = DocSelection::collapsed(new_pos);
+        } else {
+            let cur_len = self.blocks[pos.block].text.len();
+            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
+            self.blocks[pos.block].delete_range(pos.offset, cur_len);
+            self.blocks[pos.block].insert_styled(pos.offset, lines[0], style.clone());
+            let mut cur_block = pos.block;
+            let template_kind = self.blocks[pos.block].kind;
+            let template_align = self.blocks[pos.block].align;
+            let template_dir = self.blocks[pos.block].dir;
+            let template_indent = self.blocks[pos.block].indent;
+            for line in &lines[1..] {
+                if self.blocks.len() >= MAX_BLOCKS {
+                    break;
+                }
+                cur_block += 1;
+                let mut nb = Block {
+                    kind: match template_kind {
+                        BlockKind::Heading(_) | BlockKind::HorizontalRule => BlockKind::Paragraph,
+                        other => other,
+                    },
+                    align: template_align,
+                    dir: template_dir,
+                    indent: template_indent,
+                    text: String::new(),
+                    spans: Vec::new(),
+                };
+                nb.insert_styled(0, line, style.clone());
+                self.blocks.insert(cur_block, nb);
+            }
+            let caret_off = self.blocks[cur_block].text.len();
+            self.blocks[cur_block].append_block(&tail);
+            self.selection = DocSelection::collapsed(DocPos::new(cur_block, caret_off));
+        }
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
+    pub fn insert_newline(&mut self) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if self.blocks.len() >= MAX_BLOCKS {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let pos = self.delete_selection_raw();
+        let cur = &self.blocks[pos.block];
+        // Pressing Enter on an empty list item exits the list (or reduces indent), like Outlook.
+        if matches!(cur.kind, BlockKind::BulletItem | BlockKind::NumberedItem) && cur.text.is_empty() {
+            if self.blocks[pos.block].indent > 0 {
+                self.blocks[pos.block].indent -= 1;
+            } else {
+                self.blocks[pos.block].kind = BlockKind::Paragraph;
+            }
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if cur.kind == BlockKind::HorizontalRule {
+            let next_b = pos.block + 1;
+            self.blocks.insert(next_b, Block::default());
+            self.selection = DocSelection::collapsed(DocPos::new(next_b, 0));
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        let tail = self.blocks[pos.block].slice(pos.offset, self.blocks[pos.block].text.len());
+        let next_kind = match self.blocks[pos.block].kind {
+            BlockKind::Heading(_) => BlockKind::Paragraph,
+            other => other,
+        };
+        let cur_len = self.blocks[pos.block].text.len();
+        self.blocks[pos.block].delete_range(pos.offset, cur_len);
+        let mut new_block = tail;
+        new_block.kind = next_kind;
+        self.blocks.insert(pos.block + 1, new_block);
+        self.selection = DocSelection::collapsed(DocPos::new(pos.block + 1, 0));
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Backspace: deletes selection, or previous codepoint (so Arabic harakat delete
+    /// cleanly one mark at a time), or outdents/exits list at column 0, or merges blocks.
+    pub fn backspace(&mut self) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if !self.selection.is_collapsed() {
+            self.push_undo(EditGroup::None);
+            self.delete_selection_raw();
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        let pos = self.selection.focus;
+        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+            self.push_undo(EditGroup::None);
+            if self.blocks.len() == 1 {
+                self.blocks[0] = Block::default();
+                self.selection = DocSelection::collapsed(DocPos::new(0, 0));
+            } else {
+                self.blocks.remove(pos.block);
+                let prev = pos.block.saturating_sub(1);
+                let off = self.blocks[prev].text.len();
+                self.selection = DocSelection::collapsed(DocPos::new(prev, off));
+            }
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if pos.offset > 0 {
+            self.push_undo(EditGroup::Deleting);
+            let text = &self.blocks[pos.block].text;
+            let prev = prev_backspace_boundary(text, pos.offset);
+            self.blocks[pos.block].delete_range(prev, pos.offset);
+            self.selection = DocSelection::collapsed(DocPos::new(pos.block, prev));
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        // At column 0: first exit list/quote or outdent before merging into previous block.
+        if matches!(
+            self.blocks[pos.block].kind,
+            BlockKind::BulletItem | BlockKind::NumberedItem | BlockKind::Quote | BlockKind::CodeBlock
+        ) {
+            self.push_undo(EditGroup::None);
+            if self.blocks[pos.block].indent > 0 {
+                self.blocks[pos.block].indent -= 1;
+            } else {
+                self.blocks[pos.block].kind = BlockKind::Paragraph;
+            }
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if self.blocks[pos.block].indent > 0 {
+            self.push_undo(EditGroup::None);
+            self.blocks[pos.block].indent -= 1;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        if pos.block > 0 {
+            self.push_undo(EditGroup::None);
+            if self.blocks[pos.block - 1].kind == BlockKind::HorizontalRule {
+                self.blocks.remove(pos.block - 1);
+                self.selection = DocSelection::collapsed(DocPos::new(pos.block - 1, 0));
+            } else {
+                let removed = self.blocks.remove(pos.block);
+                let prev = pos.block - 1;
+                let join_at = self.blocks[prev].text.len();
+                self.blocks[prev].append_block(&removed);
+                self.selection = DocSelection::collapsed(DocPos::new(prev, join_at));
+            }
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Delete forward: deletes selection, or next grapheme cluster, or merges next block.
+    pub fn delete_forward(&mut self) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if !self.selection.is_collapsed() {
+            self.push_undo(EditGroup::None);
+            self.delete_selection_raw();
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        let pos = self.selection.focus;
+        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+            self.backspace();
+            return;
+        }
+        let len = self.blocks[pos.block].text.len();
+        if pos.offset < len {
+            self.push_undo(EditGroup::Deleting);
+            let next = self.next_grapheme_pos(pos);
+            self.blocks[pos.block].delete_range(pos.offset, next.offset);
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+        } else if pos.block + 1 < self.blocks.len() {
+            self.push_undo(EditGroup::None);
+            if self.blocks[pos.block + 1].kind == BlockKind::HorizontalRule {
+                self.blocks.remove(pos.block + 1);
+            } else {
+                let next_block = self.blocks.remove(pos.block + 1);
+                self.blocks[pos.block].append_block(&next_block);
+            }
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if !self.selection.is_collapsed() {
+            self.backspace();
+            return;
+        }
+        let start = self.prev_word_pos(self.selection.focus);
+        if start != self.selection.focus {
+            self.selection = DocSelection {
+                anchor: start,
+                focus: self.selection.focus,
+            };
+            self.backspace();
+        }
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if !self.selection.is_collapsed() {
+            self.delete_forward();
+            return;
+        }
+        let end = self.next_word_pos(self.selection.focus);
+        if end != self.selection.focus {
+            self.selection = DocSelection {
+                anchor: self.selection.focus,
+                focus: end,
+            };
+            self.delete_forward();
+        }
+    }
+
+    /// Inserts an inline picture anchored by `\u{FFFC}` at the caret.
+    pub fn insert_picture(
+        &mut self,
+        id: &str,
+        alt: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        self.push_undo(EditGroup::None);
+        let mut pos = self.delete_selection_raw();
+        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+            let next_b = pos.block + 1;
+            self.blocks.insert(next_b, Block::default());
+            pos = DocPos::new(next_b, 0);
+        }
+        let style = InlineStyle {
+            picture: Some(PictureSpan {
+                id: id.to_owned(),
+                alt: alt.trim().chars().filter(|c| !c.is_control()).take(512).collect(),
+                width,
+                height,
+            }),
+            ..Default::default()
+        };
+        let marker = OBJECT_REPLACEMENT.to_string();
+        self.blocks[pos.block].insert_styled(pos.offset, &marker, style);
+        self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + marker.len()));
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Removes the inline picture matching `id`, if present.
+    pub fn remove_picture(&mut self, id: &str) -> bool {
+        let mut found = None;
+        for (bi, block) in self.blocks.iter().enumerate() {
+            if let Some(span) = block
+                .spans
+                .iter()
+                .find(|s| s.style.picture.as_ref().is_some_and(|p| p.id == id))
+            {
+                found = Some((bi, span.start, span.end));
+                break;
+            }
+        }
+        let Some((bi, start, end)) = found else {
+            return false;
+        };
+        self.push_undo(EditGroup::None);
+        self.blocks[bi].delete_range(start, end);
+        self.selection = DocSelection::collapsed(DocPos::new(bi, start));
+        self.clamp_selection();
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Updates the alt text for an inline picture by `id`.
+    pub fn set_picture_alt(&mut self, id: &str, alt: &str) -> bool {
+        let clean: String = alt.trim().chars().filter(|c| !c.is_control()).take(512).collect();
+        let exists = self.blocks.iter().any(|block| {
+            block
+                .spans
+                .iter()
+                .any(|span| span.style.picture.as_ref().is_some_and(|p| p.id == id))
+        });
+        if !exists {
+            return false;
+        }
+        self.push_undo(EditGroup::None);
+        for block in &mut self.blocks {
+            for span in &mut block.spans {
+                if let Some(pic) = span.style.picture.as_mut() {
+                    if pic.id == id {
+                        pic.alt = clean;
+                        self.revision = self.revision.wrapping_add(1);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns all inline picture IDs currently referenced in document order.
+    pub fn pictures(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            for span in &block.spans {
+                if let Some(pic) = &span.style.picture {
+                    out.push(pic.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
+    pub fn insert_horizontal_rule(&mut self) {
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        if self.blocks.len() + 2 >= MAX_BLOCKS {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let pos = self.delete_selection_raw();
+        let insert_at = if self.blocks[pos.block].text.is_empty()
+            && self.blocks[pos.block].kind == BlockKind::Paragraph
+        {
+            self.blocks[pos.block].kind = BlockKind::HorizontalRule;
+            pos.block
+        } else {
+            let cur_len = self.blocks[pos.block].text.len();
+            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
+            self.blocks[pos.block].delete_range(pos.offset, cur_len);
+            let hr_idx = pos.block + 1;
+            self.blocks.insert(
+                hr_idx,
+                Block {
+                    kind: BlockKind::HorizontalRule,
+                    ..Default::default()
+                },
+            );
+            if !tail.text.is_empty() {
+                self.blocks.insert(hr_idx + 1, tail);
+                self.selection = DocSelection::collapsed(DocPos::new(hr_idx + 1, 0));
+                self.revision = self.revision.wrapping_add(1);
+                return;
+            }
+            hr_idx
+        };
+        if insert_at + 1 >= self.blocks.len()
+            || self.blocks[insert_at + 1].kind == BlockKind::HorizontalRule
+        {
+            self.blocks.insert(insert_at + 1, Block::default());
+        }
+        self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Formatting APIs
+    // -----------------------------------------------------------------------
+
+    fn selected_block_range(&self) -> std::ops::RangeInclusive<usize> {
+        let (start, end) = self.selection.ordered();
+        start.block..=end.block.min(self.blocks.len() - 1)
+    }
+
+    fn apply_inline(&mut self, mut f: impl FnMut(&mut InlineStyle)) {
+        if self.plain_text_mode {
+            return;
+        }
+        if self.selection.is_collapsed() {
+            let mut style = self.current_typing_style();
+            f(&mut style);
+            self.pending_style = Some(style);
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let (start, end) = self.selection.ordered();
+        for bi in start.block..=end.block.min(self.blocks.len() - 1) {
+            if self.blocks[bi].kind == BlockKind::HorizontalRule {
+                continue;
+            }
+            let a = if bi == start.block { start.offset } else { 0 };
+            let b = if bi == end.block {
+                end.offset
+            } else {
+                self.blocks[bi].text.len()
+            };
+            if a < b {
+                self.blocks[bi].map_style(a..b, &mut f);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// True if every non-picture character in the selection satisfies `pred`.
+    fn selection_all_style(&self, pred: impl Fn(&InlineStyle) -> bool) -> bool {
+        if self.selection.is_collapsed() {
+            return pred(&self.current_typing_style());
+        }
+        let (start, end) = self.selection.ordered();
+        let mut saw_any = false;
+        for bi in start.block..=end.block.min(self.blocks.len() - 1) {
+            let block = &self.blocks[bi];
+            let a = if bi == start.block { start.offset } else { 0 };
+            let b = if bi == end.block {
+                end.offset
+            } else {
+                block.text.len()
+            };
+            if a >= b {
+                continue;
+            }
+            // Check every sub-slice in a..b.
+            let mut cursor = a;
+            while cursor < b {
+                if let Some(span) = block.spans.iter().find(|s| s.start <= cursor && cursor < s.end) {
+                    let next = span.end.min(b);
+                    if span.style.picture.is_none() {
+                        saw_any = true;
+                        if !pred(&span.style) {
+                            return false;
+                        }
+                    }
+                    cursor = next;
+                } else {
+                    let next = block
+                        .spans
+                        .iter()
+                        .filter(|s| s.start > cursor && s.start < b)
+                        .map(|s| s.start)
+                        .min()
+                        .unwrap_or(b);
+                    saw_any = true;
+                    if !pred(&InlineStyle::default()) {
+                        return false;
+                    }
+                    cursor = next;
+                }
+            }
+        }
+        saw_any
+    }
+
+    pub fn toggle_bold(&mut self) {
+        let next = !self.selection_all_style(|s| s.bold);
+        self.apply_inline(|s| s.bold = next);
+    }
+
+    pub fn toggle_italic(&mut self) {
+        let next = !self.selection_all_style(|s| s.italic);
+        self.apply_inline(|s| s.italic = next);
+    }
+
+    pub fn toggle_underline(&mut self) {
+        let next = !self.selection_all_style(|s| s.underline);
+        self.apply_inline(|s| s.underline = next);
+    }
+
+    pub fn toggle_strikethrough(&mut self) {
+        let next = !self.selection_all_style(|s| s.strikethrough);
+        self.apply_inline(|s| s.strikethrough = next);
+    }
+
+    pub fn toggle_code(&mut self) {
+        let next = !self.selection_all_style(|s| s.code);
+        self.apply_inline(|s| s.code = next);
+    }
+
+    pub fn set_font_family(&mut self, family: Option<String>) {
+        let clean = family.and_then(|f| sanitize_font_family(&f));
+        self.apply_inline(|s| s.font_family = clean.clone());
+    }
+
+    pub fn set_font_size(&mut self, size: Option<u16>) {
+        let clamped = size.map(|n| n.clamp(8, 72));
+        self.apply_inline(|s| s.font_size = clamped);
+    }
+
+    pub fn step_font_size(&mut self, delta: i8) {
+        let cur = self.active_format().font_size;
+        let next = if delta > 0 {
+            FONT_SIZE_STEPS
+                .iter()
+                .copied()
+                .find(|&s| s > cur)
+                .unwrap_or(*FONT_SIZE_STEPS.last().unwrap())
+        } else {
+            FONT_SIZE_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < cur)
+                .unwrap_or(FONT_SIZE_STEPS[0])
+        };
+        let target = if next == DEFAULT_FONT_SIZE {
+            None
+        } else {
+            Some(next)
+        };
+        self.set_font_size(target);
+    }
+
+    pub fn set_color(&mut self, color: Option<u32>) {
+        let masked = color.map(|c| c & 0x00FF_FFFF);
+        self.apply_inline(|s| s.color = masked);
+    }
+
+    pub fn set_highlight(&mut self, color: Option<u32>) {
+        let masked = color.map(|c| c & 0x00FF_FFFF);
+        self.apply_inline(|s| s.highlight = masked);
+    }
+
+    /// Validates and applies a hyperlink to the selection (or inserts the URL if collapsed).
+    pub fn set_link(&mut self, raw_url: &str) -> Result<()> {
+        if self.plain_text_mode {
+            return Err("Switch to rich formatting to insert links.".into());
+        }
+        let typed = raw_url.trim();
+        let clean = (!typed.chars().any(char::is_control))
+            .then(|| crate::rich::url(typed))
+            .flatten()
+            .and_then(|link| crate::provider::net::clean_link(&link).ok())
+            .ok_or("Enter an https://, http:// or mailto: link.")?;
+        if self.selection.is_collapsed() {
+            // Insert the link text itself with the link style, like Outlook.
+            let mut style = self.current_typing_style();
+            style.link = Some(clean.clone());
+            self.push_undo(EditGroup::None);
+            let pos = self.selection.focus;
+            self.blocks[pos.block].insert_styled(pos.offset, &clean, style);
+            self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + clean.len()));
+            self.pending_style = None;
+            self.revision = self.revision.wrapping_add(1);
+            return Ok(());
+        }
+        self.apply_inline(|s| s.link = Some(clean.clone()));
+        Ok(())
+    }
+
+    pub fn remove_link(&mut self) {
+        self.apply_inline(|s| s.link = None);
+    }
+
+    pub fn toggle_list(&mut self, kind: BlockKind) {
+        if self.plain_text_mode || !matches!(kind, BlockKind::BulletItem | BlockKind::NumberedItem) {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        let all_same = range
+            .clone()
+            .all(|i| self.blocks[i].kind == kind || self.blocks[i].kind == BlockKind::HorizontalRule);
+        let target = if all_same { BlockKind::Paragraph } else { kind };
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].kind = target;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_block_kind(&mut self, kind: BlockKind) {
+        if self.plain_text_mode || kind == BlockKind::HorizontalRule {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].kind = kind;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn indent(&mut self) {
+        if self.plain_text_mode {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].indent = (self.blocks[i].indent + 1).min(MAX_INDENT);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn outdent(&mut self) {
+        if self.plain_text_mode {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].indent = self.blocks[i].indent.saturating_sub(1);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_align(&mut self, align: TextAlign) {
+        if self.plain_text_mode {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].align = align;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_dir(&mut self, dir: BlockDir) {
+        self.push_undo(EditGroup::None);
+        let range = self.selected_block_range();
+        for i in range {
+            if self.blocks[i].kind != BlockKind::HorizontalRule {
+                self.blocks[i].dir = dir;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn clear_formatting(&mut self) {
+        self.push_undo(EditGroup::None);
+        self.pending_style = Some(InlineStyle::default());
+        let (start, end) = self.selection.ordered();
+        for bi in start.block..=end.block.min(self.blocks.len() - 1) {
+            if self.blocks[bi].kind == BlockKind::HorizontalRule {
+                continue;
+            }
+            if !self.selection.is_collapsed() {
+                let a = if bi == start.block { start.offset } else { 0 };
+                let b = if bi == end.block {
+                    end.offset
+                } else {
+                    self.blocks[bi].text.len()
+                };
+                if a < b {
+                    self.blocks[bi].map_style(a..b, |s| *s = InlineStyle::default());
+                }
+            }
+            self.blocks[bi].kind = BlockKind::Paragraph;
+            self.blocks[bi].align = TextAlign::Start;
+            self.blocks[bi].indent = 0;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Switches between rich HTML mode and plain-text mode.
+    pub fn set_plain_text_mode(&mut self, plain: bool) {
+        if self.plain_text_mode == plain {
+            return;
+        }
+        self.push_undo(EditGroup::None);
+        self.plain_text_mode = plain;
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Computes active formatting state for the toolbar.
+    pub fn active_format(&self) -> ActiveFormat {
+        let style = self.current_typing_style();
+        let b = self.selection.focus.block.min(self.blocks.len() - 1);
+        let block = &self.blocks[b];
+        ActiveFormat {
+            bold: self.selection_all_style(|s| s.bold),
+            italic: self.selection_all_style(|s| s.italic),
+            underline: self.selection_all_style(|s| s.underline),
+            strikethrough: self.selection_all_style(|s| s.strikethrough),
+            code: self.selection_all_style(|s| s.code),
+            font_family: style.font_family.unwrap_or_default(),
+            font_size: style.font_size.unwrap_or(DEFAULT_FONT_SIZE),
+            color: style.color,
+            highlight: style.highlight,
+            link: style.link.unwrap_or_default(),
+            kind: block.kind,
+            align: block.align,
+            dir: block.dir,
+            indent: block.indent,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            plain_text_mode: self.plain_text_mode,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Input Method (IME) composition
+    // -----------------------------------------------------------------------
+
+    /// Updates or starts an active IME preedit composition without pushing undo.
+    pub fn ime_preedit(&mut self, preedit: &str, cursor: Option<(usize, usize)>) {
+        if preedit.is_empty() {
+            self.ime_cancel();
+            return;
+        }
+        let clean: String = preedit.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if self.ime.is_none() {
+            let pre_state = self.snapshot();
+            let style = self.current_typing_style();
+            let mut pos = self.delete_selection_raw();
+            if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+                let next_b = pos.block + 1;
+                self.blocks.insert(next_b, Block::default());
+                pos = DocPos::new(next_b, 0);
+            }
+            self.blocks[pos.block].insert_styled(pos.offset, &clean, style);
+            let caret = cursor
+                .map(|(_, b)| clamp_char_boundary(&clean, b))
+                .unwrap_or(clean.len());
+            self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + caret));
+            self.ime = Some(ImeState {
+                pre_state,
+                anchor: pos,
+                text: clean,
+                cursor_range: cursor,
+            });
+        } else if let Some(ime) = self.ime.as_mut() {
+            let anchor = ime.anchor;
+            let old_len = ime.text.len();
+            let style = self.blocks[anchor.block].style_at(anchor.offset);
+            self.blocks[anchor.block].delete_range(anchor.offset, anchor.offset + old_len);
+            self.blocks[anchor.block].insert_styled(anchor.offset, &clean, style);
+            let caret = cursor
+                .map(|(_, b)| clamp_char_boundary(&clean, b))
+                .unwrap_or(clean.len());
+            self.selection = DocSelection::collapsed(DocPos::new(anchor.block, anchor.offset + caret));
+            ime.text = clean;
+            ime.cursor_range = cursor;
+        }
+    }
+
+    /// Commits IME text as a single undoable edit.
+    pub fn ime_commit(&mut self, committed: &str) {
+        if let Some(ime) = self.ime.take() {
+            // Restore pre-composition state first so undo captures the exact pre-IME state.
+            self.blocks = ime.pre_state.blocks;
+            self.selection = ime.pre_state.selection;
+        }
+        if !committed.is_empty() {
+            self.insert_text(committed);
+        }
+    }
+
+    /// Cancels an active IME composition and restores the pre-composition document.
+    pub fn ime_cancel(&mut self) {
+        if let Some(ime) = self.ime.take() {
+            self.blocks = ime.pre_state.blocks;
+            self.selection = ime.pre_state.selection;
+            self.clamp_selection();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Accessibility & global offset mapping
+    // -----------------------------------------------------------------------
+
+    /// Converts a `DocPos` into a global UTF-8 byte offset across the plain text representation.
+    pub fn pos_to_global_byte(&self, pos: DocPos) -> usize {
+        let pos = self.clamp_pos(pos);
+        let mut total = 0usize;
+        for (bi, block) in self.blocks.iter().enumerate() {
+            if bi == pos.block {
+                total += block_offset_to_accessible_bytes(block, pos.offset);
+                break;
+            }
+            total += block_to_accessible_text(block).len() + 1; // + '\n'
+        }
+        total
+    }
+
+    /// Converts a global UTF-8 byte offset in `accessible_snapshot().value` back to a `DocPos`.
+    pub fn global_byte_to_pos(&self, mut byte: usize) -> DocPos {
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let acc = block_to_accessible_text(block);
+            if byte <= acc.len() {
+                let off = accessible_bytes_to_block_offset(block, byte);
+                return DocPos::new(bi, off);
+            }
+            byte = byte.saturating_sub(acc.len() + 1);
+        }
+        let last = self.blocks.len().saturating_sub(1);
+        DocPos::new(last, self.blocks[last].text.len())
+    }
+
+    /// Produces a complete accessibility snapshot for screen readers.
+    pub fn accessible_snapshot(&self) -> AccessibleSnapshot {
+        let value = self
+            .blocks
+            .iter()
+            .map(block_to_accessible_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let anchor_byte = self.pos_to_global_byte(self.selection.anchor);
+        let focus_byte = self.pos_to_global_byte(self.selection.focus);
+        let word_count = value.split_whitespace().count();
+        let char_count = value.chars().count();
+        let fmt = self.active_format();
+        let mut parts = Vec::new();
+        if fmt.bold {
+            parts.push("Bold");
+        }
+        if fmt.italic {
+            parts.push("Italic");
+        }
+        if fmt.underline {
+            parts.push("Underline");
+        }
+        if fmt.strikethrough {
+            parts.push("Strikethrough");
+        }
+        if fmt.code {
+            parts.push("Code");
+        }
+        match fmt.kind {
+            BlockKind::BulletItem => parts.push("Bulleted list"),
+            BlockKind::NumberedItem => parts.push("Numbered list"),
+            BlockKind::Quote => parts.push("Quote"),
+            BlockKind::Heading(1) => parts.push("Heading 1"),
+            BlockKind::Heading(2) => parts.push("Heading 2"),
+            BlockKind::Heading(_) => parts.push("Heading 3"),
+            BlockKind::CodeBlock => parts.push("Code block"),
+            BlockKind::HorizontalRule => parts.push("Horizontal line"),
+            BlockKind::Paragraph => {}
+        }
+        AccessibleSnapshot {
+            value,
+            anchor_byte,
+            focus_byte,
+            word_count,
+            char_count,
+            active_format_summary: parts.join(", "),
+        }
+    }
+
+    pub fn accessible_set_selection(&mut self, anchor_byte: usize, focus_byte: usize) {
+        let anchor = self.global_byte_to_pos(anchor_byte);
+        let focus = self.global_byte_to_pos(focus_byte);
+        self.set_selection(DocSelection { anchor, focus });
+    }
+
+    pub fn accessible_set_value(&mut self, value: &str) {
+        self.select_all();
+        if value.is_empty() {
+            self.backspace();
+        } else {
+            self.insert_text(value);
+        }
+    }
+
+    /// Returns the numbered-list ordinal (1-based) for `block_idx` if it is a `NumberedItem`.
+    pub fn list_ordinal(&self, block_idx: usize) -> Option<usize> {
+        let block = self.blocks.get(block_idx)?;
+        if block.kind != BlockKind::NumberedItem {
+            return None;
+        }
+        let target_indent = block.indent;
+        let mut count = 1usize;
+        for prev in self.blocks[..block_idx].iter().rev() {
+            if prev.kind == BlockKind::NumberedItem && prev.indent == target_indent {
+                count += 1;
+            } else if prev.indent > target_indent
+                && matches!(prev.kind, BlockKind::BulletItem | BlockKind::NumberedItem)
+            {
+                continue;
+            } else {
+                break;
+            }
+        }
+        Some(count)
+    }
+
+    /// Replaces a byte range within `block_idx` (e.g. applying a spell-check suggestion).
+    pub fn replace_range_in_block(
+        &mut self,
+        block_idx: usize,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> bool {
+        let Some(block) = self.blocks.get(block_idx) else {
+            return false;
+        };
+        if start > end
+            || end > block.text.len()
+            || !block.text.is_char_boundary(start)
+            || !block.text.is_char_boundary(end)
+        {
+            return false;
+        }
+        let style = block.style_at(start);
+        self.push_undo(EditGroup::None);
+        self.blocks[block_idx].delete_range(start, end);
+        self.blocks[block_idx].insert_styled(start, replacement, style);
+        self.selection =
+            DocSelection::collapsed(DocPos::new(block_idx, start + replacement.len()));
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+}
+
+/// Validates an authored CSS font-family string: ASCII letters, digits, spaces, commas, hyphens only.
+pub fn sanitize_font_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("url(") || lower.contains("expression(") {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ',' | '-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut i = offset.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn prev_char_boundary(text: &str, offset: usize) -> usize {
+    let mut i = offset.min(text.len());
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Backspace boundary: removes one trailing Arabic/Unicode combining mark if present
+/// (so users can correct harakat without retyping the base Arabic letter), otherwise
+/// removes one full grapheme cluster (so emoji ZWJ sequences delete atomically).
+fn prev_backspace_boundary(text: &str, offset: usize) -> usize {
+    let prefix = &text[..offset.min(text.len())];
+    let Some((g_start, grapheme)) = prefix.grapheme_indices(true).next_back() else {
+        return 0;
+    };
+    if grapheme.chars().count() > 1 {
+        if let Some((last_idx, last_ch)) = grapheme.char_indices().next_back() {
+            if is_combining_diacritic(last_ch) {
+                return g_start + last_idx;
+            }
+        }
+    }
+    g_start
+}
+
+fn is_combining_diacritic(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F   // Combining Diacritical Marks
+        | 0x0610..=0x061A // Arabic honorific marks
+        | 0x064B..=0x065F // Arabic harakat (fatha, damma, kasra, shadda, sukun, etc.)
+        | 0x0670          // Arabic superscript alef
+        | 0x06D6..=0x06ED // Arabic small high/low marks
+        | 0x08D3..=0x08FF // Arabic extended combining marks
+    )
+}
+
+fn picture_label(pic: &PictureSpan) -> String {
+    if pic.alt.is_empty() {
+        "[Picture]".to_owned()
+    } else {
+        format!("[{}]", pic.alt)
+    }
+}
+
+fn block_to_accessible_text(block: &Block) -> String {
+    if !block.text.contains(OBJECT_REPLACEMENT) {
+        return block.text.clone();
+    }
+    let mut out = String::with_capacity(block.text.len());
+    for (idx, ch) in block.text.char_indices() {
+        if ch == OBJECT_REPLACEMENT {
+            let label = block
+                .spans
+                .iter()
+                .find(|s| s.start == idx && s.style.picture.is_some())
+                .and_then(|s| s.style.picture.as_ref())
+                .map(picture_label)
+                .unwrap_or_else(|| "[Picture]".to_owned());
+            out.push_str(&label);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn block_offset_to_accessible_bytes(block: &Block, offset: usize) -> usize {
+    let offset = clamp_char_boundary(&block.text, offset);
+    if !block.text[..offset].contains(OBJECT_REPLACEMENT) {
+        return offset;
+    }
+    let mut acc = 0usize;
+    for (idx, ch) in block.text[..offset].char_indices() {
+        if ch == OBJECT_REPLACEMENT {
+            let len = block
+                .spans
+                .iter()
+                .find(|s| s.start == idx && s.style.picture.is_some())
+                .and_then(|s| s.style.picture.as_ref())
+                .map(|p| picture_label(p).len())
+                .unwrap_or(9);
+            acc += len;
+        } else {
+            acc += ch.len_utf8();
+        }
+    }
+    acc
+}
+
+fn accessible_bytes_to_block_offset(block: &Block, target_acc: usize) -> usize {
+    if !block.text.contains(OBJECT_REPLACEMENT) {
+        return clamp_char_boundary(&block.text, target_acc);
+    }
+    let mut acc = 0usize;
+    for (idx, ch) in block.text.char_indices() {
+        if acc >= target_acc {
+            return idx;
+        }
+        let step = if ch == OBJECT_REPLACEMENT {
+            block
+                .spans
+                .iter()
+                .find(|s| s.start == idx && s.style.picture.is_some())
+                .and_then(|s| s.style.picture.as_ref())
+                .map(|p| picture_label(p).len())
+                .unwrap_or(9)
+        } else {
+            ch.len_utf8()
+        };
+        if acc + step > target_acc {
+            return idx;
+        }
+        acc += step;
+    }
+    block.text.len()
+}
