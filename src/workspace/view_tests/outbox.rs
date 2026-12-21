@@ -89,6 +89,60 @@ fn closing_while_the_open_message_is_being_sent_warns_once() {
     v.w.close_form(&v.ui);
     v.command("Compose").unwrap();
     assert!(v.w.warn_exit_while_sending(1, &v.ui), "another message warns again");
+    // Closing right after SMTP accepted, while saving the Sent copy, also warns once.
+    v.w.close_form(&v.ui);
+    v.command("Compose").unwrap();
+    assert!(!v.w.warn_exit_while_saving_sent(0, &v.ui));
+    assert!(v.w.warn_exit_while_saving_sent(1, &v.ui));
+    assert!(v.ui.get_status().contains("saving a copy to Sent"), "{}", v.ui.get_status());
+    assert!(!v.w.warn_exit_while_saving_sent(1, &v.ui), "closing again goes ahead");
+    // And with no form open, saving a Sent copy asks before exiting.
+    v.w.close_form(&v.ui);
+    assert!(!v.w.confirm_exit_while_saving_sent(0, &v.ui));
+    assert!(v.w.confirm_exit_while_saving_sent(1, &v.ui));
+    assert_eq!(v.ui.get_form().as_str(), "Exit Bareed?");
+    assert!(v.ui.get_status().contains("saving a copy to Sent"), "{}", v.ui.get_status());
+    assert_eq!(v.w.submit("Exit", &v.ui).unwrap(), Some(json!({"op":"exit-app"})));
+}
+
+#[test]
+fn plain_imap_uncertain_retry_requires_explicit_confirmation() {
+    let _lang = english();
+    let mut v = parity_view();
+    let old = chrono::Utc::now().timestamp() - 2 * 86_400;
+    // Plain IMAP uncertain message (no serverSent): Retry opens a confirmation dialog.
+    let plain = v.store.store_item("a", "drafts", json!({
+        "to":"friend@x.test","subject":"Plain unsure","body":"b",
+        "outbox":true,"deliveryNote":"May have been sent. Check Sent before resending.","uncertainAt":old
+    }), false).unwrap();
+    let plain_id = val(&plain, "/id");
+    // Server-Sent uncertain message (Gmail/Outlook/Proton) after a day: Retry sends without confirmation.
+    let server = v.store.store_item("a", "drafts", json!({
+        "to":"friend@x.test","subject":"Server unsure","body":"b",
+        "outbox":true,"deliveryNote":"May have been sent. Check Sent before resending.","uncertainAt":old,"serverSent":true
+    }), false).unwrap();
+    let server_id = val(&server, "/id");
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    let at = v.w.sidebar().iter().position(|f| f.0 == "@outbox").unwrap();
+    v.w.pick_folder(at, &v.ui).unwrap();
+    v.run(Lane::List);
+    let pick = |v: &mut View, id: &str| {
+        let idx = v.rows().iter().position(|r| r == id).unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+    };
+    pick(&mut v, &plain_id);
+    assert!(v.command("Retry").unwrap().is_none(), "opens confirmation instead of sending");
+    assert_eq!(v.ui.get_form().as_str(), "Send again");
+    assert!(v.ui.get_status().contains("may already have been sent"), "{}", v.ui.get_status());
+    let job = v.w.submit("Send again", &v.ui).unwrap().unwrap();
+    assert_eq!((job["op"].clone(), job["id"].clone(), job["confirmed"].clone()), (json!("outbox-retry"), json!(plain_id), json!(true)));
+    v.w.close_form(&v.ui);
+    pick(&mut v, &server_id);
+    let job = v.command("Retry").unwrap().unwrap();
+    assert_eq!((job["op"].clone(), job["id"].clone()), (json!("outbox-retry"), json!(server_id)));
+    assert!(job["confirmed"].is_null());
 }
 
 #[test]
@@ -103,6 +157,47 @@ fn removing_an_account_says_how_much_waiting_mail_goes_with_it() {
     v.w.accounts[0].outbox_count = 2;
     v.command("Remove account").unwrap();
     assert!(v.ui.get_status().contains("2 messages in the Outbox will be deleted without being sent."), "{}", v.ui.get_status());
+    // The count shown goes with the request, so Bareed can check it again.
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!((request["op"].clone(), request["outbox"].clone()), (json!("remove-account"), json!(2)));
+    // It changed meanwhile: the warning comes back with the new number.
+    v.w.confirm_remove_account("a", 5, &v.ui);
+    assert_eq!(v.ui.get_form().as_str(), "Remove account");
+    assert!(v.ui.get_status().contains("5 messages in the Outbox will be deleted without being sent."), "{}", v.ui.get_status());
+    assert_eq!(v.w.submit("Remove", &v.ui).unwrap().unwrap()["outbox"], 5);
+}
+
+#[test]
+fn removing_an_account_keeps_displayed_outbox_count_across_list_refresh() {
+    let _lang = english();
+    let mut v = parity_view();
+    v.w.section = "Accounts".into();
+    v.w.picked_account = "a".into();
+    // Dialog opens while the displayed Outbox count is 0 (no Outbox warning shown).
+    v.command("Remove account").unwrap();
+    assert_eq!(v.ui.get_form().as_str(), "Remove account");
+    assert!(!v.ui.get_status().contains("Outbox"));
+    // While the confirmation dialog is open, a waiting Outbox message appears and a
+    // pending list refresh updates `self.accounts[0].outbox_count` via `set_accounts`.
+    waiting(&v, "Queued while dialog open");
+    let refreshed = v.store.accounts().unwrap();
+    v.w.set_accounts(refreshed, vec![], &v.ui);
+    assert_eq!(v.w.accounts[0].outbox_count, 1, "list refresh updated mutable account count");
+    // Submitting MUST send the immutable count (0) that was shown in the dialog,
+    // so the backend detects the mismatch and forces a recount warning.
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!(
+        (request["op"].clone(), request["account"].clone(), request["outbox"].clone()),
+        (json!("remove-account"), json!("a"), json!(0))
+    );
+    let reply = crate::jobs::execute(&v.store, "a", request).unwrap();
+    assert_eq!((reply["outboxChanged"].clone(), reply["outbox"].clone()), (json!(true), json!(1)), "{reply}");
+    assert!(v.store.config("a").is_ok(), "account was not deleted before recount warning");
+    // After re-prompting with 1, another mutable count change still submits the displayed 1.
+    v.w.confirm_remove_account("a", 1, &v.ui);
+    v.w.accounts[0].outbox_count = 4;
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!(request["outbox"], json!(1));
 }
 
 #[test]
@@ -147,6 +242,11 @@ fn outbox_strings_are_in_arabic() {
         "This message may have been sent. Check Sent, then choose Edit to send it again.",
         "Message sent, but saving a Sent copy failed. {}",
         "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.",
+        "Still not in Sent after a day: choose Retry to send it again.",
+        "Send again",
+        "This message may already have been sent. Send it again anyway?",
+        "Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.",
+        "Message sent; Bareed is still saving a copy to Sent. Exit now?",
     ] {
         let shown = crate::i18n::tr_str(key);
         assert_ne!(shown, key, "{key} has no Arabic translation");

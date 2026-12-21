@@ -7115,6 +7115,21 @@ msgstr "اسم المرسِل وعنوان الرد لـ {}"
 msgid "Message sent, but saving a Sent copy failed. {}"
 msgstr "أُرسلت الرسالة، لكن تعذّر حفظ نسخة في العناصر المرسلة. {}"
 
+msgid "Still not in Sent after a day: choose Retry to send it again."
+msgstr "لم تظهر في العناصر المرسلة بعد يوم: اختر إعادة المحاولة لإرسالها مرة أخرى."
+
+msgid "Send again"
+msgstr "إرسال مرة أخرى"
+
+msgid "This message may already have been sent. Send it again anyway?"
+msgstr "ربما أُرسلت هذه الرسالة بالفعل. هل تريد إرسالها مرة أخرى على أي حال؟"
+
+msgid "Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now."
+msgstr "أُرسلت الرسالة؛ لا يزال بريد يحفظ نسخة في العناصر المرسلة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن."
+
+msgid "Message sent; Bareed is still saving a copy to Sent. Exit now?"
+msgstr "أُرسلت الرسالة؛ لا يزال بريد يحفظ نسخة في العناصر المرسلة. هل تريد الخروج الآن؟"
+
 msgid "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox."
 msgstr "لا يزال بريد يرسل هذه الرسالة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن: ستجدها في صندوق الصادر."
 

@@ -859,30 +859,44 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     if !reply_to.is_empty() && data["body"].is_object() {
                         data["body"]["senderReplyTo"] = json!(reply_to);
                     }
-                    if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
-                        let remote = g.schedule(&data["body"], |remote| {
-                            if data["checkpoint"] == true {
-                                io.emit(&json!({"prepared":remote}))?;
-                                if io.receive()?["continue"] != true {
-                                    return Err("Scheduled send interrupted.".into());
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        return io.emit(&json!({"ok":true,"remote":remote}));
-                    }
                     let steps = data["steps"] == true;
-                    g.send_with(&data["body"], &mut |step| {
+                    let io = std::cell::RefCell::new(io);
+                    let mut emit_step = |step: graph::Step| -> Result<()> {
                         if !steps {
                             return Ok(());
                         }
-                        io.step(&match step {
-                            graph::Step::Created(id) => json!({"serverDraft":id}),
+                        io.borrow_mut().step(&match step {
+                            graph::Step::Creating(tag) => json!({"serverDraftTag":tag}),
+                            graph::Step::Created(id, tag) => match tag {
+                                Some(tag) => json!({"serverDraft":id,"serverDraftTagRemoved":tag}),
+                                None => json!({"serverDraft":id}),
+                            },
                             graph::Step::Removed(id) => json!({"serverDraftRemoved":id}),
+                            graph::Step::TagRemoved(tag) => json!({"serverDraftTagRemoved":tag}),
                             graph::Step::Handover(id) => json!({"handover":true,"serverDraft":id}),
                         })
-                    })?;
-                    io.emit(&json!({"ok":true}))
+                    };
+                    if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
+                        let remote = g.schedule(
+                            &data["body"],
+                            |remote| {
+                                if data["checkpoint"] == true {
+                                    let mut io = io.borrow_mut();
+                                    io.emit(&json!({"prepared":remote}))?;
+                                    if io.receive()?["continue"] != true {
+                                        return Err("Scheduled send interrupted.".into());
+                                    }
+                                }
+                                Ok(())
+                            },
+                            &mut emit_step,
+                        )?;
+                        let res = io.borrow_mut().emit(&json!({"ok":true,"remote":remote}));
+                        return res;
+                    }
+                    g.send_with(&data["body"], &mut emit_step)?;
+                    let res = io.borrow_mut().emit(&json!({"ok":true}));
+                    res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
@@ -1146,10 +1160,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"accepted":true}))?;
                 }
                 let redirected = !val(&data["body"], "/rawMime").is_empty();
-                if let Err(e) = imap::append_sent(&config, &bytes, redirected) {
-                    return io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)}));
-                }
-                return io.emit(&json!({"ok":true}));
+                return match imap::append_sent(&config, &bytes, redirected) {
+                    Err(e) => io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)})),
+                    Ok(None) => io.emit(&json!({"ok":true})),
+                    Ok(Some(own)) => io.emit(&json!({"ok":true,"ownSentCopy":own})),
+                };
+            }
+            if op == "sent-duplicates" {
+                let copies = data["copies"].as_array().cloned().unwrap_or_default();
+                return io.emit(&json!({"ok":true,"done":imap::sent_duplicates(&config, &copies)?}));
             }
             if op == "attachments" {
                 return Err("IMAP messages arrive with their attachments.".into());

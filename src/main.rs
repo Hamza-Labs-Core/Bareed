@@ -1124,7 +1124,7 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             }
                         }
-                        if op == "remove-account" && !v["error"].is_string() {
+                        if op == "remove-account" && !v["error"].is_string() && v["outboxChanged"] != true {
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
@@ -1405,6 +1405,9 @@ fn workers(
                             if op == "download-attachments" {
                                 let _ = w.refresh(&ui);
                             }
+                        }
+                        Ok(v) if op == "remove-account" && v["outboxChanged"] == true => {
+                            w.confirm_remove_account(&account, v["outbox"].as_u64().unwrap_or(0), &ui);
                         }
                         Ok(v) if op == "run" && v["needsConfirm"] == true => {
                             w.confirm_rule_sends(
@@ -3964,8 +3967,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 // The message on its way is the one in the open form: say so once.
                 if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
                     let sending = across(store::Store::sending_count);
+                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
                     let mut warned = false;
-                    with_state(|w| warned = w.warn_exit_while_sending(sending, &ui));
+                    with_state(|w| {
+                        warned = w.warn_exit_while_sending(sending, &ui)
+                            || w.warn_exit_while_saving_sent(saving, &ui);
+                    });
                     if warned {
                         ui.window().set_minimized(false);
                         return slint::CloseRequestResponse::KeepWindowShown;
@@ -3978,8 +3985,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
                 if !confirmed {
                     let waiting = across(store::Store::unsent_count);
+                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
                     let mut warned = false;
-                    with_state(|w| warned = w.confirm_exit_with_outbox(waiting, &ui));
+                    with_state(|w| {
+                        warned = w.confirm_exit_with_outbox(waiting, &ui)
+                            || w.confirm_exit_while_saving_sent(saving, &ui);
+                    });
                     if warned {
                         ui.window().set_minimized(false);
                         return slint::CloseRequestResponse::KeepWindowShown;

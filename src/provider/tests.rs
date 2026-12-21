@@ -3341,10 +3341,17 @@ fn graph_defers_delivery_and_never_resubmits_at_the_deadline() {
     let d = submit();
     assert_eq!(d["scheduled"], true, "{d}");
     let msg: Value = serde_json::from_str(&log.lock().unwrap()[0].body).unwrap();
+    let props = msg["singleValueExtendedProperties"].as_array().unwrap();
+    assert_eq!(props.len(), 2, "{props:?}");
     assert_eq!(
-        msg["singleValueExtendedProperties"],
-        json!([{"id":"SystemTime 0x3FEF","value":"2027-01-15T08:01:40Z"}])
+        props[0],
+        json!({"id":"SystemTime 0x3FEF","value":"2027-01-15T08:01:40Z"})
     );
+    assert_eq!(
+        props[1]["id"],
+        json!("String {4f2e8c1a-7b3d-4e92-9a15-6c8d3f2e1b04} Name BareedDraftTag")
+    );
+    assert!(!props[1]["value"].as_str().unwrap_or_default().is_empty());
     jobs::run_at(
         &s,
         "ms",
@@ -3463,7 +3470,13 @@ fn scheduled_replies_patch_the_created_draft_before_submission() {
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 3);
         assert!(log[0].path.ends_with(&format!("/original/{create}")));
-        assert_eq!(log[0].body, "{}");
+        let create_body: Value = serde_json::from_str(&log[0].body).unwrap();
+        assert_eq!(
+            create_body["message"]["singleValueExtendedProperties"][0]["id"],
+            crate::provider::graph::BAREED_DRAFT_TAG_PROP
+        );
+        assert!(create_body["message"].get("body").is_none());
+        assert!(create_body["message"].get("toRecipients").is_none());
         assert_eq!(log[1].method, "PATCH");
         assert!(log[1].path.ends_with("/messages/draft"));
         let patch: Value = serde_json::from_str(&log[1].body).unwrap();

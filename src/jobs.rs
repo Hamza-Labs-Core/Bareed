@@ -2478,7 +2478,26 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         Err(e) if e.is::<Offline>() => s.online.lost(account),
         _ => {}
     }
+    if synced.is_ok() && !sample {
+        // Mail that may have been sent and has shown up in Sent went.
+        let _ = s.settle_uncertain(account);
+        let _ = take_back_sent_copies(s, account, now);
+    }
     synced
+}
+/// Bareed's own Sent copies, where the server's copy arrived after Bareed
+/// stopped looking for it: Bareed's goes, never the server's.
+fn take_back_sent_copies(s: &Store, account: &str, now: DateTime<Utc>) -> Result<()> {
+    let copies = s.sent_copies(account, now.timestamp())?;
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let config = s.config(account)?;
+    let done = call(s, &config, json!({"op":"sent-duplicates","copies":copies}))?;
+    for copy in done["done"].as_array().into_iter().flatten() {
+        s.forget_sent_copy(account, copy)?;
+    }
+    Ok(())
 }
 /// One bounded write buffer. A checkpoint can lag committed mail (replay
 /// is idempotent), but must never precede the membership writes.
@@ -3775,9 +3794,18 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     run(s, account, req)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
-    run_at(s, account, req, Utc::now())
+    run_with_clock(s, account, req, &Utc::now)
 }
 pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -> Result<Value> {
+    run_with_clock(s, account, req, &|| now)
+}
+pub(crate) fn run_with_clock(
+    s: &Store,
+    account: &str,
+    req: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Value> {
+    let now = clock();
     let op = val(&req, "/op");
     let b = &req["body"];
     let id = val(&req, "/id");
@@ -3853,6 +3881,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+            // No timer send starts meanwhile, and the warning said what goes.
+            let _outbox = claim_outbox(s, account)?;
+            let unsent = s.unsent_count(account) as u64;
+            if req["outbox"].as_u64().is_some_and(|shown| shown != unsent) {
+                return Ok(json!({"outboxChanged":true,"outbox":unsent}));
+            }
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
             if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
@@ -4063,7 +4097,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
                 return Ok(json!({}));
             };
-            return crate::reminders::Clock::mail_due(s, account, now);
+            return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
             let config = s.config(account)?;
@@ -4153,7 +4187,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if req["at"].is_number() {
                 draft["sendAt"] = req["at"].clone();
             }
-            return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
+            return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
             let config = s.config(account)?;
@@ -5313,14 +5347,36 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if draft["revision"] != req["revision"] {
                 return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
             }
-            outbox_retry_ready(&draft)?;
+            let confirmed = req["confirmed"] == true;
+            let again = if confirmed && send_again_needs_confirmation(&draft) {
+                true
+            } else {
+                outbox_retry_ready(&draft, now.timestamp())?;
+                send_again_offered(&draft, now.timestamp())
+            };
             if let Some(fields) = draft.as_object_mut() {
-                for field in ["deliveryNote", "deliveryNeverSent", "retryAt", "attempt", "outboxReason"] {
+                for field in [
+                    "deliveryNote",
+                    "deliveryNeverSent",
+                    "retryAt",
+                    "attempt",
+                    "outboxReason",
+                    "uncertainAt",
+                    "matchUntil",
+                    "serverSent",
+                    "sendStartedAt",
+                    "sentAs",
+                ] {
                     fields.remove(field);
                 }
             }
             s.mail_retries.reset(account, &id);
-            return run_at(s, account, json!({"op":"send","body":draft,"due":true}), now);
+            return run_with_clock(
+                s,
+                account,
+                json!({"op":"send","body":draft,"due":true,"sendAgain":again,"confirmed":confirmed}),
+                clock,
+            );
         }
         "aliases" => {
             let aliases: Vec<String> = b["aliases"]
@@ -5652,17 +5708,24 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // from (none for drafts stored before revisions: 0). The store
             // checks it again inside the write.
             let needs_edit = op == "send" && req["edited"] != true;
+            // Retry, a day after a message may have been sent and still isn't in Sent
+            // on a server that keeps its own Sent copy, or explicitly confirmed otherwise.
+            let again = req["sendAgain"] == true;
+            let confirmed = req["confirmed"] == true;
             const CHECK_SENT: &str = "Check Sent, then explicitly edit the draft before sending again.";
             let note_requires_edit =
                 |d: &Value| d["deliveryNote"].is_string() && d["deliveryNeverSent"] != true;
-            if needs_edit && note_requires_edit(&draft) {
+            if needs_edit && !again && note_requires_edit(&draft) {
                 return Err(CHECK_SENT.into());
             }
             if draft["id"].is_string() {
                 let expected = draft["revision"].as_u64().unwrap_or(0);
                 draft["revision"] = json!(expected);
                 if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
-                    if needs_edit && note_requires_edit(&saved) {
+                    let allowed = again
+                        && (send_again_offered(&saved, now.timestamp())
+                            || (confirmed && send_again_needs_confirmation(&saved)));
+                    if needs_edit && note_requires_edit(&saved) && !allowed {
                         return Err(CHECK_SENT.into());
                     }
                     if saved["serverSchedule"].is_string() {
@@ -5683,6 +5746,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         draft["quoteText"] = saved["quoteText"].clone();
                     }
                     draft["protonDraft"] = saved["protonDraft"].clone();
+                    if !saved["serverDrafts"].is_null() {
+                        draft["serverDrafts"] = saved["serverDrafts"].clone();
+                    }
+                    if !saved["serverDraftTags"].is_null() {
+                        draft["serverDraftTags"] = saved["serverDraftTags"].clone();
+                    }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
                     // Graph-only related files were fetched after the form was opened.
                     // Restore those hidden parts on retry, even if the source is gone.
@@ -5750,12 +5819,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
             // Set until the provider says the message leaves next: cut off
             // before that, it certainly wasn't sent. Server-side scheduling
-            // keeps its own checkpoint.
-            let steps = op == "send" && !scheduled && config["provider"] != "sample"
+            // keeps its own checkpoint, while Outlook still checkpoints draft
+            // tags and leftover server drafts on every send/schedule path.
+            let track_handover = op == "send" && !scheduled && config["provider"] != "sample"
                 && !(req["replacement"] == true && config["provider"] == "outlook");
+            let steps = track_handover || (op == "send" && config["provider"] == "outlook");
             if let Some(fields) = draft.as_object_mut() {
                 fields.remove("handover");
-                if steps {
+                if track_handover {
                     fields.insert("handover".into(), json!(false));
                 }
             }
@@ -5767,6 +5838,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 crate::timed::future(&draft["sendAt"], now)?;
             }
             let local_schedule = scheduled && config["provider"] != "outlook";
+            let started_at = clock();
+            if op == "send" && !local_schedule {
+                draft["sendStartedAt"] = json!(started_at.timestamp());
+            }
             draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
             if local_schedule {
                 return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
@@ -5788,6 +5863,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         }
                     };
                     draft["protonDraft"] = saved["protonDraft"].clone();
+                    if !saved["serverDrafts"].is_null() {
+                        draft["serverDrafts"] = saved["serverDrafts"].clone();
+                    }
+                    if !saved["serverDraftTags"].is_null() {
+                        draft["serverDraftTags"] = saved["serverDraftTags"].clone();
+                    }
                     let saved = s.store_item(account, "drafts", draft, false)?;
                     return Ok(json!({"id":id,"revision":saved["revision"]}));
                 }
@@ -5809,6 +5890,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 ) {
                     Ok(mut t) => {
                         let mut accepted = false;
+                        let mut _saving_sent = None;
                         let mut follow = || -> Result<Value> {
                             loop {
                                 let event = t.read()?;
@@ -5821,11 +5903,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                                 } else if event["handover"] == true
                                     || event["serverDraft"].is_string()
                                     || event["serverDraftRemoved"].is_string()
+                                    || event["serverDraftTag"].is_string()
+                                    || event["serverDraftTagRemoved"].is_string()
                                 {
                                     s.checkpoint_step(account, &id, &event)?;
                                 } else if event["accepted"] == true {
                                     // Sent, whatever becomes of its Sent copy.
+                                    // Hold the in-memory Sent-copy guard before settling so
+                                    // closing right after acceptance still warns the user.
                                     accepted = true;
+                                    _saving_sent = Some(s.begin_saving_sent());
                                     let _ = s.finish_send(account, &id, "ok", json!({}));
                                     continue;
                                 } else {
@@ -5895,6 +5982,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             } else {
                 val(&result, "/error")
             };
+            let finished_at = clock().max(started_at);
             let settlement = if local {
                 let to_list = crate::provider::mime::graph_recipients(&val(&draft, "/to"))
                     .unwrap_or_else(|_| json!([]));
@@ -5907,7 +5995,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     "attachments": draft["attachments"],
                     "toRecipients": to_list,
                     "isRead": true,
-                    "receivedDateTime": now.to_rfc3339(),
+                    "receivedDateTime": finished_at.to_rfc3339(),
                     "from": {"emailAddress": {"name": config["email"], "address": config["email"]}}
                 });
                 for key in [
@@ -5927,10 +6015,13 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 sent
             } else {
                 // In the Outbox, a final refusal sent nothing: Retry may send it as it is.
-                json!({"now":now.timestamp(),"error":error_text,"outbox":in_outbox,
+                json!({"now":finished_at.timestamp(),"error":error_text,"outbox":in_outbox,
                     "neverSent":result["certificate"]==true || (in_outbox && status == "permanent")})
             };
             s.finish_send(account, &id, status, settlement)?;
+            if status == "ok" && result["ownSentCopy"].is_object() {
+                let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
+            }
             if status == "ok" {
                 let mut sent_to = vec![];
                 for field in ["to", "cc", "bcc"] {
@@ -5982,16 +6073,35 @@ fn claim_outbox(s: &Store, account: &str) -> Result<AccountSync> {
     }
 }
 
+/// A message that may have been sent and still isn't in Sent a day later
+/// on a server that keeps its own Sent copy (Gmail, Outlook, Proton) probably
+/// never went: Retry sends it again without extra confirmation, with the same
+/// Message-ID.
+pub(crate) fn send_again_offered(draft: &Value, now: i64) -> bool {
+    draft["serverSent"] == true
+        && draft["uncertainAt"].as_i64().is_some_and(|at| now - at >= 86400)
+}
+/// Plain IMAP servers don't reliably keep their own Sent copy, so resending an
+/// uncertain Outbox message requires an explicit confirmation saying it may
+/// already have gone.
+pub(crate) fn send_again_needs_confirmation(draft: &Value) -> bool {
+    draft["outbox"] == true
+        && !draft["delivery"].is_string()
+        && draft["deliveryNote"].is_string()
+        && draft["deliveryNeverSent"] != true
+        && draft["serverSent"] != true
+}
 /// Whether Retry may send an Outbox message now. A message that may already
-/// have gone is never sent again without the user editing it first.
-pub(crate) fn outbox_retry_ready(draft: &Value) -> Result<()> {
+/// have gone is not sent again until a day has shown it isn't in Sent,
+/// unless the user edits it first.
+pub(crate) fn outbox_retry_ready(draft: &Value, now: i64) -> Result<()> {
     if draft["outbox"] != true {
         return Err(crate::i18n::tr("This message is no longer in the Outbox.").into());
     }
     if draft["delivery"].is_string() {
         return Err(crate::i18n::tr("Submission is in progress").into());
     }
-    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true {
+    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true && !send_again_offered(draft, now) {
         return Err(crate::i18n::tr(
             "This message may have been sent. Check Sent, then choose Edit to send it again.",
         )

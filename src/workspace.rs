@@ -770,6 +770,9 @@ pub struct Workspace {
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
+    /// The account and displayed Outbox count captured when the
+    /// "Remove account" confirmation dialog opened, immutable across refreshes.
+    remove_account_target: Option<(String, u64)>,
     /// Per-direction text blocks for mixed-direction mail, preserved across
     /// `restore_text` when the picture worker finds no structured/image layout.
     bidi_blocks: Vec<crate::BodyBlock>,
@@ -1007,6 +1010,7 @@ impl Workspace {
             cursors: vec![],
             cursor_view: String::new(),
             delete_target: None,
+            remove_account_target: None,
             bidi_blocks: vec![],
             retranslating_detail: false,
             recent_moves: Default::default(),
@@ -5994,6 +5998,9 @@ impl Workspace {
                         self.show_attachments(&v, ui);
                         if let Some(note) = v["deliveryNote"].as_str() {
                             info.push_str(&format!(" - {}", crate::bidi::strip_bidi_controls(note)));
+                            if v["outbox"] == true && crate::jobs::send_again_offered(&v, chrono::Utc::now().timestamp()) {
+                                info.push_str(&format!(" {}", crate::i18n::tr("Still not in Sent after a day: choose Retry to send it again.")));
+                            }
                         }
                         if v["delivery"].is_string() {
                             info.push_str(&format!(" · {}", crate::i18n::tr("Check Sent before resending")));
@@ -6656,6 +6663,7 @@ impl Workspace {
         ui.set_alias_sent_unverified(false);
         ui.set_alias_input("".into());
         self.draft_base = Value::Null;
+        self.remove_account_target = None;
         self.compose_files.clear();
         self.compose_bytes = 0;
         self.attaching = 0;
@@ -7671,21 +7679,8 @@ impl Workspace {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
-                let email = acc.email.clone();
-                let unsent = acc.outbox_count;
-                self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                let mut line = crate::i18n::tr1(
-                    "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
-                    &crate::bidi::safe_address(&email),
-                );
-                if unsent > 0 {
-                    line = format!("{} {line}", crate::i18n::tr_n(
-                        "{} message in the Outbox will be deleted without being sent.",
-                        "{} messages in the Outbox will be deleted without being sent.",
-                        unsent as i64,
-                    ));
-                }
-                ui.set_status(line.into());
+                let (account, email, unsent) = (acc.id.clone(), acc.email.clone(), acc.outbox_count);
+                self.ask_remove_account(&account, &email, unsent, ui);
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -7791,7 +7786,16 @@ impl Workspace {
                 return Ok(Some(json!({"op":"outbox-edit","id":id,"revision":v["revision"]})));
             }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
-                crate::jobs::outbox_retry_ready(&v)?;
+                let now = chrono::Utc::now().timestamp();
+                if crate::jobs::send_again_needs_confirmation(&v) {
+                    self.dialog(ui, "Send again", vec![], None, &["Cancel", "Send again"]);
+                    self.draft_base = json!({"op":"outbox-retry","id":id,"revision":v["revision"],"confirmed":true});
+                    ui.set_status(
+                        crate::i18n::tr("This message may already have been sent. Send it again anyway?").into(),
+                    );
+                    return Ok(None);
+                }
+                crate::jobs::outbox_retry_ready(&v, now)?;
                 ui.set_status(crate::i18n::tr("Sending...").into());
                 return Ok(Some(json!({"op":"outbox-retry","id":id,"revision":v["revision"]})));
             }
@@ -7923,7 +7927,15 @@ impl Workspace {
                         let (_, cc) = reply_all(&v, &self.current().email);
                         json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
                     }
-                    "Edit" => v.clone(),
+                    "Edit" => {
+                        let mut cloned = v.clone();
+                        if let Some(fields) = cloned.as_object_mut() {
+                            for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
+                                fields.remove(key);
+                            }
+                        }
+                        cloned
+                    }
                     "Forward" => {
                         if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                             return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
@@ -8590,6 +8602,11 @@ impl Workspace {
                     return Ok(None);
                 }
                 let mut d = self.draft_base.clone();
+                if let Some(fields) = d.as_object_mut() {
+                    for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
+                        fields.remove(key);
+                    }
+                }
                 if action == "Schedule" {
                     d["sendAt"] = json!(chosen_time(&f(4), &f(5))?);
                 }
@@ -8661,7 +8678,16 @@ impl Workspace {
                 })));
             }
             "Remove account" => {
-                return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
+                if action != "Remove" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                // Submit the exact (account, outbox_count) snapshot shown when the dialog opened,
+                // never a later list refresh's mutated count.
+                let (account, unsent) = self
+                    .remove_account_target
+                    .clone()
+                    .ok_or(crate::i18n::tr("Select an account first."))?;
+                return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
             }
             "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
                 let expected = if form == "Discard waiting changes" { "Discard" }
@@ -8695,6 +8721,13 @@ impl Workspace {
                 }
                 return Ok(Some(json!({"op":"sender-identity","account":self.settings_account,
                     "body":{"name":name,"replyTo":reply_to.trim()}})));
+            }
+            "Send again" => {
+                if action != "Send again" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                ui.set_status(crate::i18n::tr("Sending...").into());
+                return Ok(Some(self.draft_base.clone()));
             }
             "Exit Bareed?" => {
                 if action != "Exit" {
@@ -9496,6 +9529,33 @@ impl Workspace {
     }
     /// Bareed is closing while the message in the open form is being sent.
     /// The first time, say what happens; closing again goes ahead.
+    fn ask_remove_account(&mut self, account: &str, email: &str, unsent: u64, ui: &Desktop) {
+        self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
+        self.remove_account_target = Some((account.to_owned(), unsent));
+        let mut line = crate::i18n::tr1(
+            "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+            &crate::bidi::safe_address(email),
+        );
+        if unsent > 0 {
+            line = format!("{} {line}", crate::i18n::tr_n(
+                "{} message in the Outbox will be deleted without being sent.",
+                "{} messages in the Outbox will be deleted without being sent.",
+                unsent as i64,
+            ));
+        }
+        ui.set_status(line.into());
+    }
+    /// The Outbox changed after the removal warning was shown: ask again with
+    /// the number that would go now.
+    pub fn confirm_remove_account(&mut self, account: &str, unsent: u64, ui: &Desktop) {
+        let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else {
+            return;
+        };
+        acc.outbox_count = unsent;
+        let email = acc.email.clone();
+        self.picked_account = account.to_owned();
+        self.ask_remove_account(account, &email, unsent, ui);
+    }
     pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
         if sending == 0 || self.exit_warned == Some(self.form_version) {
             return false;
@@ -9503,6 +9563,18 @@ impl Workspace {
         self.exit_warned = Some(self.form_version);
         ui.set_status(
             crate::i18n::tr("Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.").into(),
+        );
+        true
+    }
+    /// Bareed is closing right after the server accepted the message, while
+    /// the Sent copy is still being saved. Warn once; closing again goes ahead.
+    pub fn warn_exit_while_saving_sent(&mut self, saving: usize, ui: &Desktop) -> bool {
+        if saving == 0 || self.exit_warned == Some(self.form_version) {
+            return false;
+        }
+        self.exit_warned = Some(self.form_version);
+        ui.set_status(
+            crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.").into(),
         );
         true
     }
@@ -9520,6 +9592,18 @@ impl Workspace {
                 waiting as i64,
             )
             .into(),
+        );
+        true
+    }
+    /// Bareed is closing with no compose form open while a background send is
+    /// still saving its Sent copy: ask first so the Sent copy isn't cut off.
+    pub fn confirm_exit_while_saving_sent(&mut self, saving: usize, ui: &Desktop) -> bool {
+        if saving == 0 || !ui.get_form().is_empty() {
+            return false;
+        }
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
+        ui.set_status(
+            crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Exit now?").into(),
         );
         true
     }
