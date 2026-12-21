@@ -121,7 +121,7 @@ fn right_click_unselected_clears_extras_while_right_click_selected_preserves_mul
 
     // 1. Right-click unselected B (1) and choose Trash -> targets ONLY B!
     let job = v.w.row_command(1, "Trash", &v.ui).unwrap().unwrap();
-    assert_eq!(job["op"], "mail", "unselected right-click must not include stale extras: {job}");
+    assert_eq!(job["op"], "mail", "unselected right-click must not include stale extras");
     assert_eq!(job["id"], "b");
     assert!(picked(&v).iter().all(|p| !p), "extra_rows must be cleared");
 
@@ -129,7 +129,7 @@ fn right_click_unselected_clears_extras_while_right_click_selected_preserves_mul
     v.w.pick(0, &v.ui).unwrap();
     v.w.pick_with(2, true, false, &v.ui).unwrap();
     let job = v.w.row_command(2, "Trash", &v.ui).unwrap().unwrap();
-    assert_eq!(job["op"], "selection", "right-click on selected row must preserve multi-selection: {job}");
+    assert_eq!(job["op"], "selection", "right-click on selected row must preserve multi-selection");
     assert_eq!(job["body"]["messages"], json!(["a", "c"]));
 
     // 3. Plain keyboard navigation clears multi-selection extras.
