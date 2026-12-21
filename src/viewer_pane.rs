@@ -1129,10 +1129,9 @@ fn save(id: u32) {
     });
 }
 
-/// Save all attachments: one folder for every file of the message. A file
-/// already there is never replaced; the new one gets a number.
 /// Save all attachments: first the reader chooses which, every file ticked
-/// to begin with; then where.
+/// to begin with; then the one folder they all go to. A file already there
+/// is never replaced; the new one gets a number.
 pub(crate) fn save_all(sources: Vec<Source>) {
     let Some((ui, _)) = main_window() else { return };
     if sources.is_empty() {
@@ -1292,9 +1291,6 @@ fn copy_file(
     Ok((name, path))
 }
 
-/// Quick print: the whole file goes straight to this computer's default
-/// printer, a page at a time, with no window on the way. The printer gets
-/// pictures Bareed drew: nothing in the file runs.
 /// Takes the one place there is for printing. False while a file is being
 /// printed, and while an earlier print that was given up on is still
 /// stuck drawing: prints never pile up.
@@ -1312,6 +1308,9 @@ impl Drop for PrintPlace {
     }
 }
 
+/// Quick print: the whole file goes straight to this computer's default
+/// printer, a page at a time, with no window on the way. The printer gets
+/// pictures Bareed drew: nothing in the file runs.
 pub(crate) fn quick_print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
     let Some(place) = may_print() else {
