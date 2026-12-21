@@ -1159,24 +1159,28 @@ mod tests {
 
         // 5. Single-image regression: 9 decoy NonUrl QRs + 10th URL QR in ONE
         //    image (past the old per-image .take(8) cap; 10*3 = 30 <= 32 finders)
-        //    must still detect UrlHost within budget.
-        let (dw, dh, small_decoy) = make_qr_v2_l_rgba(b"DECOY PLAIN TEXT", 3);
-        let (pw, ph, small_phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 3);
+        //    must still detect UrlHost within budget. Use asymmetric 5x2 spacing
+        //    (cell_w=70, cell_h=416) so no cross-QR capstone pair can tie a QR's
+        //    own 1:1 square finder symmetry score (0.0) in rqrr's matcher.
+        let (dw, dh, small_decoy) = make_qr_v2_l_rgba(b"DECOY PLAIN TEXT", 2);
+        let (pw, ph, small_phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 2);
         assert_eq!((dw, dh), (pw, ph));
-        let cols = 4usize;
-        let rows = 3usize;
-        let pad = 12usize;
-        let cell_w = dw as usize + pad;
-        let cell_h = dh as usize + pad;
-        let sheet_w = cols * cell_w + pad;
-        let sheet_h = rows * cell_h + pad;
+        let cols = 5usize;
+        let rows = 2usize;
+        let margin = 8usize;
+        let pad_x = 4usize;
+        let pad_y = 350usize;
+        let cell_w = dw as usize + pad_x;
+        let cell_h = dh as usize + pad_y;
+        let sheet_w = margin * 2 + (cols - 1) * cell_w + dw as usize;
+        let sheet_h = margin * 2 + (rows - 1) * cell_h + dh as usize;
         assert!(sheet_w <= MAX_QR_SCAN_DIM as usize && sheet_h <= MAX_QR_SCAN_DIM as usize);
         let mut ten_in_one = vec![255u8; sheet_w * sheet_h * 4];
         for slot in 0..10usize {
             let gx = slot % cols;
             let gy = slot / cols;
-            let ox = pad + gx * cell_w;
-            let oy = pad + gy * cell_h;
+            let ox = margin + gx * cell_w;
+            let oy = margin + gy * cell_h;
             let src = if slot < 9 {
                 small_decoy.as_slice()
             } else {
