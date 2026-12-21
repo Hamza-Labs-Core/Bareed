@@ -344,6 +344,12 @@ fn partial_file(cache: &Path) -> PathBuf {
     // Windows runs only files named as programs.
     cache.join(format!("BareedSetup-partial{}", std::env::consts::EXE_SUFFIX))
 }
+/// Where 0.6.55 kept the download on Windows, before the name ended as a
+/// program's. Nothing uses it now; it goes when Bareed starts.
+#[cfg(windows)]
+fn old_partial_file(cache: &Path) -> PathBuf {
+    cache.join("BareedSetup-partial")
+}
 fn partial_record(cache: &Path) -> PathBuf {
     cache.join("BareedSetup-partial.json")
 }
@@ -394,16 +400,27 @@ fn forget_partial(cache: &Path) {
 }
 
 /// Deletes a kept setup for `running` or an earlier version: it has nothing
-/// left to install.
-fn forget_installed(cache: &Path, running: &str) {
-    let Ok(record) = open_private_existing(&partial_record(cache)) else { return };
+/// left to install. False when it stays because setup is still running from
+/// it: its record stays too, so a later call tries again.
+fn forget_installed(cache: &Path, running: &str) -> bool {
+    #[cfg(windows)]
+    if crate::security::plain(&old_partial_file(cache), false).unwrap_or(false) {
+        let _ = fs::remove_file(old_partial_file(cache));
+    }
+    let Ok(record) = open_private_existing(&partial_record(cache)) else { return true };
     let kept = serde_json::from_reader::<_, Partial>(record.take(4096)).ok();
     let older = |kept: &Partial| {
         Version::parse(&kept.version).ok().zip(Version::parse(running).ok()).is_none_or(|(k, r)| k <= r)
     };
     if kept.as_ref().is_none_or(older) {
-        forget_partial(cache);
+        if let Err(e) = fs::remove_file(partial_file(cache)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return false;
+            }
+        }
+        let _ = fs::remove_file(partial_record(cache));
     }
+    true
 }
 
 fn open_private_existing(path: &Path) -> Result<fs::File> {
@@ -705,6 +722,8 @@ fn before_restart(form: &str, busy: bool, pending: bool, saving: bool) -> Before
 }
 
 thread_local! { static STAGED: RefCell<Option<Ready>> = const { RefCell::new(None) }; }
+// A kept setup that could not be deleted at start-up, tried again each tick.
+thread_local! { static LEFT_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 fn blocked(ui: &Desktop, state: StatusState) {
     crate::UPDATING.store(false, std::sync::atomic::Ordering::Release);
@@ -1169,6 +1188,9 @@ fn background_check(ui: &Desktop, cache: &std::path::Path) {
 fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
     slint::Timer::single_shot(RECHECK_TICK, move || {
         let Some(ui) = weak.upgrade() else { return };
+        if LEFT_BEHIND.get() && forget_installed(&cache, CURRENT) {
+            LEFT_BEHIND.set(false);
+        }
         if RECHECK.with(|r| r.borrow_mut().due(clock(), awake())) {
             background_check(&ui, &cache);
         }
@@ -1183,7 +1205,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
         return;
     }
     let cache = profile.join("updates");
-    forget_installed(&cache, CURRENT);
+    LEFT_BEHIND.set(!forget_installed(&cache, CURRENT));
     let weak = ui.as_weak();
     let manual_cache = cache.clone();
     ui.on_update(move |install| {
@@ -1784,6 +1806,47 @@ mod tests {
         let arrived = fs::metadata(partial_file(&folder)).unwrap().len();
         assert_eq!(arrived, 2 * 65536);
         assert!(fetch.used() >= arrived, "{} < {arrived}", fetch.used());
+    }
+
+    #[test]
+    fn a_kept_setup_in_use_is_deleted_later() {
+        let fetch = Fetch::new();
+        let folder = fetch.folder();
+        crate::security::directory(&folder).unwrap();
+        fs::write(partial_file(&folder), b"setup").unwrap();
+        Partial { version: "1.0.0".into(), sha256: String::new(), tag: None, used: 0 }.save(&folder).unwrap();
+        #[cfg(windows)]
+        {
+            // Setup runs from it: Windows refuses to delete it.
+            use std::os::windows::fs::OpenOptionsExt;
+            let running = fs::File::options().read(true).share_mode(1).open(partial_file(&folder)).unwrap();
+            assert!(!forget_installed(&folder, "1.0.0"));
+            assert!(partial_file(&folder).is_file() && partial_record(&folder).is_file());
+            drop(running);
+        }
+        assert!(forget_installed(&folder, "1.0.0"));
+        assert!(!partial_file(&folder).exists() && !partial_record(&folder).exists());
+        assert!(forget_installed(&folder, "1.0.0"), "nothing left is done");
+    }
+
+    /// 0.6.55 kept the download under a name without ".exe".
+    #[cfg(windows)]
+    #[test]
+    fn the_download_0_6_55_kept_goes_at_start_up() {
+        let fetch = Fetch::new();
+        let folder = fetch.folder();
+        crate::security::directory(&folder).unwrap();
+        fs::write(old_partial_file(&folder), b"old setup").unwrap();
+        fs::write(partial_file(&folder), b"newer setup").unwrap();
+        Partial { version: "2.0.0".into(), sha256: String::new(), tag: None, used: 0 }.save(&folder).unwrap();
+        assert!(forget_installed(&folder, "1.0.0"));
+        assert!(!old_partial_file(&folder).exists());
+        assert!(partial_file(&folder).is_file() && partial_record(&folder).is_file());
+        // Also with no record of its own.
+        fs::write(old_partial_file(&folder), b"old setup").unwrap();
+        fs::remove_file(partial_record(&folder)).unwrap();
+        assert!(forget_installed(&folder, "1.0.0"));
+        assert!(!old_partial_file(&folder).exists());
     }
 
     #[cfg(windows)]

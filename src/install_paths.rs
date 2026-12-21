@@ -48,7 +48,25 @@ pub fn installed_lock() -> io::Result<Option<fs::File>> {
     guard.try_lock_shared().map_err(|_| {
         io::Error::other("Bareed Setup is updating the app. Try again when it finishes.")
     })?;
+    forget_set_aside(&dest);
     Ok(Some(guard))
+}
+
+/// Where setup keeps what an unfinished uninstall left while it installs.
+#[allow(dead_code)]
+pub fn set_aside(dir: &Path) -> PathBuf {
+    dir.with_file_name(".bareed-unfinished-uninstall")
+}
+
+/// Deletes what an earlier setup set aside and could not delete. Called
+/// with the install lock shared, so no setup is running, and only once the
+/// app is in place.
+#[allow(dead_code)]
+pub fn forget_set_aside(dir: &Path) {
+    let aside = set_aside(dir);
+    if plain(&aside, true) && managed_version(dir).is_ok() {
+        let _ = fs::remove_dir_all(aside);
+    }
 }
 
 pub const UPDATE_FAILED: &str = "--update-failed";
@@ -225,6 +243,31 @@ pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
     let value = fs::read_to_string(marker)
         .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
     Ok(value.trim().parse()?)
+}
+
+#[test]
+fn bareed_deletes_what_setup_left_aside_once_it_is_installed() {
+    let temp = tempfile::tempdir().unwrap();
+    let current = temp.path().join("current");
+    let aside = set_aside(&current);
+    let leftover = || {
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("BareedUninstall.exe"), b"old").unwrap();
+    };
+    // Not while the folder isn't an install: setup puts it back from there.
+    leftover();
+    forget_set_aside(&current);
+    assert!(aside.join("BareedUninstall.exe").is_file());
+    fs::create_dir_all(executable(&current).parent().unwrap()).unwrap();
+    fs::write(executable(&current), b"app").unwrap();
+    #[cfg(target_os = "macos")]
+    let marker = current.join("Contents/Resources/.bareed-version");
+    #[cfg(not(target_os = "macos"))]
+    let marker = current.join(".bareed-version");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(marker, "1.0.0").unwrap();
+    forget_set_aside(&current);
+    assert!(!aside.exists() && executable(&current).is_file());
 }
 
 #[test]
