@@ -126,6 +126,9 @@ impl Client {
             rotated = true;
             if self.channel.is_some() {
                 let next = self.exchange(json!({"refreshProton":true}))?;
+                if next["unreachable"] == true {
+                    return Err(Box::new(net::Unreachable(val(&next, "/error"))));
+                }
                 if next["error"].is_string() {
                     return Err(super::smtp::Permanent(
                         "Proton sign-in expired. Reconnect the mailbox.".into(),
@@ -503,7 +506,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         "attachments" | "body" => {
             io.emit(&api.fetch(&users, &required(data, "/remote")?, op == "attachments")?)
         }
-        "send" | "draft" => io.emit(&api.submit(&users, &data["body"], op == "send")?),
+        "send" | "draft" => io.emit(&api.submit_with(&users, &data["body"], op == "send", data["steps"] == true)?),
         "folder" => {
             if data["ensure"] == true {
                 let (folders, _) = api.labels()?;

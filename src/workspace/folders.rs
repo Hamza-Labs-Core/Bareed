@@ -313,16 +313,27 @@ impl Workspace {
             if groups.len() < 2 {
                 continue;
             }
-            let mut slots: Vec<usize> = groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
-            slots.sort_unstable();
+            let first = groups.iter().flat_map(|(_, g)| g.iter().copied()).min().unwrap_or(0);
+            let in_groups: std::collections::HashSet<usize> =
+                groups.iter().flat_map(|(_, g)| g.iter().copied()).collect();
             groups.sort_by_cached_key(|(id, _)| leaf_key(id));
-            let picked: Vec<_> = groups
-                .into_iter()
-                .flat_map(|(_, g)| g.into_iter().map(|i| folders[i].clone()))
-                .collect();
-            for (slot, f) in slots.into_iter().zip(picked) {
-                folders[slot] = f;
+            let mut rebuilt = Vec::with_capacity(folders.len());
+            for (i, f) in folders.iter().enumerate() {
+                if i < first && !in_groups.contains(&i) {
+                    rebuilt.push(f.clone());
+                }
             }
+            for (_, g) in groups {
+                for i in g {
+                    rebuilt.push(folders[i].clone());
+                }
+            }
+            for (i, f) in folders.iter().enumerate() {
+                if i >= first && !in_groups.contains(&i) {
+                    rebuilt.push(f.clone());
+                }
+            }
+            folders.clone_from_slice(&rebuilt);
         }
     }
 
@@ -403,14 +414,23 @@ impl Workspace {
         } else {
             None
         };
+        let label_reason = || Some(crate::i18n::tr("This is a label, not a folder of its own.").to_owned());
         let empty = if view {
             view_reason()
+        } else if label {
+            label_reason()
         } else if native && !matches!(id, "3" | "4") {
             Some(crate::i18n::tr("Proton Mail empties only Trash and Spam.").to_owned())
         } else {
             None
         };
-        let mark = if view { view_reason() } else { None };
+        let mark = if view {
+            view_reason()
+        } else if label {
+            label_reason()
+        } else {
+            None
+        };
         let has_children = self.has_subfolders(id);
         let sort_reason = if has_children { None } else { Some(crate::i18n::tr("This folder has no subfolders.").to_owned()) };
 

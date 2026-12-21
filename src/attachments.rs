@@ -73,25 +73,46 @@ pub fn safe_name(name: &str) -> String {
             c => c,
         })
         .collect();
-    clean = clean.trim_matches(|c: char| c.is_whitespace() || c == '.').to_owned();
-    if clean.is_empty() {
-        clean = "attachment".into();
-    }
-    let (stem, ext) = split(&clean);
-    let stem = if reserved(stem) { format!("_{stem}") } else { stem.to_owned() };
-    let ext: String = ext.chars().take(20).collect();
-    let room = if ext.is_empty() { 120 } else { 120usize.saturating_sub(ext.chars().count() + 1) };
-    let byte_room = if ext.is_empty() { NAME_BYTES } else { NAME_BYTES.saturating_sub(ext.len() + 1) };
-    let mut stem: String = stem.chars().take(room).collect();
-    while stem.len() > byte_room {
-        stem.pop();
-    }
-    let stem = stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    let stem = if stem.is_empty() { "attachment" } else { stem };
-    if ext.is_empty() {
-        stem.to_owned()
-    } else {
-        format!("{stem}.{ext}")
+    loop {
+        clean = clean.trim_matches(|c: char| c.is_whitespace() || c == '.').to_owned();
+        if clean.is_empty() {
+            clean = "attachment".into();
+        }
+        let (raw_stem, raw_ext) = split(&clean);
+        let ext: String = raw_ext.chars().take(20).collect();
+        // Cut here, an extension can end in spaces that Windows drops again:
+        // "a.lnk" and spaces and more would be written as "a.lnk".
+        let trimmed = ext.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if trimmed.is_empty() && !ext.is_empty() {
+            clean = raw_stem.to_owned();
+            continue;
+        }
+        let ext = trimmed;
+        let room = if ext.is_empty() { 120 } else { 120usize.saturating_sub(ext.chars().count() + 1) };
+        let byte_room = if ext.is_empty() { NAME_BYTES } else { NAME_BYTES.saturating_sub(ext.len() + 1) };
+        let mut stem: String = raw_stem.chars().take(room).collect();
+        while stem.len() > byte_room {
+            stem.pop();
+        }
+        let stem = stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        let stem = if stem.is_empty() { "attachment" } else { stem };
+        let stem = if reserved(stem) {
+            let mut s = format!("_{stem}");
+            if s.chars().count() > room {
+                s = s.chars().take(room).collect();
+            }
+            while s.len() > byte_room {
+                s.pop();
+            }
+            s.trim_end_matches(|c: char| c.is_whitespace() || c == '.').to_owned()
+        } else {
+            stem.to_owned()
+        };
+        return if ext.is_empty() {
+            stem
+        } else {
+            format!("{stem}.{ext}")
+        };
     }
 }
 
@@ -785,7 +806,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for name in ["evil.library-ms", "EVIL.URL", "a.scf", "a.lnk", "a.search-ms .", "a.searchconnector-ms",
             "a.settingcontent-ms", "a.appref-ms", "a.desktop", "a.theme", "\u{2067}report.lnk", "report.pdf.lnk",
-            "a\u{202E}fdp.url", "..\\a.url", "Desktop.ini", "AUTORUN.INF"]
+            "a\u{202E}fdp.url", "..\\a.url", "Desktop.ini", "AUTORUN.INF",
+            // The end of a long extension is cut off, and spaces before the cut with it.
+            &format!("a.lnk{}x", " ".repeat(17)), &format!("a.lnk{}x", " ".repeat(60)), &format!("a.lnk.{}x", "\u{a0}".repeat(30))]
         {
             assert!(leaky(name), "{name:?}");
             assert!(risky(name) || name == "Desktop.ini", "{name:?}");
@@ -812,6 +835,14 @@ mod tests {
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name("...hidden.pdf"), "hidden.pdf");
         assert_eq!(safe_name("report.pdf.  ..."), "report.pdf");
+        assert_eq!(safe_name(&format!("a.lnk{}x", " ".repeat(17))), "a.lnk");
+        assert_eq!(safe_name(&format!("con.{}x", " ".repeat(30))), "_con");
+        // Truncating and trimming a long stem must not expose a reserved device name.
+        assert_eq!(safe_name(&format!("CON{}a.pdf", " ".repeat(120))), "_CON.pdf");
+        // Many empty-after-trim trailing extensions stay in O(1) stack space.
+        let deep = format!("report{}", format!(".{}x", " ".repeat(25)).repeat(5000));
+        assert_eq!(safe_name(&deep), "report");
+        assert_eq!(safe_name("a.12345678901234567890xyz"), "a.12345678901234567890");
         assert_eq!(safe_name("CON"), "_CON");
         assert_eq!(safe_name("con.txt"), "_con.txt");
         assert_eq!(safe_name("Nul.tar.gz"), "_Nul.tar.gz");

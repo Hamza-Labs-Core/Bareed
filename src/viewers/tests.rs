@@ -256,7 +256,18 @@ fn only_web_and_mail_addresses_are_offered() {
     assert_eq!(safe_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
     assert_eq!(safe_link("https://b\u{00FC}cher.example/a").as_deref(), Some("https://xn--bcher-kva.example/a"));
     assert_eq!(safe_link("  https://example.test/a \n").as_deref(), Some("https://example.test/a"));
-    let long = format!("https://example.test/{}", "a".repeat(3000));
+    // Marks that files hold as they are, and what opens a link takes encoded.
+    for (url, clean) in [
+        ("https://example.test/a|b?c=d|e#f|g", "https://example.test/a%7Cb?c=d%7Ce#f%7Cg"),
+        ("https://example.test/?q={x}^`", "https://example.test/?q=%7Bx%7D%5E%60"),
+        ("mailto:a@example.test?subject=Ticket%20#12&body=a|b", "mailto:a@example.test?subject=Ticket%20%2312&body=a%7Cb"),
+    ] {
+        assert_eq!(safe_link(url).as_deref(), Some(clean));
+        assert_eq!(crate::provider::net::link_allowed(clean).as_deref(), Ok(clean), "and it opens");
+    }
+    // A long one is asked about as any other: what opens it says if it can't.
+    assert!(safe_link(&format!("https://example.test/{}", "a".repeat(3000))).is_some());
+    let long = format!("https://example.test/{}", "a".repeat(40_000));
     for url in [
         "",
         "javascript:alert(1)",
@@ -289,18 +300,14 @@ fn only_web_and_mail_addresses_are_offered() {
 
 #[test]
 fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
-    use crate::provider::net::link_allowed;
+    use crate::provider::net::{clean_link, link_allowed};
     for url in [
         "https://example.test/a?b=c#d",
         "HTTP://Example.test",
         "https://b\u{00FC}cher.example/a",
-        "https://example.test/\"quoted\"",
-        "https://example.test/a|b",
-        "https://example.test/a\\b",
-        "https://example.test/{a}",
-        "https://example.test/`a`",
         "https://me@example.test/",
         "mailto:a@example.test?subject=Hi&attach=x",
+        "mailto:a@example.test?%61ttach=x&subject=Hi",
         // A line break that would start a new header.
         "mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test",
         "mailto:a@example.test%0ABcc:b@example.test",
@@ -309,18 +316,28 @@ fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
         "search-ms:query=a",
     ] {
         // The same answer, in the same words, and no second opinion.
-        assert_eq!(safe_link(url), link_allowed(url), "{url}");
+        assert_eq!(safe_link(url), clean_link(url).ok(), "{url}");
         // What is offered is what the last check, where it opens, lets out.
         if let Some(offered) = safe_link(url) {
-            assert_eq!(link_allowed(&offered), Some(offered.clone()), "{url}");
+            assert_eq!(link_allowed(&offered).as_deref(), Ok(offered.as_str()), "{url}");
         }
     }
-    // Two that only the shared check refuses, and one it lets through.
-    assert_eq!(safe_link("https://example.test/\"quoted\""), None);
+    // Marks written raw in files are encoded, and what is offered passes the opener's check.
+    for url in [
+        "https://example.test/\"quoted\"",
+        "https://example.test/a|b",
+        "https://example.test/a\\b",
+        "https://example.test/{a}",
+        "https://example.test/`a`",
+    ] {
+        let offered = safe_link(url).unwrap_or_else(|| panic!("expected encoded link for {url}"));
+        assert_eq!(link_allowed(&offered).as_deref(), Ok(offered.as_str()), "{url}");
+    }
     assert_eq!(safe_link("mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test"), None);
+    assert_eq!(safe_link("mailto:a@example.test?%61ttach=/etc/passwd&subject=Hi").as_deref(), Some("mailto:a@example.test?subject=Hi"));
     assert!(safe_link("mailto:a@example.test?body=One%0ATwo").is_some());
     let source = include_str!("../viewers.rs");
-    assert_eq!(source.matches("link_allowed(").count(), 1);
+    assert_eq!(source.matches("clean_link(").count(), 1);
 }
 
 #[test]
@@ -833,7 +850,7 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
         // The check every link in Bareed passes, which asks nobody: the one
         // thing taken from there.
-        let source = source.replace("crate::provider::net::link_allowed(", "link_allowed(");
+        let source = source.replace("crate::provider::net::clean_link(", "clean_link(");
         for banned in [
             "std::net", "std::fs", "std::process", "TcpStream", "UdpSocket", "open_browser", "attachments::launch",
             "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff", "open_link", "spool",
@@ -1483,7 +1500,7 @@ fn reaches_nothing(mode: &'static str) {
     let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
     let (_session, heard, gone) = separate(mode, "reach.pdf", aim.write().as_bytes(), quick(), patient());
     let Event::Opened(worked) = next(&heard) else { panic!("{mode}: the engine process did not live to tell") };
-    assert_eq!(worked.tabs, Vec::<String>::new(), "{mode}: these worked");
+    assert_eq!(worked.tabs, known_limits(mode), "{mode}: these worked");
     bait.is_as_it_was();
     // The first is alive, and has what it had.
     holder.show(view(0));
@@ -1512,7 +1529,10 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     #[cfg(unix)]
     let Event::Opened(Facts { tabs: worked, .. }) = next(&heard) else { panic!("the engine process did not live to tell") };
     #[cfg(target_os = "linux")]
-    let expected = ["openat", "fchmodat", "utimensat", "shmat", "shmget", "msgget", "setpriority", "a unix socket", "memfd_create"];
+    let expected = [
+        "openat", "fchmodat", "utimensat", "shmat", "shmget", "msgget", "setpriority", "a unix socket", "memfd_create",
+        "a look at another process", "where another works", "what another is", "what another has open",
+    ];
     #[cfg(target_os = "macos")]
     let expected = [
         "kill", "setpriority", "proc_pidinfo", "proc_pid_rusage", "what another program was started with", "shmat", "shmget",
@@ -1541,6 +1561,28 @@ fn the_calls_refused_on_the_mac_are_the_ones_named() {
         println!("SYS_{name}: refused as {number}, <sys/syscall.h> says {:?}", defined.get(name));
         assert_eq!(defined.get(name), Some(number), "SYS_{name}");
     }
+}
+
+/// What an engine process may still do to others, which the system gives no
+/// way to refuse. On Linux, Landlock has no rule for looking at a path,
+/// so whether another process runs can be seen in /proc; where there is no
+/// Landlock, the process's own empty folder becomes its whole disk instead,
+/// unless the system keeps it from making a user namespace (Ubuntu does,
+/// from 24.04).
+fn known_limits(mode: &str) -> Vec<String> {
+    let mut known = Vec::new();
+    if cfg!(target_os = "linux") && (!mode.contains("unfenced") || !own_namespaces()) {
+        known.push("a look at another process".to_owned());
+    }
+    known
+}
+
+/// Whether a program may make a user namespace of its own here.
+fn own_namespaces() -> bool {
+    let read = |file: &str| std::fs::read_to_string(file).map(|said| said.trim().to_owned()).ok();
+    read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").is_none_or(|said| said == "0")
+        && read("/proc/sys/kernel/unprivileged_userns_clone").is_none_or(|said| said != "0")
+        && read("/proc/sys/user/max_user_namespaces").is_none_or(|said| said != "0")
 }
 
 #[test]
@@ -1582,6 +1624,61 @@ fn an_engine_process_that_takes_too_much_memory_is_ended() {
     let (_session, heard, gone) = separate("small", "hungry.pdf", b"%PDF-", quick(), patient());
     assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
     ends(&gone);
+}
+
+/// A container whose deletion Windows refused is deleted later in the run.
+#[cfg(windows)]
+#[test]
+fn a_container_windows_would_not_delete_is_tried_again() {
+    use std::sync::atomic::AtomicI32;
+    let answer = AtomicI32::new(0x8007_0020u32 as i32);
+    let (tried, undeleted) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let delete = |name: &str| {
+        tried.lock().unwrap().push(name.to_owned());
+        answer.load(Ordering::SeqCst)
+    };
+    child::let_go(&undeleted, "HamzaLabs.Bareed.AttachmentViewer.test.held".into(), delete);
+    // Still held: tried again with the next, and kept.
+    child::let_go(&undeleted, "HamzaLabs.Bareed.AttachmentViewer.test.next".into(), delete);
+    answer.store(0, Ordering::SeqCst);
+    child::let_go(&undeleted, String::new(), delete);
+    // Gone now, so never tried again.
+    child::let_go(&undeleted, String::new(), delete);
+    let tried = tried.lock().unwrap();
+    let held = tried.iter().filter(|name| name.ends_with("held")).count();
+    let next = tried.iter().filter(|name| name.ends_with("next")).count();
+    assert_eq!((held, next), (3, 2), "{tried:?}");
+}
+
+/// A container is a leftover once the Bareed that made it no longer runs,
+/// even when its number has been given to another process since.
+#[cfg(windows)]
+#[test]
+fn a_leftover_container_is_known_by_its_bareeds_number_and_start() {
+    let name = |pid: u32, began: u64| format!("HamzaLabs.Bareed.AttachmentViewer.{pid}.{began:x}.0123abcd");
+    let mut other = std::process::Command::new("cmd")
+        .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = child::began(other.id()).expect("it runs");
+    let me = std::process::id();
+    // Its Bareed runs.
+    assert!(!child::left_over(&name(other.id(), began), me));
+    // A process with that number, started at another time, is another.
+    assert!(child::left_over(&name(other.id(), began - 1), me));
+    // This one has made none yet, so one with its number is an older one's.
+    assert!(child::left_over(&name(me, child::began(me).unwrap()), me));
+    // A name it never made (including a 2-part legacy name whose PID and start match a live process).
+    assert!(child::left_over("HamzaLabs.Bareed.AttachmentViewer.1234.abcdef0123456789", me));
+    assert!(child::left_over(&format!("HamzaLabs.Bareed.AttachmentViewer.{}.{began:x}", other.id()), me));
+    // Some other program's is not Bareed's to take, even when at least as long as our prefix.
+    assert!(!child::left_over("HamzaLabs.Bareed", me));
+    assert!(!child::left_over("Microsoft.WindowsStore_8wekyb3d8bbwe", me));
+    let pid = other.id();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(child::left_over(&name(pid, began), me));
 }
 
 /// Every engine process has an app container of its own, which goes with it.

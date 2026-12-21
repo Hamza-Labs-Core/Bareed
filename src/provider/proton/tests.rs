@@ -360,7 +360,7 @@ fn login_unlock_sign_and_send() {
                 json!({"KeySalts":[{"ID":"key","KeySalt":B64.encode([0;16])}]})
             }
             "/core/v4/addresses" => {
-                json!({"Addresses":[{"ID":"address","Send":1,"Status":1,"Email":"test@example.test","Keys":[address_key]}]})
+                json!({"Addresses":[{"ID":"address","Send":1,"Status":1,"Email":"test@example.test","DisplayName":"حمزة العلي","Keys":[address_key]}]})
             }
             "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
             "/mail/v4/messages/m" => {
@@ -369,6 +369,8 @@ fn login_unlock_sign_and_send() {
             "/mail/v4/messages" => {
                 let draft: Value = serde_json::from_str(&r.body).unwrap();
                 assert_eq!(draft["Message"]["AddressID"], "address");
+                // Proton sends under the address's display name, Arabic included.
+                assert_eq!(draft["Message"]["Sender"]["Name"], "حمزة العلي");
                 assert!(draft["AttachmentKeyPackets"].is_object());
                 json!({"Message":{"ID":"draft"}})
             }

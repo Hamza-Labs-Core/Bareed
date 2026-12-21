@@ -79,6 +79,23 @@ const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short IPC deadline for background contact/directory photo fetches.
 const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The mail process ended, hung or sent nonsense, rather than answering.
+#[derive(Debug)]
+struct WorkerLost(String);
+impl std::fmt::Display for WorkerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for WorkerLost {}
+fn lost(why: impl ToString) -> Box<dyn std::error::Error> {
+    Box::new(WorkerLost(why.to_string()))
+}
+/// How many times one sync starts the mail process again to get past
+/// messages that stop it. What was skipped stays skipped, so the next sync
+/// goes on from there.
+const MAX_RESTARTS: usize = 20;
+
 enum IpcLine {
     Line(zeroize::Zeroizing<Vec<u8>>),
     Eof,
@@ -324,7 +341,7 @@ impl<'a> Transport<'a> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
             }
             // Poll cancellation even while refreshing credentials. An update
             // alone must not interrupt an in-flight token exchange and commit.
@@ -337,24 +354,24 @@ impl<'a> Transport<'a> {
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(crate::i18n::tr("The mail provider process ended before confirming the operation.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider process ended before confirming the operation.")));
                 }
                 Ok(IpcLine::Oversized) => {
-                    return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider sent an oversized IPC response.")));
                 }
-                Ok(IpcLine::Err(e)) => return Err(e.into()),
+                Ok(IpcLine::Err(e)) => return Err(lost(e)),
                 Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
                 }
             };
-            let event: Value = serde_json::from_slice(&buf)?;
+            let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
             if event["refreshProton"] == true {
                 let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
                 {
                     Ok(next) => next,
                     Err(e) => {
-                        self.write(&json!({"error":e.to_string()}))?;
+                        self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}))?;
                         continue;
                     }
                 };
@@ -397,6 +414,15 @@ impl<'a> Transport<'a> {
 pub(crate) fn checked_reply(v: Value) -> Result<Value> {
     checked(v)
 }
+/// No server answered: the connection is down.
+#[derive(Debug)]
+pub(crate) struct Offline(String);
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Offline {}
 fn checked(v: Value) -> Result<Value> {
     if v["notApplied"] == true
         || v["outcomeUnknown"] == true
@@ -416,6 +442,9 @@ fn checked(v: Value) -> Result<Value> {
         }
         if e == crate::categories::NEEDS_CONSENT || e == crate::provider::oauth::EXPIRED {
             return Err(crate::store::terminal_err(crate::i18n::tr_str(e)));
+        }
+        if v["unreachable"] == true {
+            return Err(Box::new(Offline(crate::i18n::tr_str(e))));
         }
         return Err(crate::i18n::tr_str(e).into());
     }
@@ -2437,7 +2466,19 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
     Ok(note)
 }
 fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
-    sync_mail(s, account, now, false)
+    let synced = sync_mail(s, account, now, false);
+    let sample = s.config(account)?["provider"] == "sample";
+    match &synced {
+        // The connection is back: waiting mail goes now rather than at the
+        // end of its pause. A sync that works while sending doesn't says
+        // nothing new, so the pauses between tries keep growing.
+        Ok(_) if !sample && s.online.came_back(account) => {
+            let _ = s.wake_outbox(account, now.timestamp());
+        }
+        Err(e) if e.is::<Offline>() => s.online.lost(account),
+        _ => {}
+    }
+    synced
 }
 /// One bounded write buffer. A checkpoint can lag committed mail (replay
 /// is idempotent), but must never precede the membership writes.
@@ -2512,7 +2553,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     };
     let mut fresh = vec![];
     let mut new_inbox_ids: Vec<String> = vec![];
-    let (mut cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+    let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
             .as_object_mut()
@@ -2544,28 +2585,63 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     // If an earlier policy-backfill sync was interrupted with outstanding
     // header fetches, strip saved mid-folder scan checkpoints so this pass
     // rescans from the top rather than resuming past those missing messages.
-    let mut sync_cursors = cursors.clone();
-    if recover_images && !pending_headers.is_empty() {
-        if let Some(map) = sync_cursors.as_object_mut() {
-            for state in map.values_mut() {
-                if let Some(obj) = state.as_object_mut() {
-                    obj.remove("scan");
+    let open = |cursors: &Value, rescan: bool, skip: &std::collections::HashMap<String, u64>| {
+        let mut sync_cursors = cursors.clone();
+        if rescan {
+            if let Some(map) = sync_cursors.as_object_mut() {
+                for state in map.values_mut() {
+                    if let Some(obj) = state.as_object_mut() {
+                        obj.remove("scan");
+                    }
                 }
             }
         }
-    }
-    let mut t = Transport::open(
-        s,
-        &config,
-        json!({
-            "op": "sync",
-            "cursors": sync_cursors,
-            "backfill": s.conversation_backfill(account)?,
-            "policyBackfill": recover_images
-        }),
-    )?;
+        Transport::open(
+            s,
+            &config,
+            json!({
+                "op": "sync",
+                "cursors": sync_cursors,
+                "backfill": s.conversation_backfill(account)?,
+                "policyBackfill": recover_images,
+                "skip": skip
+            }),
+        )
+    };
+    // What the folders were synced to before this sync, whatever part of it
+    // is done when the mail process has to be started again.
+    let known = cursors.clone();
+    // The message the mail process is on, and those that stopped it.
+    let mut reading: Option<String> = None;
+    let mut skip = std::collections::HashMap::<String, u64>::new();
+    let mut restarts = 0;
+    let mut t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
     loop {
-        let mut event = checked(t.read()?)?;
+        let event = match t.read() {
+            Err(e) if e.is::<WorkerLost>() && restarts < MAX_RESTARTS && reading.is_some() => {
+                let attempt = skip.entry(reading.take().unwrap_or_default()).or_default();
+                *attempt += 1;
+                if *attempt > 2 {
+                    return Err(e);
+                }
+                restarts += 1;
+                tracing::warn!(account, error = %e, "skipping a message that stopped the mail process");
+                drop(t);
+                snapshot.flush()?;
+                snapshot.full = false;
+                begun.clear();
+                (cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+                t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
+                continue;
+            }
+            event => event?,
+        };
+        let mut event = checked(event)?;
+        if let Some(remote) = event["reading"].as_str() {
+            reading = Some(remote.to_owned());
+            continue;
+        }
+        reading = None;
         if event["ok"] == true {
             break;
         }
@@ -2774,8 +2850,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
             let folder_id = val(msg, "/folder");
-            let had_folder_cursor = (!folder_id.is_empty() && !cursors[&folder_id].is_null())
-                || (config["provider"] == "proton-native" && !cursors["proton"].is_null());
+            let had_folder_cursor = (!folder_id.is_empty() && !known[&folder_id].is_null())
+                || (config["provider"] == "proton-native" && !known["proton"].is_null());
             let id = if inbox {
                 s.merge_incoming_synced(
                     account,
@@ -3324,7 +3400,7 @@ fn policy_headers_locked(
     if let Some((expected, raw)) = fetched_headers {
         if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
         let mut patch = json!({});
-        let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
+        let parsed = mail_parser::MessageParser::default().parse_headers(crate::provider::mime::within(raw.as_bytes()));
         let pairs: Vec<(&str, &str)> = parsed.iter().flat_map(|m| m.headers_raw()).collect();
         crate::pictures::apply_policy_headers(&mut patch, pairs.iter().copied());
         if !pairs.is_empty() {
@@ -5090,6 +5166,38 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"signature":signature}));
         }
+        "sender-identity" => {
+            let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;
+            return Ok(json!({"ok":true,"identity":saved}));
+        }
+        "outbox-edit" => {
+            // Out of the Outbox while it is being edited, as in Outlook: the
+            // timer must not send the old text behind the open form.
+            let _guard = claim_outbox(s, account)?;
+            let mut draft = s.record(account, "drafts", &id)?;
+            if draft["revision"] != req["revision"] || !crate::timed::outbox_waiting(&draft) {
+                return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
+            }
+            crate::timed::clear_schedule(&mut draft);
+            let draft = s.store_item(account, "drafts", draft, false)?;
+            s.mail_retries.reset(account, &id);
+            return Ok(json!({"cancelled":true,"edit":true,"id":id,"revision":draft["revision"]}));
+        }
+        "outbox-retry" => {
+            let _guard = claim_outbox(s, account)?;
+            let mut draft = s.record(account, "drafts", &id)?;
+            if draft["revision"] != req["revision"] {
+                return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
+            }
+            outbox_retry_ready(&draft)?;
+            if let Some(fields) = draft.as_object_mut() {
+                for field in ["deliveryNote", "deliveryNeverSent", "retryAt", "attempt", "outboxReason"] {
+                    fields.remove(field);
+                }
+            }
+            s.mail_retries.reset(account, &id);
+            return run_at(s, account, json!({"op":"send","body":draft,"due":true}), now);
+        }
         "aliases" => {
             let aliases: Vec<String> = b["aliases"]
                 .as_array()
@@ -5493,6 +5601,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     draft["references"] = json!(refs.trim());
                 }
             }
+            // A message from the Outbox stays there until it goes or is edited.
+            let outbox_item = op == "send" && (draft["outbox"] == true || req["outbox"] == true);
+            // Every automatic attempt and Retry keeps the Message-ID. A message
+            // the user submits again, perhaps edited, is a new one: with the old
+            // ID some servers would drop it unseen.
+            if !due {
+                if let Some(fields) = draft.as_object_mut() {
+                    fields.remove("messageId");
+                }
+            }
+            if op == "send" && !draft["messageId"].is_string() && !draft["rawMime"].is_string() {
+                let domain = val(&config, "/email").rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_default();
+                let domain = if domain.is_empty() || domain.contains(['<', '>', '\r', '\n', ' ']) { "bareed.localhost".to_owned() } else { domain };
+                draft["messageId"] = json!(format!("<{}@{}>", crate::store::uid(), domain));
+            }
             if !due {
                 let at = draft["sendAt"].take();
                 crate::timed::clear_schedule(&mut draft);
@@ -5501,6 +5624,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            // Set until the provider says the message leaves next: cut off
+            // before that, it certainly wasn't sent. Server-side scheduling
+            // keeps its own checkpoint.
+            let steps = op == "send" && !scheduled && config["provider"] != "sample"
+                && !(req["replacement"] == true && config["provider"] == "outlook");
+            if let Some(fields) = draft.as_object_mut() {
+                fields.remove("handover");
+                if steps {
+                    fields.insert("handover".into(), json!(false));
+                }
+            }
             let reply_order = req["replyOrder"].as_u64().unwrap_or_else(crate::store::undo_order);
             if scheduled && draft["afterReply"].is_object() {
                 return Err(crate::i18n::tr("Quick step replies must be sent immediately.").into());
@@ -5547,24 +5681,47 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 match Transport::open(
                     s,
                     &config,
-                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
+                    json!({"op":"send","body":outbound,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true,"steps":steps}),
                 ) {
-                    Ok(mut t) => t
-                        .read()
-                        .and_then(|event| {
-                            if let Some(remote) = event["prepared"].as_str() {
-                                if config["provider"] == "proton-native" {
-                                    s.checkpoint_proton(account, &id, remote)?;
+                    Ok(mut t) => {
+                        let mut accepted = false;
+                        let mut follow = || -> Result<Value> {
+                            loop {
+                                let event = t.read()?;
+                                if let Some(remote) = event["prepared"].as_str() {
+                                    if config["provider"] == "proton-native" {
+                                        s.checkpoint_proton(account, &id, remote)?;
+                                    } else {
+                                        s.checkpoint_send(account, &id, remote)?;
+                                    }
+                                } else if event["handover"] == true
+                                    || event["serverDraft"].is_string()
+                                    || event["serverDraftRemoved"].is_string()
+                                {
+                                    s.checkpoint_step(account, &id, &event)?;
+                                } else if event["accepted"] == true {
+                                    // Sent, whatever becomes of its Sent copy.
+                                    accepted = true;
+                                    let _ = s.finish_send(account, &id, "ok", json!({}));
+                                    continue;
                                 } else {
-                                    s.checkpoint_send(account, &id, remote)?;
+                                    return Ok(event);
                                 }
                                 t.write(&json!({"continue":true}))?;
-                                t.read()
-                            } else {
-                                Ok(event)
                             }
-                        })
-                        .unwrap_or_else(|e| json!({"error":e.to_string(),"uncertain":true})),
+                        };
+                        let answer = follow();
+                        match answer {
+                            Ok(event) if accepted && event["ok"] != true => {
+                                json!({"ok":true,"notice":crate::i18n::tr1(crate::provider::NO_SENT_COPY, &val(&event, "/error"))})
+                            }
+                            Err(e) if accepted => {
+                                json!({"ok":true,"notice":crate::i18n::tr1(crate::provider::NO_SENT_COPY, &e)})
+                            }
+                            Ok(event) => event,
+                            Err(e) => json!({"error":e.to_string(),"uncertain":true}),
+                        }
+                    }
                     Err(e) => json!({"error":e.to_string()}),
                 }
             };
@@ -5572,17 +5729,26 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 s.finish_send(account, &id, "scheduled", result)?;
                 return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
             }
+            // Outlook's Outbox: a message that could not reach the server
+            // waits there and goes when the connection returns. Rule sends
+            // and server-scheduled sends keep their own retry paths.
+            let transient = result["transient"] == true && result["permanent"] != true;
+            let queue = !due && !scheduled && !local && transient && draft["ruleSend"] != true;
             let status = if result["ok"] == true {
                 "ok"
             } else if result["uncertain"] == true {
                 "uncertain"
-            } else if due && result["permanent"] == true {
+            } else if (due || outbox_item) && result["permanent"] == true {
                 "permanent"
-            } else if due {
+            } else if outbox_item && !transient {
+                // Retrying can't fix this: stop, say why, and let the user edit it.
+                "permanent"
+            } else if due || queue {
                 "retry"
             } else {
                 "failed"
             };
+            let in_outbox = queue || outbox_item;
             let error_text = if result["certificate"] == true {
                 let server = {
                     let smtp = val(&config, "/smtpHost");
@@ -5636,7 +5802,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 sent
             } else {
-                json!({"now":now.timestamp(),"error":error_text,"neverSent":result["certificate"]==true})
+                // In the Outbox, a final refusal sent nothing: Retry may send it as it is.
+                json!({"now":now.timestamp(),"error":error_text,"outbox":in_outbox,
+                    "neverSent":result["certificate"]==true || (in_outbox && status == "permanent")})
             };
             s.finish_send(account, &id, status, settlement)?;
             if status == "ok" {
@@ -5652,6 +5820,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     let filed = s.run_ordered_step(account, &val(&draft, "/replySource"), step, reply_order);
                     return Ok(reply_step_result(&id, &revision, &result["notice"], step, filed));
                 }
+            }
+            if queue && status == "retry" {
+                return Ok(json!({"queued":true,"id":id,"revision":revision,"reason":error_text}));
             }
             if status != "ok" {
                 return Ok(json!({
@@ -5669,6 +5840,40 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
     Ok(json!({"ok":true}))
+}
+
+/// Holds the lock the timer pass sends under, so a message is never sent by
+/// the timer and by the user's own action at once.
+fn claim_outbox(s: &Store, account: &str) -> Result<AccountSync> {
+    let started = std::time::Instant::now();
+    let key = format!("timed/{account}");
+    loop {
+        if let Ok(guard) = AccountSync::claim(s, &key) {
+            return Ok(guard);
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(3) {
+            return Err(crate::i18n::tr("The Outbox is busy sending. Try again shortly.").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// Whether Retry may send an Outbox message now. A message that may already
+/// have gone is never sent again without the user editing it first.
+pub(crate) fn outbox_retry_ready(draft: &Value) -> Result<()> {
+    if draft["outbox"] != true {
+        return Err(crate::i18n::tr("This message is no longer in the Outbox.").into());
+    }
+    if draft["delivery"].is_string() {
+        return Err(crate::i18n::tr("Submission is in progress").into());
+    }
+    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true {
+        return Err(crate::i18n::tr(
+            "This message may have been sent. Check Sent, then choose Edit to send it again.",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Default, Debug, Clone, Copy)]

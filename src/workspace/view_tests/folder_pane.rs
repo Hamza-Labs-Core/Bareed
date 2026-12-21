@@ -123,14 +123,18 @@ fn provider_limits_dim_what_the_provider_cannot_do() {
     assert!(find(&menu(&mut v, "Projects"), NEW_SUBFOLDER).enabled);
     v.w.accounts[0].gmail = false;
     // Proton Bridge labels carry `virtual: true` from imap::folders, yet remain
-    // editable labels (Rename/Delete/Empty/Mark read) while disallowing subfolders
-    // and moving into folders.
+    // editable labels (Rename/Delete/Properties) while disallowing subfolders,
+    // moving into folders, and physical-folder-only Empty / Mark all as read.
     v.w.accounts[0].provider = "proton".into();
     v.w.accounts[0].folders.push(("Labels/Red".into(), "Labels/Red".into(), "label".into(), true));
     let label = menu(&mut v, "Labels/Red");
     assert_eq!(find(&label, NEW_SUBFOLDER).tip, "Proton labels can't have subfolders.");
     assert_eq!(find(&label, MOVE).tip, "Proton labels can't move into folders.");
-    for cmd in [RENAME, DELETE, EMPTY, MARK_READ, PROPERTIES] {
+    for cmd in [EMPTY, MARK_READ] {
+        assert!(!find(&label, cmd).enabled, "Proton Bridge label {cmd} must stay disabled");
+        assert_eq!(find(&label, cmd).tip, "This is a label, not a folder of its own.", "Proton Bridge label {cmd}");
+    }
+    for cmd in [RENAME, DELETE, PROPERTIES] {
         assert!(find(&label, cmd).enabled, "Proton Bridge label {cmd}");
     }
     // Native Proton copies no folders, empties Trash and Spam only, and treats
@@ -948,4 +952,89 @@ fn ctrl_drop_onto_view_and_menu_and_account_cleanup() {
     v.w.set_accounts(kept, vec![], &v.ui);
     assert!(!v.w.folder_sort.contains_key("gone-account"));
     assert!(v.w.folder_sort.contains_key(&account_id));
+}
+
+#[test]
+fn row_refresh_cancels_active_ui_drag_and_drag_back_to_source_never_clicks() {
+    let _l = english();
+    let mut v = pane();
+    let cancelled = Rc::new(std::cell::Cell::new(0));
+    let log = cancelled.clone();
+    v.ui.on_cancel_row_drag(move || log.set(log.get() + 1));
+    let folder_clicks = Rc::new(std::cell::Cell::new(0));
+    let log = folder_clicks.clone();
+    v.ui.on_select_folder(move |_| log.set(log.get() + 1));
+    let row_clicks = Rc::new(std::cell::Cell::new(0));
+    let log = row_clicks.clone();
+    v.ui.on_select_row(move |_| log.set(log.get() + 1));
+    shown(&v);
+
+    let clients = row(&v, "Clients");
+    let projects = row(&v, "Projects");
+    let button = PointerEventButton::Left;
+
+    // P2: Dragging a folder away and back onto the source must NOT trigger clicked.
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: clients });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: clients, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: projects });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "folder");
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: clients });
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: clients, button });
+    update_timers_and_animations();
+    assert_eq!(folder_clicks.get(), 0, "dragging back onto source folder must not click");
+    assert_eq!(v.ui.get_drag_kind(), "");
+
+    // P1: Replacing rows mid-drag cancels the active UI drag and clears backend snapshot.
+    let mailrow = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow")
+        .next()
+        .expect("mailrow");
+    let mr = mailrow.absolute_position();
+    let row_pos = slint::LogicalPosition::new(mr.x + 60., mr.y + 20.);
+    let archive = row(&v, "Archive");
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: row_pos });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: row_pos, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: archive });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "row");
+    // Simulate incoming mail replacing the rows model while grabbed.
+    v.store.ingest("a", "new", message("Urgent", "Zed", "2026-12-10T09:00:00Z", "<new@x>", ""), &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_drag_kind(), "", "rows refresh must cancel active UI row drag");
+    assert_eq!(v.ui.get_drop_on(), "");
+    assert_eq!(cancelled.get(), 1);
+    // Subsequent click on the row selects normally without re-arming a stale drag.
+    row_clicks.set(0);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: row_pos });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: row_pos, button });
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: row_pos, button });
+    update_timers_and_animations();
+    assert_eq!(row_clicks.get(), 1);
+    assert_eq!(v.ui.get_drag_kind(), "");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn sort_sidebar_keeps_subtrees_contiguous_when_a_view_sits_between_folders() {
+    let _l = english();
+    let mut v = pane();
+    v.w.accounts[0].folders = vec![
+        ("Z".into(), "Z".into(), String::new(), false),
+        ("All".into(), "All Mail".into(), "all".into(), false),
+        ("A".into(), "A".into(), String::new(), false),
+        ("A/child".into(), "A/child".into(), String::new(), false),
+    ];
+    v.w.folder_tree.borrow_mut().take();
+    v.w.folder_sort.insert(v.w.accounts[0].id.clone(), vec![String::new()]);
+    let mut list = vec![
+        ("Z".into(), "Z".into(), String::new()),
+        ("All".into(), "All Mail".into(), "all".into()),
+        ("A".into(), "A".into(), String::new()),
+        ("A/child".into(), "A/child".into(), String::new()),
+    ];
+    v.w.sort_sidebar(&mut list);
+    let ids: Vec<&str> = list.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(ids, vec!["A", "A/child", "Z", "All"], "intervening view must not split A from A/child");
 }
