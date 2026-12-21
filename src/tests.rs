@@ -19093,13 +19093,19 @@ fn a_send_whose_outcome_is_unknown_is_never_sent_twice() {
     assert_eq!(s.outbox_count("box"), 0);
     assert_eq!(s.settle_uncertain("box").unwrap(), 0, "nothing left to look for");
 
-    // Server that keeps its own Sent copy (e.g. Gmail): still no automatic second send,
-    // Retry refused within the day, and Retry without extra confirmation offered a day on.
+    // Server that keeps its own Sent copy (Gmail, Outlook, Proton): still no automatic
+    // second send, Retry refused within the day, and Retry without extra confirmation offered a day on.
+    assert!(crate::store::server_keeps_sent(&json!({"provider":"imap","smtpHost":"smtp.gmail.com"})));
+    assert!(crate::store::server_keeps_sent(&json!({"provider":"imap","google":true})));
+    assert!(crate::store::server_keeps_sent(&json!({"provider":"outlook"})));
+    assert!(crate::store::server_keeps_sent(&json!({"provider":"proton-native"})));
+    assert!(crate::store::server_keeps_sent(&json!({"provider":"proton"})));
+    assert!(!crate::store::server_keeps_sent(&json!({"provider":"imap","smtpHost":"mail.example.test"})));
     smtp.lock().unwrap().drop_after_data = true;
-    config["google"] = json!(true);
+    config["provider"] = json!("proton");
     s.save_config("box", &config).unwrap();
     reconnect_smtp(&s, &mut config, closed_port());
-    let gid = send_offline(&s, "Maybe Gmail");
+    let gid = send_offline(&s, "Maybe Proton");
     reconnect_smtp(&s, &mut config, smtp_port);
     s.wake_outbox("box", at(200_005).timestamp()).unwrap();
     Clock::mail_due(&s, "box", at(200_005)).unwrap();
