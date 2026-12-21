@@ -392,14 +392,18 @@ pub fn link_allowed(raw: &str) -> std::result::Result<String, Refused> {
 /// may start a new header in any of them except the body.
 pub fn clean_link(raw: &str) -> std::result::Result<String, Refused> {
     const REFUSED: &[char] = &['"', '<', '>', '\\', '^', '`', '{', '}', '|'];
+    let allowed_scheme = raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"));
+    if !allowed_scheme {
+        return Err(Refused::Unsafe);
+    }
     if raw.len() > MAX_LINK {
         return Err(Refused::TooLong);
     }
-    if raw.is_empty()
-        || raw.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || REFUSED.contains(&c) || crate::bidi::is_bidi_control(c)
-        })
-    {
+    if raw.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || REFUSED.contains(&c) || crate::bidi::is_bidi_control(c)
+    }) {
         return Err(Refused::Unsafe);
     }
     let url = url::Url::parse(&crate::rich::whole_mailto(raw)).map_err(|_| Refused::Unsafe)?;
@@ -558,6 +562,9 @@ mod tests {
         assert_eq!(clean_link(&format!("https://a.test/{}", "\u{e9}".repeat(10_000))), Err(Refused::TooLong));
         // Long or not, what is unsafe is called so.
         assert_eq!(link_allowed(&format!("file:///{}", "x".repeat(3000))), Err(Refused::Unsafe));
+        assert_eq!(clean_link(&format!("file:///{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
+        assert_eq!(link_allowed(&format!("file:///{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
+        assert_eq!(clean_link(&format!("javascript:{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
         let said = open_link(&of(MAX_OPENED + 1), |_| panic!("opened")).unwrap_err().to_string();
         assert!(said.contains("too long"), "{said}");
     }
