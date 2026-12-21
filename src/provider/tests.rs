@@ -33,6 +33,8 @@ fn events(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
+        // Which message is under way is for the process that started this one.
+        .filter(|event: &Value| event.get("reading").is_none())
         .collect()
 }
 /// Runs one provider request in-process; returns every event it emitted.
@@ -88,6 +90,178 @@ fn inspection_imap_large_source_checks_size_before_body() {
     assert!(!log.iter().any(|s| s.contains("BODY.PEEK[]")), "33 MiB preview fetched the body");
     assert!(log.iter().any(|s| s.contains("RFC822.SIZE")));
     assert_eq!(events[0]["tooLarge"], true);
+}
+
+/// A message past the limit is kept as its headers and text, and the rest of
+/// the folder goes on: it never stops a sync, now or the next time.
+#[test]
+fn a_message_too_large_to_download_does_not_stop_the_sync() {
+    let cert = cert();
+    let big = b"From: a@b.test\r\nSubject: film\r\nMessage-ID: <film@b.test>\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n\
+--X\r\n\r\nHere it is\r\n--X\r\nContent-Type: video/mp4\r\n\r\nAAAA".to_vec();
+    let small = b"From: a@b.test\r\nSubject: small\r\nMessage-ID: <small@b.test>\r\n\r\nHi".to_vec();
+    for bridge in [false, true] {
+        let state = Arc::new(Mutex::new(ImapState {
+            extra: vec![
+                ("INBOX".into(), 8, big.clone(), INVOICE_DATE.into()),
+                ("INBOX".into(), 9, small.clone(), INVOICE_DATE.into()),
+            ],
+            sizes: [(8, 200_000_000)].into(),
+            ..Default::default()
+        }));
+        let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+        if !bridge {
+            config["provider"] = json!("imap");
+            config["testPinnedTls"] = json!(true);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let account = db.connect_account(config).unwrap();
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        let record = |uid: u64| {
+            let id = db.remote_id(&account, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+            db.record(&account, "Mail", &id).unwrap()
+        };
+        let film = record(8);
+        assert_eq!((film["subject"].as_str(), film["tooLarge"].as_bool()), (Some("film"), Some(true)), "{bridge}");
+        assert_eq!(film["body"]["content"].as_str().unwrap().trim(), "Here it is");
+        assert_eq!(film["size"], 200_000_000);
+        assert_eq!(record(9)["subject"], "small");
+        assert_eq!(record(7)["subject"], "Invoice-07.pdf");
+        let fetched = |state: &ImapState| state.commands.iter().filter(|c| {
+            c.split(' ').nth(2).is_some_and(|uids| uids.split(',').any(|uid| uid == "8")) && c.contains("BODY.PEEK[]")
+        }).cloned().collect::<Vec<_>>();
+        let asked = fetched(&state.lock().unwrap());
+        assert!(!asked.is_empty() && asked.iter().all(|c| c.contains("BODY.PEEK[]<0.262144>")), "{asked:?}");
+        // The next sync has it already.
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        assert_eq!(fetched(&state.lock().unwrap()).len(), asked.len());
+    }
+}
+
+/// A message that ends the mail process, or keeps it busy without end, costs
+/// its own text and nothing else: the folder is synced to its end at once.
+#[test]
+fn a_message_that_stops_the_mail_process_does_not_stop_the_folder() {
+    let cert = cert();
+    let mail = |name: &str, text: &str| {
+        format!("From: Ann <ann@b.test>\r\nSubject: {name}\r\nMessage-ID: <{name}@b.test>\r\nContent-Type: text/html\r\n\r\n<p>{text}</p>").into_bytes()
+    };
+    for (trip, bridge) in [
+        ("test-trip-crash", false), ("test-trip-crash", true), ("test-trip-hang", false), ("test-trip-crash test-trip-twice", false),
+    ] {
+        let state = Arc::new(Mutex::new(ImapState {
+            extra: vec![
+                ("INBOX".into(), 8, mail("before", "Hi"), INVOICE_DATE.into()),
+                ("INBOX".into(), 9, mail("bad", trip), INVOICE_DATE.into()),
+                ("INBOX".into(), 10, mail("after", "Hi"), INVOICE_DATE.into()),
+            ],
+            ..Default::default()
+        }));
+        let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+        if !bridge {
+            config["provider"] = json!("imap");
+            config["testPinnedTls"] = json!(true);
+        }
+        if trip.contains("hang") {
+            config["testEnv"] = json!({"ipcTimeoutMs":4000});
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let account = db.connect_account(config).unwrap();
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        let record = |uid: u64| {
+            let id = db.remote_id(&account, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+            db.record(&account, "Mail", &id).unwrap()
+        };
+        let subjects: Vec<_> = [7, 8, 10].iter().map(|&uid| record(uid)["subject"].clone()).collect();
+        assert_eq!(subjects, ["Invoice-07.pdf", "before", "after"], "{trip}");
+        let bad = record(9);
+        let twice = trip.contains("twice");
+        assert_eq!(bad["subject"], if twice { "" } else { "bad" }, "{trip}");
+        assert_eq!(val(&bad, "/from/emailAddress/address"), if twice { "" } else { "ann@b.test" });
+        assert_eq!(bad["receivedDateTime"], record(8)["receivedDateTime"]);
+        assert_eq!((&bad["html"], val(&bad, "/body/content").trim()), (&json!(""), ""));
+        assert_eq!(bad["attachmentsSkipped"], json!([mime::skipped_note()]));
+        assert!(record(10)["attachmentsSkipped"].is_null());
+        // The next sync has every message and asks for none.
+        let asked = |state: &ImapState| state.commands.iter().filter(|c| c.contains("BODY.PEEK[]")).count();
+        let before = asked(&state.lock().unwrap());
+        crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+        assert_eq!(asked(&state.lock().unwrap()), before, "{trip}");
+    }
+}
+
+/// A timeout or network stall during `c.fetch` (before MIME parsing begins)
+/// fails the sync without permanently persisting an empty `read_skipped` stub,
+/// so the next sync fetches the real message intact.
+#[test]
+fn a_slow_imap_fetch_is_retried_rather_than_permanently_stubbed() {
+    let cert = cert();
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let state = Arc::new(Mutex::new(ImapState {
+        on_body_fetch: Some(Box::new(move || {
+            let _ = unblock_rx.recv_timeout(std::time::Duration::from_secs(10));
+        })),
+        ..Default::default()
+    }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["testEnv"] = json!({"ipcTimeoutMs": 1000});
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(config).unwrap();
+    let remote = imap::remote_key("INBOX", 42, 7);
+
+    // First sync stalls inside `c.fetch` past `ipcTimeoutMs`: must fail rather
+    // than retrying with `skip` and writing an empty stub.
+    let err = crate::jobs::execute(&db, &account, json!({"op":"sync"}));
+    let _ = unblock_tx.send(());
+    assert!(err.is_err(), "fetch timeout should fail the sync instead of stubbing the message");
+    assert!(
+        db.remote_id(&account, &remote).unwrap().is_none(),
+        "stalled fetch must not persist a read_skipped stub"
+    );
+
+    // Next sync (without the stall) fetches the real message intact.
+    crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+    let id = db.remote_id(&account, &remote).unwrap().unwrap();
+    let msg = db.record(&account, "Mail", &id).unwrap();
+    assert_eq!(msg["subject"], "Invoice-07.pdf");
+    assert!(msg["attachmentsSkipped"].is_null(), "expected intact message, got {msg}");
+    assert!(!val(&msg, "/body/content").trim().is_empty());
+}
+
+/// Microsoft's mail is read the same way: the message under way is named,
+/// and one named to skip is kept without its body, then without its headers.
+#[test]
+fn a_graph_message_that_stopped_the_mail_process_is_kept_without_its_body() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, _) = http(move |_| {
+        let base = b2.lock().unwrap().clone();
+        let mail = |id: &str| json!({"id":id,"subject":id,"body":{"contentType":"html","content":"<p>Hi</p>"},
+            "internetMessageHeaders":[{"name":"X-Spam-Flag","value":"YES"}]});
+        (200, json!({"value":[mail("one"), mail("bad"), mail("worse")],"@odata.deltaLink":format!("{base}/v1.0/done")}).to_string())
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let (mut io, out) = capture(&[]);
+    graph::sync_pages(&mut io, &mut g.clone(), &[json!({"id":"inbox","role":"inbox"})], &json!({}),
+        &json!({"bad":1,"worse":2}), |_| Err("no token".into())).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let named: Vec<_> = lines.iter().filter_map(|e| e["reading"].as_str()).collect();
+    assert_eq!(named, ["one", "bad", "worse"]);
+    let message = |id: &str| lines.iter().find(|e| e["message"]["id"] == id).unwrap()["message"].clone();
+    assert_eq!(message("one")["body"]["content"], "Hi");
+    for id in ["bad", "worse"] {
+        let m = message(id);
+        assert_eq!((&m["subject"], &m["html"], &m["body"]["content"]), (&json!(id), &json!(""), &json!("")));
+        assert_eq!(m["attachmentsSkipped"], json!([mime::skipped_note()]));
+    }
+    assert_eq!(message("bad")["spamFlag"], message("one")["spamFlag"]);
+    assert!(message("worse")["spamFlag"].is_null());
 }
 
 #[test]
@@ -4656,7 +4830,7 @@ fn large_sync_graph_resumes_stream_after_pipe_closes() {
             let line = line.unwrap();
             assert!(line.len()<512);
             serde_json::from_str::<Value>(&line).unwrap()
-        }))
+        }).filter(|event| event.get("reading").is_none()))
     };
     let (worker,mut rows) = stream(Value::Null);
     assert_eq!(rows.next().unwrap()["begin"],"inbox");
@@ -4759,7 +4933,7 @@ fn large_sync_refreshes_graph_token_on_the_interrupted_page() {
     let mut g = graph::Graph::new("old",&test_env(&url));
     let (mut io, _) = capture(&[]);
     graph::sync_pages(&mut io,&mut g,&[json!({"id":"inbox"})],
-        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}),
+        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}), &Value::Null,
         |_| Ok(graph::Graph::new("new",&test_env(&url)))).unwrap();
     let requests = log.lock().unwrap();
     assert_eq!(requests.len(),2);
@@ -4935,6 +5109,7 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
         &[json!({"id": "INBOX"})],
         &cursor,
         true,
+        &Value::Null,
     )
     .unwrap();
     let evs = events(&out);
