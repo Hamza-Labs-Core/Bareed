@@ -19609,11 +19609,11 @@ fn may_have_been_sent_clears_itself_when_it_shows_up_in_sent() {
         }
         d
     };
-    let gone = |account: &str, id: &str| {
-        assert_eq!(s.settle_uncertain(account).unwrap(), 1, "{account}");
-        assert!(s.record(account, "drafts", id).is_err(), "{account}: settled as sent");
-        assert_eq!(s.outbox_count(account), 0, "{account}");
-        assert_eq!(s.settle_uncertain(account).unwrap(), 0, "{account}: once");
+    let gone = |label: &str, id: &str| {
+        assert_eq!(s.settle_uncertain(label).unwrap(), 1, "{label}");
+        assert!(s.record(label, "drafts", id).is_err(), "{label}: settled as sent");
+        assert_eq!(s.outbox_count(label), 0, "{label}");
+        assert_eq!(s.settle_uncertain(label).unwrap(), 0, "{label}: once");
     };
     let none = |_: &str| {};
 
