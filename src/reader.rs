@@ -651,14 +651,14 @@ fn read_selected(
                         if cancelled() {
                             break;
                         }
-                        let mut acct_rules = store.items(&a.id, "Rules", &query, 0, &cancelled)?;
+                        let mut acct_rules = store.rule_entries(&a.id, &query, &cancelled)?;
                         for entry in &mut acct_rules {
                             entry.folder = a.id.clone();
                         }
                         all_rules.extend(acct_rules);
                     }
                     if accounts.is_empty() {
-                        let mut acct_rules = store.items(&account, "Rules", &query, page, &cancelled)?;
+                        let mut acct_rules = store.rule_entries(&account, &query, &cancelled)?;
                         for entry in &mut acct_rules {
                             entry.folder = account.clone();
                         }

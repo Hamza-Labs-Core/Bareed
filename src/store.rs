@@ -8747,6 +8747,99 @@ impl Store {
             Ok(())
         })
     }
+    /// All local rules for `account` matching `query`, in execution order.
+    pub fn rule_entries(
+        &self,
+        account: &str,
+        query: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        let mut out = vec![];
+        let query = crate::search::normalize(query);
+        let rule_config = self.try_config(account)?.unwrap_or_default();
+        let rule_folders: Vec<(String, String, String, bool)> = rule_config["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
+            .collect();
+        let rule_email = val(&rule_config, "/email");
+        for v in self.rules(account)? {
+            if cancelled() {
+                break;
+            }
+            let deleted = crate::rules::aims_at_deleted(&rule_config, &v);
+            let applies = crate::rules::format_rule_folder_scope(&v, &rule_folders);
+            let scope_text = if rule_email.is_empty() {
+                crate::i18n::tr1("Applies to: {}", &crate::bidi::safe_identity(&applies))
+            } else {
+                crate::i18n::tr2(
+                    "{} · Applies to: {}",
+                    &crate::bidi::safe_address(&rule_email),
+                    &crate::bidi::safe_identity(&applies),
+                )
+            };
+            let title = display_rule_name(&v);
+            let subtitle = match rule_drift_label(&v) {
+                Some(drift) => format!("{drift} · {scope_text}"),
+                // It does nothing until another folder is chosen.
+                None if deleted => format!("{} · {scope_text}", crate::i18n::tr("Aimed at a deleted folder")),
+                None => format!(
+                    "{} · {}",
+                    if v["paused"] == true {
+                        crate::i18n::tr("Paused")
+                    } else if v["enabled"] == true {
+                        crate::i18n::tr("Enabled")
+                    } else {
+                        crate::i18n::tr("Disabled")
+                    },
+                    scope_text
+                ),
+            };
+            // A rule is found by what it does too.
+            let line = rule_line(&v);
+            if !crate::search::normalize(&format!("{title} {subtitle} {line}")).contains(&query) {
+                continue;
+            }
+            out.push(Entry {
+                id: val(&v, "/id"),
+                title,
+                subtitle,
+                rule_on: Some(v["enabled"] == true),
+                rule_enabled: v["enabled"] == true,
+                // A copy of a server rule that left part of it out, until
+                // it has been looked at and turned on; a linked copy whose
+                // server rule changed, is gone or has another copy; or a rule
+                // paused by its send rate limit.
+                rule_problem: v["paused"] == true
+                    || deleted
+                    || (v["enabled"] != true
+                        && v["source"]["gaps"]
+                            .as_array()
+                            .is_some_and(|g| !g.is_empty()))
+                    || rule_drift_label(&v).is_some(),
+                rule_state: if v["paused"] == true || deleted {
+                    "warn".to_owned()
+                } else {
+                    String::new()
+                },
+                meta: rule_drift_label(&v).unwrap_or_default().to_owned(),
+                rule_source: if v["source"].is_object() {
+                    v["source"].to_string()
+                } else {
+                    String::new()
+                },
+                rule_stops: if v["stop"] == true {
+                    json!({"mode": v["mode"], "conditions": v["conditions"], "exceptions": v["exceptions"]}).to_string()
+                } else {
+                    String::new()
+                },
+                preview: line,
+                ..Default::default()
+            });
+        }
+        Ok(out)
+    }
     pub fn items(
         &self,
         account: &str,
@@ -8755,40 +8848,25 @@ impl Store {
         page: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
+        if kind == "Rules" {
+            return Ok(self
+                .rule_entries(account, query, cancelled)?
+                .into_iter()
+                .skip(page * PAGE)
+                .take(PAGE + 1)
+                .collect());
+        }
         let mut out = vec![];
         let mut skip = page * PAGE;
         let query = crate::search::normalize(query);
         let scheduled = kind == "scheduled";
         let waiting = kind == "waiting";
         let kind = if scheduled || waiting { "drafts" } else { kind };
-        let rule_folders: Vec<(String, String, String, bool)> = if kind == "Rules" {
-            self.try_config(account)?
-                .and_then(|c| c["folders"].as_array().cloned())
-                .into_iter()
-                .flatten()
-                .map(|f| (val(&f, "/id"), val(&f, "/name"), val(&f, "/role"), f["virtual"] == true))
-                .collect()
-        } else {
-            vec![]
-        };
-        let rule_config = if kind == "Rules" { self.try_config(account)?.unwrap_or_default() } else { Value::Null };
-        let rule_email = val(&rule_config, "/email");
-        let rows: Vec<Value> = if kind == "Rules" {
-            self.rules(account)?
-        } else {
-            let mut list = vec![];
-            for hit in self.rows(key(&["record", account, kind])) {
-                if cancelled() {
-                    break;
-                }
-                list.push(self.unpack(&hit?.1)?);
-            }
-            list
-        };
-        for v in rows {
+        for hit in self.rows(key(&["record", account, kind])) {
             if cancelled() {
                 break;
             }
+            let v = self.unpack(&hit?.1)?;
             if kind == "drafts" {
                 // Each draft shows in one list: the Outbox, Scheduled or Drafts.
                 let outbox = v["outbox"] == true;
@@ -8800,40 +8878,6 @@ impl Store {
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
-                // A copy whose server rule changed, is gone or has another
-                // copy says that first: it waits for the reader's choice.
-                "Rules" => {
-                    let deleted = crate::rules::aims_at_deleted(&rule_config, &v);
-                    let applies = crate::rules::format_rule_folder_scope(&v, &rule_folders);
-                    let scope_text = if rule_email.is_empty() {
-                        crate::i18n::tr1("Applies to: {}", &crate::bidi::safe_identity(&applies))
-                    } else {
-                        crate::i18n::tr2(
-                            "{} · Applies to: {}",
-                            &crate::bidi::safe_address(&rule_email),
-                            &crate::bidi::safe_identity(&applies),
-                        )
-                    };
-                    (
-                        display_rule_name(&v),
-                        match rule_drift_label(&v) {
-                            Some(drift) => format!("{drift} · {scope_text}"),
-                            // It does nothing until another folder is chosen.
-                            None if deleted => format!("{} · {scope_text}", crate::i18n::tr("Aimed at a deleted folder")),
-                            None => format!(
-                                "{} · {}",
-                                if v["paused"] == true {
-                                    crate::i18n::tr("Paused")
-                                } else if v["enabled"] == true {
-                                    crate::i18n::tr("Enabled")
-                                } else {
-                                    crate::i18n::tr("Disabled")
-                                },
-                                scope_text
-                            ),
-                        },
-                    )
-                }
                 "people" => (
                     val(&v, "/displayName"),
                     val(&v, "/emailAddresses/0/address"),
@@ -8842,11 +8886,7 @@ impl Store {
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
                 _ => (val(&v, "/subject"), val(&v, "/to")),
             };
-            // A rule is found by what it does too.
-            let line = if kind == "Rules" { rule_line(&v) } else { String::new() };
-            if !crate::search::normalize(&format!("{title} {subtitle} {line}"))
-                .contains(&query)
-            {
+            if !crate::search::normalize(&format!("{title} {subtitle}")).contains(&query) {
                 continue;
             }
             if skip > 0 {
@@ -8864,41 +8904,6 @@ impl Store {
                 subtitle,
                 address,
                 sender_name,
-                rule_on: (kind == "Rules").then(|| v["enabled"] == true),
-                rule_enabled: kind == "Rules" && v["enabled"] == true,
-                // A copy of a server rule that left part of it out, until
-                // it has been looked at and turned on; a linked copy whose
-                // server rule changed, is gone or has another copy; or a rule
-                // paused by its send rate limit.
-                rule_problem: kind == "Rules"
-                    && (v["paused"] == true
-                        || crate::rules::aims_at_deleted(&rule_config, &v)
-                        || (v["enabled"] != true
-                            && v["source"]["gaps"]
-                                .as_array()
-                                .is_some_and(|g| !g.is_empty()))
-                        || rule_drift_label(&v).is_some()),
-                rule_state: if kind == "Rules" && (v["paused"] == true || crate::rules::aims_at_deleted(&rule_config, &v)) {
-                    "warn".to_owned()
-                } else {
-                    String::new()
-                },
-                meta: if kind == "Rules" {
-                    rule_drift_label(&v).unwrap_or_default().to_owned()
-                } else {
-                    String::new()
-                },
-                rule_source: if kind == "Rules" && v["source"].is_object() {
-                    v["source"].to_string()
-                } else {
-                    String::new()
-                },
-                rule_stops: if kind == "Rules" && v["stop"] == true {
-                    json!({"mode": v["mode"], "conditions": v["conditions"], "exceptions": v["exceptions"]}).to_string()
-                } else {
-                    String::new()
-                },
-                preview: line,
                 ..Default::default()
             });
             if out.len() > PAGE {
@@ -18081,5 +18086,51 @@ mod review_probe_tests {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap().timestamp_micros();
         let spec = json!({"folder":"Inbox","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
         assert_eq!(s.preview_sweep("a", &spec, now).unwrap()["count"], 1, "main's folder list finds it");
+    }
+
+    /// Non-rule lists (drafts and Outbox) must stream pagination without
+    /// materializing every record in RocksDB up front.
+    #[test]
+    fn non_rule_lists_stream_pagination_without_full_materialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"}]);
+        s.save_config("a", &json!({"id":"a","email":"a@x.test","provider":"imap","folders":folders})).unwrap();
+        s.save_config("b", &json!({"id":"b","email":"b@x.test","provider":"imap","folders":folders})).unwrap();
+        for i in 0..60 {
+            let d = json!({
+                "id": format!("d{i:03}"),
+                "subject": format!("Draft {i:03}"),
+                "to": "x@example.test"
+            });
+            s.db.put(Store::record_key("a", "drafts", &format!("d{i:03}")), s.pack(&d)).unwrap();
+            let o = json!({
+                "id": format!("o{i:03}"),
+                "subject": format!("Outbox {i:03}"),
+                "to": "x@example.test",
+                "outbox": true
+            });
+            s.db.put(Store::record_key("b", "drafts", &format!("o{i:03}")), s.pack(&o)).unwrap();
+        }
+        // Corrupt the final draft and final outbox record (past PAGE + 1).
+        // Streaming page 0 must stop at PAGE + 1 without ever reading/unpacking them.
+        s.db.put(Store::record_key("a", "drafts", "d059"), b"not valid json").unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), b"not valid json").unwrap();
+
+        let drafts_p0 = s.items("a", "drafts", "", 0, &|| false).unwrap();
+        assert_eq!(drafts_p0.len(), PAGE + 1, "drafts page 0 streams up to PAGE + 1");
+        assert_eq!(drafts_p0[0].id, "d000");
+
+        let outbox_p0 = s.items("b", "waiting", "", 0, &|| false).unwrap();
+        assert_eq!(outbox_p0.len(), PAGE + 1, "outbox page 0 streams up to PAGE + 1");
+        assert_eq!(outbox_p0[0].id, "o000");
+
+        // Restoring the last records lets page 1 return the remaining items cleanly.
+        let d59 = json!({"id":"d059","subject":"Draft 059","to":"x@example.test"});
+        let o59 = json!({"id":"o059","subject":"Outbox 059","to":"x@example.test","outbox":true});
+        s.db.put(Store::record_key("a", "drafts", "d059"), s.pack(&d59)).unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), s.pack(&o59)).unwrap();
+        assert_eq!(s.items("a", "drafts", "", 1, &|| false).unwrap().len(), 10);
+        assert_eq!(s.items("b", "waiting", "", 1, &|| false).unwrap().len(), 10);
     }
 }

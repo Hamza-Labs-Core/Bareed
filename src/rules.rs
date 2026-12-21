@@ -285,10 +285,15 @@ pub fn in_every_folder(config: &Value, folder: &str) -> bool {
 
 /// Whether `folder` is inside `base` in the folder tree, with no Trash, Junk,
 /// Drafts, Sent or Outbox on the way: a server may keep those inside Inbox.
+/// Never matches a folder inside Trash or Deleted Items, even when `base` is
+/// Trash itself.
 fn inside(config: &Value, base: &str, folder: &str) -> bool {
     let line = folder_line(config, folder);
     let Some(at) = line.iter().position(|f| f["id"] == base) else { return false };
-    at > 0 && holds_mail(line[0]) && !line[..at].iter().any(|f| set_aside(f))
+    at > 0
+        && holds_mail(line[0])
+        && !line[..at].iter().any(|f| set_aside(f))
+        && !line.iter().skip(1).any(|f| is_trash(f))
 }
 
 /// `folder_id` and, when `include_subfolders` is true, every folder inside it.
@@ -309,7 +314,7 @@ pub fn resolve_folder_with_subfolders(
             folders
                 .iter()
                 .filter_map(|f| f["id"].as_str())
-                .filter(|id| !id.is_empty() && inside(config, folder_id, id))
+                .filter(|id| !id.is_empty() && !in_deleted(config, id) && inside(config, folder_id, id))
                 .map(str::to_owned),
         );
     }
@@ -531,7 +536,7 @@ impl Cond {
                 else {
                     return false;
                 };
-                let cutoff = now_micros.saturating_sub((days as i64).saturating_mul(86_400_000_000));
+                let cutoff = now_micros.saturating_sub(days_to_micros(days));
                 received < cutoff
             }
             Some("keepLatest") => true,
@@ -597,6 +602,12 @@ pub fn keep_latest_count(rule: &Value) -> Option<usize> {
         return Some(1);
     }
     None
+}
+
+/// Duration in microseconds for `days` days, saturating at `i64::MAX` so
+/// large `u64` day counts never wrap negative.
+pub fn days_to_micros(days: u64) -> i64 {
+    i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(86_400_000_000)
 }
 
 /// Returns the N days in an `age` (`older than`) condition (or legacy Sweep
@@ -2777,6 +2788,28 @@ Bcc: keep-this-body-line@example.test\r\n";
                 check_send_safety(act, &rule, &looped, &cfg, &senders, &own, false),
                 Err(SkipReason::SenderIsTarget),
                 "X-Loop for own address must block {act}"
+            );
+        }
+    }
+
+    #[test]
+    fn age_condition_with_u64_max_days_never_wraps_negative() {
+        assert_eq!(days_to_micros(u64::MAX), i64::MAX);
+        assert_eq!(days_to_micros(i64::MAX as u64 + 1), i64::MAX);
+        let now = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let recent = json!({
+            "receivedDateTime": (now - chrono::Duration::seconds(60)).to_rfc3339(),
+            "subject": "Recent"
+        });
+        for val in [json!(u64::MAX.to_string()), json!(u64::MAX), json!((i64::MAX as u64 + 1).to_string())] {
+            let rule = json!({
+                "mode": "all",
+                "conditions": [{"field": "age", "op": "older than", "value": val}],
+                "exceptions": []
+            });
+            assert!(
+                !Conditions::of(&rule).meets(&recent, now.timestamp_micros()),
+                "huge day value {val} must not wrap negative and match recent mail"
             );
         }
     }

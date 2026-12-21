@@ -4550,34 +4550,40 @@ impl Workspace {
         }
         ui.set_focused_unread(unread_counts.0.min(i32::MAX as u64) as i32);
         ui.set_other_unread(unread_counts.1.min(i32::MAX as u64) as i32);
-        // A page holds PAGE rows, not counting messages listed under their
-        // conversation; one more tells there is a next page.
-        let mut tops = 0;
-        let end = entries
-            .iter()
-            .position(|e| {
-                tops += usize::from(!e.child);
-                tops > PAGE
-            })
-            .unwrap_or(entries.len());
-        ui.set_has_next(end < entries.len());
-        ui.set_has_prev(self.page > 0);
-        // The next page starts right after this page's last row as shown
-        // now, like Outlook's: mail arriving or leaving above it moves the
-        // boundary with what is shown, so the pages read on neither skip
-        // nor repeat a row. A moved boundary moves every page after it, so
-        // their starts are found again as they are read.
-        let next = (end < entries.len() && end > 0).then(|| entries[end - 1].cursor.clone()).flatten();
-        if self.cursors.get(self.page + 1).cloned().flatten() != next {
-            self.cursors.truncate(self.page + 1);
-            if next.is_some() {
-                self.cursors.resize(self.page + 1, None);
-                self.cursors.push(next);
-            }
-        }
-        entries.truncate(end);
         if self.section == "Rules" {
+            // The Rules view groups every account's local rules and paginates
+            // each source on its own (`rule_page` / `rule_page_size`).
+            ui.set_has_next(false);
+            ui.set_has_prev(false);
+            self.cursors.truncate(1);
             self.rule_sections(&mut entries, ui);
+        } else {
+            // A page holds PAGE rows, not counting messages listed under their
+            // conversation; one more tells there is a next page.
+            let mut tops = 0;
+            let end = entries
+                .iter()
+                .position(|e| {
+                    tops += usize::from(!e.child);
+                    tops > PAGE
+                })
+                .unwrap_or(entries.len());
+            ui.set_has_next(end < entries.len());
+            ui.set_has_prev(self.page > 0);
+            // The next page starts right after this page's last row as shown
+            // now, like Outlook's: mail arriving or leaving above it moves the
+            // boundary with what is shown, so the pages read on neither skip
+            // nor repeat a row. A moved boundary moves every page after it, so
+            // their starts are found again as they are read.
+            let next = (end < entries.len() && end > 0).then(|| entries[end - 1].cursor.clone()).flatten();
+            if self.cursors.get(self.page + 1).cloned().flatten() != next {
+                self.cursors.truncate(self.page + 1);
+                if next.is_some() {
+                    self.cursors.resize(self.page + 1, None);
+                    self.cursors.push(next);
+                }
+            }
+            entries.truncate(end);
         }
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
             self.expanded.clear();
@@ -32016,5 +32022,69 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             status.contains("2 rule sends are waiting to retry."),
             "sync_status must report retrying sends: {status}"
         );
+    }
+
+    /// Local rules beyond the first 50 and local rules belonging to later
+    /// accounts must remain visible in the Rules view without truncation.
+    #[test]
+    fn local_rules_beyond_fifty_and_later_accounts_remain_visible() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &[]);
+        let folders = json!([
+            {"id":"Inbox","name":"Inbox","role":"inbox"},
+            {"id":"Archive","name":"Archive","role":"archive"}
+        ]);
+        v.store.save_config("a", &json!({"id":"a","email":"alice@outlook.com","provider":"outlook","folders":folders})).unwrap();
+        v.store.save_config("b", &json!({"id":"b","email":"bob@outlook.com","provider":"outlook","folders":folders})).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        for i in 0..60 {
+            v.store.save_item("a", "Rules", json!({
+                "id": format!("ra-{i:02}"),
+                "name": format!("Alice rule {i:02}"),
+                "enabled": true,
+                "order": i,
+                "mode": "all",
+                "stop": false,
+                "exceptions": [],
+                "conditions": [{"field":"subject","op":"contains","value":format!("a{i}")}],
+                "actions": [{"type":"move","value":"Archive"}]
+            })).unwrap();
+        }
+        for i in 0..5 {
+            v.store.save_item("b", "Rules", json!({
+                "id": format!("rb-{i:02}"),
+                "name": format!("Bob rule {i:02}"),
+                "enabled": true,
+                "order": i,
+                "mode": "all",
+                "stop": false,
+                "exceptions": [],
+                "conditions": [{"field":"subject","op":"contains","value":format!("b{i}")}],
+                "actions": [{"type":"move","value":"Archive"}]
+            })).unwrap();
+        }
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+
+        let a_rules: Vec<&Entry> = v.w.entries.iter().filter(|e| !server::rule_source(e) && e.folder == "a").collect();
+        let b_rules: Vec<&Entry> = v.w.entries.iter().filter(|e| !server::rule_source(e) && e.folder == "b").collect();
+        assert_eq!(a_rules.len(), 60, "all 60 local rules for account a must be loaded");
+        assert_eq!(b_rules.len(), 5, "all 5 local rules for account b must remain visible");
+        assert!(a_rules.iter().any(|e| e.id == "ra-59"), "rule beyond 50 must be present");
+        assert!(b_rules.iter().any(|e| e.id == "rb-04"), "later account's rules must be present");
+        assert!(!v.ui.get_has_next());
+        assert!(!v.ui.get_has_prev());
+
+        // Picking account a's local rules shows all 60 with working rules-view pagination.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_shown(), 60);
+        v.command("Rules page size:50").unwrap();
+        assert_eq!((v.ui.get_rule_pages(), v.ui.get_rule_rows().row_count()), (2, 50));
+        v.command("Next rules page").unwrap();
+        assert_eq!(v.ui.get_rule_rows().row_count(), 10);
+
+        // Picking account b's local rules shows all 5.
+        v.w.pick(rule_index(&v, "@local/b"), &v.ui).unwrap();
+        assert_eq!(v.ui.get_rule_shown(), 5);
     }
 }

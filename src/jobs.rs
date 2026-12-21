@@ -10,7 +10,7 @@ use crate::{
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     sync::{mpsc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -5980,13 +5980,13 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
     let only = b["ids"]
         .as_array()
         .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-    let ids: Vec<String> = s
-        .rule_matches(account, &rule, folder, subfolders, read, only, at)?
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
+    let found = s.rule_matches(account, &rule, folder, subfolders, read, only, at)?;
+    let ids: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+    let source_folders: HashMap<String, String> =
+        found.into_iter().map(|f| (f.id, f.folder)).collect();
     let sends = b["skipSends"] != true && !crate::rules::sends_of(&rule).is_empty();
-    if sends && b["confirmSends"] != true {
+    let confirm_sends = b["confirmSends"] == true;
+    if sends && !confirm_sends {
         let preview = s.count_one_rule_sends(account, &rule, &ids)?;
         if preview.new_sends > 0 || preview.already_sent > 0 {
             let scope = crate::rules::rule_folder_scope(&rule);
@@ -6013,12 +6013,21 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
     }
     // Everything else first: mail is sent only for the messages the rest of
     // the rule went through. What is sent is still read from the server,
-    // which moves them only after this.
+    // which moves them only after this. Never send without confirmation or for
+    // a message whose pre-move folder (e.g. Junk) blocked sending.
     let (changed, acted) = s.run_rule_on(account, &rule, folder, subfolders, read, Some(ids.iter().cloned().collect()), at)?;
     let only_sends = rule["actions"].as_array().into_iter().flatten().all(crate::rules::is_send_action);
-    let report = if sends {
+    let report = if sends && confirm_sends {
         let sent_for = if only_sends { &ids } else { &acted };
-        send_for_rules(s, account, sent_for, SendFor::Only(&rule_id), now, true, b["resend"] == true)?
+        send_for_rules(
+            s,
+            account,
+            sent_for,
+            SendFor::Only(&rule_id, Some(&source_folders)),
+            now,
+            true,
+            b["resend"] == true,
+        )?
     } else {
         RuleSendReport::default()
     };
@@ -6401,8 +6410,9 @@ enum SendFor<'a> {
     /// Every rule that matches, as the mail was in this folder (`None`: where
     /// it is now), before any rule moved it.
     Folder(Option<&'a str>),
-    /// One rule, on exactly these messages: its matches are already picked.
-    Only(&'a str),
+    /// One rule, on exactly these messages: its matches are already picked,
+    /// along with each message's pre-move folder when known.
+    Only(&'a str, Option<&'a HashMap<String, String>>),
 }
 
 fn send_for_rules(
@@ -6415,13 +6425,13 @@ fn send_for_rules(
     resend: bool,
 ) -> Result<RuleSendReport> {
     let current = || match send_for {
-        SendFor::Only(id) => Ok(s.record_if_present(account, "Rules", id)?.into_iter().collect()),
+        SendFor::Only(id, _) => Ok(s.record_if_present(account, "Rules", id)?.into_iter().collect()),
         SendFor::Folder(_) => s.rules(account),
     };
     let mut rules: Vec<Value> = current()?;
     let has_active_send_rule = |list: &[Value]| {
         list.iter().any(|r| match send_for {
-            SendFor::Only(_) => !crate::rules::sends_of(r).is_empty(),
+            SendFor::Only(_, _) => !crate::rules::sends_of(r).is_empty(),
             SendFor::Folder(_) => r["enabled"] == true
                 && r["paused"] != true
                 && !r["sweep"].is_object()
@@ -6453,7 +6463,7 @@ fn send_for_rules(
             continue;
         }
         let send_pairs: Vec<(Value, Value)> = match send_for {
-            SendFor::Only(_) => rules
+            SendFor::Only(_, _) => rules
                 .iter()
                 .flat_map(|r| crate::rules::sends_of(r).into_iter().map(|a| (r.clone(), a)))
                 .collect(),
@@ -6527,7 +6537,11 @@ fn send_for_rules(
                 tracing::debug!(account, msg_id, rule_id, "skipping already-sent rule action for message");
                 continue;
             }
-            if let Err(reason) = crate::rules::check_send_safety(
+            let pre_move_folder = match send_for {
+                SendFor::Folder(folder) => folder,
+                SendFor::Only(_, folders) => folders.and_then(|m| m.get(msg_id).map(String::as_str)),
+            };
+            let safety = crate::rules::check_send_safety(
                 &action,
                 &rule,
                 &msg,
@@ -6535,7 +6549,26 @@ fn send_for_rules(
                 &senders,
                 &own,
                 confirmed_manual_run,
-            ) {
+            )
+            .and_then(|()| match pre_move_folder {
+                Some(pre) if msg["folder"].as_str() != Some(pre) => {
+                    let current_folder = msg["folder"].take();
+                    msg["folder"] = json!(pre);
+                    let res = crate::rules::check_send_safety(
+                        &action,
+                        &rule,
+                        &msg,
+                        &config,
+                        &senders,
+                        &own,
+                        confirmed_manual_run,
+                    );
+                    msg["folder"] = current_folder;
+                    res
+                }
+                _ => Ok(()),
+            });
+            if let Err(reason) = safety {
                 tracing::debug!(
                     account,
                     msg_id,
@@ -6848,6 +6881,47 @@ mod rule_send_tests {
         let forwarded: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
         assert_eq!((forwarded, &ran["sent"]), (vec!["Fwd: One bill".to_owned()], &json!(1)));
         assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
+    }
+
+    /// A move-from-Junk + forward/reply rule run on Junk must never send
+    /// without confirmation — and even when confirmed, pre-move Junk
+    /// eligibility is preserved so Junk mail is never forwarded or replied to.
+    #[test]
+    fn move_from_junk_and_send_rule_never_sends_without_confirmation_or_from_junk() {
+        let (_tmp, s) = sample_store();
+        let mut cfg = s.config("sample").unwrap();
+        if !cfg["folders"].as_array().is_some_and(|fs| fs.iter().any(|f| f["id"] == "Junk")) {
+            cfg["folders"].as_array_mut().unwrap().push(json!({"id":"Junk","name":"Junk","role":"junk"}));
+            s.save_config("sample", &cfg).unwrap();
+        }
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        s.save_item("sample", "Templates", json!({"id":"t1","name":"Auto","subject":"Thanks","body":"Got it."})).unwrap();
+        s.save_item("sample", "Rules", json!({"id":"r-junk-fwd","name":"Rescue and forward","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Inbox"},{"type":"forward","value":"acct@work.test"},{"type":"reply","value":"t1"}]})).unwrap();
+
+        // Unconfirmed manual run on Junk: preview sees 0 sends (source is Junk),
+        // execution moves the message out of Junk, and must NOT send anything.
+        add_inbox_msg(&s, "j1", "vendor@shop.test", "Junk bill 1", &ts, json!({"folder":"Junk"}));
+        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk"}}), t0).unwrap();
+        assert_ne!(ran["confirmSends"], true, "preview must report 0 sends for Junk");
+        assert_eq!(ran["sent"], 0, "must not forward or reply without confirmation");
+        assert_eq!(s.record("sample", "Mail", "j1").unwrap()["folder"], "Inbox");
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 1"));
+
+        // Even with confirmSends=true, pre-move Junk eligibility blocks sends.
+        add_inbox_msg(&s, "j2", "vendor@shop.test", "Junk bill 2", &ts, json!({"folder":"Junk"}));
+        let ran2 = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(30)).unwrap();
+        assert_eq!(ran2["sent"], 0, "confirmed run on Junk must still block sends for Junk source mail");
+        assert_eq!(s.record("sample", "Mail", "j2").unwrap()["folder"], "Inbox");
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 2"));
+
+        // Running all rules on Junk with confirmSends=true also preserves pre-move Junk protection.
+        add_inbox_msg(&s, "j3", "vendor@shop.test", "Junk bill 3", &ts, json!({"folder":"Junk"}));
+        let ran3 = run_at(&s, "sample", json!({"op":"run","body":{"folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(60)).unwrap();
+        assert_eq!(ran3["sent"], 0);
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 3"));
     }
 
     /// Nothing is saved or sent for a rule whose destination is gone: the mail

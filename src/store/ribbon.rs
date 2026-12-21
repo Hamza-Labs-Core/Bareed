@@ -1,6 +1,6 @@
 //! Mail ribbon operations performed by the store worker.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What a sender index finished by the fill that reads each message holds.
 const SENDERS_READY: &[u8] = b"2";
@@ -269,6 +269,7 @@ const RULE_BATCH: usize = 500;
 /// A message a rule acts on.
 pub(crate) struct Found {
     pub id: String,
+    pub folder: String,
     date: Option<i64>,
     label: String,
     /// The record as it was when chosen: unchanged, it needs no second look.
@@ -506,13 +507,17 @@ impl Store {
                 // It can't be told from the latest, so it stays.
                 continue;
             }
-            let (subject, from) = (val(&msg, "/subject"), val(&msg, "/from/emailAddress/address"));
+            let (subject, from, folder) = (
+                val(&msg, "/subject"),
+                val(&msg, "/from/emailAddress/address"),
+                val(&msg, "/folder"),
+            );
             let label = match (subject.trim().is_empty(), from.trim().is_empty()) {
                 (true, _) => from,
                 (_, true) => subject,
                 _ => format!("{subject} — {from}"),
             };
-            found.push(Found { id, date, label, seen: seen(&bytes) });
+            found.push(Found { id, folder, date, label, seen: seen(&bytes) });
         }
         found.sort_by(|a, b| (b.date, &b.id).cmp(&(a.date, &a.id)));
         let kept = keep.map_or(vec![], |n| found.drain(..n.min(found.len())).collect());
@@ -952,7 +957,41 @@ impl Store {
             .and_then(|state| state["at"].as_i64())
             .filter(|&at| at <= now);
         let touched_in: HashSet<&str> = touches.iter().flat_map(|t| t.3.iter().map(String::as_str)).collect();
-        const DAY: i64 = 86_400_000_000;
+        // Pre-index touched IDs by sender/domain from lightweight `brief`
+        // metadata once per pass so sender-scoped rules never unpack unrelated
+        // messages (and a corrupt unrelated message never aborts a pass).
+        let mut touched_by_sender: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut touched_by_domain: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut deleted_touched_in: HashSet<&str> = HashSet::new();
+        if last.is_some() && !touches.is_empty() {
+            use unicode_casefold::UnicodeCaseFold;
+            let snapshot = self.db.snapshot();
+            for (idx, (_, _, id, folders)) in touches.iter().enumerate() {
+                match snapshot.get(key(&["brief", account, id]))? {
+                    None => {
+                        for f in folders {
+                            deleted_touched_in.insert(f.as_str());
+                        }
+                    }
+                    Some(raw) => {
+                        if let Ok(brief) = self.unpack(&raw) {
+                            let addr: String = val(&brief, "/address").trim().case_fold().collect();
+                            if !addr.is_empty() {
+                                if let Some((_, domain)) =
+                                    addr.rsplit_once('@').filter(|(_, d)| !d.trim().is_empty())
+                                {
+                                    touched_by_domain
+                                        .entry(domain.trim().to_owned())
+                                        .or_default()
+                                        .push(idx);
+                                }
+                                touched_by_sender.entry(addr).or_default().push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (i, stored) in rules.iter().enumerate() {
             if stored["enabled"] != true || !crate::rules::needs_sweep_pass(stored) {
                 continue;
@@ -962,27 +1001,78 @@ impl Store {
                 continue;
             }
             let folders = Self::rule_folders(&config, &rule, None, None);
+            let only_sender = crate::rules::only_sender(&rule);
             let crossed = |days: u64| -> Result<Vec<String>> {
-                let span = (days as i64).saturating_mul(DAY);
-                self.received_between(account, &folders, last.unwrap_or(now).saturating_sub(span), now.saturating_sub(span))
+                let span = crate::rules::days_to_micros(days);
+                let mut ids = self.received_between(
+                    account,
+                    &folders,
+                    last.unwrap_or(now).saturating_sub(span),
+                    now.saturating_sub(span),
+                )?;
+                if let Some((sender, domain)) = &only_sender {
+                    if !ids.is_empty() {
+                        self.index_senders(account)?;
+                        let tag = self.sender_tag(sender, *domain);
+                        let snapshot = self.db.snapshot();
+                        let mut matched = Vec::new();
+                        for id in ids {
+                            let mut belongs = false;
+                            for f in &folders {
+                                if snapshot.get(key(&["from", account, &tag, f, &id]))?.is_some() {
+                                    belongs = true;
+                                    break;
+                                }
+                            }
+                            if belongs {
+                                matched.push(id);
+                            }
+                        }
+                        ids = matched;
+                    }
+                }
+                Ok(ids)
+            };
+            let folder_set: HashSet<&str> = folders.iter().map(String::as_str).collect();
+            let sender_touches = |sender: &str, domain: bool| -> Vec<String> {
+                let list = if domain {
+                    touched_by_domain.get(sender)
+                } else {
+                    touched_by_sender.get(sender)
+                };
+                list.into_iter()
+                    .flatten()
+                    .filter(|&&idx| touches[idx].3.iter().any(|f| folder_set.contains(f.as_str())))
+                    .map(|&idx| touches[idx].2.clone())
+                    .collect()
             };
             let look = match last {
                 None => None,
                 Some(_) if crate::rules::keep_latest_count(&rule).is_some() => {
-                    let changed = folders.iter().any(|f| touched_in.contains(f.as_str()))
-                        || crate::rules::older_than_days(&rule).map(crossed).transpose()?.is_some_and(|ids| !ids.is_empty());
+                    let changed = match &only_sender {
+                        Some((sender, domain)) => {
+                            !sender_touches(sender, *domain).is_empty()
+                                || folders.iter().any(|f| deleted_touched_in.contains(f.as_str()))
+                        }
+                        None => folders.iter().any(|f| touched_in.contains(f.as_str())),
+                    } || crate::rules::older_than_days(&rule)
+                        .map(crossed)
+                        .transpose()?
+                        .is_some_and(|ids| !ids.is_empty());
                     if !changed {
                         continue;
                     }
                     None
                 }
                 Some(_) => {
-                    let folder_set: HashSet<&str> = folders.iter().map(String::as_str).collect();
-                    let mut ids: Vec<String> = touches
-                        .iter()
-                        .filter(|t| t.3.iter().any(|f| folder_set.contains(f.as_str())))
-                        .map(|t| t.2.clone())
-                        .collect();
+                    let mut ids: Vec<String> = match &only_sender {
+                        Some((sender, domain)) => sender_touches(sender, *domain),
+                        None => touches
+                            .iter()
+                            .filter(|t| t.3.iter().any(|f| folder_set.contains(f.as_str())))
+                            .map(|t| t.2.clone())
+                            .collect(),
+                    };
                     if let Some(days) = crate::rules::older_than_days(&rule) {
                         ids.extend(crossed(days)?);
                     }

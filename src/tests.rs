@@ -20358,7 +20358,7 @@ fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
     rv_rule(&s, rule("keep".into(), 998, false, json!([{"field":"sender","op":"equals","value":"list@news.test"},
         {"field":"keepLatest","op":"keep","value":"5"}]), "Trash"));
     rv_rule(&s, json!({"id":"age","name":"age","enabled":true,"order":999,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
-        "conditions":[{"field":"age","op":"older than","value":"30"},{"field":"subject","op":"contains","value":" "}],
+        "conditions":[{"field":"age","op":"older than","value":"30"}],
         "actions":[{"type":"move","value":"Archive"}]}));
     assert_eq!(s.rules("a").unwrap().len(), 1000);
     let day = 86_400_000_000i64;
@@ -20394,4 +20394,117 @@ fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
     assert!(first < Duration::from_secs(120), "{first:?}");
     assert!(again < Duration::from_secs(2), "{again:?}");
     assert!(after_new_mail < Duration::from_secs(5), "{after_new_mail:?}");
+}
+
+/// Selecting Trash / Deleted Items with `includeSubfolders: true` must NOT
+/// include deleted subfolders (descendants of Trash) in manual or automatic sweeps.
+#[test]
+fn selecting_trash_with_include_subfolders_excludes_deleted_descendants() {
+    let (_t, s) = rv_store(deleted_folders(), "outlook");
+    let cfg = s.config("a").unwrap();
+    assert_eq!(
+        crate::rules::resolve_folder_with_subfolders(&cfg, "DEL", true),
+        vec!["DEL".to_owned()],
+        "Trash descendants are deleted folders and must be excluded"
+    );
+    rv_add(&s, "in_trash", "DEL", "p@shop.test", "x", "2026-11-01");
+    rv_add(&s, "in_news", "NEWS", "p@shop.test", "x", "2026-11-01");
+    rv_add(&s, "in_old", "OLD", "p@shop.test", "x", "2026-11-01");
+    let auto_rule = json!({
+        "id": "trash-sub",
+        "name": "Trash sub",
+        "enabled": true,
+        "order": 1,
+        "folder": "DEL",
+        "includeSubfolders": true,
+        "sweepRule": true,
+        "mode": "all",
+        "stop": false,
+        "exceptions": [],
+        "conditions": [{"field":"sender","op":"domain","value":"shop.test"}],
+        "actions": [{"type":"move","value":"ARC"}]
+    });
+    rv_rule(&s, auto_rule.clone());
+    // Automatic sweep must only act on DEL itself, leaving NEWS and OLD untouched.
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(["in_trash", "in_news", "in_old"].map(|id| rv_folder(&s, id)), ["ARC", "NEWS", "OLD"]);
+
+    // Manual run explicitly selecting Trash + includeSubfolders: true must also leave NEWS and OLD untouched.
+    s.user_mail_action("a", "in_trash", &json!({"type":"move","value":"DEL"})).unwrap();
+    let moved = s.run_rule_now("a", &auto_rule, Some("DEL"), Some(true), None, None, rv_now()).unwrap();
+    assert_eq!(moved, 1);
+    assert_eq!(["in_trash", "in_news", "in_old"].map(|id| rv_folder(&s, id)), ["ARC", "NEWS", "OLD"]);
+}
+
+/// Fast unit test verifying the rule-order stop and age-only matching logic
+/// used by `a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded`.
+#[test]
+fn sweep_order_stops_and_age_only_rule_archives_old_mail() {
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    let day = 86_400_000_000i64;
+    rv_rule(&s, json!({"id":"s0440","name":"s0440","enabled":true,"order":440,"mode":"all","stop":true,"exceptions":[],
+        "conditions":[{"field":"sender","op":"equals","value":"p440@shop.test"},{"field":"subject","op":"regex","value":"^(news|deal)"}],
+        "actions":[{"type":"move","value":"News"}]}));
+    rv_rule(&s, json!({"id":"keep","name":"keep","enabled":true,"order":998,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"equals","value":"list@news.test"},{"field":"keepLatest","op":"keep","value":"2"}],
+        "actions":[{"type":"move","value":"Trash"}]}));
+    rv_rule(&s, json!({"id":"age","name":"age","enabled":true,"order":999,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"age","op":"older than","value":"30"}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+
+    let at = rv_now();
+    let ts = |days_ago: i64| chrono::DateTime::from_timestamp_micros(at - days_ago * day).unwrap().to_rfc3339();
+    s.ingest_many("a", vec![
+        ("m000440".into(), json!({"folder":"Inbox","subject":"news 440","from":{"emailAddress":{"address":"p440@shop.test"}},"receivedDateTime":ts(40),"isRead":false})),
+        ("m001001".into(), json!({"folder":"Inbox","subject":"hello 1001","from":{"emailAddress":{"address":"p1001@shop.test"}},"receivedDateTime":ts(201),"isRead":false})),
+        ("recent".into(), json!({"folder":"Inbox","subject":"hello 2","from":{"emailAddress":{"address":"p1001@shop.test"}},"receivedDateTime":ts(5),"isRead":false})),
+        ("l1".into(), json!({"folder":"Inbox","subject":"issue 1","from":{"emailAddress":{"address":"list@news.test"}},"receivedDateTime":ts(1),"isRead":false})),
+        ("l2".into(), json!({"folder":"Inbox","subject":"issue 2","from":{"emailAddress":{"address":"list@news.test"}},"receivedDateTime":ts(2),"isRead":false})),
+        ("l3".into(), json!({"folder":"Inbox","subject":"issue 3","from":{"emailAddress":{"address":"list@news.test"}},"receivedDateTime":ts(3),"isRead":false})),
+    ]).unwrap();
+
+    s.run_sweeps("a", at).unwrap();
+    assert_eq!(rv_folder(&s, "m000440"), "Inbox", "p440's news stops the later age rule");
+    assert_eq!(rv_folder(&s, "m001001"), "Archive", "age-only rule archives old non-stopped mail");
+    assert_eq!(rv_folder(&s, "recent"), "Inbox", "recent mail stays in Inbox");
+    assert_eq!(["l1", "l2", "l3"].map(|id| rv_folder(&s, id)), ["Inbox", "Inbox", "Trash"]);
+}
+
+/// Incremental sweeps (`last.is_some()`) must filter touched and age-crossed
+/// messages to the rule's sender BEFORE unpacking full `Mail` records so an
+/// unrelated corrupt message never aborts a sender's sweep.
+#[test]
+fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
+    for (op, value) in [("equals", "P@Shop.test"), ("domain", "shop.test")] {
+        let (_t, s) = rv_store(rv_folders(), "imap");
+        rv_rule(&s, json!({"id":"r","name":"r","enabled":true,"order":1,"folder":"Inbox","sweepRule":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"sender","op":op,"value":value}],"actions":[{"type":"move","value":"News"}]}));
+        // Pass 1 establishes `last = Some(...)`.
+        rv_add(&s, "initial", "Inbox", "p@shop.test", "init", "2026-12-01");
+        s.run_sweeps("a", rv_now()).unwrap();
+        assert_eq!(rv_folder(&s, "initial"), "News");
+
+        // Pass 2 (incremental): both a target message and an unrelated message are
+        // touched in Inbox; the unrelated message's Mail record is corrupt.
+        rv_add(&s, "theirs_inc", "Inbox", "p@shop.TEST", "x", "2026-12-02");
+        rv_add(&s, "corrupt_other", "Inbox", "mum@family.test", "x", "2026-12-02");
+        s.corrupt_mail_record_for_test("a", "corrupt_other").unwrap();
+        s.run_sweeps("a", rv_now() + 1).unwrap();
+        assert_eq!(rv_folder(&s, "theirs_inc"), "News", "incremental touch pass failed for {op}");
+    }
+
+    // Age-crossing incremental path: an unrelated corrupt message crossing the
+    // `older than` boundary must also be filtered out by the sender index.
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    let day = 86_400_000_000i64;
+    rv_rule(&s, json!({"id":"r-age","name":"old","enabled":true,"order":1,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"age","op":"older than","value":"10"}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+    rv_add(&s, "soon_theirs", "Inbox", "p@shop.test", "x", "2026-12-12");
+    rv_add(&s, "soon_corrupt", "Inbox", "mum@family.test", "x", "2026-12-12");
+    s.corrupt_mail_record_for_test("a", "soon_corrupt").unwrap();
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(rv_folder(&s, "soon_theirs"), "Inbox");
+    s.run_sweeps("a", rv_now() + day).unwrap();
+    assert_eq!(rv_folder(&s, "soon_theirs"), "Archive", "age-crossing incremental pass must ignore corrupt unrelated sender");
 }
