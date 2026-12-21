@@ -20101,6 +20101,282 @@ fn sent_reconciliation_never_deletes_edited_or_concurrently_saved_draft() {
     assert_eq!(kept["revision"], 2);
 }
 
+/// P1 regression (r3): exact identity matches (`sentAs` / `messageId` / `protonDraft`)
+/// must take priority over Outlook heuristic matches regardless of index order.
+#[test]
+fn settle_uncertain_prefers_exact_identity_over_outlook_heuristic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let started = at(100).timestamp();
+    let lost = at(110).timestamp();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "folders": [
+                {"id": "S", "name": "Sent", "role": "sent"},
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    // Create two drafts first so we can assign the heuristic-only draft to whichever ID
+    // sorts strictly earlier in RocksDB's length-prefixed `"uncertain"` index.
+    let d_a = s
+        .store_item("box", "drafts", json!({"to":"friend@example.test","subject":"Status update","body":"a"}), false)
+        .unwrap();
+    let d_b = s
+        .store_item("box", "drafts", json!({"to":"friend@example.test","subject":"Status update","body":"b"}), false)
+        .unwrap();
+    let id_a = val(&d_a, "/id");
+    let id_b = val(&d_b, "/id");
+    let (heuristic_id, exact_id) =
+        if (id_a.len(), id_a.as_str()) < (id_b.len(), id_b.as_str()) { (id_a, id_b) } else { (id_b, id_a) };
+
+    // Earlier-indexed draft: Outlook direct-send (no `sentAs`), eligible for heuristic match.
+    let mut h_draft = s.record("box", "drafts", &heuristic_id).unwrap();
+    h_draft["sendStartedAt"] = json!(started);
+    s.store_item("box", "drafts", h_draft, true).unwrap();
+    s.finish_send("box", &heuristic_id, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+
+    // Later-indexed draft: Outlook server-draft send with exact `sentAs`.
+    let mut e_draft = s.record("box", "drafts", &exact_id).unwrap();
+    e_draft["sendStartedAt"] = json!(started);
+    s.store_item("box", "drafts", e_draft, true).unwrap();
+    s.checkpoint_step("box", &exact_id, &json!({"handover":true,"serverDraft":"G-exact"})).unwrap();
+    s.finish_send("box", &exact_id, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+    assert_eq!(s.outbox_count("box"), 2);
+
+    // One Sent copy matching both by heuristic (subject+recipients+time) and by exact `sentAs`.
+    let mut sent_msg = mail("Status update");
+    sent_msg["folder"] = json!("S");
+    sent_msg["remote"] = json!("G-exact");
+    sent_msg["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+    sent_msg["receivedDateTime"] = json!(at(105).to_rfc3339());
+    s.ingest("box", "sent-exact", sent_msg, &[]).unwrap();
+
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    assert!(s.record("box", "drafts", &exact_id).is_err(), "exact-match draft must be settled");
+    assert!(s.record("box", "drafts", &heuristic_id).is_ok(), "earlier heuristic draft must NOT consume exact Sent copy");
+    assert_eq!(s.outbox_count("box"), 1);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "consumed Sent copy must not settle remaining draft");
+}
+
+/// P1 regression (r3): crash recovery after reopening days later must not expand
+/// `uncertainAt` to restart time and open a multi-day Outlook heuristic window,
+/// and a crashed draft missing `sendStartedAt` must not match heuristically.
+#[test]
+fn crash_recovery_bounds_outlook_matching_window_across_multiday_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let crash_started = now - 3 * 86_400;
+    let (started_id, missing_started_id) = {
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config(
+            "box",
+            &json!({
+                "id": "box",
+                "provider": "outlook",
+                "email": "me@outlook.test",
+                "folders": [
+                    {"id": "S", "name": "Sent", "role": "sent"},
+                    {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+                ]
+            }),
+        )
+        .unwrap();
+        // Draft 1: crashed mid-send 3 days ago with `sendStartedAt` recorded.
+        let d1 = s
+            .store_item(
+                "box",
+                "drafts",
+                json!({"to":"friend@example.test","subject":"Weekly sync","body":"v1","sendStartedAt":crash_started}),
+                true,
+            )
+            .unwrap();
+        let id1 = val(&d1, "/id");
+        s.checkpoint_step("box", &id1, &json!({"handover":true})).unwrap();
+
+        // Draft 2: crashed mid-send with NO `sendStartedAt`.
+        let d2 = s
+            .store_item(
+                "box",
+                "drafts",
+                json!({"to":"friend@example.test","subject":"Weekly sync","body":"v2"}),
+                true,
+            )
+            .unwrap();
+        let id2 = val(&d2, "/id");
+        s.checkpoint_step("box", &id2, &json!({"handover":true})).unwrap();
+        (id1, id2)
+    };
+
+    // Simulate restarting Bareed 3 days after the crash.
+    let s = Store::open(tmp.path()).unwrap();
+    let recovered1 = s.record("box", "drafts", &started_id).unwrap();
+    assert!(recovered1["delivery"].is_null());
+    assert_eq!(recovered1["sendStartedAt"], json!(crash_started));
+    assert_eq!(
+        recovered1["uncertainAt"],
+        json!(crash_started + 300),
+        "crash recovery must cap uncertainAt relative to sendStartedAt, not restart time: {recovered1}"
+    );
+    let recovered2 = s.record("box", "drafts", &missing_started_id).unwrap();
+    assert!(recovered2["delivery"].is_null());
+    assert!(
+        recovered2["sendStartedAt"].is_null(),
+        "crash recovery must not backfill missing sendStartedAt to restart time: {recovered2}"
+    );
+
+    let ingest_sent = |id: &str, ts: i64| {
+        let mut m = mail("Weekly sync");
+        m["folder"] = json!("S");
+        m["remote"] = json!(format!("remote-{id}"));
+        m["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+        m["receivedDateTime"] = json!(chrono::DateTime::from_timestamp(ts, 0).unwrap().to_rfc3339());
+        s.ingest("box", id, m, &[]).unwrap();
+    };
+
+    // A Sent message dated 1 day after the crash must NOT heuristically settle either draft.
+    ingest_sent("day-after-crash", crash_started + 86_400);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "Sent message 1 day after crash must not match");
+    assert!(s.record("box", "drafts", &started_id).is_ok());
+    assert!(s.record("box", "drafts", &missing_started_id).is_ok());
+
+    // A Sent message dated at restart time must NOT heuristically settle the draft missing `sendStartedAt`.
+    ingest_sent("at-restart", chrono::Utc::now().timestamp());
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "draft missing sendStartedAt must not match at restart time");
+    assert!(s.record("box", "drafts", &started_id).is_ok());
+    assert!(s.record("box", "drafts", &missing_started_id).is_ok());
+
+    // A Sent message from right after the original attempt still settles Draft 1, leaving Draft 2 untouched.
+    ingest_sent("actual-attempt", crash_started + 120);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    assert!(s.record("box", "drafts", &started_id).is_err());
+    assert!(s.record("box", "drafts", &missing_started_id).is_ok());
+}
+
+/// P2 regression (r3): stale `"uncertain"` index cleanup must recheck the draft
+/// under a transaction lock so a concurrent retry transitioning to uncertain
+/// never loses its fresh index entry.
+#[test]
+fn stale_uncertain_index_cleanup_rechecks_under_tx_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let started = at(100).timestamp();
+    let lost = at(110).timestamp();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "folders": [
+                {"id": "S", "name": "Sent", "role": "sent"},
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    // Draft is currently claimed (`delivery == "sending"`), with a stale `"uncertain"` index entry.
+    let d = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Retry race","body":"b","messageId":"<retry-race@outlook.test>","sendStartedAt":started}),
+            true,
+        )
+        .unwrap();
+    let id = val(&d, "/id");
+    s.test_seed_uncertain_index("box", &id);
+    assert!(s.test_has_uncertain_index("box", &id));
+
+    // Right between `settle_uncertain`'s non-transactional read (which sees `delivery == "sending"`)
+    // and stale-index cleanup, the retry finishes as `"uncertain"` and writes the fresh index entry.
+    let s_race = s.clone();
+    let id_race = id.clone();
+    crate::store::BEFORE_PRUNE_STALE_UNCERTAIN.set(Some(Box::new(move || {
+        s_race
+            .finish_send("box", &id_race, "uncertain", json!({"now":lost,"outbox":true,"error":""}))
+            .unwrap();
+    })));
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0);
+    assert!(
+        s.test_has_uncertain_index("box", &id),
+        "newly uncertain draft's index entry must survive stale-index cleanup"
+    );
+
+    // Proof that reconciliation still tracks it: ingesting the Sent copy settles it.
+    let mut sent_msg = mail("Retry race");
+    sent_msg["folder"] = json!("S");
+    sent_msg["remote"] = json!("remote-retry-race");
+    sent_msg["internetMessageId"] = json!("<retry-race@outlook.test>");
+    sent_msg["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+    sent_msg["receivedDateTime"] = json!(at(105).to_rfc3339());
+    s.ingest("box", "sent-retry-race", sent_msg, &[]).unwrap();
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    assert!(s.record("box", "drafts", &id).is_err());
+
+    // A genuinely stale index entry (for a missing draft) is still cleaned up.
+    s.test_seed_uncertain_index("box", "ghost-draft");
+    assert!(s.test_has_uncertain_index("box", "ghost-draft"));
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0);
+    assert!(!s.test_has_uncertain_index("box", "ghost-draft"));
+}
+
+/// P3 regression (r3): Outlook heuristic matching must require positive
+/// `sendStartedAt > 0` so `sendStartedAt == 0` with positive `uncertainAt`
+/// can never match Unix-epoch historical or current Sent copies.
+#[test]
+fn outlook_heuristic_rejects_zero_send_started_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let lost = at(110).timestamp();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "folders": [
+                {"id": "S", "name": "Sent", "role": "sent"},
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let d = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Archive report","body":"b","sendStartedAt":0}),
+            true,
+        )
+        .unwrap();
+    let id = val(&d, "/id");
+    s.finish_send("box", &id, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+    let saved = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(saved["sendStartedAt"], json!(0));
+    assert_eq!(saved["uncertainAt"], json!(lost));
+
+    for (msg_id, ts) in [("historical", "2020-01-01T00:00:00Z"), ("recent", &at(110).to_rfc3339())] {
+        let mut m = mail("Archive report");
+        m["folder"] = json!("S");
+        m["remote"] = json!(format!("remote-{msg_id}"));
+        m["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+        m["receivedDateTime"] = json!(ts);
+        s.ingest("box", msg_id, m, &[]).unwrap();
+    }
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "sendStartedAt == 0 must never heuristically match");
+    assert!(s.record("box", "drafts", &id).is_ok());
+    assert_eq!(s.outbox_count("box"), 1);
+}
+
 /// P3 regression: lost create responses on scheduled Outlook sends, scheduled
 /// replies, and scheduled replacements still checkpoint `BareedDraftTag` before
 /// POST and delete the stray server draft on retry while keeping `serverSchedule`.

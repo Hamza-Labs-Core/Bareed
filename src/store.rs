@@ -448,9 +448,9 @@ pub(crate) fn server_keeps_sent(config: &Value) -> bool {
             | "outlook.office365.com"
     )
 }
-/// Whether `msg`, stored in Sent as `local`, is what draft `d` may have
-/// sent (see `Store::settle_uncertain`).
-fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i64) -> bool {
+/// Whether `msg`, stored in Sent as `local`, matches draft `d` by exact
+/// identity (`Message-ID`, Outlook `sentAs`, or Proton draft ID).
+fn exact_sent_copy_of(d: &Value, local: &str, msg: &Value) -> bool {
     let own = message_ids(&val(d, "/messageId"));
     if own.first().is_some_and(|m| message_ids(&val(msg, "/internetMessageId")).first() == Some(m)) {
         return true;
@@ -461,24 +461,40 @@ fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i6
             return true;
         }
     }
-    // Outlook's direct sends get a Message-ID of Microsoft's own. Only match
-    // copies dated within the attempt's delivery window
-    // [sendStartedAt - 30s, uncertainAt + 5m], never an earlier or much later
-    // message with the same subject and recipients.
-    let started = d["sendStartedAt"].as_i64().or_else(|| d["uncertainAt"].as_i64()).unwrap_or(0);
-    let ended = d["uncertainAt"].as_i64().unwrap_or(started).max(started);
+    false
+}
+/// Outlook's direct sends get a Message-ID of Microsoft's own. When no draft
+/// matches a Sent copy by exact identity, fall back to matching copies dated
+/// within the attempt's delivery window `[sendStartedAt - 30s, uncertainAt + 5m]`
+/// with the same subject and recipients. Requires positive `sendStartedAt`,
+/// `uncertainAt`, and `received` timestamps so missing or zero values never open
+/// a historical matching window.
+fn outlook_heuristic_sent_copy_of(d: &Value, msg: &Value, received: i64) -> bool {
     const CLOCK_SKEW_SECS: i64 = 30;
     const DELIVERY_WINDOW_SECS: i64 = 300;
-    if !outlook
-        || d["sentAs"].is_string()
-        || received == 0
-        || received < (started - CLOCK_SKEW_SECS) * 1_000_000
-        || received > (ended + DELIVERY_WINDOW_SECS) * 1_000_000
+    let Some(started) = d["sendStartedAt"].as_i64().filter(|&t| t > 0) else {
+        return false;
+    };
+    let Some(ended) = d["uncertainAt"].as_i64().filter(|&t| t > 0) else {
+        return false;
+    };
+    let ended = ended.max(started);
+    let Some(lower) = started.checked_sub(CLOCK_SKEW_SECS).and_then(|s| s.checked_mul(1_000_000)) else {
+        return false;
+    };
+    let Some(upper) = ended.checked_add(DELIVERY_WINDOW_SECS).and_then(|s| s.checked_mul(1_000_000)) else {
+        return false;
+    };
+    if d["sentAs"].is_string()
+        || received <= 0
+        || received < lower
+        || received > upper
     {
         return false;
     }
     let drafted: BTreeSet<String> = ["to", "cc"].iter().flat_map(|f| draft_addresses(&d[*f])).collect();
-    let stored: BTreeSet<String> = ["toRecipients", "ccRecipients"].iter()
+    let stored: BTreeSet<String> = ["toRecipients", "ccRecipients"]
+        .iter()
         .flat_map(|f| msg[*f].as_array().cloned().unwrap_or_default())
         .map(|r| val(&r, "/emailAddress/address").trim().to_lowercase())
         .filter(|a| !a.is_empty())
@@ -878,6 +894,9 @@ thread_local! {
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     pub(crate) static BEFORE_DROP_UNCERTAIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    pub(crate) static BEFORE_PRUNE_STALE_UNCERTAIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static ON_STORE_RETRY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
@@ -1988,7 +2007,7 @@ impl Store {
                     } else {
                         "uncertain"
                     };
-                    let settled = json!({"outbox":!own,"now":Utc::now().timestamp(),"error":""});
+                    let settled = json!({"outbox":!own,"now":Utc::now().timestamp(),"error":"","recovered":true});
                     store.finish_send(&account.id, &id, result, settled)?;
                 }
             }
@@ -14552,22 +14571,38 @@ impl Store {
         let mut waiting = vec![];
         for id in ids {
             let Some(d) = self.record_if_present(account, "drafts", &id)? else {
-                self.db.delete(Self::record_key(account, "uncertain", &id))?;
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_PRUNE_STALE_UNCERTAIN.take() {
+                    hook();
+                }
+                self.prune_stale_uncertain(account, &id)?;
                 continue;
             };
-            if !d["uncertainAt"].is_i64() || !d["deliveryNote"].is_string() || d["delivery"].is_string() || d["deliveryNeverSent"] == true {
-                self.db.delete(Self::record_key(account, "uncertain", &id))?;
+            if !Self::is_uncertain_draft(&d) {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_PRUNE_STALE_UNCERTAIN.take() {
+                    hook();
+                }
+                self.prune_stale_uncertain(account, &id)?;
                 continue;
             }
             waiting.push((id, d));
         }
+        if waiting.is_empty() {
+            return Ok(0);
+        }
         let earliest = waiting
             .iter()
-            .filter_map(|(_, d)| d["sendStartedAt"].as_i64().or_else(|| d["uncertainAt"].as_i64()))
+            .filter_map(|(_, d)| {
+                d["sendStartedAt"]
+                    .as_i64()
+                    .filter(|&t| t > 0)
+                    .or_else(|| d["uncertainAt"].as_i64().filter(|&t| t > 0))
+            })
             .min()
             .unwrap_or(0);
         // A message can't be dated much before Bareed started sending it.
-        let since = (earliest - 2 * 3600) * 1_000_000;
+        let since = earliest.saturating_sub(2 * 3600).saturating_mul(1_000_000);
         let mut settled = 0;
         for folder in sent {
             let mut unpinned = 0usize;
@@ -14596,7 +14631,12 @@ impl Store {
                 if self.db.get(Self::record_key(account, "settled-sent", &sent_id))?.is_some() {
                     continue;
                 }
-                while let Some(i) = waiting.iter().position(|(_, d)| sent_copy_of(d, &mid, &msg, outlook, received)) {
+                // Check all uncertain candidates for an exact identity match first;
+                // only if no candidate matches by exact identity, consider Outlook
+                // heuristic matches.
+                let mut exact_matched = false;
+                while let Some(i) = waiting.iter().position(|(_, d)| exact_sent_copy_of(d, &mid, &msg)) {
+                    exact_matched = true;
                     let (id, expected) = waiting.remove(i);
                     #[cfg(test)]
                     if let Some(hook) = BEFORE_DROP_UNCERTAIN.take() {
@@ -14606,6 +14646,23 @@ impl Store {
                         settled += 1;
                         // One Sent copy can settle at most one uncertain draft.
                         break;
+                    }
+                }
+                if !exact_matched && outlook {
+                    while let Some(i) = waiting
+                        .iter()
+                        .position(|(_, d)| outlook_heuristic_sent_copy_of(d, &msg, received))
+                    {
+                        let (id, expected) = waiting.remove(i);
+                        #[cfg(test)]
+                        if let Some(hook) = BEFORE_DROP_UNCERTAIN.take() {
+                            hook();
+                        }
+                        if self.drop_uncertain(account, &id, &expected, &sent_id)? {
+                            settled += 1;
+                            // One Sent copy can settle at most one uncertain draft.
+                            break;
+                        }
                     }
                 }
             }
@@ -14643,6 +14700,37 @@ impl Store {
         let id = format!("{}:{}:{}", copy["validity"], copy["uid"], val(copy, "/folder"));
         Self::record_key(account, "sentcopy", &id)
     }
+    fn is_uncertain_draft(d: &Value) -> bool {
+        d["uncertainAt"].is_i64()
+            && d["deliveryNote"].is_string()
+            && !d["delivery"].is_string()
+            && d["deliveryNeverSent"] != true
+    }
+    /// Removes a stale `"uncertain"` index entry only after re-reading the draft
+    /// under a transaction lock and confirming it is still absent or no longer uncertain.
+    fn prune_stale_uncertain(&self, account: &str, id: &str) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "drafts", id);
+            let stale = match tx.get_for_update(&k, true)? {
+                None => true,
+                Some(bytes) => !Self::is_uncertain_draft(&self.unpack(&bytes)?),
+            };
+            if stale {
+                tx.delete(Self::record_key(account, "uncertain", id))?;
+                self.commit(tx)?;
+            }
+            Ok(())
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn test_seed_uncertain_index(&self, account: &str, id: &str) {
+        self.db.put(Self::record_key(account, "uncertain", id), b"1").unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) fn test_has_uncertain_index(&self, account: &str, id: &str) -> bool {
+        self.db.get(Self::record_key(account, "uncertain", id)).unwrap().is_some()
+    }
     fn drop_uncertain(&self, account: &str, id: &str, expected: &Value, sent_id: &str) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
@@ -14657,11 +14745,7 @@ impl Store {
                 return Ok(false);
             };
             let d = self.unpack(&bytes)?;
-            let still_uncertain = d["uncertainAt"].is_i64()
-                && d["deliveryNote"].is_string()
-                && !d["delivery"].is_string()
-                && d["deliveryNeverSent"] != true;
-            if !still_uncertain {
+            if !Self::is_uncertain_draft(&d) {
                 tx.delete(Self::record_key(account, "uncertain", id))?;
                 self.commit(tx)?;
                 return Ok(false);
@@ -14839,11 +14923,27 @@ impl Store {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 draft.as_object_mut().unwrap().remove("deliveryNeverSent");
                 // Sync looks for it in Sent from now on (`settle_uncertain`).
+                const RECOVERY_UNCERTAIN_BOUND_SECS: i64 = 300;
                 let now = sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp());
-                draft["uncertainAt"] = json!(now);
-                if !draft["sendStartedAt"].is_i64() {
-                    draft["sendStartedAt"] = json!(now);
-                }
+                let recovered = sent["recovered"] == true;
+                let started = draft["sendStartedAt"].as_i64().filter(|&t| t > 0);
+                let uncertain_at = if recovered {
+                    // Crash recovery runs at restart time, which may be days after the
+                    // interrupted attempt. Bound `uncertainAt` relative to the recorded
+                    // attempt start so reopening later never opens a multi-day Outlook
+                    // heuristic window; if `sendStartedAt` is missing or non-positive,
+                    // do not backfill it so heuristic matching stays disallowed.
+                    match started {
+                        Some(s) => s.saturating_add(RECOVERY_UNCERTAIN_BOUND_SECS).min(now),
+                        None => now,
+                    }
+                } else {
+                    if draft["sendStartedAt"].is_null() && now > 0 {
+                        draft["sendStartedAt"] = json!(now);
+                    }
+                    now
+                };
+                draft["uncertainAt"] = json!(uncertain_at);
                 let keeps = sent["serverSent"]
                     .as_bool()
                     .unwrap_or_else(|| self.config(account).is_ok_and(|c| server_keeps_sent(&c)));
