@@ -3896,6 +3896,12 @@ fn main() {
     // Before anything else can load a library.
     #[cfg(windows)]
     security::windows::system_libraries_only();
+    // The process that reads and draws one attachment. It gets the file down
+    // a pipe and does nothing else: no profile, no log, no window.
+    if env::args_os().nth(1).is_some_and(|mode| mode == "--viewer") {
+        i18n::set_lang(i18n::resolve_lang(None));
+        viewers::child::run(Box::new(viewers::engines::open));
+    }
     install_diagnostics();
     #[cfg(unix)]
     {

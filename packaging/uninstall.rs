@@ -564,18 +564,23 @@ pub fn run(
             remove_empty_parent(parent);
         }
     }
+    let containers = containers(plan.packages.as_deref());
     #[cfg(windows)]
     if plan.scope.container {
-        if let Err(hr) = delete_container(CONTAINER) {
-            let answer = (plan.say)("Windows answered {0}.", &format!("0x{hr:08X}"));
-            done.problems.push((plan.say)("Unable to delete the attachment viewer's container. {0}", &answer));
+        for name in &containers {
+            if let Err(hr) = delete_container(name) {
+                let answer = (plan.say)("Windows answered {0}.", &format!("0x{hr:08X}"));
+                done.problems.push((plan.say)("Unable to delete the attachment viewer's container. {0}", &answer));
+            }
         }
     }
     if let Some(packages) = &plan.packages {
-        let leftover = packages.join(CONTAINER);
-        if plain(&leftover, true) {
-            if let Err(e) = remove(&leftover) {
-                done.problems.push(plan.item(&leftover, &e));
+        for name in &containers {
+            let leftover = packages.join(name);
+            if plain(&leftover, true) {
+                if let Err(e) = remove(&leftover) {
+                    done.problems.push(plan.item(&leftover, &e));
+                }
             }
         }
     }
@@ -751,6 +756,22 @@ pub fn leave(parked: Option<&Path>) {
             let _ = command.spawn();
         }
     }
+}
+
+/// The attachment viewer's containers: the one older versions used, and
+/// those found in `packages` that each engine process now has of its own
+/// (`CONTAINER`, a dot, and more), left by a Bareed that was ended.
+pub fn containers(packages: Option<&Path>) -> Vec<String> {
+    let mut found = vec![CONTAINER.to_owned()];
+    if let Some(Ok(entries)) = packages.map(fs::read_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.strip_prefix(CONTAINER).and_then(|rest| rest.strip_prefix('.')).is_some_and(|rest| !rest.is_empty()) {
+                found.push(name);
+            }
+        }
+    }
+    found
 }
 
 /// Deletes an app container profile by name. One that is not there counts
@@ -1027,6 +1048,10 @@ mod tests {
         let packages = temp.path().join("Local/Packages");
         fs::create_dir_all(packages.join(CONTAINER).join("AC")).unwrap();
         fs::create_dir_all(packages.join("someone.else")).unwrap();
+        // One an engine process had of its own, left by a Bareed that was
+        // ended, and one that only starts with the same words.
+        fs::create_dir_all(packages.join("HamzaLabs.Bareed.AttachmentViewer.4242.0123456789abcdef").join("AC")).unwrap();
+        fs::create_dir_all(packages.join(format!("{CONTAINER}s"))).unwrap();
         // Registered as install and update do.
         let scope = Scope { registry: Some(parent.clone()), container: false, desktop: Some(desktop.clone()) };
         register(&dir, &scope).unwrap();
@@ -1068,6 +1093,8 @@ mod tests {
         assert_eq!(fs::read(profile.join("mail.rocks")).unwrap(), b"mail");
         assert_eq!(fs::read(profile.join("updates/release")).unwrap(), b"watermark");
         assert!(!packages.join(CONTAINER).exists() && packages.join("someone.else").exists());
+        assert!(!packages.join("HamzaLabs.Bareed.AttachmentViewer.4242.0123456789abcdef").exists());
+        assert!(packages.join(format!("{CONTAINER}s")).exists());
         assert_eq!(registry::read(&parent, NAME, "DisplayName"), None);
         // Its image moved out of the way, to go when it exits.
         let moved: Vec<_> = parked().into_iter().filter(|p| !before.contains(p)).collect();
