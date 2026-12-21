@@ -7790,8 +7790,12 @@ impl Workspace {
                 self.reconcile_extra_rows(ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
+                let all_folders_search =
+                    ui.get_search_scope() == "All folders" && !ui.get_search().trim().is_empty();
                 let source = if target.cross_folder {
                     ""
+                } else if action == "Archive" && self.folder == "@star" && !all_folders_search {
+                    &self.folder
                 } else {
                     self.picked_row().map(|i| self.entries[i].folder.as_str())
                         .filter(|f| !f.is_empty()).unwrap_or(&self.folder)
@@ -11838,7 +11842,7 @@ impl Workspace {
         }
         let mut distinct_folders: std::collections::HashSet<&str> = Default::default();
         if let Some(anchor) = self.entries.iter().find(|e| e.id == self.row_id && e.child == self.row_child) {
-            if !anchor.folder.is_empty() && !is_virtual_folder(&anchor.folder, &self.current().folders) {
+            if !anchor.folder.is_empty() && !anchor.folder.starts_with('@') {
                 distinct_folders.insert(anchor.folder.as_str());
                 for m in &target.messages {
                     target.message_folders.insert(m.clone(), anchor.folder.clone());
@@ -11852,7 +11856,7 @@ impl Workspace {
                 continue;
             }
             let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
-            let row_phys = (!row.folder.is_empty() && !is_virtual_folder(&row.folder, &self.current().folders))
+            let row_phys = (!row.folder.is_empty() && !row.folder.starts_with('@'))
                 .then_some(row.folder.as_str());
             if let Some(rf) = row_phys {
                 distinct_folders.insert(rf);

@@ -173,15 +173,24 @@ fn is_quote_header_line(line: &str) -> bool {
 fn quoted_blocks(msg: &Value) -> Vec<Vec<(String, Vec<String>)>> {
     let mut blocks = Vec::new();
     let stored_html = val(msg, "/html");
+    let picture_html = val(msg, "/pictureHtml");
     let body_content = val(msg, "/body/content");
-    let html_source = if !stored_html.is_empty() {
+    let raw_html = if !stored_html.is_empty() {
         Some(stored_html.as_str())
     } else if val(msg, "/body/contentType").eq_ignore_ascii_case("html") {
         Some(body_content.as_str())
     } else {
         None
     };
-    if let Some(html) = html_source {
+    // Apply the exact same visibility filter (`tree::shown`) used by
+    // `mime::shown_text` so hidden `display:none` blockquotes invisible to the
+    // reader never qualify an earlier message for Trash.
+    let visible_html = if !picture_html.is_empty() {
+        crate::pictures::mail::tree::shown(&picture_html)
+    } else {
+        raw_html.and_then(crate::pictures::mail::tree::shown)
+    };
+    if let Some(html) = visible_html.as_deref().or(raw_html) {
         for bq in html_blockquotes(html) {
             let plain = crate::rich::plain(&bq);
             let lines: Vec<(String, Vec<String>)> = plain
@@ -2203,5 +2212,75 @@ mod tests {
         assert_eq!(s.record("a", "Mail", "pt1").unwrap()["folder"], "Inbox");
         assert_eq!(s.record("a", "Mail", "ht1").unwrap()["folder"], "Trash");
         assert_eq!(s.record("a", "Mail", "ht2").unwrap()["folder"], "Inbox");
+    }
+
+    #[test]
+    fn cleanup_ignores_hidden_display_none_html_blockquotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","provider":"outlook","folders":[
+                {"id":"Inbox","name":"Inbox","role":"inbox"},
+                {"id":"Trash","name":"Deleted Items","role":"trash"}
+            ]}),
+        )
+        .unwrap();
+
+        let (h1, p1) = crate::provider::mime::stored_html(
+            "<p>Critical contract terms that must not be discarded.</p>",
+        );
+        let b1 = crate::provider::mime::shown_text(&h1, &p1);
+        let (h2, p2) = crate::provider::mime::stored_html(
+            "<table style=\"width:600px;background-color:#ffffff\"><tr><td><p>Acknowledged, thanks.</p></td></tr></table>\
+             <blockquote style=\"display:none\"><p>Critical contract terms that must not be discarded.</p></blockquote>",
+        );
+        let b2 = crate::provider::mime::shown_text(&h2, &p2);
+        assert!(!p2.is_empty(), "styled HTML with display:none blockquote must produce pictureHtml");
+        assert!(
+            h2.contains("Critical contract terms"),
+            "sanitized html retains the blockquote text once style is stripped: {h2:?}"
+        );
+        assert!(
+            !b2.contains("Critical contract terms"),
+            "hidden blockquote must not appear in shown_text: {b2:?}"
+        );
+
+        s.ingest(
+            "a",
+            "vis1",
+            json!({
+                "folder":"Inbox","subject":"Contract","isRead":true,
+                "receivedDateTime":"2026-12-03T09:00:00Z","internetMessageId":"<vis1@x>",
+                "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},
+                "body":{"contentType":"text","content":b1},
+                "html":h1,
+                "pictureHtml":p1
+            }),
+            &[],
+        )
+        .unwrap();
+        s.ingest(
+            "a",
+            "vis2",
+            json!({
+                "folder":"Inbox","subject":"Re: Contract","isRead":true,
+                "receivedDateTime":"2026-12-03T10:00:00Z","internetMessageId":"<vis2@x>","inReplyTo":"<vis1@x>",
+                "from":{"emailAddress":{"name":"Bob","address":"bob@x.test"}},
+                "body":{"contentType":"text","content":b2},
+                "html":h2,
+                "pictureHtml":p2
+            }),
+            &[],
+        )
+        .unwrap();
+
+        let found = s.redundant_messages("a", "Inbox").unwrap();
+        assert!(
+            found.is_empty(),
+            "hidden display:none blockquote must NOT mark vis1 redundant: {found:?}"
+        );
+        assert_eq!(s.clean_up("a", "Inbox", &["vis1".into()]).unwrap(), 0);
+        assert_eq!(s.record("a", "Mail", "vis1").unwrap()["folder"], "Inbox");
     }
 }

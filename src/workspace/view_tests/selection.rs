@@ -534,3 +534,40 @@ fn selection_cursor_tracks_message_across_reorder_and_clears_on_removal() {
     v.w.shortcut("Toggle row selection", &v.ui).unwrap();
     assert_eq!(picked(&v), [false, false, false], "Ctrl+Space after cursor vanished must not toggle `c`");
 }
+
+#[test]
+fn multi_selection_acts_on_gmail_virtual_imap_folder_copies() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut all_copy = message("Status A", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "");
+    all_copy["folder"] = json!("[Gmail]/All Mail");
+    all_copy["flagged"] = json!(true);
+    let mut starred_copy = message("Status B", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "");
+    starred_copy["folder"] = json!("[Gmail]/Starred");
+    starred_copy["flagged"] = json!(true);
+    let mut v = View::new(false, &[("a", all_copy), ("b", starred_copy)]);
+    let folders = json!([
+        {"id":"INBOX","name":"Inbox","role":"inbox"},
+        {"id":"[Gmail]/All Mail","name":"All Mail","role":"all","virtual":true},
+        {"id":"[Gmail]/Starred","name":"Starred","virtual":true},
+        {"id":"[Gmail]/Trash","name":"Trash","role":"trash"}
+    ]);
+    v.store.change_folders("a", Some(&folders), None).unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    v.w.folder = "@star".into();
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["a", "b"]);
+
+    // Select both virtual-IMAP copies in @star and Mark read -> BOTH must be updated (never skipped).
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, true]);
+    let req = v.command("Mark read").unwrap().unwrap();
+    assert_eq!(req["op"], "selection");
+    assert_eq!(req["body"]["folders"]["a"], "[Gmail]/All Mail");
+    assert_eq!(req["body"]["folders"]["b"], "[Gmail]/Starred");
+    let done = run_job(&v, req);
+    assert_eq!(done["messages"], 2);
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["isRead"], true);
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["isRead"], true);
+}
