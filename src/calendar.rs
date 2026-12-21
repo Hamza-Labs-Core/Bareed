@@ -281,11 +281,23 @@ impl HeldInvite {
     pub fn from_event(v: &Value) -> Self {
         let subject = val(v, "/subject");
         let start_raw = val(v, "/start/dateTime");
-        let parsed = chrono::DateTime::parse_from_rfc3339(&start_raw).ok();
-        let start_ts = parsed.map(|d| d.timestamp());
-        let when = parsed
-            .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
-            .unwrap_or_else(|| start_raw.chars().take(16).collect());
+        let (start_ts, when) = match boundary_viewer(&chrono::Local, v, "start") {
+            Some((_local_naive, Some(utc))) => (
+                Some(utc.timestamp()),
+                crate::i18n::format_mail_datetime(&utc.with_timezone(&chrono::Local)),
+            ),
+            Some((local_naive, None)) => {
+                let resolved = resolve(&chrono::Local, local_naive);
+                let ts = resolved
+                    .map(|u| u.timestamp())
+                    .unwrap_or_else(|| local_naive.and_utc().timestamp());
+                let when = resolved
+                    .map(|u| crate::i18n::format_mail_datetime(&u.with_timezone(&chrono::Local)))
+                    .unwrap_or_else(|| local_naive.format("%Y-%m-%d %H:%M").to_string());
+                (Some(ts), when)
+            }
+            None => (None, start_raw.chars().take(16).collect()),
+        };
         Self {
             id: val(v, "/id"),
             subject: if subject.trim().is_empty() {

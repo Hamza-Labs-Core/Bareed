@@ -18349,7 +18349,7 @@ mod folder_checks {
                 &json!({"id": acct, "email": "me@contoso.test", "provider": "outlook"}),
             )
             .unwrap();
-        let mk = |id: &str, start: &str, end: &str| {
+        let mk = |id: &str, start: &str, end: &str, tz: &str| {
             json!({
                 "id": id,
                 "subject": id,
@@ -18359,19 +18359,24 @@ mod folder_checks {
                 "responseRequested": true,
                 "responseStatus": {"response": "notResponded"},
                 "organizer": {"emailAddress": {"name": "Stranger", "address": "stranger@outside.test"}},
-                "start": {"dateTime": start, "timeZone": "UTC"},
-                "end": {"dateTime": end, "timeZone": "UTC"}
+                "start": {"dateTime": start, "timeZone": tz},
+                "end": {"dateTime": end, "timeZone": tz}
             })
         };
-        store.save_item(acct, "calendar", mk("ev-jan", "2027-01-05T09:00:00Z", "2027-01-05T10:00:00Z")).unwrap();
-        store.save_item(acct, "calendar", mk("ev-dec-early", "2026-12-21T08:00:00Z", "2026-12-21T09:00:00Z")).unwrap();
-        store.save_item(acct, "calendar", mk("ev-dec-late", "2026-12-21T15:00:00Z", "2026-12-21T16:00:00Z")).unwrap();
+        store.save_item(acct, "calendar", mk("ev-jan", "2027-01-05T09:00:00Z", "2027-01-05T10:00:00Z", "UTC")).unwrap();
+        // Timezone-less Graph UTC timestamp (07:30Z) must sort ahead of 08:00Z RFC 3339.
+        store.save_item(acct, "calendar", mk("ev-graph-utc", "2026-12-21T07:30:00.0000000", "2026-12-21T08:00:00.0000000", "UTC")).unwrap();
+        // RFC 3339 with explicit offset (+03:00 -> 08:00Z).
+        store.save_item(acct, "calendar", mk("ev-dec-early", "2026-12-21T11:00:00+03:00", "2026-12-21T12:00:00+03:00", "UTC")).unwrap();
+        // Timezone-less Graph Eastern Standard Time (05:00 EST -> 10:00Z) must sort between 08:00Z and 15:00Z.
+        store.save_item(acct, "calendar", mk("ev-graph-est", "2026-12-21T05:00:00.0000000", "2026-12-21T06:00:00.0000000", "Eastern Standard Time")).unwrap();
+        store.save_item(acct, "calendar", mk("ev-dec-late", "2026-12-21T15:00:00Z", "2026-12-21T16:00:00Z", "UTC")).unwrap();
 
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let range = store
             .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
             .unwrap();
         let ids: Vec<&str> = range.held_invites.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, vec!["ev-dec-early", "ev-dec-late", "ev-jan"]);
+        assert_eq!(ids, vec!["ev-graph-utc", "ev-dec-early", "ev-graph-est", "ev-dec-late", "ev-jan"]);
     }
 }

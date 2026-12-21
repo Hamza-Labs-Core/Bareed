@@ -371,14 +371,46 @@ pub enum QrFinding {
     NonUrl,
 }
 
+/// Outcome of a bounded QR scan (SEC-23), distinguishing exhaustive clean / non-URL
+/// results from scans cut short by the wall-clock deadline, cancellation, or a
+/// crafted finder-pattern density cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrScanOutcome {
+    /// Exhaustively scanned (or found a URL QR) and produced a confirmed finding.
+    Found(QrFinding),
+    /// Scan stopped early due to deadline, cancellation, or density/grid cap;
+    /// carries any `NonUrl` fallback seen before stopping.
+    Incomplete(Option<QrFinding>),
+    /// Exhaustively scanned all candidates and confirmed no QR code was present.
+    None,
+}
+
+/// Per-message wall-clock budget for QR scanning on the picture worker (SEC-23).
+pub const MESSAGE_QR_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Maximum scan edge for bounded QR detection (caps grayscale buffer at 256 KiB).
 const MAX_QR_SCAN_DIM: u32 = 512;
 
-/// Maximum distinct `1:1:3:1:1` QR finder-pattern clusters allowed before
+/// Maximum distinct 2D `1:1:3:1:1` QR finder-pattern clusters allowed before
 /// invoking `rqrr::PreparedImage::detect_grids()` (guards against `O(C^3)`
 /// capstone-grouping blowup on crafted finder-grid images while allowing up to
 /// ~10 genuine QR codes in one image).
 const MAX_QR_FINDER_CANDIDATES: usize = 32;
+
+/// Maximum distinct horizontal `1:1:3:1:1` finder-ratio clusters (even without
+/// an axis-aligned vertical cross-section) allowed before invoking `rqrr`,
+/// catching rotated or sheared crafted finder grids.
+const MAX_QR_HORIZONTAL_CLUSTERS: usize = 64;
+
+/// Maximum detected grids decoded per image within the wall-clock deadline.
+const MAX_QR_GRIDS_PER_IMAGE: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreScanResult {
+    Ok,
+    ExceededLimit,
+    BudgetOrCancelled,
+}
 
 /// Returns `true` when 5 consecutive dark/light/dark/light/dark run lengths
 /// match the `1:1:3:1:1` QR finder-pattern ratio within ±50% per module.
@@ -399,10 +431,16 @@ fn matches_finder_ratio(r: [usize; 5]) -> bool {
     unit_ok(r[0]) && unit_ok(r[1]) && center_ok && unit_ok(r[3]) && unit_ok(r[4])
 }
 
-/// Fast `O(W * H)` pre-scan counting distinct 2D `1:1:3:1:1` finder-pattern
-/// candidates. Aborts early and returns `true` as soon as more than
-/// `MAX_QR_FINDER_CANDIDATES` distinct finder clusters are found.
-fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
+/// Fast `O(W * H)` pre-scan counting distinct 2D and horizontal `1:1:3:1:1`
+/// finder-pattern candidates under the shared deadline/cancellation guard.
+/// Aborts early as soon as candidate caps or the deadline are reached.
+fn check_finder_candidates(
+    w: usize,
+    h: usize,
+    luma: &[u8],
+    deadline: std::time::Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> PreScanResult {
     // Compute 8x8-tile adaptive mean threshold (matches rqrr's binarization).
     const TILES: usize = 8;
     let tw = (w / TILES).max(1);
@@ -411,6 +449,9 @@ fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
     let gy = h.div_ceil(th);
     let mut tile_thresh = vec![128u8; gx * gy];
     for ty in 0..gy {
+        if cancelled() || std::time::Instant::now() >= deadline {
+            return PreScanResult::BudgetOrCancelled;
+        }
         let y0 = ty * th;
         let y1 = (y0 + th).min(h);
         for tx in 0..gx {
@@ -477,7 +518,36 @@ fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
     };
 
     let mut centers: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_QR_FINDER_CANDIDATES + 1);
+    let mut horiz_centers: Vec<(usize, usize, usize)> =
+        Vec::with_capacity(MAX_QR_HORIZONTAL_CLUSTERS + 1);
+    let mut record_candidate = |cx: usize, cy: usize, total: usize| -> bool {
+        let rad = (total / 2).max(2);
+        let already_h = horiz_centers.iter().any(|&(px, py, prad)| {
+            let d = rad.max(prad);
+            cx.abs_diff(px) <= d && cy.abs_diff(py) <= d
+        });
+        if !already_h {
+            horiz_centers.push((cx, cy, rad));
+            if horiz_centers.len() > MAX_QR_HORIZONTAL_CLUSTERS {
+                return true;
+            }
+        }
+        let already = centers.iter().any(|&(px, py, prad)| {
+            let d = rad.max(prad);
+            cx.abs_diff(px) <= d && cy.abs_diff(py) <= d
+        });
+        if !already && vertical_finder_at(cx, cy, total) {
+            centers.push((cx, cy, rad));
+            if centers.len() > MAX_QR_FINDER_CANDIDATES {
+                return true;
+            }
+        }
+        false
+    };
     for y in 0..h {
+        if (y & 15) == 0 && (cancelled() || std::time::Instant::now() >= deadline) {
+            return PreScanResult::BudgetOrCancelled;
+        }
         let mut runs = [0usize; 5];
         let mut state = 0usize; // 0:d, 1:l, 2:d, 3:l, 4:d
         let mut x = 0usize;
@@ -490,16 +560,8 @@ fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
                 if matches_finder_ratio(runs) {
                     let total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
                     let cx = x - runs[4] - runs[3] - runs[2] / 2;
-                    let rad = (total / 2).max(2);
-                    let already = centers.iter().any(|&(px, py, prad)| {
-                        let d = rad.max(prad);
-                        cx.abs_diff(px) <= d && y.abs_diff(py) <= d
-                    });
-                    if !already && vertical_finder_at(cx, y, total) {
-                        centers.push((cx, y, rad));
-                        if centers.len() > MAX_QR_FINDER_CANDIDATES {
-                            return true;
-                        }
+                    if record_candidate(cx, y, total) {
+                        return PreScanResult::ExceededLimit;
                     }
                 }
                 // Shift dark-light-dark tail into runs[0..3] and start light run.
@@ -518,37 +580,44 @@ fn exceeds_finder_candidate_limit(w: usize, h: usize, luma: &[u8]) -> bool {
         if state == 4 && matches_finder_ratio(runs) {
             let total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4];
             let cx = w - runs[4] - runs[3] - runs[2] / 2;
-            let rad = (total / 2).max(2);
-            let already = centers.iter().any(|&(px, py, prad)| {
-                let d = rad.max(prad);
-                cx.abs_diff(px) <= d && y.abs_diff(py) <= d
-            });
-            if !already && vertical_finder_at(cx, y, total) {
-                centers.push((cx, y, rad));
-                if centers.len() > MAX_QR_FINDER_CANDIDATES {
-                    return true;
-                }
+            if record_candidate(cx, y, total) {
+                return PreScanResult::ExceededLimit;
             }
         }
     }
-    false
+    PreScanResult::Ok
 }
 
-/// Bounded QR code scan on an RGBA8 pixel buffer (SEC-23).
+/// Bounded QR code scan on an RGBA8 pixel buffer with an enforced wall-clock
+/// deadline and cancellation predicate (SEC-23).
 ///
 /// Downsamples large images (e.g. 12-megapixel photos) to at most `512x512`
-/// grayscale, runs a linear-time finder-pattern density pre-scan to prevent
-/// `O(C^3)` capstone blowups on crafted images, and scans remaining grids for
-/// `UrlHost` rather than early-returning on a decoy `NonUrl` QR.
-pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
+/// grayscale, runs a linear-time finder-pattern density pre-scan (2D and
+/// horizontal) to prevent `O(C^3)` capstone blowups on crafted images, checks
+/// `deadline` and `cancelled` throughout downsampling, pre-scanning, and
+/// grid decoding, and continues searching remaining grids for `UrlHost` within
+/// the budget rather than stopping at a fixed low count.
+pub fn scan_qr_rgba_with_deadline(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    deadline: std::time::Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> QrScanOutcome {
     if width < 21 || height < 21 {
-        return None;
+        return QrScanOutcome::None;
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return QrScanOutcome::None;
+    };
     if rgba.len() < expected {
-        return None;
+        return QrScanOutcome::None;
+    }
+    if cancelled() || std::time::Instant::now() >= deadline {
+        return QrScanOutcome::Incomplete(None);
     }
     let max_dim = width.max(height);
     let (dst_w, dst_h) = if max_dim > MAX_QR_SCAN_DIM {
@@ -563,6 +632,9 @@ pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
     let mut luma = Vec::with_capacity((dst_w as usize) * (dst_h as usize));
     let w_usize = width as usize;
     for y in 0..dst_h {
+        if (y & 31) == 0 && (cancelled() || std::time::Instant::now() >= deadline) {
+            return QrScanOutcome::Incomplete(None);
+        }
         let sy = ((u64::from(y) * u64::from(height)) / u64::from(dst_h)) as usize;
         let row_off = sy * w_usize;
         for x in 0..dst_w {
@@ -580,16 +652,28 @@ pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
             luma.push(y_val);
         }
     }
-    if exceeds_finder_candidate_limit(dst_w as usize, dst_h as usize, &luma) {
-        return None;
+    match check_finder_candidates(dst_w as usize, dst_h as usize, &luma, deadline, cancelled) {
+        PreScanResult::Ok => {}
+        PreScanResult::ExceededLimit | PreScanResult::BudgetOrCancelled => {
+            return QrScanOutcome::Incomplete(None);
+        }
+    }
+    if cancelled() || std::time::Instant::now() >= deadline {
+        return QrScanOutcome::Incomplete(None);
     }
     let mut prepared =
         rqrr::PreparedImage::prepare_from_greyscale(dst_w as usize, dst_h as usize, |x, y| {
             luma[y * (dst_w as usize) + x]
         });
+    if cancelled() || std::time::Instant::now() >= deadline {
+        return QrScanOutcome::Incomplete(None);
+    }
     let grids = prepared.detect_grids();
     let mut fallback: Option<QrFinding> = None;
-    for grid in grids.into_iter().take(8) {
+    for (idx, grid) in grids.into_iter().enumerate() {
+        if idx >= MAX_QR_GRIDS_PER_IMAGE || cancelled() || std::time::Instant::now() >= deadline {
+            return QrScanOutcome::Incomplete(fallback);
+        }
         if let Ok((_meta, content)) = grid.decode() {
             let trimmed = content.trim();
             if trimmed.is_empty() {
@@ -598,14 +682,73 @@ pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
             if let Ok(parsed) = url::Url::parse(trimmed) {
                 if matches!(parsed.scheme(), "http" | "https") {
                     if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
-                        return Some(QrFinding::UrlHost(host.to_ascii_lowercase()));
+                        return QrScanOutcome::Found(QrFinding::UrlHost(
+                            host.to_ascii_lowercase(),
+                        ));
                     }
                 }
             }
             fallback.get_or_insert(QrFinding::NonUrl);
         }
     }
-    fallback
+    match fallback {
+        Some(finding) => QrScanOutcome::Found(finding),
+        None => QrScanOutcome::None,
+    }
+}
+
+/// Convenience wrapper for scanning a single RGBA image with `MESSAGE_QR_BUDGET`.
+pub fn scan_qr_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<QrFinding> {
+    let deadline = std::time::Instant::now() + MESSAGE_QR_BUDGET;
+    match scan_qr_rgba_with_deadline(width, height, rgba, deadline, &|| false) {
+        QrScanOutcome::Found(finding) | QrScanOutcome::Incomplete(Some(finding)) => Some(finding),
+        QrScanOutcome::Incomplete(None) | QrScanOutcome::None => None,
+    }
+}
+
+/// Scans all decoded pictures in a message under one shared wall-clock budget
+/// and cancellation guard, preferring any HTTP(S) `UrlHost` over `NonUrl` and
+/// distinguishing incomplete scans from confirmed clean/non-URL results.
+pub fn scan_message_qr_images<'a, I>(
+    images: I,
+    budget: std::time::Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> QrScanOutcome
+where
+    I: IntoIterator<Item = (u32, u32, &'a [u8])>,
+{
+    let deadline = std::time::Instant::now() + budget;
+    let mut fallback: Option<QrFinding> = None;
+    let mut incomplete = false;
+    for (width, height, rgba) in images {
+        if cancelled() || std::time::Instant::now() >= deadline {
+            incomplete = true;
+            break;
+        }
+        match scan_qr_rgba_with_deadline(width, height, rgba, deadline, cancelled) {
+            QrScanOutcome::Found(hit @ QrFinding::UrlHost(_)) => return QrScanOutcome::Found(hit),
+            QrScanOutcome::Found(QrFinding::NonUrl) => {
+                fallback.get_or_insert(QrFinding::NonUrl);
+            }
+            QrScanOutcome::Incomplete(partial) => {
+                incomplete = true;
+                if let Some(QrFinding::NonUrl) = partial {
+                    fallback.get_or_insert(QrFinding::NonUrl);
+                }
+                if cancelled() || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            QrScanOutcome::None => {}
+        }
+    }
+    if incomplete {
+        QrScanOutcome::Incomplete(fallback)
+    } else if let Some(finding) = fallback {
+        QrScanOutcome::Found(finding)
+    } else {
+        QrScanOutcome::None
+    }
 }
 
 #[cfg(test)]
@@ -958,6 +1101,73 @@ mod tests {
         assert_eq!(
             scan_qr_rgba(total_w as u32, total_h as u32, &combined),
             Some(QrFinding::UrlHost("evil.test".into()))
+        );
+
+        // 3. Crafted finder grid reports Incomplete(None) rather than exhaustive None,
+        //    and a subsequent real phishing QR in the same message is still detected
+        //    within the shared worker budget.
+        let crafted_outcome = scan_qr_rgba_with_deadline(
+            dim as u32,
+            dim as u32,
+            &rgba,
+            std::time::Instant::now() + MESSAGE_QR_BUDGET,
+            &|| false,
+        );
+        assert_eq!(crafted_outcome, QrScanOutcome::Incomplete(None));
+        let multi_outcome = scan_message_qr_images(
+            [
+                (dim as u32, dim as u32, rgba.as_slice()),
+                (w2, h2, phish.as_slice()),
+            ],
+            MESSAGE_QR_BUDGET,
+            &|| false,
+        );
+        assert_eq!(
+            multi_outcome,
+            QrScanOutcome::Found(QrFinding::UrlHost("evil.test".into()))
+        );
+
+        // 4. Exhausted deadline or cancellation stops immediately inside scan_qr_rgba_with_deadline
+        //    and returns Incomplete(None) rather than claiming confirmed None.
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert_eq!(
+            scan_qr_rgba_with_deadline(w2, h2, &phish, expired, &|| false),
+            QrScanOutcome::Incomplete(None)
+        );
+        assert_eq!(
+            scan_message_qr_images(
+                [(w1, h1, decoy.as_slice()), (w2, h2, phish.as_slice())],
+                std::time::Duration::ZERO,
+                &|| false,
+            ),
+            QrScanOutcome::Incomplete(None)
+        );
+        assert_eq!(
+            scan_message_qr_images(
+                [(w1, h1, decoy.as_slice()), (w2, h2, phish.as_slice())],
+                MESSAGE_QR_BUDGET,
+                &|| true,
+            ),
+            QrScanOutcome::Incomplete(None)
+        );
+
+        // 5. Nine decoy NonUrl QRs + a 10th URL QR in one message (past the old
+        //    8-grid cap) still detects UrlHost within the shared worker budget.
+        let mut ten_images: Vec<(u32, u32, &[u8])> = (0..9)
+            .map(|_| (w1, h1, decoy.as_slice()))
+            .collect();
+        ten_images.push((w2, h2, phish.as_slice()));
+        let budget_start = std::time::Instant::now();
+        let ten_outcome =
+            scan_message_qr_images(ten_images, MESSAGE_QR_BUDGET, &|| false);
+        assert!(
+            budget_start.elapsed() < std::time::Duration::from_millis(500),
+            "multi-image QR scan overran worker budget: {:?}",
+            budget_start.elapsed()
+        );
+        assert_eq!(
+            ten_outcome,
+            QrScanOutcome::Found(QrFinding::UrlHost("evil.test".into()))
         );
     }
 }

@@ -6362,31 +6362,20 @@ impl Worker {
                                     )
                                 })
                         });
-                    let qr_start = std::time::Instant::now();
-                    let qr_budget = Duration::from_millis(100);
-                    let mut qr_note: Option<crate::privacy::QrFinding> = None;
-                    for b in &blocks {
-                        if stale() || qr_start.elapsed() >= qr_budget {
-                            break;
-                        }
-                        let Some(p) = b.pixels.as_ref() else {
-                            continue;
-                        };
-                        match crate::privacy::scan_qr_rgba(
-                            p.pixels.width(),
-                            p.pixels.height(),
-                            p.pixels.as_bytes(),
-                        ) {
-                            Some(hit @ crate::privacy::QrFinding::UrlHost(_)) => {
-                                qr_note = Some(hit);
-                                break;
-                            }
-                            Some(crate::privacy::QrFinding::NonUrl) => {
-                                qr_note.get_or_insert(crate::privacy::QrFinding::NonUrl);
-                            }
-                            None => {}
-                        }
-                    }
+                    let qr_note = match crate::privacy::scan_message_qr_images(
+                        blocks.iter().filter_map(|b| {
+                            b.pixels.as_ref().map(|p| {
+                                (p.pixels.width(), p.pixels.height(), p.pixels.as_bytes())
+                            })
+                        }),
+                        crate::privacy::MESSAGE_QR_BUDGET,
+                        &stale,
+                    ) {
+                        crate::privacy::QrScanOutcome::Found(finding)
+                        | crate::privacy::QrScanOutcome::Incomplete(Some(finding)) => Some(finding),
+                        crate::privacy::QrScanOutcome::Incomplete(None)
+                        | crate::privacy::QrScanOutcome::None => None,
+                    };
                     let enrichment_pending =
                         enrichment_spawned && !tightened.load(Ordering::Acquire);
                     completed(blocked, failed_pictures, enrichment_pending);
