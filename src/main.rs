@@ -305,7 +305,8 @@ fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details"
-        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check")
+        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
+        | "folder-properties")
 }
 
 struct Pending;
@@ -383,7 +384,9 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
+            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing"
+                | "mark-folder-read" | "recover-deleted") => true,
+            Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => provider != "local",
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
@@ -1200,6 +1203,11 @@ fn workers(
                         }
                         return;
                     }
+                    if let Ok(v) = &result {
+                        if v["folders"].is_array() {
+                            w.folders_changed(&account, v);
+                        }
+                    }
                     if matches!(op.as_str(), "message-source" | "message-details") {
                         finish_inspection(w, &ui, &account, view, form, result, source);
                         return;
@@ -2015,9 +2023,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
             let mut favorite_folders = std::collections::HashMap::new();
+            let mut folder_sort = std::collections::HashMap::new();
             for acc in &accounts {
                 if let Ok(Some(favs)) = store.favorite_folders(&acc.id) {
                     favorite_folders.insert(acc.id.clone(), favs);
+                }
+                if let Ok(Some(sorted)) = store.folder_sort(&acc.id) {
+                    folder_sort.insert(acc.id.clone(), sorted);
                 }
             }
             Ok((
@@ -2040,7 +2052,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    favorite_folders,
+                    (favorite_folders, folder_sort),
                 ),
             ))
         });
@@ -2072,7 +2084,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    favorite_folders,
+                    (favorite_folders, folder_sort),
                 ),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
@@ -2269,6 +2281,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
                                         .and_then(|(acct, ids)| settings_store.save_favorite_folders(&acct, &ids))
+                                } else if let Some(rest) = mode.strip_prefix("folder-sort:") {
+                                    serde_json::from_str::<(String, Vec<String>)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, ids)| settings_store.save_folder_sort(&acct, &ids))
                                 } else {
                                     settings_store.set_theme(&mode).and_then(|_| save_theme_hint(&settings_store.root, &mode))
                                 };
@@ -2413,6 +2429,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.cal_view = cal_view;
                         w.hijri_dates = hijri;
                         w.favorite_folders = favorite_folders;
+                        w.folder_sort = folder_sort;
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
@@ -3165,6 +3182,95 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         Err(e) => ui.set_status(e.to_string().into()),
                     });
                 }
+            }
+        }
+    });
+    // The folder pane's menus, keys and drops (see workspace::folders).
+    fn folder_outcome(send: &WorkQueues, theme_tx: &SettingsSender, w: &mut Workspace, ui: &Desktop,
+        result: Result<workspace::FolderOutcome>) {
+        match result {
+            Ok(out) => {
+                if let Some(save) = out.save {
+                    let _ = theme_tx.send(save);
+                }
+                if out.job.is_some() {
+                    dispatch(send, w, ui, Ok(out.job));
+                }
+            }
+            Err(e) => ui.set_status(e.to_string().into()),
+        }
+    }
+    ui.on_folder_context({
+        let weak = ui.as_weak();
+        move |target| {
+            let mut menu = Vec::new();
+            if weak.upgrade().is_some_and(|ui| workspace_available(&ui)) {
+                with_state(|w| menu = w.folder_context(&target));
+            }
+            slint::ModelRc::new(slint::VecModel::from(menu))
+        }
+    });
+    ui.on_folder_command({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        let theme_tx = theme_tx.clone();
+        move |action| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.folder_command(&action, &ui);
+                    folder_outcome(&send, &theme_tx, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_folder_key({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        let theme_tx = theme_tx.clone();
+        move |target, key| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.folder_key(&target, &key, &ui);
+                    folder_outcome(&send, &theme_tx, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_drop_folder({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        let theme_tx = theme_tx.clone();
+        move |from, onto| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.drop_folder(&from, &onto, &ui);
+                    folder_outcome(&send, &theme_tx, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_begin_row_drag({
+        let weak = ui.as_weak();
+        move |row| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.begin_row_drag(row.max(0) as usize, &ui));
+            }
+        }
+    });
+    ui.on_cancel_row_drag({
+        move || {
+            with_state(|w| w.cancel_row_drag());
+        }
+    });
+    ui.on_drop_rows({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |row, onto, copy| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.drop_rows(row.max(0) as usize, &onto, copy, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
             }
         }
     });

@@ -177,6 +177,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "correspondent",
     "cursor",
     "favorite-folders",
+    "folder-sort",
     "sync-scan",
     "sync-seen",
     "bridge-uid",
@@ -3050,6 +3051,49 @@ impl Store {
                 key(&["favorite-folders", account]),
                 self.pack(&Value::Array(filtered)),
             )?;
+            self.commit(tx)
+        })
+    }
+
+    /// The folders of `account` whose subfolders the folder pane sorts A to
+    /// Z ("" for the account's own folders), as Sort subfolders A to Z left them.
+    pub fn folder_sort(&self, account: &str) -> Result<Option<Vec<String>>> {
+        let Some(raw) = self.db.get(key(&["folder-sort", account]))? else {
+            return Ok(None);
+        };
+        Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
+    }
+
+    /// Keeps the Favorites and the sorted folders of `account` through a
+    /// rename or a move that gave folders new IDs: `pins` and `sorted` are
+    /// the lists as they were before the folders changed.
+    pub fn rename_folder_settings(
+        &self,
+        account: &str,
+        pins: Option<Vec<String>>,
+        sorted: Option<Vec<String>>,
+        renamed: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        let map = |ids: Vec<String>| -> Vec<String> {
+            ids.into_iter().map(|id| renamed.get(&id).cloned().unwrap_or(id)).collect()
+        };
+        if let Some(pins) = pins {
+            self.save_favorite_folders(account, &map(pins))?;
+        }
+        if let Some(sorted) = sorted {
+            self.save_folder_sort(account, &map(sorted))?;
+        }
+        Ok(())
+    }
+
+    /// Saves [`Self::folder_sort`], never for an account already removed.
+    pub fn save_folder_sort(&self, account: &str, ids: &[String]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            }
+            tx.put(key(&["folder-sort", account]), self.pack(&json!(ids)))?;
             self.commit(tx)
         })
     }
@@ -7030,6 +7074,16 @@ impl Store {
     #[cfg(test)]
     pub fn inbox_unread_counts(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
         self.inbox_unread_counts_cancellable(account, folder, &|| false)
+    }
+    /// A folder's `(total, unread)` from the counts the store keeps, without
+    /// reading its messages.
+    pub fn folder_totals(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
+        let mut out = (0, 0);
+        for tab in [crate::focused::FOCUSED, crate::focused::OTHER] {
+            let (t, u) = counts(self.db.get(key(&["tabstat", account, folder, tab]))?);
+            out = (out.0 + t, out.1 + u);
+        }
+        Ok(out)
     }
     /// Exact `(total, unread)` counts from `tabstat` for `(account, folder, tab)`.
     #[cfg(test)]
@@ -13822,7 +13876,6 @@ impl Store {
             })?;
         }
     }
-    #[cfg(test)]
     pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
         self.prune_list(account, folder, None, seen)
     }

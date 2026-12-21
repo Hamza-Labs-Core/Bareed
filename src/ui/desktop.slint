@@ -45,6 +45,9 @@ export struct AutocompleteItem {
     avatar-bg: color, avatar-fg: color,
 }
 export struct Nav { id: string, name: string, icon-index: int, unread: int }
+// One command of the folder pane's menu: dimmed (not enabled) with the
+// reason as its tip, never hidden.
+export struct FolderAction { id: string, text: string, enabled: bool, tip: string, divider: bool, checkable: bool, checked: bool }
 export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string], editable-choices:bool, suggestions:[string], heading:bool, removable:bool, advanced:bool, draggable:bool, node-index:int }
 export struct ConflictLine { text: string, changed: bool }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
@@ -1256,7 +1259,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
+    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open || folder-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1284,6 +1287,127 @@ export component Desktop inherits Window {
     in property <[Nav]> favorites;
     in property <string> current-folder;
     in-out property <bool> favorites-open: true;
+    // The folder pane's menu (see workspace::folders): for "account",
+    // "favorite:N" or "folder:N", at the pointer or under the row the keys
+    // are on.
+    callback folder-context(string) -> [FolderAction];
+    callback folder-command(string);
+    callback folder-key(string, string);
+    in-out property <[FolderAction]> folder-menu;
+    in-out property <int> folder-menu-at;
+    property <length> folder-menu-x;
+    property <length> folder-menu-y;
+    property <bool> folder-menu-open: root.folder-menu.length > 0 && root.form == "" && root.flyout.length == 0;
+    // The row of the pane the keys are on: 0 the account, then Favorites
+    // (when open), then Folders; -1 none yet.
+    in-out property <int> folder-at: -1;
+    property <length> folder-at-x;
+    property <length> folder-at-y;
+    pure function folder-target(at: int) -> string {
+        if (at <= 0) { return "account"; }
+        if (root.favorites-open && at <= root.favorites.length) { return "favorite:" + (at - 1); }
+        return "folder:" + (at - 1 - (root.favorites-open ? root.favorites.length : 0));
+    }
+    property <int> folder-rows: 1 + (root.favorites-open ? root.favorites.length : 0) + root.folders.length;
+    // What a screen reader says for the row the pane's keys are on: its
+    // name and unread count, as the row itself reads.
+    pure function folder-at-label(at: int) -> string {
+        if (at <= 0) { return root.account-name; }
+        if (root.favorites-open && at <= root.favorites.length) {
+            return root.favorites[at - 1].unread > 0 ? @tr("{}, {} unread", root.favorites[at - 1].name, root.favorites[at - 1].unread) : root.favorites[at - 1].name;
+        }
+        let i = at - 1 - (root.favorites-open ? root.favorites.length : 0);
+        if (i >= root.folders.length) { return ""; }
+        return root.folders[i].unread > 0 ? @tr("{}, {} unread", root.folders[i].name, root.folders[i].unread) : root.folders[i].name;
+    }
+    function show-folder-menu(target: string, x: length, y: length) {
+        if (root.form != "" || root.help-open || root.cat-manage-open) { return; }
+        Tips.dismiss();
+        root.flyout = [];
+        root.mail-menu = [];
+        root.cat-menu-open = false;
+        root.folder-menu-at = 0;
+        root.folder-menu-x = root.rtl ? x - 250px : x;
+        root.folder-menu-y = y;
+        root.folder-menu = root.folder-context(target);
+    }
+    function folder-menu-close() { root.folder-menu = []; root.folder-keys-focus(); }
+    function folder-menu-take(at: int) {
+        if (at < 0 || at >= root.folder-menu.length || !root.folder-menu[at].enabled) { return; }
+        root.folder-pick = root.folder-menu[at].id;
+        root.folder-menu = [];
+        root.folder-keys-focus();
+        root.folder-command(root.folder-pick);
+    }
+    property <string> folder-pick;
+    // The pane's keys are given back to it after its menu.
+    property <int> folder-focus-tick;
+    function folder-keys-focus() { root.folder-focus-tick += 1; }
+    pure function folder-icon(id: string) -> image {
+        if (id == "Create new subfolder" || id == "Create new folder") { return Icons.new-folder; }
+        if (id == "Rename") { return Icons.edit; }
+        if (id == "Delete folder") { return Icons.delete; }
+        if (id == "Empty folder") { return Icons.trash; }
+        if (id == "Mark all as read") { return Icons.read; }
+        if (id == "Move") { return Icons.move; }
+        if (id == "Copy folder") { return Icons.copy; }
+        if (id == "Add to Favorites" || id == "Remove from Favorites") { return Icons.starred; }
+        if (id == "Move up in Favorites") { return Icons.move-up; }
+        if (id == "Move down in Favorites") { return Icons.move-down; }
+        if (id == "Sort subfolders A to Z" || id == "Sort folders A to Z") { return Icons.list; }
+        if (id == "Recover deleted items") { return Icons.refresh; }
+        if (id == "Account settings") { return Icons.accounts; }
+        return Icons.details;
+    }
+    // Dragging in and into the folder pane: a folder ("folder") or a
+    // message row ("row"), dropped on the row under the pointer.
+    callback drop-folder(string, string);
+    callback drop-rows(int, string, bool);
+    // A row picked up: its messages are kept, so mail arriving meanwhile
+    // never takes its place.
+    callback begin-row-drag(int);
+    callback cancel-row-drag();
+    in-out property <string> drag-kind;
+    in-out property <string> drag-from;
+    in-out property <int> drag-row;
+    in-out property <string> drop-on;
+    property <length> drag-x;
+    property <length> drag-y;
+    property <bool> drag-ended;
+    property <bool> drag-armed;
+    function folder-open(at: int) {
+        if (root.favorites-open && at >= 1 && at <= root.favorites.length) { root.select-favorite-folder(at - 1); }
+        else if (at > 0) { root.select-folder(at - 1 - (root.favorites-open ? root.favorites.length : 0)); }
+    }
+    function drag-to(x: length, y: length) { root.drag-x = x; root.drag-y = y; }
+    function finish-drag(copy: bool) {
+        let was-row = root.drag-kind == "row";
+        if (root.drop-on != "") {
+            if (root.drag-kind == "folder") { root.drop-folder(root.drag-from, root.drop-on); }
+            if (was-row) { root.drop-rows(root.drag-row, root.drop-on, copy); }
+        } else if (was-row) {
+            root.cancel-row-drag();
+        }
+        root.drag-ended = root.drag-kind != "";
+        root.drag-armed = false;
+        root.drag-kind = "";
+        root.drag-from = "";
+        root.drop-on = "";
+    }
+    function cancel-drag() {
+        root.drag-armed = false;
+        if (root.drag-kind != "") {
+            let was-row = root.drag-kind == "row";
+            root.drag-ended = true;
+            root.drag-kind = "";
+            root.drag-from = "";
+            root.drop-on = "";
+            if (was-row) { root.cancel-row-drag(); }
+        }
+    }
+    pure function drop-hit(x: length, y: length, w: length, h: length) -> bool {
+        return root.drag-kind != "" && root.drag-x >= x && root.drag-x < x + w && root.drag-y >= y && root.drag-y < y + h;
+    }
     in property <[Row]> rows;
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
@@ -1466,7 +1590,7 @@ export component Desktop inherits Window {
     // A menu taken away with its view or by a form gives the keys back too.
     changed mail-menu => {
         if (mail-menu.length == 0) { root.row-menu-index = -1; }
-        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
@@ -1744,7 +1868,7 @@ export component Desktop inherits Window {
         root.width < m16.threshold ? 16 : root.width < m17.threshold ? 17 : 18);
     in-out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -2213,19 +2337,21 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
+    property <bool> modal-open: root.help-open || root.notices-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
     out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
     out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
-    changed account-name => { show-undo = false; flyout = []; root.kb-nav = false; }
-    changed rows => { root.kb-nav = false; Tips.dismiss-badge(1); }
+    changed account-name => { show-undo = false; flyout = []; if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; }
+    changed rows => { if (root.drag-kind == "row" || root.drag-armed) { root.cancel-drag(); } root.kb-nav = false; Tips.dismiss-badge(1); }
+    changed folders => { if (root.drag-kind != "" || root.drag-armed) { root.cancel-drag(); } }
+    changed favorites => { if (root.drag-kind != "" || root.drag-armed) { root.cancel-drag(); } }
     changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { shortcuts.focus(); } }
     changed help-open => {
@@ -2241,6 +2367,8 @@ export component Desktop inherits Window {
     changed form => {
         if (flyout.length > 0) { flyout = []; }
         if (root.mail-menu.length > 0) { root.mail-menu = []; }
+        if (root.folder-menu.length > 0) { root.folder-menu = []; }
+        root.cancel-drag();
         root.kb-nav = false;
         Tips.dismiss();
         if (root.form != "New message") {
@@ -2455,6 +2583,13 @@ export component Desktop inherits Window {
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
     shortcuts := FocusScope {
         enabled: !Modal.open;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape && root.drag-kind != "") {
+                root.cancel-drag();
+                return accept;
+            }
+            return reject;
+        }
         // The links of a message are left when the focus goes elsewhere. When
         // it comes back, Tab may go through them again. Not while the focus
         // is in the menu of a link: the menu is for the link the keys are on.
@@ -2771,18 +2906,80 @@ export component Desktop inherits Window {
             }
             if root.show-folders: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
                 VerticalLayout { padding: 12px; spacing: 5px;
-                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height: 52px; spacing:8px;
-                        Rectangle { width:32px;height:32px;border-radius:16px;background:root.account-accent(root.active-account);
-                            Text { text: "@";color:Colors.dark ? #1d1633 : white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
-                        VerticalLayout { spacing:0px; horizontal-stretch: 1;
-                            Label { text:root.account-name; font-weight:600; }
-                            Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
+                    // The account: its menu is Outlook's account menu, and a
+                    // folder dropped on it goes to the top of the mailbox.
+                    acct := Rectangle { height: 52px; border-radius: 6px;
+                        property <bool> drop-hit: root.drag-kind == "folder" && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        changed drop-hit => { if (self.drop-hit) { root.drop-on = "account"; } else if (root.drop-on == "account") { root.drop-on = ""; } }
+                        property <bool> is-cursor: fkeys.has-focus && root.folder-at == 0;
+                        changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
+                        background: acct.drop-hit ? Colors.hover : transparent;
+                        border-width: acct.drop-hit || acct.is-cursor ? 2px : 0px; border-color: Colors.accent;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:8px;
+                            Rectangle { width:32px;height:32px;border-radius:16px;background:root.account-accent(root.active-account);
+                                Text { text: "@";color:Colors.dark ? #1d1633 : white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
+                            VerticalLayout { spacing:0px; horizontal-stretch: 1;
+                                Label { text:root.account-name; font-weight:600; }
+                                Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
+                            }
+                        }
+                        TouchArea {
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                    root.folder-at = 0; fkeys.focus();
+                                    root.show-folder-menu("account", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
                         }
                     }
-                    ScrollView { vertical-stretch:1; content-width:self.width;
+                    // The pane's keys: arrows go from row to row and open the
+                    // folder, the Menu key and Shift+F10 open its menu, F2
+                    // renames and Delete deletes, as in Outlook.
+                    fkeys := FocusScope { vertical-stretch: 1;
+                        enabled: !Modal.open;
+                        property <bool> drag-in-view: root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        // Announces the folder the arrow keys are on.
+                        accessible-role: list-item;
+                        accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
+                        accessible-item-selectable: true;
+                        accessible-item-selected: self.has-focus;
+                        property <int> tick: root.folder-focus-tick;
+                        changed tick => { self.focus(); }
+                        changed has-focus => {
+                            if (self.has-focus && (root.folder-at < 0 || root.folder-at >= root.folder-rows)) {
+                                root.folder-at = 1 + (root.favorites-open ? root.favorites.length : 0);
+                            }
+                        }
+                        key-pressed(e) => {
+                            if (root.modal-open || e.modifiers.control || e.modifiers.alt) { return reject; }
+                            if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) {
+                                root.show-folder-menu(root.folder-target(root.folder-at), root.rtl ? root.folder-at-x + 250px - 48px : root.folder-at-x, root.folder-at-y);
+                                return accept;
+                            }
+                            if (e.modifiers.shift) { return reject; }
+                            if (e.text == Key.F2 || e.text == Key.Delete) {
+                                root.folder-key(root.folder-target(root.folder-at), e.text == Key.F2 ? "F2" : "Delete");
+                                return accept;
+                            }
+                            if (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home || e.text == Key.End) {
+                                root.folder-at = e.text == Key.Home ? 0 : e.text == Key.End ? root.folder-rows - 1
+                                    : clamp(root.folder-at + (e.text == Key.DownArrow ? 1 : -1), 0, root.folder-rows - 1);
+                                if (root.folder-at > 0) { root.folder-open(root.folder-at); }
+                                return accept;
+                            }
+                            if (e.text == Key.Return || e.text == " ") {
+                                if (root.folder-at > 0) { root.folder-open(root.folder-at); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    ScrollView { width: parent.width; height: parent.height; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
-                            if root.favorites.length > 0: Rectangle { height:28px; border-radius:6px;
-                                background: favhdr.has-hover ? Colors.hover : transparent;
+                            if root.favorites.length > 0: favhdr-row := Rectangle { height:28px; border-radius:6px;
+                                property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                changed drop-hit => { if (self.drop-hit) { root.drop-on = "favorites"; } else if (root.drop-on == "favorites") { root.drop-on = ""; } }
+                                background: favhdr.has-hover || favhdr-row.drop-hit ? Colors.hover : transparent;
+                                border-width: favhdr-row.drop-hit ? 2px : 0px; border-color: Colors.accent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 4px : 2px; padding-right: Dir.rtl ? 2px : 4px; spacing:4px;
                                     Text { text: root.favorites-open ? "▾" : (Dir.rtl ? "◂" : "▸"); color:Colors.muted; font-size:11px; vertical-alignment:center; width:12px; horizontal-alignment:center; }
                                     Label { text:@tr("Favorites"); font-weight:600; color:Colors.muted; horizontal-stretch:1; }
@@ -2794,7 +2991,12 @@ export component Desktop inherits Window {
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
                                     property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
-                                    background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
+                                    property <bool> drop-hit: fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                    changed drop-hit => { if (self.drop-hit) { root.drop-on = "favorite:" + i; } else if (root.drop-on == "favorite:" + i) { root.drop-on = ""; } }
+                                    property <bool> is-cursor: fkeys.has-focus && root.folder-at == 1 + i;
+                                    changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
+                                    background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover || favrow.drop-hit) ? Colors.hover : transparent;
+                                    border-width: favrow.drop-hit || favrow.is-cursor ? 2px : 0px; border-color: Colors.accent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                         Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -2810,9 +3012,31 @@ export component Desktop inherits Window {
                                         }
                                     }
                                     accessible-role:button; accessible-label: f.unread > 0 ? @tr("{}, {} unread", f.name, f.unread) : f.name; accessible-action-default=>{root.kb-nav = false;root.select-favorite-folder(i);}
+                                    accessible-description: @tr("Shift+F10 for folder actions");
                                     favh:=TouchArea{
                                         x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
-                                        mouse-cursor:pointer; clicked=>{root.kb-nav = false;root.select-favorite-folder(i);}
+                                        mouse-cursor:pointer;
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                                root.folder-at = 1 + i; fkeys.focus();
+                                                root.show-folder-menu("favorite:" + i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                            if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+                                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                                let armed = root.drag-armed;
+                                                root.drag-armed = false;
+                                                if (armed && root.drag-kind == "folder" && root.drag-from == "favorite:" + i) { root.finish-drag(false); }
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed && root.drag-armed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "favorite:" + i; }
+                                            if (root.drag-kind == "folder" && root.drag-from == "favorite:" + i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                        }
+                                        clicked=>{
+                                            if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
+                                            else { root.kb-nav = false; root.folder-at = 1 + i; shortcuts.focus(); root.select-favorite-folder(i); }
+                                        }
                                     }
                                 }
                             }
@@ -2820,7 +3044,13 @@ export component Desktop inherits Window {
                             for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
                                 property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
-                                background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
+                                property <int> at: 1 + (root.favorites-open ? root.favorites.length : 0) + i;
+                                property <bool> drop-hit: root.drag-from != "folder:" + i && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                changed drop-hit => { if (self.drop-hit) { root.drop-on = "folder:" + i; } else if (root.drop-on == "folder:" + i) { root.drop-on = ""; } }
+                                property <bool> is-cursor: fkeys.has-focus && root.folder-at == frow.at;
+                                changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
+                                background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover || frow.drop-hit) ? Colors.hover : transparent;
+                                border-width: frow.drop-hit || frow.is-cursor ? 2px : 0px; border-color: Colors.accent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                     Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -2836,12 +3066,35 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 accessible-role:button; accessible-label: f.unread > 0 ? @tr("{}, {} unread", f.name, f.unread) : f.name; accessible-action-default=>{root.kb-nav = false;root.select-folder(i);}
+                                accessible-description: @tr("Shift+F10 for folder actions");
                                 fh:=TouchArea{
                                     x: Dir.rtl ? 26px : 0px; width: parent.width - 26px; height: parent.height;
-                                    mouse-cursor:pointer;clicked=>{root.kb-nav = false;root.select-folder(i);}
+                                    mouse-cursor:pointer;
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                            root.folder-at = frow.at; fkeys.focus();
+                                            root.show-folder-menu("folder:" + i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
+                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                            let armed = root.drag-armed;
+                                            root.drag-armed = false;
+                                            if (armed && root.drag-kind == "folder" && root.drag-from == "folder:" + i) { root.finish-drag(false); }
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && root.drag-armed && root.drag-kind == "" && abs(self.mouse-y - self.pressed-y) > 6px) { root.drag-kind = "folder"; root.drag-from = "folder:" + i; }
+                                        if (root.drag-kind == "folder" && root.drag-from == "folder:" + i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                    }
+                                    clicked=>{
+                                        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
+                                        else { root.kb-nav = false; root.folder-at = frow.at; shortcuts.focus(); root.select-folder(i); }
+                                    }
                                 }
                             }
                         }
+                    }
                     }
                     Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
                     ScrollView { content-width: self.visible-width; height: min(144px, root.account-names.length * 36px);
@@ -3029,11 +3282,31 @@ export component Desktop inherits Window {
                                 rh := TouchArea {
                                     mouse-cursor: pointer;
                                     pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-ended = false; root.drag-armed = true; }
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                             root.show-row-menu(mailrow.i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
+                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+                                        // Dropped on a folder of the pane: moved there, or copied with Ctrl.
+                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                            let armed = root.drag-armed;
+                                            root.drag-armed = false;
+                                            if (armed && root.drag-kind == "row" && root.drag-row == mailrow.i) {
+                                                root.finish-drag(e.modifiers.control);
+                                            }
+                                        }
                                     }
-                                    clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
+                                    moved => {
+                                        if (root.mode == "Mail" && self.pressed && root.drag-armed && root.drag-kind == ""
+                                            && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
+                                            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i; root.begin-row-drag(mailrow.i);
+                                        }
+                                        if (root.drag-kind == "row" && root.drag-row == mailrow.i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                    }
+                                    clicked => {
+                                        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
+                                        else { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
+                                    }
                                 }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
@@ -5042,6 +5315,50 @@ export component Desktop inherits Window {
                 : item == "Copy" ? Icons.copy : Icons.move-down;
             trigger => { root.file-menu-take(at); }
         }
+    }
+    // The folder pane's menu: Outlook's commands for a folder or the
+    // account, dimmed ones with their reason beside them.
+    if root.folder-menu-open: fmenu := RibbonMenu {
+        anchor: root.folder-menu-x; top: root.folder-menu-y; menu-width: 250px;
+        title: @tr("Folder actions"); count: root.folder-menu.length;
+        current <=> root.folder-menu-at;
+        close => { root.folder-menu-close(); }
+        activate(i) => { root.folder-menu-take(i); }
+        for item[at] in root.folder-menu: MenuRow {
+            item-index: at; item-count: fmenu.count;
+            rtl: root.rtl; active: fmenu.current == at; hover => { fmenu.current = at; }
+            text: item.text; divider: item.divider;
+            icon: item.checked ? Icons.accept : root.folder-icon(item.id);
+            tint: item.enabled ? Colors.ink : Colors.muted;
+            opacity: item.enabled ? 1.0 : 0.55;
+            checkable: item.checkable; checked: item.checked;
+            accessible-enabled: item.enabled;
+            accessible-description: item.tip;
+            trigger => { root.folder-menu-take(at); }
+        }
+    }
+    if root.folder-menu-open && root.folder-menu-at >= 0 && root.folder-menu-at < root.folder-menu.length
+        && !root.folder-menu[root.folder-menu-at].enabled: Rectangle {
+        property <length> menu-x: clamp(root.folder-menu-x, 6px, root.width - 256px);
+        property <length> menu-h: min(root.folder-menu.length * 32px + 12px, root.height - 86px);
+        property <length> menu-y: clamp(root.folder-menu-y, 6px, max(6px, root.height - self.menu-h - 6px));
+        width: min(tip.preferred-width + 20px, 300px); height: tip.preferred-height + 12px;
+        x: root.rtl ? (self.menu-x - self.width - 4px >= 4px ? self.menu-x - self.width - 4px : self.menu-x + 254px)
+            : (self.menu-x + 254px + self.width <= root.width ? self.menu-x + 254px : max(4px, self.menu-x - self.width - 4px));
+        y: min(self.menu-y + 6px + root.folder-menu-at * 32px, root.height - self.height - 4px);
+        background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
+        drop-shadow-color: #0003; drop-shadow-blur: 6px;
+        tip := Text { x: 10px; width: parent.width - 20px; text: root.folder-menu[root.folder-menu-at].tip; wrap: word-wrap;
+            font-size: 12px; color: Colors.ink; horizontal-alignment: root.rtl ? right : left; accessible-role: none; }
+    }
+    // What is being dragged, beside the pointer.
+    if root.drag-kind != "": Rectangle {
+        x: root.rtl ? root.drag-x - self.width - 12px : root.drag-x + 12px; y: root.drag-y + 10px;
+        width: dragtext.preferred-width + 16px; height: 24px; border-radius: 12px;
+        background: root.drop-on != "" ? Colors.accent : Colors.paper; border-color: Colors.edge; border-width: 1px;
+        dragtext := Text { text: root.drag-kind == "row" ? @tr("Move to folder") : root.drop-on == "favorites" ? @tr("Add to Favorites") : @tr("Move");
+            color: root.drop-on != "" ? (Colors.dark ? #1d1633 : white) : Colors.ink; font-size: 12px;
+            horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
     }
     if root.category-menu-visible: cats := RibbonMenu {
         printable(text) => { return root.menu-character(text); }
