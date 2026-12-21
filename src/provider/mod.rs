@@ -901,10 +901,61 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
                 "queue" => queue_graph(io, &mut g, &mut config, env),
+                "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
+                    let path = format!("/me/mailFolders/{}", graph::quote(&val(&data, "/id")));
+                    let parent = val(&data, "/parent");
+                    let destination = if parent.is_empty() { "msgfolderroot".to_owned() } else { parent };
+                    match op.as_str() {
+                        "folder-rename" => {
+                            g.req("PATCH", &path, &[], Some(&json!({"displayName":val(&data, "/name")})))?;
+                        }
+                        // Outlook moves a deleted folder, with its contents,
+                        // into Deleted Items; one already there goes for good.
+                        "folder-delete" if data["permanent"] == true => {
+                            g.req("DELETE", &path, &[], None)?;
+                        }
+                        "folder-delete" => {
+                            g.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":"deleteditems"})))?;
+                        }
+                        _ => {
+                            let verb = if op == "folder-move" { "move" } else { "copy" };
+                            g.req("POST", &format!("{path}/{verb}"), &[], Some(&json!({"destinationId":destination})))?;
+                        }
+                    }
+                    io.emit(&json!({"folders":g.folders()?}))
+                }
+                // Items deleted from Deleted Items wait in the recoverable
+                // items folder; recovering puts them back in Deleted Items.
+                "recover-deleted" => {
+                    let mut ids = vec![];
+                    g.pages(
+                        "/me/mailFolders/recoverableitemsdeletions/messages",
+                        &[("$select", "id"), ("$top", "100")],
+                        |m| {
+                            ids.push(val(&m, "/id"));
+                            Ok(())
+                        },
+                    )?;
+                    for id in ids.iter().filter(|id| !id.is_empty()) {
+                        g.req(
+                            "POST",
+                            &format!("/me/messages/{}/move", graph::quote(id)),
+                            &[],
+                            Some(&json!({"destinationId":"deleteditems"})),
+                        )?;
+                    }
+                    io.emit(&json!({"recovered":ids.len()}))
+                }
                 "folder" => {
+                    let parent = val(&data, "/parent");
+                    let path = if parent.is_empty() {
+                        "/me/mailFolders".to_owned()
+                    } else {
+                        format!("/me/mailFolders/{}/childFolders", graph::quote(&parent))
+                    };
                     if let Err(e) = g.req(
                         "POST",
-                        "/me/mailFolders",
+                        &path,
                         &[],
                         Some(&json!({"displayName":val(&data, "/name")})),
                     ) {
@@ -1051,7 +1102,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Err(_) => {}
                         }
                     }
-                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], |io| {
+                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], &data["skip"], |io| {
                         io.refresh(&mut config, false, |c| oauth::access(c, env))?;
                         Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
                     })?;
@@ -1142,6 +1193,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&result)
                 }
                 "queue" => queue(io, &config, &mut c),
+                "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
+                    imap::folder_command(&config, &mut c, &op, &data)?;
+                    io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))
+                }
+                "recover-deleted" => Err("Recovering deleted items needs a Microsoft account.".into()),
+                "folder" if !val(&data, "/parent").is_empty() => {
+                    imap::folder_command(&config, &mut c, &op, &data)?;
+                    io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))
+                }
                 "folder" => {
                     let name = val(&data, "/name");
                     let created = imap::create_folder(&config, &mut c, &name);
@@ -1173,6 +1233,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         &folders,
                         &data["cursors"],
                         data["policyBackfill"] == true,
+                        &data["skip"],
                     )?;
                     io.emit(&json!({"ok":true}))
                 }

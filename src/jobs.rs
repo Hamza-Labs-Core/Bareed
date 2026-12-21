@@ -79,6 +79,23 @@ const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short IPC deadline for background contact/directory photo fetches.
 const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The mail process ended, hung or sent nonsense, rather than answering.
+#[derive(Debug)]
+struct WorkerLost(String);
+impl std::fmt::Display for WorkerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for WorkerLost {}
+fn lost(why: impl ToString) -> Box<dyn std::error::Error> {
+    Box::new(WorkerLost(why.to_string()))
+}
+/// How many times one sync starts the mail process again to get past
+/// messages that stop it. What was skipped stays skipped, so the next sync
+/// goes on from there.
+const MAX_RESTARTS: usize = 20;
+
 enum IpcLine {
     Line(zeroize::Zeroizing<Vec<u8>>),
     Eof,
@@ -324,7 +341,7 @@ impl<'a> Transport<'a> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
             }
             // Poll cancellation even while refreshing credentials. An update
             // alone must not interrupt an in-flight token exchange and commit.
@@ -337,18 +354,18 @@ impl<'a> Transport<'a> {
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(crate::i18n::tr("The mail provider process ended before confirming the operation.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider process ended before confirming the operation.")));
                 }
                 Ok(IpcLine::Oversized) => {
-                    return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider sent an oversized IPC response.")));
                 }
-                Ok(IpcLine::Err(e)) => return Err(e.into()),
+                Ok(IpcLine::Err(e)) => return Err(lost(e)),
                 Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
                 }
             };
-            let event: Value = serde_json::from_slice(&buf)?;
+            let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
             if event["refreshProton"] == true {
                 let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
                 {
@@ -804,6 +821,179 @@ fn take_expected_account(config: &mut Value) -> Option<String> {
         .as_object_mut()
         .and_then(|o| o.remove("expectedAccount"))
         .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+}
+/// A folder of the folder pane created under another, renamed, deleted,
+/// moved or copied. The provider does it and lists the folders again. A
+/// folder whose ID went away (IMAP names are IDs) leaves no cached mail
+/// behind: the next sync reads it again under its new name.
+fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value> {
+    let config = s.config(account)?;
+    let id = val(b, "/id");
+    if op != "folder" {
+        required(b, "/id")?;
+    }
+    if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
+        return Err(crate::i18n::tr("Name the folder.").into());
+    }
+    let before: Vec<String> = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| val(f, "/id"))
+        .collect();
+    let rows = if config["provider"] == "sample" {
+        sample_folders(&config, op, b)?
+    } else {
+        let mut req = json!({"op":op,"id":id,"name":b["name"],"parent":b["parent"]});
+        if b["permanent"] == true {
+            req["permanent"] = json!(true);
+        } else if op == "folder-delete" {
+            // Deleted into Deleted Items: the provider needs to know which.
+            req["trash"] = json!(config["folders"].as_array().into_iter().flatten()
+                .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default());
+        }
+        call(s, &config, req)?["folders"].clone()
+    };
+    if !rows.is_array() {
+        return Err(crate::i18n::tr("The mail server did not list the folders.").into());
+    }
+    let after: std::collections::HashSet<String> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| val(f, "/id"))
+        .collect();
+    let renamed = if matches!(op, "folder-rename" | "folder-move") { renamed_folders(&id, &before, &after) } else { Default::default() };
+    let (pins, sorted) = (s.favorite_folders(account)?, s.folder_sort(account)?);
+    s.change_folders(account, Some(&rows), None)?;
+    if !renamed.is_empty() {
+        s.rename_folder_settings(account, pins, sorted, &renamed)?;
+    }
+    for gone in before.iter().filter(|f| !after.contains(*f)) {
+        s.prune(account, gone, &Default::default())?;
+    }
+    Ok(json!({"ok":true,"folders":rows,"renamed":renamed}))
+}
+/// The new IDs of folder `id` and the folders under it, where the folder's
+/// name is its ID (IMAP): the one folder that is new, and the same endings
+/// under it. Empty when the IDs stayed (Microsoft, native Proton).
+fn renamed_folders(
+    id: &str,
+    before: &[String],
+    after: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if after.contains(id) {
+        return out;
+    }
+    let under: Vec<&String> = before.iter().filter(|f| f.starts_with(id) && !after.contains(*f)).collect();
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
+    // The folder's new name takes every folder under it along.
+    let Some(root) = fresh
+        .iter()
+        .filter(|root| under.iter().all(|f| after.contains(&format!("{root}{}", &f[id.len()..]))))
+        .min_by_key(|root| root.len())
+    else {
+        return out;
+    };
+    for f in under {
+        out.insert(f.clone(), format!("{root}{}", &f[id.len()..]));
+    }
+    out
+}
+/// The sample mailbox's folders after a folder command: names are IDs, and
+/// a subfolder's name is its parent's, " / ", then its own, as Outlook's are.
+fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
+    let mut rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
+    let id = val(b, "/id");
+    let parent = val(b, "/parent");
+    let under = |p: &str, name: &str| if p.is_empty() { name.to_owned() } else { format!("{p} / {name}") };
+    let inside = |f: &str, root: &str| f == root || f.starts_with(&format!("{root} / "));
+    let own = |f: &str| f.rsplit(" / ").next().unwrap_or(f).to_owned();
+    let exists = |rows: &[Value], name: &str| rows.iter().any(|f| val(f, "/id").eq_ignore_ascii_case(name));
+    match op {
+        "folder" => {
+            let name = under(&parent, &required(b, "/name")?);
+            if exists(&rows, &name) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            rows.push(json!({"id":name,"name":name,"role":""}));
+        }
+        "folder-delete" => rows.retain(|f| !inside(&val(f, "/id"), &id)),
+        "folder-rename" | "folder-move" => {
+            if op == "folder-move" && inside(&parent, &id) {
+                return Err(crate::i18n::tr("A folder can't go inside itself.").into());
+            }
+            let base = match op {
+                "folder-rename" => under(id.rsplit_once(" / ").map(|p| p.0).unwrap_or(""), &required(b, "/name")?),
+                _ => under(&parent, &own(&id)),
+            };
+            if exists(&rows, &base) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            for f in rows.iter_mut() {
+                let fid = val(f, "/id");
+                if inside(&fid, &id) {
+                    let renamed = format!("{base}{}", &fid[id.len()..]);
+                    f["id"] = json!(renamed);
+                    f["name"] = json!(renamed);
+                }
+            }
+        }
+        "folder-copy" => {
+            let base = under(&parent, &own(&id));
+            if exists(&rows, &base) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            rows.push(json!({"id":base,"name":base,"role":""}));
+        }
+        _ => return Err(crate::i18n::tr("Unknown operation.").into()),
+    }
+    Ok(Value::Array(rows))
+}
+/// Marks every message of the folders read, as Outlook's Mark all as read
+/// does, through the same folder work as Empty folder.
+fn mark_folders_read(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Result<Value> {
+    let folders: Vec<String> = b["folders"]
+        .as_array()
+        .ok_or(crate::i18n::tr("Choose a mail folder"))?
+        .iter()
+        .filter_map(|f| f.as_str().map(str::to_owned))
+        .collect();
+    let mut marked = 0u64;
+    let mut failed = None;
+    for folder in &folders {
+        let snapshot = s.folder_snapshot(account)?;
+        let check = json!({"folder":format!("provider:{folder}"),
+            "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true});
+        let mut event = match s.start_folder(account, &check, true, || true) {
+            Ok(event) => event,
+            Err(e) if folders.len() > 1 => {
+                failed.get_or_insert(e.to_string());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        while event["more"] == true {
+            event = s.folder_command(account, &event, "folder-step")?;
+        }
+        if event["phase"] == "queued" {
+            flush_tracking(s, account, now.timestamp(), &mut event)?;
+            event = s.latest_folder(&event)?;
+        }
+        marked += event["committed"].as_u64().unwrap_or(0);
+    }
+    let mut result = json!({"ok":true,"note":crate::i18n::tr_n(
+        "Marked {} message as read.",
+        "Marked {} messages as read.",
+        marked as i64,
+    )});
+    if marked == 0 {
+        if let Some(e) = failed {
+            result["note"] = json!(e);
+        }
+    }
+    Ok(result)
 }
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
@@ -2382,7 +2572,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     };
     let mut fresh = vec![];
     let mut new_inbox_ids: Vec<String> = vec![];
-    let (mut cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+    let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
             .as_object_mut()
@@ -2414,28 +2604,63 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     // If an earlier policy-backfill sync was interrupted with outstanding
     // header fetches, strip saved mid-folder scan checkpoints so this pass
     // rescans from the top rather than resuming past those missing messages.
-    let mut sync_cursors = cursors.clone();
-    if recover_images && !pending_headers.is_empty() {
-        if let Some(map) = sync_cursors.as_object_mut() {
-            for state in map.values_mut() {
-                if let Some(obj) = state.as_object_mut() {
-                    obj.remove("scan");
+    let open = |cursors: &Value, rescan: bool, skip: &std::collections::HashMap<String, u64>| {
+        let mut sync_cursors = cursors.clone();
+        if rescan {
+            if let Some(map) = sync_cursors.as_object_mut() {
+                for state in map.values_mut() {
+                    if let Some(obj) = state.as_object_mut() {
+                        obj.remove("scan");
+                    }
                 }
             }
         }
-    }
-    let mut t = Transport::open(
-        s,
-        &config,
-        json!({
-            "op": "sync",
-            "cursors": sync_cursors,
-            "backfill": s.conversation_backfill(account)?,
-            "policyBackfill": recover_images
-        }),
-    )?;
+        Transport::open(
+            s,
+            &config,
+            json!({
+                "op": "sync",
+                "cursors": sync_cursors,
+                "backfill": s.conversation_backfill(account)?,
+                "policyBackfill": recover_images,
+                "skip": skip
+            }),
+        )
+    };
+    // What the folders were synced to before this sync, whatever part of it
+    // is done when the mail process has to be started again.
+    let known = cursors.clone();
+    // The message the mail process is on, and those that stopped it.
+    let mut reading: Option<String> = None;
+    let mut skip = std::collections::HashMap::<String, u64>::new();
+    let mut restarts = 0;
+    let mut t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
     loop {
-        let mut event = checked(t.read()?)?;
+        let event = match t.read() {
+            Err(e) if e.is::<WorkerLost>() && restarts < MAX_RESTARTS && reading.is_some() => {
+                let attempt = skip.entry(reading.take().unwrap_or_default()).or_default();
+                *attempt += 1;
+                if *attempt > 2 {
+                    return Err(e);
+                }
+                restarts += 1;
+                tracing::warn!(account, error = %e, "skipping a message that stopped the mail process");
+                drop(t);
+                snapshot.flush()?;
+                snapshot.full = false;
+                begun.clear();
+                (cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+                t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
+                continue;
+            }
+            event => event?,
+        };
+        let mut event = checked(event)?;
+        if let Some(remote) = event["reading"].as_str() {
+            reading = Some(remote.to_owned());
+            continue;
+        }
+        reading = None;
         if event["ok"] == true {
             break;
         }
@@ -2644,8 +2869,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
             let folder_id = val(msg, "/folder");
-            let had_folder_cursor = (!folder_id.is_empty() && !cursors[&folder_id].is_null())
-                || (config["provider"] == "proton-native" && !cursors["proton"].is_null());
+            let had_folder_cursor = (!folder_id.is_empty() && !known[&folder_id].is_null())
+                || (config["provider"] == "proton-native" && !known["proton"].is_null());
             let id = if inbox {
                 s.merge_incoming_synced(
                     account,
@@ -3194,7 +3419,7 @@ fn policy_headers_locked(
     if let Some((expected, raw)) = fetched_headers {
         if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
         let mut patch = json!({});
-        let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
+        let parsed = mail_parser::MessageParser::default().parse_headers(crate::provider::mime::within(raw.as_bytes()));
         let pairs: Vec<(&str, &str)> = parsed.iter().flat_map(|m| m.headers_raw()).collect();
         crate::pictures::apply_policy_headers(&mut patch, pairs.iter().copied());
         if !pairs.is_empty() {
@@ -4105,6 +4330,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "retrying": report.retrying,
             }));
         }
+        "folder" if !val(b, "/parent").is_empty() => {
+            return folder_change(s, account, &op, b);
+        }
         "folder" => {
             let name = required(b, "/name")?;
             let config = s.config(account)?;
@@ -4122,6 +4350,54 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 let result = call(s, &config, json!({"op":"folder","name":name}))?;
                 s.change_folders(account, Some(&result["folders"]), None)?;
             }
+        }
+        "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
+            return folder_change(s, account, &op, b);
+        }
+        "mark-folder-read" => return mark_folders_read(s, account, b, now),
+        // Outlook's folder Properties: how many items the folder holds,
+        // how many are unread and, when the messages say, their size.
+        "folder-properties" => {
+            let folder = required(b, "/folder")?;
+            let config = s.config(account)?;
+            let meta = config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|f| f["id"] == folder.as_str());
+            let is_view = folder.starts_with('@')
+                || meta.is_some_and(|f| {
+                    let role = val(f, "/role");
+                    matches!(role.as_str(), "all" | "starred" | "search")
+                        || (f["virtual"] == true && role != "label")
+                });
+            if is_view {
+                return Err(crate::i18n::tr("This is a view, not a folder of its own.").into());
+            }
+            let name = meta
+                .map(|f| crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role")))
+                .unwrap_or_else(|| crate::i18n::format_folder_name(&folder, &folder, ""));
+            // The counts the store keeps: no message is opened.
+            let (total, unread) = s.folder_totals(account, &folder)?;
+            let note = crate::i18n::tr_fmt(
+                "{}: {} items, {} unread.",
+                &[&crate::bidi::safe_identity(&name), &total, &unread],
+            );
+            return Ok(json!({"ok":true,"note":note,"total":total,"unread":unread}));
+        }
+        "recover-deleted" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err(crate::i18n::tr("Recovering deleted items needs a Microsoft account.").into());
+            }
+            let result = call(s, &config, json!({"op":"recover-deleted"}))?;
+            let count = result["recovered"].as_i64().unwrap_or(0);
+            let _ = sync(s, account, now);
+            return Ok(json!({"ok":true,"note":crate::i18n::tr_n(
+                "Recovered {} item to Deleted Items.",
+                "Recovered {} items to Deleted Items.",
+                count,
+            )}));
         }
         "rule" => {
             required(b, "/name")?;

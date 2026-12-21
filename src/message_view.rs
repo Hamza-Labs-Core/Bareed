@@ -128,7 +128,9 @@ fn inspection_policy(
         pictures::ReceivingProvider::from_account_config(config),
         "",
     );
-    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1;
+    let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1
+        || m.from().is_some_and(|from| from.iter().count() > 1);
+    policy.multiple_from = multiple_from;
     // A duplicate From or a list of mailboxes has no single author.
     if let Some(from) = m.from().filter(|_| !multiple_from) {
         let mut addresses = from.iter();
@@ -136,6 +138,21 @@ fn inspection_policy(
             policy.sender = address.address().unwrap_or_default().trim().to_lowercase();
         }
     }
+    policy.recipients_present = true;
+    policy.recipients = m
+        .to()
+        .into_iter()
+        .flat_map(|list| list.iter())
+        .chain(m.cc().into_iter().flat_map(|list| list.iter()))
+        .filter_map(|addr| addr.address())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    policy.has_list_id = m
+        .header_raw("List-Id")
+        .is_some_and(|s| !s.trim().is_empty());
+    policy.own_addresses = pictures::own_addresses_from_config(config);
+    policy.own_sender = pictures::is_own_sender(&policy.sender, &policy.own_addresses);
     policy.trusted_auth_host = host.unwrap_or_default().to_owned();
     policy.own_domain = pictures::address_domain(&val(config, "/email")).unwrap_or_default();
     policy.own_tenant = pictures::OwnTenant::from_config(config);
@@ -149,7 +166,7 @@ pub fn details_with_host(
     host: Option<&str>,
 ) -> Result<Value> {
     let m = mail_parser::MessageParser::default()
-        .parse_headers(raw)
+        .parse_headers(crate::provider::mime::within(raw))
         .ok_or(crate::i18n::tr("Missing message headers."))?;
     let (policy, multiple_from) = inspection_policy(&m, config, host)?;
     let auth = pictures::authentication_results(&policy);
@@ -671,7 +688,8 @@ pub(crate) mod auth_tests {
             "dkim=fail header.d=other.test; dkim=pass header.d=example.test",
         ] {
             let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
-                .replace("dkim=pass (signature was verified)\r\n header.d=relay.other.test", clauses);
+                .replace("dkim=pass (signature was verified)\r\n header.d=relay.other.test", clauses)
+                .replace("To: user@example.test", "To: user@recipient.test");
             check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
             let d = details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap();
             assert_eq!(d["auth"]["dkim"], "pass");
@@ -681,8 +699,21 @@ pub(crate) mod auth_tests {
     #[test]
     fn signed_chips_accept_the_shared_header_i_verdict() {
         let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
-            .replace("header.d=relay.other.test", "header.i=@mail.example.test");
+            .replace("header.d=relay.other.test", "header.i=@mail.example.test")
+            .replace("To: user@example.test", "To: user@recipient.test");
         check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
+    }
+
+    #[test]
+    fn replayed_signed_chips_drop_verified_when_not_addressed_to_account() {
+        let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+            .replace("header.d=relay.other.test", "header.d=example.test");
+        check_chips(
+            raw.as_bytes(),
+            pictures::Authorship::NotAddressedToYou { domain: "example.test".into() },
+        );
+        let with_list = raw.replace("Subject: wire\r\n", "Subject: wire\r\nList-Id: <news.example.test>\r\n");
+        check_chips(with_list.as_bytes(), pictures::Authorship::Signed("example.test".into()));
     }
 
     #[test]
@@ -793,5 +824,32 @@ pub(crate) mod auth_tests {
             assert!(d["auth"]["signedDomain"].is_null(), "{property}");
             assert!(!auth_chip(&d["auth"], "dkim").green);
         }
+    }
+
+    #[test]
+    fn self_sent_signed_mail_stays_signed_in_message_details() {
+        let raw = concat!(
+            "Authentication-Results: mx.company.test; dkim=pass header.d=company.test; dmarc=pass header.from=company.test\r\n",
+            "From: Me <me@company.test>\r\n",
+            "To: Colleague <colleague@other.test>\r\n",
+            "Subject: Self sent\r\n\r\n",
+            "Hello"
+        );
+        let config = json!({
+            "provider": "imap",
+            "email": "me@company.test",
+            "imapHost": "mx.company.test"
+        });
+        let m = mail_parser::MessageParser::default()
+            .parse_headers(raw.as_bytes())
+            .unwrap();
+        let (policy, _) = inspection_policy(&m, &config, Some("mx.company.test")).unwrap();
+        assert!(policy.own_sender);
+        assert_eq!(
+            pictures::authorship(&policy),
+            pictures::Authorship::Signed("company.test".into())
+        );
+        let d = details(raw.as_bytes(), &json!({}), &config).unwrap();
+        assert_eq!(d["auth"]["signedDomain"], "company.test");
     }
 }

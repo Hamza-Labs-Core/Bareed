@@ -12,6 +12,16 @@ use std::{
 
 /// Largest single server response Bareed accepts (a whole message included).
 const MAX_RESPONSE: usize = 256 * 1024 * 1024;
+/// The most one command's answer may hold, unless it asks for whole messages.
+const MAX_ANSWER: usize = 64 * 1024 * 1024;
+/// The longest line of an answer that carries no part of a message: a folder
+/// name, a search window, the server's abilities.
+const MAX_SHORT: usize = 1024 * 1024;
+/// What holding one line costs besides its bytes.
+const LINE_COST: usize = 64;
+/// What is downloaded of a message past [`mime::MAX_MESSAGE_BYTES`]: its
+/// headers, and its text where that comes first.
+const LARGE_BODY: &str = "BODY.PEEK[]<0.262144>";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -444,9 +454,38 @@ pub struct Imap {
     /// True after a mid-command I/O or literal protocol desync; further commands
     /// on this connection fail immediately instead of reading shifted replies.
     poisoned: bool,
+    /// The longest response line for any command on this connection.
     response_limit: usize,
+    /// The longest response line for the command under way.
+    line_limit: usize,
+    /// What the answer to the command under way may still hold.
+    room: usize,
 }
 impl Imap {
+    /// The longest line, and the most in all, a command's answer may hold.
+    fn limits(args: &[Arg]) -> (usize, usize) {
+        let command = match args.first() {
+            Some(Arg::Raw(command)) => command.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        if command.contains("BODY.PEEK[]") && !command.contains("BODY.PEEK[]<") {
+            (MAX_RESPONSE, MAX_RESPONSE)
+        } else if command.starts_with("UID FETCH ") {
+            (MAX_ANSWER, MAX_ANSWER)
+        } else {
+            (MAX_SHORT, MAX_ANSWER)
+        }
+    }
+    /// Keeps one untagged line of an answer, up to the answer's limit.
+    fn keep(&mut self, untagged: &mut Vec<Vec<u8>>, line: &[u8]) -> Result<()> {
+        let Some(room) = self.room.checked_sub(line.len() + LINE_COST) else {
+            self.poisoned = true;
+            return Err("The mail server sent a response that is too large.".into());
+        };
+        self.room = room;
+        untagged.push(line.to_vec());
+        Ok(())
+    }
     /// Connects with implicit TLS ("TLS") or STARTTLS. Nothing is sent in
     /// plain text except the STARTTLS command itself.
     pub fn connect(
@@ -465,7 +504,7 @@ impl Imap {
             conn: BufReader::new(stream),
             tag: 0,
             caps: HashSet::new(),
-            poisoned: false, response_limit: MAX_RESPONSE,
+            poisoned: false, response_limit: MAX_RESPONSE, line_limit: MAX_SHORT, room: MAX_ANSWER,
         };
         let greeting = imap.read_line()?;
         if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
@@ -482,7 +521,7 @@ impl Imap {
                 conn: BufReader::new(net::Stream::tls(tcp, host, tls)?),
                 tag,
                 caps: HashSet::new(),
-                poisoned: false, response_limit: MAX_RESPONSE,
+                poisoned: false, response_limit: MAX_RESPONSE, line_limit: MAX_SHORT, room: MAX_ANSWER,
             };
         }
         imap.capabilities()?;
@@ -558,12 +597,12 @@ impl Imap {
         loop {
             let before = line.len();
             let n = (&mut self.conn)
-                .take((self.response_limit - line.len()) as u64 + 1)
+                .take((self.line_limit - line.len()) as u64 + 1)
                 .read_until(b'\n', &mut line)?;
             if n == 0 {
                 return Err("The mail server closed the connection.".into());
             }
-            if line.len() > self.response_limit {
+            if line.len() > self.line_limit {
                 return Err("The mail server sent a response that is too large.".into());
             }
             let physical = &line[before..];
@@ -577,12 +616,13 @@ impl Imap {
             let literal = allow_literals.then(|| Self::trailing_literal(trimmed)).flatten();
             match literal {
                 Some(size) => {
-                    if size > self.response_limit - line.len() {
+                    if size > self.line_limit - line.len() {
                         return Err("The mail server sent a message that is too large.".into());
                     }
-                    let start = line.len();
-                    line.resize(start + size, 0);
-                    self.conn.read_exact(&mut line[start..])?;
+                    // Memory grows with what arrives, not with what is announced.
+                    if (&mut self.conn).take(size as u64).read_to_end(&mut line)? < size {
+                        return Err("The mail server closed the connection.".into());
+                    }
                 }
                 None => {
                     let cut = line.len() - (physical.len() - trimmed.len());
@@ -623,7 +663,7 @@ impl Imap {
             };
             // RFC 3501 allows untagged responses before "+" continuation.
             if let Some(rest) = reply.strip_prefix(b"* ") {
-                untagged.push(rest.to_vec());
+                self.keep(untagged, rest)?;
                 continue;
             }
             if reply == b"+" || reply.starts_with(b"+ ") {
@@ -647,6 +687,9 @@ impl Imap {
             return Err("The mail server connection lost synchronization.".into());
         }
         self.tag += 1;
+        let (line, all) = Self::limits(args);
+        self.line_limit = line.min(self.response_limit);
+        self.room = all;
         let tag = format!("b{}", self.tag);
         let mut out = tag.clone().into_bytes();
         let mut untagged = vec![];
@@ -673,7 +716,7 @@ impl Imap {
                 }
             };
             if let Some(rest) = line.strip_prefix(b"* ") {
-                untagged.push(rest.to_vec());
+                self.keep(&mut untagged, rest)?;
             } else if line.starts_with(b"+") && matches!(args.first(), Some(Arg::Raw("AUTHENTICATE"))) {
                 // Gmail sends a SASL error challenge before the tagged NO.
                 if answered {
@@ -978,6 +1021,21 @@ impl Imap {
     pub fn logout(mut self) {
         let _ = self.command(&[Arg::Raw("LOGOUT")]);
     }
+    /// RENAME: the mailbox and every mailbox under it take the new name.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from, to) = (utf7_encode(from), utf7_encode(to));
+        self.command(&[Arg::Raw("RENAME"), Arg::Str(from.as_bytes()), Arg::Str(to.as_bytes())]).map(drop)
+    }
+    /// DELETE: the mailbox and the mail in it, for good.
+    pub fn delete(&mut self, name: &str) -> Result<()> {
+        let encoded = utf7_encode(name);
+        self.command(&[Arg::Raw("DELETE"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
+    /// Copies every message of the selected mailbox to `target`.
+    pub fn copy_all(&mut self, target: &str) -> Result<()> {
+        let encoded = utf7_encode(target);
+        self.command(&[Arg::Raw("UID COPY 1:*"), Arg::Str(encoded.as_bytes())]).map(drop)
+    }
 }
 
 // ---- Account operations -------------------------------------------------------
@@ -1219,6 +1277,11 @@ fn allows_arbitrary_keywords(permanent_flags: &[String]) -> bool {
     permanent_flags.iter().any(|f| f == "\\*")
 }
 
+/// Whether the server says a message is larger than Bareed downloads whole.
+fn too_large(uid: u32, sizes: &BTreeMap<u32, Fetched>) -> bool {
+    sizes.get(&uid).and_then(|row| row.size).is_some_and(|size| size > mime::MAX_MESSAGE_BYTES as u64)
+}
+
 fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> impl Iterator<Item = &'a [u32]> {
     std::iter::from_fn(move || {
         if rest.is_empty() {
@@ -1243,12 +1306,14 @@ fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> i
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 #[cfg(test)]
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
-    sync_with_options(io, config, c, folders, cursors, false)
+    sync_with_options(io, config, c, folders, cursors, false, &Value::Null)
 }
 
 /// Streams every folder to the desktop process. When `policy_backfill` is true,
 /// unchanged-MODSEQ folders are still scanned so cached messages lacking current
 /// picture-policy header evidence are backfilled before the marker advances.
+/// `skip` names messages that stopped an earlier process, and how often: of
+/// those only the headers are read.
 pub fn sync_with_options(
     io: &mut Io,
     config: &Value,
@@ -1256,6 +1321,7 @@ pub fn sync_with_options(
     folders: &[Value],
     cursors: &Value,
     policy_backfill: bool,
+    skip: &Value,
 ) -> Result<()> {
     let proton = config["provider"] == "proton";
     let mut labels = Sha256::new();
@@ -1284,8 +1350,10 @@ pub fn sync_with_options(
             let mut keys = io.receive()?;
             let missing: Vec<_> = ids.iter().copied().filter(|uid| !keys[uid.to_string()].is_string()).collect();
             let sizes = c.fetch(&missing, "(RFC822.SIZE)")?;
-            for chunk in body_batches(&missing, &sizes) {
-                let fetched = c.fetch(chunk, "(BODY.PEEK[])")?;
+            let (large, missing): (Vec<u32>, Vec<u32>) = missing.into_iter().partition(|&uid| too_large(uid, &sizes));
+            let whole = body_batches(&missing, &sizes).map(|chunk| (chunk, "BODY.PEEK[]"));
+            for (chunk, body) in whole.chain(large.chunks(1).map(|chunk| (chunk, LARGE_BODY))) {
+                let fetched = c.fetch(chunk, &format!("({body})"))?;
                 for uid in chunk {
                     let raw = fetched.get(uid).and_then(|r| r.body.as_deref()).ok_or("Incomplete Bridge label")?;
                     keys[uid.to_string()] = json!(mime::bridge_key(raw));
@@ -1481,24 +1549,7 @@ pub fn sync_with_options(
                         "remote": remote_key(&fid, validity, uid as u64),
                         "folder": fid,
                     });
-                    let mut pairs: Vec<(String, String)> = Vec::new();
-                    if !raw.is_empty() {
-                        let mut buf = raw.to_vec();
-                        if !buf.ends_with(b"\r\n\r\n") {
-                            buf.extend_from_slice(b"\r\n\r\n");
-                        }
-                        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
-                            for h in parsed.headers() {
-                                if let Some(val) = parsed
-                                    .raw_message()
-                                    .get(h.offset_start as usize..h.offset_end as usize)
-                                    .and_then(|b| std::str::from_utf8(b).ok())
-                                {
-                                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                                }
-                            }
-                        }
-                    }
+                    let pairs = mime::header_lines(raw);
                     crate::pictures::apply_policy_headers(
                         &mut patch,
                         pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
@@ -1508,18 +1559,34 @@ pub fn sync_with_options(
             }
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
-            for batch in body_batches(&uids, &fetched) {
-                let items = if has_gm_labels {
-                    "(BODY.PEEK[] FLAGS INTERNALDATE X-GM-LABELS)"
-                } else {
-                    "(BODY.PEEK[] FLAGS INTERNALDATE)"
-                };
-                let bodies = c.fetch(batch, items)?;
+            // One too large to download is kept as its headers and first text,
+            // so that it never stops the rest of the folder.
+            let attempt = |uid: u32| skip[remote_key(&fid, validity, uid as u64)].as_u64();
+            let (large, uids): (Vec<u32>, Vec<u32>) =
+                uids.into_iter().partition(|&uid| too_large(uid, &fetched) || attempt(uid).is_some());
+            let whole = body_batches(&uids, &fetched).map(|batch| (batch, "BODY.PEEK[]"));
+            for (batch, body) in whole.chain(large.chunks(1).map(|batch| (batch, LARGE_BODY))) {
+                let labels = if has_gm_labels { " X-GM-LABELS" } else { "" };
+                let bodies = c.fetch(batch, &format!("({body} FLAGS INTERNALDATE{labels})"))?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
-                    let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
-                    let mut msg = mime::read(raw, received(&row));
-                    msg["size"] = json!(raw.len());
+                    let msg_size = fetched.get(&uid).and_then(|row| row.size).filter(|_| body == LARGE_BODY);
+                    let raw = match row.body.as_deref() {
+                        Some(raw) => raw,
+                        None if msg_size.is_some() => &[],
+                        None => return Err("Missing IMAP body".into()),
+                    };
+                    // Bareed is told which message is being parsed/emitted only
+                    // after the network fetch finishes, so a slow download or
+                    // network stall is retried normally rather than permanently
+                    // stubbed as unreadable.
+                    io.emit(&json!({"reading":remote_key(&fid, validity, uid as u64)}))?;
+                    let mut msg = match (attempt(uid), msg_size) {
+                        (Some(attempt), _) => mime::read_skipped(raw, attempt, received(&row)),
+                        (_, Some(size)) => mime::read_large(raw, size, received(&row)),
+                        _ => mime::read(raw, received(&row)),
+                    };
+                    msg["size"] = json!(msg_size.unwrap_or(raw.len() as u64));
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
                     for k in ["isRead", "flagged", "isJunk", "ruleFlags"] {
                         msg[k] = state[k].clone();
@@ -2503,9 +2570,168 @@ pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
     }
 }
 
+/// Where a folder's own name starts under `parent`: the parent, then the
+/// server's hierarchy delimiter. No parent: the top of the account's own
+/// folders (Proton Bridge keeps them under "Folders/").
+fn folder_base(config: &Value, c: &mut Imap, parent: &str) -> Result<(String, String)> {
+    let listed = c.list()?;
+    let delim = listed
+        .iter()
+        .find(|f| !parent.is_empty() && f.2 == parent)
+        .or_else(|| listed.first())
+        .map(|f| f.1.clone())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/".into());
+    let base = if !parent.is_empty() {
+        format!("{parent}{delim}")
+    } else if config["provider"] == "proton" {
+        format!("Folders{delim}")
+    } else {
+        c.namespace()?.0
+    };
+    Ok((base, delim))
+}
+
+/// The folder commands of the folder pane: create a subfolder, rename,
+/// delete, move under another folder and copy. IMAP renames move a folder
+/// with everything under it; DELETE takes the mail in it for good, so the
+/// folders under it go first. Gmail labels nest by name in the same way.
+pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> Result<()> {
+    let id = val(data, "/id");
+    let mut parent = val(data, "/parent");
+    let mut op = op;
+    // Deleted, not for good: into Trash, with everything under it, as
+    // Outlook does.
+    if op == "folder-delete" && data["permanent"] != true {
+        parent = val(data, "/trash");
+        if parent.is_empty() {
+            return Err(crate::i18n::tr("This mailbox has no Deleted Items folder.").into());
+        }
+        op = "folder-move";
+    }
+    match op {
+        "folder" => {
+            if parent.is_empty() {
+                return create_folder(config, c, &val(data, "/name"));
+            }
+            let (base, _) = folder_base(config, c, &parent)?;
+            c.create(&format!("{base}{}", val(data, "/name")))
+        }
+        "folder-rename" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let base = match (delim.is_empty(), id.rsplit_once(delim.as_str())) {
+                (false, Some((up, _))) => format!("{up}{delim}"),
+                _ => String::new(),
+            };
+            c.rename(&id, &format!("{base}{}", val(data, "/name")))
+        }
+        "folder-delete" => {
+            let listed = c.list()?;
+            let delim = listed.iter().find(|f| f.2 == id).map(|f| f.1.clone()).unwrap_or_default();
+            let mut under: Vec<String> = listed
+                .iter()
+                .filter(|f| !delim.is_empty() && f.2.starts_with(&format!("{id}{delim}")))
+                .map(|f| f.2.clone())
+                .collect();
+            // The deepest first: a server may refuse a folder with children.
+            under.sort_by_key(|n| std::cmp::Reverse(n.len()));
+            for name in under {
+                c.delete(&name)?;
+            }
+            c.delete(&id)
+        }
+        "folder-move" | "folder-copy" => {
+            let (base, delim) = folder_base(config, c, &parent)?;
+            let name = id.rsplit(delim.as_str()).next().unwrap_or(&id).to_owned();
+            if !delim.is_empty() && (parent == id || parent.starts_with(&format!("{id}{delim}"))) {
+                return Err(crate::i18n::tr("A folder can't go inside itself.").into());
+            }
+            let target = format!("{base}{name}");
+            if op == "folder-move" {
+                return c.rename(&id, &target);
+            }
+            // The whole tree: the folder and every selectable folder under it,
+            // parents first, each with its mail. `\Noselect`/`\NonExistent`
+            // intermediate hierarchy placeholders are skipped so SELECT never
+            // aborts the copy.
+            let tree = if delim.is_empty() {
+                vec![(id.clone(), target)]
+            } else {
+                let listed = c.list()?;
+                folder_copy_plan(&id, &target, &delim, &listed)
+            };
+            for (from, to) in tree {
+                c.create(&to)?;
+                // An empty folder has nothing to copy.
+                if c.select(&from, true)?.exists != Some(0) {
+                    c.copy_all(&to)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("Unknown provider operation.".into()),
+    }
+}
+
+/// Builds the ordered `(from, to)` list of selectable mailboxes to copy for an
+/// IMAP `folder-copy`, skipping `\Noselect` and `\NonExistent` intermediate
+/// hierarchy entries.
+fn folder_copy_plan(
+    id: &str,
+    target: &str,
+    delim: &str,
+    listed: &[(Vec<String>, String, String)],
+) -> Vec<(String, String)> {
+    let noselect = |flags: &[String]| {
+        flags.iter().any(|f| {
+            let tag = f.trim_start_matches('\\');
+            tag.eq_ignore_ascii_case("noselect") || tag.eq_ignore_ascii_case("nonexistent")
+        })
+    };
+    let mut tree = vec![];
+    if !listed.iter().any(|(flags, _, n)| n == id && noselect(flags)) {
+        tree.push((id.to_owned(), target.to_owned()));
+    }
+    if !delim.is_empty() {
+        let prefix = format!("{id}{delim}");
+        let mut under: Vec<&str> = listed
+            .iter()
+            .filter(|(flags, _, n)| n.starts_with(&prefix) && !noselect(flags))
+            .map(|(_, _, n)| n.as_str())
+            .collect();
+        under.sort_by_key(|n| n.len());
+        for n in under {
+            tree.push((n.to_owned(), format!("{target}{}", &n[id.len()..])));
+        }
+    }
+    tree
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_copy_plan_skips_noselect_and_nonexistent_intermediate_folders() {
+        let listed = vec![
+            (vec!["\\HasChildren".into()], "/".into(), "Projects".into()),
+            (vec!["\\Noselect".into(), "\\HasChildren".into()], "/".into(), "Projects/Archive".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Archive/2025".into()),
+            (vec!["\\NonExistent".into()], "/".into(), "Projects/Ghost".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Projects/Active".into()),
+            (vec!["\\HasNoChildren".into()], "/".into(), "Other".into()),
+        ];
+        let plan = folder_copy_plan("Projects", "Backup/Projects", "/", &listed);
+        assert_eq!(
+            plan,
+            vec![
+                ("Projects".into(), "Backup/Projects".into()),
+                ("Projects/Active".into(), "Backup/Projects/Active".into()),
+                ("Projects/Archive/2025".into(), "Backup/Projects/Archive/2025".into()),
+            ]
+        );
+    }
+
     #[test]
     fn partial_fetch_nil_at_exact_mib_boundary_is_eof() {
         let rows = Imap::fetches(&[
@@ -2543,6 +2769,70 @@ Sent"#).all().unwrap();
         assert_eq!(items[3], Item::Str(b"Sent".to_vec()));
         assert_eq!(code("[COPYUID 9 7 12] Done", "COPYUID").as_deref(), Some("9 7 12"));
         assert_eq!(code("OK [PERMANENTFLAGS (\\Seen \\*)] Ok", "PERMANENTFLAGS").as_deref(), Some("(\\Seen \\*)"));
+    }
+    /// A server that answers the sign-in, then runs `hostile` for anything else.
+    fn hostile_server(hostile: impl Fn(&mut super::super::fixtures::Conn, &str) + Send + Sync + 'static) -> Imap {
+        let cert = super::super::fixtures::cert();
+        let port = super::super::fixtures::serve(cert.server.clone(), true, move |mut c| {
+            c.say("* OK hostile test IMAP");
+            while let Some(line) = c.line() {
+                let mut words = line.trim().split(' ');
+                let (tag, command) = (words.next().unwrap_or("").to_owned(), words.next().unwrap_or(""));
+                if command == "CAPABILITY" {
+                    c.say("* CAPABILITY IMAP4rev1");
+                    c.say(&format!("{tag} OK done"));
+                } else {
+                    hostile(&mut c, &tag);
+                    return;
+                }
+            }
+        });
+        Imap::connect("127.0.0.1", port, "TLS", net::pinned_tls(&cert.pem).unwrap()).unwrap()
+    }
+    #[test]
+    fn a_hostile_server_cannot_fill_the_memory() {
+        let start = std::time::Instant::now();
+        // A folder name of 64 MiB is refused as soon as it is announced.
+        let mut c = hostile_server(|c, _| {
+            c.say("* LIST () \"/\" {67108864}");
+            while c.line().is_some() {}
+        });
+        assert!(c.list().err().unwrap().to_string().contains("too large"));
+        assert!(c.is_poisoned());
+        // One announced for a message and never sent ends with the connection.
+        let mut c = hostile_server(|c, _| {
+            c.say("* 1 FETCH (UID 1 BODY[] {209715200}");
+            c.send(b"short");
+            c.close_tls();
+        });
+        assert!(c.fetch(&[1], "(BODY.PEEK[])").is_err());
+        assert!(c.is_poisoned());
+        // So is a whole message no one asked for.
+        let mut c = hostile_server(|c, _| {
+            c.say("* 1 FETCH (UID 1 BODY[] {209715200}");
+            while c.line().is_some() {}
+        });
+        assert!(c.fetch(&[1], "(FLAGS)").err().unwrap().to_string().contains("too large"));
+        // Lines without end: the total is bounded, not just each one.
+        let mut c = hostile_server(|c, _| {
+            let lines = "* x\r\n".repeat(10_000);
+            for _ in 0..200 {
+                c.send(lines.as_bytes());
+            }
+        });
+        assert!(c.list().err().unwrap().to_string().contains("too large"));
+        assert!(c.is_poisoned());
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    }
+    #[test]
+    fn only_a_command_for_whole_messages_gets_the_largest_answer() {
+        let limits = |command: &str| Imap::limits(&[Arg::Raw(command)]);
+        assert_eq!(limits("UID FETCH 1,2 (BODY.PEEK[] FLAGS INTERNALDATE)"), (MAX_RESPONSE, MAX_RESPONSE));
+        assert_eq!(limits("UID FETCH 1 (BODY.PEEK[]<0.262144> FLAGS)"), (MAX_ANSWER, MAX_ANSWER));
+        assert_eq!(limits("UID FETCH 1 (BODY.PEEK[HEADER])"), (MAX_ANSWER, MAX_ANSWER));
+        for command in ["LIST", "UID SEARCH 1:64", "CAPABILITY", "EXAMINE"] {
+            assert_eq!(limits(command), (MAX_SHORT, MAX_ANSWER), "{command}");
+        }
     }
     #[test]
     fn uids_follow_imap_number_syntax() {

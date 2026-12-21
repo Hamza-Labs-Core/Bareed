@@ -445,7 +445,12 @@ fn read_selected(
                     let pictures = fields.remove("pictureHtml");
                     let cached = fields.remove("readerCache");
                     if kind == "Mail" && part == 0 {
-                        let html = fields.get("html").and_then(Value::as_str).unwrap_or("");
+                        let html = fields
+                            .get("html")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let html = html.as_str();
                         let pictures = match pictures {
                             Some(Value::String(s)) if !s.is_empty() => s,
                             _ if html.is_empty() => String::new(),
@@ -463,6 +468,60 @@ fn read_selected(
                                 }
                             },
                         };
+                        // SEC-05: Compute store-backed look-alike finding before picture
+                        // policy evaluation so `early_block` and `pictures::Worker` both
+                        // hold pictures AND surface the compact info bar.
+                        let sender_addr = fields
+                            .get("from")
+                            .and_then(|v| v.pointer("/emailAddress/address"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let sender_name = fields
+                            .get("from")
+                            .and_then(|v| v.pointer("/emailAddress/name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let link_html = if !pictures.is_empty() {
+                            pictures.as_str()
+                        } else {
+                            html
+                        };
+                        let plain_body = fields
+                            .get("body")
+                            .and_then(|b| b.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let domain_matcher = store.known_domain_matcher(&account);
+                        let lookalike_hit = sender_addr
+                            .rsplit_once('@')
+                            .and_then(|(_, d)| {
+                                crate::lookalike::lookalike_host(d, |s, a| {
+                                    domain_matcher.matches(s, a)
+                                })
+                            })
+                            .map(|h| ("sender", h.display))
+                            .or_else(|| {
+                                store
+                                    .contact_name_lookalike(&account, &sender_name, &sender_addr)
+                                    .map(|name| ("name", name))
+                            })
+                            .or_else(|| {
+                                crate::lookalike::first_lookalike_link(link_html, &plain_body, |s, a| {
+                                    domain_matcher.matches(s, a)
+                                })
+                                .map(|h| ("link", h.display))
+                            });
+                        if let Some((kind_code, target)) = lookalike_hit {
+                            fields.insert(
+                                "lookalikeNote".into(),
+                                serde_json::json!({ "kind": kind_code, "target": target }),
+                            );
+                        }
                         if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
                             let check_html = if html.is_empty() { pictures.as_str() } else { html };
                             let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
@@ -484,6 +543,9 @@ fn read_selected(
                             policy.own_domain =
                                 store.account_domain(&account).ok().flatten().unwrap_or_default();
                             policy.own_tenant = store.account_tenant(&account).ok().flatten();
+                            policy.own_addresses = store.own_addresses(&account).unwrap_or_default();
+                            policy.own_sender =
+                                crate::pictures::is_own_sender(&policy.sender, &policy.own_addresses);
                             if provider == crate::pictures::ReceivingProvider::Generic {
                                 policy.trusted_auth_host = store
                                     .trusted_auth_host(&account)
@@ -493,7 +555,7 @@ fn read_selected(
                             }
                             let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                            let html = pictures;
+                            let html = pictures.clone();
                             use sha2::{Digest, Sha256};
                             let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                             // Install the text in the same event-loop turn as the
@@ -515,8 +577,8 @@ fn read_selected(
                                 }
                                 *job = Some(crate::pictures::Request {
                                     prepared,
-                                    account,
-                                    id,
+                                    account: account.clone(),
+                                    id: id.clone(),
                                     sender,
                                     html,
                                     generation,
@@ -531,6 +593,41 @@ fn read_selected(
                             }
                         } else {
                             fields.insert("pictureJobPending".into(), Value::Bool(false));
+                        }
+                        // SEC-11: For messages without a picture worker job, surface the
+                        // neutral "Not addressed to you" note directly in the reading pane.
+                        if fields.get("pictureJobPending") != Some(&Value::Bool(true)) {
+                            let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
+                            let folder_role = store.folder_role(&account, folder).ok().flatten();
+                            let provider = store
+                                .receiving_provider(&account)
+                                .unwrap_or(crate::pictures::ReceivingProvider::Generic);
+                            let mut pi = crate::pictures::policy_input_from_map(
+                                &account,
+                                fields,
+                                folder_role.as_deref(),
+                                provider,
+                                html,
+                            );
+                            pi.own_domain =
+                                store.account_domain(&account).ok().flatten().unwrap_or_default();
+                            pi.own_tenant = store.account_tenant(&account).ok().flatten();
+                            pi.own_addresses = store.own_addresses(&account).unwrap_or_default();
+                            pi.own_sender =
+                                crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
+                            if provider == crate::pictures::ReceivingProvider::Generic {
+                                pi.trusted_auth_host = store
+                                    .trusted_auth_host(&account)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+                            }
+                            if matches!(
+                                crate::pictures::authorship(&pi),
+                                crate::pictures::Authorship::NotAddressedToYou { .. }
+                            ) {
+                                fields.insert("notAddressedToYou".into(), Value::Bool(true));
+                            }
                         }
                     }
                     let html = fields.remove("html");
