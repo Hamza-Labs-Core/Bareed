@@ -100,6 +100,7 @@ fn rotate_once_and_revoke() {
             "/auth/v4" => json!({"Code":1000}),
             "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Code":1000,"Labels":[]}),
             "/core/v4/labels" => json!({"Code":1000}),
+            "/mail/v4/filters" => json!({"Code":1000,"Filters":[]}),
             _ => return (404, "{}".into()),
         };
         (200, result.to_string())
@@ -108,10 +109,15 @@ fn rotate_once_and_revoke() {
     let store = Store::open(tmp.path()).unwrap();
     store.save_config("a", &config(&base)).unwrap();
     std::thread::scope(|scope| {
-        for name in ["One", "Two"] {
+        for _ in 0..2 {
             let s = &store;
             scope.spawn(move || {
-                jobs::execute(s, "a", json!({"op":"folder","body":{"name":name}})).unwrap();
+                jobs::execute(
+                    s,
+                    "a",
+                    json!({"op":"rule-check","change":{"kind":"list"}}),
+                )
+                .unwrap();
             });
         }
     });

@@ -5595,7 +5595,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
-                        folder: val(&v, "/folder"),
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -5657,7 +5657,7 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
-                        folder: val(&v, "/folder"),
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
                         authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
@@ -6676,12 +6676,13 @@ impl Store {
                 skip -= 1;
                 continue;
             }
-            if entry.folder.is_empty()
-                && (flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8"))
-            {
-                if let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &entry.id))? {
-                    if let Ok(m) = self.unpack(&raw) {
-                        entry.folder = val(&m, "/folder");
+            if flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8") {
+                entry.folder = val(&v, "/folder");
+                if entry.folder.is_empty() {
+                    if let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &entry.id))? {
+                        if let Ok(m) = self.unpack(&raw) {
+                            entry.folder = val(&m, "/folder");
+                        }
                     }
                 }
             }
@@ -6708,7 +6709,6 @@ impl Store {
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
             tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
-            folder: val(v, "/folder"),
             suspicious: v["suspicious"] == true,
             verdict_known: v["verdictKnown"] == true,
             authorship: crate::avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
