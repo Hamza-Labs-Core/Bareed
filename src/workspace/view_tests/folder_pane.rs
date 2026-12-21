@@ -113,9 +113,9 @@ fn provider_limits_dim_what_the_provider_cannot_do() {
     let mut v = pane();
     // Microsoft: Outbox stays in place; Deleted Items can be recovered.
     v.w.accounts[0].provider = "outlook".into();
-    v.w.accounts[0].folders.push(("ob".into(), "Outbox".into(), String::new(), false));
+    v.w.accounts[0].folders.push(("ch".into(), "Conversation History".into(), String::new(), false));
     assert!(find(&menu(&mut v, "Trash"), RECOVER).enabled);
-    assert!(!find(&menu(&mut v, "ob"), DELETE).enabled);
+    assert!(!find(&menu(&mut v, "ch"), DELETE).enabled);
     // Gmail: no labels nest under its system labels.
     v.w.accounts[0].provider = "imap".into();
     v.w.accounts[0].gmail = true;

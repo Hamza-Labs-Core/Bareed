@@ -144,7 +144,7 @@ impl Workspace {
                 let virt = acc.folders.iter().find(|a| a.0 == f.0).map(|a| a.3).unwrap_or(true);
                 // Proton Bridge labels carry `virtual: true` so mail isn't moved
                 // into them as folders, yet they are real labels the user can
-                // rename, delete, empty and mark read. Conversely, native Proton's
+                // rename, delete and inspect. Conversely, native Proton's
                 // Starred and All Mail are views even without `virtual: true`.
                 let view = f.0.starts_with('@')
                     || matches!(f.2.as_str(), "all" | "starred" | "search")
@@ -310,7 +310,7 @@ impl Workspace {
                     }
                 }
             }
-            if groups.len() < 2 {
+            if groups.is_empty() {
                 continue;
             }
             let first = groups.iter().flat_map(|(_, g)| g.iter().copied()).min().unwrap_or(0);
