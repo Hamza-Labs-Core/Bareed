@@ -15,6 +15,8 @@ mod i18n;
 #[cfg(test)]
 mod i18n_tests;
 mod install_paths;
+#[cfg(windows)]
+mod system_libraries;
 mod jobs;
 mod junk;
 mod pictures;
@@ -370,7 +372,7 @@ impl WorkQueues {
         }
         let network = match work.request["op"].as_str() {
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "server-rules" | "server-rules-batch" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -558,6 +560,13 @@ fn workspace_available(ui: &Desktop) -> bool {
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
     match req {
+        Ok(Some(request)) if request["op"] == "exit-app" => {
+            EXIT_CONFIRMED.with(|c| c.set(true));
+            w.close_form(ui);
+            viewer_pane::close_all();
+            let _ = ui.hide();
+            let _ = slint::quit_event_loop();
+        }
         Ok(Some(request)) => {
             let browser = request["op"] == "account"
                 && (request["body"]["google"] == true || request["body"]["provider"] == "outlook");
@@ -565,7 +574,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 return;
             }
             let form = w.form_version;
-            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
+            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry"));
             let saving_junk = request["op"] == "junk-senders";
             let saving_aliases = request["op"] == "aliases";
             let account = request["account"]
@@ -1068,7 +1077,7 @@ fn workers(
                     if op == "auto-replies-read" && view == u64::MAX {
                         return;
                     }
-                    if matches!(op.as_str(), "send" | "draft" | "schedule-change") {
+                    if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
                         // before the refreshed one arrives.
@@ -1220,7 +1229,7 @@ fn workers(
                             resume_check = Some((f, Duration::from_millis(250)));
                         }
                     }
-                    if op == "schedule-change" {
+                    if op == "schedule-change" || op == "outbox-edit" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
                             w.close_form(&ui);
                             let _ = w.refresh(&ui);
@@ -1230,7 +1239,11 @@ fn workers(
                                 w.selected["revision"] = v["revision"].clone();
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
-                                        ui.set_status(i18n::tr("Schedule cancelled. Choose Send later to reschedule.").into())
+                                        ui.set_status(if op == "outbox-edit" {
+                                            i18n::tr("Moved out of the Outbox. Bareed won't send it until you choose Send.")
+                                        } else {
+                                            i18n::tr("Schedule cancelled. Choose Send later to reschedule.")
+                                        }.into())
                                     }
                                     Err(e) => ui.set_status(e.to_string().into()),
                                 }
@@ -1255,6 +1268,18 @@ fn workers(
                             ui.set_status(e.into());
                         }
                         Ok(v) if v["error"].is_string() => {
+                            if op == "outbox-retry" {
+                                // The message stays in the Outbox; show what it says now.
+                                let _ = w.refresh(&ui);
+                                let error = store::val(&v, "/error");
+                                let line = if v["retry"] == true {
+                                    i18n::tr1("Still can't send. The message stays in the Outbox and Bareed will try again. {}", &error)
+                                } else {
+                                    error
+                                };
+                                ui.set_status(line.into());
+                                return;
+                            }
                             if op == "send" && v["uncertain"] == true {
                                 w.close_form(&ui);
                                 let _ = w.refresh(&ui);
@@ -1297,6 +1322,11 @@ fn workers(
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
+                                    "send" if v["queued"] == true => i18n::tr(
+                                        "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
+                                    )
+                                    .to_owned(),
+                                    "sender-identity" => i18n::tr("Sender name saved.").to_owned(),
                                     "send" | "schedule-change" if v["scheduled"] == true => {
                                         if w.current().provider == "outlook" {
                                             i18n::tr("Scheduled with Microsoft.").to_owned()
@@ -1305,7 +1335,7 @@ fn workers(
                                         }
                                     }
                                     "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
-                                    "send" | "schedule-change" => submission_status(&v),
+                                    "send" | "schedule-change" | "outbox-edit" | "outbox-retry" => submission_status(&v),
                                     "draft" => i18n::tr("Draft saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
@@ -2792,13 +2822,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_open_link(move |url| {
         let Some(ui) = link_ui.upgrade().filter(workspace_available) else { return };
         // Only a cleaned http, https or mailto: link reaches the system.
-        if let Some(url) = provider::net::link_allowed(&url) {
-            // Starting a browser can take a moment; never on the UI thread.
-            std::thread::spawn(move || {
-                let _ = provider::net::open_link(&url, provider::net::open_browser);
-            });
-        } else {
-            ui.set_status(i18n::tr("Bareed didn't open this link. It opens only safe web and email addresses.").into());
+        match provider::net::link_allowed(&url) {
+            Ok(url) => {
+                // Starting a browser can take a moment; never on the UI thread.
+                std::thread::spawn(move || {
+                    let _ = provider::net::open_link(&url, provider::net::open_browser);
+                });
+            }
+            Err(why) => ui.set_status(why.message().into()),
         }
     });
     viewer_pane::install(&ui, send.clone());
@@ -3603,9 +3634,39 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move || {
             if let Some(ui) = weak.upgrade() {
                 if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
+                let confirmed = EXIT_CONFIRMED.with(Cell::get);
+                let across = |count: fn(&store::Store, &str) -> usize| {
+                    let mut total = 0;
+                    with_state(|w| {
+                        total = DB.with(|db| {
+                            db.borrow().as_ref().map_or(0, |s| w.accounts.iter().map(|a| count(s, &a.id)).sum::<usize>())
+                        });
+                    });
+                    total
+                };
+                // The message on its way is the one in the open form: say so once.
+                if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
+                    let sending = across(store::Store::sending_count);
+                    let mut warned = false;
+                    with_state(|w| warned = w.warn_exit_while_sending(sending, &ui));
+                    if warned {
+                        ui.window().set_minimized(false);
+                        return slint::CloseRequestResponse::KeepWindowShown;
+                    }
+                }
                 if !ui.get_form().is_empty() && !ui.get_busy() {
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
+                }
+                // Like Outlook: closing with mail still waiting in the Outbox asks first.
+                if !confirmed {
+                    let waiting = across(store::Store::unsent_count);
+                    let mut warned = false;
+                    with_state(|w| warned = w.confirm_exit_with_outbox(waiting, &ui));
+                    if warned {
+                        ui.window().set_minimized(false);
+                        return slint::CloseRequestResponse::KeepWindowShown;
+                    }
                 }
             }
             // File windows belong to this one: they do not outlive it.
@@ -3729,6 +3790,8 @@ thread_local! {
     /// Calendars whose background refresh failure was already reported, by mailbox.
     static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
+    /// The user chose Exit while mail waited in the Outbox.
+    static EXIT_CONFIRMED: Cell<bool> = const { Cell::new(false) };
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
 }
@@ -3896,6 +3959,12 @@ fn main() {
     // Before anything else can load a library.
     #[cfg(windows)]
     security::windows::system_libraries_only();
+    // The process that reads and draws one attachment. It gets the file down
+    // a pipe and does nothing else: no profile, no log, no window.
+    if env::args_os().nth(1).is_some_and(|mode| mode == "--viewer") {
+        i18n::set_lang(i18n::resolve_lang(None));
+        viewers::child::run(Box::new(viewers::engines::open));
+    }
     install_diagnostics();
     #[cfg(unix)]
     {

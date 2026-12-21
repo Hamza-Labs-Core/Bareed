@@ -102,6 +102,8 @@ export struct MailUnder { link:string, host:string, tip:string, text:bool }
 export struct BodyBlock { doc:int, page:MailPage, text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
 // viewable: Bareed can show it itself. menu: the actions its arrow lists.
 export struct Attachment { name: string, size: string, risky: bool, viewable: bool, menu: [string] }
+// A file offered by "Save all attachments", and whether it is ticked.
+export struct SaveChoice { name: string, picked: bool }
 // A file shown inside Bareed, in the reading pane or in a window of its own.
 // state: "loading", "ready" or "failed". picture: the part of a sheet in
 // view; picture-width is also how wide every page is. ask: the address of a
@@ -1254,7 +1256,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
+    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1571,6 +1573,18 @@ export component Desktop inherits Window {
     callback file-resized(length, length);
     // The menu belongs to one file of one message: when the files change, it goes.
     changed attachments => { root.file-menu-index = -1; }
+    // Save all attachments: the files to choose from, before a folder is asked for.
+    in property <[SaveChoice]> save-all-files;
+    in property <int> save-all-picked;
+    in-out property <bool> save-all-open;
+    callback save-all-toggle(int);
+    callback save-all-every(bool);
+    callback save-all-done(bool);
+    changed save-all-open => { root.kb-nav = false; Tips.dismiss(); if (!root.save-all-open) { shortcuts.focus(); } }
+    // The row whose file is being shown. Back puts the keys back on it.
+    out property <int> file-return: -1;
+    out property <int> file-return-tick;
+    function file-preview(i: int) { root.file-return = i; root.attachment("Preview", i); }
     // The menu of an attachment's arrow: whose it is, where, and the row the keys are on.
     property <int> file-menu-index: -1;
     property <int> file-menu-at;
@@ -1591,6 +1605,7 @@ export component Desktop inherits Window {
     }
     function file-menu-close() { root.file-menu-index = -1; shortcuts.focus(); }
     function file-menu-take(at: int) {
+        if (root.attachments[root.file-menu-index].menu[at] == "Preview") { root.file-return = root.file-menu-index; }
         root.attachment(root.attachments[root.file-menu-index].menu[at], root.file-menu-index);
         root.file-menu-close();
     }
@@ -1746,7 +1761,7 @@ export component Desktop inherits Window {
         return root.rtl && delay != "" ? "\u{2066}" + delay + "\u{2069}" : delay;
     }
     public function open-menu(name: string, pos: length) {
-        if (name != "Compose" && name != "Ribbon button" && name != "Customize ribbon" && tools.length == 0) { return; }
+        if (name != "Compose" && name != "Ribbon button" && name != "Customize ribbon" && name != "Rules" && tools.length == 0) { return; }
         key-tips = false;
         if (menu-name != "Reader" || flyout.length == 0) { menu-top = 80px; }
         menu-index = -1;
@@ -1763,6 +1778,21 @@ export component Desktop inherits Window {
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
+    }
+    // Runs a command from Customize ribbon as More runs it: one with a menu
+    // opens that menu.
+    public function ribbon-run(item: string) {
+        if (!root.command-enabled(item)) { return; }
+        Tips.dismiss();
+        if (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Forward" || item == "Report" || item == "Rules" || item == "Trash") {
+            root.open-menu(item, root.anchor);
+        } else {
+            root.cat-from-reader = false;
+            Modal.opener = "";
+            root.cmd(item);
+            root.flyout = [];
+        }
     }
     public function activate-menu-item(item: string) {
         if (menu-name == "Customize ribbon") {
@@ -2183,7 +2213,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
+    property <bool> modal-open: root.help-open || root.notices-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -2306,6 +2336,9 @@ export component Desktop inherits Window {
         if (id == "Add account") { return @tr("Add account"); }
         if (id == "Enable directory photos") { return @tr("Enable directory photos"); }
         if (id == "Aliases") { return @tr("Aliases"); }
+        if (id == "Sender name") { return @tr("Sender name"); }
+        if (id == "Retry") { return @tr("Retry"); }
+        if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
@@ -2760,7 +2793,7 @@ export component Desktop inherits Window {
                             }
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
-                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
@@ -2786,7 +2819,7 @@ export component Desktop inherits Window {
                             Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
                             for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
-                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
@@ -4217,7 +4250,7 @@ export component Desktop inherits Window {
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
                                     // As in Outlook: a click shows the file here, a double click opens it in its app.
                                     filehit := TouchArea { enabled: a.viewable || !a.risky; mouse-cursor: a.viewable ? pointer : default;
-                                        clicked => { if (a.viewable) { root.attachment("Preview", i); } }
+                                        clicked => { if (a.viewable) { root.file-preview(i); } }
                                         double-clicked => { if (!a.risky) { root.attachment("Open", i); } }
                                     }
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
@@ -4226,7 +4259,10 @@ export component Desktop inherits Window {
                                             Label {text:a.name;font-weight:600;height:18px;}
                                             Label {text:a.risky && !a.viewable ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
-                                        if a.viewable: Action {text:@tr("Preview");hint:@tr("Show {} here", a.name);height:30px;trigger=>{root.attachment("Preview",i);}}
+                                        if a.viewable: Action {text:@tr("Preview");hint:@tr("Show {} here", a.name);height:30px;
+                                            property <int> back-tick: root.file-return-tick;
+                                            changed back-tick => { if (root.file-return == i) { self.focus(); } }
+                                            trigger=>{root.file-preview(i);}}
                                         if !a.risky: Action {text:@tr("Open");hint:@tr("Open {}", a.name);height:30px;trigger=>{root.attachment("Open",i);}}
                                         Action {text:@tr("Save");hint:@tr("Save {}", a.name);height:30px;trigger=>{root.attachment("Save",i);}}
                                         if a.menu.length > 0: Action {icon:Icons.drop;chevron:true;hint:@tr("More actions for {}", a.name);height:30px;width:30px;
@@ -4567,6 +4603,7 @@ export component Desktop inherits Window {
                                     Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
                                         Image { width:15px; height:15px; source:Icons.accounts; colorize:Colors.chip-ink; } }
                                     Label { text:name; horizontal-stretch:1; }
+                                    IconAction { command:"Sender name"; hint:@tr("Sender name and reply-to address for {}", name); trigger=>{root.account-setting("Sender name", i);} }
                                     Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
                                     Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
                                     Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
@@ -4855,6 +4892,8 @@ export component Desktop inherits Window {
                     action(name) => {
                         if (name == "back" || name == "window") { shortcuts.focus(); }
                         root.file-action(name);
+                        // Back to the message: the keys go to the row the file came from.
+                        if (name == "back") { root.file-return-tick += 1; }
                     }
                     tab(i) => { root.file-tab(i); }
                     scroll(dx, dy) => { root.file-scroll(dx, dy); }
@@ -4913,6 +4952,12 @@ export component Desktop inherits Window {
             }
         }
     } }
+    // A click anywhere puts the key letters away, as in Outlook. The click
+    // only does that: it never lands on something the user was not looking
+    // at while the letters covered the ribbon.
+    if root.key-tips: TouchArea {
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.key-tips = false; } }
+    }
     if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
@@ -4922,7 +4967,7 @@ export component Desktop inherits Window {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
-        close => { root.flyout = []; shortcuts.focus(); }
+        close => { Tips.dismiss(); root.flyout = []; shortcuts.focus(); }
         activate(i) => {
             if (root.menu-enabled(i)) { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
         }
@@ -4938,6 +4983,18 @@ export component Desktop inherits Window {
             divider: root.menu-divider(item, j);
             opacity: self.applies ? 1 : 0.5; accessible-enabled: self.applies;
             trigger => { if (self.applies) { root.activate-menu-item(item); } }
+            // The command itself can run from the list, pinned or not.
+            if self.pins: Rectangle {
+                x: root.rtl ? 2px : parent.width - self.width - 2px; y: 2px; width: 28px; height: 28px;
+                // Absorb clicks when disabled so they never fall through to MenuRow and toggle pin/unpin.
+                TouchArea {}
+                Action {
+                    width: 100%; height: 100%;
+                    icon: Icons.run; hint: @tr("Run {}", root.caption(item));
+                    enabled: root.command-enabled(item);
+                    trigger => { root.ribbon-run(item); }
+                }
+            }
         }
         if root.picture-menu-command != "": MenuRow {
             item-index: root.flyout.length; item-count: menu.count;
@@ -6109,6 +6166,65 @@ export component Desktop inherits Window {
                             Text{text:k.keys;width:200px;color:Colors.ink;font-size:12px;font-weight:600;wrap:word-wrap;horizontal-alignment:Dir.start;}
                             Text{text:k.action;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-stretch:1;horizontal-alignment:Dir.start;}
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Save all attachments: every file ticked to begin with, as in Outlook.
+    // Escape, Cancel or a click outside leaves without saving.
+    if root.save-all-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
+        TouchArea { clicked => { root.save-all-done(false); } }
+        FloatingCard { width:min(520px,parent.width - 60px);height:min(parent.height - 60px, 176px + 36px * min(root.save-all-files.length, 10));background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            viewport-width: parent.width; viewport-height: parent.height;
+            drag-state(active) => { root.dialog-drag(active); }
+            save-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { root.save-all-done(false); return accept; }
+                    if (e.text == Key.Return) { if (root.save-all-picked > 0) { root.save-all-done(true); } return accept; }
+                    // Keys do not reach the window behind the dialog.
+                    return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
+                }
+                VerticalLayout{padding:20px;spacing:10px;
+                    Label{text:@tr("Save all attachments");font-size:20px;font-weight:600;height:30px;}
+                    Label{text:@tr("Choose the files to save.");color:Colors.muted;height:18px;}
+                    ListView { vertical-stretch:1; accessible-label:@tr("Files to save");
+                        for f[i] in root.save-all-files: Rectangle { height:36px;
+                            Rectangle { y:1px; height:34px; border-radius:5px;
+                                background: pick-hit.has-hover ? Colors.hover : transparent;
+                                border-width: pick-keys.has-focus ? 2px : 0px; border-color: Colors.accent;
+                                accessible-role: checkbox;
+                                accessible-checkable: true;
+                                accessible-checked: f.picked;
+                                accessible-label: f.name;
+                                accessible-action-default => { root.save-all-toggle(i); }
+                                forward-focus: pick-keys;
+                                pick-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if (e.text == " ") { root.save-all-toggle(i); return accept; }
+                                        return reject;
+                                    }
+                                }
+                                pick-hit := TouchArea { clicked => { pick-keys.focus(); root.save-all-toggle(i); } }
+                                Rectangle {
+                                    x: Dir.rtl ? parent.width - 8px - self.width : 8px; y: 9px; width: 16px; height: 16px;
+                                    border-radius: 4px; border-width: 1.5px;
+                                    border-color: f.picked ? Colors.accent : Colors.muted;
+                                    background: f.picked ? Colors.accent : transparent;
+                                    if f.picked: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                Label { x: Dir.rtl ? 8px : 34px; width: max(0px, parent.width - 42px); height: parent.height; text: f.name; horizontal-alignment: Dir.rtl ? right : left; }
+                            }
+                        }
+                    }
+                    FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
+                        Action{modal:true;text:@tr("Select all");hint:@tr("Tick every file");trigger=>{root.save-all-every(true);}}
+                        Action{modal:true;text:@tr("Clear all");hint:@tr("Untick every file");trigger=>{root.save-all-every(false);}}
+                        Rectangle{horizontal-stretch:1;}
+                        Action{modal:true;text:@tr("Cancel");hint:@tr("Close without saving");trigger=>{root.save-all-done(false);}}
+                        Action{modal:true;primary:true;enabled:root.save-all-picked > 0;text:@tr("Save");hint:@tr("Save the ticked files");trigger=>{root.save-all-done(true);}}
                     }
                 }
             }

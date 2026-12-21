@@ -173,6 +173,17 @@ pub fn pinned_tls(pem: &str) -> Result<Arc<ClientConfig>> {
     ))
 }
 
+/// The server could not be looked up or reached: no connection, or a
+/// network that may come back. Nothing was sent.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unreachable {}
+
 /// A mail connection that starts in plain text and may be upgraded by STARTTLS.
 pub enum Stream {
     Plain(TcpStream),
@@ -181,7 +192,8 @@ pub enum Stream {
 impl Stream {
     pub fn connect(host: &str, port: u16) -> Result<TcpStream> {
         let mut last = None;
-        for addr in (host, port).to_socket_addrs()? {
+        let addrs = (host, port).to_socket_addrs().map_err(|e| Unreachable(e.to_string()))?;
+        for addr in addrs {
             match TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT) {
                 Ok(s) => {
                     s.set_read_timeout(Some(SOCKET_TIMEOUT))?;
@@ -191,10 +203,9 @@ impl Stream {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| format!("Could not find {host}."))
-            .into())
+        Err(Box::new(Unreachable(
+            last.map(|e| e.to_string()).unwrap_or_else(|| format!("Could not find {host}.")),
+        )))
     }
     pub fn tls(tcp: TcpStream, host: &str, config: Arc<ClientConfig>) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid server name.")?;
@@ -260,13 +271,41 @@ fn http_config(seconds: u64, https_only: bool) -> ureq::config::ConfigBuilder<ur
         .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
 }
 pub fn http(seconds: u64, https_only: bool) -> ureq::Agent {
-    http_config(seconds, https_only).build().into()
+    agent(http_config(seconds, https_only).build())
+}
+/// Every web connection is made here, so all of them look names up, and
+/// report a failed lookup, the same way.
+pub fn agent(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SystemResolver::default(),
+    )
+}
+/// Looks names up through the system. With no connection the system answers
+/// with its own error (11001 on Windows, EAI_AGAIN on Linux, EAI_NONAME on
+/// macOS), which looks like any other failure: here it is always
+/// `HostNotFound`, so callers know that nothing was sent.
+#[derive(Debug, Default)]
+pub struct SystemResolver(ureq::unversioned::resolver::DefaultResolver);
+impl ureq::unversioned::resolver::Resolver for SystemResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        self.0.resolve(uri, config, timeout).map_err(|e| match e {
+            ureq::Error::Io(_) => ureq::Error::HostNotFound,
+            other => other,
+        })
+    }
 }
 /// Resolves through the system, then refuses the whole host if any address
 /// is private. The connection uses exactly these addresses, so a second DNS
 /// answer can't swap in a private one.
 #[derive(Debug, Default)]
-struct PublicResolver(ureq::unversioned::resolver::DefaultResolver);
+struct PublicResolver(SystemResolver);
 impl ureq::unversioned::resolver::Resolver for PublicResolver {
     fn resolve(
         &self,
@@ -358,36 +397,67 @@ pub fn is_public(ip: IpAddr) -> bool {
 /// such as `attach`, is dropped: a link in a mail must never pick a file.
 const MAILTO_KEYS: &[&str] = &["to", "cc", "bcc", "subject", "body", "in-reply-to"];
 
-/// The link Bareed hands to the system for `raw`, a link the user clicked
-/// or typed, or None if it must not be opened. Only http and https links
+pub use crate::rich::MAX_LINK;
+/// The longest link the system opens. Windows takes no more than about two
+/// thousand characters; the others pass a link on to the browser as it is.
+const MAX_OPENED: usize = if cfg!(windows) { 2048 } else { MAX_LINK };
+
+/// Why a link is not opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refused {
+    Unsafe,
+    TooLong,
+}
+impl Refused {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unsafe => crate::i18n::tr("Bareed didn't open this link. It opens only safe web and email addresses."),
+            Self::TooLong => crate::i18n::tr("This link is too long for this computer to open from Bareed. Copy it and paste it into your browser."),
+        }
+    }
+}
+
+/// The link Bareed hands to the system for `raw`, a link the user clicked.
+pub fn link_allowed(raw: &str) -> std::result::Result<String, Refused> {
+    clean_link(raw).and_then(|link| if link.len() > MAX_OPENED { Err(Refused::TooLong) } else { Ok(link) })
+}
+
+/// A link the user clicked or typed, cleaned, unless it must not be opened.
+/// Only http and https links
 /// with a host and no password, and mailto: links, pass. The result is the
 /// parsed, percent-encoded form, so the system never sees quotes, spaces or
 /// anything else the browser's command line could read as an argument.
 /// A mailto: link keeps only the keys in `MAILTO_KEYS`, and no line break
 /// may start a new header in any of them except the body.
-pub fn link_allowed(raw: &str) -> Option<String> {
+pub fn clean_link(raw: &str) -> std::result::Result<String, Refused> {
     const REFUSED: &[char] = &['"', '<', '>', '\\', '^', '`', '{', '}', '|'];
-    if raw.is_empty()
-        || raw.len() > 2048
-        || raw.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || REFUSED.contains(&c) || crate::bidi::is_bidi_control(c)
-        })
-    {
-        return None;
+    let allowed_scheme = raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"));
+    if !allowed_scheme {
+        return Err(Refused::Unsafe);
     }
-    let url = url::Url::parse(raw).ok()?;
+    if raw.len() > MAX_LINK {
+        return Err(Refused::TooLong);
+    }
+    if raw.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || REFUSED.contains(&c) || crate::bidi::is_bidi_control(c)
+    }) {
+        return Err(Refused::Unsafe);
+    }
+    let url = url::Url::parse(&crate::rich::whole_mailto(raw)).map_err(|_| Refused::Unsafe)?;
     let decoded = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
     let link = match url.scheme() {
         "http" | "https" => {
             if url.host_str().is_none_or(str::is_empty) || !url.username().is_empty() || url.password().is_some() {
-                return None;
+                return Err(Refused::Unsafe);
             }
             url.as_str().to_owned()
         }
         "mailto" => {
             let to = url.path();
             if decoded(to).contains(['\r', '\n']) {
-                return None;
+                return Err(Refused::Unsafe);
             }
             let mut kept = Vec::new();
             for pair in url.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
@@ -397,7 +467,7 @@ pub fn link_allowed(raw: &str) -> Option<String> {
                     continue;
                 }
                 if key != "body" && decoded(value).contains(['\r', '\n']) {
-                    return None;
+                    return Err(Refused::Unsafe);
                 }
                 kept.push(pair);
             }
@@ -408,16 +478,17 @@ pub fn link_allowed(raw: &str) -> Option<String> {
             }
             link
         }
-        _ => return None,
+        _ => return Err(Refused::Unsafe),
     };
-    (link.len() <= 2048).then_some(link)
+    if link.len() > MAX_LINK { Err(Refused::TooLong) } else { Ok(link) }
 }
+
 
 /// Opens a link from a message or the compose form with `open` (the
 /// browser or mail app), after `link_allowed` cleans it. Nothing else may
 /// hand a link from mail to the system.
 pub fn open_link(raw: &str, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
-    let link = link_allowed(raw).ok_or_else(|| crate::i18n::tr("Bareed didn't open this link. It opens only safe web and email addresses."))?;
+    let link = link_allowed(raw).map_err(Refused::message)?;
     open(&link)
 }
 
@@ -474,20 +545,19 @@ pub fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_certificate_error, is_public, link_allowed, open_link, CertificateError};
+    use super::{clean_link, is_certificate_error, is_public, link_allowed, open_link, CertificateError, Refused, MAX_LINK, MAX_OPENED};
 
     #[test]
     fn only_clean_web_and_mail_links_reach_the_system() {
-        let long = format!("https://a.test/{}", "x".repeat(2048));
         for bad in [
             "", "file:///C:/x", "//host/share", r"\\host\share", r"http://\\host\s", "ms-msdt:/id x",
             r"search-ms:query=a&crumb=location:\\h\s", "javascript:alert(1)", "data:text/html,x", r"C:\x.bin",
             "https://a.test/\" --flag=x", "https://a.test/a b", "https://a.test/\r\nx", "https://a.test/\u{202E}x",
             "https://a.test/`x`", "https://a.test/{x}", "https://a.test/a|b", "https://a.test/a^b", "https://a.test/<x>",
-            "https://user:pw@a.test/", "https://user@a.test/", "https://", "--version", "https", &long,
+            "https://user:pw@a.test/", "https://user@a.test/", "https://", "--version", "https",
             "mailto:a@b.test?subject=x%0d%0aBcc:z@y.test", "mailto:a@b.test%0aBcc:z@y.test", "mailto:a@b.test?cc=x%0Ay",
         ] {
-            assert_eq!(link_allowed(bad), None, "{bad:?}");
+            assert_eq!(link_allowed(bad), Err(Refused::Unsafe), "{bad:?}");
             assert!(open_link(bad, |_| panic!("opened")).is_err(), "{bad:?}");
         }
         for (raw, clean) in [
@@ -500,6 +570,9 @@ mod tests {
             // Keys that name a file or a header of the sender's choosing are dropped.
             ("mailto:a@b.test?attach=C:/secret.txt", "mailto:a@b.test"),
             ("mailto:a@b.test?%61ttachment=/etc/passwd&subject=hi&X-Y=1", "mailto:a@b.test?subject=hi"),
+            // A number sign someone forgot to encode takes nothing with it.
+            ("mailto:a@b.test?subject=Ticket%20#12&body=a#b", "mailto:a@b.test?subject=Ticket%20%2312&body=a%23b"),
+            ("MAILTO:a@b.test?subject=#1&attach=x", "mailto:a@b.test?subject=%231"),
         ] {
             let mut opened = None;
             open_link(raw, |url| {
@@ -508,11 +581,31 @@ mod tests {
             })
             .unwrap();
             assert_eq!(opened.as_deref(), Some(clean), "{raw:?}");
-            assert_eq!(link_allowed(clean).as_deref(), Some(clean), "cleaning twice changes nothing");
+            assert_eq!(link_allowed(clean).as_deref(), Ok(clean), "cleaning twice changes nothing");
         }
         // As a message's link arrives: encoded once by the sanitiser, then cleaned.
         let link = crate::rich::url("https://example.com/a b?q=\"1\"").unwrap();
-        assert_eq!(link_allowed(&link).as_deref(), Some("https://example.com/a%20b?q=%221%22"));
+        assert_eq!(link_allowed(&link).as_deref(), Ok("https://example.com/a%20b?q=%221%22"));
+    }
+
+    #[test]
+    fn a_long_link_opens_where_the_system_can_and_is_called_long_elsewhere() {
+        let of = |length: usize| format!("https://a.test/{}", "x".repeat(length - 15));
+        assert_eq!(link_allowed(&of(MAX_OPENED)), Ok(of(MAX_OPENED)));
+        assert_eq!(link_allowed(&of(MAX_OPENED + 1)), Err(Refused::TooLong));
+        assert_eq!(MAX_OPENED, if cfg!(windows) { 2048 } else { 32 * 1024 });
+        // The page a link was written for may be opened elsewhere.
+        assert_eq!(clean_link(&of(MAX_LINK)), Ok(of(MAX_LINK)));
+        assert_eq!(clean_link(&of(MAX_LINK + 1)), Err(Refused::TooLong));
+        // Encoding makes it longer.
+        assert_eq!(clean_link(&format!("https://a.test/{}", "\u{e9}".repeat(10_000))), Err(Refused::TooLong));
+        // Long or not, what is unsafe is called so.
+        assert_eq!(link_allowed(&format!("file:///{}", "x".repeat(3000))), Err(Refused::Unsafe));
+        assert_eq!(clean_link(&format!("file:///{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
+        assert_eq!(link_allowed(&format!("file:///{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
+        assert_eq!(clean_link(&format!("javascript:{}", "x".repeat(MAX_LINK + 100))), Err(Refused::Unsafe));
+        let said = open_link(&of(MAX_OPENED + 1), |_| panic!("opened")).unwrap_err().to_string();
+        assert!(said.contains("too long"), "{said}");
     }
     #[test]
     fn only_public_addresses_pass() {

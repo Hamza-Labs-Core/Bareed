@@ -2614,6 +2614,9 @@ msgstr "لا يستطيع محرك الأقراص هذا وضع علامة عل�
 msgid "Bareed didn't open this link. It opens only safe web and email addresses."
 msgstr "لم يفتح بريد هذا الرابط. لا يفتح إلا عناوين الويب والبريد الإلكتروني الآمنة."
 
+msgid "This link is too long for this computer to open from Bareed. Copy it and paste it into your browser."
+msgstr "هذا الرابط أطول من أن يفتحه هذا الكمبيوتر من بريد. انسخه والصقه في متصفحك."
+
 msgid "No app on this computer opens this kind of file. Use Save instead."
 msgstr "لا يوجد تطبيق على هذا الكمبيوتر يفتح هذا النوع من الملفات. استخدم حفظ بدلًا من ذلك."
 
@@ -5999,6 +6002,12 @@ msgstr "هذا الملف أكبر من أن يُعرض في بريد. الحد 
 msgid "This file isn't what its name says, so Bareed won't show it."
 msgstr "محتوى هذا الملف لا يطابق اسمه، لذا لن يعرضه بريد."
 
+msgid "Bareed couldn't set up a safe place to open this file, so it didn't open it. Save it to use it."
+msgstr "تعذّر على بريد تجهيز مكان آمن لفتح هذا الملف، لذلك لم يفتحه. احفظه لاستخدامه."
+
+msgid "There is too much in this file to show it in Bareed. Save it to use it."
+msgstr "محتوى هذا الملف أكثر من أن يُعرض في بريد. احفظه لاستخدامه."
+
 msgid "Bareed couldn't read this file. It may be damaged."
 msgstr "تعذّر على بريد قراءة هذا الملف. قد يكون تالفًا."
 
@@ -6010,6 +6019,9 @@ msgstr "استغرق عرض هذا الملف وقتًا طويلًا جدًا."
 
 msgid "Part of this file is not shown here. Open or save it to see all of it."
 msgstr "جزء من هذا الملف غير معروض هنا. افتحه أو احفظه لرؤيته كاملًا."
+
+msgid "This file contains macros, which were not run."
+msgstr "يحتوي هذا الملف على وحدات ماكرو، ولم تُشغَّل."
 
 msgid "Slide {} of {}"
 msgstr "الشريحة {} من {}"
@@ -6038,8 +6050,8 @@ msgstr "جارٍ تجهيز الملف للطباعة…"
 msgid "Part of this file is not in this print view. Open or save it to print all of it."
 msgstr "جزء من هذا الملف غير موجود في عرض الطباعة هذا. افتحه أو احفظه لطباعته كاملًا."
 
-msgid "Bareed is already showing two files. Close one of them to show this one."
-msgstr "يعرض بريد ملفين بالفعل. أغلق أحدهما لعرض هذا الملف."
+msgid "There isn't enough memory to show another file. Close one of the open files first."
+msgstr "لا توجد ذاكرة كافية لعرض ملف آخر. أغلق أحد الملفات المفتوحة أولًا."
 
 msgid "Searching…"
 msgstr "جارٍ البحث…"
@@ -6100,6 +6112,30 @@ msgstr "طباعة…"
 
 msgid "Show {} here"
 msgstr "عرض {} هنا"
+
+msgid "Choose the files to save."
+msgstr "اختر الملفات التي تريد حفظها."
+
+msgid "Files to save"
+msgstr "الملفات المراد حفظها"
+
+msgid "Select all"
+msgstr "تحديد الكل"
+
+msgid "Tick every file"
+msgstr "تحديد كل الملفات"
+
+msgid "Clear all"
+msgstr "إلغاء تحديد الكل"
+
+msgid "Untick every file"
+msgstr "إلغاء تحديد كل الملفات"
+
+msgid "Close without saving"
+msgstr "إغلاق بدون حفظ"
+
+msgid "Save the ticked files"
+msgstr "حفظ الملفات المحددة"
 
 msgid "Server rule changed"
 msgstr "تغيّرت قاعدة الخادم"
@@ -6284,6 +6320,9 @@ msgstr "ستُحذف النسخة الأخرى، {}. لا يمكن التراج�
 msgid "This rule is no longer one of two copies."
 msgstr "لم تعد هذه القاعدة إحدى نسختين."
 
+msgid "Nothing was printed."
+msgstr "لم يُطبع شيء."
+
 msgid "Automatic rule send paused after reaching the hourly limit."
 msgstr "أُوقف الإرسال التلقائي للقاعدة مؤقتًا بعد بلوغ الحدّ الساعي."
 
@@ -6359,6 +6398,104 @@ msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخاد
 msgid "The copy changed while Bareed was checking the server. Check it and try again."
 msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."
 
+msgid "Outbox"
+msgstr "صندوق الصادر"
+
+msgid "Sending..."
+msgstr "جارٍ الإرسال..."
+
+msgid "Waiting to send"
+msgstr "في انتظار الإرسال"
+
+msgid "Waiting to send · next try {}"
+msgstr "في انتظار الإرسال · المحاولة التالية {}"
+
+msgid "Not sent. {}"
+msgstr "لم تُرسَل. {}"
+
+msgid "Sent \"{}\" from the Outbox."
+msgstr "أُرسلت \"{}\" من صندوق الصادر."
+
+msgid "\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}"
+msgstr "ربما أُرسلت \"{}\". ستبقى في صندوق الصادر: تحقّق من العناصر المرسلة قبل إعادة الإرسال. {}"
+
+msgid "Couldn't send \"{}\". It stays in the Outbox. {}"
+msgstr "تعذّر إرسال \"{}\". ستبقى في صندوق الصادر. {}"
+
+msgid "The Outbox is busy sending. Try again shortly."
+msgstr "صندوق الصادر مشغول بالإرسال. حاول مرة أخرى بعد قليل."
+
+msgid "This message is no longer in the Outbox."
+msgstr "لم تعد هذه الرسالة في صندوق الصادر."
+
+msgid "This message may have been sent. Check Sent, then choose Edit to send it again."
+msgstr "ربما أُرسلت هذه الرسالة. تحقّق من العناصر المرسلة، ثم اختر تحرير لإرسالها مرة أخرى."
+
+msgid "Still can't send. The message stays in the Outbox and Bareed will try again. {}"
+msgstr "لا يزال الإرسال متعذّرًا. ستبقى الرسالة في صندوق الصادر وسيحاول بريد مرة أخرى. {}"
+
+msgid "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns."
+msgstr "تعذّر الوصول إلى خادم البريد. الرسالة في انتظار الإرسال في صندوق الصادر وسيرسلها بريد عند عودة الاتصال."
+
+msgid "Sender name"
+msgstr "اسم المرسِل"
+
+msgid "Sender name for {}"
+msgstr "اسم المرسِل لـ {}"
+
+msgid "Sender name saved."
+msgstr "حُفظ اسم المرسِل."
+
+msgid "Your name"
+msgstr "اسمك"
+
+msgid "Reply-to address (optional)"
+msgstr "عنوان الرد (اختياري)"
+
+msgid "Enter one reply-to address."
+msgstr "أدخل عنوان رد واحدًا."
+
+msgid "Proton Mail sends under the display name set in your Proton account settings."
+msgstr "يرسل Proton Mail باسم العرض المحدد في إعدادات حسابك في Proton."
+
+msgid "Microsoft sends under the name on your Microsoft account. Replies go to the reply-to address, if you set one."
+msgstr "ترسل Microsoft بالاسم المسجّل في حساب Microsoft الخاص بك. تذهب الردود إلى عنوان الرد إن حدّدته."
+
+msgid "People see this name next to your address. Replies go to the reply-to address, if you set one."
+msgstr "يرى الناس هذا الاسم بجانب عنوانك. تذهب الردود إلى عنوان الرد إن حدّدته."
+
+msgid "Exit Bareed?"
+msgstr "الخروج من بريد؟"
+
+msgid "{} message is still in the Outbox. Bareed can't send it while it's closed."
+msgid_plural "{} messages are still in the Outbox. Bareed can't send them while it's closed."
+msgstr[0] "لا توجد رسائل في صندوق الصادر."
+msgstr[1] "لا تزال رسالة واحدة في صندوق الصادر. لا يستطيع بريد إرسالها وهو مغلق."
+msgstr[2] "لا تزال رسالتان في صندوق الصادر. لا يستطيع بريد إرسالهما وهو مغلق."
+msgstr[3] "لا تزال {} رسائل في صندوق الصادر. لا يستطيع بريد إرسالها وهو مغلق."
+msgstr[4] "لا تزال {} رسالة في صندوق الصادر. لا يستطيع بريد إرسالها وهو مغلق."
+msgstr[5] "لا تزال {} رسالة في صندوق الصادر. لا يستطيع بريد إرسالها وهو مغلق."
+
+msgid "Moved out of the Outbox. Bareed won't send it until you choose Send."
+msgstr "أُخرجت من صندوق الصادر. لن يرسلها بريد حتى تختار إرسال."
+
+msgid "Sender name and reply-to address for {}"
+msgstr "اسم المرسِل وعنوان الرد لـ {}"
+
+msgid "Message sent, but saving a Sent copy failed. {}"
+msgstr "أُرسلت الرسالة، لكن تعذّر حفظ نسخة في العناصر المرسلة. {}"
+
+msgid "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox."
+msgstr "لا يزال بريد يرسل هذه الرسالة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن: ستجدها في صندوق الصادر."
+
+msgid "{} message in the Outbox will be deleted without being sent."
+msgid_plural "{} messages in the Outbox will be deleted without being sent."
+msgstr[0] "لا توجد رسائل في صندوق الصادر."
+msgstr[1] "ستُحذف رسالة واحدة في صندوق الصادر دون إرسالها."
+msgstr[2] "ستُحذف رسالتان في صندوق الصادر دون إرسالهما."
+msgstr[3] "ستُحذف {} رسائل في صندوق الصادر دون إرسالها."
+msgstr[4] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
+msgstr[5] "ستُحذف {} رسالة في صندوق الصادر دون إرسالها."
 msgid "Event"
 msgstr "حدث"
 
@@ -6471,3 +6608,6 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "Run {}"
+msgstr "تشغيل {}"
