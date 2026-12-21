@@ -16,6 +16,9 @@ use std::time::Instant;
 
 /// Opens a file of a kind with its engine.
 pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
+    // Macros are not read, let alone run: the file is read as the same
+    // kind of file without them.
+    let name = &super::plain_name(name);
     Ok(match kind {
         Kind::Document => Box::new(Document::open(&bytes)?),
         Kind::Sheet => Box::new(Sheets::open(name, &bytes)?),
@@ -23,6 +26,10 @@ pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, R
         Kind::Pdf => Box::new(Pdf::open(bytes)?),
         Kind::Drawing => Box::new(Drawing::open(&bytes)?),
         Kind::Picture => Box::new(Picture::open(&bytes)?),
+        Kind::Text => {
+            let (document, partial) = super::text::open(name, &bytes)?;
+            Box::new(Document::laid_out(&document, partial)?)
+        }
     })
 }
 
@@ -30,6 +37,17 @@ pub fn open(kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, R
 fn unreadable(engine: &str, error: impl std::fmt::Display) -> Refusal {
     tracing::debug!("{engine} could not show an attachment: {error}");
     Refusal::Unreadable
+}
+
+/// The same for an engine that names its limits only in words of its own:
+/// a file past one of them is not damaged.
+fn unreadable_or_too_much(engine: &str, error: impl std::fmt::Display) -> Refusal {
+    let said = error.to_string();
+    let refusal = unreadable(engine, &said);
+    if ["limit", "too many", "too large", "exceed", "oversized"].iter().any(|word| said.contains(word)) {
+        return Refusal::TooMuch;
+    }
+    refusal
 }
 
 /// A failed draw: cancelled if it was told to stop, unreadable otherwise.
@@ -161,7 +179,8 @@ fn find(file: &dyn Text, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, b
     (hits, false)
 }
 
-/// Nosos: DOCX and ODT, laid out into pages.
+/// Nosos: DOCX and ODT, laid out into pages; and text, web pages and saved
+/// messages written out as documents by [`super::text`].
 struct Document {
     pages: Vec<nosos_core::Page>,
     partial: bool,
@@ -169,12 +188,18 @@ struct Document {
 
 impl Document {
     fn open(bytes: &[u8]) -> Result<Self, Refusal> {
-        let document = nosos_core::parse(bytes).map_err(|e| unreadable("Nosos", e))?;
-        let pages = nosos_core::layout(&document).map_err(|e| unreadable("Nosos", e))?;
+        let document = nosos_core::parse(bytes).map_err(|e| unreadable_or_too_much("Nosos", e))?;
+        Self::laid_out(&document, false)
+    }
+
+    /// A document laid out into pages. `partial` says part of the file was
+    /// left out before this.
+    fn laid_out(document: &nosos_core::Document, partial: bool) -> Result<Self, Refusal> {
+        let pages = nosos_core::layout(document).map_err(|e| unreadable_or_too_much("Nosos", e))?;
         if pages.is_empty() {
             return Err(unreadable("Nosos", "no pages"));
         }
-        Ok(Self { partial: document.truncated || pages.iter().any(|p| p.truncated), pages })
+        Ok(Self { partial: partial || document.truncated || pages.iter().any(|p| p.truncated), pages })
     }
 }
 
@@ -244,7 +269,7 @@ struct Slides {
 
 impl Slides {
     fn open(bytes: &[u8]) -> Result<Self, Refusal> {
-        let deck = shara2e7_core::open(bytes).map_err(|e| unreadable("Shara2e7", e))?;
+        let deck = shara2e7_core::open(bytes).map_err(|e| unreadable_or_too_much("Shara2e7", e))?;
         if deck.is_empty() {
             return Err(unreadable("Shara2e7", "no slides"));
         }
@@ -281,7 +306,7 @@ struct Drawing {
 
 impl Drawing {
     fn open(bytes: &[u8]) -> Result<Self, Refusal> {
-        let document = rosoom_core::parse(bytes).map_err(|e| unreadable("Rosoom", e))?;
+        let document = rosoom_core::parse(bytes).map_err(|e| unreadable_or_too_much("Rosoom", e))?;
         if document.pages.is_empty() {
             return Err(unreadable("Rosoom", "no pages"));
         }
@@ -329,6 +354,7 @@ impl Pdf {
         let document = wathaeq_core::Document::open(bytes, wathaeq_core::Limits::attachment()).map_err(|e| match e {
             wathaeq_core::Error::PasswordRequired => Refusal::Protected,
             wathaeq_core::Error::InputTooLarge { .. } => Refusal::TooLarge(MAX_BYTES),
+            wathaeq_core::Error::BudgetExceeded(_) => Refusal::TooMuch,
             other => unreadable("Wathaeq", other),
         })?;
         if document.page_count() == 0 {
@@ -417,7 +443,13 @@ impl Picture {
         limits.max_image_height = Some(16384);
         limits.max_alloc = Some(256 << 20);
         reader.limits(limits);
-        let mut image = reader.decode().map_err(|e| unreadable("picture", e))?.into_rgba8();
+        let mut image = reader
+            .decode()
+            .map_err(|e| match e {
+                image::ImageError::Limits(_) => Refusal::TooMuch,
+                other => unreadable("picture", other),
+            })?
+            .into_rgba8();
         if image.width() == 0 || image.height() == 0 {
             return Err(unreadable("picture", "no pixels"));
         }
@@ -469,7 +501,10 @@ struct Sheets {
 impl Sheets {
     fn open(name: &str, bytes: &[u8]) -> Result<Self, Refusal> {
         let limits = jadawel_core::SecurityLimits { max_input_bytes: MAX_BYTES, ..Default::default() };
-        let book = jadawel_core::parse_bytes(bytes, Some(name), &limits).map_err(|e| unreadable("Jadawel", e))?;
+        let book = jadawel_core::parse_bytes(bytes, Some(name), &limits).map_err(|e| match e {
+            jadawel_core::JadawelError::SecurityLimit(_) => Refusal::TooMuch,
+            other => unreadable("Jadawel", other),
+        })?;
         if book.sheets.is_empty() {
             return Err(unreadable("Jadawel", "no sheets"));
         }

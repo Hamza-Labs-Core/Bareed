@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.55"
+version = "0.6.56"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -30,6 +30,9 @@ arboard = { version = "3.7", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2.5"
 idna = "1.1"
+# Text attachments in older encodings, for the preview.
+chardetng = "1.0"
+encoding_rs = "0.8"
 psl = "2"
 unicode-script = "0.5"
 unicode-normalization = "0.1"
@@ -55,18 +58,18 @@ maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.
 raw-window-handle = "0.6"
 # The Maktab engines that draw attachments in the reading pane (src/viewers.rs):
 # only their GUI-free `core` and CPU `render` crates, never their Slint
-# components, clipboard or window code. Jadawel, Shara2e7 and Wathaeq are
-# pinned by release tag. Nosos and Rosoom are pinned at the revisions those
-# tags themselves pin (the engine crates there equal their latest tags), so
-# the build holds one copy of the text engine and its fonts, not three.
-nosos-core = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
-nosos-render = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48" }
-jadawel-core = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5", default-features = false }
-jadawel-render = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.5" }
-shara2e7-core = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
-shara2e7-render = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.5" }
-rosoom-core = { git = "https://github.com/Hamza-Labs-Core/Rosoom", rev = "e3e1b8b144ae9fb2852f483a906d4f8da0f2db30" }
-rosoom-render = { git = "https://github.com/Hamza-Labs-Core/Rosoom", rev = "e3e1b8b144ae9fb2852f483a906d4f8da0f2db30" }
+# components, clipboard or window code. All are pinned by release tag, and
+# Nosos v0.1.5 is the one text engine every tag here uses (Jadawel v0.1.6,
+# Shara2e7 v0.1.6, Rosoom v0.1.4), so the build holds one copy of the text
+# engine and its fonts. Move them together.
+nosos-core = { git = "https://github.com/Hamza-Labs-Core/Nosos", tag = "v0.1.5" }
+nosos-render = { git = "https://github.com/Hamza-Labs-Core/Nosos", tag = "v0.1.5" }
+jadawel-core = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.6", default-features = false }
+jadawel-render = { git = "https://github.com/Hamza-Labs-Core/Jadawel", tag = "v0.1.6" }
+shara2e7-core = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.6" }
+shara2e7-render = { git = "https://github.com/Hamza-Labs-Core/Shara2e7", tag = "v0.1.6" }
+rosoom-core = { git = "https://github.com/Hamza-Labs-Core/Rosoom", tag = "v0.1.4" }
+rosoom-render = { git = "https://github.com/Hamza-Labs-Core/Rosoom", tag = "v0.1.4" }
 wathaeq-core = { git = "https://github.com/Hamza-Labs-Core/Wathaeq", tag = "v0.1.5", default-features = false }
 wathaeq-render = { git = "https://github.com/Hamza-Labs-Core/Wathaeq", tag = "v0.1.5", default-features = false }
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
@@ -125,7 +128,7 @@ objc2-app-kit = {version="0.3.2", default-features=false, features=["NSPasteboar
 objc2-foundation = {version="0.3.2", default-features=false, features=["NSArray","NSData","NSLocale","NSString"]}
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Controls"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Controls"] }
 
 [profile.release]
 lto = "thin"

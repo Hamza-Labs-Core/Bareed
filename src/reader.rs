@@ -738,6 +738,7 @@ fn read_selected(
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
+                "drafts" if folder == "@outbox" => store.items(&account, "waiting", &query, page, &cancelled)?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {

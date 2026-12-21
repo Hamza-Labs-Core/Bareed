@@ -155,7 +155,12 @@ impl Client {
             enc.key,
         ))
     }
+    #[cfg(test)]
     pub(super) fn submit(&self, users: &Value, d: &Value, send: bool) -> Result<Value> {
+        self.submit_with(users, d, send, false)
+    }
+    /// With `leaving`, the desktop is told just before the message is handed over.
+    pub(super) fn submit_with(&self, users: &Value, d: &Value, send: bool, leaving: bool) -> Result<Value> {
         let keys = self.unlock(users)?;
         let sender = &keys.addresses[0];
         let public = sender.to_public_key();
@@ -285,6 +290,9 @@ impl Client {
         }
         let packages = packages.into_values().map(|(p, _)| p).collect::<Vec<_>>();
         let data = serde_json::to_vec(&json!({"Packages":packages}))?;
+        if leaving && self.exchange(json!({"handover":true}))?["continue"] != true {
+            return Err("Sending was interrupted before the message left.".into());
+        }
         let response = self.raw(
             "POST",
             &format!("/mail/v4/messages/{}", quote(&id)),
@@ -293,6 +301,8 @@ impl Client {
         );
         match response {
             Err(e) if e.is::<super::super::smtp::Permanent>() => Err(e),
+            // No connection to the server was made: nothing left.
+            Err(e) if e.downcast_ref::<ureq::Error>().is_some_and(net::never_sent) => Err(e),
             Ok((status, bytes)) if (400..500).contains(&status) => self.parse(status, &bytes),
             Ok((status, bytes))
                 if status < 500
