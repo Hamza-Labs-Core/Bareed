@@ -7309,7 +7309,16 @@ impl Workspace {
                 return Ok(Some(json!({"op":"outbox-edit","id":id,"revision":v["revision"]})));
             }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
-                crate::jobs::outbox_retry_ready(&v, chrono::Utc::now().timestamp())?;
+                let now = chrono::Utc::now().timestamp();
+                if crate::jobs::send_again_needs_confirmation(&v) {
+                    self.dialog(ui, "Send again", vec![], None, &["Cancel", "Send again"]);
+                    self.draft_base = json!({"op":"outbox-retry","id":id,"revision":v["revision"],"confirmed":true});
+                    ui.set_status(
+                        crate::i18n::tr("This message may already have been sent. Send it again anyway?").into(),
+                    );
+                    return Ok(None);
+                }
+                crate::jobs::outbox_retry_ready(&v, now)?;
                 ui.set_status(crate::i18n::tr("Sending...").into());
                 return Ok(Some(json!({"op":"outbox-retry","id":id,"revision":v["revision"]})));
             }
@@ -8107,6 +8116,13 @@ impl Workspace {
                 return Ok(Some(json!({"op":"sender-identity","account":self.settings_account,
                     "body":{"name":name,"replyTo":reply_to.trim()}})));
             }
+            "Send again" => {
+                if action != "Send again" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                ui.set_status(crate::i18n::tr("Sending...").into());
+                return Ok(Some(self.draft_base.clone()));
+            }
             "Exit Bareed?" => {
                 if action != "Exit" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
@@ -8827,6 +8843,18 @@ impl Workspace {
         );
         true
     }
+    /// Bareed is closing right after the server accepted the message, while
+    /// the Sent copy is still being saved. Warn once; closing again goes ahead.
+    pub fn warn_exit_while_saving_sent(&mut self, saving: usize, ui: &Desktop) -> bool {
+        if saving == 0 || self.exit_warned == Some(self.form_version) {
+            return false;
+        }
+        self.exit_warned = Some(self.form_version);
+        ui.set_status(
+            crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.").into(),
+        );
+        true
+    }
     /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
     /// Outlook does. Returns whether the question is now showing.
     pub fn confirm_exit_with_outbox(&mut self, waiting: usize, ui: &Desktop) -> bool {
@@ -8841,6 +8869,18 @@ impl Workspace {
                 waiting as i64,
             )
             .into(),
+        );
+        true
+    }
+    /// Bareed is closing with no compose form open while a background send is
+    /// still saving its Sent copy: ask first so the Sent copy isn't cut off.
+    pub fn confirm_exit_while_saving_sent(&mut self, saving: usize, ui: &Desktop) -> bool {
+        if saving == 0 || !ui.get_form().is_empty() {
+            return false;
+        }
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
+        ui.set_status(
+            crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Exit now?").into(),
         );
         true
     }

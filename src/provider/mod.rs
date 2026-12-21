@@ -877,8 +877,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             return Ok(());
                         }
                         io.step(&match step {
-                            graph::Step::Created(id) => json!({"serverDraft":id}),
+                            graph::Step::Creating(tag) => json!({"serverDraftTag":tag}),
+                            graph::Step::Created(id, tag) => match tag {
+                                Some(tag) => json!({"serverDraft":id,"serverDraftTagRemoved":tag}),
+                                None => json!({"serverDraft":id}),
+                            },
                             graph::Step::Removed(id) => json!({"serverDraftRemoved":id}),
+                            graph::Step::TagRemoved(tag) => json!({"serverDraftTagRemoved":tag}),
                             graph::Step::Handover(id) => json!({"handover":true,"serverDraft":id}),
                         })
                     })?;

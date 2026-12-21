@@ -3650,8 +3650,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 // The message on its way is the one in the open form: say so once.
                 if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
                     let sending = across(store::Store::sending_count);
+                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, store::Store::saving_sent_count));
                     let mut warned = false;
-                    with_state(|w| warned = w.warn_exit_while_sending(sending, &ui));
+                    with_state(|w| {
+                        warned = w.warn_exit_while_sending(sending, &ui)
+                            || w.warn_exit_while_saving_sent(saving, &ui);
+                    });
                     if warned {
                         ui.window().set_minimized(false);
                         return slint::CloseRequestResponse::KeepWindowShown;
@@ -3664,8 +3668,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
                 if !confirmed {
                     let waiting = across(store::Store::unsent_count);
+                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, store::Store::saving_sent_count));
                     let mut warned = false;
-                    with_state(|w| warned = w.confirm_exit_with_outbox(waiting, &ui));
+                    with_state(|w| {
+                        warned = w.confirm_exit_with_outbox(waiting, &ui)
+                            || w.confirm_exit_while_saving_sent(saving, &ui);
+                    });
                     if warned {
                         ui.window().set_minimized(false);
                         return slint::CloseRequestResponse::KeepWindowShown;

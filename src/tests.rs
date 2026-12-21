@@ -19069,30 +19069,58 @@ fn a_send_whose_outcome_is_unknown_is_never_sent_twice() {
     let unsure = s.record("box", "drafts", &id).unwrap();
     assert_eq!(unsure["outbox"], true);
     assert!(unsure["deliveryNote"].is_string() && unsure["deliveryNeverSent"].is_null());
+    assert!(unsure["serverSent"].is_null(), "plain IMAP does not guarantee a server Sent copy");
     assert_eq!(s.outbox_count("box"), 1);
     let first = smtp.lock().unwrap().message.clone();
-    // Neither the timer, nor a reconnect, nor Retry within the day sends it again.
+    // Plain IMAP: neither the timer, nor a reconnect, nor unconfirmed Retry — even after a day — sends it again.
     smtp.lock().unwrap().drop_after_data = false;
     assert_eq!(s.wake_outbox("box", at(10).timestamp()).unwrap(), 0);
-    Clock::mail_due(&s, "box", at(100_000)).unwrap();
-    assert!(jobs::outbox_retry_ready(&unsure, at(80_000).timestamp()).is_err());
-    let err = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(80_001)).unwrap_err();
+    Clock::mail_due(&s, "box", at(200_000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 1, "no automatic second send");
+    assert!(!jobs::send_again_offered(&unsure, at(5 + 86_400).timestamp()));
+    assert!(jobs::send_again_needs_confirmation(&unsure));
+    assert!(jobs::outbox_retry_ready(&unsure, at(86_405).timestamp()).is_err());
+    let err = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(86_405)).unwrap_err();
     assert!(err.to_string().contains("may have been sent"), "{err}");
     assert_eq!(smtp.lock().unwrap().submissions, 1);
-    // A day on and still not in Sent: it keeps its mark, and Retry is offered.
-    assert_eq!(s.settle_uncertain("box").unwrap(), 0);
-    let unsure = s.record("box", "drafts", &id).unwrap();
-    assert!(unsure["deliveryNote"].is_string() && unsure["outbox"] == true, "{unsure}");
-    assert!(!jobs::send_again_offered(&unsure, at(5 + 86_399).timestamp()));
-    assert!(jobs::send_again_offered(&unsure, at(5 + 86_400).timestamp()));
-    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"]}), at(86_405)).unwrap();
+    // Explicit confirmation on plain IMAP sends it again once, with the same Message-ID.
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":id,"revision":unsure["revision"],"confirmed":true}), at(86_406)).unwrap();
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(smtp.lock().unwrap().submissions, 2, "sent again once");
+    assert_eq!(smtp.lock().unwrap().submissions, 2, "sent again once after confirmation");
     let header = |m: &[u8]| String::from_utf8_lossy(m).lines().find(|l| l.starts_with("Message-ID:")).map(str::to_owned);
     assert_eq!(header(&smtp.lock().unwrap().message), header(&first), "with the same Message-ID");
     assert!(header(&first).is_some());
     assert_eq!(s.outbox_count("box"), 0);
     assert_eq!(s.settle_uncertain("box").unwrap(), 0, "nothing left to look for");
+
+    // Server that keeps its own Sent copy (e.g. Gmail): still no automatic second send,
+    // Retry refused within the day, and Retry without extra confirmation offered a day on.
+    smtp.lock().unwrap().drop_after_data = true;
+    config["google"] = json!(true);
+    s.save_config("box", &config).unwrap();
+    reconnect_smtp(&s, &mut config, closed_port());
+    let gid = send_offline(&s, "Maybe Gmail");
+    reconnect_smtp(&s, &mut config, smtp_port);
+    s.wake_outbox("box", at(200_005).timestamp()).unwrap();
+    Clock::mail_due(&s, "box", at(200_005)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 3);
+    let gfirst = smtp.lock().unwrap().message.clone();
+    let gunsure = s.record("box", "drafts", &gid).unwrap();
+    assert_eq!(gunsure["serverSent"], true, "{gunsure}");
+    assert!(!jobs::send_again_needs_confirmation(&gunsure));
+    smtp.lock().unwrap().drop_after_data = false;
+    assert_eq!(s.wake_outbox("box", at(200_010).timestamp()).unwrap(), 0);
+    Clock::mail_due(&s, "box", at(400_000)).unwrap();
+    assert_eq!(smtp.lock().unwrap().submissions, 3, "no automatic second send even after a day");
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0);
+    assert!(!jobs::send_again_offered(&gunsure, at(200_005 + 86_399).timestamp()));
+    assert!(jobs::outbox_retry_ready(&gunsure, at(200_005 + 86_399).timestamp()).is_err());
+    assert!(jobs::send_again_offered(&gunsure, at(200_005 + 86_400).timestamp()));
+    let r = jobs::run_at(&s, "box", json!({"op":"outbox-retry","id":gid,"revision":gunsure["revision"]}), at(200_005 + 86_400)).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(smtp.lock().unwrap().submissions, 4, "sent again once without extra confirmation");
+    assert_eq!(header(&smtp.lock().unwrap().message), header(&gfirst), "with the same Message-ID");
+    assert_eq!(s.outbox_count("box"), 0);
 }
 
 #[test]
@@ -19606,22 +19634,175 @@ fn may_have_been_sent_clears_itself_when_it_shows_up_in_sent() {
     sent("outlook", "G1", json!({}));
     gone("outlook", &id);
 
-    // Outlook's direct sends: by subject and recipients, dated after it was lost track of.
-    let id = unsure("direct", "outlook", draft(json!({})), &none);
+    // Outlook's direct sends: by subject and recipients, dated from when the send started
+    // (allowing 30s clock skew). A pre-existing copy sent minutes earlier must NOT match.
+    let started = chrono::DateTime::parse_from_rfc3339("2026-12-10T08:30:00Z").unwrap().timestamp();
+    let id = unsure("direct", "outlook", draft(json!({"sendStartedAt":started})), &none);
+    sent("direct", "preexisting", json!({"receivedDateTime":"2026-12-10T08:25:00Z"}));
     sent("direct", "older", json!({"receivedDateTime":"2026-12-10T06:00:00Z"}));
     sent("direct", "elsewhere", json!({"toRecipients":[{"emailAddress":{"address":"someone@example.test"}}]}));
     sent("direct", "inbox", json!({"folder":"Inbox"}));
-    assert_eq!(s.settle_uncertain("direct").unwrap(), 0);
-    sent("direct", "copy", json!({}));
+    assert_eq!(s.settle_uncertain("direct").unwrap(), 0, "pre-existing copy must not match");
+    assert!(s.record("direct", "drafts", &id).is_ok());
+    // Within 30s clock skew of when the send started matches.
+    sent("direct", "copy", json!({"receivedDateTime":"2026-12-10T08:29:40Z"}));
     gone("direct", &id);
 
-    // Never shows up: the mark stays, and a day on Retry may send it again.
+    // Pinned messages sort above unpinned messages in Sent regardless of date:
+    // an old pinned message must not stop the scan from finding the real copy.
+    let id = unsure("pinned", "imap", draft(json!({"messageId":"<pin-scan@box.example>"})), &none);
+    sent("pinned", "old-pin", json!({"pinned":true,"receivedDateTime":"2024-01-01T00:00:00Z","internetMessageId":"<ancient@box.example>"}));
+    sent("pinned", "real-copy", json!({"receivedDateTime":"2026-12-10T08:31:00Z","internetMessageId":"<pin-scan@box.example>"}));
+    gone("pinned", &id);
+
+    // Never shows up: plain IMAP does not offer unconfirmed Retry after a day;
+    // a server that keeps its own Sent copy (Gmail/Outlook/Proton) does.
     let id = unsure("late", "imap", draft(json!({"messageId":"<never@box.example>"})), &none);
     assert_eq!(s.settle_uncertain("late").unwrap(), 0);
     let d = s.record("late", "drafts", &id).unwrap();
     assert!(val(&d, "/deliveryNote").contains("May have been sent"));
-    assert!(jobs::outbox_retry_ready(&d, lost + 3600).is_err());
-    jobs::outbox_retry_ready(&d, lost + 86_400).unwrap();
+    assert!(d["serverSent"].is_null());
+    assert!(jobs::outbox_retry_ready(&d, lost + 86_400).is_err());
+
+    let gid = unsure("late-outlook", "outlook", draft(json!({"messageId":"<never-o@box.example>"})), &none);
+    assert_eq!(s.settle_uncertain("late-outlook").unwrap(), 0);
+    let gd = s.record("late-outlook", "drafts", &gid).unwrap();
+    assert_eq!(gd["serverSent"], true);
+    assert!(jobs::outbox_retry_ready(&gd, lost + 3600).is_err());
+    jobs::outbox_retry_ready(&gd, lost + 86_400).unwrap();
+}
+
+/// Closing right after the SMTP server accepts the message, while IMAP APPEND
+/// is still saving the Sent copy, still sees an active Sent-copy save guard.
+#[test]
+fn saving_sent_copy_raises_close_guard_after_server_accepts() {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let imap = Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        on_append: Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        })),
+        ..Default::default()
+    }));
+    let imap_port = fixtures::imap(cert.server.clone(), imap.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let mut config = outbox_mailbox(&s, smtp_port, imap_port, &cert.pem);
+    config["folders"] = json!([{"id":"Sent Mail","name":"Sent Mail","role":"sent"}]);
+    s.save_config("box", &config).unwrap();
+    let s2 = s.clone();
+    let handle = std::thread::spawn(move || {
+        jobs::run_at(&s2, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Saving","body":"Hi"}}), at(0)).unwrap()
+    });
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(s.sending_count("box"), 0, "already accepted by SMTP and settled");
+    assert_eq!(s.saving_sent_count(), 1, "still saving Sent copy: close must warn");
+    release_tx.send(()).unwrap();
+    let r = handle.join().unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(s.saving_sent_count(), 0, "guard dropped once Sent copy finished");
+}
+
+/// If Bareed is cut off after Outlook creates a server draft and before the
+/// response arrives, the next try finds that draft by its hidden marker and
+/// deletes it so no stray draft is left behind.
+#[test]
+fn a_stray_outlook_draft_with_lost_create_response_is_removed_on_retry() {
+    use std::sync::atomic::Ordering;
+    use crate::{provider::fixtures::http, reminders::Clock};
+    use base64::Engine;
+    let drop_first_create = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Server drafts: id -> optional BareedDraftTag value.
+    let drafts = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<String, Option<String>>::new()));
+    let base = Arc::new(std::sync::Mutex::new(String::new()));
+    let (drop_create, m, left, b) = (drop_first_create.clone(), made.clone(), drafts.clone(), base.clone());
+    let (url, log) = http(move |r| {
+        let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+        let id = path.strip_prefix("/v1.0/me/messages/").unwrap_or("").split('/').next().unwrap().to_owned();
+        match (r.method.as_str(), path) {
+            ("POST", "/v1.0/me/messages") => {
+                let id = format!("d{}", m.fetch_add(1, Ordering::Relaxed) + 1);
+                let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                let tag = body["singleValueExtendedProperties"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["id"] == crate::provider::graph::BAREED_DRAFT_TAG_PROP)
+                    .and_then(|p| p["value"].as_str())
+                    .map(str::to_owned);
+                left.lock().unwrap().insert(id.clone(), tag);
+                if drop_create.swap(false, Ordering::Relaxed) {
+                    // Response lost after server created the draft.
+                    return (0, String::new());
+                }
+                (201, json!({"id":id}).to_string())
+            }
+            ("GET", "/v1.0/me/mailFolders/drafts/messages") => {
+                let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy().into_owned();
+                let items: Vec<Value> = left
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, tag)| {
+                        tag.as_deref().is_some_and(|t| decoded.contains("BareedDraftTag") && decoded.contains(t))
+                    })
+                    .map(|(id, _)| json!({"id":id,"isDraft":true}))
+                    .collect();
+                (200, json!({"value":items}).to_string())
+            }
+            ("POST", p) if p.ends_with("/createUploadSession") => (201, json!({"uploadUrl":format!("{}/upload", b.lock().unwrap())}).to_string()),
+            ("PUT", "/upload") => {
+                let head = r.headers.to_lowercase();
+                let range = head.split("content-range: bytes ").nth(1).unwrap().split("\r\n").next().unwrap().to_owned();
+                let (span, total) = range.split_once('/').unwrap();
+                let end: u64 = span.split_once('-').unwrap().1.parse().unwrap();
+                if end + 1 < total.trim().parse::<u64>().unwrap() {
+                    (200, json!({"nextExpectedRanges":[format!("{}-", end + 1)]}).to_string())
+                } else {
+                    (201, "{}".into())
+                }
+            }
+            ("POST", p) if p.ends_with("/send") => {
+                left.lock().unwrap().remove(&id);
+                (202, String::new())
+            }
+            ("GET", _) if left.lock().unwrap().contains_key(&id) => (200, json!({"isDraft":true}).to_string()),
+            ("DELETE", _) if left.lock().unwrap().remove(&id).is_some() => (204, String::new()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("box", &json!({"id":"box","provider":"outlook","email":"me@outlook.test","homeId":"u.a",
+        "folders":[{"id":"inbox","name":"Inbox","role":"inbox"}],
+        "oauth":{"accessToken":"t","refreshToken":"r","expiresAt":chrono::Utc::now().timestamp()+3600},
+        "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}})).unwrap();
+    let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 5 << 20]);
+    let r = jobs::run_at(&s, "box", json!({"op":"send","body":{"to":"friend@example.test","subject":"Lost create","body":"b",
+        "attachments":[{"name":"v.mp4","contentType":"video/mp4","contentBytes":big}]}}), at(0)).unwrap();
+    assert_eq!(r["queued"], true, "{r}");
+    let id = val(&r, "/id");
+    let saved = s.record("box", "drafts", &id).unwrap();
+    assert!(saved["serverDrafts"].as_array().is_none_or(|a| a.is_empty()), "draft ID never arrived: {saved}");
+    assert_eq!(saved["serverDraftTags"].as_array().map(Vec::len), Some(1), "tag was checkpointed before POST: {saved}");
+    assert_eq!(drafts.lock().unwrap().len(), 1, "stray d1 exists on server");
+    // Retry finds d1 by its hidden marker, deletes it, creates and sends d2.
+    Clock::mail_due(&s, "box", at(61)).unwrap();
+    assert!(s.record("box", "drafts", &id).is_err(), "sent");
+    assert!(drafts.lock().unwrap().is_empty(), "stray d1 was deleted and d2 was sent");
+    let log = log.lock().unwrap();
+    assert!(log.iter().any(|r| r.method == "GET" && r.path.contains("/me/mailFolders/drafts/messages")), "looked up stray draft by marker");
+    assert!(log.iter().any(|r| r.method == "DELETE" && r.path.contains("/d1")), "deleted stray d1");
+    assert_eq!(log.iter().filter(|r| r.path.ends_with("/send")).count(), 1);
+    assert!(!log.iter().any(|r| r.method == "DELETE" && r.path.contains("/d2")), "sent message d2 left alone");
 }
 
 /// The warning says how many Outbox messages go with the account. Should

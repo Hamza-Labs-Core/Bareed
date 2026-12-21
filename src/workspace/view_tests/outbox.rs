@@ -89,6 +89,60 @@ fn closing_while_the_open_message_is_being_sent_warns_once() {
     v.w.close_form(&v.ui);
     v.command("Compose").unwrap();
     assert!(v.w.warn_exit_while_sending(1, &v.ui), "another message warns again");
+    // Closing right after SMTP accepted, while saving the Sent copy, also warns once.
+    v.w.close_form(&v.ui);
+    v.command("Compose").unwrap();
+    assert!(!v.w.warn_exit_while_saving_sent(0, &v.ui));
+    assert!(v.w.warn_exit_while_saving_sent(1, &v.ui));
+    assert!(v.ui.get_status().contains("saving a copy to Sent"), "{}", v.ui.get_status());
+    assert!(!v.w.warn_exit_while_saving_sent(1, &v.ui), "closing again goes ahead");
+    // And with no form open, saving a Sent copy asks before exiting.
+    v.w.close_form(&v.ui);
+    assert!(!v.w.confirm_exit_while_saving_sent(0, &v.ui));
+    assert!(v.w.confirm_exit_while_saving_sent(1, &v.ui));
+    assert_eq!(v.ui.get_form().as_str(), "Exit Bareed?");
+    assert!(v.ui.get_status().contains("saving a copy to Sent"), "{}", v.ui.get_status());
+    assert_eq!(v.w.submit("Exit", &v.ui).unwrap(), Some(json!({"op":"exit-app"})));
+}
+
+#[test]
+fn plain_imap_uncertain_retry_requires_explicit_confirmation() {
+    let _lang = english();
+    let mut v = parity_view();
+    let old = chrono::Utc::now().timestamp() - 2 * 86_400;
+    // Plain IMAP uncertain message (no serverSent): Retry opens a confirmation dialog.
+    let plain = v.store.store_item("a", "drafts", json!({
+        "to":"friend@x.test","subject":"Plain unsure","body":"b",
+        "outbox":true,"deliveryNote":"May have been sent. Check Sent before resending.","uncertainAt":old
+    }), false).unwrap();
+    let plain_id = val(&plain, "/id");
+    // Server-Sent uncertain message (Gmail/Outlook/Proton) after a day: Retry sends without confirmation.
+    let server = v.store.store_item("a", "drafts", json!({
+        "to":"friend@x.test","subject":"Server unsure","body":"b",
+        "outbox":true,"deliveryNote":"May have been sent. Check Sent before resending.","uncertainAt":old,"serverSent":true
+    }), false).unwrap();
+    let server_id = val(&server, "/id");
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    let at = v.w.sidebar().iter().position(|f| f.0 == "@outbox").unwrap();
+    v.w.pick_folder(at, &v.ui).unwrap();
+    v.run(Lane::List);
+    let pick = |v: &mut View, id: &str| {
+        let idx = v.rows().iter().position(|r| r == id).unwrap();
+        v.w.pick_row(idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+    };
+    pick(&mut v, &plain_id);
+    assert!(v.command("Retry").unwrap().is_none(), "opens confirmation instead of sending");
+    assert_eq!(v.ui.get_form().as_str(), "Send again");
+    assert!(v.ui.get_status().contains("may already have been sent"), "{}", v.ui.get_status());
+    let job = v.w.submit("Send again", &v.ui).unwrap().unwrap();
+    assert_eq!((job["op"].clone(), job["id"].clone(), job["confirmed"].clone()), (json!("outbox-retry"), json!(plain_id), json!(true)));
+    v.w.close_form(&v.ui);
+    pick(&mut v, &server_id);
+    let job = v.command("Retry").unwrap().unwrap();
+    assert_eq!((job["op"].clone(), job["id"].clone()), (json!("outbox-retry"), json!(server_id)));
+    assert!(job["confirmed"].is_null());
 }
 
 #[test]
@@ -156,6 +210,10 @@ fn outbox_strings_are_in_arabic() {
         "Message sent, but saving a Sent copy failed. {}",
         "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.",
         "Still not in Sent after a day: choose Retry to send it again.",
+        "Send again",
+        "This message may already have been sent. Send it again anyway?",
+        "Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.",
+        "Message sent; Bareed is still saving a copy to Sent. Exit now?",
     ] {
         let shown = crate::i18n::tr_str(key);
         assert_ne!(shown, key, "{key} has no Arabic translation");

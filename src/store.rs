@@ -421,6 +421,25 @@ fn received_micros(msg: &Value) -> i64 {
         .map(|d| d.timestamp_micros())
         .unwrap_or(0)
 }
+/// Whether this account's mail server keeps its own Sent copy for every
+/// message it sends: Outlook, Proton, and Gmail. Plain IMAP servers often
+/// rely on the mail client to save one, so an absent Sent copy doesn't prove
+/// the message wasn't delivered.
+pub(crate) fn server_keeps_sent(config: &Value) -> bool {
+    let provider = val(config, "/provider");
+    if matches!(provider.as_str(), "outlook" | "proton" | "proton-native") || config["google"] == true {
+        return true;
+    }
+    let host = val(config, "/smtpHost").to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "smtp.gmail.com"
+            | "smtp.googlemail.com"
+            | "smtp.office365.com"
+            | "smtp-mail.outlook.com"
+            | "outlook.office365.com"
+    )
+}
 /// Whether `msg`, stored in Sent as `local`, is what draft `d` may have
 /// sent (see `Store::settle_uncertain`).
 fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i64) -> bool {
@@ -434,8 +453,12 @@ fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i6
             return true;
         }
     }
-    // Outlook's direct sends get a Message-ID of Microsoft's own.
-    if !outlook || d["sentAs"].is_string() || received < (d["uncertainAt"].as_i64().unwrap_or(0) - 2 * 3600) * 1_000_000 {
+    // Outlook's direct sends get a Message-ID of Microsoft's own. Only match
+    // copies dated from when this send started (allowing 30 s of clock skew),
+    // never an earlier message with the same subject and recipients.
+    let started = d["sendStartedAt"].as_i64().or_else(|| d["uncertainAt"].as_i64()).unwrap_or(0);
+    const CLOCK_SKEW_SECS: i64 = 30;
+    if !outlook || d["sentAs"].is_string() || received < (started - CLOCK_SKEW_SECS) * 1_000_000 {
         return false;
     }
     let drafted: BTreeSet<String> = ["to", "cc"].iter().flat_map(|f| draft_addresses(&d[*f])).collect();
@@ -946,6 +969,16 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 }
 mod ribbon;
 
+/// Keeps `Store::saving_sent_count` raised while a server-accepted send is
+/// still saving its Sent copy.
+pub struct SavingSentGuard<'a>(&'a Store);
+
+impl Drop for SavingSentGuard<'_> {
+    fn drop(&mut self) {
+        self.0.saving_sent.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
@@ -1008,6 +1041,10 @@ pub struct Store {
     mail_history: Mutex<std::collections::HashMap<String, MailHistory>>,
     pub(crate) mail_retries: crate::timed::Retries,
     pub(crate) online: crate::timed::Online,
+    /// In-flight sends that the server already accepted while Bareed is still
+    /// saving a copy to Sent (IMAP APPEND). In-memory only: after a crash the
+    /// draft is already settled as sent and must never be resent.
+    saving_sent: std::sync::atomic::AtomicUsize,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
@@ -1655,6 +1692,7 @@ impl Store {
             mail_history: Default::default(),
             mail_retries: Default::default(),
             online: Default::default(),
+            saving_sent: std::sync::atomic::AtomicUsize::new(0),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
             event_locks: Default::default(),
@@ -1732,6 +1770,7 @@ impl Store {
                 folder_events,
                 mail_retries,
                 online,
+                saving_sent,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -1802,6 +1841,7 @@ impl Store {
                 folder_events,
                 mail_retries,
                 online,
+                saving_sent,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -13960,6 +14000,16 @@ impl Store {
                 left.push(made);
             }
             d["serverDrafts"] = json!(left);
+            let tag_made = val(event, "/serverDraftTag");
+            let tag_gone = val(event, "/serverDraftTagRemoved");
+            if !tag_made.is_empty() || !tag_gone.is_empty() {
+                let mut tags: Vec<String> = d["serverDraftTags"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).filter(|x| *x != tag_made && *x != tag_gone).map(str::to_owned).collect();
+                if !tag_made.is_empty() {
+                    tags.push(tag_made);
+                }
+                d["serverDraftTags"] = json!(tags);
+            }
             tx.put(k, self.pack(&d))?;
             self.commit(tx)
         })
@@ -14078,21 +14128,33 @@ impl Store {
             }
             waiting.push((id, d));
         }
-        let earliest = waiting.iter().filter_map(|(_, d)| d["uncertainAt"].as_i64()).min().unwrap_or(0);
-        // A message can't be dated much before Bareed lost track of it.
+        let earliest = waiting
+            .iter()
+            .filter_map(|(_, d)| d["sendStartedAt"].as_i64().or_else(|| d["uncertainAt"].as_i64()))
+            .min()
+            .unwrap_or(0);
+        // A message can't be dated much before Bareed started sending it.
         let since = (earliest - 2 * 3600) * 1_000_000;
         let mut settled = 0;
         for folder in sent {
-            for (n, row) in self.rows(key(&["list", account, &folder])).enumerate() {
-                if n >= 500 || waiting.is_empty() {
+            let mut unpinned = 0usize;
+            for row in self.rows(key(&["list", account, &folder])) {
+                if unpinned >= 500 || waiting.is_empty() {
                     break;
                 }
                 let Some(brief) = self.db.get(row?.1)? else { continue };
-                let mid = val(&self.unpack(&brief)?, "/id");
+                let brief = self.unpack(&brief)?;
+                let mid = val(&brief, "/id");
                 let Some(msg) = self.mail_record(account, &mid)? else { continue };
                 let received = received_micros(&msg);
-                if received != 0 && received < since {
-                    break;
+                // Pinned messages sort above every unpinned message regardless
+                // of date, so pass over them instead of stopping the scan.
+                let pinned = msg["pinned"] == true || brief["pinned"] == true;
+                if !pinned {
+                    unpinned += 1;
+                    if !msg["wokeAt"].is_i64() && received != 0 && received < since {
+                        break;
+                    }
                 }
                 let found = waiting.iter().position(|(_, d)| sent_copy_of(d, &mid, &msg, outlook, received));
                 if let Some(i) = found {
@@ -14159,6 +14221,16 @@ impl Store {
     /// How many messages are being sent right now.
     pub fn sending_count(&self, account: &str) -> usize {
         self.rows(key(&["record", account, "submitting"])).filter(|r| r.is_ok()).count()
+    }
+    /// Marks that a server-accepted send is still saving its Sent copy.
+    /// Dropped automatically when saving finishes or fails.
+    pub fn begin_saving_sent(&self) -> SavingSentGuard<'_> {
+        self.saving_sent.fetch_add(1, Ordering::AcqRel);
+        SavingSentGuard(self)
+    }
+    /// How many accepted sends are currently saving their Sent copy.
+    pub fn saving_sent_count(&self) -> usize {
+        self.saving_sent.load(Ordering::Acquire)
     }
     /// How many messages would stay behind if Bareed closed now: those in
     /// the Outbox and those being sent.
@@ -14296,7 +14368,19 @@ impl Store {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 draft.as_object_mut().unwrap().remove("deliveryNeverSent");
                 // Sync looks for it in Sent from now on (`settle_uncertain`).
-                draft["uncertainAt"] = json!(sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp()));
+                let now = sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp());
+                draft["uncertainAt"] = json!(now);
+                if !draft["sendStartedAt"].is_i64() {
+                    draft["sendStartedAt"] = json!(now);
+                }
+                let keeps = sent["serverSent"]
+                    .as_bool()
+                    .unwrap_or_else(|| self.config(account).is_ok_and(|c| server_keeps_sent(&c)));
+                if keeps {
+                    draft["serverSent"] = json!(true);
+                } else {
+                    draft.as_object_mut().unwrap().remove("serverSent");
+                }
                 tx.put(Self::record_key(account, "uncertain", id), b"1")?;
                 tx.put(k, self.pack(&draft))?;
             }

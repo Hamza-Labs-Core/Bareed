@@ -151,11 +151,20 @@ pub enum PhotoResponse {
     Oversized,
 }
 
+/// Hidden named MAPI property used to tag Bareed-created Outlook server drafts
+/// so a cut-off create whose response was lost can still be found and deleted.
+pub(crate) const BAREED_DRAFT_TAG_PROP: &str =
+    "String {4f2e8c1a-7b3d-4e92-9a15-6c8d3f2e1b04} Name BareedDraftTag";
+
 /// How far a send has come.
 pub enum Step<'a> {
+    /// About to create a server draft carrying this hidden marker.
+    Creating(&'a str),
     /// A draft was made on the server; it must go again if the send fails.
-    Created(&'a str),
+    /// The optional tag is the hidden marker from `Creating`, now superseded by `id`.
+    Created(&'a str, Option<&'a str>),
     Removed(&'a str),
+    TagRemoved(&'a str),
     /// The message leaves next. From here it may be delivered.
     Handover(&'a str),
 }
@@ -1197,17 +1206,27 @@ impl Graph {
     }
     /// `step` hears how far the send has come; if it fails, nothing is sent.
     pub fn send_with(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
-        self.remove_leftovers(draft, step)?;
+        let mut cleared = std::collections::HashSet::new();
+        self.remove_leftovers(draft, &mut cleared, step)?;
         self.send_once(draft, step)?;
         // Those that wouldn't go before the send get one more try.
-        let _ = self.remove_leftovers(draft, &mut |_| Ok(()));
+        let _ = self.remove_leftovers(draft, &mut cleared, &mut |_| Ok(()));
         Ok(())
     }
     /// Removes the drafts earlier attempts left on the server because the
-    /// connection dropped before they could. One that has been sent since,
-    /// or is gone, is left alone.
-    fn remove_leftovers(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+    /// connection dropped before they could, including drafts created before a
+    /// cut-off whose response was lost (found via their hidden marker). One
+    /// that has been sent since, or is gone, is left alone.
+    fn remove_leftovers(
+        &self,
+        draft: &Value,
+        cleared: &mut std::collections::HashSet<String>,
+        step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
         for id in draft["serverDrafts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !cleared.insert(format!("id:{id}")) {
+                continue;
+            }
             let path = format!("/me/messages/{}", quote(id));
             let gone = match self.req("GET", &path, &[("$select", "isDraft")], None) {
                 Ok(m) if m["isDraft"] == true => match self.req("DELETE", &path, &[], None) {
@@ -1216,11 +1235,70 @@ impl Graph {
                 },
                 Ok(_) => true,
                 // Offline: the send would fail the same way.
-                Err(e) if super::unreachable(e.as_ref()) => return Err(e),
+                Err(e) if super::unreachable(e.as_ref()) => {
+                    cleared.remove(&format!("id:{id}"));
+                    return Err(e);
+                }
                 Err(e) => missing_item(e.as_ref()),
             };
             if gone {
                 step(Step::Removed(id))?;
+            } else {
+                cleared.remove(&format!("id:{id}"));
+            }
+        }
+        for tag in draft["serverDraftTags"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !cleared.insert(format!("tag:{tag}")) {
+                continue;
+            }
+            if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                step(Step::TagRemoved(tag))?;
+                continue;
+            }
+            let filter = format!(
+                "singleValueExtendedProperties/Any(ep: ep/id eq '{BAREED_DRAFT_TAG_PROP}' and ep/value eq '{tag}')"
+            );
+            let listed = match self.req(
+                "GET",
+                "/me/mailFolders/drafts/messages",
+                &[("$select", "id,isDraft"), ("$filter", &filter)],
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) if super::unreachable(e.as_ref()) => {
+                    cleared.remove(&format!("tag:{tag}"));
+                    return Err(e);
+                }
+                Err(e) if missing_item(e.as_ref()) => json!({"value":[]}),
+                Err(_) => {
+                    cleared.remove(&format!("tag:{tag}"));
+                    continue;
+                }
+            };
+            let mut all_gone = true;
+            for m in listed["value"].as_array().into_iter().flatten() {
+                if m["isDraft"] != true {
+                    continue;
+                }
+                let id = val(m, "/id");
+                if id.is_empty() {
+                    continue;
+                }
+                let path = format!("/me/messages/{}", quote(&id));
+                match self.req("DELETE", &path, &[], None) {
+                    Ok(_) => {}
+                    Err(e) if super::unreachable(e.as_ref()) => {
+                        cleared.remove(&format!("tag:{tag}"));
+                        return Err(e);
+                    }
+                    Err(e) if missing_item(e.as_ref()) => {}
+                    Err(_) => all_gone = false,
+                }
+            }
+            if all_gone {
+                step(Step::TagRemoved(tag))?;
+            } else {
+                cleared.remove(&format!("tag:{tag}"));
             }
         }
         Ok(())
@@ -1388,7 +1466,19 @@ impl Graph {
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
     fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<String> {
-        let msg = Self::message(draft)?;
+        let mut msg = Self::message(draft)?;
+        let tag = if draft["sendAt"].is_number() {
+            None
+        } else {
+            let tag = uuid::Uuid::new_v4().to_string();
+            let entry = json!({"id": BAREED_DRAFT_TAG_PROP, "value": tag});
+            match msg["singleValueExtendedProperties"].as_array_mut() {
+                Some(list) => list.push(entry),
+                None => msg["singleValueExtendedProperties"] = json!([entry]),
+            }
+            step(Step::Creating(&tag))?;
+            Some(tag)
+        };
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
         let reply = Self::reply_method(draft)?;
@@ -1412,7 +1502,7 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
-            step(Step::Created(&id))?;
+            step(Step::Created(&id, tag.as_deref()))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }
@@ -1435,7 +1525,7 @@ impl Graph {
         const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
         let mut discard = |e: Box<dyn std::error::Error>| -> Result<String> {
             if self.req("DELETE", &path, &[], None).is_err() {
-                let _ = step(Step::Created(&id));
+                let _ = step(Step::Created(&id, None));
             }
             Err(e)
         };
