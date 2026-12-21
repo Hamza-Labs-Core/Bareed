@@ -1888,10 +1888,10 @@ pub fn is_meeting_request(m: &Value) -> bool {
 /// the same shape IMAP mail has.
 #[cfg(test)]
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
-    sync_pages(io, &mut g.clone(), folders, cursors, |_| Err("Expired test token".into()))
+    sync_pages(io, &mut g.clone(), folders, cursors, &Value::Null, |_| Err("Expired test token".into()))
 }
 
-pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value,
+pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value, skip: &Value,
     mut refresh: impl FnMut(&mut Io) -> Result<Graph>) -> Result<()> {
     let mut mail = g.html();
     let mut ordered: Vec<_> = folders.iter().filter(|f| f["virtual"] != true).collect();
@@ -1960,6 +1960,19 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                     .and_then(|o| o.remove("singleValueExtendedProperties"))
                 {
                     raw_msg_headers["singleValueExtendedProperties"] = p;
+                }
+                // As for IMAP: a message that stopped the process is kept
+                // without its body, then also without its headers.
+                io.emit(&json!({"reading":m["id"]}))?;
+                let attempt = m["id"].as_str().and_then(|id| skip[id].as_u64()).unwrap_or(0);
+                #[cfg(test)]
+                mime::trip(m.to_string().as_bytes(), attempt);
+                if attempt > 0 {
+                    m["body"] = json!({"contentType":"text","content":""});
+                    mime::left_out(&mut m, &[mime::skipped_note()]);
+                }
+                if attempt > 1 {
+                    raw_msg_headers = json!({});
                 }
                 html_body(&mut m);
                 extract_policy_headers(&raw_msg_headers, &mut m);
@@ -2076,8 +2089,8 @@ fn html_body(m: &mut Value) {
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
         let (html, pictures) = mime::stored_html(content);
+        m["body"] = json!({"contentType":"text","content":mime::shown_text(&html, &pictures)});
         m["pictureHtml"] = json!(pictures);
-        m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);
     } else {
         m["pictureHtml"] = json!("");
@@ -2098,19 +2111,7 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
             let id = prop["id"].as_str().unwrap_or("").trim();
             if id.eq_ignore_ascii_case("String 0x007D") || id.eq_ignore_ascii_case("String 0x7D") {
                 if let Some(raw_headers) = prop["value"].as_str().filter(|s| !s.trim().is_empty()) {
-                    let mut raw = raw_headers.as_bytes().to_vec();
-                    raw.extend_from_slice(b"\r\n\r\n");
-                    if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
-                        for h in parsed.headers() {
-                            if let Some(val) = parsed
-                                .raw_message()
-                                .get(h.offset_start as usize..h.offset_end as usize)
-                                .and_then(|b| std::str::from_utf8(b).ok())
-                            {
-                                pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                            }
-                        }
-                    }
+                    pairs.extend(mime::header_lines(raw_headers.as_bytes()));
                 }
             } else if id.eq_ignore_ascii_case("Integer 0x4076") {
                 let parsed = prop["value"]
