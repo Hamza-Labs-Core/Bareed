@@ -3584,7 +3584,7 @@ impl Store {
         })
     }
     fn changed(&self, kind: &str) {
-        if kind == "calendar" {
+        if kind == "calendar" || kind == "people" {
             self.calendar_changed();
         }
     }
@@ -7175,19 +7175,66 @@ impl Store {
     /// True when a calendar event is an unanswered invitation from someone the
     /// user does not know, which must stay out of calendar views, Today views,
     /// counts, and reminders until the user accepts it (SEC-21).
-    pub fn is_held_unknown_invite(&self, account: &str, event: &Value) -> bool {
+    ///
+    /// Never holds events the user owns/created, events in shared, delegate,
+    /// secondary, or read-only/subscription calendars, events with no
+    /// organizer, non-RSVP events, or events without an unanswered status.
+    pub fn is_held_unknown_invite(
+        &self,
+        account: &str,
+        event: &Value,
+        calendars: &[Value],
+    ) -> bool {
         if account.is_empty() || account == crate::calendar::LOCAL {
             return false;
         }
-        if event["isOrganizer"] != false || event["isCancelled"] == true {
+        // Only hold invitations the signed-in user can actually answer.
+        if !crate::calendar::is_invite(event) {
             return false;
         }
+        // Require an explicit unanswered response from the server.
         let resp = val(event, "/responseStatus/response").to_ascii_lowercase();
-        if matches!(
-            resp.as_str(),
-            "accepted" | "tentativelyaccepted" | "declined" | "organizer"
-        ) {
+        if !matches!(resp.as_str(), "notresponded" | "none") {
             return false;
+        }
+        // Never hold events from shared, delegate, secondary, or subscription/read-only calendars.
+        if event["isShared"] == true || event["calendarReadOnly"] == true {
+            return false;
+        }
+        let cal_id = val(event, "/calendarId");
+        if !cal_id.is_empty() {
+            if let Some(cal) = calendars.iter().find(|c| val(c, "/id") == cal_id) {
+                if cal["canEdit"] == false
+                    || cal["isDefaultCalendar"] == false
+                    || cal["isShared"] == true
+                    || cal["isSharedWithMe"] == true
+                {
+                    return false;
+                }
+                let owner = val(cal, "/owner/address");
+                if !owner.trim().is_empty() && !self.is_own_address(account, &owner).unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+        }
+        // When attendees are listed, confirm the user has not already answered
+        // and (unless the server explicitly marked `notResponded`) is an attendee.
+        if let Some(attendees) = event["attendees"].as_array().filter(|a| !a.is_empty()) {
+            let own = attendees.iter().find(|a| {
+                let addr = val(a, "/emailAddress/address");
+                !addr.trim().is_empty() && self.is_own_address(account, &addr).unwrap_or(false)
+            });
+            match own {
+                Some(entry) => {
+                    let st = val(entry, "/status/response").to_ascii_lowercase();
+                    if !matches!(st.as_str(), "" | "none" | "notresponded") {
+                        return false;
+                    }
+                }
+                None if resp != "notresponded" => return false,
+                None => {}
+            }
         }
         let organizer = val(event, "/organizer/emailAddress/address");
         if organizer.trim().is_empty() {
@@ -7198,6 +7245,7 @@ impl Store {
     pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden=self.hidden_calendars(account)?;
+        let calendars=self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
         for row in self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()) {
@@ -7205,7 +7253,7 @@ impl Store {
             if hidden.contains(&val(&v,"/calendarId")) {
                 continue;
             }
-            if self.is_held_unknown_invite(account, &v) {
+            if self.is_held_unknown_invite(account, &v, &calendars) {
                 held_invites.push(crate::calendar::HeldInvite::from_event(&v));
                 continue;
             }
@@ -7213,7 +7261,7 @@ impl Store {
         }
         held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
         let mut month=crate::calendar::month(date,query,visible.into_iter())?;
-        month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
         month.held_invites = held_invites;
         Ok(month)
     }
@@ -7229,6 +7277,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::calendar::CalendarRange> {
         let hidden = self.hidden_calendars(account)?;
+        let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
         for row in self
@@ -7239,7 +7288,7 @@ impl Store {
             if hidden.contains(&val(&v, "/calendarId")) {
                 continue;
             }
-            if self.is_held_unknown_invite(account, &v) {
+            if self.is_held_unknown_invite(account, &v, &calendars) {
                 held_invites.push(crate::calendar::HeldInvite::from_event(&v));
                 continue;
             }
@@ -7247,8 +7296,7 @@ impl Store {
         }
         held_invites.sort_by(|a, b| a.when.cmp(&b.when).then(a.id.cmp(&b.id)));
         let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
-        range.calendars = self
-            .calendars(account)?
+        range.calendars = calendars
             .iter()
             .map(|c| crate::calendar::Source::from(c, &hidden))
             .collect();
@@ -17829,6 +17877,17 @@ mod folder_checks {
             .pictures_allowed(acct, "allowed@service.test", true)
             .unwrap();
 
+        store
+            .set_calendars(
+                acct,
+                &json!([
+                    {"id": "primary", "name": "Calendar", "isDefaultCalendar": true, "canEdit": true},
+                    {"id": "shared-team", "name": "Team Shared", "isDefaultCalendar": false, "canEdit": true},
+                    {"id": "holidays-sub", "name": "Public Holidays", "isDefaultCalendar": false, "canEdit": false}
+                ]),
+            )
+            .unwrap();
+
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let make_ev = |id: &str, subject: &str, org: &str, is_org: bool, resp: &str| {
             json!({
@@ -17864,6 +17923,45 @@ mod folder_checks {
                 make_ev("ev-own", "My Planning", "me@contoso.test", true, "organizer"),
             )
             .unwrap();
+        // 2b. User-created event with no isOrganizer / organizer fields -> always shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                json!({
+                    "id": "ev-no-org",
+                    "subject": "Dentist",
+                    "calendarId": "primary",
+                    "isCancelled": false,
+                    "start": {"dateTime": "2026-12-21T12:00:00Z", "timeZone": "UTC"},
+                    "end": {"dateTime": "2026-12-21T13:00:00Z", "timeZone": "UTC"}
+                }),
+            )
+            .unwrap();
+        // 2c. Shared/delegate calendar event with unknown organizer -> NEVER held!
+        let mut shared_ev = make_ev("ev-shared-cal", "Shared Room", "external@delegate.test", false, "notResponded");
+        shared_ev["calendarId"] = json!("shared-team");
+        store.save_item(acct, "calendar", shared_ev).unwrap();
+        // 2d. Calendar subscription / read-only calendar event -> NEVER held!
+        let mut sub_ev = make_ev("ev-subscription", "Solstice", "feed@holidays.test", false, "notResponded");
+        sub_ev["calendarId"] = json!("holidays-sub");
+        store.save_item(acct, "calendar", sub_ev).unwrap();
+        // 2e. Broadcast event with responseRequested=false -> NEVER held!
+        let mut no_rsvp = make_ev("ev-no-rsvp", "FYI Announcement", "announce@outside.test", false, "notResponded");
+        no_rsvp["responseRequested"] = json!(false);
+        store.save_item(acct, "calendar", no_rsvp).unwrap();
+        // 2f. Event with empty responseStatus -> NEVER held!
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-empty-resp", "Static Entry", "other@outside.test", false, ""),
+            )
+            .unwrap();
+        // 2g. Event where user is NOT an attendee and status is `none` -> NEVER held!
+        let mut not_attendee = make_ev("ev-other-attendees", "Colleague Call", "host@outside.test", false, "none");
+        not_attendee["attendees"] = json!([{"emailAddress": {"name": "Alice", "address": "alice@elsewhere.test"}, "status": {"response": "none"}}]);
+        store.save_item(acct, "calendar", not_attendee).unwrap();
         // 3. Already accepted invite from stranger -> shows.
         store
             .save_item(
@@ -17913,7 +18011,20 @@ mod folder_checks {
             .map(|d| d.events.iter().map(|e| e.id.as_str()).collect())
             .unwrap_or_default();
         assert!(!visible_ids.contains(&"ev-stranger"), "unknown invite must NOT appear in calendar/Today");
-        for expected in ["ev-own", "ev-accepted", "ev-contact", "ev-corr", "ev-allowed", "ev-org"] {
+        for expected in [
+            "ev-own",
+            "ev-no-org",
+            "ev-shared-cal",
+            "ev-subscription",
+            "ev-no-rsvp",
+            "ev-empty-resp",
+            "ev-other-attendees",
+            "ev-accepted",
+            "ev-contact",
+            "ev-corr",
+            "ev-allowed",
+            "ev-org",
+        ] {
             assert!(visible_ids.contains(&expected), "expected {expected} to be visible");
         }
         assert_eq!(range.held_invites.len(), 1);

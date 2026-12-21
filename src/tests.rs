@@ -1755,6 +1755,20 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
         ids.sort();
         (ids, m.calendars.iter().map(|c| (c.name.clone(), c.shown, c.can_edit)).collect::<Vec<_>>())
     };
+    // SEC-21: `w1` is an unanswered invitation from `ann@x.test` in the default calendar.
+    // While Ann is unknown (contacts not synced yet), `w1` is held out of the month grid
+    // and listed in `held_invites`; once Ann is a known contact, `w1` appears normally.
+    assert_eq!(shown(&s).0, ["f1", "h1"]);
+    let held = s.month(&id, december, "", &|| false).unwrap().held_invites;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, "w1");
+    s.store_item(
+        &id,
+        "people",
+        json!({"displayName": "Ann Lee", "emailAddresses": [{"address": "ann@x.test"}]}),
+        false,
+    )
+    .unwrap();
     assert_eq!(shown(&s).0, ["f1", "h1", "w1"]);
     jobs::execute(&s, &id, json!({"op":"calendar-visibility","body":{"id":"fam","shown":false}})).unwrap();
     let (ids, calendars) = shown(&s);

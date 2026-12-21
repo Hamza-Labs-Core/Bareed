@@ -1055,6 +1055,9 @@ fn workers(
                         if people_change && !v["error"].is_string() {
                             w.purge_account_avatars(&account);
                             w.request_visible_avatars();
+                            if w.current().id == account && w.section == "Calendar" {
+                                let _ = w.refresh(&ui);
+                            }
                         }
                         if op == "remove-account" && !v["error"].is_string() {
                             w.purge_account_avatars(&account);
