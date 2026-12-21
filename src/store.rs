@@ -1242,7 +1242,7 @@ pub(crate) struct AccountMeta {
     /// Only server-assigned special-use or provider well-known Sent/Drafts/Outbox folder IDs.
     own_mail_folders: BTreeSet<String>,
     /// Account's own normalized primary address, `@`-username, and configured/provider aliases.
-    own_addresses: BTreeSet<String>,
+    own_addresses: Vec<String>,
     all_mail: BTreeSet<String>,
     junk_folders: BTreeSet<String>,
 }
@@ -1261,19 +1261,63 @@ impl AccountMeta {
     /// `raw_from` is a clean, photo-eligible address belonging to this account (primary or alias).
     fn is_own_mail(&self, folder: &str, raw_from: &str) -> bool {
         self.own_mail_folders.contains(folder)
-            && crate::avatar::address_photo_eligible(raw_from)
-            && self.own_addresses.contains(&crate::avatar::normalize_email(raw_from))
+            && crate::pictures::is_own_sender(raw_from, &self.own_addresses)
     }
     fn is_junk_folder(&self, folder: &str) -> bool {
         self.junk_folders.contains(folder)
             || crate::pictures::is_junk_folder(folder, "", self.receiving_provider)
     }
 }
+/// Per-message caching helper for IDN look-alike domain lookups so IDN-heavy
+/// messages scan contact records at most once.
+pub(crate) struct KnownDomainMatcher<'a> {
+    store: &'a Store,
+    account: &'a str,
+    results: std::cell::RefCell<std::collections::HashMap<(String, String), bool>>,
+    contact_domains: std::cell::RefCell<Option<std::collections::HashMap<String, Vec<String>>>>,
+}
+
+impl<'a> KnownDomainMatcher<'a> {
+    pub(crate) fn matches(&self, skel: &str, ascii_domain: &str) -> bool {
+        if skel.is_empty() {
+            return false;
+        }
+        let cache_key = (skel.to_owned(), ascii_domain.to_owned());
+        if let Some(&cached) = self.results.borrow().get(&cache_key) {
+            return cached;
+        }
+        let k = key(&[
+            "correspondent_dom",
+            self.account,
+            &self.store.correspondent_domain_tag(skel),
+        ]);
+        if let Ok(Some(raw)) = self.store.db.get(&k) {
+            if let Ok(v) = self.store.unpack(&raw) {
+                if let Some(known) = v.as_str() {
+                    if known != ascii_domain {
+                        self.results.borrow_mut().insert(cache_key, true);
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut contact_domains = self.contact_domains.borrow_mut();
+        let map = contact_domains
+            .get_or_insert_with(|| self.store.load_contact_domain_skeletons(self.account));
+        let matched = map
+            .get(skel)
+            .is_some_and(|domains| domains.iter().any(|d| d != ascii_domain));
+        self.results.borrow_mut().insert(cache_key, matched);
+        matched
+    }
+}
+
 #[derive(Default)]
 struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
     correspondents: BTreeSet<Vec<u8>>,
+    correspondent_domains: std::collections::BTreeMap<Vec<u8>, String>,
     queued: Vec<(String, String, Value)>,
     dirty_deletes: BTreeSet<(String, String)>,
 }
@@ -3783,6 +3827,7 @@ impl Store {
         trusted_auth_host: Option<&str>,
         own_domain: &str,
         own_tenant: Option<&crate::pictures::OwnTenant>,
+        own_addresses: &[String],
     ) -> (bool, bool, crate::avatar::AuthorshipVerdict) {
         let Some(map) = msg.as_object() else {
             return (folder_is_junk, folder_is_own || folder_is_junk, crate::avatar::AuthorshipVerdict::Unknown);
@@ -3792,6 +3837,8 @@ impl Store {
         let mut pi = crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
         pi.own_domain = own_domain.to_owned();
         pi.own_tenant = own_tenant.cloned();
+        pi.own_addresses = own_addresses.to_vec();
+        pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
         if let Some(h) = trusted_auth_host {
             pi.trusted_auth_host = h.to_owned();
         }
@@ -4104,6 +4151,10 @@ impl Store {
     /// Domain-separated HMAC tag for `correspondent` keys.
     fn correspondent_tag(&self, addr: &str) -> String {
         self.keyed_tag(b"correspondent", addr)
+    }
+    /// Domain-separated HMAC tag for `correspondent_dom` domain-skeleton index keys.
+    fn correspondent_domain_tag(&self, skel: &str) -> String {
+        self.keyed_tag(b"correspondent_dom", skel)
     }
     /// Domain-separated HMAC tag for `contact` address index keys.
     fn contact_tag(&self, addr: &str) -> String {
@@ -5780,6 +5831,7 @@ impl Store {
                     meta.trusted_auth_host.as_deref(),
                     &meta.own_domain,
                     meta.own_tenant.as_ref(),
+                    &meta.own_addresses,
                 );
                 if suspicious {
                     brief["suspicious"] = json!(true);
@@ -5834,6 +5886,7 @@ impl Store {
                 meta.trusted_auth_host.as_deref(),
                 &meta.own_domain,
                 meta.own_tenant.as_ref(),
+                &meta.own_addresses,
             );
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
@@ -6060,33 +6113,7 @@ impl Store {
                 .map(|f| val(f, "/id"))
                 .filter(|id| !id.is_empty())
                 .collect();
-            let mut own_addresses: BTreeSet<String> = BTreeSet::new();
-            let mut push_own = |raw: &str| {
-                if crate::avatar::address_photo_eligible(raw) {
-                    let norm = crate::avatar::normalize_email(raw);
-                    if !norm.is_empty() {
-                        own_addresses.insert(norm);
-                    }
-                }
-            };
-            push_own(&val(&cfg, "/email"));
-            let username = val(&cfg, "/username");
-            if username.contains('@') {
-                push_own(&username);
-            }
-            for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
-                for item in cfg[field].as_array().into_iter().flatten() {
-                    if let Some(s) = item.as_str() {
-                        push_own(s);
-                    } else if item.is_object() {
-                        for k in ["address", "email", "Email"] {
-                            if let Some(s) = item.get(k).and_then(Value::as_str) {
-                                push_own(s);
-                            }
-                        }
-                    }
-                }
-            }
+            let own_addresses = crate::pictures::own_addresses_from_config(&cfg);
             let junk_folders = cfg["folders"]
                 .as_array()
                 .into_iter()
@@ -6144,6 +6171,12 @@ impl Store {
             }
         }
         ctx.correspondents.clear();
+        for (k, domain) in &ctx.correspondent_domains {
+            if tx.get(k)?.is_none() {
+                tx.put(k, self.pack(&json!(domain)))?;
+            }
+        }
+        ctx.correspondent_domains.clear();
         if !ctx.tab_deltas.is_empty() {
             let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> =
                 Default::default();
@@ -6279,6 +6312,10 @@ impl Store {
                 "bimiSelector",
                 "bimiSelectorDkimDomains",
                 "bimiSelectorDkimSignatures",
+                "multipleFrom",
+                "toRecipients",
+                "ccRecipients",
+                "listId",
                 "labels",
                 "gmailLabels",
                 "from",
@@ -6332,6 +6369,7 @@ impl Store {
             meta.trusted_auth_host.as_deref(),
             &meta.own_domain,
             meta.own_tenant.as_ref(),
+            &meta.own_addresses,
         );
         if suspicious {
             brief["suspicious"] = json!(true);
@@ -6370,6 +6408,14 @@ impl Store {
                     if !addr.is_empty() {
                         ctx.correspondents
                             .insert(key(&["correspondent", account, &self.correspondent_tag(&addr)]));
+                        if let Some((_, dom)) = addr.rsplit_once('@') {
+                            if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                                ctx.correspondent_domains.insert(
+                                    key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                                    ascii_reg,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -8014,46 +8060,15 @@ impl Store {
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
-        let norm = |s: &str| {
-            crate::junk::normalize_address(s).unwrap_or_else(|| crate::avatar::normalize_email(s))
-        };
-        let addr = norm(address);
-        if account.is_empty() || addr.is_empty() {
+        if account.is_empty() || address.trim().is_empty() {
             return Ok(false);
         }
         let Some(raw) = self.db.get(key(&["account", account]))? else {
             return Ok(false);
         };
         let cfg = self.unpack(&raw)?;
-        if norm(&val(&cfg, "/email")) == addr {
-            return Ok(true);
-        }
-        let username = val(&cfg, "/username");
-        if username.contains('@') && norm(&username) == addr {
-            return Ok(true);
-        }
-        for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
-            if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if norm(s) == addr {
-                            return Ok(true);
-                        }
-                    } else if item.is_object() {
-                        for key_name in ["address", "email", "Email"] {
-                            if item
-                                .get(key_name)
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| norm(s) == addr)
-                            {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(false)
+        let own = crate::pictures::own_addresses_from_config(&cfg);
+        Ok(crate::pictures::is_own_sender(address, &own))
     }
     /// Returns the verified role provenance (`Server`, `Provider`, or `NameInferred`) for
     /// `folder` in `account`'s stored folder list.
@@ -8708,7 +8723,19 @@ impl Store {
             .collect();
         keys.sort();
         keys.dedup();
-        if keys.is_empty() {
+        let mut dom_entries: std::collections::BTreeMap<Vec<u8>, String> = Default::default();
+        for a in addresses {
+            let norm = a.trim().to_lowercase();
+            if let Some((_, dom)) = norm.rsplit_once('@') {
+                if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                    dom_entries.insert(
+                        key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                        ascii_reg,
+                    );
+                }
+            }
+        }
+        if keys.is_empty() && dom_entries.is_empty() {
             return Ok(());
         }
         self.retrying(|| {
@@ -8720,11 +8747,112 @@ impl Store {
                     added = true;
                 }
             }
+            for (k, domain) in &dom_entries {
+                if tx.get(k)?.is_none() {
+                    tx.put(k, self.pack(&json!(domain)))?;
+                    added = true;
+                }
+            }
             if added {
                 tx.commit()?;
             }
             Ok(())
         })
+    }
+    /// Returns a per-message caching matcher for `known_domain_matches_skeleton`
+    /// so IDN-heavy messages scan the account's contacts at most once.
+    pub(crate) fn known_domain_matcher<'a>(&'a self, account: &'a str) -> KnownDomainMatcher<'a> {
+        KnownDomainMatcher {
+            store: self,
+            account,
+            results: std::cell::RefCell::new(std::collections::HashMap::new()),
+            contact_domains: std::cell::RefCell::new(None),
+        }
+    }
+    fn load_contact_domain_skeletons(&self, account: &str) -> std::collections::HashMap<String, Vec<String>> {
+        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
+            &[crate::calendar::LOCAL]
+        } else {
+            &[account, crate::calendar::LOCAL]
+        };
+        let mut scanned = 0usize;
+        for scope in scopes {
+            for row in self.rows(key(&["record", scope, "people"])) {
+                if scanned >= 2000 {
+                    break;
+                }
+                scanned += 1;
+                let Ok((_, bytes)) = row else { continue };
+                let Ok(v) = self.unpack(&bytes) else { continue };
+                for email in Self::contact_emails(&v) {
+                    if let Some((_, dom)) = email.rsplit_once('@') {
+                        if let Some((c_skel, c_ascii)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                            let entry = map.entry(c_skel).or_default();
+                            if !entry.contains(&c_ascii) {
+                                entry.push(c_ascii);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+    /// True if `skel` (a look-alike host's registrable-domain skeleton) matches
+    /// a different domain that the user already corresponds with or has in
+    /// contacts (SEC-05).
+    #[allow(dead_code)]
+    pub fn known_domain_matches_skeleton(&self, account: &str, skel: &str, ascii_domain: &str) -> bool {
+        self.known_domain_matcher(account).matches(skel, ascii_domain)
+    }
+    /// Returns the matching contact display name when `display_name` uses
+    /// look-alike characters to mimic a contact and `sender_address` is unknown
+    /// (SEC-05). Short-circuits with zero DB reads for normal names.
+    pub fn contact_name_lookalike(
+        &self,
+        account: &str,
+        display_name: &str,
+        sender_address: &str,
+    ) -> Option<String> {
+        if !crate::lookalike::has_lookalike_chars(display_name) {
+            return None;
+        }
+        let known = self.is_contact(account, sender_address).unwrap_or(false)
+            || self.is_correspondent(account, sender_address).unwrap_or(false);
+        if known {
+            return None;
+        }
+        let target = crate::lookalike::name_skeleton(display_name);
+        if target.is_empty() {
+            return None;
+        }
+        let sender_norm = crate::lookalike::normalized_display_name(display_name);
+        let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
+            &[crate::calendar::LOCAL]
+        } else {
+            &[account, crate::calendar::LOCAL]
+        };
+        let mut scanned = 0usize;
+        for scope in scopes {
+            for row in self.rows(key(&["record", scope, "people"])) {
+                if scanned >= 2000 {
+                    break;
+                }
+                scanned += 1;
+                let Ok((_, bytes)) = row else { continue };
+                let Ok(v) = self.unpack(&bytes) else { continue };
+                let name = val(&v, "/displayName");
+                let trimmed = name.trim();
+                if !trimmed.is_empty()
+                    && crate::lookalike::name_skeleton(trimmed) == target
+                    && crate::lookalike::normalized_display_name(trimmed) != sender_norm
+                {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
     }
     pub fn items(
         &self,
@@ -11296,35 +11424,10 @@ impl Store {
             .collect()
     }
     /// All normalized email addresses belonging to `account` (primary address,
-    /// user-configured aliases, and provider-synced aliases).
+    /// `@`-containing username, user-configured aliases, and provider-synced aliases).
     pub fn own_addresses(&self, account: &str) -> Result<Vec<String>> {
         let cfg = self.config(account)?;
-        let mut out = Vec::new();
-        let mut push = |raw: &str| {
-            if let Some(norm) = crate::junk::normalize_address(raw) {
-                if !out.contains(&norm) {
-                    out.push(norm);
-                }
-            }
-        };
-        push(&val(&cfg, "/email"));
-        for field in ["aliases", "providerAliases", "addresses", "Addresses"] {
-            for item in cfg[field].as_array().into_iter().flatten() {
-                let raw = if let Some(s) = item.as_str() {
-                    Some(s)
-                } else if item.is_object() {
-                    ["address", "email", "Email"]
-                        .into_iter()
-                        .find_map(|k| item.get(k).and_then(Value::as_str))
-                } else {
-                    None
-                };
-                if let Some(s) = raw {
-                    push(s);
-                }
-            }
-        }
-        Ok(out)
+        Ok(crate::pictures::own_addresses_from_config(&cfg))
     }
     pub fn rule_has_replied(&self, account: &str, rule_id: &str, conv_key: &str) -> Result<bool> {
         let tag = self.keyed_tag(b"rule-replied", conv_key);
@@ -17856,5 +17959,112 @@ mod folder_checks {
             "late save_favorite_folders must fail after account removal"
         );
         assert_eq!(store.all_keys_for_account(&acct), 0);
+    }
+
+    #[test]
+    fn contact_name_lookalike_allows_identical_cyrillic_and_greek_and_flags_mixed_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+        store
+            .store_item(
+                &acct,
+                "people",
+                json!({
+                    "id": "c-ru",
+                    "displayName": "Анна",
+                    "emailAddresses": [{"address": "anna@old.example"}]
+                }),
+                false,
+            )
+            .unwrap();
+        store
+            .store_item(
+                &acct,
+                "people",
+                json!({
+                    "id": "c-gr",
+                    "displayName": "Αλέξης",
+                    "emailAddresses": [{"address": "alexis@old.example"}]
+                }),
+                false,
+            )
+            .unwrap();
+        store
+            .store_item(
+                &acct,
+                "people",
+                json!({
+                    "id": "c-en",
+                    "displayName": "Anna",
+                    "emailAddresses": [{"address": "anna.en@old.example"}]
+                }),
+                false,
+            )
+            .unwrap();
+
+        // Identical Cyrillic or Greek contact writing from a new address is NOT a look-alike.
+        assert_eq!(
+            store.contact_name_lookalike(&acct, "Анна", "anna@new.example"),
+            None
+        );
+        assert_eq!(
+            store.contact_name_lookalike(&acct, "анна", "anna@new.example"),
+            None
+        );
+        assert_eq!(
+            store.contact_name_lookalike(&acct, "Αλέξης", "alexis@new.example"),
+            None
+        );
+
+        // Mixed-script spoofs ARE still flagged.
+        assert_eq!(
+            store.contact_name_lookalike(&acct, "A\u{043D}\u{043D}\u{0430}", "spoof@evil.example"),
+            Some("Анна".into())
+        );
+        assert_eq!(
+            store.contact_name_lookalike(&acct, "\u{0410}nna", "spoof@evil.example"),
+            Some("Anna".into())
+        );
+    }
+
+    #[test]
+    fn known_domain_matcher_caches_idn_contact_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+        store
+            .store_item(
+                &acct,
+                "people",
+                json!({
+                    "id": "c-aco",
+                    "displayName": "Aco Support",
+                    "emailAddresses": [{"address": "help@aco.com"}]
+                }),
+                false,
+            )
+            .unwrap();
+        let matcher = store.known_domain_matcher(&acct);
+        let (spoof_skel, spoof_ascii) =
+            crate::lookalike::domain_skeleton_and_ascii("\u{0430}\u{0441}\u{043E}.com").unwrap();
+        assert!(matcher.matches(&spoof_skel, &spoof_ascii));
+        // Second call hits the per-message cache and agrees.
+        assert!(matcher.matches(&spoof_skel, &spoof_ascii));
+        // Exact same ASCII domain does not self-match.
+        assert!(!matcher.matches("aco.com", "aco.com"));
+        assert!(matcher.contact_domains.borrow().is_some());
     }
 }

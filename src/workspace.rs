@@ -1204,6 +1204,8 @@ impl Workspace {
             );
             pi.own_domain = self.current().own_domain.clone();
             pi.own_tenant = self.current().own_tenant.clone();
+            pi.own_addresses = self.current_own_addresses();
+            pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
             pi.trusted_auth_host = self.current().trusted_auth_host.clone();
             return avatar::AuthorshipVerdict::from_authorship(&crate::pictures::authorship(&pi));
         }
@@ -1486,8 +1488,33 @@ impl Workspace {
         );
         pi.own_domain = self.current().own_domain.clone();
         pi.own_tenant = self.current().own_tenant.clone();
+        pi.own_addresses = self.current_own_addresses();
+        pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
         pi.trusted_auth_host = self.current().trusted_auth_host.clone();
         crate::pictures::classify_message_policy(&pi).0
+    }
+    fn current_own_addresses(&self) -> Vec<String> {
+        let acct = self.current();
+        if let Some(loader) = &self.avatars {
+            if let Ok(addrs) = loader.store().own_addresses(&acct.id) {
+                if !addrs.is_empty() {
+                    return addrs;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let norm = crate::junk::normalize_address(raw)
+                .unwrap_or_else(|| raw.trim().to_lowercase());
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        };
+        push(&acct.email);
+        for al in acct.aliases.iter().chain(acct.provider_aliases.iter()) {
+            push(al);
+        }
+        out
     }
     /// Localized accessible label for the reading-pane / People detail avatar.
     /// Keeps sending-domain verification distinct from personal identity and announces it
@@ -5437,6 +5464,8 @@ impl Workspace {
         ui.set_picture_block_reason("".into());
         ui.set_picture_warning(Default::default());
         ui.set_authorship_note(Default::default());
+        ui.set_multiple_from_banner(false);
+        ui.set_lookalike_note(Default::default());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -5670,6 +5699,8 @@ impl Workspace {
                 ui.set_picture_block_reason("".into());
                 ui.set_picture_warning(Default::default());
                 ui.set_authorship_note(Default::default());
+                ui.set_multiple_from_banner(false);
+                ui.set_lookalike_note(Default::default());
                 ui.set_junk_message(false);
             }
             self.bidi_blocks.clear();
@@ -5721,7 +5752,7 @@ impl Workspace {
                 sender = if !name.is_empty() {
                     crate::bidi::safe_identity(&name)
                 } else {
-                    crate::bidi::safe_address(&val(&v, "/from/emailAddress/address"))
+                    crate::bidi::safe_address(&crate::lookalike::format_sender_address(&val(&v, "/from/emailAddress/address")))
                 };
                 self.show_thread_inner(&row.conversation, &v, ui, false);
             }
@@ -5752,7 +5783,7 @@ impl Workspace {
                 match self.kind() {
                     "Mail" => {
                         let addr = val(&v, "/from/emailAddress/address");
-                        let addr_shown = crate::bidi::safe_address(&addr);
+                        let addr_shown = crate::bidi::safe_address(&crate::lookalike::format_sender_address(&addr));
                         info = format!(
                             "{}   ·   {}",
                             addr_shown,
@@ -5797,6 +5828,30 @@ impl Workspace {
                             self.receiving_provider(),
                         );
                         ui.set_junk_message(is_junk);
+                        ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
+                        let mut lookalike_note = crate::LookalikeNote::default();
+                        if !is_junk {
+                            let kind_code = val(&v, "/lookalikeNote/kind");
+                            let target = val(&v, "/lookalikeNote/target");
+                            if !kind_code.is_empty() && !target.is_empty() {
+                                lookalike_note.kind = kind_code.into();
+                                lookalike_note.target = if lookalike_note.kind == "name" {
+                                    crate::bidi::safe_identity(&target).into()
+                                } else {
+                                    crate::bidi::safe_address(&target).into()
+                                };
+                            }
+                        }
+                        ui.set_lookalike_note(lookalike_note);
+                        if !is_junk && v["notAddressedToYou"] == true {
+                            crate::pictures::set_authorship_note(
+                                ui,
+                                &crate::pictures::Authorship::NotAddressedToYou {
+                                    domain: String::new(),
+                                },
+                                &addr,
+                            );
+                        }
                         if is_junk {
                             ui.set_picture_block_reason("junk".into());
                         } else if ui.get_picture_block_reason() == "junk" {
@@ -31384,5 +31439,47 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             status.contains("2 rule sends are waiting to retry."),
             "sync_status must report retrying sends: {status}"
         );
+    }
+
+    #[test]
+    fn self_sent_signed_mail_gets_consistent_authorship_in_store_workspace_and_message_view() {
+        let mut v = View::new(false, &[]);
+        let cfg = json!({
+            "provider": "imap",
+            "email": "me@company.test",
+            "imapHost": "mx.company.test",
+            "aliases": ["alias@company.test"],
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox", "roleSource": "server"},
+                {"id": "Sent", "name": "Sent", "role": "sent", "roleSource": "server"}
+            ]
+        });
+        v.store.save_config("a", &cfg).unwrap();
+        let raw = concat!(
+            "Authentication-Results: mx.company.test; dkim=pass header.d=company.test; dmarc=pass header.from=company.test\r\n",
+            "From: Me <me@company.test>\r\n",
+            "To: Colleague <colleague@other.test>\r\n",
+            "Subject: Project update\r\n",
+            "Message-ID: <sent-1@company.test>\r\n\r\n",
+            "Hi colleague"
+        );
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z").unwrap();
+        let mut rec = crate::provider::mime::read(raw.as_bytes(), when);
+        rec["folder"] = json!("Sent");
+        rec["id"] = json!("m-sent-1");
+        v.store.ingest("a", "m-sent-1", rec.clone(), &[]).unwrap();
+
+        // 1. Store brief authorship is Signed.
+        let list = v.store.mail("a", "Sent", "", 0, false, false, &|| false).unwrap();
+        let entry = list.iter().find(|e| e.id == "m-sent-1").unwrap();
+        assert_eq!(entry.authorship, avatar::AuthorshipVerdict::Signed);
+
+        // 2. Workspace record_authorship agrees (Signed).
+        v.w.accounts = v.store.accounts().unwrap();
+        assert_eq!(v.w.record_authorship(&rec), avatar::AuthorshipVerdict::Signed);
+
+        // 3. Message-details inspection agrees (Signed with signedDomain = company.test).
+        let details = crate::message_view::details(raw.as_bytes(), &rec, &cfg).unwrap();
+        assert_eq!(details["auth"]["signedDomain"], "company.test");
     }
 }
