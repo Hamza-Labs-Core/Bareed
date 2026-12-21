@@ -825,12 +825,13 @@ Content-Type: video/mp4; name=film.mp4\r\nContent-Transfer-Encoding: base64\r\n\
                     <div style=\"visibility:hidden\">SECRET<b style=\"visibility:visible\">Back</b></div></td></tr></table></body></html>";
         let shown = text(page);
         assert!(shown.contains("Shown") && shown.contains("Back") && !shown.contains("SECRET"), "{shown}");
-        // Visible linked text inside a visibility:hidden anchor keeps its href.
+        // Visible linked text inside a visibility:hidden anchor keeps its href once across siblings.
         let linked = "<table><tr><td style=\"padding:8px\"><a href=\"https://visible.test/go\" style=\"visibility:hidden\">\
-                      SECRET<span style=\"visibility:visible\">Click</span></a>\
+                      SECRET<span style=\"visibility:visible\">Click </span><span style=\"visibility:visible\">here</span></a>\
                       <a href=\"https://hidden-link.test/\" style=\"visibility:hidden\">SECRET</a></td></tr></table>";
         let shown = text(linked);
-        assert!(shown.contains("Click") && shown.contains("https://visible.test/go"), "{shown}");
+        assert!(shown.contains("Click here") && shown.contains("https://visible.test/go"), "{shown}");
+        assert_eq!(shown.matches("https://visible.test/go").count(), 1, "href must not repeat across visible siblings: {shown}");
         assert!(!shown.contains("SECRET") && !shown.contains("hidden-link.test"), "{shown}");
         // Text and links revealed by narrow-pane @media rules (up to WIDEST = 1024) are kept
         // without duplicating wide-view lines, while permanently hidden text stays out.
@@ -850,6 +851,14 @@ Content-Type: video/mp4; name=film.mp4\r\nContent-Transfer-Encoding: base64\r\n\
         assert!(shown.contains("Mobile alert") && shown.contains("https://mobile.test/pay"), "{shown}");
         assert!(shown.contains("Tiny alert"), "{shown}");
         assert!(!shown.contains("SECRET"), "{shown}");
+        // Verbose HTML (>64 KiB serialized markup, small rendered text) still keeps narrow-only text.
+        let verbose_spans = "<span><b><i>a</i></b></span>".repeat(2_600);
+        let verbose_media = format!(
+            "<html><head><style>.m{{display:none}} @media (max-width: 600px){{.m{{display:block}}}}</style></head>\
+             <body><table><tr><td style=\"padding:8px\"><p>{verbose_spans}</p><div class=\"m\">Verbose narrow alert</div></td></tr></table></body></html>"
+        );
+        let shown = text(&verbose_media);
+        assert!(shown.contains("Verbose narrow alert"), "verbose HTML must not drop narrow-only text: {}", &shown[shown.len().saturating_sub(200)..]);
         // Where nothing is hidden the text is what it was.
         let plain = "<table><tr><td style=\"padding:8px\"><h1>Title</h1><p>A &lt;b&gt; &amp; c<br>d</p><ol start=\"3\"><li>x</li></ol></td></tr></table>";
         assert_eq!(text(plain), crate::rich::plain(&safe_html(plain)));

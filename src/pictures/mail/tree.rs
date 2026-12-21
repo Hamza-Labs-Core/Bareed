@@ -1954,23 +1954,21 @@ impl Flow {
                             });
                         }
                     }
-                    let mut wrap_link = false;
                     if !style.hidden {
                         let has_href = tag.attrs.iter().any(|a| &*a.name.local == "href");
                         if !has_href {
                             if let Some(pos) = self.stack.iter().rposition(|open| open.anchor > 0) {
-                                let anchor_open = &self.stack[pos];
-                                if anchor_open.skipped
-                                    && !anchor_open.link.is_empty()
-                                    && !self.stack[pos + 1..].iter().any(|open| open.wrap_link)
+                                if self.stack[pos].skipped
+                                    && !self.stack[pos].link.is_empty()
+                                    && !self.stack[pos].wrap_link
                                 {
-                                    let href = anchor_open
+                                    let href = self.stack[pos]
                                         .link
                                         .replace('&', "&amp;")
                                         .replace('"', "&quot;")
                                         .replace('>', "&gt;");
                                     self.keep(|| format!("<a href=\"{href}\">"));
-                                    wrap_link = true;
+                                    self.stack[pos].wrap_link = true;
                                 }
                             }
                         }
@@ -2072,7 +2070,7 @@ impl Flow {
                         link,
                         marker,
                         skipped: style.hidden,
-                        wrap_link,
+                        wrap_link: false,
                         id: self.boxes,
                     });
                     // The run that starts in a table of a quirks document
@@ -2370,11 +2368,12 @@ pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
 /// from `@media (max-width: ...)` rules so narrow-only text and links stay in
 /// `shown_text()`. None when the caller shows rich text instead, which hides nothing.
 pub(crate) fn shown(html: &str) -> Option<String> {
-    let (tree, _, wide) = read(html, f32::INFINITY, Some(String::new()))?;
+    let (tree, leaves, wide) = read(html, f32::INFINITY, Some(String::new()))?;
     let mut out = wide?;
     if tree.breaks.is_empty() {
         return Some(out);
     }
+    let mut text_bytes: usize = leaves.iter().map(|l| l.text.len()).sum();
     let mut seen: HashSet<String> = crate::rich::plain(&out)
         .lines()
         .map(str::trim)
@@ -2383,6 +2382,9 @@ pub(crate) fn shown(html: &str) -> Option<String> {
         .collect();
     let mut previous = out.clone();
     for width in tree.breaks.iter().copied().take(super::NARROW_KEPT) {
+        if text_bytes >= crate::rich::MAX_LEN {
+            break;
+        }
         let Some((_, _, Some(narrow))) = read(html, width, Some(String::new())) else {
             continue;
         };
@@ -2391,14 +2393,18 @@ pub(crate) fn shown(html: &str) -> Option<String> {
         }
         previous = narrow.clone();
         for line in crate::rich::plain(&narrow).lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if out.len() >= crate::rich::MAX_LEN {
-                break;
+            if seen.contains(line) {
+                continue;
             }
-            if seen.insert(line.to_owned()) {
-                out.push_str("<p>");
-                out.push_str(&line.replace('&', "&amp;").replace('<', "&lt;"));
-                out.push_str("</p>");
+            let need = line.len().saturating_add(1);
+            if text_bytes.saturating_add(need) > crate::rich::MAX_LEN {
+                continue;
             }
+            seen.insert(line.to_owned());
+            text_bytes += need;
+            out.push_str("<p>");
+            out.push_str(&line.replace('&', "&amp;").replace('<', "&lt;"));
+            out.push_str("</p>");
         }
     }
     Some(out)
