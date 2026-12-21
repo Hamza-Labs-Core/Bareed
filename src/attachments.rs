@@ -417,8 +417,14 @@ pub fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> Result<(PathBuf, bo
 /// never replacing a file that is already there. `AlreadyExists` if one
 /// is, with `part` left for the next name to try.
 fn place(part: &Path, path: &Path) -> std::io::Result<()> {
+    place_with(part, path, |part, path| std::fs::hard_link(part, path))
+}
+
+/// As [`place`], with the call that gives a file a second name: tests put
+/// in one that fails, as it does on a disk without second names.
+fn place_with(part: &Path, path: &Path, link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
     // A second name for the same file exists only if nothing has that name.
-    match std::fs::hard_link(part, path) {
+    match link(part, path) {
         Ok(()) => {
             let _ = std::fs::remove_file(part);
             return Ok(());
@@ -1082,6 +1088,33 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|entry| name(&entry.unwrap().path())).collect();
         left.sort();
         assert_eq!(left, ["README", "README (2)", "evil (2).txt", "evil.txt", "report (2).pdf", "report (3).pdf", "report.pdf"]);
+    }
+
+    #[test]
+    fn a_disk_without_second_names_still_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_links = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) };
+        let (part, path) = (dir.path().join(".x.bareed-part"), dir.path().join("report.pdf"));
+        // A free name: taken with an empty file, then the whole file moved onto it.
+        std::fs::write(&part, b"ours").unwrap();
+        place_with(&part, &path, no_links).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        assert!(!part.exists());
+        // A taken name: the file there is untouched and ours waits for the next name.
+        std::fs::write(&part, b"second").unwrap();
+        assert_eq!(place_with(&part, &path, no_links).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&part).unwrap(), b"second");
+        // The finished file is gone before it could be moved: the name is given back.
+        let missing = dir.path().join(".gone.bareed-part");
+        let free = dir.path().join("other.pdf");
+        assert!(place_with(&missing, &free, no_links).is_err());
+        assert!(!free.exists());
+        // Only what was saved is in the folder.
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [".x.bareed-part", "report.pdf"]);
     }
 
     #[test]

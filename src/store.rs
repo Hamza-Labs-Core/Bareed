@@ -595,6 +595,11 @@ pub struct Account {
     pub aliases_version: u64,
     /// Read-only email aliases synced from the provider (replaced on provider sync/reconnect).
     pub provider_aliases: Vec<String>,
+    /// Messages waiting in, or stopped in, this account's Outbox.
+    pub outbox_count: u64,
+    /// The name mail goes out under, and the Reply-To address, if set.
+    pub sender_name: String,
+    pub reply_to: String,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -720,6 +725,8 @@ pub fn connection_settings(config: &Value) -> Value {
         "smtpTls",
         "username",
         "carddavUrl",
+        "displayName",
+        "replyTo",
     ] {
         let text = match &config[k] {
             Value::String(s) if !s.trim().is_empty() => s.clone(),
@@ -958,6 +965,7 @@ pub struct Store {
     folder_events: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     mail_history: Mutex<std::collections::HashMap<String, MailHistory>>,
     pub(crate) mail_retries: crate::timed::Retries,
+    pub(crate) online: crate::timed::Online,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
@@ -1604,6 +1612,7 @@ impl Store {
             folder_events: Default::default(),
             mail_history: Default::default(),
             mail_retries: Default::default(),
+            online: Default::default(),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
             event_locks: Default::default(),
@@ -1680,6 +1689,7 @@ impl Store {
                 folder_dispatch,
                 folder_events,
                 mail_retries,
+                online,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -1749,6 +1759,7 @@ impl Store {
                 folder_dispatch,
                 folder_events,
                 mail_retries,
+                online,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -1815,12 +1826,19 @@ impl Store {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
                 if d["delivery"] == "sending" {
                     let id = val(&d, "/id");
+                    // Bareed was closed mid-send. Scheduled mail and what a
+                    // rule sends keep to their own lists.
+                    let own = d["sendAt"].is_number() || d["ruleSend"] == true;
                     let result = if d["serverSchedule"].is_string() {
                         "recover"
+                    } else if d["handover"] == false && (d["sendAt"].is_number() || !own) {
+                        // It never left, so it goes again by itself.
+                        "retry"
                     } else {
                         "uncertain"
                     };
-                    store.finish_send(&account.id, &id, result, Value::Null)?;
+                    let settled = json!({"outbox":!own,"now":Utc::now().timestamp(),"error":""});
+                    store.finish_send(&account.id, &id, result, settled)?;
                 }
             }
         }
@@ -2574,10 +2592,19 @@ impl Store {
     /// A transaction that fails at once, rather than waiting out the lock
     /// timeout, when it would deadlock with another.
     fn tx(&self) -> Tx<'_> {
+        self.tx_with(&rocksdb::WriteOptions::default())
+    }
+    /// A transaction whose commit, and every one before it, survives a power cut.
+    fn synced_tx(&self) -> Tx<'_> {
+        let mut write = rocksdb::WriteOptions::default();
+        write.set_sync(true);
+        self.tx_with(&write)
+    }
+    fn tx_with(&self, write: &rocksdb::WriteOptions) -> Tx<'_> {
         let mut options = rocksdb::TransactionOptions::default();
         options.set_deadlock_detect(true);
         Tx {
-            inner: self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options),
+            inner: self.db.transaction_opt(write, &options),
             store: self,
             pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
             pending_bimi_deletes: std::cell::RefCell::new(BTreeSet::new()),
@@ -2793,6 +2820,7 @@ impl Store {
                     folder_unread.insert(fid.clone(), u);
                 }
             }
+            let outbox_count = self.outbox_count(&id) as u64;
             out.push(Account {
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 bridge: crate::rules::is_proton_bridge_config(&v),
@@ -2821,6 +2849,9 @@ impl Store {
                 aliases,
                 aliases_version,
                 provider_aliases,
+                outbox_count,
+                sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
+                reply_to: val(&v, "/replyTo"),
             });
         }
         Ok(out)
@@ -3169,6 +3200,12 @@ impl Store {
                         {
                             next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
                         }
+                        // The sender name and Reply-To stay unless the sign-in form names them.
+                        for field in ["displayName", "replyTo"] {
+                            if next_cfg.get(field).is_none_or(Value::is_null) && old_cfg[field].is_string() {
+                                next_cfg[field] = old_cfg[field].clone();
+                            }
+                        }
                         // Preserve user-configured manual `aliases` and their version across reconnects.
                         if old_cfg["aliases"].is_array() {
                             next_cfg["aliases"] = old_cfg["aliases"].clone();
@@ -3222,6 +3259,7 @@ impl Store {
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
+        self.online.lost(account);
         self.mail_history.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         let _config = self.retrying(|| {
             let tx = self.tx();
@@ -7980,6 +8018,32 @@ impl Store {
     pub fn set_aliases(&self, account: &str, aliases: &[String]) -> Result<Vec<String>> {
         self.set_aliases_versioned(account, aliases).map(|(a, _)| a)
     }
+    /// Saves the name an account sends under and its Reply-To address. An
+    /// empty name sends from the bare address; an empty Reply-To sends none.
+    pub fn set_sender_identity(&self, account: &str, name: &str, reply_to: &str) -> Result<Value> {
+        let name = crate::provider::mime::clean_name(name);
+        let reply_to = reply_to.trim().to_owned();
+        if !reply_to.is_empty() {
+            let parsed = crate::provider::mime::recipients(&reply_to)?;
+            if parsed.len() != 1 || reply_to.contains(['\r', '\n']) {
+                return Err(crate::i18n::tr("Enter one reply-to address.").into());
+            }
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Err(crate::i18n::tr("This mailbox is no longer available.").into());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            cfg["displayName"] = json!(name);
+            cfg["replyTo"] = json!(reply_to);
+            tx.put(&ak, self.pack(&cfg))?;
+            self.commit(tx)?;
+            Ok(())
+        })?;
+        Ok(json!({"displayName":name,"replyTo":reply_to}))
+    }
     /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
     pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
         let mut out = Vec::new();
@@ -8620,17 +8684,24 @@ impl Store {
         let mut skip = page * PAGE;
         let query = crate::search::normalize(query);
         let scheduled = kind == "scheduled";
-        let kind = if scheduled { "drafts" } else { kind };
+        let waiting = kind == "waiting";
+        let kind = if scheduled || waiting { "drafts" } else { kind };
         for hit in self.rows(key(&["record", account, kind])) {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
-            if kind == "drafts" && (v["sendAt"].is_number() || crate::timed::checking(&v)) != scheduled {
-                continue;
+            if kind == "drafts" {
+                // Each draft shows in one list: the Outbox, Scheduled or Drafts.
+                let outbox = v["outbox"] == true;
+                let timed = !outbox && (v["sendAt"].is_number() || crate::timed::checking(&v));
+                if outbox != waiting || timed != scheduled {
+                    continue;
+                }
             }
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
+                "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
                 // A copy whose server rule changed, is gone or has another
                 // copy says that first: it waits for the reader's choice.
                 "Rules" => (
@@ -10519,7 +10590,10 @@ impl Store {
                 .map(str::to_owned)
                 .unwrap_or_else(latest_id);
             let k = Self::record_key(account, kind, &id);
-            let tx = self.tx();
+            // The claim that a message is being sent must be on disk before a
+            // byte leaves: after a power cut the draft would otherwise still
+            // look unsent, and go a second time.
+            let tx = if claim { self.synced_tx() } else { self.tx() };
             Self::mark_organizer_edit(&tx, account, kind)?;
             let old_item = if let Some(data) = tx.get_for_update(&k, true)? {
                 let old = self.unpack(&data)?;
@@ -10559,6 +10633,12 @@ impl Store {
             item["id"] = json!(id);
             if kind == "drafts" {
                 self.index_send(&tx, account, &id, &item, claim)?;
+                let sending = Self::record_key(account, "submitting", &id);
+                if claim {
+                    tx.put(sending, b"1")?;
+                } else {
+                    tx.delete(sending)?;
+                }
             }
             if claim {
                 item["delivery"] = json!("sending");
@@ -10592,6 +10672,10 @@ impl Store {
                 return Err(crate::i18n::tr("Submission is in progress").into());
             }
             tx.delete(k)?;
+            if kind == "drafts" {
+                tx.delete(Self::record_key(account, "outbox", id))?;
+                Self::mark_outbox(&tx, account, id, None)?;
+            }
             if kind == "Mail" {
                 tx.queue_bimi_delete_stamp(account, id);
             }
@@ -13808,6 +13892,32 @@ impl Store {
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
         self.retrying(|| self.checkpoint_send_once(account, id, remote, "serverSchedule"))
     }
+    /// How far a send has come, on disk before the provider goes on: that the
+    /// message leaves next, or a draft it made on the server that has to be
+    /// removed if the send fails.
+    pub fn checkpoint_step(&self, account: &str, id: &str, event: &Value) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            let k = Self::record_key(account, "drafts", id);
+            let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
+            if d["delivery"] != "sending" {
+                return Err(crate::i18n::tr(STALE_DRAFT).into());
+            }
+            let made = val(event, "/serverDraft");
+            let gone = val(event, "/serverDraftRemoved");
+            let mut left: Vec<String> = d["serverDrafts"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).filter(|x| *x != made && *x != gone).map(str::to_owned).collect();
+            if event["handover"] == true {
+                // The draft it goes from may be the sent message: hands off.
+                d["handover"] = json!(true);
+            } else if !made.is_empty() {
+                left.push(made);
+            }
+            d["serverDrafts"] = json!(left);
+            tx.put(k, self.pack(&d))?;
+            self.commit(tx)
+        })
+    }
     pub fn checkpoint_proton(&self, account: &str, id: &str, remote: &str) -> Result<()> {
         self.retrying(|| self.checkpoint_send_once(account, id, remote, "protonDraft"))
     }
@@ -13834,7 +13944,8 @@ impl Store {
             if d["revision"] == item["revision"]
                 && d["delivery"].is_null()
                 && (crate::timed::checking(&d)
-                    || (d["sendAt"].is_i64() && d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"]))
+                    || ((d["sendAt"].is_i64() || crate::timed::outbox_waiting(&d))
+                        && d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"]))
             {
                 return Ok(Some(d));
             }
@@ -13859,7 +13970,8 @@ impl Store {
     fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
         let k = Self::record_key(account, "outbox", id);
         let checking = crate::timed::checking(draft);
-        if !claimed && (draft["sendAt"].is_number() || checking) {
+        Self::mark_outbox(tx, account, id, Some(draft))?;
+        if !claimed && (draft["sendAt"].is_number() || checking || crate::timed::outbox_waiting(draft)) {
             let at = if checking {
                 json!(0)
             } else {
@@ -13873,6 +13985,62 @@ impl Store {
             tx.delete(k)?;
         }
         Ok(())
+    }
+    /// Keeps the Outbox count's index in step with a draft: marked while the
+    /// draft waits in the Outbox or failed there, cleared otherwise.
+    fn mark_outbox(tx: &Tx, account: &str, id: &str, draft: Option<&Value>) -> Result<()> {
+        let k = Self::record_key(account, "outboxed", id);
+        if draft.is_some_and(|d| d["outbox"] == true) {
+            tx.put(k, b"1")?;
+        } else {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+    /// How many messages are in an account's Outbox.
+    pub fn outbox_count(&self, account: &str) -> usize {
+        self.rows(key(&["record", account, "outboxed"])).filter(|r| r.is_ok()).count()
+    }
+    /// How many messages are being sent right now.
+    pub fn sending_count(&self, account: &str) -> usize {
+        self.rows(key(&["record", account, "submitting"])).filter(|r| r.is_ok()).count()
+    }
+    /// How many messages would stay behind if Bareed closed now: those in
+    /// the Outbox and those being sent.
+    pub fn unsent_count(&self, account: &str) -> usize {
+        let ids = |kind: &str| -> std::collections::HashSet<Vec<u8>> {
+            let prefix = key(&["record", account, kind]);
+            self.rows(prefix.clone()).filter_map(|r| r.ok()).map(|(k, _)| k[prefix.len()..].to_vec()).collect()
+        };
+        ids("outboxed").union(&ids("submitting")).count()
+    }
+    /// The connection is back: messages waiting in the Outbox, and scheduled
+    /// ones whose time came meanwhile, are due now instead of at the end of
+    /// their backoff. Their attempt count stays.
+    pub fn wake_outbox(&self, account: &str, now: i64) -> Result<usize> {
+        let mut woke = 0;
+        for item in self.due(account, "outbox", i64::MAX)? {
+            if item["at"].as_i64().is_none_or(|at| at <= now) {
+                continue;
+            }
+            let id = val(&item, "/id");
+            let done = self.retrying(|| {
+                let tx = self.tx();
+                let k = Self::record_key(account, "drafts", &id);
+                let Some(bytes) = tx.get_for_update(&k, true)? else { return Ok(false) };
+                let mut d = self.unpack(&bytes)?;
+                if !(crate::timed::outbox_waiting(&d) || crate::timed::overdue(&d, now)) || d["revision"] != item["revision"] {
+                    return Ok(false);
+                }
+                d["retryAt"] = json!(now);
+                self.index_send(&tx, account, &id, &d, false)?;
+                tx.put(k, self.pack(&d))?;
+                self.commit(tx)?;
+                Ok(true)
+            })?;
+            woke += usize::from(done);
+        }
+        Ok(woke)
     }
     pub fn due(&self, account: &str, kind: &str, now: i64) -> Result<Vec<Value>> {
         let mut due = vec![];
@@ -13896,6 +14064,7 @@ impl Store {
         }
         tx.delete(k)?;
         tx.delete(Self::record_key(account, "outbox", id))?;
+        Self::mark_outbox(&tx, account, id, None)?;
         self.commit(tx)
     }
     /// Settles a draft once its submission ends. A lock conflict is retried.
@@ -13912,12 +14081,21 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
+        draft.as_object_mut().unwrap().remove("handover");
+        tx.delete(Self::record_key(account, "submitting", id))?;
         let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
         if result == "retry" || recover {
             draft.as_object_mut().unwrap().remove("delivery");
             if recover {
                 draft["recovering"] = json!(true);
             } else {
+                // A send that could not reach the server waits in the Outbox.
+                if sent["outbox"] == true {
+                    draft["outbox"] = json!(true);
+                }
+                if draft["outbox"] == true {
+                    draft["outboxReason"] = sent["error"].clone();
+                }
                 let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
                 draft["attempt"] = json!(attempt + 1);
                 draft["retryAt"] = json!(sent["now"].as_i64().ok_or("Missing retry time")? + (60_i64 << attempt));
@@ -13937,6 +14115,11 @@ impl Store {
             draft.as_object_mut().unwrap().remove(field);
         }
         tx.delete(Self::record_key(account, "outbox", id))?;
+        draft.as_object_mut().unwrap().remove("outboxReason");
+        if sent["outbox"] == true && matches!(result, "permanent" | "uncertain") {
+            draft["outbox"] = json!(true);
+        }
+        Self::mark_outbox(&tx, account, id, (result != "ok").then_some(&draft))?;
         match result {
             "ok" => {
                 tx.delete(k)?;
@@ -15531,6 +15714,7 @@ fn folder_baseline(c: &Value) -> Vec<String> {
     }
     rows.push((2, "local:@draft".into()));
     rows.push((5, "local:@scheduled".into()));
+    rows.push((5, "local:@outbox".into()));
     if !snoozed {
         rows.push((6, "local:@snoozed".into()));
     }
@@ -16802,6 +16986,7 @@ mod folder_checks {
                 "provider:b",
                 "provider:c",
                 "local:@scheduled",
+                "local:@outbox",
                 "provider:z",
                 "provider:x",
                 "provider:y",
