@@ -2368,13 +2368,14 @@ pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
 /// from `@media (max-width: ...)` rules so narrow-only text and links stay in
 /// `shown_text()`. None when the caller shows rich text instead, which hides nothing.
 pub(crate) fn shown(html: &str) -> Option<String> {
-    let (tree, leaves, wide) = read(html, f32::INFINITY, Some(String::new()))?;
+    let (tree, _, wide) = read(html, f32::INFINITY, Some(String::new()))?;
     let mut out = wide?;
     if tree.breaks.is_empty() {
         return Some(out);
     }
-    let mut text_bytes: usize = leaves.iter().map(|l| l.text.len()).sum();
-    let mut seen: HashSet<String> = crate::rich::plain(&out)
+    let wide_plain = crate::rich::plain(&out);
+    let mut text_bytes = wide_plain.len();
+    let mut seen: HashSet<String> = wide_plain
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -2396,7 +2397,7 @@ pub(crate) fn shown(html: &str) -> Option<String> {
             if seen.contains(line) {
                 continue;
             }
-            let need = line.len().saturating_add(1);
+            let need = line.len().saturating_add(2);
             if text_bytes.saturating_add(need) > crate::rich::MAX_LEN {
                 continue;
             }
