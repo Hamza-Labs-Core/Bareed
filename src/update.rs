@@ -379,7 +379,9 @@ impl Partial {
                 return Ok(saved);
             }
         }
-        forget_partial(cache);
+        if !forget_partial(cache) {
+            return Err("Previous setup is still in use".into());
+        }
         let partial = Partial { version: version.into(), sha256: asset.sha256.clone(), tag: None, used: 0 };
         partial.save(cache)?;
         Ok(partial)
@@ -2458,7 +2460,6 @@ mod tests {
         let partial = Partial {
             version: CURRENT.into(),
             sha256: "00".repeat(32),
-            size: 4,
             tag: None,
             used: 0,
         };
@@ -2475,6 +2476,14 @@ mod tests {
         assert!(partial_record(&cache).exists());
         assert!(!forget_partial(&cache));
         assert!(partial_record(&cache).exists());
+        let newer = Asset {
+            size: 4,
+            sha256: "11".repeat(32),
+        };
+        assert!(Partial::load(&cache, "99.0.0", &newer).is_err());
+        let preserved: Partial =
+            serde_json::from_slice(&fs::read(partial_record(&cache)).unwrap()).unwrap();
+        assert_eq!(preserved.version, CURRENT);
         drop(lock);
         assert!(forget_installed(&cache, CURRENT));
         assert!(!partial_file(&cache).exists());
