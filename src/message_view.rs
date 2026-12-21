@@ -166,7 +166,7 @@ pub fn details_with_host(
     host: Option<&str>,
 ) -> Result<Value> {
     let m = mail_parser::MessageParser::default()
-        .parse_headers(raw)
+        .parse_headers(crate::provider::mime::within(raw))
         .ok_or(crate::i18n::tr("Missing message headers."))?;
     let (policy, multiple_from) = inspection_policy(&m, config, host)?;
     let auth = pictures::authentication_results(&policy);

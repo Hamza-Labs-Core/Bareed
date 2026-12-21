@@ -256,7 +256,18 @@ fn only_web_and_mail_addresses_are_offered() {
     assert_eq!(safe_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
     assert_eq!(safe_link("https://b\u{00FC}cher.example/a").as_deref(), Some("https://xn--bcher-kva.example/a"));
     assert_eq!(safe_link("  https://example.test/a \n").as_deref(), Some("https://example.test/a"));
-    let long = format!("https://example.test/{}", "a".repeat(3000));
+    // Marks that files hold as they are, and what opens a link takes encoded.
+    for (url, clean) in [
+        ("https://example.test/a|b?c=d|e#f|g", "https://example.test/a%7Cb?c=d%7Ce#f%7Cg"),
+        ("https://example.test/?q={x}^`", "https://example.test/?q=%7Bx%7D%5E%60"),
+        ("mailto:a@example.test?subject=Ticket%20#12&body=a|b", "mailto:a@example.test?subject=Ticket%20%2312&body=a%7Cb"),
+    ] {
+        assert_eq!(safe_link(url).as_deref(), Some(clean));
+        assert_eq!(crate::provider::net::link_allowed(clean).as_deref(), Ok(clean), "and it opens");
+    }
+    // A long one is asked about as any other: what opens it says if it can't.
+    assert!(safe_link(&format!("https://example.test/{}", "a".repeat(3000))).is_some());
+    let long = format!("https://example.test/{}", "a".repeat(40_000));
     for url in [
         "",
         "javascript:alert(1)",
@@ -289,18 +300,14 @@ fn only_web_and_mail_addresses_are_offered() {
 
 #[test]
 fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
-    use crate::provider::net::link_allowed;
+    use crate::provider::net::{clean_link, link_allowed};
     for url in [
         "https://example.test/a?b=c#d",
         "HTTP://Example.test",
         "https://b\u{00FC}cher.example/a",
-        "https://example.test/\"quoted\"",
-        "https://example.test/a|b",
-        "https://example.test/a\\b",
-        "https://example.test/{a}",
-        "https://example.test/`a`",
         "https://me@example.test/",
         "mailto:a@example.test?subject=Hi&attach=x",
+        "mailto:a@example.test?%61ttach=x&subject=Hi",
         // A line break that would start a new header.
         "mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test",
         "mailto:a@example.test%0ABcc:b@example.test",
@@ -309,18 +316,28 @@ fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
         "search-ms:query=a",
     ] {
         // The same answer, in the same words, and no second opinion.
-        assert_eq!(safe_link(url), link_allowed(url), "{url}");
+        assert_eq!(safe_link(url), clean_link(url).ok(), "{url}");
         // What is offered is what the last check, where it opens, lets out.
         if let Some(offered) = safe_link(url) {
-            assert_eq!(link_allowed(&offered), Some(offered.clone()), "{url}");
+            assert_eq!(link_allowed(&offered).as_deref(), Ok(offered.as_str()), "{url}");
         }
     }
-    // Two that only the shared check refuses, and one it lets through.
-    assert_eq!(safe_link("https://example.test/\"quoted\""), None);
+    // Marks written raw in files are encoded, and what is offered passes the opener's check.
+    for url in [
+        "https://example.test/\"quoted\"",
+        "https://example.test/a|b",
+        "https://example.test/a\\b",
+        "https://example.test/{a}",
+        "https://example.test/`a`",
+    ] {
+        let offered = safe_link(url).unwrap_or_else(|| panic!("expected encoded link for {url}"));
+        assert_eq!(link_allowed(&offered).as_deref(), Ok(offered.as_str()), "{url}");
+    }
     assert_eq!(safe_link("mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test"), None);
+    assert_eq!(safe_link("mailto:a@example.test?%61ttach=/etc/passwd&subject=Hi").as_deref(), Some("mailto:a@example.test?subject=Hi"));
     assert!(safe_link("mailto:a@example.test?body=One%0ATwo").is_some());
     let source = include_str!("../viewers.rs");
-    assert_eq!(source.matches("link_allowed(").count(), 1);
+    assert_eq!(source.matches("clean_link(").count(), 1);
 }
 
 #[test]
@@ -833,7 +850,7 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
         // The check every link in Bareed passes, which asks nobody: the one
         // thing taken from there.
-        let source = source.replace("crate::provider::net::link_allowed(", "link_allowed(");
+        let source = source.replace("crate::provider::net::clean_link(", "clean_link(");
         for banned in [
             "std::net", "std::fs", "std::process", "TcpStream", "UdpSocket", "open_browser", "attachments::launch",
             "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff", "open_link", "spool",

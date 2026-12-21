@@ -79,6 +79,23 @@ const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short IPC deadline for background contact/directory photo fetches.
 const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The mail process ended, hung or sent nonsense, rather than answering.
+#[derive(Debug)]
+struct WorkerLost(String);
+impl std::fmt::Display for WorkerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for WorkerLost {}
+fn lost(why: impl ToString) -> Box<dyn std::error::Error> {
+    Box::new(WorkerLost(why.to_string()))
+}
+/// How many times one sync starts the mail process again to get past
+/// messages that stop it. What was skipped stays skipped, so the next sync
+/// goes on from there.
+const MAX_RESTARTS: usize = 20;
+
 enum IpcLine {
     Line(zeroize::Zeroizing<Vec<u8>>),
     Eof,
@@ -324,7 +341,7 @@ impl<'a> Transport<'a> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
             }
             // Poll cancellation even while refreshing credentials. An update
             // alone must not interrupt an in-flight token exchange and commit.
@@ -337,18 +354,18 @@ impl<'a> Transport<'a> {
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(crate::i18n::tr("The mail provider process ended before confirming the operation.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider process ended before confirming the operation.")));
                 }
                 Ok(IpcLine::Oversized) => {
-                    return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider sent an oversized IPC response.")));
                 }
-                Ok(IpcLine::Err(e)) => return Err(e.into()),
+                Ok(IpcLine::Err(e)) => return Err(lost(e)),
                 Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(crate::i18n::tr("The mail provider took too long to respond.").into());
+                    return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
                 }
             };
-            let event: Value = serde_json::from_slice(&buf)?;
+            let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
             if event["refreshProton"] == true {
                 let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
                 {
@@ -2363,7 +2380,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     };
     let mut fresh = vec![];
     let mut new_inbox_ids: Vec<String> = vec![];
-    let (mut cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+    let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
             .as_object_mut()
@@ -2395,28 +2412,63 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     // If an earlier policy-backfill sync was interrupted with outstanding
     // header fetches, strip saved mid-folder scan checkpoints so this pass
     // rescans from the top rather than resuming past those missing messages.
-    let mut sync_cursors = cursors.clone();
-    if recover_images && !pending_headers.is_empty() {
-        if let Some(map) = sync_cursors.as_object_mut() {
-            for state in map.values_mut() {
-                if let Some(obj) = state.as_object_mut() {
-                    obj.remove("scan");
+    let open = |cursors: &Value, rescan: bool, skip: &std::collections::HashMap<String, u64>| {
+        let mut sync_cursors = cursors.clone();
+        if rescan {
+            if let Some(map) = sync_cursors.as_object_mut() {
+                for state in map.values_mut() {
+                    if let Some(obj) = state.as_object_mut() {
+                        obj.remove("scan");
+                    }
                 }
             }
         }
-    }
-    let mut t = Transport::open(
-        s,
-        &config,
-        json!({
-            "op": "sync",
-            "cursors": sync_cursors,
-            "backfill": s.conversation_backfill(account)?,
-            "policyBackfill": recover_images
-        }),
-    )?;
+        Transport::open(
+            s,
+            &config,
+            json!({
+                "op": "sync",
+                "cursors": sync_cursors,
+                "backfill": s.conversation_backfill(account)?,
+                "policyBackfill": recover_images,
+                "skip": skip
+            }),
+        )
+    };
+    // What the folders were synced to before this sync, whatever part of it
+    // is done when the mail process has to be started again.
+    let known = cursors.clone();
+    // The message the mail process is on, and those that stopped it.
+    let mut reading: Option<String> = None;
+    let mut skip = std::collections::HashMap::<String, u64>::new();
+    let mut restarts = 0;
+    let mut t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
     loop {
-        let mut event = checked(t.read()?)?;
+        let event = match t.read() {
+            Err(e) if e.is::<WorkerLost>() && restarts < MAX_RESTARTS && reading.is_some() => {
+                let attempt = skip.entry(reading.take().unwrap_or_default()).or_default();
+                *attempt += 1;
+                if *attempt > 2 {
+                    return Err(e);
+                }
+                restarts += 1;
+                tracing::warn!(account, error = %e, "skipping a message that stopped the mail process");
+                drop(t);
+                snapshot.flush()?;
+                snapshot.full = false;
+                begun.clear();
+                (cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+                t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
+                continue;
+            }
+            event => event?,
+        };
+        let mut event = checked(event)?;
+        if let Some(remote) = event["reading"].as_str() {
+            reading = Some(remote.to_owned());
+            continue;
+        }
+        reading = None;
         if event["ok"] == true {
             break;
         }
@@ -2625,8 +2677,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
             let folder_id = val(msg, "/folder");
-            let had_folder_cursor = (!folder_id.is_empty() && !cursors[&folder_id].is_null())
-                || (config["provider"] == "proton-native" && !cursors["proton"].is_null());
+            let had_folder_cursor = (!folder_id.is_empty() && !known[&folder_id].is_null())
+                || (config["provider"] == "proton-native" && !known["proton"].is_null());
             let id = if inbox {
                 s.merge_incoming_synced(
                     account,
@@ -3175,7 +3227,7 @@ fn policy_headers_locked(
     if let Some((expected, raw)) = fetched_headers {
         if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
         let mut patch = json!({});
-        let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
+        let parsed = mail_parser::MessageParser::default().parse_headers(crate::provider::mime::within(raw.as_bytes()));
         let pairs: Vec<(&str, &str)> = parsed.iter().flat_map(|m| m.headers_raw()).collect();
         crate::pictures::apply_policy_headers(&mut patch, pairs.iter().copied());
         if !pairs.is_empty() {
