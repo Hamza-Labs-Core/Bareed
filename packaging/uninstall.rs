@@ -1131,7 +1131,7 @@ mod tests {
         // folder: here a copy of cmd.exe that waits on its input.
         fs::copy(system_folder().unwrap().join("cmd.exe"), dir.join(UNINSTALLER)).unwrap();
         let _running = Running(
-            std::process::Command::new(dir.join(UNINSTALLER))
+            std::process::Command::new(windows_path(&dir.join(UNINSTALLER)))
                 .arg("/d")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
@@ -1232,7 +1232,7 @@ mod tests {
         fn start_uninstaller(&self) -> Running {
             let exe = self.plan.dir.join(UNINSTALLER);
             fs::copy(system_folder().unwrap().join("cmd.exe"), &exe).unwrap();
-            waiting(std::process::Command::new(exe).arg("/d"))
+            waiting(std::process::Command::new(windows_path(&exe)).arg("/d"))
         }
     }
 
