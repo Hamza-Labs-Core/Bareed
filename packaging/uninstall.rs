@@ -753,6 +753,22 @@ fn system_folder() -> Option<PathBuf> {
     (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
 }
 
+/// Formats the HKCU `RunOnce` cleanup command, disabling delayed expansion
+/// (`/v:off`) to match `cleanup` and enforcing Windows' 260 UTF-16 code-unit
+/// limit.
+#[cfg(windows)]
+fn run_once_command(system: &Path, folder: &Path) -> Option<String> {
+    let line = format!(
+        "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
+        windows_path(&system.join("cmd.exe")),
+        prompt_path(folder)
+    );
+    if line.contains('%') || line.encode_utf16().count() > 260 {
+        return None;
+    }
+    Some(line)
+}
+
 /// Asks Windows to remove a folder `park` made outside %TEMP% when this user
 /// next signs in, in case the clean-up as uninstall exits cannot. That
 /// clean-up takes the request back once the folder is gone.
@@ -761,14 +777,9 @@ fn remove_at_sign_in(scope: &Scope, folder: &Path) {
     let (Some(key), Some(system), Some(name)) = (scope.run_once(), system_folder(), folder.file_name()) else {
         return;
     };
-    let line = format!(
-        "\"{}\" /d /q /c rd /s /q \"{}\"",
-        windows_path(&system.join("cmd.exe")),
-        prompt_path(folder)
-    );
-    if line.contains('%') || line.len() > 260 {
+    let Some(line) = run_once_command(&system, folder) else {
         return;
-    }
+    };
     let (parent, key) = key.rsplit_once('\\').unwrap();
     let _ = registry::write(parent, key, &[(&name.to_string_lossy(), Value::Text(line))]);
 }
@@ -1320,7 +1331,7 @@ mod tests {
         assert_eq!(
             asked(),
             Some(Value::Text(format!(
-                "\"{}\" /d /q /c rd /s /q \"{}\"",
+                "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
                 windows_path(&system_folder().unwrap().join("cmd.exe")),
                 windows_path(folder)
             )))
@@ -1331,6 +1342,30 @@ mod tests {
         drop(running);
         assert!(clean().success());
         assert!(!folder.exists() && asked().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_once_command_disables_delayed_expansion_and_counts_utf16_units() {
+        let system = Path::new(r"C:\Windows\System32");
+        let bang = Path::new(r"C:\Users\me!here\AppData\Local\Programs\.bareed-uninstaller-1");
+        let cmd = run_once_command(system, bang).unwrap();
+        assert!(cmd.contains(" /v:off "));
+        assert!(cmd.contains("me!here"));
+
+        // Construct a Unicode path whose UTF-8 byte length exceeds 260 while
+        // its UTF-16 code-unit length stays within Windows' 260-char limit.
+        let prefix = r"C:\Users\";
+        let arabic = "مجلد".repeat(30); // 120 UTF-16 units, 240 UTF-8 bytes
+        let unicode_path = PathBuf::from(format!("{prefix}{arabic}"));
+        let unicode_cmd = run_once_command(system, &unicode_path)
+            .expect("UTF-16 <= 260 must be accepted even when UTF-8 bytes > 260");
+        assert!(unicode_cmd.len() > 260);
+        assert!(unicode_cmd.encode_utf16().count() <= 260);
+
+        // Exceeding 260 UTF-16 code units must still be rejected.
+        let too_long = PathBuf::from(format!("{prefix}{}", "a".repeat(240)));
+        assert!(run_once_command(system, &too_long).is_none());
     }
 
     /// %LOCALAPPDATA%\Programs\Bareed is a link to another drive.

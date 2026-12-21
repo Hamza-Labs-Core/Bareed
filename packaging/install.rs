@@ -115,17 +115,33 @@ fn switch(
         settle(&next, true, hold, || fs::rename(&next, &ready))?;
         next = ready;
         if let Err(e) = settle(current, false, hold, || fs::rename(current, aside(current))) {
-            let _ = fs::rename(&next, given);
+            if let Err(restore_err) = settle(&next, true, hold, || fs::rename(&next, given)) {
+                return Err(format!("{e}; could not restore staged copy: {restore_err}").into());
+            }
             return Err(e.into());
         }
     }
     let result = replace(current, &next, &previous, &desired, register, hold);
     if unfinished {
-        if result.is_err() && next.exists() {
-            // The new copy goes back where it was given.
-            let _ = fs::rename(&next, given);
+        let rollback_err = if result.is_err() && next.exists() {
+            settle(&next, true, hold, || fs::rename(&next, given)).err()
+        } else {
+            None
+        };
+        let aside_err = restore_aside(current).err();
+        if let Err(orig) = result {
+            let mut msg = orig.to_string();
+            if let Some(re) = rollback_err {
+                msg.push_str(&format!("; could not restore staged copy: {re}"));
+            }
+            if let Some(ae) = aside_err {
+                msg.push_str(&format!("; could not restore previous uninstaller: {ae}"));
+            }
+            return Err(msg.into());
         }
-        restore_aside(current)?;
+        if let Some(ae) = aside_err {
+            return Err(ae);
+        }
     }
     result
 }
