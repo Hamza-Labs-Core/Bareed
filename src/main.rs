@@ -19,6 +19,7 @@ mod install_paths;
 mod system_libraries;
 mod jobs;
 mod junk;
+mod lookalike;
 mod pictures;
 mod print;
 mod privacy;

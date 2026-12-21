@@ -6494,6 +6494,36 @@ msgstr "إغلاق قائمة الدعوات"
 msgid "Busy. Try again in a moment."
 msgstr "مشغول حاليًا. حاول مرة أخرى بعد لحظة."
 
+msgid "Pictures blocked. This message names more than one sender."
+msgstr "حُظرت الصور. تذكر هذه الرسالة أكثر من مرسِل."
+
+msgid "Pictures blocked. The display name uses {}, which doesn't match the sender's address."
+msgstr "حُظرت الصور. يستخدم اسم العرض {}، وهو لا يطابق عنوان المرسِل."
+
+msgid "Not addressed to you. Your address isn't in To or Cc."
+msgstr "ليست موجّهة إليك. عنوانك غير موجود في «إلى» أو «نسخة»."
+
+msgid "This message names more than one sender."
+msgstr "تذكر هذه الرسالة أكثر من مرسِل."
+
+msgid "The sender address uses look-alike letters: {}."
+msgstr "يستخدم عنوان المرسِل أحرفًا متشابهة الشكل: {}."
+
+msgid "A link in this message uses look-alike letters: {}."
+msgstr "يستخدم رابط في هذه الرسالة أحرفًا متشابهة الشكل: {}."
+
+msgid "The sender name uses look-alike letters similar to {}."
+msgstr "يستخدم اسم المرسِل أحرفًا متشابهة الشكل قريبة من {}."
+
+msgid "Pictures blocked. The sender address uses look-alike letters: {}."
+msgstr "حُظرت الصور. يستخدم عنوان المرسِل أحرفًا متشابهة الشكل: {}."
+
+msgid "Pictures blocked. A link in this message uses look-alike letters: {}."
+msgstr "حُظرت الصور. يستخدم رابط في هذه الرسالة أحرفًا متشابهة الشكل: {}."
+
+msgid "Pictures blocked. The sender name uses look-alike letters similar to {}."
+msgstr "حُظرت الصور. يستخدم اسم المرسِل أحرفًا متشابهة الشكل قريبة من {}."
+
 msgid "Create new subfolder"
 msgstr "إنشاء مجلد فرعي جديد"
 
