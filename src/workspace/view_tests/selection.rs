@@ -570,4 +570,34 @@ fn multi_selection_acts_on_gmail_virtual_imap_folder_copies() {
     assert_eq!(done["messages"], 2);
     assert_eq!(v.store.record("a", "Mail", "a").unwrap()["isRead"], true);
     assert_eq!(v.store.record("a", "Mail", "b").unwrap()["isRead"], true);
+
+    // Mixed selection in @star including a real IMAP folder whose name begins with `@` (`@Work`).
+    let mut inbox_msg = message("Inbox item", "Ann", "2026-12-09T09:00:00Z", "<i@x>", "");
+    inbox_msg["folder"] = json!("INBOX");
+    inbox_msg["flagged"] = json!(true);
+    let mut at_work_msg = message("AtWork item", "Bob", "2026-12-08T09:00:00Z", "<w@x>", "");
+    at_work_msg["folder"] = json!("@Work");
+    at_work_msg["flagged"] = json!(true);
+    let mut v2 = View::new(false, &[("i", inbox_msg), ("w", at_work_msg)]);
+    let folders2 = json!([
+        {"id":"INBOX","name":"Inbox","role":"inbox"},
+        {"id":"@Work","name":"@Work","role":""},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    v2.store.change_folders("a", Some(&folders2), None).unwrap();
+    v2.w.accounts = v2.store.accounts().unwrap();
+    v2.w.folder = "@star".into();
+    v2.w.refresh(&v2.ui).unwrap();
+    assert!(v2.run(Lane::List));
+    assert_eq!(v2.rows(), ["i", "w"]);
+    v2.w.pick(0, &v2.ui).unwrap();
+    v2.w.pick_with(1, true, false, &v2.ui).unwrap();
+    let req2 = v2.command("Mark read").unwrap().unwrap();
+    assert_eq!(req2["op"], "selection");
+    assert_eq!(req2["body"]["folders"]["i"], "INBOX");
+    assert_eq!(req2["body"]["folders"]["w"], "@Work");
+    let done2 = run_job(&v2, req2);
+    assert_eq!(done2["messages"], 2);
+    assert_eq!(v2.store.record("a", "Mail", "i").unwrap()["isRead"], true);
+    assert_eq!(v2.store.record("a", "Mail", "w").unwrap()["isRead"], true);
 }

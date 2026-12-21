@@ -11842,7 +11842,7 @@ impl Workspace {
         }
         let mut distinct_folders: std::collections::HashSet<&str> = Default::default();
         if let Some(anchor) = self.entries.iter().find(|e| e.id == self.row_id && e.child == self.row_child) {
-            if !anchor.folder.is_empty() && !anchor.folder.starts_with('@') {
+            if !anchor.folder.is_empty() {
                 distinct_folders.insert(anchor.folder.as_str());
                 for m in &target.messages {
                     target.message_folders.insert(m.clone(), anchor.folder.clone());
@@ -11856,8 +11856,7 @@ impl Workspace {
                 continue;
             }
             let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
-            let row_phys = (!row.folder.is_empty() && !row.folder.starts_with('@'))
-                .then_some(row.folder.as_str());
+            let row_phys = (!row.folder.is_empty()).then_some(row.folder.as_str());
             if let Some(rf) = row_phys {
                 distinct_folders.insert(rf);
             }
