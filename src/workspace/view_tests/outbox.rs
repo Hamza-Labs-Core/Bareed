@@ -129,7 +129,7 @@ fn plain_imap_uncertain_retry_requires_explicit_confirmation() {
     v.run(Lane::List);
     let pick = |v: &mut View, id: &str| {
         let idx = v.rows().iter().position(|r| r == id).unwrap();
-        v.w.pick_row(idx, &v.ui).unwrap();
+        v.w.pick(idx, &v.ui).unwrap();
         v.run(Lane::Detail);
     };
     pick(&mut v, &plain_id);
