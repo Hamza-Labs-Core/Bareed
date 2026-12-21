@@ -1322,7 +1322,10 @@ fn workers(
                             if !op.starts_with("categories-") {
                                 w.close_form(&ui);
                             }
-                            if op == "recover-list" {
+                            if op == "recover-list"
+                                || (op == "recover-deleted"
+                                    && v["items"].as_array().is_some_and(|a| !a.is_empty()))
+                            {
                                 w.recover_choices(&v, &ui);
                             }
                             if op == "cleanup-preview" {

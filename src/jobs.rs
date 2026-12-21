@@ -822,6 +822,58 @@ fn take_expected_account(config: &mut Value) -> Option<String> {
         .and_then(|o| o.remove("expectedAccount"))
         .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
 }
+/// Claims the account's sync lock before mutating folders or relocating cache
+/// state so folder renames/moves never race with an in-flight account sync.
+fn claim_folder_sync(s: &Store, account: &str) -> Result<AccountSync> {
+    let started = std::time::Instant::now();
+    let timeout = if cfg!(test) {
+        std::time::Duration::from_millis(150)
+    } else {
+        std::time::Duration::from_secs(3)
+    };
+    loop {
+        if let Ok(guard) = AccountSync::claim(s, account) {
+            return Ok(guard);
+        }
+        if started.elapsed() >= timeout {
+            return Err(crate::i18n::tr(
+                "This mailbox is syncing right now. Try the folder change again shortly.",
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Whether `provider` can atomically enforce conditional empty-only folder
+/// deletion without a TOCTOU race with concurrent mail delivery or subfolders.
+fn supports_atomic_if_empty_delete(provider: &str) -> bool {
+    provider == "sample"
+}
+
+fn has_hierarchy_prefix(folder: &str, root: &str, delim: &str) -> bool {
+    if !delim.is_empty() {
+        return folder.starts_with(&format!("{root}{delim}"));
+    }
+    [" / ", "/", "."]
+        .iter()
+        .any(|d| folder.starts_with(&format!("{root}{d}")))
+}
+
+#[derive(Default)]
+struct SampleFolderOutcome {
+    rows: Value,
+    created_id: Option<String>,
+    renamed: Option<(String, String, String)>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ServerRuleSync {
+    updated: usize,
+    failed: usize,
+    list_failed: bool,
+}
+
 /// A folder of the folder pane created under another, renamed, deleted,
 /// moved or copied. The provider does it and lists the folders again. A
 /// folder whose ID changed (IMAP names are IDs) takes its cached mail and
@@ -830,7 +882,10 @@ fn take_expected_account(config: &mut Value) -> Option<String> {
 /// pointed at it again. The change can be undone (`undo` in the body says
 /// how), but a folder made by Undo's own change can't be.
 fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value> {
+    let _sync_guard = claim_folder_sync(s, account)?;
+    s.resume_folder_relocation(account)?;
     let config = s.config(account)?;
+    let provider = val(&config, "/provider");
     let id = val(b, "/id");
     if op != "folder" {
         required(b, "/id")?;
@@ -838,14 +893,37 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
         return Err(crate::i18n::tr("Name the folder.").into());
     }
-    // Undoing a new folder takes it away only while nothing is in it.
-    if b["ifEmpty"] == true && !s.folder_message_ids(account, &id)?.is_empty() {
-        return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
-    }
     let before_rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
     let before: Vec<String> = before_rows.iter().map(|f| val(f, "/id")).collect();
-    let rows = if config["provider"] == "sample" {
-        sample_folders(&config, op, b)?
+    // Revalidate folder identity before executing an undo action.
+    if b["undoing"] == true {
+        if let Some(expected) = b["expectedId"].as_str() {
+            if expected != id {
+                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            }
+        }
+        if !before.iter().any(|f| f == &id) {
+            return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+        }
+    }
+    // Undoing a new folder takes it away only while nothing is in it, and
+    // only on providers that can enforce empty-only deletion atomically.
+    if b["ifEmpty"] == true {
+        if !supports_atomic_if_empty_delete(&provider) {
+            return Err(crate::i18n::tr(
+                "This mail server can't safely confirm the folder is empty before deleting it, so it was kept.",
+            )
+            .into());
+        }
+        if !s.folder_message_ids(account, &id)?.is_empty()
+            || before.iter().any(|f| f != &id && has_hierarchy_prefix(f, &id, ""))
+        {
+            return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+        }
+    }
+    let (rows, created_id, authoritative_rename) = if provider == "sample" {
+        let out = sample_folders(&config, op, b)?;
+        (out.rows, out.created_id, out.renamed)
     } else {
         let mut req = json!({"op":op,"id":id,"name":b["name"],"parent":b["parent"]});
         if b["permanent"] == true {
@@ -858,7 +936,17 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         if b["ifEmpty"] == true {
             req["ifEmpty"] = json!(true);
         }
-        call(s, &config, req)?["folders"].clone()
+        let reply = call(s, &config, req)?;
+        let created_id = (reply["created"] == true)
+            .then(|| val(&reply, "/createdId"))
+            .filter(|cid| !cid.is_empty());
+        let renamed = match (reply["renamedFrom"].as_str(), reply["renamedTo"].as_str()) {
+            (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() => {
+                Some((from.to_owned(), to.to_owned(), val(&reply, "/delimiter")))
+            }
+            _ => None,
+        };
+        (reply["folders"].clone(), created_id, renamed)
     };
     if !rows.is_array() {
         return Err(crate::i18n::tr("The mail server did not list the folders.").into());
@@ -869,50 +957,79 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         .flatten()
         .map(|f| val(f, "/id"))
         .collect();
-    let renamed = if matches!(op, "folder-rename" | "folder-move") { renamed_folders(&id, &before, &after) } else { Default::default() };
+    let auth_ref = authoritative_rename
+        .as_ref()
+        .map(|(f, t, d)| (f.as_str(), t.as_str(), d.as_str()));
+    let renamed = if matches!(op, "folder-rename" | "folder-move") {
+        renamed_folders_checked(&id, &before, &after, auth_ref)?
+    } else {
+        Default::default()
+    };
     let trashed = if op == "folder-delete" && b["permanent"] != true {
-        renamed_folders(&id, &before, &after)
+        renamed_folders_checked(&id, &before, &after, auth_ref)?
     } else {
         Default::default()
     };
     let names = folder_name_changes(&before_rows, &rows, &renamed);
     let (pins, sorted) = (s.favorite_folders(account)?, s.folder_sort(account)?);
-    s.change_folders(account, Some(&rows), None)?;
-    if !renamed.is_empty() {
-        s.rename_folder_settings(account, pins, sorted, &renamed)?;
+    let mut all_moves = renamed.clone();
+    for (old, new) in &trashed {
+        all_moves.insert(old.clone(), new.clone());
     }
-    for (old, new) in renamed.iter().chain(trashed.iter()) {
-        s.move_folder_cache(account, old, new)?;
-    }
-    for gone in before.iter().filter(|f| !after.contains(*f)) {
-        s.prune(account, gone, &Default::default())?;
-    }
+    let gone: Vec<String> = before
+        .iter()
+        .filter(|f| !after.contains(*f) && !all_moves.contains_key(*f))
+        .cloned()
+        .collect();
+    s.relocate_folders(account, &rows, pins, sorted, &all_moves, &renamed, &gone)?;
     let mut out = json!({"ok":true,"folders":rows,"renamed":renamed});
     if matches!(op, "folder-rename" | "folder-move") {
         let local = s.rename_rule_folders(account, &renamed)?;
-        let (server, failed) = server_rule_folders(s, &config, &names);
+        let srv = server_rule_folders(s, &config, &names);
         let mut note = String::new();
-        if local + server > 0 {
-            note = crate::i18n::tr_n("Updated {} rule that names this folder.", "Updated {} rules that name this folder.", (local + server) as i64);
+        if local + srv.updated > 0 {
+            note = crate::i18n::tr_n(
+                "Updated {} rule that names this folder.",
+                "Updated {} rules that name this folder.",
+                (local + srv.updated) as i64,
+            );
         }
-        if failed > 0 {
+        if srv.list_failed {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(crate::i18n::tr(
+                "Could not check server rules for the old folder; check them in Rules.",
+            ));
+            out["serverRulesFailed"] = json!(true);
+        }
+        if srv.failed > 0 {
             if !note.is_empty() {
                 note.push(' ');
             }
             note.push_str(&crate::i18n::tr_n(
                 "{} server rule still names the old folder; check it in Rules.",
                 "{} server rules still name the old folder; check them in Rules.",
-                failed as i64,
+                srv.failed as i64,
             ));
+            out["serverRulesFailed"] = json!(true);
         }
-        out["rulesUpdated"] = json!(local + server);
+        out["rulesUpdated"] = json!(local + srv.updated);
         if !note.is_empty() {
             out["note"] = json!(note);
         }
     }
     if b["undoing"] != true {
         let moved_ids = if op == "folder-delete" { &trashed } else { &renamed };
-        if let Some(inverse) = folder_inverse(op, b, &before, &after, moved_ids) {
+        if let Some(inverse) = folder_inverse(
+            &provider,
+            op,
+            b,
+            &before,
+            &after,
+            moved_ids,
+            created_id.as_deref(),
+        ) {
             s.record_folder_undo(account, inverse);
             out["undoable"] = json!(true);
         }
@@ -921,28 +1038,42 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
 }
 /// The folder job that puts a folder change back, from what the pane
 /// knew before it (`undo`: the folder's parent and name then): a new
-/// folder goes again while empty, a renamed one takes its name back, a
-/// moved one or one deleted to Deleted Items goes back where it was. A
-/// folder deleted for good, or copied, has none.
+/// folder goes again only on providers with atomic empty-only deletion
+/// and confirmed new creation; a renamed one takes its name back, a moved
+/// one or one deleted to Deleted Items goes back where it was. A folder
+/// deleted for good, or copied, has none.
 fn folder_inverse(
+    provider: &str,
     op: &str,
     b: &Value,
     before: &[String],
     after: &std::collections::HashSet<String>,
     renamed: &std::collections::HashMap<String, String>,
+    created_id: Option<&str>,
 ) -> Option<Value> {
     let undo = b.get("undo").filter(|u| u.is_object())?;
     let id = val(b, "/id");
     let now_id = renamed.get(&id).cloned().unwrap_or_else(|| id.clone());
     let body = match op {
         "folder" => {
-            let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
-            let [made] = fresh.as_slice() else { return None };
-            json!({"id":made,"permanent":true,"ifEmpty":true})
+            if !supports_atomic_if_empty_delete(provider) {
+                return None;
+            }
+            let made = created_id.filter(|cid| !cid.is_empty())?;
+            if before.iter().any(|f| f == made) || !after.contains(made) {
+                return None;
+            }
+            json!({"id":made,"permanent":true,"ifEmpty":true,"expectedId":made})
         }
-        "folder-rename" => json!({"id":now_id,"name":undo["name"]}),
-        "folder-move" => json!({"id":now_id,"parent":undo["parent"]}),
-        "folder-delete" if b["permanent"] != true && after.contains(&now_id) => json!({"id":now_id,"parent":undo["parent"]}),
+        "folder-rename" if after.contains(&now_id) => {
+            json!({"id":now_id,"name":undo["name"],"expectedId":now_id})
+        }
+        "folder-move" if after.contains(&now_id) => {
+            json!({"id":now_id,"parent":undo["parent"],"expectedId":now_id})
+        }
+        "folder-delete" if b["permanent"] != true && after.contains(&now_id) => {
+            json!({"id":now_id,"parent":undo["parent"],"expectedId":now_id})
+        }
         _ => return None,
     };
     let op = match op {
@@ -973,15 +1104,37 @@ fn folder_name_changes(
 }
 /// Points the server's Sieve rules (IMAP's ManageSieve, Proton's filters)
 /// that file into a renamed folder at its new name. Microsoft and Gmail
-/// rules name folders by ID, which stays. Returns how many rules changed
-/// and how many could not be.
-fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) -> (usize, usize) {
-    if names.is_empty() || !matches!(config["provider"].as_str(), Some("imap" | "proton-native")) {
-        return (0, 0);
+/// rules name folders by ID, which stays. Distinguishes unsupported providers
+/// from failed rule discovery or update failures.
+fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) -> ServerRuleSync {
+    if names.is_empty()
+        || !matches!(config["provider"].as_str(), Some("imap" | "proton-native"))
+        || config["google"] == true
+    {
+        return ServerRuleSync::default();
     }
-    let Ok(list) = call(s, config, json!({"op":"server-rules","change":{"kind":"list"}})) else { return (0, 0) };
-    let (mut done, mut failed) = (0, 0);
-    for rule in list["rules"].as_array().into_iter().flatten() {
+    let list = match call(s, config, json!({"op":"server-rules","change":{"kind":"list"}})) {
+        Ok(list) => list,
+        Err(_) => {
+            return ServerRuleSync {
+                updated: 0,
+                failed: 0,
+                list_failed: true,
+            };
+        }
+    };
+    if list["unsupported"] == true {
+        return ServerRuleSync::default();
+    }
+    let Some(rules) = list["rules"].as_array() else {
+        return ServerRuleSync {
+            updated: 0,
+            failed: 0,
+            list_failed: true,
+        };
+    };
+    let (mut updated, mut failed) = (0, 0);
+    for rule in rules {
         let (field, script) = match (rule["script"].as_str(), rule["Sieve"].as_str()) {
             (Some(x), _) => ("script", x),
             (None, Some(x)) => ("Sieve", x),
@@ -991,42 +1144,74 @@ fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) ->
         let mut patch = json!({});
         patch[field] = json!(new);
         match call(s, config, json!({"op":"server-rules","change":{"kind":"update","before":rule,"patch":patch}})) {
-            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true && v["conflict"] != true && v["unsupported"] != true => done += 1,
+            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true && v["conflict"] != true && v["unsupported"] != true => updated += 1,
             _ => failed += 1,
         }
     }
-    (done, failed)
+    ServerRuleSync {
+        updated,
+        failed,
+        list_failed: false,
+    }
 }
-/// The new IDs of folder `id` and the folders under it, where the folder's
-/// name is its ID (IMAP): the one folder that is new, and the same endings
-/// under it. Empty when the IDs stayed (Microsoft, native Proton).
-fn renamed_folders(
+/// The new IDs of folder `id` and its hierarchy-delimited subfolders where the
+/// folder's name is its ID (IMAP/sample). Uses authoritative old/new IDs and
+/// delimiter from the provider when available, and rejects ambiguity instead
+/// of guessing the shortest fresh folder ID.
+fn renamed_folders_checked(
     id: &str,
     before: &[String],
     after: &std::collections::HashSet<String>,
-) -> std::collections::HashMap<String, String> {
+    authoritative: Option<(&str, &str, &str)>,
+) -> Result<std::collections::HashMap<String, String>> {
     let mut out = std::collections::HashMap::new();
     if after.contains(id) {
-        return out;
+        return Ok(out);
     }
-    let under: Vec<&String> = before.iter().filter(|f| f.starts_with(id) && !after.contains(*f)).collect();
-    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
-    // The folder's new name takes every folder under it along.
-    let Some(root) = fresh
+    if let Some((old, new, delim)) = authoritative {
+        if old != id || new.is_empty() || !after.contains(new) {
+            return Err(crate::i18n::tr("The mail server returned an unexpected renamed folder.").into());
+        }
+        out.insert(id.to_owned(), new.to_owned());
+        if !delim.is_empty() {
+            for f in before {
+                if f != id && has_hierarchy_prefix(f, id, delim) && !after.contains(f) {
+                    let mapped = format!("{new}{}", &f[id.len()..]);
+                    if !after.contains(&mapped) {
+                        return Err(crate::i18n::tr("The mail server returned an unexpected renamed folder.").into());
+                    }
+                    out.insert(f.clone(), mapped);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let under: Vec<&String> = before
         .iter()
-        .filter(|root| under.iter().all(|f| after.contains(&format!("{root}{}", &f[id.len()..]))))
-        .min_by_key(|root| root.len())
-    else {
-        return out;
-    };
-    for f in under {
-        out.insert(f.clone(), format!("{root}{}", &f[id.len()..]));
+        .filter(|f| (f.as_str() == id || has_hierarchy_prefix(f, id, "")) && !after.contains(*f))
+        .collect();
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
+    let matching: Vec<&String> = fresh
+        .into_iter()
+        .filter(|root| {
+            under
+                .iter()
+                .all(|f| after.contains(&format!("{root}{}", &f[id.len()..])))
+        })
+        .collect();
+    match matching.as_slice() {
+        [root] => {
+            for f in under {
+                out.insert(f.clone(), format!("{root}{}", &f[id.len()..]));
+            }
+            Ok(out)
+        }
+        _ => Err(crate::i18n::tr("The mail server returned an unexpected renamed folder.").into()),
     }
-    out
 }
 /// The sample mailbox's folders after a folder command: names are IDs, and
 /// a subfolder's name is its parent's, " / ", then its own, as Outlook's are.
-fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
+fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<SampleFolderOutcome> {
     let mut rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
     let id = val(b, "/id");
     let parent = val(b, "/parent");
@@ -1034,6 +1219,8 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
     let inside = |f: &str, root: &str| f == root || f.starts_with(&format!("{root} / "));
     let own = |f: &str| f.rsplit(" / ").next().unwrap_or(f).to_owned();
     let exists = |rows: &[Value], name: &str| rows.iter().any(|f| val(f, "/id").eq_ignore_ascii_case(name));
+    let mut created_id = None;
+    let mut renamed = None;
     match op {
         "folder" => {
             let name = under(&parent, &required(b, "/name")?);
@@ -1041,8 +1228,17 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
                 return Err(crate::i18n::tr("Folder already exists.").into());
             }
             rows.push(json!({"id":name,"name":name,"role":""}));
+            created_id = Some(name);
         }
-        "folder-delete" => rows.retain(|f| !inside(&val(f, "/id"), &id)),
+        "folder-delete" => {
+            if b["ifEmpty"] == true && rows.iter().any(|f| {
+                let fid = val(f, "/id");
+                fid != id && inside(&fid, &id)
+            }) {
+                return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+            }
+            rows.retain(|f| !inside(&val(f, "/id"), &id));
+        }
         "folder-rename" | "folder-move" => {
             if op == "folder-move" && inside(&parent, &id) {
                 return Err(crate::i18n::tr("A folder can't go inside itself.").into());
@@ -1057,11 +1253,12 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
             for f in rows.iter_mut() {
                 let fid = val(f, "/id");
                 if inside(&fid, &id) {
-                    let renamed = format!("{base}{}", &fid[id.len()..]);
-                    f["id"] = json!(renamed);
-                    f["name"] = json!(renamed);
+                    let renamed_id = format!("{base}{}", &fid[id.len()..]);
+                    f["id"] = json!(renamed_id);
+                    f["name"] = json!(renamed_id);
                 }
             }
+            renamed = Some((id, base, " / ".to_owned()));
         }
         "folder-copy" => {
             let base = under(&parent, &own(&id));
@@ -1072,7 +1269,11 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
         }
         _ => return Err(crate::i18n::tr("Unknown operation.").into()),
     }
-    Ok(Value::Array(rows))
+    Ok(SampleFolderOutcome {
+        rows: Value::Array(rows),
+        created_id,
+        renamed,
+    })
 }
 /// Marks every message of the folders read, as Outlook's Mark all as read
 /// does, through the same folder work as Empty folder.
@@ -2639,6 +2840,7 @@ impl Drop for Snapshot<'_> {
 }
 fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
+    s.resume_folder_relocation(account)?;
     let config = s.config(account)?;
     if config["provider"] == "sample" {
         return Ok(json!({}));
@@ -4160,7 +4362,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if b["messages"].is_array() {
                 let mut body = b.clone();
                 body["action"] = action;
-                return run_at(s, account, json!({"op":"conversation","body":body}), now);
+                let target_op = if b["selection"] == true || val(b, "/conversation").is_empty() {
+                    "selection"
+                } else {
+                    "conversation"
+                };
+                return run_at(s, account, json!({"op":target_op,"body":body}), now);
             }
             s.mail_action(account, &id, action)?;
         }
@@ -4478,8 +4685,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return folder_change(s, account, &op, b);
         }
         "folder" => {
+            let _sync_guard = claim_folder_sync(s, account)?;
+            s.resume_folder_relocation(account)?;
             let name = required(b, "/name")?;
             let config = s.config(account)?;
+            let provider = val(&config, "/provider");
             if config["folders"]
                 .as_array()
                 .into_iter()
@@ -4488,17 +4698,29 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             {
                 return Err(crate::i18n::tr("Folder already exists.").into());
             }
-            if config["provider"] == "sample" {
+            let created_id = if provider == "sample" {
                 s.change_folders(account, None, Some(&name))?;
+                Some(name.clone())
             } else {
                 let result = call(s, &config, json!({"op":"folder","name":name}))?;
                 s.change_folders(account, Some(&result["folders"]), None)?;
-            }
+                (result["created"] == true)
+                    .then(|| val(&result, "/createdId"))
+                    .filter(|cid| !cid.is_empty())
+            };
             if b["undo"].is_object() {
                 let before: Vec<String> = config["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
                 let after: std::collections::HashSet<String> =
                     s.config(account)?["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
-                if let Some(inverse) = folder_inverse("folder", b, &before, &after, &Default::default()) {
+                if let Some(inverse) = folder_inverse(
+                    &provider,
+                    "folder",
+                    b,
+                    &before,
+                    &after,
+                    &Default::default(),
+                    created_id.as_deref(),
+                ) {
                     s.record_folder_undo(account, inverse);
                     return Ok(json!({"ok":true,"undoable":true}));
                 }
@@ -4566,12 +4788,49 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             let result = call(s, &config, json!({"op":"recover-deleted","ids":ids}))?;
             let count = result["recovered"].as_i64().unwrap_or(0);
-            let _ = sync(s, account, now);
-            return Ok(json!({"ok":true,"note":crate::i18n::tr_n(
-                "Recovered {} item to Deleted Items.",
-                "Recovered {} items to Deleted Items.",
-                count,
-            )}));
+            let recovered_ids = result["recoveredIds"].clone();
+            let failed = result["failed"].as_array().cloned().unwrap_or_default();
+            let failed_ids = result["failedIds"].clone();
+            if count > 0 {
+                let _ = sync(s, account, now);
+            }
+            if !failed.is_empty() {
+                let note = if count > 0 {
+                    let total = count + failed.len() as i64;
+                    crate::i18n::tr_fmt(
+                        "Recovered {} of {} items to Deleted Items. {} could not be recovered; retry the remaining items.",
+                        &[&count, &total, &(failed.len() as i64)],
+                    )
+                } else {
+                    crate::i18n::tr_n(
+                        "Could not recover {} item. Try restoring it again.",
+                        "Could not recover {} items. Try restoring them again.",
+                        failed.len() as i64,
+                    )
+                };
+                return Ok(json!({
+                    "ok": count > 0,
+                    "partial": count > 0,
+                    "recovered": count,
+                    "recoveredIds": recovered_ids,
+                    "failed": failed,
+                    "failedIds": failed_ids,
+                    "items": failed,
+                    "note": note,
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "recovered": count,
+                "recoveredIds": recovered_ids,
+                "failed": [],
+                "failedIds": [],
+                "note": crate::i18n::tr_n(
+                    "Recovered {} item to Deleted Items.",
+                    "Recovered {} items to Deleted Items.",
+                    count,
+                ),
+            }));
         }
         "rule" => {
             required(b, "/name")?;
@@ -8042,4 +8301,199 @@ fn schedule_change_waits_for_a_timer_pass() {
         drop(guard);
         assert_eq!(change.join().unwrap()["cancelled"], true);
     });
+}
+
+#[test]
+fn folder_inverse_never_records_undo_for_alreadyexists_unrelated_or_non_atomic_providers() {
+    let before = vec!["Inbox".to_owned(), "Projects".to_owned()];
+    let after: std::collections::HashSet<String> = ["Inbox", "Projects", "Unrelated"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let body = json!({"name":"Projects","undo":{}});
+    // 1. ALREADYEXISTS (created_id = None) with an unrelated newly discovered folder: NO undo!
+    assert!(
+        folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), None).is_none(),
+        "ALREADYEXISTS + unrelated folder must never produce delete undo"
+    );
+    // 2. Preexisting folder passed as created_id: NO undo!
+    assert!(
+        folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), Some("Projects")).is_none(),
+        "preexisting folder must never produce delete undo"
+    );
+    // 3. Non-atomic providers (imap, outlook, proton-native) never get destructive creation undo.
+    for provider in ["imap", "outlook", "proton-native"] {
+        assert!(
+            folder_inverse(provider, "folder", &body, &before, &after, &Default::default(), Some("Unrelated")).is_none(),
+            "{provider} must not offer non-atomic creation undo"
+        );
+    }
+    // 4. Sample provider with confirmed new created_id gets undo with expectedId.
+    let inv = folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), Some("Unrelated")).unwrap();
+    assert_eq!(inv["op"], "folder-delete");
+    assert_eq!(inv["body"]["id"], "Unrelated");
+    assert_eq!(inv["body"]["expectedId"], "Unrelated");
+    assert_eq!(inv["body"]["ifEmpty"], true);
+}
+
+#[test]
+fn renamed_folders_checked_requires_hierarchy_delimiters_and_rejects_ambiguity() {
+    let before = vec![
+        "Inbox".to_owned(),
+        "Projects".to_owned(),
+        "Projects/2026".to_owned(),
+        "Projects2".to_owned(),
+    ];
+    let after: std::collections::HashSet<String> = ["Inbox", "Work", "Work/2026", "Projects2"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // Authoritative rename maps Projects and Projects/2026, leaving sibling Projects2 untouched.
+    let mapped = renamed_folders_checked("Projects", &before, &after, Some(("Projects", "Work", "/"))).unwrap();
+    assert_eq!(mapped.get("Projects").map(String::as_str), Some("Work"));
+    assert_eq!(mapped.get("Projects/2026").map(String::as_str), Some("Work/2026"));
+    assert!(!mapped.contains_key("Projects2"));
+
+    // Ambiguous fallback with two fresh compatible roots must be rejected instead of picking shortest.
+    let before_simple = vec!["Inbox".to_owned(), "Old".to_owned()];
+    let after_ambig: std::collections::HashSet<String> = ["Inbox", "A", "Longer"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        renamed_folders_checked("Old", &before_simple, &after_ambig, None).is_err(),
+        "ambiguous fresh folders must be rejected rather than guessing shortest"
+    );
+}
+
+#[test]
+fn folder_change_serializes_with_account_sync_and_validates_undo_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "sample",
+        &json!({"id":"sample","provider":"sample","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},
+            {"id":"Projects","name":"Projects","role":""}
+        ]}),
+    )
+    .unwrap();
+    // While AccountSync is held, folder changes serialize and time out cleanly rather than racing sync.
+    let guard = AccountSync::claim(&s, "sample").unwrap();
+    let err = execute(&s, "sample", json!({"op":"folder-rename","body":{"id":"Projects","name":"Work"}}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("syncing"), "{err}");
+    drop(guard);
+
+    // Undo rejects mismatched folder identity (expectedId != id or folder disappeared).
+    s.record_folder_undo(
+        "sample",
+        json!({"op":"folder-delete","body":{"id":"Projects","permanent":true,"ifEmpty":true,"expectedId":"Other"}}),
+    );
+    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
+    assert!(err.contains("changed"), "{err}");
+    assert!(s.config("sample").unwrap()["folders"].as_array().unwrap().iter().any(|f| f["id"] == "Projects"));
+}
+
+#[test]
+fn server_rule_folders_distinguishes_unsupported_from_failed_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // Microsoft/Google/sample are unsupported for Sieve fileinto -> list_failed is false.
+    let names = vec![("Projects".to_owned(), "Work".to_owned())];
+    assert_eq!(
+        server_rule_folders(&s, &json!({"id":"a","provider":"outlook"}), &names),
+        ServerRuleSync { updated: 0, failed: 0, list_failed: false }
+    );
+    assert_eq!(
+        server_rule_folders(&s, &json!({"id":"a","provider":"imap","google":true}), &names),
+        ServerRuleSync { updated: 0, failed: 0, list_failed: false }
+    );
+    // Unreachable IMAP server-rules list surfaces list_failed = true instead of silent (0, 0).
+    let broken_imap = json!({"id":"a","provider":"imap","imapHost":"127.0.0.1","imapPort":1,"smtpHost":"127.0.0.1","smtpPort":1,"email":"a@x.test","password":"p"});
+    let res = server_rule_folders(&s, &broken_imap, &names);
+    assert!(res.list_failed, "failed server-rule lookup must be surfaced: {res:?}");
+}
+
+#[test]
+fn recover_deleted_partial_success_syncs_recovered_and_offers_only_failed_for_retry() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_http = attempt.clone();
+    let sync_hits = Arc::new(AtomicUsize::new(0));
+    let sync_hits_http = sync_hits.clone();
+    let (base, _log) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or_default();
+        match (r.method.as_str(), path) {
+            ("GET", "/v1.0/me/mailFolders/recoverableitemsdeletions/messages") => (
+                200,
+                json!({"value":[
+                    {"id":"gone-1","subject":"First","receivedDateTime":"2026-11-01T09:00:00Z","from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}}},
+                    {"id":"gone-2","subject":"Second","receivedDateTime":"2026-12-01T09:00:00Z","from":{"emailAddress":{"name":"Bob","address":"bob@x.test"}}}
+                ]})
+                .to_string(),
+            ),
+            ("POST", "/v1.0/me/messages/gone-1/move") => (200, json!({"id":"restored-1"}).to_string()),
+            ("POST", "/v1.0/me/messages/gone-2/move") => {
+                if attempt_http.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (500, json!({"error":{"code":"ErrorInternalServerError"}}).to_string())
+                } else {
+                    (200, json!({"id":"restored-2"}).to_string())
+                }
+            }
+            ("GET", "/v1.0/me/mailFolders") => {
+                sync_hits_http.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    json!({"value":[
+                        {"id":"in","displayName":"Inbox","childFolderCount":0},
+                        {"id":"del","displayName":"Deleted Items","childFolderCount":0}
+                    ]})
+                    .to_string(),
+                )
+            }
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"in","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id":"del","displayName":"Deleted Items"}).to_string()),
+            ("GET", p) if p.contains("/messages/delta") => (200, json!({"value":[],"@odata.deltaLink":"delta-1"}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "email": "me@outlook.com",
+            "homeId": "u.9188040d-6c67-4c5b-b112-36a304b66dad",
+            "oauth": {"accessToken": "live", "expiresAt": Utc::now().timestamp() + 3600, "refreshToken": "r"},
+            "folders": [
+                {"id": "in", "name": "Inbox", "role": "inbox"},
+                {"id": "del", "name": "Deleted Items", "role": "trash"}
+            ],
+            "testEnv": {"graph": format!("{base}/v1.0"), "authority": base}
+        }))
+        .unwrap();
+
+    // First attempt: gone-1 succeeds, gone-2 fails -> partial=true, sync ran, items=[gone-2].
+    let partial = execute(&s, &acct, json!({"op":"recover-deleted","body":{"ids":["gone-1","gone-2"]}})).unwrap();
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["recovered"], 1);
+    assert_eq!(partial["recoveredIds"], json!(["gone-1"]));
+    assert_eq!(partial["failedIds"], json!(["gone-2"]));
+    assert_eq!(partial["items"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["items"][0]["id"], "gone-2");
+    assert!(sync_hits.load(Ordering::SeqCst) > 0, "sync must run after partial recovery");
+
+    // Retry ONLY the failed item -> succeeds completely with no remaining failures.
+    let retry_ids: Vec<String> = partial["items"].as_array().unwrap().iter().map(|i| val(i, "/id")).collect();
+    assert_eq!(retry_ids, ["gone-2"]);
+    let done = execute(&s, &acct, json!({"op":"recover-deleted","body":{"ids":retry_ids}})).unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["recovered"], 1);
+    assert_eq!(done["failed"], json!([]));
 }

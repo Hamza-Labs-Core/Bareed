@@ -6898,6 +6898,42 @@ msgstr[3] "تم تحديد {} عناصر."
 msgstr[4] "تم تحديد {} عنصراً."
 msgstr[5] "تم تحديد {} عنصر."
 
+msgid "The mail server returned an incomplete folder list."
+msgstr "أعاد خادم البريد قائمة مجلدات غير مكتملة."
+
+msgid "This mail server can't safely confirm the folder is empty before deleting it, so it was kept."
+msgstr "لا يمكن لخادم البريد التأكد بأمان من خلو المجلد قبل حذفه، لذلك تم الإبقاء عليه."
+
+msgid "This mailbox is syncing right now. Try the folder change again shortly."
+msgstr "يجري مزامنة صندوق البريد الآن. حاول تغيير المجلد مرة أخرى بعد قليل."
+
+msgid "This folder has changed, so the undo was skipped."
+msgstr "لقد تغير هذا المجلد، لذلك تم تخطي التراجع."
+
+msgid "Could not check server rules for the old folder; check them in Rules."
+msgstr "تعذر التحقق من قواعد الخادم للمجلد القديم؛ راجعها في القواعد."
+
+msgid "The mail server returned an unexpected renamed folder."
+msgstr "أعاد خادم البريد مجلداً مُعاداً تسميته غير متوقع."
+
+msgid "Another message already uses the destination folder's server identity."
+msgstr "تستخدم رسالة أخرى بالفعل معرّف الخادم الخاص بالمجلد الوجهة."
+
+msgid "Recovered {} of {} items to Deleted Items. {} could not be recovered; retry the remaining items."
+msgstr "تمت استعادة {} من {} عنصراً إلى العناصر المحذوفة. تعذرت استعادة {}؛ أعد محاولة العناصر المتبقية."
+
+msgid "Could not recover {} item. Try restoring it again."
+msgid_plural "Could not recover {} items. Try restoring them again."
+msgstr[0] "لم تتعذر استعادة أي عنصر."
+msgstr[1] "تعذرت استعادة عنصر واحد. حاول استعادته مرة أخرى."
+msgstr[2] "تعذرت استعادة عنصرين. حاول استعادتهما مرة أخرى."
+msgstr[3] "تعذرت استعادة {} عناصر. حاول استعادتها مرة أخرى."
+msgstr[4] "تعذرت استعادة {} عنصراً. حاول استعادتها مرة أخرى."
+msgstr[5] "تعذرت استعادة {} عنصر. حاول استعادتها مرة أخرى."
+
+msgid "{}, selected"
+msgstr "{}، محدد"
+
 msgid "Changed {} message."
 msgid_plural "Changed {} messages."
 msgstr[0] "لم تتغير أي رسالة."

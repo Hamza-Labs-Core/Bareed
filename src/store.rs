@@ -186,6 +186,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-layout",
     "folder-coverage",
     "folder-job",
+    "folder-relocate",
     "folder-target",
     "focused-reindex",
     "junk-filtered",
@@ -943,6 +944,10 @@ pub struct Store {
     /// after locking the hinted `record(Mail, id)` and before locking `remote`.
     #[cfg(test)]
     pub remote_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot hook run inside `clean_up` right before the write transaction
+    /// locks candidate and superseding messages, for concurrency tests.
+    #[cfg(test)]
+    pub cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -1648,6 +1653,8 @@ impl Store {
             #[cfg(test)]
             remote_hook: Mutex::new(None),
             #[cfg(test)]
+            cleanup_hook: Mutex::new(None),
+            #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             #[cfg(test)]
             fail_index_id: Mutex::new(None),
@@ -1726,6 +1733,8 @@ impl Store {
                 #[cfg(test)]
                 remote_hook,
                 #[cfg(test)]
+                cleanup_hook,
+                #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
                 fail_index_id,
@@ -1795,6 +1804,8 @@ impl Store {
                 ack_hook,
                 #[cfg(test)]
                 remote_hook,
+                #[cfg(test)]
+                cleanup_hook,
                 #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
@@ -1869,6 +1880,7 @@ impl Store {
         store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
         for account in store.accounts()? {
+            store.resume_folder_relocation(&account.id)?;
             store.recover_folders(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
@@ -3109,28 +3121,6 @@ impl Store {
             return Ok(None);
         };
         Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
-    }
-
-    /// Keeps the Favorites and the sorted folders of `account` through a
-    /// rename or a move that gave folders new IDs: `pins` and `sorted` are
-    /// the lists as they were before the folders changed.
-    pub fn rename_folder_settings(
-        &self,
-        account: &str,
-        pins: Option<Vec<String>>,
-        sorted: Option<Vec<String>>,
-        renamed: &std::collections::HashMap<String, String>,
-    ) -> Result<()> {
-        let map = |ids: Vec<String>| -> Vec<String> {
-            ids.into_iter().map(|id| renamed.get(&id).cloned().unwrap_or(id)).collect()
-        };
-        if let Some(pins) = pins {
-            self.save_favorite_folders(account, &map(pins))?;
-        }
-        if let Some(sorted) = sorted {
-            self.save_folder_sort(account, &map(sorted))?;
-        }
-        Ok(())
     }
 
     /// Saves [`Self::folder_sort`], never for an account already removed.
@@ -5929,7 +5919,7 @@ impl Store {
     pub fn selection_action(&self, account: &str, folder: &str, ids: &[String], action: &Value) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
-            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize"
+            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize" | "classify" | "snooze" | "wake"
         ) {
             return Err(crate::i18n::tr("This command works on one item at a time.").into());
         }
@@ -6016,7 +6006,12 @@ impl Store {
                     return Err(crate::i18n::tr("The message has moved since the reply was started.").into());
                 }
                 if let Some((folder, "")) = conversation {
-                    if old["pendingPurge"].is_string() || old["folder"] != folder {
+                    let folder_ok = if folder == "@snoozed" && action["type"] == "wake" {
+                        old["wakeAt"].is_number()
+                    } else {
+                        old["folder"] == folder
+                    };
+                    if old["pendingPurge"].is_string() || !folder_ok {
                         continue;
                     }
                 }

@@ -1215,3 +1215,58 @@ fn sort_sidebar_keeps_subtrees_contiguous_when_a_view_sits_between_folders() {
     let ids: Vec<&str> = list.iter().map(|f| f.0.as_str()).collect();
     assert_eq!(ids, vec!["A", "A/child", "Z", "All"], "intervening view must not split A from A/child");
 }
+
+#[test]
+fn foreign_favorite_removal_uses_stable_account_and_folder_identity() {
+    let _l = english();
+    let mut v = pane();
+    let mut second = v.w.accounts[0].clone();
+    second.id = "b".into();
+    second.email = "b@example.test".into();
+    v.w.accounts.push(second);
+    v.w.favorite_folders.insert("b".into(), vec!["Projects".into(), "Clients".into()]);
+    v.w.refresh(&v.ui).unwrap();
+    let own = v.w.favorites_sidebar(&v.w.sidebar()).len();
+    // Open context menu on foreign favorite "Clients" (second foreign favorite).
+    let target = format!("favorite:{}", own + 1);
+    let m = v.w.folder_context(&target);
+    assert_eq!(ids(&m), [REMOVE_FAVORITE]);
+    // Mutate BOTH own favorites and foreign favorites order BEFORE executing the menu command!
+    v.w.favorite_folders.insert("a".into(), vec!["Inbox".into(), "Projects".into(), "Clients".into()]);
+    v.w.favorite_folders.insert("b".into(), vec!["Clients".into(), "Projects".into()]);
+    // Executing Remove from Favorites must remove ONLY ("b", "Clients"), NOT "Projects" now at the old index!
+    let out = v.w.folder_command(REMOVE_FAVORITE, &v.ui).unwrap();
+    let saved = out.save.expect("should persist updated foreign favorites");
+    let (acct, remaining): (String, Vec<String>) =
+        serde_json::from_str(saved.strip_prefix("favorite-folders:").unwrap()).unwrap();
+    assert_eq!(acct, "b");
+    assert_eq!(remaining, vec!["Projects".to_owned()]);
+    assert_eq!(v.w.favorite_folders["b"], vec!["Projects".to_owned()]);
+
+    // If the captured foreign favorite was already removed before execution, it is a safe no-op.
+    let own = v.w.favorites_sidebar(&v.w.sidebar()).len();
+    assert_eq!(ids(&v.w.folder_context(&format!("favorite:{own}"))), [REMOVE_FAVORITE]);
+    v.w.favorite_folders.insert("b".into(), vec!["Inbox".into()]);
+    let out = v.w.folder_command(REMOVE_FAVORITE, &v.ui).unwrap();
+    assert!(out.save.is_none(), "stale foreign favorite removal must do nothing");
+    assert_eq!(v.w.favorite_folders["b"], vec!["Inbox".to_owned()]);
+}
+
+#[test]
+fn cleanup_confirmation_button_is_localized_in_arabic() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    let mut v = pane();
+    crate::i18n::apply_ui_lang(&v.ui);
+    v.w.cleanup_choices(
+        &json!({"folder":"Inbox","items":[{"id":"m1","subject":"Lunch","from":"Ann","received":"2026-12-01T09:00:00Z"}]}),
+        &v.ui,
+    );
+    shown(&v);
+    let expected = crate::i18n::tr("Move to Deleted Items");
+    assert_eq!(expected, "نقل إلى العناصر المحذوفة");
+    assert!(
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, expected).next().is_some(),
+        "Arabic confirmation button must render translated label {expected:?}"
+    );
+    v.ui.hide().unwrap();
+}

@@ -1566,3 +1566,29 @@ fn folder_pane_commands_rewrite_proton_folders() {
     let refused = jobs::execute(&store, "a", json!({"op":"folder-rename","body":{"id":"0","name":"Mine"}}));
     assert!(refused.is_err());
 }
+
+#[test]
+fn proton_native_refuses_if_empty_folder_delete_without_deleting_label() {
+    let (base, log) = fixtures::http(|r| {
+        let result = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/labels?Type=3") => json!({"Code":1000,"Labels":[
+                {"ID":"f1","Name":"Trips","Path":"Trips","Color":"#123456","ParentID":null}]}),
+            ("GET", "/core/v4/labels?Type=1") => json!({"Code":1000,"Labels":[]}),
+            _ => json!({"Code":1000}),
+        };
+        (200, result.to_string())
+    });
+    let (_, res) = crate::provider::tests::run_with(
+        json!({"config":config(&base),"op":"folder-delete","id":"f1","permanent":true,"ifEmpty":true}),
+        &[],
+    );
+    assert!(res.is_err(), "native Proton must refuse ifEmpty deletion");
+    let deletes: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE")
+        .cloned()
+        .collect();
+    assert!(deletes.is_empty(), "native Proton must not issue DELETE on ifEmpty: {deletes:?}");
+}

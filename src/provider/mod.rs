@@ -907,12 +907,18 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         // Outlook moves a deleted folder, with its contents,
                         // into Deleted Items; one already there goes for good.
                         "folder-delete" if data["permanent"] == true => {
-                            // Undo takes a new folder away only while nothing is in it.
+                            // Graph has no atomic empty-only delete precondition:
+                            // GET counts followed by DELETE is a TOCTOU race with
+                            // delivery or subfolder creation, so fail closed.
                             if data["ifEmpty"] == true {
                                 let f = g.req("GET", &path, &[("$select", "totalItemCount,childFolderCount")], None)?;
                                 if f["totalItemCount"].as_u64() != Some(0) || f["childFolderCount"].as_u64() != Some(0) {
                                     return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
                                 }
+                                return Err(crate::i18n::tr(
+                                    "This mail server can't safely confirm the folder is empty before deleting it, so it was kept.",
+                                )
+                                .into());
                             }
                             g.req("DELETE", &path, &[], None)?;
                         }
@@ -946,29 +952,52 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "recover-deleted" => {
                     // Only the items picked, and only ones still recoverable.
+                    // Record per-item outcomes so partial success refreshes
+                    // restored items and offers only failed items for retry.
                     let picked: std::collections::HashSet<String> =
                         data["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                    let mut ids = vec![];
+                    let mut items = vec![];
                     g.pages(
                         "/me/mailFolders/recoverableitemsdeletions/messages",
-                        &[("$select", "id"), ("$top", "100")],
+                        &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
                         |m| {
                             let id = val(&m, "/id");
-                            if picked.contains(&id) {
-                                ids.push(id);
+                            if !id.is_empty() && picked.contains(&id) {
+                                items.push(json!({
+                                    "id": id,
+                                    "subject": val(&m, "/subject"),
+                                    "from": val(&m, "/from/emailAddress/name"),
+                                    "address": val(&m, "/from/emailAddress/address"),
+                                    "received": val(&m, "/receivedDateTime"),
+                                }));
                             }
                             Ok(())
                         },
                     )?;
-                    for id in ids.iter().filter(|id| !id.is_empty()) {
-                        g.req(
+                    let mut recovered_ids = vec![];
+                    let mut failed = vec![];
+                    for mut item in items {
+                        let id = val(&item, "/id");
+                        match g.req(
                             "POST",
-                            &format!("/me/messages/{}/move", graph::quote(id)),
+                            &format!("/me/messages/{}/move", graph::quote(&id)),
                             &[],
                             Some(&json!({"destinationId":"deleteditems"})),
-                        )?;
+                        ) {
+                            Ok(_) => recovered_ids.push(id),
+                            Err(e) => {
+                                item["error"] = json!(e.to_string());
+                                failed.push(item);
+                            }
+                        }
                     }
-                    io.emit(&json!({"recovered":ids.len()}))
+                    let failed_ids: Vec<String> = failed.iter().map(|f| val(f, "/id")).collect();
+                    io.emit(&json!({
+                        "recovered": recovered_ids.len(),
+                        "recoveredIds": recovered_ids,
+                        "failed": failed,
+                        "failedIds": failed_ids,
+                    }))
                 }
                 "folder" => {
                     let parent = val(&data, "/parent");
@@ -977,17 +1006,26 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     } else {
                         format!("/me/mailFolders/{}/childFolders", graph::quote(&parent))
                     };
-                    if let Err(e) = g.req(
+                    let mut created = false;
+                    let mut created_id = String::new();
+                    match g.req(
                         "POST",
                         &path,
                         &[],
                         Some(&json!({"displayName":val(&data, "/name")})),
                     ) {
-                        if data["ensure"] != true || graph::status_of(e.as_ref()) != Some(409) {
-                            return Err(e);
+                        Ok(made) => {
+                            created_id = val(&made, "/id");
+                            created = !created_id.is_empty();
                         }
+                        Err(e) if data["ensure"] == true && graph::status_of(e.as_ref()) == Some(409) => {}
+                        Err(e) => return Err(e),
                     }
-                    io.emit(&json!({"folders":g.folders()?}))
+                    let mut out = json!({"folders":g.folders()?,"created":created});
+                    if created {
+                        out["createdId"] = json!(created_id);
+                    }
+                    io.emit(&out)
                 }
                 "server-rules" => {
                     let consent = crate::server_rules::CONSENT;
@@ -1213,30 +1251,45 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "queue" => queue(io, &config, &mut c),
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
-                    imap::folder_command(&config, &mut c, &op, &data)?;
-                    io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))
+                    let outcome = imap::folder_command(&config, &mut c, &op, &data)?;
+                    let mut out = json!({"folders":imap::folders(&config, &mut c)?});
+                    if let Some((from, to, delim)) = outcome.renamed {
+                        out["renamedFrom"] = json!(from);
+                        out["renamedTo"] = json!(to);
+                        out["delimiter"] = json!(delim);
+                    }
+                    io.emit(&out)
                 }
                 "recover-deleted" | "recover-list" => Err("Recovering deleted items needs a Microsoft account.".into()),
                 "folder" if !val(&data, "/parent").is_empty() => {
-                    imap::folder_command(&config, &mut c, &op, &data)?;
-                    io.emit(&json!({"folders":imap::folders(&config, &mut c)?}))
+                    let outcome = imap::folder_command(&config, &mut c, &op, &data)?;
+                    let mut out = json!({"folders":imap::folders(&config, &mut c)?,"created":outcome.created});
+                    if let Some(created_id) = outcome.created_id {
+                        out["createdId"] = json!(created_id);
+                    }
+                    io.emit(&out)
                 }
                 "folder" => {
                     let name = val(&data, "/name");
-                    let created = imap::create_folder(&config, &mut c, &name);
-                    let folders = match created {
-                        Ok(()) => imap::folders(&config, &mut c)?,
+                    let created = imap::create_folder_checked(&config, &mut c, &name);
+                    let (folders, was_created, created_id) = match created {
+                        Ok((target, true)) => (imap::folders(&config, &mut c)?, true, Some(target)),
+                        Ok((_, false)) => (imap::folders(&config, &mut c)?, false, None),
                         Err(e) if data["ensure"] == true => {
                             let folders = imap::folders(&config, &mut c)?;
                             config["folders"] = json!(folders);
                             if crate::timed::folder(&config, "name", &name).is_none() {
                                 return Err(e);
                             }
-                            folders
+                            (folders, false, None)
                         }
                         Err(e) => return Err(e),
                     };
-                    io.emit(&json!({"folders":folders}))
+                    let mut out = json!({"folders":folders,"created":was_created});
+                    if let Some(cid) = created_id {
+                        out["createdId"] = json!(cid);
+                    }
+                    io.emit(&out)
                 }
                 "connect" => {
                     config["folders"] = json!(imap::folders(&config, &mut c)?);

@@ -372,12 +372,16 @@ impl Workspace {
         if !self.connected() || self.section == "Settings" {
             return vec![];
         }
-        // Another account's favorite: it can leave Favorites from here.
+        // Another account's favorite: capture stable `(account_id, folder_id)`
+        // rather than a mutable display index so refreshing Favorites before
+        // executing Remove from Favorites never deletes a different pin.
         if let Some(i) = target.strip_prefix("favorite:").and_then(|i| i.parse::<usize>().ok()) {
             let own = self.favorites_sidebar(&self.sidebar()).len();
-            if i >= own && i - own < self.foreign_favorites().len() {
-                self.folder_menu = Some(format!("{FOREIGN}{i}"));
-                return vec![item(REMOVE_FAVORITE, None)];
+            if let Some((j, f)) = i.checked_sub(own).and_then(|k| self.foreign_favorites().get(k).cloned()) {
+                if let Some(acc) = self.accounts.get(j) {
+                    self.folder_menu = Some(format!("{FOREIGN}{}\0{}", acc.id, f.0));
+                    return vec![item(REMOVE_FAVORITE, None)];
+                }
             }
         }
         let Some(id) = self.folder_target(target) else { return vec![] };
@@ -506,13 +510,15 @@ impl Workspace {
     /// Takes a command of the menu last built by [`Self::folder_context`].
     pub fn folder_command(&mut self, action: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let Some(id) = self.folder_menu.take() else { return Ok(FolderOutcome::default()) };
-        if let Some(i) = id.strip_prefix(FOREIGN).and_then(|i| i.parse::<usize>().ok()) {
+        if let Some(rest) = id.strip_prefix(FOREIGN) {
             let mut out = FolderOutcome::default();
             if action == REMOVE_FAVORITE {
-                out.save = self
-                    .remove_favorite_folder(i, ui)?
-                    .and_then(|pair| serde_json::to_string(&pair).ok())
-                    .map(|p| format!("favorite-folders:{p}"));
+                if let Some((account_id, folder_id)) = rest.split_once('\0') {
+                    out.save = self
+                        .remove_foreign_favorite(account_id, folder_id, ui)?
+                        .and_then(|pair| serde_json::to_string(&pair).ok())
+                        .map(|p| format!("favorite-folders:{p}"));
+                }
             }
             return Ok(out);
         }
