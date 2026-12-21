@@ -20507,4 +20507,39 @@ fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
     assert_eq!(rv_folder(&s, "soon_theirs"), "Inbox");
     s.run_sweeps("a", rv_now() + day).unwrap();
     assert_eq!(rv_folder(&s, "soon_theirs"), "Archive", "age-crossing incremental pass must ignore corrupt unrelated sender");
+
+    // Corrupt brief on a matching sender (with intact Mail record and `from` index)
+    // must still be swept in both incremental move and keepLatest passes.
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    rv_rule(&s, json!({"id":"r-move","name":"m","enabled":true,"order":1,"folder":"Inbox","sweepRule":true,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"equals","value":"p@shop.test"}],"actions":[{"type":"move","value":"News"}]}));
+    rv_add(&s, "seed_move", "Inbox", "p@shop.test", "init", "2026-12-01");
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(rv_folder(&s, "seed_move"), "News");
+
+    rv_add(&s, "corrupt_brief_match", "Inbox", "p@shop.test", "x", "2026-12-02");
+    s.corrupt_brief("a", "corrupt_brief_match").unwrap();
+    s.run_sweeps("a", rv_now() + 1).unwrap();
+    assert_eq!(
+        rv_folder(&s, "corrupt_brief_match"),
+        "News",
+        "corrupt brief on matching sender must fall back to from index"
+    );
+
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    rv_rule(&s, json!({"id":"r-keep","name":"k","enabled":true,"order":1,"folder":"Inbox","sweepRule":true,"mode":"keepLatest","keepLatest":1,"stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"}],"actions":[{"type":"move","value":"News"}]}));
+    rv_add(&s, "keep_old", "Inbox", "p@shop.test", "1", "2026-12-01");
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(rv_folder(&s, "keep_old"), "Inbox");
+
+    rv_add(&s, "keep_new_corrupt_brief", "Inbox", "p@shop.test", "2", "2026-12-02");
+    s.corrupt_brief("a", "keep_new_corrupt_brief").unwrap();
+    s.run_sweeps("a", rv_now() + 1).unwrap();
+    assert_eq!(
+        rv_folder(&s, "keep_old"),
+        "News",
+        "keepLatest must still rescan when a newly arrived matching message has a corrupt brief"
+    );
+    assert_eq!(rv_folder(&s, "keep_new_corrupt_brief"), "Inbox");
 }

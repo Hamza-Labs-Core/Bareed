@@ -960,8 +960,12 @@ impl Store {
         // Pre-index touched IDs by sender/domain from lightweight `brief`
         // metadata once per pass so sender-scoped rules never unpack unrelated
         // messages (and a corrupt unrelated message never aborts a pass).
+        // Touches whose `brief` cannot be unpacked are tracked separately and
+        // checked against the existing `"from"` index per sender rule so valid
+        // full Mail records are never silently dropped.
         let mut touched_by_sender: HashMap<String, Vec<usize>> = HashMap::new();
         let mut touched_by_domain: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unreadable_brief_touches: Vec<usize> = Vec::new();
         let mut deleted_touched_in: HashSet<&str> = HashSet::new();
         if last.is_some() && !touches.is_empty() {
             use unicode_casefold::UnicodeCaseFold;
@@ -973,8 +977,8 @@ impl Store {
                             deleted_touched_in.insert(f.as_str());
                         }
                     }
-                    Some(raw) => {
-                        if let Ok(brief) = self.unpack(&raw) {
+                    Some(raw) => match self.unpack(&raw) {
+                        Ok(brief) => {
                             let addr: String = val(&brief, "/address").trim().case_fold().collect();
                             if !addr.is_empty() {
                                 if let Some((_, domain)) =
@@ -988,7 +992,10 @@ impl Store {
                                 touched_by_sender.entry(addr).or_default().push(idx);
                             }
                         }
-                    }
+                        Err(_) => {
+                            unreadable_brief_touches.push(idx);
+                        }
+                    },
                 }
             }
         }
@@ -1034,24 +1041,44 @@ impl Store {
                 Ok(ids)
             };
             let folder_set: HashSet<&str> = folders.iter().map(String::as_str).collect();
-            let sender_touches = |sender: &str, domain: bool| -> Vec<String> {
+            let sender_touches = |sender: &str, domain: bool| -> Result<Vec<String>> {
                 let list = if domain {
                     touched_by_domain.get(sender)
                 } else {
                     touched_by_sender.get(sender)
                 };
-                list.into_iter()
+                let mut ids: Vec<String> = list
+                    .into_iter()
                     .flatten()
                     .filter(|&&idx| touches[idx].3.iter().any(|f| folder_set.contains(f.as_str())))
                     .map(|&idx| touches[idx].2.clone())
-                    .collect()
+                    .collect();
+                if !unreadable_brief_touches.is_empty() {
+                    self.index_senders(account)?;
+                    let tag = self.sender_tag(sender, domain);
+                    let snapshot = self.db.snapshot();
+                    for &idx in &unreadable_brief_touches {
+                        let (_, _, id, touch_folders) = &touches[idx];
+                        if touch_folders.iter().any(|f| {
+                            folder_set.contains(f.as_str())
+                                && snapshot
+                                    .get(key(&["from", account, &tag, f, id]))
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                        }) {
+                            ids.push(id.clone());
+                        }
+                    }
+                }
+                Ok(ids)
             };
             let look = match last {
                 None => None,
                 Some(_) if crate::rules::keep_latest_count(&rule).is_some() => {
                     let changed = match &only_sender {
                         Some((sender, domain)) => {
-                            !sender_touches(sender, *domain).is_empty()
+                            !sender_touches(sender, *domain)?.is_empty()
                                 || folders.iter().any(|f| deleted_touched_in.contains(f.as_str()))
                         }
                         None => folders.iter().any(|f| touched_in.contains(f.as_str())),
@@ -1066,7 +1093,7 @@ impl Store {
                 }
                 Some(_) => {
                     let mut ids: Vec<String> = match &only_sender {
-                        Some((sender, domain)) => sender_touches(sender, *domain),
+                        Some((sender, domain)) => sender_touches(sender, *domain)?,
                         None => touches
                             .iter()
                             .filter(|t| t.3.iter().any(|f| folder_set.contains(f.as_str())))
