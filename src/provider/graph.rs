@@ -151,6 +151,14 @@ pub enum PhotoResponse {
     Oversized,
 }
 
+/// How far a send has come.
+pub enum Step<'a> {
+    /// A draft was made on the server; it must go again if the send fails.
+    Created(&'a str),
+    Removed(&'a str),
+    /// The message leaves next. From here it may be delivered.
+    Handover(&'a str),
+}
 impl Graph {
     /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
     /// 404 is treated as `NotFound` (definite "no photo").
@@ -1183,13 +1191,47 @@ impl Graph {
     /// within what one Graph request may carry goes in one request; larger
     /// ones go through a server draft, with each file too large for one
     /// request in an upload session.
+    #[cfg(test)]
     pub fn send(&self, draft: &Value) -> Result<()> {
+        self.send_with(draft, &mut |_| Ok(()))
+    }
+    /// `step` hears how far the send has come; if it fails, nothing is sent.
+    pub fn send_with(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        self.remove_leftovers(draft, step)?;
+        self.send_once(draft, step)?;
+        // Those that wouldn't go before the send get one more try.
+        let _ = self.remove_leftovers(draft, &mut |_| Ok(()));
+        Ok(())
+    }
+    /// Removes the drafts earlier attempts left on the server because the
+    /// connection dropped before they could. One that has been sent since,
+    /// or is gone, is left alone.
+    fn remove_leftovers(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        for id in draft["serverDrafts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let path = format!("/me/messages/{}", quote(id));
+            let gone = match self.req("GET", &path, &[("$select", "isDraft")], None) {
+                Ok(m) if m["isDraft"] == true => match self.req("DELETE", &path, &[], None) {
+                    Ok(_) => true,
+                    Err(e) => missing_item(e.as_ref()),
+                },
+                Ok(_) => true,
+                // Offline: the send would fail the same way.
+                Err(e) if super::unreachable(e.as_ref()) => return Err(e),
+                Err(e) => missing_item(e.as_ref()),
+            };
+            if gone {
+                step(Step::Removed(id))?;
+            }
+        }
+        Ok(())
+    }
+    fn send_once(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
-            return self.send_large(draft, files, |_| Ok(())).map(drop);
+            return self.send_large(draft, files, |_| Ok(()), step).map(drop);
         }
-        self.send_inline(draft, &ids)
+        self.send_inline(draft, &ids, step)
     }
     /// The size of the one-request form of a message, as sent: counted
     /// without copying the files.
@@ -1209,6 +1251,12 @@ impl Graph {
         }
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
+        }
+        // Microsoft sends under the mailbox's own display name; a Reply-To
+        // set in the account settings goes with every message.
+        let reply_to = val(draft, "/senderReplyTo");
+        if !reply_to.trim().is_empty() {
+            msg["replyTo"] = mime::graph_recipients(&reply_to)?;
         }
         if let Some(at) = draft["sendAt"].as_i64() {
             let time = chrono::DateTime::from_timestamp(at, 0).ok_or("Invalid scheduled time")?;
@@ -1250,6 +1298,8 @@ impl Graph {
             draft,
             draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
             prepared,
+            // A scheduled message is followed through its own checkpoint.
+            &mut |_| Ok(()),
         )
     }
     pub fn schedule_state(&self, id: &str) -> Result<&'static str> {
@@ -1337,7 +1387,7 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
+    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<String> {
         let msg = Self::message(draft)?;
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
@@ -1362,24 +1412,31 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
+            step(Step::Created(&id))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }
             for file in files {
                 self.upload(&path, file, ids)?;
             }
-            prepared(&id)
+            prepared(&id)?;
+            step(Step::Handover(&id))
         };
         if let Err(e) = upload() {
-            let _ = self.req("DELETE", &path, &[], None);
+            // If this fails too, the draft stays on record and the next try removes it.
+            if self.req("DELETE", &path, &[], None).is_ok() {
+                let _ = step(Step::Removed(&id));
+            }
             return Err(e);
         }
         // A clear refusal means nothing went out: the server draft goes too.
         // An uncertain result keeps the server draft and warns the user
         // to check Sent. Never retry an ambiguous submission automatically.
         const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
-        let discard = |e: Box<dyn std::error::Error>| -> Result<String> {
-            let _ = self.req("DELETE", &path, &[], None);
+        let mut discard = |e: Box<dyn std::error::Error>| -> Result<String> {
+            if self.req("DELETE", &path, &[], None).is_err() {
+                let _ = step(Step::Created(&id));
+            }
             Err(e)
         };
         match self.call("POST", &format!("{path}/send"), &[], None)? {
@@ -1490,7 +1547,7 @@ impl Graph {
         }
         Ok(())
     }
-    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
+    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
@@ -1506,6 +1563,7 @@ impl Graph {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
+        step(Step::Handover(""))?;
         match self.call("POST", &path, &[], Some(&json!({"message":msg})))? {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
@@ -1825,10 +1883,10 @@ pub fn is_meeting_request(m: &Value) -> bool {
 /// the same shape IMAP mail has.
 #[cfg(test)]
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
-    sync_pages(io, &mut g.clone(), folders, cursors, |_| Err("Expired test token".into()))
+    sync_pages(io, &mut g.clone(), folders, cursors, &Value::Null, |_| Err("Expired test token".into()))
 }
 
-pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value,
+pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value, skip: &Value,
     mut refresh: impl FnMut(&mut Io) -> Result<Graph>) -> Result<()> {
     let mut mail = g.html();
     let mut ordered: Vec<_> = folders.iter().filter(|f| f["virtual"] != true).collect();
@@ -1897,6 +1955,19 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                     .and_then(|o| o.remove("singleValueExtendedProperties"))
                 {
                     raw_msg_headers["singleValueExtendedProperties"] = p;
+                }
+                // As for IMAP: a message that stopped the process is kept
+                // without its body, then also without its headers.
+                io.emit(&json!({"reading":m["id"]}))?;
+                let attempt = m["id"].as_str().and_then(|id| skip[id].as_u64()).unwrap_or(0);
+                #[cfg(test)]
+                mime::trip(m.to_string().as_bytes(), attempt);
+                if attempt > 0 {
+                    m["body"] = json!({"contentType":"text","content":""});
+                    mime::left_out(&mut m, &[mime::skipped_note()]);
+                }
+                if attempt > 1 {
+                    raw_msg_headers = json!({});
                 }
                 html_body(&mut m);
                 extract_policy_headers(&raw_msg_headers, &mut m);
@@ -2013,8 +2084,8 @@ fn html_body(m: &mut Value) {
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
         let (html, pictures) = mime::stored_html(content);
+        m["body"] = json!({"contentType":"text","content":mime::shown_text(&html, &pictures)});
         m["pictureHtml"] = json!(pictures);
-        m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);
     } else {
         m["pictureHtml"] = json!("");
@@ -2035,19 +2106,7 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
             let id = prop["id"].as_str().unwrap_or("").trim();
             if id.eq_ignore_ascii_case("String 0x007D") || id.eq_ignore_ascii_case("String 0x7D") {
                 if let Some(raw_headers) = prop["value"].as_str().filter(|s| !s.trim().is_empty()) {
-                    let mut raw = raw_headers.as_bytes().to_vec();
-                    raw.extend_from_slice(b"\r\n\r\n");
-                    if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
-                        for h in parsed.headers() {
-                            if let Some(val) = parsed
-                                .raw_message()
-                                .get(h.offset_start as usize..h.offset_end as usize)
-                                .and_then(|b| std::str::from_utf8(b).ok())
-                            {
-                                pairs.push((h.name.as_str().to_owned(), val.to_owned()));
-                            }
-                        }
-                    }
+                    pairs.extend(mime::header_lines(raw_headers.as_bytes()));
                 }
             } else if id.eq_ignore_ascii_case("Integer 0x4076") {
                 let parsed = prop["value"]

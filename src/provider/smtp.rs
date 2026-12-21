@@ -17,6 +17,15 @@ pub struct Reply {
 }
 #[derive(Debug)]
 pub struct Permanent(pub(super) String);
+/// A 4xx answer: the server can't take the message now but may later.
+#[derive(Debug)]
+pub struct Deferred(pub(super) String);
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Deferred {}
 impl std::fmt::Display for Permanent {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -29,25 +38,59 @@ impl Reply {
         let message = format!("The outgoing mail server {context}: {} {}", self.code, self.text);
         if (500..600).contains(&self.code) {
             Box::new(Permanent(message))
+        } else if (400..500).contains(&self.code) {
+            Box::new(Deferred(message))
         } else {
             message.into()
         }
     }
 }
 
+/// The longest reply an outgoing server may send, in lines and in bytes.
+const REPLY_LINES: usize = 100;
+const REPLY_BYTES: usize = 64 * 1024;
+
+/// A message as the server reads it, up to the lone dot that ends it: every
+/// line ends with CRLF, whatever it ended with, and a dot that starts one is
+/// doubled. A lone CR or LF left in the text could hide an end that only some
+/// servers see, and what follows would be read as another message.
+fn on_the_wire(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut rest = data;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|b| matches!(b, b'\r' | b'\n')).unwrap_or(rest.len());
+        if rest[0] == b'.' {
+            out.push(b'.');
+        }
+        out.extend_from_slice(&rest[..end]);
+        out.extend_from_slice(b"\r\n");
+        rest = &rest[end..];
+        rest = rest.strip_prefix(b"\r\n").or(rest.get(1..)).unwrap_or_default();
+    }
+    out
+}
+
 impl Smtp {
     fn reply(&mut self) -> Result<Reply> {
         let mut text = String::new();
-        loop {
+        let mut first = None;
+        for _ in 0..REPLY_LINES {
             let mut line = String::new();
             if (&mut self.conn).take(4096).read_line(&mut line)? == 0 {
-                return Err("The outgoing mail server closed the connection.".into());
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "The outgoing mail server closed the connection.",
+                )));
             }
             let line = line.trim_end();
             if line.len() < 3 {
                 return Err("The outgoing mail server sent an invalid reply.".into());
             }
-            let code: u16 = line[..3].parse().map_err(|_| "The outgoing mail server sent an invalid reply.")?;
+            let code: u16 = line.get(..3).and_then(|code| code.parse().ok()).ok_or("The outgoing mail server sent an invalid reply.")?;
+            // Every line of one reply says the same (RFC 5321 4.2.1).
+            if *first.get_or_insert(code) != code || text.len() + line.len() > REPLY_BYTES {
+                return Err("The outgoing mail server sent an invalid reply.".into());
+            }
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -56,6 +99,7 @@ impl Smtp {
                 return Ok(Reply { code, text });
             }
         }
+        Err("The outgoing mail server sent an invalid reply.".into())
     }
     fn send(&mut self, line: &str) -> Result<Reply> {
         let stream = self.conn.get_mut();
@@ -145,7 +189,7 @@ impl Smtp {
     }
     /// Submits one message. Returns the recipients the server refused when it
     /// accepted the message for the others.
-    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8]) -> Result<Vec<String>> {
+    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8], leaving: &dyn Fn() -> Result<()>) -> Result<Vec<String>> {
         let utf8 = !from.is_ascii() || to.iter().any(|t| !t.is_ascii());
         if utf8 && !self.has("SMTPUTF8") {
             return Err("This server cannot send to or from addresses with non-English letters.".into());
@@ -169,19 +213,11 @@ impl Smtp {
             let _ = self.send("RSET");
             return Err(reply.refusal("refused every recipient"));
         }
+        leaving()?;
         self.expect("DATA", &[354])?;
         // From here the server may deliver even if Bareed never hears back.
         let result = (|| -> Result<Reply> {
-            let mut body = Vec::with_capacity(data.len() + 64);
-            for line in data.split_inclusive(|&b| b == b'\n') {
-                if line.starts_with(b".") {
-                    body.push(b'.');
-                }
-                body.extend_from_slice(line);
-            }
-            if !body.ends_with(b"\r\n") {
-                body.extend_from_slice(b"\r\n");
-            }
+            let mut body = on_the_wire(data);
             body.extend_from_slice(b".\r\n");
             let stream = self.conn.get_mut();
             stream.write_all(&body)?;
@@ -215,14 +251,16 @@ fn port(config: &Value) -> Result<u16> {
 /// Sends a draft through the account's SMTP server. When `rawMime` is set
 /// (base64 RFC 5322 bytes for a `Resent-*` redirect), submits those exact bytes
 /// unchanged so original headers, DKIM-Signature, and ARC-* remain intact.
-pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
+/// `leaving` runs just before the message itself is handed over; if it fails,
+/// nothing is sent.
+pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     let from = val(config, "/email");
     let data = if let Some(encoded) = draft["rawMime"].as_str().filter(|s| !s.is_empty()) {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|_| "Redirected message payload is damaged.")?
     } else {
-        mime::build(&from, draft)?
+        mime::build_as(&mime::Identity::of(config), &from, draft)?
     };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {
@@ -253,7 +291,7 @@ pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
     } else {
         s.login(&val(config, "/username"), &val(config, "/password"))?;
     }
-    let refused = s.submit(&from, &to, &data)?;
+    let refused = s.submit(&from, &to, &data, leaving)?;
     s.quit();
     if !refused.is_empty() {
         return Err(Box::new(Uncertain(
@@ -261,4 +299,61 @@ pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
         )));
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{cert, serve, smtp, SmtpState};
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_stray_return_or_line_feed_never_ends_a_message_early() {
+        for (data, wire) in [
+            (&b"a\r\nb\r\n"[..], &b"a\r\nb\r\n"[..]),
+            (b"a", b"a\r\n"),
+            (b"a\r.\r\nMAIL FROM:<x@y.test>\r\n", b"a\r\n..\r\nMAIL FROM:<x@y.test>\r\n"),
+            (b"a\n.\nX", b"a\r\n..\r\nX\r\n"),
+            (b"a\n.\r\nX", b"a\r\n..\r\nX\r\n"),
+            (b"a\r\n.\rX", b"a\r\n..\r\nX\r\n"),
+            (b".\r\n..\r\n", b"..\r\n...\r\n"),
+            (b"a\r\r\n\r\nb", b"a\r\n\r\n\r\nb\r\n"),
+            (b"", b""),
+        ] {
+            assert_eq!(on_the_wire(data), wire, "{:?}", String::from_utf8_lossy(data));
+        }
+        // What the server receives: one message, with the rest as its text.
+        let cert = cert();
+        let state = Arc::new(Mutex::new(SmtpState::default()));
+        let port = smtp(cert.server.clone(), state.clone());
+        let mut s = Smtp::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+        s.submit("a@b.test", &["c@d.test".into()], b"Subject: s\r\n\r\na\r.\r\nMAIL FROM:<x@y.test>\r\nb\n.\nc", &|| Ok(())).unwrap();
+        s.quit();
+        let state = state.lock().unwrap();
+        assert_eq!(state.submissions, 1);
+        assert_eq!(state.message, b"Subject: s\r\n\r\na\r\n..\r\nMAIL FROM:<x@y.test>\r\nb\r\n..\r\nc\r\n");
+        assert_eq!(state.envelope[0], "MAIL FROM:<a@b.test>");
+    }
+
+    #[test]
+    fn a_reply_without_end_or_with_two_codes_is_refused() {
+        let cert = cert();
+        for (greeting, ok) in [
+            ("220-x\r\n".repeat(1_000_000), false),
+            (format!("{}220 x\r\n", format!("220-{}\r\n", "x".repeat(4000)).repeat(20)), false),
+            ("220-a\r\n250 b\r\n".to_owned(), false),
+            ("2é0 a\r\n".to_owned(), false),
+            ("220-a\r\n220 b\r\n".to_owned(), true),
+        ] {
+            let shown: String = greeting.chars().take(20).collect();
+            let port = serve(cert.server.clone(), true, move |mut c| {
+                c.send(greeting.as_bytes());
+                while c.line().is_some() {
+                    c.say("250 OK");
+                }
+            });
+            let result = Smtp::connect("127.0.0.1", port, "TLS", net::pinned_tls(&cert.pem).unwrap());
+            assert_eq!(result.is_ok(), ok, "{shown}: {:?}", result.err());
+        }
+    }
 }

@@ -142,6 +142,8 @@ pub struct ImapState {
     pub work_uids: Vec<u32>,
     pub disconnect_at_one: bool,
     pub body_size: Option<u64>,
+    /// The RFC822.SIZE a scan is told for these UIDs.
+    pub sizes: std::collections::BTreeMap<u32, u64>,
     pub inbox_validity: Option<u64>,
     pub modseq: Option<u64>,
     pub xoauth: Vec<String>,
@@ -153,6 +155,14 @@ pub struct ImapState {
     pub snoozed_folder: bool,
     pub gone: bool,
     pub appended: Vec<u8>,
+    /// Copies APPENDed to Sent.
+    pub appends: usize,
+    /// UIDs a search by Message-ID finds in "Sent Mail": the server's own copy.
+    pub sent_copies: Vec<u32>,
+    /// The server's own copy shows up only while Bareed saves its one.
+    pub late_sent_copy: bool,
+    /// The connection drops at APPEND.
+    pub drop_at_append: bool,
     pub logged_out: bool,
     pub scan_failure: &'static str,
     /// The server acknowledges STORE but forgets the flag.
@@ -358,11 +368,21 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     s.snoozed_folder = true;
                 }
                 ("APPEND", _) => {
+                    if s.drop_at_append {
+                        c.drop_connection();
+                        return;
+                    }
                     assert!(rest.starts_with(r#""Sent Mail" (\Seen) "#));
                     let n = rest.rsplit_once('{').unwrap().1.trim_end_matches('}').parse().unwrap();
                     c.say("+ ready");
                     s.appended = c.read_exact(n);
                     c.line();
+                    s.appends += 1;
+                    if s.late_sent_copy {
+                        s.sent_copies = vec![40, 41];
+                        c.say(&format!("{tag} OK [APPENDUID 99 41] saved"));
+                        continue;
+                    }
                 }
                 ("LIST", _) => {
                     if s.snoozed_folder {
@@ -466,6 +486,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                         }
                     }
+                }
+                ("UID", "SEARCH") if selected == "Sent Mail" && !s.sent_copies.is_empty() => {
+                    let uids: Vec<String> = s.sent_copies.iter().map(u32::to_string).collect();
+                    c.say(&format!("* SEARCH {}", uids.join(" ")));
+                }
+                ("UID", "EXPUNGE") if selected == "Sent Mail" => {
+                    let gone: u32 = rest.trim_start_matches("EXPUNGE ").parse().unwrap();
+                    s.sent_copies.retain(|u| *u != gone);
                 }
                 ("UID", "EXPUNGE") if selected == "Papierkorb" => {
                     if s.interrupt_expunge {
@@ -640,7 +668,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             let (offset,len) = range.split('>').next().unwrap().split_once('.').unwrap();
                             let start = offset.parse::<usize>().unwrap();
                             let data = &raw[start.min(raw.len())..(start + len.parse::<usize>().unwrap()).min(raw.len())];
-                            c.say(&format!("* {n} FETCH (UID {uid} BODY[]<{start}> {{{}}}",data.len()));
+                            let asked = if upper.contains("INTERNALDATE") { format!("FLAGS ({flags}) INTERNALDATE \"{date}\" ") } else { String::new() };
+                            c.say(&format!("* {n} FETCH (UID {uid} {asked}BODY[]<{start}> {{{}}}",data.len()));
                             c.send(data);
                             c.say(")");
                         } else if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
@@ -716,7 +745,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.send(&raw);
                             c.say(")");
                         } else {
-                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}))"));
+                            let size = s.sizes.get(&uid).filter(|_| upper.contains("RFC822.SIZE"))
+                                .map(|size| format!(" RFC822.SIZE {size}")).unwrap_or_default();
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}){size})"));
                         }
                     }
                 }
@@ -874,6 +905,8 @@ pub struct SmtpState {
     /// Optional delay after receiving the DATA payload before sending the reply
     /// (to simulate a stalled acknowledgement past the IPC deadline).
     pub stall_after_data: Option<std::time::Duration>,
+    /// Wait before answering MAIL, before the message itself is sent.
+    pub stall_at_mail: Option<std::time::Duration>,
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
@@ -913,7 +946,14 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                     c.say("235 authenticated");
                 }
                 "MAIL" => {
-                    state.lock().unwrap().envelope = vec![data.trim().to_owned()];
+                    let stall = {
+                        let mut s = state.lock().unwrap();
+                        s.envelope = vec![data.trim().to_owned()];
+                        s.stall_at_mail
+                    };
+                    if let Some(d) = stall {
+                        std::thread::sleep(d);
+                    }
                     c.say("250 OK");
                 }
                 "RCPT" => {

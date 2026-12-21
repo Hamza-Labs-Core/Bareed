@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use ureq::unversioned::{
-    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+    resolver::{ResolvedSocketAddrs, Resolver},
     transport::{DefaultConnector, NextTimeout},
 };
 
@@ -271,7 +271,7 @@ impl Resolver for PublicOnly {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
-        let addresses = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let addresses = crate::provider::net::SystemResolver::default().resolve(uri, config, timeout)?;
         if addresses.iter().any(|a| !is_public_routable_ip(a.ip())) {
             return Err(ureq::Error::HostNotFound);
         }

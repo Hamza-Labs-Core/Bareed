@@ -10,7 +10,7 @@
 //! The browser is reached in one place only: after the reader was shown
 //! where a link goes, and its whole address, and chose to open it.
 use crate::viewers::{self, Event, Facts, Frame, Kind, Leaf, Mark, Refusal, Session, View};
-use crate::{attachments, i18n, spool, store, Desktop, FileMark, FilePage, FileView, FileWindow, WorkQueues};
+use crate::{attachments, i18n, spool, store, Desktop, FileMark, FilePage, FileView, FileWindow, SaveChoice, WorkQueues};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -123,6 +123,8 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// Kept alive: on X11 a copied file is offered by whoever copied it.
     static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    /// The files "Save all attachments" offers, and whether each is ticked.
+    static CHOICE: RefCell<Vec<(Source, bool)>> = const { RefCell::new(Vec::new()) };
     /// The file Bareed last put on the clipboard: whose account it is from,
     /// and where its copy lies.
     static COPIED: RefCell<Option<(String, PathBuf)>> = const { RefCell::new(None) };
@@ -160,6 +162,15 @@ pub(crate) fn install(ui: &Desktop, send: WorkQueues) {
     ui.on_file_viewport(|top, height| viewport(PANE, top, height));
     ui.on_file_find(|text| find(PANE, text.as_str()));
     ui.on_file_resized(|w, h| resized(PANE, w, h));
+    ui.on_save_all_toggle(|i| {
+        CHOICE.with(|c| tick(&mut c.borrow_mut(), i));
+        show_choice();
+    });
+    ui.on_save_all_every(|picked| {
+        CHOICE.with(|c| tick_every(&mut c.borrow_mut(), picked));
+        show_choice();
+    });
+    ui.on_save_all_done(save_all_done);
 }
 
 /// Shows a file in the reading pane, in place of the message.
@@ -632,11 +643,14 @@ impl Surface {
         let image = Image::from_rgba8(pixels);
         self.stage = Stage::Ready;
         let partial = frame.partial || self.facts.as_ref().is_some_and(|f| f.partial);
-        self.note = if partial {
-            i18n::tr("Part of this file is not shown here. Open or save it to see all of it.").into()
-        } else {
-            String::new()
-        };
+        let mut notes: Vec<String> = Vec::new();
+        if viewers::has_macros(&self.source.name) {
+            notes.push(i18n::tr("This file contains macros, which were not run.").into());
+        }
+        if partial {
+            notes.push(i18n::tr("Part of this file is not shown here. Open or save it to see all of it.").into());
+        }
+        self.note = notes.join(" ");
         if self.continuous() {
             if frame.serial == self.serial {
                 self.inflight = None;
@@ -778,7 +792,10 @@ impl Surface {
     /// A click on the pages lets go of a selection. It follows nothing: a
     /// link under it is only asked about. True when a selection was let go.
     fn click(&mut self, x: f32, y: f32) -> bool {
-        let had = !self.selection.is_empty() || !self.selected.is_empty();
+        let had = !self.selection.is_empty() || !self.selected.is_empty() || !self.ask.is_empty();
+        // A link asked about by an earlier click is let go: the session
+        // answers only the newest click.
+        self.ask.clear();
         self.select_serial += 1;
         self.selection.clear();
         self.selected.clear();
@@ -1089,6 +1106,11 @@ fn save(id: u32) {
     else {
         return;
     };
+    // Said before asking for a place; the job refuses it too.
+    if let Some(why) = attachments::unsafe_to_save(&source.name) {
+        status(&why);
+        return;
+    }
     let Some((ui, _)) = main_window() else { return };
     let dialog = rfd::AsyncFileDialog::new().set_title(i18n::tr("Save attachment")).set_file_name(&source.name);
     // Started here, on the UI thread (macOS needs that), and awaited on another.
@@ -1107,12 +1129,58 @@ fn save(id: u32) {
     });
 }
 
-/// Save all attachments: one folder for every file of the message. A file
-/// already there is never replaced; the new one gets a number.
+/// Save all attachments: first the reader chooses which, every file ticked
+/// to begin with; then the one folder they all go to. A file already there
+/// is never replaced; the new one gets a number.
 pub(crate) fn save_all(sources: Vec<Source>) {
     let Some((ui, _)) = main_window() else { return };
-    let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
     if sources.is_empty() {
+        return;
+    }
+    CHOICE.with(|c| *c.borrow_mut() = sources.into_iter().map(|source| (source, true)).collect());
+    show_choice();
+    ui.set_save_all_open(true);
+}
+
+/// Ticks or unticks one of the files offered.
+fn tick(files: &mut [(Source, bool)], i: i32) {
+    if let Some((_, picked)) = usize::try_from(i).ok().and_then(|i| files.get_mut(i)) {
+        *picked = !*picked;
+    }
+}
+
+fn tick_every(files: &mut [(Source, bool)], picked: bool) {
+    for file in files {
+        file.1 = picked;
+    }
+}
+
+/// The dialog's rows, and how many are ticked.
+fn choice_rows(files: &[(Source, bool)]) -> (Vec<SaveChoice>, i32) {
+    let rows = files.iter().map(|(source, picked)| SaveChoice { name: source.name.as_str().into(), picked: *picked });
+    (rows.collect(), files.iter().filter(|(_, picked)| *picked).count() as i32)
+}
+
+/// The ticked files, in the order they were offered.
+fn ticked(files: Vec<(Source, bool)>) -> Vec<Source> {
+    files.into_iter().filter(|(_, picked)| *picked).map(|(source, _)| source).collect()
+}
+
+fn show_choice() {
+    let Some((ui, _)) = main_window() else { return };
+    let (rows, picked) = CHOICE.with(|c| choice_rows(&c.borrow()));
+    ui.set_save_all_files(ModelRc::new(VecModel::from(rows)));
+    ui.set_save_all_picked(picked);
+}
+
+/// The dialog is closed: with Save, the ticked files go where the reader says.
+fn save_all_done(save: bool) {
+    let Some((ui, _)) = main_window() else { return };
+    let sources = ticked(CHOICE.with(|c| std::mem::take(&mut *c.borrow_mut())));
+    ui.set_save_all_open(false);
+    show_choice();
+    let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
+    if !save || sources.is_empty() {
         return;
     }
     let dialog = rfd::AsyncFileDialog::new()
@@ -1223,28 +1291,38 @@ fn copy_file(
     Ok((name, path))
 }
 
-/// Quick print: the whole file goes straight to this computer's default
-/// printer, a page at a time, with no window on the way. The printer gets
-/// pictures Bareed drew: nothing in the file runs.
 /// Takes the one place there is for printing. False while a file is being
 /// printed, and while an earlier print that was given up on is still
 /// stuck drawing: prints never pile up.
-fn may_print() -> bool {
-    !viewers::printing() && !PRINTING.swap(true, Ordering::SeqCst)
+fn may_print() -> Option<PrintPlace> {
+    (!viewers::printing() && !PRINTING.swap(true, Ordering::SeqCst)).then_some(PrintPlace)
 }
 
+/// The one place there is for printing, given back when this is dropped:
+/// when the print is over, however it ends.
+struct PrintPlace;
+
+impl Drop for PrintPlace {
+    fn drop(&mut self) {
+        PRINTING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Quick print: the whole file goes straight to this computer's default
+/// printer, a page at a time, with no window on the way. The printer gets
+/// pictures Bareed drew: nothing in the file runs.
 pub(crate) fn quick_print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if !may_print() {
+    let Some(place) = may_print() else {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
-    }
+    };
     status(i18n::tr("Preparing the file to print…"));
     std::thread::spawn(move || {
         let message = match quick_print_file(&store, &source) {
             Ok(message) | Err(message) => message,
         };
-        PRINTING.store(false, Ordering::SeqCst);
+        drop(place);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });
 }
@@ -1252,7 +1330,10 @@ pub(crate) fn quick_print(source: Source) {
 fn fault(fault: spool::Fault) -> String {
     match fault {
         spool::Fault::NoPrinter => i18n::tr("Bareed found no default printer. Choose Print… to pick a printer.").into(),
-        spool::Fault::Failed => i18n::tr("The printer didn't take the file. Choose Print… to try another way.").into(),
+        spool::Fault::Failed | spool::Fault::NoDialog => {
+            i18n::tr("The printer didn't take the file. Choose Print… to try another way.").into()
+        }
+        spool::Fault::Cancelled => i18n::tr("Nothing was printed.").into(),
     }
 }
 
@@ -1261,12 +1342,17 @@ fn quick_print_file(store: &store::Store, source: &Source) -> Result<String, Str
     let kind = viewers::detect(&name, &bytes).map_err(Refusal::message)?;
     let job = spool::Job::start(&name).map_err(fault)?;
     let (pages, left_out) = print_to(job, |each| viewers::print_each(kind, &name, bytes, each))?;
-    let shown = crate::bidi::isolate_auto(&name);
-    Ok(if left_out {
+    Ok(sent(&name, pages, left_out))
+}
+
+/// What the reader is told once a job has gone to the printer.
+fn sent(name: &str, pages: usize, left_out: bool) -> String {
+    let shown = crate::bidi::isolate_auto(name);
+    if left_out {
         i18n::tr2("Sent the first {} pages of {} to the printer. Open or save it to print all of it.", &pages, &shown)
     } else {
         i18n::tr1("Sent {} to the printer.", &shown)
-    })
+    }
 }
 
 /// Feeds a print job the pages `draw` makes, one at a time, and sends it.
@@ -1303,21 +1389,22 @@ fn print_to(
     Ok(done)
 }
 
-/// Print…: every page as a picture in a print view, as Bareed prints
-/// messages, for choosing a printer and its settings there. Nothing in the
-/// file runs on the way.
+/// Print…: the system's print dialog, for choosing a printer and its
+/// settings, then every page sent there as a picture. Where there is no
+/// such dialog, the pictures go into a print view, as Bareed prints
+/// messages. Nothing in the file runs on the way.
 pub(crate) fn print(source: Source) {
     let Some(store) = crate::DB.with(|d| d.borrow().clone()) else { return };
-    if !may_print() {
+    let Some(place) = may_print() else {
         status(i18n::tr("Bareed is still printing another file. Try again when it is done."));
         return;
-    }
+    };
     status(i18n::tr("Preparing the file to print…"));
     std::thread::spawn(move || {
         let message = match print_file(&store, &source) {
             Ok(message) | Err(message) => message,
         };
-        PRINTING.store(false, Ordering::SeqCst);
+        drop(place);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });
 }
@@ -1325,6 +1412,15 @@ pub(crate) fn print(source: Source) {
 fn print_file(store: &store::Store, source: &Source) -> Result<String, String> {
     let (name, bytes) = load(store, source)?;
     let kind = viewers::detect(&name, &bytes).map_err(Refusal::message)?;
+    match spool::Job::choose(&name) {
+        Ok(job) => {
+            let (pages, left_out) = print_to(job, |each| viewers::print_each(kind, &name, bytes, each))?;
+            return Ok(sent(&name, pages, left_out));
+        }
+        // No system dialog here: the print view.
+        Err(spool::Fault::NoDialog) => {}
+        Err(other) => return Err(fault(other)),
+    }
     let (pages, left_out) = viewers::print_pictures(kind, &name, bytes).map_err(Refusal::message)?;
     let html = print_document(&name, &pages, left_out)?;
     let path = crate::print::write_document(&store.root, &source.account, &html).map_err(|e| e.to_string())?;

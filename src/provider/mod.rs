@@ -232,6 +232,16 @@ impl Io {
             }
         }
     }
+    /// Tells the desktop how far a send has come and waits until it has
+    /// written that down. Without its answer the send goes no further.
+    pub fn step(&mut self, v: &Value) -> Result<()> {
+        self.emit(v)?;
+        if self.receive()?["continue"] == true {
+            Ok(())
+        } else {
+            Err("Sending was interrupted before the message left.".into())
+        }
+    }
     pub fn emit(&mut self, v: &Value) -> Result<()> {
         let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::to_writer(&mut *output, v)?;
@@ -309,12 +319,88 @@ fn watch_parent() {
     });
 }
 
+/// Whether a failed send certainly sent nothing and may work later without
+/// any change: no connection, a server that can't be reached or looked up,
+/// a connection that dropped before the message was handed over, a 4xx
+/// answer, or throttling. These wait in the Outbox and are tried again.
+/// An uncertain or permanent failure, and a certificate problem, never are.
+pub fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
+    failure_passes(e, false)
+}
+/// The part of `transient` where no server answered: the connection is down.
+pub fn unreachable(e: &(dyn std::error::Error + 'static)) -> bool {
+    failure_passes(e, true)
+}
+fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool) -> bool {
+    use std::io::ErrorKind;
+    let e = unwrap_not_executed(e);
+    if e.is::<Uncertain>() || e.is::<smtp::Permanent>() || net::is_certificate_error(e) {
+        return false;
+    }
+    let io_kind = |k: ErrorKind| {
+        matches!(
+            k,
+            ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+        )
+    };
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = next {
+        if err.is::<net::Unreachable>() {
+            return true;
+        }
+        if err.is::<smtp::Deferred>() {
+            return !only_unreachable;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if io_kind(io.kind()) {
+                return true;
+            }
+        }
+        if let Some(http) = err.downcast_ref::<ureq::Error>() {
+            match http {
+                // A timeout once the message itself was handed over is Uncertain, above.
+                ureq::Error::Timeout(_) => return true,
+                ureq::Error::Io(io) if io_kind(io.kind()) => return true,
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
+                    return false
+                }
+                other if net::never_sent(other) => return true,
+                _ => {}
+            }
+        }
+        if let Some(status) = err.downcast_ref::<graph::Status>() {
+            // A server error for the message itself is Uncertain; this one came before it.
+            return !only_unreachable && (status.0 == 429 || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1)));
+        }
+        if let Some(status) = proton::status_of(err) {
+            return !only_unreachable && (status == 429 || status >= 500);
+        }
+        next = err.source();
+    }
+    false
+}
+
+/// Shown when a message went out but its copy for the Sent folder didn't.
+pub const NO_SENT_COPY: &str = "Message sent, but saving a Sent copy failed. {}";
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
     let e = unwrap_not_executed(e);
     let certificate = net::is_certificate_error(e);
     json!({
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
+        "transient":transient(e),
+        "unreachable":unreachable(e),
         "status":graph::status_of(e),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
@@ -768,6 +854,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             };
             match op.as_str() {
                 "send" => {
+                    let mut data = data.clone();
+                    let reply_to = mime::Identity::of(&config).reply_to;
+                    if !reply_to.is_empty() && data["body"].is_object() {
+                        data["body"]["senderReplyTo"] = json!(reply_to);
+                    }
                     if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
                         let remote = g.schedule(&data["body"], |remote| {
                             if data["checkpoint"] == true {
@@ -780,7 +871,17 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         })?;
                         return io.emit(&json!({"ok":true,"remote":remote}));
                     }
-                    g.send(&data["body"])?;
+                    let steps = data["steps"] == true;
+                    g.send_with(&data["body"], &mut |step| {
+                        if !steps {
+                            return Ok(());
+                        }
+                        io.step(&match step {
+                            graph::Step::Created(id) => json!({"serverDraft":id}),
+                            graph::Step::Removed(id) => json!({"serverDraftRemoved":id}),
+                            graph::Step::Handover(id) => json!({"handover":true,"serverDraft":id}),
+                        })
+                    })?;
                     io.emit(&json!({"ok":true}))
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
@@ -1025,7 +1126,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Err(_) => {}
                         }
                     }
-                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], |io| {
+                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], &data["skip"], |io| {
                         io.refresh(&mut config, false, |c| oauth::access(c, env))?;
                         Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
                     })?;
@@ -1061,13 +1162,21 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             imap::check(&mut config)?;
             if op == "send" {
-                let bytes = google::with_auth(io, &mut config, env, |c| smtp::send(c, &data["body"]))?;
-                if data["due"] == true || data["replacement"] == true {
-                    if let Err(e) = imap::append_sent(&config, &bytes) {
-                        return io.emit(
-                            &json!({"ok":true,"notice":format!("Message sent, but saving a Sent copy failed. {e}")}),
-                        );
-                    }
+                let steps = data["steps"] == true;
+                let gate = std::cell::RefCell::new(io.clone());
+                let bytes = google::with_auth(io, &mut config, env, |c| {
+                    smtp::send(c, &data["body"], &|| {
+                        if steps { gate.borrow_mut().step(&json!({"handover":true})) } else { Ok(()) }
+                    })
+                })?;
+                // The server has it. That is settled first, so nothing that
+                // happens while the Sent copy is saved can send it again.
+                if steps {
+                    io.emit(&json!({"accepted":true}))?;
+                }
+                let redirected = !val(&data["body"], "/rawMime").is_empty();
+                if let Err(e) = imap::append_sent(&config, &bytes, redirected) {
+                    return io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)}));
                 }
                 return io.emit(&json!({"ok":true}));
             }
@@ -1143,6 +1252,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         &folders,
                         &data["cursors"],
                         data["policyBackfill"] == true,
+                        &data["skip"],
                     )?;
                     io.emit(&json!({"ok":true}))
                 }
@@ -1350,7 +1460,7 @@ pub fn clear_carddav_cache_for_test() {
 }
 
 fn carddav_agent(env: &Env) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    net::agent(ureq::Agent::config_builder()
         .https_only(env.https_only)
         .http_status_as_error(false)
         .max_redirects(0)
@@ -1358,8 +1468,7 @@ fn carddav_agent(env: &Env) -> ureq::Agent {
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+        .build())
 }
 
 fn dav_propfind(

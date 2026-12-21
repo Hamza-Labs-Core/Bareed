@@ -108,7 +108,13 @@ fn folder_commands(state: &Arc<Mutex<ImapState>>) -> Vec<String> {
 
 #[test]
 fn imap_folder_commands_rename_delete_create_move_and_copy() {
-    let listed = [r#"(\HasChildren) "/" "Projects""#, r#"(\HasNoChildren) "/" "Projects/2026""#, r#"(\HasNoChildren) "/" "Clients""#];
+    let listed = [
+        r#"(\HasChildren) "/" "Projects""#,
+        r#"(\HasNoChildren) "/" "Projects/2026""#,
+        r#"(\HasChildren) "/" "Clients""#,
+        r#"(\HasNoChildren) "/" "Clients/Acme""#,
+        r#"(\HasNoChildren \Trash) "/" "Trash""#,
+    ];
     let run_op = |req: Value| {
         let (config, state) = imap_server(&listed, false);
         let mut req = req;
@@ -121,11 +127,22 @@ fn imap_folder_commands_rename_delete_create_move_and_copy() {
     assert_eq!(run_op(json!({"op":"folder","name":"Q1","parent":"Projects"})), [r#"CREATE "Projects/Q1""#]);
     assert_eq!(run_op(json!({"op":"folder-rename","id":"Projects/2026","name":"Year"})), [r#"RENAME "Projects/2026" "Projects/Year""#]);
     // The folders under a deleted folder go first.
-    assert_eq!(run_op(json!({"op":"folder-delete","id":"Projects"})), [r#"DELETE "Projects/2026""#, r#"DELETE "Projects""#]);
+    assert_eq!(
+        run_op(json!({"op":"folder-delete","id":"Projects","permanent":true})),
+        [r#"DELETE "Projects/2026""#, r#"DELETE "Projects""#]
+    );
+    // Deleted, not for good: the folder and all it holds go into Trash,
+    // as Outlook moves them into Deleted Items.
+    assert_eq!(run_op(json!({"op":"folder-delete","id":"Projects","trash":"Trash"})), [r#"RENAME "Projects" "Trash/Projects""#]);
+    let (config, _) = imap_server(&listed, false);
+    let (_, result) = run_with(json!({"op":"folder-delete","id":"Projects","config":config}), &[]);
+    assert!(result.is_err(), "a delete that would lose mail needs a Trash folder or a clear choice");
     assert_eq!(run_op(json!({"op":"folder-move","id":"Clients","parent":"Projects"})), [r#"RENAME "Clients" "Projects/Clients""#]);
     assert_eq!(run_op(json!({"op":"folder-move","id":"Projects/2026","parent":""})), [r#"RENAME "Projects/2026" "2026""#]);
     let copied = run_op(json!({"op":"folder-copy","id":"Clients","parent":"Projects"}));
-    assert_eq!(copied[0], r#"CREATE "Projects/Clients""#);
+    // The whole tree is copied, parents first.
+    let created: Vec<&String> = copied.iter().filter(|c| c.starts_with("CREATE")).collect();
+    assert_eq!(created, [r#"CREATE "Projects/Clients""#, r#"CREATE "Projects/Clients/Acme""#]);
     // A folder never goes inside itself.
     let (config, _) = imap_server(&listed, false);
     let (_, result) = run_with(json!({"op":"folder-move","id":"Projects","parent":"Projects/2026","config":config}), &[]);
