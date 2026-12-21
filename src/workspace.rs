@@ -5,7 +5,7 @@ use crate::{
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
     CalSource, CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay,
-    Nav, RecipientChip, Result, Row, RuleRow, ThreadItem,
+    FolderAction, Nav, RecipientChip, Result, Row, RuleRow, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
@@ -502,6 +502,8 @@ mod rules_view;
 mod rules_import;
 mod rules_link;
 pub(crate) mod sweep;
+pub(crate) mod folders;
+pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 #[derive(Clone, Debug)]
 struct PrefilledRecipient {
@@ -830,6 +832,18 @@ pub struct Workspace {
     viewport_height: f32,
     /// Per-account Outlook-style Favorite folder IDs loaded from encrypted storage.
     pub favorite_folders: std::collections::HashMap<String, Vec<String>>,
+    /// Per account, the folders whose subfolders are sorted A to Z ("" for
+    /// the account's own folders); see `folders`.
+    pub folder_sort: std::collections::HashMap<String, Vec<String>>,
+    /// The folder the open folder menu is for ("" for the account).
+    folder_menu: Option<String>,
+    /// The folder a folder dialog acts on.
+    folder_action: String,
+    /// The messages of a list row being dragged, the message a Ctrl drop
+    /// copies, and the folder they were in.
+    row_drag: Option<(ListTarget, String, String)>,
+    /// The folder tree of the account shown, and what it was built from.
+    folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -999,6 +1013,11 @@ impl Workspace {
             avatars: None,
             show_contact_photos: true,
             favorite_folders: Default::default(),
+            folder_sort: Default::default(),
+            folder_menu: None,
+            folder_action: String::new(),
+            row_drag: None,
+            folder_tree: Default::default(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -1196,6 +1215,8 @@ impl Workspace {
             );
             pi.own_domain = self.current().own_domain.clone();
             pi.own_tenant = self.current().own_tenant.clone();
+            pi.own_addresses = self.current_own_addresses();
+            pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
             pi.trusted_auth_host = self.current().trusted_auth_host.clone();
             return avatar::AuthorshipVerdict::from_authorship(&crate::pictures::authorship(&pi));
         }
@@ -1478,8 +1499,33 @@ impl Workspace {
         );
         pi.own_domain = self.current().own_domain.clone();
         pi.own_tenant = self.current().own_tenant.clone();
+        pi.own_addresses = self.current_own_addresses();
+        pi.own_sender = crate::pictures::is_own_sender(&pi.sender, &pi.own_addresses);
         pi.trusted_auth_host = self.current().trusted_auth_host.clone();
         crate::pictures::classify_message_policy(&pi).0
+    }
+    fn current_own_addresses(&self) -> Vec<String> {
+        let acct = self.current();
+        if let Some(loader) = &self.avatars {
+            if let Ok(addrs) = loader.store().own_addresses(&acct.id) {
+                if !addrs.is_empty() {
+                    return addrs;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let norm = crate::junk::normalize_address(raw)
+                .unwrap_or_else(|| raw.trim().to_lowercase());
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        };
+        push(&acct.email);
+        for al in acct.aliases.iter().chain(acct.provider_aliases.iter()) {
+            push(al);
+        }
+        out
     }
     /// Localized accessible label for the reading-pane / People detail avatar.
     /// Keeps sending-domain verification distinct from personal identity and announces it
@@ -3420,6 +3466,7 @@ impl Workspace {
             _ => 10,
         };
         folders.sort_by_key(rank);
+        self.sort_sidebar(&mut folders);
         folders
     }
     /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
@@ -3783,9 +3830,11 @@ impl Workspace {
         preserve_newer_aliases(&mut accounts, &self.accounts, &mut self.aliases_versions);
         self.local.categories = local;
         self.accounts = accounts;
+        *self.folder_tree.borrow_mut() = None;
         for gone in removed_ids {
             self.purge_account_avatars(&gone);
             self.favorite_folders.remove(&gone);
+            self.folder_sort.remove(&gone);
         }
         for acc in &self.accounts {
             if !acc.folders.is_empty() {
@@ -5437,6 +5486,8 @@ impl Workspace {
         ui.set_picture_block_reason("".into());
         ui.set_picture_warning(Default::default());
         ui.set_authorship_note(Default::default());
+        ui.set_multiple_from_banner(false);
+        ui.set_lookalike_note(Default::default());
         ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
@@ -5670,6 +5721,8 @@ impl Workspace {
                 ui.set_picture_block_reason("".into());
                 ui.set_picture_warning(Default::default());
                 ui.set_authorship_note(Default::default());
+                ui.set_multiple_from_banner(false);
+                ui.set_lookalike_note(Default::default());
                 ui.set_junk_message(false);
             }
             self.bidi_blocks.clear();
@@ -5721,7 +5774,7 @@ impl Workspace {
                 sender = if !name.is_empty() {
                     crate::bidi::safe_identity(&name)
                 } else {
-                    crate::bidi::safe_address(&val(&v, "/from/emailAddress/address"))
+                    crate::bidi::safe_address(&crate::lookalike::format_sender_address(&val(&v, "/from/emailAddress/address")))
                 };
                 self.show_thread_inner(&row.conversation, &v, ui, false);
             }
@@ -5752,7 +5805,7 @@ impl Workspace {
                 match self.kind() {
                     "Mail" => {
                         let addr = val(&v, "/from/emailAddress/address");
-                        let addr_shown = crate::bidi::safe_address(&addr);
+                        let addr_shown = crate::bidi::safe_address(&crate::lookalike::format_sender_address(&addr));
                         info = format!(
                             "{}   ·   {}",
                             addr_shown,
@@ -5797,6 +5850,30 @@ impl Workspace {
                             self.receiving_provider(),
                         );
                         ui.set_junk_message(is_junk);
+                        ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
+                        let mut lookalike_note = crate::LookalikeNote::default();
+                        if !is_junk {
+                            let kind_code = val(&v, "/lookalikeNote/kind");
+                            let target = val(&v, "/lookalikeNote/target");
+                            if !kind_code.is_empty() && !target.is_empty() {
+                                lookalike_note.kind = kind_code.into();
+                                lookalike_note.target = if lookalike_note.kind == "name" {
+                                    crate::bidi::safe_identity(&target).into()
+                                } else {
+                                    crate::bidi::safe_address(&target).into()
+                                };
+                            }
+                        }
+                        ui.set_lookalike_note(lookalike_note);
+                        if !is_junk && v["notAddressedToYou"] == true {
+                            crate::pictures::set_authorship_note(
+                                ui,
+                                &crate::pictures::Authorship::NotAddressedToYou {
+                                    domain: String::new(),
+                                },
+                                &addr,
+                            );
+                        }
                         if is_junk {
                             ui.set_picture_block_reason("junk".into());
                         } else if ui.get_picture_block_reason() == "junk" {
@@ -8254,6 +8331,9 @@ impl Workspace {
                 })
             };
             return Ok(Some(json!({"op":"account","body":body})));
+        }
+        if let Some(job) = self.submit_folder_form(action, ui)? {
+            return Ok(job);
         }
         if self.server.editor.is_some() {
             return self.submit_server(action,ui);
@@ -13906,6 +13986,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 /// answered as its threads answer them, in the order a test picks.
 #[cfg(test)]
 mod view_tests {
+    mod folder_pane;
     mod kit_shots;
     mod outbox;
     mod rules_copy;
@@ -32086,5 +32167,47 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         // Picking account b's local rules shows all 5.
         v.w.pick(rule_index(&v, "@local/b"), &v.ui).unwrap();
         assert_eq!(v.ui.get_rule_shown(), 5);
+    }
+
+    #[test]
+    fn self_sent_signed_mail_gets_consistent_authorship_in_store_workspace_and_message_view() {
+        let mut v = View::new(false, &[]);
+        let cfg = json!({
+            "provider": "imap",
+            "email": "me@company.test",
+            "imapHost": "mx.company.test",
+            "aliases": ["alias@company.test"],
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox", "roleSource": "server"},
+                {"id": "Sent", "name": "Sent", "role": "sent", "roleSource": "server"}
+            ]
+        });
+        v.store.save_config("a", &cfg).unwrap();
+        let raw = concat!(
+            "Authentication-Results: mx.company.test; dkim=pass header.d=company.test; dmarc=pass header.from=company.test\r\n",
+            "From: Me <me@company.test>\r\n",
+            "To: Colleague <colleague@other.test>\r\n",
+            "Subject: Project update\r\n",
+            "Message-ID: <sent-1@company.test>\r\n\r\n",
+            "Hi colleague"
+        );
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z").unwrap();
+        let mut rec = crate::provider::mime::read(raw.as_bytes(), when);
+        rec["folder"] = json!("Sent");
+        rec["id"] = json!("m-sent-1");
+        v.store.ingest("a", "m-sent-1", rec.clone(), &[]).unwrap();
+
+        // 1. Store brief authorship is Signed.
+        let list = v.store.mail("a", "Sent", "", 0, false, false, &|| false).unwrap();
+        let entry = list.iter().find(|e| e.id == "m-sent-1").unwrap();
+        assert_eq!(entry.authorship, avatar::AuthorshipVerdict::Signed);
+
+        // 2. Workspace record_authorship agrees (Signed).
+        v.w.accounts = v.store.accounts().unwrap();
+        assert_eq!(v.w.record_authorship(&rec), avatar::AuthorshipVerdict::Signed);
+
+        // 3. Message-details inspection agrees (Signed with signedDomain = company.test).
+        let details = crate::message_view::details(raw.as_bytes(), &rec, &cfg).unwrap();
+        assert_eq!(details["auth"]["signedDomain"], "company.test");
     }
 }

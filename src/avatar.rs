@@ -131,7 +131,9 @@ impl AuthorshipVerdict {
             pictures::Authorship::PathOnly { .. } => Self::PathOnly,
             pictures::Authorship::ForeignTenant { .. } => Self::ForeignTenant,
             pictures::Authorship::Failed => Self::Failed,
-            pictures::Authorship::Signed(_) | pictures::Authorship::Unknown => Self::Unknown,
+            pictures::Authorship::Signed(_)
+            | pictures::Authorship::NotAddressedToYou { .. }
+            | pictures::Authorship::Unknown => Self::Unknown,
         }
     }
 

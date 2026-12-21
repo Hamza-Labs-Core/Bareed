@@ -822,6 +822,179 @@ fn take_expected_account(config: &mut Value) -> Option<String> {
         .and_then(|o| o.remove("expectedAccount"))
         .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
 }
+/// A folder of the folder pane created under another, renamed, deleted,
+/// moved or copied. The provider does it and lists the folders again. A
+/// folder whose ID went away (IMAP names are IDs) leaves no cached mail
+/// behind: the next sync reads it again under its new name.
+fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value> {
+    let config = s.config(account)?;
+    let id = val(b, "/id");
+    if op != "folder" {
+        required(b, "/id")?;
+    }
+    if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
+        return Err(crate::i18n::tr("Name the folder.").into());
+    }
+    let before: Vec<String> = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| val(f, "/id"))
+        .collect();
+    let rows = if config["provider"] == "sample" {
+        sample_folders(&config, op, b)?
+    } else {
+        let mut req = json!({"op":op,"id":id,"name":b["name"],"parent":b["parent"]});
+        if b["permanent"] == true {
+            req["permanent"] = json!(true);
+        } else if op == "folder-delete" {
+            // Deleted into Deleted Items: the provider needs to know which.
+            req["trash"] = json!(config["folders"].as_array().into_iter().flatten()
+                .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default());
+        }
+        call(s, &config, req)?["folders"].clone()
+    };
+    if !rows.is_array() {
+        return Err(crate::i18n::tr("The mail server did not list the folders.").into());
+    }
+    let after: std::collections::HashSet<String> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| val(f, "/id"))
+        .collect();
+    let renamed = if matches!(op, "folder-rename" | "folder-move") { renamed_folders(&id, &before, &after) } else { Default::default() };
+    let (pins, sorted) = (s.favorite_folders(account)?, s.folder_sort(account)?);
+    s.change_folders(account, Some(&rows), None)?;
+    if !renamed.is_empty() {
+        s.rename_folder_settings(account, pins, sorted, &renamed)?;
+    }
+    for gone in before.iter().filter(|f| !after.contains(*f)) {
+        s.prune(account, gone, &Default::default())?;
+    }
+    Ok(json!({"ok":true,"folders":rows,"renamed":renamed}))
+}
+/// The new IDs of folder `id` and the folders under it, where the folder's
+/// name is its ID (IMAP): the one folder that is new, and the same endings
+/// under it. Empty when the IDs stayed (Microsoft, native Proton).
+fn renamed_folders(
+    id: &str,
+    before: &[String],
+    after: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if after.contains(id) {
+        return out;
+    }
+    let under: Vec<&String> = before.iter().filter(|f| f.starts_with(id) && !after.contains(*f)).collect();
+    let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f)).collect();
+    // The folder's new name takes every folder under it along.
+    let Some(root) = fresh
+        .iter()
+        .filter(|root| under.iter().all(|f| after.contains(&format!("{root}{}", &f[id.len()..]))))
+        .min_by_key(|root| root.len())
+    else {
+        return out;
+    };
+    for f in under {
+        out.insert(f.clone(), format!("{root}{}", &f[id.len()..]));
+    }
+    out
+}
+/// The sample mailbox's folders after a folder command: names are IDs, and
+/// a subfolder's name is its parent's, " / ", then its own, as Outlook's are.
+fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<Value> {
+    let mut rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
+    let id = val(b, "/id");
+    let parent = val(b, "/parent");
+    let under = |p: &str, name: &str| if p.is_empty() { name.to_owned() } else { format!("{p} / {name}") };
+    let inside = |f: &str, root: &str| f == root || f.starts_with(&format!("{root} / "));
+    let own = |f: &str| f.rsplit(" / ").next().unwrap_or(f).to_owned();
+    let exists = |rows: &[Value], name: &str| rows.iter().any(|f| val(f, "/id").eq_ignore_ascii_case(name));
+    match op {
+        "folder" => {
+            let name = under(&parent, &required(b, "/name")?);
+            if exists(&rows, &name) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            rows.push(json!({"id":name,"name":name,"role":""}));
+        }
+        "folder-delete" => rows.retain(|f| !inside(&val(f, "/id"), &id)),
+        "folder-rename" | "folder-move" => {
+            if op == "folder-move" && inside(&parent, &id) {
+                return Err(crate::i18n::tr("A folder can't go inside itself.").into());
+            }
+            let base = match op {
+                "folder-rename" => under(id.rsplit_once(" / ").map(|p| p.0).unwrap_or(""), &required(b, "/name")?),
+                _ => under(&parent, &own(&id)),
+            };
+            if exists(&rows, &base) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            for f in rows.iter_mut() {
+                let fid = val(f, "/id");
+                if inside(&fid, &id) {
+                    let renamed = format!("{base}{}", &fid[id.len()..]);
+                    f["id"] = json!(renamed);
+                    f["name"] = json!(renamed);
+                }
+            }
+        }
+        "folder-copy" => {
+            let base = under(&parent, &own(&id));
+            if exists(&rows, &base) {
+                return Err(crate::i18n::tr("Folder already exists.").into());
+            }
+            rows.push(json!({"id":base,"name":base,"role":""}));
+        }
+        _ => return Err(crate::i18n::tr("Unknown operation.").into()),
+    }
+    Ok(Value::Array(rows))
+}
+/// Marks every message of the folders read, as Outlook's Mark all as read
+/// does, through the same folder work as Empty folder.
+fn mark_folders_read(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Result<Value> {
+    let folders: Vec<String> = b["folders"]
+        .as_array()
+        .ok_or(crate::i18n::tr("Choose a mail folder"))?
+        .iter()
+        .filter_map(|f| f.as_str().map(str::to_owned))
+        .collect();
+    let mut marked = 0u64;
+    let mut failed = None;
+    for folder in &folders {
+        let snapshot = s.folder_snapshot(account)?;
+        let check = json!({"folder":format!("provider:{folder}"),
+            "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true});
+        let mut event = match s.start_folder(account, &check, true, || true) {
+            Ok(event) => event,
+            Err(e) if folders.len() > 1 => {
+                failed.get_or_insert(e.to_string());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        while event["more"] == true {
+            event = s.folder_command(account, &event, "folder-step")?;
+        }
+        if event["phase"] == "queued" {
+            flush_tracking(s, account, now.timestamp(), &mut event)?;
+            event = s.latest_folder(&event)?;
+        }
+        marked += event["committed"].as_u64().unwrap_or(0);
+    }
+    let mut result = json!({"ok":true,"note":crate::i18n::tr_n(
+        "Marked {} message as read.",
+        "Marked {} messages as read.",
+        marked as i64,
+    )});
+    if marked == 0 {
+        if let Some(e) = failed {
+            result["note"] = json!(e);
+        }
+    }
+    Ok(result)
+}
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -4205,6 +4378,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "retrying": report.retrying,
             }));
         }
+        "folder" if !val(b, "/parent").is_empty() => {
+            return folder_change(s, account, &op, b);
+        }
         "folder" => {
             let name = required(b, "/name")?;
             let config = s.config(account)?;
@@ -4222,6 +4398,54 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 let result = call(s, &config, json!({"op":"folder","name":name}))?;
                 s.change_folders(account, Some(&result["folders"]), None)?;
             }
+        }
+        "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
+            return folder_change(s, account, &op, b);
+        }
+        "mark-folder-read" => return mark_folders_read(s, account, b, now),
+        // Outlook's folder Properties: how many items the folder holds,
+        // how many are unread and, when the messages say, their size.
+        "folder-properties" => {
+            let folder = required(b, "/folder")?;
+            let config = s.config(account)?;
+            let meta = config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|f| f["id"] == folder.as_str());
+            let is_view = folder.starts_with('@')
+                || meta.is_some_and(|f| {
+                    let role = val(f, "/role");
+                    matches!(role.as_str(), "all" | "starred" | "search")
+                        || (f["virtual"] == true && role != "label")
+                });
+            if is_view {
+                return Err(crate::i18n::tr("This is a view, not a folder of its own.").into());
+            }
+            let name = meta
+                .map(|f| crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role")))
+                .unwrap_or_else(|| crate::i18n::format_folder_name(&folder, &folder, ""));
+            // The counts the store keeps: no message is opened.
+            let (total, unread) = s.folder_totals(account, &folder)?;
+            let note = crate::i18n::tr_fmt(
+                "{}: {} items, {} unread.",
+                &[&crate::bidi::safe_identity(&name), &total, &unread],
+            );
+            return Ok(json!({"ok":true,"note":note,"total":total,"unread":unread}));
+        }
+        "recover-deleted" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err(crate::i18n::tr("Recovering deleted items needs a Microsoft account.").into());
+            }
+            let result = call(s, &config, json!({"op":"recover-deleted"}))?;
+            let count = result["recovered"].as_i64().unwrap_or(0);
+            let _ = sync(s, account, now);
+            return Ok(json!({"ok":true,"note":crate::i18n::tr_n(
+                "Recovered {} item to Deleted Items.",
+                "Recovered {} items to Deleted Items.",
+                count,
+            )}));
         }
         "rule" => {
             if req["runNow"] == true {
