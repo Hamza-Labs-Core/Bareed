@@ -28363,6 +28363,31 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         run("Run Move to");
         assert_eq!(ui.get_menu_name(), "Move");
         assert!(ui.get_flyout().row_count() > 0);
+        // Clicking a disabled Run button absorbs the click: neither runs nor toggles pin/unpin.
+        ui.set_ribbon_snooze("".into());
+        ui.invoke_open_menu("Customize ribbon".into(), 0.);
+        update_timers_and_animations();
+        click(&v, ribbon_button(ui, "Run Snooze"));
+        update_timers_and_animations();
+        assert_eq!(*ran.borrow(), ["Archive", "Print"]);
+        assert_eq!(ribbon_hidden(ui), "Print");
+        assert_eq!(ui.get_menu_name(), "Customize ribbon");
+        // Calling ribbon-run on a disabled command directly is also a no-op.
+        ui.invoke_ribbon_run("Snooze".into());
+        update_timers_and_animations();
+        assert_eq!(*ran.borrow(), ["Archive", "Print"]);
+        assert_eq!(ui.get_menu_name(), "Customize ribbon");
+        // When tools are temporarily empty, blocked submenus keep Customize ribbon intact
+        // instead of corrupting menu-name to "More", while Rules still opens its menu.
+        ui.set_tools(ModelRc::default());
+        ui.invoke_ribbon_run("Move".into());
+        update_timers_and_animations();
+        assert_eq!(ui.get_menu_name(), "Customize ribbon");
+        assert!(ui.get_flyout().row_count() > 1);
+        ui.invoke_ribbon_run("Rules".into());
+        update_timers_and_animations();
+        assert_eq!(ui.get_menu_name(), "Rules");
+        assert!(ui.get_flyout().row_count() > 0);
         ui.hide().unwrap();
     }
 
