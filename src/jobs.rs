@@ -6258,6 +6258,7 @@ pub(crate) fn run_with_clock(
                         return Err(crate::i18n::tr("Check delivery in Scheduled before editing or resending.").into());
                     }
                     if op == "draft"
+                        && req["autosave"] == true
                         && (saved["delivery"].is_string()
                             || saved["outbox"] == true
                             || saved["sendAt"].is_number())

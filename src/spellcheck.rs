@@ -7,6 +7,8 @@
 //!   dictionaries (`/usr/share/hunspell`, `/usr/share/myspell`, `$HOME/.local/share/hunspell`).
 //!   Zero GPL/AGPL/LGPL dependencies.
 
+#![allow(dead_code)]
+
 use crate::rich_editor::layout::BlockMisspelling;
 use crate::rich_editor::{BlockKind, RichDocument, OBJECT_REPLACEMENT};
 use std::collections::HashSet;
@@ -751,6 +753,11 @@ mod mac_backend {
                 .map(|s| s.to_string())
                 .collect()
         }
+
+        fn add_word(&mut self, word: &str, _lang: &str) {
+            let checker = NSSpellChecker::sharedSpellChecker();
+            checker.learnWord(&NSString::from_str(word));
+        }
     }
 }
 
@@ -787,7 +794,7 @@ pub mod dict_backend {
     impl HunspellDict {
         pub fn from_dic_aff(dic_bytes: &[u8], aff_bytes: Option<&[u8]>) -> Self {
             let encoding = aff_bytes
-                .and_then(|b| detect_set_encoding(b))
+                .and_then(detect_set_encoding)
                 .unwrap_or(encoding_rs::UTF_8);
             let (dic_text, _, _) = encoding.decode(dic_bytes);
             let aff_text = aff_bytes.map(|b| encoding.decode(b).0.into_owned());
@@ -994,8 +1001,8 @@ pub mod dict_backend {
         for (i, row) in d.iter_mut().enumerate() {
             row[0] = i;
         }
-        for j in 0..=n {
-            d[0][j] = j;
+        for (j, cell) in d[0].iter_mut().enumerate() {
+            *cell = j;
         }
         for i in 1..=m {
             for j in 1..=n {

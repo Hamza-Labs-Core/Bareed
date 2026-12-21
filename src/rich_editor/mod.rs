@@ -7,6 +7,8 @@
 //!
 //! Everything here is tested directly without a window.
 
+#![allow(dead_code)]
+
 pub mod clipboard;
 pub mod html;
 pub mod layout;
