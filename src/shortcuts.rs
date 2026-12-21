@@ -74,6 +74,8 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
+            // Outlook for Windows archives with Backspace.
+            _ if is(t, Key::Backspace) && shiftless => only_mail("Archive"),
             _ if calendar && shiftless && is(t, Key::LeftArrow) => {
                 Some(if crate::i18n::is_rtl() { "Next day" } else { "Previous day" })
             }
@@ -147,6 +149,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("u", false) => only_mail("Mark unread"),
         ("v", true) => only_mail("Move"),
         ("g", true) => only_mail("Toggle star"),
+        ("z", false) => only_mail("Undo"),
         ("1", false) => Some("Mail"),
         ("2", false) => Some("Calendar"),
         ("3", false) => Some("People"),
@@ -213,11 +216,14 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         } else {
             ("← → ↑ ↓ PgUp PgDn T".into(), tr("Calendar: move day, week, period, or jump to Today"))
         },
+        (k("Ctrl+Z"), tr("Undo the last action")),
         (k("Ctrl+P"), tr("Print")),
         (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, tr("Search")),
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),
         (if mac { "?".into() } else { "F1 or ?".into() }, tr("This list")),
     ];
+    // Outlook for Windows archives with Backspace; on a Mac it deletes.
+    if !mac { rows.insert(7, ("Backspace".into(), tr("Archive the message"))); }
     rows.push((tr("Search terms").into(), "from: to: subject: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
     rows
 }
@@ -252,6 +258,7 @@ mod tests {
             ("V", true, true, Some("Move")),
             ("v", true, false, None), // Ctrl+V pastes
             ("G", true, true, Some("Toggle star")),
+            ("z", true, false, Some("Undo")),
             ("1", true, false, Some("Mail")),
             ("2", true, false, Some("Calendar")),
             ("3", true, false, Some("People")),
@@ -277,7 +284,7 @@ mod tests {
             (Key::PageDown, Some("Page down")),
             (Key::Return, Some("Open item")),
             (Key::Escape, None),
-            (Key::Backspace, None),
+            (Key::Backspace, Some("Archive")),
         ];
         for (k, want) in keys {
             assert_eq!(command(press(&key(*k), false, false), &c), *want, "{k:?}");

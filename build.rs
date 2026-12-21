@@ -74,9 +74,18 @@ fn main() {
     println!("cargo:rerun-if-changed=packaging/bareed.manifest");
     let manifest = manifest_dir.join("packaging/bareed.manifest").display().to_string().replace('\\', "\\\\");
     fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
-    embed_resource::compile(&script, embed_resource::NONE)
+    embed_resource::compile_for(&script, ["bareed-desktop", "bareed-setup"], embed_resource::NONE)
         .manifest_required()
         .expect("Unable to compile the Windows icon resource");
+    // The uninstaller's task dialogs need Common Controls 6, which its own
+    // manifest asks for; the app and setup keep theirs unchanged.
+    println!("cargo:rerun-if-changed=packaging/uninstall.manifest");
+    let manifest = manifest_dir.join("packaging/uninstall.manifest").display().to_string().replace('\\', "\\\\");
+    let script = out_dir.join("uninstall.rc");
+    fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
+    embed_resource::compile_for(&script, ["bareed-uninstall"], embed_resource::NONE)
+        .manifest_required()
+        .expect("Unable to compile the uninstaller's Windows resource");
 }
 
 fn copy_dir(from: &Path, to: &Path) {

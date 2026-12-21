@@ -1,5 +1,10 @@
 #![windows_subsystem = "windows"]
+mod closing;
 mod install;
+// Setup lists Bareed in Settings > Apps; the rest is the uninstaller's.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod uninstall;
 #[path = "../src/install_paths.rs"]
 mod paths;
 #[cfg(windows)]
@@ -211,6 +216,9 @@ fn start() -> Result<()> {
     // is any program's working directory. Step out of it first.
     let _ = env::set_current_dir(env::temp_dir());
     let mode = env::args_os().nth(1).unwrap_or_default();
+    if mode == "--uninstall" {
+        return uninstall(&dir);
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     if mode == "--quiet" {
         // `--quiet --close` closes a running Bareed instead of refusing.
@@ -412,6 +420,24 @@ fn start() -> Result<()> {
     center(&ui);
     ui.run()?;
     Ok(())
+}
+/// `--uninstall [--quiet]`: on Windows, the uninstaller the app's folder
+/// carries does the work, as from Settings > Apps. Setup on macOS and Linux
+/// installs no uninstaller: the app is one folder to delete.
+fn uninstall(_dir: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let uninstaller = _dir.join(uninstall::UNINSTALLER);
+        if !uninstaller.is_file() {
+            return Err("Bareed is not installed for this user.".into());
+        }
+        let status = Command::new(uninstaller).args(env::args_os().skip(2)).status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    #[cfg(target_os = "macos")]
+    return Err("To remove Bareed, quit it and move Bareed from the Applications folder in your home folder to the Trash. Your mail stays in your profile until you delete it.".into());
+    #[cfg(target_os = "linux")]
+    return Err("To remove Bareed, quit it and delete ~/.local/opt/Bareed and ~/.local/share/applications/dev.hamzalabs.bareed.desktop. Your mail stays in your profile until you delete it.".into());
 }
 /// Windows otherwise opens a new window near the top-left corner. Centre
 /// setup in the work area of the screen the pointer is on.
