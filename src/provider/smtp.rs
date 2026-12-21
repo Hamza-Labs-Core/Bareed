@@ -17,6 +17,15 @@ pub struct Reply {
 }
 #[derive(Debug)]
 pub struct Permanent(pub(super) String);
+/// A 4xx answer: the server can't take the message now but may later.
+#[derive(Debug)]
+pub struct Deferred(pub(super) String);
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Deferred {}
 impl std::fmt::Display for Permanent {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -29,6 +38,8 @@ impl Reply {
         let message = format!("The outgoing mail server {context}: {} {}", self.code, self.text);
         if (500..600).contains(&self.code) {
             Box::new(Permanent(message))
+        } else if (400..500).contains(&self.code) {
+            Box::new(Deferred(message))
         } else {
             message.into()
         }
@@ -41,7 +52,10 @@ impl Smtp {
         loop {
             let mut line = String::new();
             if (&mut self.conn).take(4096).read_line(&mut line)? == 0 {
-                return Err("The outgoing mail server closed the connection.".into());
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "The outgoing mail server closed the connection.",
+                )));
             }
             let line = line.trim_end();
             if line.len() < 3 {
@@ -145,7 +159,7 @@ impl Smtp {
     }
     /// Submits one message. Returns the recipients the server refused when it
     /// accepted the message for the others.
-    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8]) -> Result<Vec<String>> {
+    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8], leaving: &dyn Fn() -> Result<()>) -> Result<Vec<String>> {
         let utf8 = !from.is_ascii() || to.iter().any(|t| !t.is_ascii());
         if utf8 && !self.has("SMTPUTF8") {
             return Err("This server cannot send to or from addresses with non-English letters.".into());
@@ -169,6 +183,7 @@ impl Smtp {
             let _ = self.send("RSET");
             return Err(reply.refusal("refused every recipient"));
         }
+        leaving()?;
         self.expect("DATA", &[354])?;
         // From here the server may deliver even if Bareed never hears back.
         let result = (|| -> Result<Reply> {
@@ -215,14 +230,16 @@ fn port(config: &Value) -> Result<u16> {
 /// Sends a draft through the account's SMTP server. When `rawMime` is set
 /// (base64 RFC 5322 bytes for a `Resent-*` redirect), submits those exact bytes
 /// unchanged so original headers, DKIM-Signature, and ARC-* remain intact.
-pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
+/// `leaving` runs just before the message itself is handed over; if it fails,
+/// nothing is sent.
+pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     let from = val(config, "/email");
     let data = if let Some(encoded) = draft["rawMime"].as_str().filter(|s| !s.is_empty()) {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|_| "Redirected message payload is damaged.")?
     } else {
-        mime::build(&from, draft)?
+        mime::build_as(&mime::Identity::of(config), &from, draft)?
     };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {
@@ -253,7 +270,7 @@ pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
     } else {
         s.login(&val(config, "/username"), &val(config, "/password"))?;
     }
-    let refused = s.submit(&from, &to, &data)?;
+    let refused = s.submit(&from, &to, &data, leaving)?;
     s.quit();
     if !refused.is_empty() {
         return Err(Box::new(Uncertain(

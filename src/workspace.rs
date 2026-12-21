@@ -669,6 +669,8 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    /// The form (by version) whose send was already pointed out when closing.
+    exit_warned: Option<u64>,
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
@@ -850,7 +852,7 @@ pub fn list_row_height(section: &str, child: bool, has_chips: bool, rtl: bool) -
 fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
     // Only Drafts actions touch a draft; Edit elsewhere opens other items.
     if section == "Drafts"
-        && matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit")
+        && matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit" | "Retry")
         && (pending > 0 || stale)
     {
         return Err(crate::i18n::tr("Wait for the draft to finish saving.").into());
@@ -941,6 +943,7 @@ impl Workspace {
             compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            exit_warned: None,
             syncing: Default::default(),
             sync_note: Default::default(),
             category_ops: Vec::new(),
@@ -3380,6 +3383,12 @@ impl Workspace {
             ("@draft".into(), "Drafts".into(), "draft".into()),
         );
         folders.push(("@scheduled".into(),"Scheduled".into(),"draft".into()));
+        // Bareed's own Outbox holds what waits to be sent. Microsoft's
+        // Outbox folder is only a hand-off and shows nothing more.
+        if self.current().provider == "outlook" {
+            folders.retain(|f| !(f.2.is_empty() && f.1.eq_ignore_ascii_case("Outbox")));
+        }
+        folders.push(("@outbox".into(),"Outbox".into(),"draft".into()));
         if !folders.iter().any(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))){
             folders.push(("@snoozed".into(),"Snoozed".into(),String::new()));
         }
@@ -3444,7 +3453,7 @@ impl Workspace {
         if let Some(f) = self.sidebar().get(i) {
             self.folder = f.0.clone();
             self.navigate(
-                if matches!(self.folder.as_str(), "@draft" | "@scheduled") {
+                if matches!(self.folder.as_str(), "@draft" | "@scheduled" | "@outbox") {
                     "Drafts"
                 } else {
                     "Mail"
@@ -3461,7 +3470,7 @@ impl Workspace {
         if let Some(f) = self.favorites_sidebar(&folders).get(i) {
             self.folder = f.0.clone();
             self.navigate(
-                if matches!(self.folder.as_str(), "@draft" | "@scheduled") {
+                if matches!(self.folder.as_str(), "@draft" | "@scheduled" | "@outbox") {
                     "Drafts"
                 } else {
                     "Mail"
@@ -3581,6 +3590,7 @@ impl Workspace {
     fn sync_sidebar_nav(&self, ui: &Desktop) {
         let folders = self.sidebar();
         let folder_unread = &self.current().folder_unread;
+        let outbox_count = self.current().outbox_count;
         let to_nav = |f: &(String, String, String)| Nav {
             id: f.0.clone().into(),
             name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
@@ -3592,11 +3602,12 @@ impl Workspace {
                 "trash" => 5,
                 _ => 4,
             },
-            unread: folder_unread
-                .get(&f.0)
-                .copied()
-                .unwrap_or(0)
-                .min(i32::MAX as u64) as i32,
+            unread: if f.0 == "@outbox" {
+                outbox_count
+            } else {
+                folder_unread.get(&f.0).copied().unwrap_or(0)
+            }
+            .min(i32::MAX as u64) as i32,
         };
         let nav = folders.iter().map(to_nav);
         if !ui.get_folders().iter().eq(nav.clone()) {
@@ -3644,7 +3655,7 @@ impl Workspace {
             ui.set_other_unread(0);
         }
         ui.set_heading(
-            if mail || self.folder == "@scheduled" && self.section == "Drafts" {
+            if mail || matches!(self.folder.as_str(), "@scheduled" | "@outbox") && self.section == "Drafts" {
                 folder
                     .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
                     .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
@@ -5873,6 +5884,12 @@ impl Workspace {
                             info.push_str(&format!(" - {}", crate::i18n::tr("Checking delivery...")));
                         } else if v["sendAt"].is_number() {
                             info.push_str(&format!(" · {}", crate::i18n::tr1("Scheduled {}", &crate::timed::display(&v["sendAt"]))));
+                        } else if crate::timed::outbox_waiting(&v) {
+                            info.push_str(&format!(" · {}", crate::timed::outbox_label(&v)));
+                            let reason = val(&v, "/outboxReason");
+                            if !reason.trim().is_empty() {
+                                info.push_str(&format!(" - {}", crate::bidi::strip_bidi_controls(&reason)));
+                            }
                         }
                         body = crate::bidi::strip_bidi_controls(&val(&v, "/body"));
                         self.show_attachments(&v, ui);
@@ -6164,15 +6181,16 @@ impl Workspace {
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
-                &["Add account", "Reconnect", "Enable directory photos", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
+                &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
             }
-            ("Accounts", true) => &["Add account", "Reconnect", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
+            ("Accounts", true) => &["Add account", "Reconnect", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => rule_tools.as_slice(),
             ("Rules", false) => &["New"],
             ("Drafts", true) if self.folder == "@scheduled" => {
                 &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
             }
+            ("Drafts", true) if self.folder == "@outbox" => &["Edit", "Retry", "Delete"],
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
             ("Settings", _) => &[],
@@ -7057,7 +7075,7 @@ impl Workspace {
             "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
             "Edit" | "Delete" | "Complete" | "Toggle" | "Resume" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
-            | "Cancel send" | "Cancel & edit"
+            | "Cancel send" | "Cancel & edit" | "Retry"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
                 // detail, which may still be on its way.
@@ -7197,7 +7215,7 @@ impl Workspace {
                     ui.set_form_title(crate::i18n::tr1("Respond to {}", &subject).into());
                 }
             }
-            "Aliases" | "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
+            "Aliases" | "Signature" | "Sender name" | "Automatic replies" | "Junk email" | "Junk email options…" => {
                 // The Accounts page acts on the account picked there; elsewhere on the one shown.
                 let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
                 let kind = if action == "Junk email options…" { "Junk email" } else { action };
@@ -7251,14 +7269,20 @@ impl Workspace {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 let email = acc.email.clone();
+                let unsent = acc.outbox_count;
                 self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                ui.set_status(
-                    crate::i18n::tr1(
-                        "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
-                        &crate::bidi::safe_address(&email),
-                    )
-                    .into(),
+                let mut line = crate::i18n::tr1(
+                    "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+                    &crate::bidi::safe_address(&email),
                 );
+                if unsent > 0 {
+                    line = format!("{} {line}", crate::i18n::tr_n(
+                        "{} message in the Outbox will be deleted without being sent.",
+                        "{} messages in the Outbox will be deleted without being sent.",
+                        unsent as i64,
+                    ));
+                }
+                ui.set_status(line.into());
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -7357,6 +7381,16 @@ impl Workspace {
                 return Ok(Some(
                     json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action!="Send now","edit":action=="Cancel & edit"}),
                 ))
+            }
+            // Still waiting: take it out of the Outbox first, or it could go
+            // with the old text while the form is open.
+            "Edit" if self.section == "Drafts" && !v["delivery"].is_string() && crate::timed::outbox_waiting(&v) => {
+                return Ok(Some(json!({"op":"outbox-edit","id":id,"revision":v["revision"]})));
+            }
+            "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
+                crate::jobs::outbox_retry_ready(&v)?;
+                ui.set_status(crate::i18n::tr("Sending...").into());
+                return Ok(Some(json!({"op":"outbox-retry","id":id,"revision":v["revision"]})));
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
             "Manage quick steps" => {
@@ -8138,6 +8172,24 @@ impl Workspace {
                     "body": {"aliases": self.alias_edit},
                 })));
             }
+            "Sender name" => {
+                let outlook = self.accounts.iter().any(|a| a.id == self.settings_account && a.provider == "outlook");
+                let (name, reply_to) = if outlook { (String::new(), f(0)) } else { (f(0), f(1)) };
+                if !reply_to.trim().is_empty() {
+                    let parsed = crate::provider::mime::recipients(&reply_to)?;
+                    if parsed.len() != 1 {
+                        return Err(crate::i18n::tr("Enter one reply-to address.").into());
+                    }
+                }
+                return Ok(Some(json!({"op":"sender-identity","account":self.settings_account,
+                    "body":{"name":name,"replyTo":reply_to.trim()}})));
+            }
+            "Exit Bareed?" => {
+                if action != "Exit" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                return Ok(Some(json!({"op":"exit-app"})));
+            }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
@@ -8286,7 +8338,7 @@ impl Workspace {
                 }
                 let mut config = json!({"provider":if form == "Proton Mail Bridge" {"proton"} else {"imap"}});
                 let is_proton = form == "Proton Mail Bridge";
-                for key in ["email", "username", "password", "imapHost", "imapPort", "imapTls", "smtpHost", "smtpPort", "smtpTls", "certificateFile", "carddavUrl"] {
+                for key in ["email", "username", "password", "imapHost", "imapPort", "imapTls", "smtpHost", "smtpPort", "smtpTls", "certificateFile", "carddavUrl", "displayName"] {
                     if key == "carddavUrl" && (is_proton || val(&values, "/carddavUrl").trim().is_empty()) {
                         continue;
                     }
@@ -8640,6 +8692,8 @@ impl Workspace {
         if proton {
             rows.push(("certificateFile", field("Bridge certificate (.pem file exported from Bridge)", String::new())));
         }
+        // The name people see next to the address, as Outlook asks at setup.
+        rows.push(("displayName", field("Your name", val(&settings, "/displayName"))));
         let note = val(&settings, "/note");
         self.setup = settings;
         self.setup_keys = rows.iter().map(|r| r.0).collect();
@@ -8718,6 +8772,29 @@ impl Workspace {
             );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
+        if action == "Sender name" {
+            if acc.provider == "proton-native" {
+                return Err(crate::i18n::tr("Proton Mail sends under the display name set in your Proton account settings.").into());
+            }
+            let mut fields = vec![];
+            // Microsoft sends under the mailbox's own name; only Reply-To is Bareed's to set.
+            if acc.provider != "outlook" {
+                fields.push(field("Your name", acc.sender_name.clone()));
+            }
+            fields.push(field("Reply-to address (optional)", acc.reply_to.clone()));
+            self.dialog(ui, "Sender name", fields, None, &["Cancel", "Save"]);
+            self.settings_account = acc.id.clone();
+            ui.set_form_title(crate::i18n::tr1("Sender name for {}", &crate::bidi::safe_address(&acc.email)).into());
+            ui.set_status(
+                if acc.provider == "outlook" {
+                    crate::i18n::tr("Microsoft sends under the name on your Microsoft account. Replies go to the reply-to address, if you set one.")
+                } else {
+                    crate::i18n::tr("People see this name next to your address. Replies go to the reply-to address, if you set one.")
+                }
+                .into(),
+            );
+            return Ok(None);
+        }
         if action == "Aliases" {
             self.dialog(ui, "Aliases", vec![], None, &["Cancel", "Save"]);
             self.settings_account = acc.id.clone();
@@ -8788,6 +8865,35 @@ impl Workspace {
         ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
         ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
         Ok(None)
+    }
+    /// Bareed is closing while the message in the open form is being sent.
+    /// The first time, say what happens; closing again goes ahead.
+    pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
+        if sending == 0 || self.exit_warned == Some(self.form_version) {
+            return false;
+        }
+        self.exit_warned = Some(self.form_version);
+        ui.set_status(
+            crate::i18n::tr("Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.").into(),
+        );
+        true
+    }
+    /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
+    /// Outlook does. Returns whether the question is now showing.
+    pub fn confirm_exit_with_outbox(&mut self, waiting: usize, ui: &Desktop) -> bool {
+        if waiting == 0 || !ui.get_form().is_empty() {
+            return false;
+        }
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
+        ui.set_status(
+            crate::i18n::tr_n(
+                "{} message is still in the Outbox. Bareed can't send it while it's closed.",
+                "{} messages are still in the Outbox. Bareed can't send them while it's closed.",
+                waiting as i64,
+            )
+            .into(),
+        );
+        true
     }
     /// Renders the current page of `self.junk_edit` into the Junk email dialog.
     fn show_junk_page(&mut self, email: &str, provider: &str, ui: &Desktop) {
@@ -8903,6 +9009,10 @@ impl Workspace {
         }
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
         match op {
+            "sender-identity" => {
+                acc.sender_name = val(&v["identity"], "/displayName");
+                acc.reply_to = val(&v["identity"], "/replyTo");
+            }
             "signature" => match serde_json::from_value(v["signature"].clone()) {
                 Ok(sig) => acc.signature = sig,
                 Err(_) => return,
@@ -12113,7 +12223,7 @@ const DETAIL_ACTIONS: &[&str] = &[
     "Delete permanently",
     "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Message details", "View message source", "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
-    "Cancel send", "Cancel & edit",
+    "Cancel send", "Cancel & edit", "Retry",
     "Print",
     "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",
     "Block sender", "Unblock sender", "Never block sender", "Retry placing", "Discard waiting changes",
@@ -12637,7 +12747,7 @@ mod sidebar_tests {
         assert_eq!(
             names,
             [
-                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Snoozed",
+                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Outbox", "Snoozed",
                 "Archive", "Junk Email", "Deleted Items", "Conversation History", "Outbox", "Projects",
                 "Inbox / Receipts", "Projects / Bareed",
             ]
@@ -13208,6 +13318,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod kit_shots;
+    mod outbox;
     mod rules_copy;
     mod rules_link;
     mod rules_stale;

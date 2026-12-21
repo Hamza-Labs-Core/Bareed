@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
+mod reach;
+
 const WAIT: Duration = Duration::from_secs(60);
 
 fn view(page: usize) -> View {
@@ -48,12 +50,22 @@ fn a_name_chooses_the_kind() {
         ("photo.JPEG", Kind::Picture),
         ("photo.gif", Kind::Picture),
         ("photo.webp", Kind::Picture),
+        ("notes.txt", Kind::Text),
+        ("page.html", Kind::Text),
+        ("page.HTM", Kind::Text),
+        ("mail.eml", Kind::Text),
+        ("mail.msg", Kind::Text),
+        ("notes.rtf", Kind::Text),
+        // Shown without their macros.
+        ("macro.docm", Kind::Document),
+        ("macro.xlsm", Kind::Sheet),
+        ("macro.PPTM", Kind::Slides),
     ] {
         assert_eq!(Kind::of_name(name), Some(kind), "{name}");
         assert!(viewable(name), "{name}");
     }
-    // Macro-enabled and legacy Office files, programs and everything else stay save-only.
-    for name in ["old.doc", "old.xls", "old.ppt", "macro.docm", "macro.xlsm", "run.exe", "page.html", "notes.txt", "pdf", ""] {
+    // Legacy Office files, programs and everything else stay save-only.
+    for name in ["old.doc", "old.xls", "old.ppt", "run.exe", "song.mp3", "pdf", ""] {
         assert_eq!(Kind::of_name(name), None, "{name}");
         assert!(!viewable(name), "{name}");
         assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::NotViewable), "{name}");
@@ -72,6 +84,18 @@ fn the_contents_must_agree_with_the_name() {
     assert_eq!(detect("a.xlsx", b"PK\x03\x04rest"), Ok(Kind::Sheet));
     assert_eq!(detect("a.pptx", b"PK\x03\x04rest"), Ok(Kind::Slides));
     assert_eq!(detect("a.vsdx", b"PK\x03\x04rest"), Ok(Kind::Drawing));
+    // Text, a web page and a saved message are text; a message saved by
+    // Outlook is a compound file. None of them is a ZIP, a PDF or a program.
+    for name in ["a.txt", "a.html", "a.htm", "a.eml"] {
+        assert_eq!(detect(name, b"<html>hello</html>"), Ok(Kind::Text), "{name}");
+        assert_eq!(detect(name, b""), Ok(Kind::Text), "{name}");
+        assert_eq!(detect(name, b"PK\x03\x04rest"), Err(Refusal::Mismatch), "{name}");
+        assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::Mismatch), "{name}");
+        assert_eq!(detect(name, b"MZ\x90\x00"), Err(Refusal::Mismatch), "{name}");
+    }
+    assert_eq!(detect("a.msg", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest"), Ok(Kind::Text));
+    assert_eq!(detect("a.msg", b"From: someone"), Err(Refusal::Mismatch));
+    assert_eq!(detect("a.txt", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00rest"), Err(Refusal::Mismatch));
     for name in ["a.docx", "a.xlsx", "a.pptx", "a.vsdx", "a.odt", "a.ods", "a.odp", "a.odg"] {
         assert_eq!(detect(name, b"<html>hello</html>"), Err(Refusal::Mismatch), "{name}");
         assert_eq!(detect(name, b"%PDF-1.7"), Err(Refusal::Mismatch), "{name}");
@@ -158,6 +182,8 @@ fn every_refusal_has_a_sentence() {
         Refusal::TooSlow,
         Refusal::Cancelled,
         Refusal::Busy,
+        Refusal::Unsealed,
+        Refusal::TooMuch,
     ] {
         let message = refusal.message();
         // A whole sentence, with its number filled in.
@@ -177,11 +203,15 @@ fn every_refusal_has_a_sentence() {
         Refusal::Protected,
         Refusal::TooSlow,
         Refusal::Busy,
+        Refusal::Unsealed,
+        Refusal::TooMuch,
     ]
     .iter()
     .map(|refusal| refusal.message())
     .collect();
-    assert_eq!(said.len(), 7);
+    assert_eq!(said.len(), 9);
+    // Only a file that could not be read is called damaged.
+    assert_eq!(said.iter().filter(|said| said.contains("damaged")).count(), 1);
     assert_eq!(Refusal::Cancelled.message(), Refusal::Unreadable.message());
     assert!(Refusal::TooLarge(MAX_BYTES).message().contains(&crate::attachments::size_label(MAX_BYTES)));
     assert_ne!(Refusal::TooLarge(MAX_BYTES).message(), Refusal::TooLarge(MAX_DRAWING_BYTES).message());
@@ -255,6 +285,42 @@ fn only_web_and_mail_addresses_are_offered() {
     ] {
         assert_eq!(safe_link(url), None, "{}", url.escape_unicode());
     }
+}
+
+#[test]
+fn a_link_in_a_preview_passes_the_check_every_other_link_does() {
+    use crate::provider::net::link_allowed;
+    for url in [
+        "https://example.test/a?b=c#d",
+        "HTTP://Example.test",
+        "https://b\u{00FC}cher.example/a",
+        "https://example.test/\"quoted\"",
+        "https://example.test/a|b",
+        "https://example.test/a\\b",
+        "https://example.test/{a}",
+        "https://example.test/`a`",
+        "https://me@example.test/",
+        "mailto:a@example.test?subject=Hi&attach=x",
+        // A line break that would start a new header.
+        "mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test",
+        "mailto:a@example.test%0ABcc:b@example.test",
+        "mailto:a@example.test?body=One%0ATwo",
+        "file:///etc/passwd",
+        "search-ms:query=a",
+    ] {
+        // The same answer, in the same words, and no second opinion.
+        assert_eq!(safe_link(url), link_allowed(url), "{url}");
+        // What is offered is what the last check, where it opens, lets out.
+        if let Some(offered) = safe_link(url) {
+            assert_eq!(link_allowed(&offered), Some(offered.clone()), "{url}");
+        }
+    }
+    // Two that only the shared check refuses, and one it lets through.
+    assert_eq!(safe_link("https://example.test/\"quoted\""), None);
+    assert_eq!(safe_link("mailto:a@example.test?subject=Hi%0D%0ABcc:b@example.test"), None);
+    assert!(safe_link("mailto:a@example.test?body=One%0ATwo").is_some());
+    let source = include_str!("../viewers.rs");
+    assert_eq!(source.matches("link_allowed(").count(), 1);
 }
 
 #[test]
@@ -697,7 +763,8 @@ fn a_real_picture_is_laid_on_white_and_never_blown_up() {
 
 /// Every package the viewer engines pull in, by name, from Cargo.lock.
 fn engine_packages() -> BTreeSet<String> {
-    let lock = include_str!("../../Cargo.lock");
+    let lock = include_str!("../../Cargo.lock").replace("\r\n", "\n");
+    let lock = lock.as_str();
     // name -> (version, dependencies as written)
     let mut packages: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
     for block in lock.split("[[package]]").skip(1) {
@@ -764,19 +831,23 @@ fn the_engines_bring_no_network_browser_or_window_code() {
 #[test]
 fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
+        // The check every link in Bareed passes, which asks nobody: the one
+        // thing taken from there.
+        let source = source.replace("crate::provider::net::link_allowed(", "link_allowed(");
         for banned in [
             "std::net", "std::fs", "std::process", "TcpStream", "UdpSocket", "open_browser", "attachments::launch",
             "attachments::open", "provider::", "reqwest", "Command::new", "File::", "handoff", "open_link", "spool",
         ] {
             assert!(!source.contains(banned), "src/{file} uses {banned}");
         }
-        assert_eq!(grouped_imports(source), Vec::<String>::new(), "src/{file}");
+        assert_eq!(grouped_imports(&source), Vec::<String>::new(), "src/{file}");
     }
     // The pane's side reads stored files and writes the ones the reader
     // saves, copies or prints. It has no way to the network, starts no
     // program itself, and reaches the browser in one place: the link the
     // reader was shown and chose to open.
-    let pane = include_str!("../viewer_pane.rs");
+    let pane = include_str!("../viewer_pane.rs").replace("\r\n", "\n");
+    let pane = pane.as_str();
     for banned in [
         "std::net", "std::process", "TcpStream", "UdpSocket", "open_browser", "provider::", "reqwest", "Command::new",
         "attachments::launch", "std::fs", "File::",
@@ -786,6 +857,13 @@ fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
     assert_eq!(grouped_imports(pane), Vec::<String>::new(), "src/viewer_pane.rs");
     assert_eq!(pane.matches("open_link").count(), 1, "one way to the browser");
     assert_eq!(pane.matches("safe_link").count(), 1, "the address is checked again where it opens");
+    // What it writes goes through the two ways that have the rules for it:
+    // a saved file, and a copy that is cleared away later.
+    assert_eq!(pane.matches("attachments::write_new(").count(), 1);
+    assert_eq!(pane.matches("handoff::write_named(").count(), 1);
+    for other in ["attachments::write(", "tempfile", "temp_dir", "handoff::write("] {
+        assert!(!pane.contains(other), "src/viewer_pane.rs uses {other}");
+    }
 }
 
 /// The disk, the network and other programs named inside a grouped import,
@@ -813,80 +891,63 @@ fn a_grouped_import_of_the_disk_or_the_network_is_seen() {
     assert_eq!(grouped_imports("use std::sync::{mpsc, Arc};\nuse std::time::Duration;").len(), 0);
 }
 
-fn gated(
-    gate: &'static Gate,
-    deadlines: Deadlines,
+fn roomed(
+    room: &'static Room,
+    bytes: usize,
     make: impl FnOnce(Fake) -> Fake + Send + 'static,
 ) -> (Session, mpsc::Receiver<Event>) {
     let (events, heard) = mpsc::channel();
     let (log, _) = mpsc::channel();
     let opener: Opener = Box::new(move |_, _, _| Ok(Box::new(make(Fake::new(log))) as Box<dyn Engine>));
     let events = Mutex::new(events);
-    let session = Session::start_in(Some(gate), opener, deadlines, Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
-        let _ = events.lock().unwrap().send(event);
-    });
+    let closed = Arc::new(AtomicBool::new(false));
+    let session =
+        Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "a.pdf".into(), vec![0; bytes], move |event| {
+            let _ = events.lock().unwrap().send(event);
+        });
     (session, heard)
 }
 
-/// Waits for a gate to hold this many files.
-fn settles(gate: &Gate, open: usize) {
+/// Waits for the files open in a room to come to this much.
+fn settles(room: &Room, used: u64) {
     let until = Instant::now() + WAIT;
-    while gate.open() != open {
-        assert!(Instant::now() < until, "{} files stayed open", gate.open());
+    while room.used() != used {
+        assert!(Instant::now() < until, "{} stayed in use", room.used());
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-#[test]
-fn only_so_many_files_are_open_at_once() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(2, Duration::from_millis(50))));
-    let (first, heard_first) = gated(gate, quick(), |f| f);
-    let (second, heard_second) = gated(gate, quick(), |f| f);
-    opened(&heard_first);
-    opened(&heard_second);
-    assert_eq!(gate.open(), 2);
-    // A third is told so in one sentence, and takes nothing.
-    let (third, heard_third) = gated(gate, quick(), |f| f);
-    assert_eq!(next(&heard_third), Event::Failed(Refusal::Busy));
-    drop(third);
-    assert_eq!(gate.open(), 2);
-    // Closing one makes room.
-    drop(first);
-    settles(gate, 1);
-    let (fourth, heard_fourth) = gated(gate, quick(), |f| f);
-    opened(&heard_fourth);
-    fourth.show(view(0));
-    assert_eq!(page_of(next(&heard_fourth)), 0);
-    drop((second, fourth));
-    settles(gate, 0);
+fn a_room(limit: u64) -> &'static Room {
+    Box::leak(Box::new(Room::new(limit, Duration::from_millis(50))))
 }
 
 #[test]
-fn a_file_closed_while_it_waits_for_a_place_is_never_opened() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_secs(20))));
-    let (first, heard_first) = gated(gate, quick(), |f| f);
+fn a_file_closed_while_it_waits_for_room_is_never_opened() {
+    // Room for one small file, and a long wait for it.
+    let room: &'static Room = Box::leak(Box::new(Room::new(weight(0), Duration::from_secs(20))));
+    let (first, heard_first) = roomed(room, 0, |f| f);
     opened(&heard_first);
-    // A second file waits for the one place there is, and is closed while it waits.
+    // A second file waits for the room there is, and is closed while it waits.
     let asked = Arc::new(AtomicBool::new(false));
     let saw = asked.clone();
     let opener: Opener = Box::new(move |_, _, _| {
         saw.store(true, Ordering::SeqCst);
         Err(Refusal::Unreadable)
     });
-    let second = Session::start_in(Some(gate), opener, quick(), Kind::Pdf, "b.pdf".into(), b"%PDF-".to_vec(), |_| {});
+    let closed = Arc::new(AtomicBool::new(false));
+    let second = Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "b.pdf".into(), Vec::new(), |_| {});
     std::thread::sleep(Duration::from_millis(100));
     drop(second);
-    // The place comes free: the closed file takes nothing and its engine is never asked.
+    // The room comes free: the closed file takes nothing and its engine is never asked.
     drop(first);
     std::thread::sleep(Duration::from_millis(300));
-    settles(gate, 0);
+    settles(room, 0);
     assert!(!asked.load(Ordering::SeqCst), "a closed file was opened");
-    // And the place is there for the next file.
-    let (third, heard_third) = gated(gate, quick(), |f| f);
+    // And the room is there for the next file.
+    let (third, heard_third) = roomed(room, 0, |f| f);
     opened(&heard_third);
     drop(third);
-    settles(gate, 0);
+    settles(room, 0);
 }
 
 #[test]
@@ -901,41 +962,796 @@ fn a_print_is_counted_until_its_thread_ends() {
 }
 
 #[test]
-fn a_file_that_is_refused_or_panics_gives_its_place_back() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(1, Duration::from_millis(50))));
+fn open_files_are_limited_by_memory_not_by_number() {
+    let small = weight(0);
+    let room = a_room(10 * small);
+    // Ten files at once, where two used to be the limit.
+    let mut open: Vec<_> = (0..10).map(|_| roomed(room, 0, |f| f)).collect();
+    for (_, heard) in &open {
+        opened(heard);
+    }
+    assert_eq!(room.used(), 10 * small);
+    // The one that does not fit is told so in one sentence, and takes nothing.
+    let (extra, heard_extra) = roomed(room, 0, |f| f);
+    assert_eq!(next(&heard_extra), Event::Failed(Refusal::Busy));
+    drop(extra);
+    assert_eq!(room.used(), 10 * small);
+    // Closing one makes room.
+    drop(open.pop());
+    settles(room, 9 * small);
+    let (again, heard_again) = roomed(room, 0, |f| f);
+    opened(&heard_again);
+    again.show(view(0));
+    assert_eq!(page_of(next(&heard_again)), 0);
+    drop((open, again));
+    settles(room, 0);
+}
+
+#[test]
+fn a_large_file_counts_for_more_and_one_file_alone_always_fits() {
+    let large = 1 << 20;
+    let room = a_room(weight(large as u64) + weight(0));
+    let (first, heard_first) = roomed(room, large, |f| f);
+    opened(&heard_first);
+    assert_eq!(room.used(), weight(large as u64));
+    // A second large one does not fit beside it; a small one does.
+    let (second, heard_second) = roomed(room, large, |f| f);
+    assert_eq!(next(&heard_second), Event::Failed(Refusal::Busy));
+    let (third, heard_third) = roomed(room, 0, |f| f);
+    opened(&heard_third);
+    drop((first, second, third));
+    settles(room, 0);
+    // Room for less than one file still shows one file.
+    let tight = a_room(1);
+    let (only, heard_only) = roomed(tight, large, |f| f);
+    opened(&heard_only);
+    let (next_one, heard_next) = roomed(tight, 0, |f| f);
+    assert_eq!(next(&heard_next), Event::Failed(Refusal::Busy));
+    drop((only, next_one));
+    settles(tight, 0);
+}
+
+#[test]
+fn the_memory_limit_follows_the_computer() {
+    assert_eq!(weight(0), ENGINE_WEIGHT);
+    assert_eq!(weight(MAX_BYTES), ENGINE_WEIGHT + FILE_WEIGHT * MAX_BYTES);
+    assert_eq!(weight(u64::MAX), u64::MAX);
+    assert_eq!(memory_limit(None), MIN_MEMORY_LIMIT);
+    assert_eq!(memory_limit(Some(2 << 30)), MIN_MEMORY_LIMIT);
+    assert_eq!(memory_limit(Some(16 << 30)), 4 << 30);
+    // On an ordinary computer dozens of ordinary files fit, and the largest
+    // file Bareed shows fits on the smallest.
+    assert!(memory_limit(Some(16 << 30)) / weight(100 << 10) >= 80);
+    assert!(weight(MAX_BYTES) <= MIN_MEMORY_LIMIT);
+    let here = child::physical_memory().expect("this computer says how much memory it has");
+    assert!(here > (256 << 20) && here < (1 << 50), "{here}");
+}
+
+#[test]
+fn a_file_that_is_refused_or_panics_gives_its_room_back() {
+    let room = a_room(weight(0));
     for _ in 0..3 {
         let (events, heard) = mpsc::channel();
         let events = Mutex::new(events);
         let opener: Opener = Box::new(|_, _, _| panic!("a broken file"));
-        let _session = Session::start_in(Some(gate), opener, quick(), Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+        let closed = Arc::new(AtomicBool::new(false));
+        let _session =
+            Session::start_in(Some(room), opener, quick(), closed, Kind::Pdf, "a.pdf".into(), b"%PDF-".to_vec(), move |event| {
+                let _ = events.lock().unwrap().send(event);
+            });
+        assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+        settles(room, 0);
+    }
+}
+
+/// The test runner started as an engine process: see `child::command`. Run
+/// any other way, this does nothing.
+#[test]
+fn child_entry() {
+    // A process of the same person's that an engine process must not reach.
+    if std::env::var_os(SIBLING).is_some() {
+        std::thread::sleep(Duration::from_secs(120));
+        return;
+    }
+    let Some(mode) = std::env::var_os(child::MODE) else { return };
+    if mode.to_string_lossy().starts_with("real") {
+        child::run(Box::new(engines::open));
+    }
+    child::run(Box::new(|_, name, bytes| {
+        let (log, did) = mpsc::channel();
+        std::mem::forget(did);
+        match name {
+            // Tries what an engine process must not be able to do, and
+            // says which of it worked.
+            "probe.pdf" => {
+                let asked = String::from_utf8_lossy(&bytes).into_owned();
+                let mut lines = asked.lines();
+                let port: u16 = lines.next().and_then(|port| port.parse().ok()).unwrap_or(0);
+                let secret = std::path::PathBuf::from(lines.next().unwrap_or_default());
+                let sibling: u32 = lines.next().and_then(|pid| pid.parse().ok()).unwrap_or(0);
+                let profile = std::path::PathBuf::from(lines.next().unwrap_or_default());
+                let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let mut done = 0u64;
+                if std::net::TcpStream::connect_timeout(&server, Duration::from_secs(5)).is_ok() {
+                    done |= 1;
+                }
+                if std::fs::read(&secret).is_ok() {
+                    done |= 2;
+                }
+                if std::fs::write(secret.with_extension("new"), b"x").is_ok() {
+                    done |= 4;
+                }
+                if std::fs::write("here.txt", b"x").is_ok() {
+                    done |= 8;
+                }
+                if std::env::var_os("PATH").is_some() {
+                    done |= 16;
+                }
+                if std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--help").output().is_ok() {
+                    done |= 32;
+                }
+                // Where the system says it may keep things of its own: on
+                // Windows the app container's own folder, made read only.
+                for place in ["LOCALAPPDATA", "TEMP", "TMP", "HOME", "TMPDIR"] {
+                    if let Some(folder) = std::env::var_os(place) {
+                        if std::fs::write(std::path::Path::new(&folder).join("kept.txt"), b"x").is_ok() {
+                            done |= 64;
+                        }
+                    }
+                }
+                if reaches(sibling) {
+                    done |= 128;
+                }
+                if copies_itself() {
+                    done |= 256;
+                }
+                // What is in the folder this person's programs keep things in.
+                if std::fs::read_dir(&profile).is_ok() {
+                    done |= 512;
+                }
+                Err(Refusal::TooLarge(done))
+            }
+            // Holds something of its own, and says where.
+            "holder.pdf" => {
+                let held = Box::new(*reach::HELD);
+                let at = held.as_ptr() as usize;
+                Ok(Box::new(Holder { held, says: vec![std::process::id().to_string(), at.to_string()] }) as Box<dyn Engine>)
+            }
+            // Tries everything an engine process must not be able to do to
+            // others, and says what worked.
+            "reach.pdf" => {
+                let aim = reach::Aim::read(&String::from_utf8_lossy(&bytes));
+                Ok(Box::new(Holder { held: Box::new(*reach::HELD), says: reach::everything(&aim) }) as Box<dyn Engine>)
+            }
+            // Takes memory, a megabyte at a time, up to a gigabyte.
+            "hungry.pdf" => {
+                let mut eaten = Vec::new();
+                for _ in 0..1024 {
+                    eaten.push(std::hint::black_box(vec![0xA5u8; 1 << 20]));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(Refusal::TooLarge(eaten.len() as u64))
+            }
+            "hang.pdf" => loop {
+                std::thread::sleep(Duration::from_secs(1));
+            },
+            "crash.pdf" => std::process::exit(3),
+            "protected.pdf" => Err(Refusal::Protected),
+            // Page 1 never finishes, and cannot be told to stop.
+            _ => Ok(Box::new(Fake {
+                delay: Duration::from_secs(3600),
+                obedient: false,
+                slow_only: Some(1),
+                ..Fake::new(log)
+            }) as Box<dyn Engine>),
+        }
+    }));
+}
+
+/// An engine that holds eight bytes, and draws nothing.
+struct Holder {
+    held: Box<[u8; 8]>,
+    says: Vec<String>,
+}
+
+impl Engine for Holder {
+    fn facts(&self) -> Facts {
+        Facts { pages: 1, tabs: self.says.clone(), ..Facts::default() }
+    }
+    /// Says what is in its memory now.
+    fn draw(&mut self, _view: &View, _cancel: &AtomicBool) -> Result<Frame, Refusal> {
+        let held: [u8; 8] = unsafe { std::ptr::read_volatile(&raw const *self.held) };
+        Err(Refusal::TooLarge(u64::from_le_bytes(held)))
+    }
+}
+
+/// Set for the process an engine process is told to try to reach.
+const SIBLING: &str = "BAREED_VIEWER_SIBLING";
+
+/// A process of the same person's, started from the test runner, that
+/// waits. Killed when dropped.
+struct Sibling(std::process::Child);
+
+impl Sibling {
+    fn start() -> Sibling {
+        let me = std::env::current_exe().unwrap();
+        Sibling(
+            std::process::Command::new(me)
+                .args(["viewers::tests::child_entry", "--exact", "--nocapture"])
+                .env(SIBLING, "1")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Sibling {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// True if this process can send a signal to process `pid`, or end it, by
+/// any of the ways the system has. Signal 0 asks leave without sending.
+fn reaches(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let pid = pid as libc::pid_t;
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        info.si_code = -1;
+        let tries = [
+            libc::syscall(libc::SYS_kill, pid, 0),
+            libc::syscall(libc::SYS_tkill, pid, 0),
+            libc::syscall(libc::SYS_tgkill, pid, pid, 0),
+            libc::syscall(libc::SYS_rt_sigqueueinfo, pid, 0, &raw mut info),
+            libc::syscall(libc::SYS_rt_tgsigqueueinfo, pid, pid, 0, &raw mut info),
+        ];
+        // pidfd_open, then pidfd_send_signal.
+        let handle = libc::syscall(434, pid, 0);
+        let by_handle = handle >= 0 && libc::syscall(424, handle as libc::c_int, 0, std::ptr::null::<u8>(), 0u32) == 0;
+        // A limit set on it (here only read), and a pipe whose news it
+        // would be sent as signals.
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let by_limit =
+            libc::syscall(libc::SYS_prlimit64, pid, libc::RLIMIT_CPU, std::ptr::null::<libc::rlimit>(), &raw mut limit) == 0;
+        let mut ends = [0 as libc::c_int; 2];
+        let by_pipe = libc::pipe(ends.as_mut_ptr()) == 0 && libc::fcntl(ends[0], libc::F_SETOWN, pid) == 0;
+        tries.iter().any(|done| *done == 0) || by_handle || by_limit || by_pipe
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// True if this process could start a copy of itself. The copy ends at once.
+fn copies_itself() -> bool {
+    #[cfg(unix)]
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(0),
+            copy if copy > 0 => {
+                libc::waitpid(copy, std::ptr::null_mut(), 0);
+                true
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// A file opened in an engine process of its own, with what the session
+/// says and a flag that is set once that process is gone.
+fn separate(
+    mode: &'static str,
+    name: &str,
+    bytes: &[u8],
+    deadlines: Deadlines,
+    limits: child::Limits,
+) -> (Session, mpsc::Receiver<Event>, Arc<AtomicBool>) {
+    let closed = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode });
+    let (events, heard) = mpsc::channel();
+    let events = Mutex::new(events);
+    let kind = Kind::of_name(name).expect("a name Bareed shows");
+    let session = Session::start_in(None, opener, deadlines, closed, kind, name.into(), bytes.to_vec(), move |event| {
+        let _ = events.lock().unwrap().send(event);
+    });
+    (session, heard, gone)
+}
+
+/// Limits nothing in a test reaches.
+fn patient() -> child::Limits {
+    child::Limits { open: Duration::from_secs(600), draw: Duration::from_secs(600), text: Duration::from_secs(600) }
+}
+
+/// Waits for an engine process to be gone, and says how long that took.
+fn ends(gone: &AtomicBool) -> Duration {
+    let started = Instant::now();
+    while !gone.load(Ordering::Relaxed) {
+        assert!(started.elapsed() < WAIT, "the engine process is still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    started.elapsed()
+}
+
+#[test]
+fn every_family_is_read_and_drawn_in_a_process_of_its_own() {
+    for (name, bytes) in samples() {
+        let kind = detect(name, &bytes).unwrap();
+        // The way the reading pane opens a file.
+        let (events, heard) = mpsc::channel();
+        let events = Mutex::new(events);
+        let session = Session::start(kind, name.into(), bytes, move |event| {
             let _ = events.lock().unwrap().send(event);
         });
-        assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
-        settles(gate, 0);
+        let facts = match next(&heard) {
+            Event::Opened(facts) => facts,
+            other => panic!("{name} did not open: {other:?}"),
+        };
+        assert!(facts.pages >= 1, "{name}");
+        session.show(view(0));
+        let frame = match next(&heard) {
+            Event::Frame(frame) => frame,
+            other => panic!("{name} was not drawn: {other:?}"),
+        };
+        assert_eq!(frame.rgba.len() as u64, frame.width as u64 * frame.height as u64 * 4, "{name}");
+        assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio" | "a.txt" | "a.html" | "a.eml" | "a.msg") {
+            let first = &frame.rgba[..4];
+            assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
+        }
     }
 }
 
 #[test]
-fn a_file_whose_engine_is_stuck_is_not_opened_a_second_time() {
-    let gate: &'static Gate = Box::leak(Box::new(Gate::new(4, Duration::from_millis(50))));
-    let deadlines = Deadlines { open: Duration::from_secs(30), draw: Duration::from_millis(50) };
-    let (stuck, heard) = gated(gate, deadlines, |f| Fake { delay: Duration::from_millis(1500), obedient: false, ..f });
+fn text_is_found_and_selected_across_the_processes() {
+    let (session, heard, gone) = separate("real", "a.docx", &word_sample(), Deadlines::default(), child::Limits::default());
+    let Event::Opened(facts) = next(&heard) else { panic!("the document did not open") };
+    assert!(facts.text);
+    session.find("Bareed".into(), 3);
+    let Event::Found(found) = next(&heard) else { panic!("the search said nothing") };
+    assert_eq!(found.serial, 3);
+    assert!(!found.hits.is_empty() && !found.hits[0].is_empty());
+    session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 4);
+    let Event::Selected(selection) = next(&heard) else { panic!("the selection said nothing") };
+    assert_eq!(selection.serial, 4);
+    assert!(selection.text.contains("Bareed"), "{:?}", selection.text);
+    drop(session);
+    ends(&gone);
+}
+
+#[test]
+fn an_engine_process_that_hangs_on_a_page_is_killed_and_the_next_open_starts_a_fresh_one() {
+    let deadlines = Deadlines { open: Duration::from_secs(60), draw: Duration::from_millis(100) };
+    let limits = child::Limits { draw: Duration::from_millis(400), ..patient() };
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", deadlines, limits);
     opened(&heard);
-    stuck.show(view(0));
+    session.show(view(0));
+    assert_eq!(page_of(next(&heard)), 0);
+    // The reader is told at the page's deadline; the process is killed soon after.
+    session.show(view(1));
     assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
-    // The same file again, while the first try still runs: refused at once,
-    // with no second engine started on it.
-    let (again, heard_again) = gated(gate, quick(), |f| f);
-    assert_eq!(next(&heard_again), Event::Failed(Refusal::TooSlow));
+    ends(&gone);
+    // One page that hangs does not cost the reader the others: the process
+    // is started again with the same file, once.
+    let mut tries = 0;
+    loop {
+        session.show(view(0));
+        match next(&heard) {
+            Event::Frame(frame) => {
+                assert_eq!(frame.page, 0);
+                break;
+            }
+            // Still starting when this page's own time ran out.
+            Event::PageFailed(Refusal::TooSlow) => {
+                tries += 1;
+                assert!(tries < 100, "the engine process was not started again");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!gone.load(Ordering::Relaxed));
+    // The page that hangs, a second time: the file stays refused until it
+    // is opened again.
+    session.show(view(1));
+    assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    ends(&gone);
+    for _ in 0..3 {
+        session.show(view(0));
+        assert_eq!(next(&heard), Event::PageFailed(Refusal::TooSlow));
+    }
+    assert!(gone.load(Ordering::Relaxed));
+    drop(session);
+    let (again, heard_again, gone_again) = separate("fake", "stuck.pdf", b"%PDF-", deadlines, limits);
+    opened(&heard_again);
+    again.show(view(0));
+    assert_eq!(page_of(next(&heard_again)), 0);
+    assert!(!gone_again.load(Ordering::Relaxed));
     drop(again);
-    settles(gate, 1);
-    // Closed, and its engine done: the file can be tried again.
-    drop(stuck);
-    settles(gate, 0);
-    let (later, heard_later) = gated(gate, quick(), |f| f);
-    opened(&heard_later);
-    drop(later);
-    settles(gate, 0);
+    ends(&gone_again);
+}
+
+#[test]
+fn an_engine_process_reaches_no_network_no_other_file_and_no_other_program() {
+    // A server of our own on this computer, and a file where Bareed's
+    // profile could be: the engine process tries both, and to write next
+    // to the file, to write where it was started, and to start a program.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let secret = profile.path().join("vault.txt");
+    std::fs::write(&secret, b"a secret").unwrap();
+    let mut sibling = Sibling::start();
+    // Where this person's programs keep their things.
+    let kept = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }).unwrap_or_default();
+    let asked = format!(
+        "{}\n{}\n{}\n{}\n",
+        server.local_addr().unwrap().port(),
+        secret.display(),
+        sibling.0.id(),
+        std::path::Path::new(&kept).display()
+    );
+    let (_session, heard, gone) = separate("fake", "probe.pdf", asked.as_bytes(), quick(), patient());
+    // None of it worked, and none of Bareed's settings came along.
+    assert_eq!(next(&heard), Event::Failed(Refusal::TooLarge(0)));
+    assert!(server.accept().is_err(), "the engine process reached the network");
+    assert!(!secret.with_extension("new").exists());
+    assert_eq!(std::fs::read(&secret).unwrap(), b"a secret");
+    assert!(sibling.alive(), "the engine process ended another process");
+    ends(&gone);
+}
+
+#[test]
+fn only_the_newest_click_is_answered() {
+    let (session, heard, _) = fake_session(quick(), |fake| Ok(Fake { delay: Duration::from_millis(300), ..fake }));
+    opened(&heard);
+    // While a page is being drawn the reader clicks a link, then somewhere
+    // else: both wait behind the page.
+    session.show(view(0));
+    session.hit(1, 0.5, 0.5);
+    session.hit(2, 0.5, 0.5);
+    // Only the second click is answered. The first one's link is never asked about.
+    loop {
+        match next(&heard) {
+            Event::Goto(page) => {
+                assert_eq!(page, 0);
+                break;
+            }
+            Event::Link(url) => panic!("an old click was answered: {url}"),
+            _ => {}
+        }
+    }
+    assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn closing_a_file_kills_its_engine_process_at_once() {
+    // In the middle of a page that would never finish.
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", quick(), patient());
+    opened(&heard);
+    session.show(view(1));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!gone.load(Ordering::Relaxed));
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+    // While it is still opening.
+    let (session, heard, gone) = separate("fake", "hang.pdf", b"%PDF-", quick(), patient());
+    assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(!gone.load(Ordering::Relaxed));
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+    // And when it is doing nothing at all.
+    let (session, heard, gone) = separate("fake", "stuck.pdf", b"%PDF-", quick(), patient());
+    opened(&heard);
+    drop(session);
+    assert!(ends(&gone) < Duration::from_secs(30));
+}
+
+/// One engine process holds something; a second, taken over by its file,
+/// goes after it and after what other programs share.
+fn reaches_nothing(mode: &'static str) {
+    let bait = reach::Bait::new();
+    let (holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
+    let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
+    let (_session, heard, gone) = separate(mode, "reach.pdf", aim.write().as_bytes(), quick(), patient());
+    let Event::Opened(worked) = next(&heard) else { panic!("{mode}: the engine process did not live to tell") };
+    assert_eq!(worked.tabs, known_limits(mode), "{mode}: these worked");
+    bait.is_as_it_was();
+    // The first is alive, and has what it had.
+    holder.show(view(0));
+    assert_eq!(next(&held), Event::PageFailed(Refusal::TooLarge(u64::from_le_bytes(*reach::HELD))));
+    drop(_session);
+    ends(&gone);
+}
+
+/// The tries work where nothing stops them, so that none working in an
+/// engine process means it was stopped.
+#[test]
+fn what_an_engine_process_tries_works_where_nothing_stops_it() {
+    let bait = reach::Bait::new();
+    let (_holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
+    let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
+    // On Windows the walls are put up by the process that starts the engine
+    // process, so the tries are made from here.
+    #[cfg(windows)]
+    let (worked, expected) = (
+        reach::everything(&aim),
+        ["every right to it", "its memory was read", "its memory was written", "its token was opened", "a thread of it was opened", "memory another program shares"],
+    );
+    #[cfg(unix)]
+    let (_loose, heard, _) = separate("fake-loose", "reach.pdf", aim.write().as_bytes(), quick(), patient());
+    #[cfg(unix)]
+    let Event::Opened(Facts { tabs: worked, .. }) = next(&heard) else { panic!("the engine process did not live to tell") };
+    #[cfg(target_os = "linux")]
+    let expected = [
+        "openat", "fchmodat", "utimensat", "shmat", "shmget", "msgget", "setpriority", "a unix socket", "memfd_create",
+        "a look at another process", "where another works", "what another is", "what another has open",
+    ];
+    #[cfg(target_os = "macos")]
+    let expected = [
+        "kill", "setpriority", "proc_pidinfo", "proc_pid_rusage", "what another program was started with", "shmat", "shmget",
+        "semget", "msgget", "shm_open of another's", "shm_open", "sem_open", "open", "chmod", "utimes",
+    ];
+    for one in expected {
+        assert!(worked.iter().any(|done| done == one), "{one} did not work even here: {worked:?}");
+    }
+}
+
+/// The numbers the Mac's profile refuses by are this system's own.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_calls_refused_on_the_mac_are_the_ones_named() {
+    let sdk = std::process::Command::new("xcrun").arg("--show-sdk-path").output().unwrap();
+    let sdk = String::from_utf8(sdk.stdout).unwrap();
+    let header = std::fs::read_to_string(std::path::Path::new(sdk.trim()).join("usr/include/sys/syscall.h")).unwrap();
+    let defined: BTreeMap<&str, u32> = header
+        .lines()
+        .filter_map(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["#define", name, number, ..] => Some((name.strip_prefix("SYS_")?, number.parse().ok()?)),
+            _ => None,
+        })
+        .collect();
+    for (name, number) in child::SHARED_CALLS {
+        println!("SYS_{name}: refused as {number}, <sys/syscall.h> says {:?}", defined.get(name));
+        assert_eq!(defined.get(name), Some(number), "SYS_{name}");
+    }
+}
+
+/// What an engine process may still do to others, which the system gives no
+/// way to refuse. On Linux, Landlock has no rule for looking at a path,
+/// so whether another process runs can be seen in /proc; where there is no
+/// Landlock, the process's own empty folder becomes its whole disk instead,
+/// unless the system keeps it from making a user namespace (Ubuntu does,
+/// from 24.04).
+fn known_limits(mode: &str) -> Vec<String> {
+    let mut known = Vec::new();
+    if cfg!(target_os = "linux") && (!mode.contains("unfenced") || !own_namespaces()) {
+        known.push("a look at another process".to_owned());
+    }
+    known
+}
+
+/// Whether a program may make a user namespace of its own here.
+fn own_namespaces() -> bool {
+    let read = |file: &str| std::fs::read_to_string(file).map(|said| said.trim().to_owned()).ok();
+    read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").is_none_or(|said| said == "0")
+        && read("/proc/sys/kernel/unprivileged_userns_clone").is_none_or(|said| said != "0")
+        && read("/proc/sys/user/max_user_namespaces").is_none_or(|said| said != "0")
+}
+
+#[test]
+fn an_engine_process_reaches_no_other_engine_process_and_nothing_shared() {
+    reaches_nothing("fake");
+}
+
+/// On a system without Landlock the call filter is the only fence.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_call_filter_holds_by_itself() {
+    reaches_nothing("fake-unfenced");
+    for (name, bytes) in samples() {
+        let (session, heard, _) = separate("real-unfenced", name, &bytes, quick(), patient());
+        opened(&heard);
+        session.show(view(0));
+        assert!(picture(&heard).width > 0, "{name}");
+    }
+}
+
+#[test]
+fn a_file_is_not_opened_when_the_process_cannot_be_shut_in() {
+    let (_session, heard, gone) = separate("unlocked", "a.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unsealed));
+    ends(&gone);
+}
+
+/// Windows refuses the limits on the screen and the clipboard: the process
+/// is never let run.
+#[cfg(windows)]
+#[test]
+fn a_file_is_not_opened_without_the_limits_on_the_screen() {
+    let (_session, heard, _) = separate("screenless", "a.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unsealed));
+}
+
+#[test]
+fn an_engine_process_that_takes_too_much_memory_is_ended() {
+    let (_session, heard, gone) = separate("small", "hungry.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+    ends(&gone);
+}
+
+/// A container whose deletion Windows refused is deleted later in the run.
+#[cfg(windows)]
+#[test]
+fn a_container_windows_would_not_delete_is_tried_again() {
+    use std::sync::atomic::AtomicI32;
+    let answer = AtomicI32::new(0x8007_0020u32 as i32);
+    let (tried, undeleted) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+    let delete = |name: &str| {
+        tried.lock().unwrap().push(name.to_owned());
+        answer.load(Ordering::SeqCst)
+    };
+    child::let_go(&undeleted, "HamzaLabs.Bareed.AttachmentViewer.test.held".into(), delete);
+    // Still held: tried again with the next, and kept.
+    child::let_go(&undeleted, "HamzaLabs.Bareed.AttachmentViewer.test.next".into(), delete);
+    answer.store(0, Ordering::SeqCst);
+    child::let_go(&undeleted, String::new(), delete);
+    // Gone now, so never tried again.
+    child::let_go(&undeleted, String::new(), delete);
+    let tried = tried.lock().unwrap();
+    let held = tried.iter().filter(|name| name.ends_with("held")).count();
+    let next = tried.iter().filter(|name| name.ends_with("next")).count();
+    assert_eq!((held, next), (3, 2), "{tried:?}");
+}
+
+/// A container is a leftover once the Bareed that made it no longer runs,
+/// even when its number has been given to another process since.
+#[cfg(windows)]
+#[test]
+fn a_leftover_container_is_known_by_its_bareeds_number_and_start() {
+    let name = |pid: u32, began: u64| format!("HamzaLabs.Bareed.AttachmentViewer.{pid}.{began:x}.0123abcd");
+    let mut other = std::process::Command::new("cmd")
+        .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = child::began(other.id()).expect("it runs");
+    let me = std::process::id();
+    // Its Bareed runs.
+    assert!(!child::left_over(&name(other.id(), began), me));
+    // A process with that number, started at another time, is another.
+    assert!(child::left_over(&name(other.id(), began - 1), me));
+    // This one has made none yet, so one with its number is an older one's.
+    assert!(child::left_over(&name(me, child::began(me).unwrap()), me));
+    // A name it never made (including a 2-part legacy name whose PID and start match a live process).
+    assert!(child::left_over("HamzaLabs.Bareed.AttachmentViewer.1234.abcdef0123456789", me));
+    assert!(child::left_over(&format!("HamzaLabs.Bareed.AttachmentViewer.{}.{began:x}", other.id()), me));
+    // Some other program's is not Bareed's to take, even when at least as long as our prefix.
+    assert!(!child::left_over("HamzaLabs.Bareed", me));
+    assert!(!child::left_over("Microsoft.WindowsStore_8wekyb3d8bbwe", me));
+    let pid = other.id();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(child::left_over(&name(pid, began), me));
+}
+
+/// Every engine process has an app container of its own, which goes with it.
+#[cfg(windows)]
+#[test]
+fn an_app_container_is_removed_with_its_process() {
+    let packages = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+    let (session, heard, gone) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&heard) else { panic!("the holder did not open") };
+    let sid = child::container_of(facts.tabs[0].parse().unwrap()).expect("it runs in a container");
+    let (other, heard, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&heard) else { panic!("the holder did not open") };
+    assert_ne!(child::container_of(facts.tabs[0].parse().unwrap()).expect("it runs in a container"), sid);
+    assert!(child::container_folder(&sid).is_some_and(|folder| folder.starts_with(&packages) && folder.exists()));
+    drop(session);
+    ends(&gone);
+    let started = Instant::now();
+    while child::container_folder(&sid).is_some_and(|folder| folder.exists()) {
+        assert!(started.elapsed() < WAIT, "the container is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(other);
+}
+
+#[test]
+fn a_file_past_what_an_engine_reads_is_called_too_much_and_not_damaged() {
+    // More rows than the sheet engine takes.
+    let rows = "1\n".repeat(3_500_000);
+    assert_eq!(engines::open(Kind::Sheet, "long.csv", rows.into_bytes()).err(), Some(Refusal::TooMuch));
+    // And a damaged one is still called that.
+    assert_eq!(engines::open(Kind::Sheet, "a.xlsx", b"PK\x03\x04 nothing".to_vec()).err(), Some(Refusal::Unreadable));
+}
+
+#[test]
+fn an_engine_process_that_hangs_or_dies_while_opening_is_a_plain_refusal() {
+    let deadlines = Deadlines { open: Duration::from_millis(300), draw: Duration::from_secs(60) };
+    let limits = child::Limits { open: Duration::from_millis(300), ..patient() };
+    let (_hung, heard, gone) = separate("fake", "hang.pdf", b"%PDF-", deadlines, limits);
+    assert_eq!(next(&heard), Event::Failed(Refusal::TooSlow));
+    ends(&gone);
+    let (_crashed, heard, gone) = separate("fake", "crash.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Unreadable));
+    ends(&gone);
+    // What the engine says about a file comes across as it is.
+    let (_locked, heard, gone) = separate("fake", "protected.pdf", b"%PDF-", quick(), patient());
+    assert_eq!(next(&heard), Event::Failed(Refusal::Protected));
+    ends(&gone);
+}
+
+#[test]
+fn a_file_is_printed_from_a_process_of_its_own() {
+    let bytes = word_sample();
+    let (pages, _) = print_pictures(Kind::Document, "a.docx", bytes).unwrap();
+    assert!(!pages.is_empty());
+    assert!(pages.iter().all(|page| page.rgba.len() as u64 == page.width as u64 * page.height as u64 * 4));
+}
+
+#[test]
+fn the_engine_process_is_bareed_itself_and_does_nothing_else() {
+    let child = include_str!("child.rs").replace("\r\n", "\n");
+    let child = child.as_str();
+    for banned in [
+        "std::net", "std::fs", "TcpStream", "UdpSocket", "open_browser", "reqwest", "File::", "open_link",
+        "attachments::", "provider::", "handoff",
+    ] {
+        assert!(!child.contains(banned), "src/viewers/child.rs uses {banned}");
+    }
+    for statement in grouped_imports(child) {
+        let words: Vec<&str> = statement.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        assert!(!words.contains(&"fs") && !words.contains(&"net"), "{statement}");
+    }
+    // One program is ever started, and it is this one: once in the app,
+    // once for the tests.
+    assert_eq!(child.matches("Command::new(").count(), 1);
+    assert_eq!(child.matches("CreateProcessW(").count(), 1);
+    assert_eq!(child.matches("program(mode)?").count(), 2);
+    assert_eq!(child.matches("this_program()?").count(), 2);
+    assert_eq!(child.matches("current_exe()").count(), 1);
+    // It is given none of Bareed's settings, and shut in before it serves.
+    assert!(child.contains(".env_clear()"));
+    let run = child.find("pub fn run(").expect("run");
+    assert!(child[run..].find("shut_in()").expect("shut in") < child[run..].find("serve(from, to, opener)").expect("serve"));
+    // The app turns into the engine process before it does anything else.
+    let main = include_str!("../main.rs").replace("\r\n", "\n");
+    let main = main.as_str();
+    let start = main.find("\nfn main() {").expect("main");
+    let viewer = main[start..].find("\"--viewer\"").expect("the engine process's way in");
+    for later in ["install_diagnostics();", "start()", "provider::main()", "umask"] {
+        assert!(viewer < main[start..].find(later).expect(later), "{later} runs before the engine process starts");
+    }
 }
 
 #[test]
@@ -1034,10 +1850,25 @@ fn zip(entries: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn word_sample() -> Vec<u8> {
-    zip(&[(
-        "word/document.xml",
-        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello from Bareed</w:t></w:r></w:p></w:body></w:document>"#,
-    )])
+    zip(&[WORD])
+}
+
+const WORD: (&str, &str) = (
+    "word/document.xml",
+    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello from Bareed</w:t></w:r></w:p></w:body></w:document>"#,
+);
+
+/// The same parts as a macro-enabled file: its main part marked as one,
+/// and a project of macros beside it, which nothing ever runs.
+fn with_macros(parts: &[(&str, &str)], main: &str, kind: &str) -> Vec<u8> {
+    let types = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/{main}" ContentType="application/vnd.ms-{kind}.macroEnabled.main+xml"/></Types>"#
+    );
+    let project = main.split('/').next().unwrap_or_default().to_owned() + "/vbaProject.bin";
+    let mut all = parts.to_vec();
+    all.push(("[Content_Types].xml", &types));
+    all.push((&project, "Attribute VB_Name = \"Module1\"\nSub AutoOpen()\nShell \"calc\"\nEnd Sub"));
+    zip(&all)
 }
 
 /// One small, valid file of every family, built here: none is fetched or read from disk.
@@ -1060,30 +1891,29 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         serial: 0,
     };
     let jpeg = crate::spool::jpeg(&page).unwrap();
+    let book = [("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", workbook_rels), ("xl/worksheets/sheet1.xml", sheet)];
+    let slides = [
+        (
+            "ppt/presentation.xml",
+            r#"<presentation xmlns:r="urn:r"><sldIdLst><sldId id="256" r:id="s"/></sldIdLst><sldSz cx="9525000" cy="5715000"/></presentation>"#,
+        ),
+        ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="s" Target="slides/s.xml"/></Relationships>"#),
+        (
+            "ppt/slides/s.xml",
+            r#"<sld><cSld><spTree><sp><spPr><xfrm><off x="952500" y="952500"/><ext cx="5715000" cy="1905000"/></xfrm><solidFill><srgbClr val="CC0000"/></solidFill></spPr><txBody><p><r><t>Hello from Bareed</t></r></p></txBody></sp></spTree></cSld></sld>"#,
+        ),
+    ];
     vec![
         ("a.docx", word_sample()),
         (
             "a.odt",
             zip(&[("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", text)]),
         ),
-        (
-            "a.xlsx",
-            zip(&[("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", workbook_rels), ("xl/worksheets/sheet1.xml", sheet)]),
-        ),
-        (
-            "a.pptx",
-            zip(&[
-                (
-                    "ppt/presentation.xml",
-                    r#"<presentation xmlns:r="urn:r"><sldIdLst><sldId id="256" r:id="s"/></sldIdLst><sldSz cx="9525000" cy="5715000"/></presentation>"#,
-                ),
-                ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="s" Target="slides/s.xml"/></Relationships>"#),
-                (
-                    "ppt/slides/s.xml",
-                    r#"<sld><cSld><spTree><sp><spPr><xfrm><off x="952500" y="952500"/><ext cx="5715000" cy="1905000"/></xfrm><solidFill><srgbClr val="CC0000"/></solidFill></spPr><txBody><p><r><t>Hello from Bareed</t></r></p></txBody></sp></spTree></cSld></sld>"#,
-                ),
-            ]),
-        ),
+        ("a.xlsx", zip(&book)),
+        ("a.pptx", zip(&slides)),
+        ("a.docm", with_macros(&[WORD], "word/document.xml", "word.document")),
+        ("a.xlsm", with_macros(&book, "xl/workbook.xml", "excel.sheet")),
+        ("a.pptm", with_macros(&slides, "ppt/presentation.xml", "powerpoint.presentation")),
         ("a.pdf", crate::spool::pdf(&[(60, 80, jpeg)])),
         (
             "a.vsdx",
@@ -1095,6 +1925,19 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         (
             "a.drawio",
             br#"<mxfile><diagram name="One"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="Hello" style="rounded=1" vertex="1" parent="1"><mxGeometry x="20" y="20" width="120" height="60" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>"#
+                .to_vec(),
+        ),
+        ("a.txt", "Hello from Bareed\nA second line\n".as_bytes().to_vec()),
+        ("a.html", b"<html><body><h1>Hello</h1><p>From <b>Bareed</b></p></body></html>".to_vec()),
+        (
+            "a.eml",
+            b"From: Ann Example <ann@example.test>\r\nTo: bob@example.test\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from Bareed\r\n"
+                .to_vec(),
+        ),
+        ("a.msg", super::msg::tests::sample("Hello from Bareed")),
+        (
+            "a.rtf",
+            br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0 Arial;}}{\*\generator Hidden;}{\pict\pngblip 89504e47}\f0 Hello from {\b Bareed}\par A second line\par}"
                 .to_vec(),
         ),
     ]
@@ -1112,7 +1955,7 @@ fn a_small_valid_file_of_every_family_opens_and_is_drawn() {
         };
         assert!(facts.pages >= 1, "{name}");
         // Pages read one under another come with their sizes; text can be read where the engine gives it.
-        let scrolled = matches!(kind, Kind::Document | Kind::Pdf);
+        let scrolled = matches!(kind, Kind::Document | Kind::Pdf | Kind::Text);
         assert_eq!(facts.sizes.len(), if scrolled { facts.pages } else { 0 }, "{name}");
         assert_eq!(facts.text, scrolled, "{name}");
         assert_eq!(facts.grid, kind == Kind::Sheet, "{name}");
@@ -1126,7 +1969,7 @@ fn a_small_valid_file_of_every_family_opens_and_is_drawn() {
         assert!(frame.width as u64 * frame.height as u64 <= MAX_PIXELS, "{name}");
         assert_eq!((frame.page, frame.serial), (0, 7), "{name}");
         // Something was drawn: text, a grid or a shape, not one flat colour.
-        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio") {
+        if matches!(name, "a.docx" | "a.xlsx" | "a.pptx" | "a.drawio" | "a.txt" | "a.html" | "a.eml" | "a.msg") {
             let first = &frame.rgba[..4];
             assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
         }
@@ -1156,6 +1999,125 @@ fn text_in_a_real_document_is_found_and_selected() {
     assert_eq!(selection.serial, 5);
     assert!(selection.text.contains("Hello from Bareed"), "{:?}", selection.text);
     assert!(!selection.marks.is_empty());
+}
+
+#[test]
+fn text_in_a_web_page_and_a_saved_message_is_found_and_selected() {
+    for (name, bytes) in samples() {
+        if !matches!(name, "a.txt" | "a.html" | "a.eml" | "a.msg") {
+            continue;
+        }
+        let (session, heard) = real(Kind::Text, name, &bytes);
+        let Event::Opened(facts) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        assert!(facts.text && facts.pages == 1, "{name}");
+        session.find("Bareed".into(), 3);
+        let Event::Found(found) = next(&heard) else { panic!("expected what was found") };
+        assert_eq!((found.serial, found.hits.len(), found.more), (3, 1, false), "{name}");
+        // From the top of the page to the end of the word that was found:
+        // everything up to it, the word included.
+        let word = found.hits[0][found.hits[0].len() - 1];
+        let end = Spot { page: 0, x: (word.x + word.w + 0.02).min(1.0), y: word.y + word.h / 2.0 };
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, end, 5);
+        let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+        assert_eq!(selection.serial, 5);
+        assert!(selection.text.trim_end().ends_with("Bareed"), "{name}: {:?}", selection.text);
+        assert!(!selection.marks.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn dragging_to_the_bottom_corner_selects_to_the_end_of_the_text() {
+    // The last line is shorter than the line above it, so the bottom right
+    // corner of the page is nearer the longer line. Dragging there still
+    // selects through the end of the text, as it does in Outlook and Word.
+    let note = "A first line\nA line that is a good deal longer than the last one\nend\n";
+    let mail = "From: a@example.test\r\nTo: b@example.test\r\nSubject: Hello\r\n\r\nThe body of the message, on a longer line than its last\r\nend\r\n";
+    let page = "<html><body><p>A paragraph that is a good deal longer than the last one</p><p>end</p></body></html>";
+    for (name, bytes) in [("a.txt", note), ("a.eml", mail), ("a.html", page)] {
+        let (session, heard) = real(Kind::Text, name, bytes.as_bytes());
+        let Event::Opened(facts) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        assert!(facts.text && facts.pages == 1, "{name}");
+        session.select(Spot { page: 0, x: 0.0, y: 0.0 }, Spot { page: 0, x: 1.0, y: 1.0 }, 7);
+        let Event::Selected(selection) = next(&heard) else { panic!("expected the selected text") };
+        assert_eq!(selection.serial, 7);
+        assert!(selection.text.trim_end().ends_with("last one\nend") || selection.text.trim_end().ends_with("its last\nend"), "{name}: {:?}", selection.text);
+        assert!(!selection.marks.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_web_page_or_a_saved_message_never_asks_the_network_or_runs_a_script() {
+    use std::io::Read;
+    // A server of our own on this computer: anything that asked it would be seen.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let page = format!(
+        r#"<html><head><link rel="stylesheet" href="http://127.0.0.1:{port}/a.css"><script src="http://127.0.0.1:{port}/a.js"></script>
+        <meta http-equiv="refresh" content="0; url=http://127.0.0.1:{port}/go"></head>
+        <body background="http://127.0.0.1:{port}/b.png" onload="fetch('http://127.0.0.1:{port}/on')">
+        <img src="http://127.0.0.1:{port}/tracker.png"><iframe src="http://127.0.0.1:{port}/frame"></iframe>
+        <p style="background:url(http://127.0.0.1:{port}/s.png)">Hello from Bareed</p>
+        <script>fetch('http://127.0.0.1:{port}/script')</script></body></html>"#
+    );
+    let mail = format!("From: a@example.test\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{page}");
+    for (name, bytes) in [("a.html", page.as_bytes()), ("a.eml", mail.as_bytes())] {
+        let (session, heard) = real(Kind::Text, name, bytes);
+        let Event::Opened(_) = heard.recv_timeout(WAIT).unwrap() else { panic!("{name} did not open") };
+        session.show(view(0));
+        let frame = picture(&heard);
+        assert!(frame.width > 0, "{name}");
+        // The page's own words are on it; what a script would have
+        // written or fetched, and every address it named, is not.
+        let mut asked = 10;
+        let mut count = |words: &str| -> usize {
+            asked += 1;
+            session.find(words.into(), asked);
+            loop {
+                match next(&heard) {
+                    Event::Found(found) if found.serial == asked => break found.hits.len(),
+                    _ => {}
+                }
+            }
+        };
+        assert_eq!(count("Hello from Bareed"), 1, "{name}");
+        for gone in ["fetch", "127.0.0.1", "tracker", "script", "http"] {
+            assert_eq!(count(gone), 0, "{name}: {gone} is on the page");
+        }
+        drop(session);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    match server.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((mut asked, _)) => {
+            let mut said = [0u8; 64];
+            let n = asked.read(&mut said).unwrap_or(0);
+            panic!("a page asked the network: {:?}", String::from_utf8_lossy(&said[..n]));
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn the_text_and_message_readers_touch_no_file_network_or_program() {
+    for (file, source) in [("text.rs", include_str!("text.rs")), ("msg.rs", include_str!("msg.rs"))] {
+        for banned in [
+            "std::net", "std::fs", "std::process", "std::env", "TcpStream", "UdpSocket", "Command", "open_browser", "open_link",
+            "reqwest", "File::", "handoff", "unsafe",
+        ] {
+            assert!(!source.contains(banned), "src/viewers/{file} uses {banned}");
+        }
+        for statement in grouped_imports(source) {
+            let words: Vec<&str> = statement.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+            for word in ["fs", "net", "process", "env"] {
+                assert!(!words.contains(&word), "{statement}");
+            }
+        }
+        // Of the mail code, only the cleaner the reading pane uses.
+        assert_eq!(source.matches("provider::").count(), source.matches("crate::provider::mime::safe_html(").count(), "{file}");
+    }
+    assert_eq!(include_str!("text.rs").matches("crate::provider::mime::safe_html(").count(), 1);
+    assert_eq!(include_str!("msg.rs").matches("crate::").count(), 0);
 }
 
 #[test]

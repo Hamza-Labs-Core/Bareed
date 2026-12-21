@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::unversioned::{
-    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+    resolver::{ResolvedSocketAddrs, Resolver},
     transport::{DefaultConnector, NextTimeout},
 };
 
@@ -1259,7 +1259,7 @@ impl Resolver for PublicDnsResolver {
         // When connecting to the user/OS-configured HTTP(S) proxy itself, resolve
         // via the OS resolver so local or LAN corporate proxies remain reachable.
         if config.proxy().is_some_and(|p| p.uri() == uri) {
-            return DefaultResolver::default().resolve(uri, config, timeout);
+            return crate::provider::net::SystemResolver::default().resolve(uri, config, timeout);
         }
         let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
         let default_port = if uri.scheme_str() == Some("http") { 80 } else { 443 };
