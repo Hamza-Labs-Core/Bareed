@@ -3788,9 +3788,18 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     run(s, account, req)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
-    run_at(s, account, req, Utc::now())
+    run_with_clock(s, account, req, &Utc::now)
 }
 pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -> Result<Value> {
+    run_with_clock(s, account, req, &|| now)
+}
+pub(crate) fn run_with_clock(
+    s: &Store,
+    account: &str,
+    req: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Value> {
+    let now = clock();
     let op = val(&req, "/op");
     let b = &req["body"];
     let id = val(&req, "/id");
@@ -4018,7 +4027,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
                 return Ok(json!({}));
             };
-            return crate::reminders::Clock::mail_due(s, account, now);
+            return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
             let config = s.config(account)?;
@@ -4108,7 +4117,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if req["at"].is_number() {
                 draft["sendAt"] = req["at"].clone();
             }
-            return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
+            return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
             let config = s.config(account)?;
@@ -5231,16 +5240,17 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     "uncertainAt",
                     "serverSent",
                     "sendStartedAt",
+                    "sentAs",
                 ] {
                     fields.remove(field);
                 }
             }
             s.mail_retries.reset(account, &id);
-            return run_at(
+            return run_with_clock(
                 s,
                 account,
                 json!({"op":"send","body":draft,"due":true,"sendAgain":again,"confirmed":confirmed}),
-                now,
+                clock,
             );
         }
         "aliases" => {
@@ -5684,12 +5694,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
             // Set until the provider says the message leaves next: cut off
             // before that, it certainly wasn't sent. Server-side scheduling
-            // keeps its own checkpoint.
-            let steps = op == "send" && !scheduled && config["provider"] != "sample"
+            // keeps its own checkpoint, while Outlook still checkpoints draft
+            // tags and leftover server drafts on every send/schedule path.
+            let track_handover = op == "send" && !scheduled && config["provider"] != "sample"
                 && !(req["replacement"] == true && config["provider"] == "outlook");
+            let steps = track_handover || (op == "send" && config["provider"] == "outlook");
             if let Some(fields) = draft.as_object_mut() {
                 fields.remove("handover");
-                if steps {
+                if track_handover {
                     fields.insert("handover".into(), json!(false));
                 }
             }
@@ -5701,8 +5713,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 crate::timed::future(&draft["sendAt"], now)?;
             }
             let local_schedule = scheduled && config["provider"] != "outlook";
+            let started_at = clock();
             if op == "send" && !local_schedule {
-                draft["sendStartedAt"] = json!(now.timestamp());
+                draft["sendStartedAt"] = json!(started_at.timestamp());
             }
             draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
             if local_schedule {
@@ -5844,6 +5857,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             } else {
                 val(&result, "/error")
             };
+            let finished_at = clock().max(started_at);
             let settlement = if local {
                 let to_list = crate::provider::mime::graph_recipients(&val(&draft, "/to"))
                     .unwrap_or_else(|_| json!([]));
@@ -5856,7 +5870,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     "attachments": draft["attachments"],
                     "toRecipients": to_list,
                     "isRead": true,
-                    "receivedDateTime": now.to_rfc3339(),
+                    "receivedDateTime": finished_at.to_rfc3339(),
                     "from": {"emailAddress": {"name": config["email"], "address": config["email"]}}
                 });
                 for key in [
@@ -5876,12 +5890,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 sent
             } else {
                 // In the Outbox, a final refusal sent nothing: Retry may send it as it is.
-                json!({"now":now.timestamp(),"error":error_text,"outbox":in_outbox,
+                json!({"now":finished_at.timestamp(),"error":error_text,"outbox":in_outbox,
                     "neverSent":result["certificate"]==true || (in_outbox && status == "permanent")})
             };
             s.finish_send(account, &id, status, settlement)?;
             if status == "ok" && result["ownSentCopy"].is_object() {
-                let _ = s.remember_sent_copy(account, &result["ownSentCopy"], now.timestamp());
+                let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
             }
             if status == "ok" {
                 let mut sent_to = vec![];

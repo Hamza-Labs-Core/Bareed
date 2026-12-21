@@ -168,6 +168,39 @@ fn removing_an_account_says_how_much_waiting_mail_goes_with_it() {
 }
 
 #[test]
+fn removing_an_account_keeps_displayed_outbox_count_across_list_refresh() {
+    let _lang = english();
+    let mut v = parity_view();
+    v.w.section = "Accounts".into();
+    v.w.picked_account = "a".into();
+    // Dialog opens while the displayed Outbox count is 0 (no Outbox warning shown).
+    v.command("Remove account").unwrap();
+    assert_eq!(v.ui.get_form().as_str(), "Remove account");
+    assert!(!v.ui.get_status().contains("Outbox"));
+    // While the confirmation dialog is open, a waiting Outbox message appears and a
+    // pending list refresh updates `self.accounts[0].outbox_count` via `set_accounts`.
+    waiting(&v, "Queued while dialog open");
+    let refreshed = v.store.accounts().unwrap();
+    v.w.set_accounts(refreshed, vec![], &v.ui);
+    assert_eq!(v.w.accounts[0].outbox_count, 1, "list refresh updated mutable account count");
+    // Submitting MUST send the immutable count (0) that was shown in the dialog,
+    // so the backend detects the mismatch and forces a recount warning.
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!(
+        (request["op"].clone(), request["account"].clone(), request["outbox"].clone()),
+        (json!("remove-account"), json!("a"), json!(0))
+    );
+    let reply = crate::jobs::execute(&v.store, "a", request).unwrap();
+    assert_eq!((reply["outboxChanged"].clone(), reply["outbox"].clone()), (json!(true), json!(1)), "{reply}");
+    assert!(v.store.config("a").is_ok(), "account was not deleted before recount warning");
+    // After re-prompting with 1, another mutable count change still submits the displayed 1.
+    v.w.confirm_remove_account("a", 1, &v.ui);
+    v.w.accounts[0].outbox_count = 4;
+    let request = v.w.submit("Remove", &v.ui).unwrap().unwrap();
+    assert_eq!(request["outbox"], json!(1));
+}
+
+#[test]
 fn sender_name_setting_saves_name_and_reply_to() {
     let _lang = english();
     let mut v = parity_view();

@@ -3463,7 +3463,13 @@ fn scheduled_replies_patch_the_created_draft_before_submission() {
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 3);
         assert!(log[0].path.ends_with(&format!("/original/{create}")));
-        assert_eq!(log[0].body, "{}");
+        let create_body: Value = serde_json::from_str(&log[0].body).unwrap();
+        assert_eq!(
+            create_body["message"]["singleValueExtendedProperties"][0]["id"],
+            crate::provider::graph::BAREED_DRAFT_TAG_PROP
+        );
+        assert!(create_body["message"].get("body").is_none());
+        assert!(create_body["message"].get("toRecipients").is_none());
         assert_eq!(log[1].method, "PATCH");
         assert!(log[1].path.ends_with("/messages/draft"));
         let patch: Value = serde_json::from_str(&log[1].body).unwrap();

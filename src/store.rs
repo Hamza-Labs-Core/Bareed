@@ -455,11 +455,19 @@ fn sent_copy_of(d: &Value, local: &str, msg: &Value, outlook: bool, received: i6
         }
     }
     // Outlook's direct sends get a Message-ID of Microsoft's own. Only match
-    // copies dated from when this send started (allowing 30 s of clock skew),
-    // never an earlier message with the same subject and recipients.
+    // copies dated within the attempt's delivery window
+    // [sendStartedAt - 30s, uncertainAt + 5m], never an earlier or much later
+    // message with the same subject and recipients.
     let started = d["sendStartedAt"].as_i64().or_else(|| d["uncertainAt"].as_i64()).unwrap_or(0);
+    let ended = d["uncertainAt"].as_i64().unwrap_or(started).max(started);
     const CLOCK_SKEW_SECS: i64 = 30;
-    if !outlook || d["sentAs"].is_string() || received < (started - CLOCK_SKEW_SECS) * 1_000_000 {
+    const DELIVERY_WINDOW_SECS: i64 = 300;
+    if !outlook
+        || d["sentAs"].is_string()
+        || received == 0
+        || received < (started - CLOCK_SKEW_SECS) * 1_000_000
+        || received > (ended + DELIVERY_WINDOW_SECS) * 1_000_000
+    {
         return false;
     }
     let drafted: BTreeSet<String> = ["to", "cc"].iter().flat_map(|f| draft_addresses(&d[*f])).collect();
@@ -861,6 +869,9 @@ thread_local! {
     static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    pub(crate) static BEFORE_DROP_UNCERTAIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static ON_STORE_RETRY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
@@ -10903,6 +10914,13 @@ impl Store {
                 } else {
                     tx.delete(sending)?;
                 }
+                if claim
+                    || !item["uncertainAt"].is_i64()
+                    || !item["deliveryNote"].is_string()
+                    || item["deliveryNeverSent"] == true
+                {
+                    tx.delete(Self::record_key(account, "uncertain", &id))?;
+                }
             }
             if claim {
                 item["delivery"] = json!("sending");
@@ -10938,6 +10956,7 @@ impl Store {
             tx.delete(k)?;
             if kind == "drafts" {
                 tx.delete(Self::record_key(account, "outbox", id))?;
+                tx.delete(Self::record_key(account, "uncertain", id))?;
                 Self::mark_outbox(&tx, account, id, None)?;
             }
             if kind == "Mail" {
@@ -14312,10 +14331,24 @@ impl Store {
                         break;
                     }
                 }
-                let found = waiting.iter().position(|(_, d)| sent_copy_of(d, &mid, &msg, outlook, received));
-                if let Some(i) = found {
-                    let (id, _) = waiting.remove(i);
-                    settled += usize::from(self.drop_uncertain(account, &id)?);
+                let sent_id = {
+                    let remote = val(&msg, "/remote");
+                    if remote.is_empty() { mid.clone() } else { remote }
+                };
+                if self.db.get(Self::record_key(account, "settled-sent", &sent_id))?.is_some() {
+                    continue;
+                }
+                while let Some(i) = waiting.iter().position(|(_, d)| sent_copy_of(d, &mid, &msg, outlook, received)) {
+                    let (id, expected) = waiting.remove(i);
+                    #[cfg(test)]
+                    if let Some(hook) = BEFORE_DROP_UNCERTAIN.take() {
+                        hook();
+                    }
+                    if self.drop_uncertain(account, &id, &expected, &sent_id)? {
+                        settled += 1;
+                        // One Sent copy can settle at most one uncertain draft.
+                        break;
+                    }
                 }
             }
         }
@@ -14352,20 +14385,44 @@ impl Store {
         let id = format!("{}:{}:{}", copy["validity"], copy["uid"], val(copy, "/folder"));
         Self::record_key(account, "sentcopy", &id)
     }
-    fn drop_uncertain(&self, account: &str, id: &str) -> Result<bool> {
+    fn drop_uncertain(&self, account: &str, id: &str, expected: &Value, sent_id: &str) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
+            let settled_key = Self::record_key(account, "settled-sent", sent_id);
+            if tx.get_for_update(&settled_key, true)?.is_some() {
+                return Ok(false);
+            }
             let k = Self::record_key(account, "drafts", id);
-            tx.delete(Self::record_key(account, "uncertain", id))?;
             let Some(bytes) = tx.get_for_update(&k, true)? else {
+                tx.delete(Self::record_key(account, "uncertain", id))?;
                 self.commit(tx)?;
                 return Ok(false);
             };
             let d = self.unpack(&bytes)?;
-            if !d["uncertainAt"].is_i64() || d["delivery"].is_string() {
+            let still_uncertain = d["uncertainAt"].is_i64()
+                && d["deliveryNote"].is_string()
+                && !d["delivery"].is_string()
+                && d["deliveryNeverSent"] != true;
+            if !still_uncertain {
+                tx.delete(Self::record_key(account, "uncertain", id))?;
                 self.commit(tx)?;
                 return Ok(false);
             }
+            // Refuse to delete if the draft was edited or retried since the snapshot
+            // that matched this Sent copy.
+            let same_snapshot = d["revision"] == expected["revision"]
+                && d["updated"] == expected["updated"]
+                && d["uncertainAt"] == expected["uncertainAt"]
+                && d["delivery"] == expected["delivery"]
+                && d["sendStartedAt"] == expected["sendStartedAt"]
+                && d["messageId"] == expected["messageId"]
+                && d["sentAs"] == expected["sentAs"]
+                && d["protonDraft"] == expected["protonDraft"];
+            if !same_snapshot {
+                return Ok(false);
+            }
+            tx.put(&settled_key, b"1")?;
+            tx.delete(Self::record_key(account, "uncertain", id))?;
             tx.delete(k)?;
             tx.delete(Self::record_key(account, "outbox", id))?;
             Self::mark_outbox(&tx, account, id, None)?;

@@ -764,6 +764,9 @@ pub struct Workspace {
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
+    /// The account and displayed Outbox count captured when the
+    /// "Remove account" confirmation dialog opened, immutable across refreshes.
+    remove_account_target: Option<(String, u64)>,
     /// Per-direction text blocks for mixed-direction mail, preserved across
     /// `restore_text` when the picture worker finds no structured/image layout.
     bidi_blocks: Vec<crate::BodyBlock>,
@@ -996,6 +999,7 @@ impl Workspace {
             cursors: vec![],
             cursor_view: String::new(),
             delete_target: None,
+            remove_account_target: None,
             bidi_blocks: vec![],
             retranslating_detail: false,
             recent_moves: Default::default(),
@@ -6550,6 +6554,7 @@ impl Workspace {
         ui.set_alias_sent_unverified(false);
         ui.set_alias_input("".into());
         self.draft_base = Value::Null;
+        self.remove_account_target = None;
         self.compose_files.clear();
         self.compose_bytes = 0;
         self.attaching = 0;
@@ -7279,8 +7284,8 @@ impl Workspace {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
-                let (email, unsent) = (acc.email.clone(), acc.outbox_count);
-                self.ask_remove_account(&email, unsent, ui);
+                let (account, email, unsent) = (acc.id.clone(), acc.email.clone(), acc.outbox_count);
+                self.ask_remove_account(&account, &email, unsent, ui);
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -7546,7 +7551,15 @@ impl Workspace {
                         let (_, cc) = reply_all(&v, &self.current().email);
                         json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
                     }
-                    "Edit" => v.clone(),
+                    "Edit" => {
+                        let mut cloned = v.clone();
+                        if let Some(fields) = cloned.as_object_mut() {
+                            for key in ["uncertainAt", "sendStartedAt", "serverSent", "sentAs"] {
+                                fields.remove(key);
+                            }
+                        }
+                        cloned
+                    }
                     "Forward" => {
                         if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                             return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
@@ -8088,6 +8101,11 @@ impl Workspace {
                     return Ok(None);
                 }
                 let mut d = self.draft_base.clone();
+                if let Some(fields) = d.as_object_mut() {
+                    for key in ["uncertainAt", "sendStartedAt", "serverSent", "sentAs"] {
+                        fields.remove(key);
+                    }
+                }
                 if action == "Schedule" {
                     d["sendAt"] = json!(chosen_time(&f(4), &f(5))?);
                 }
@@ -8159,9 +8177,16 @@ impl Workspace {
                 })));
             }
             "Remove account" => {
-                // The count the warning showed: Bareed checks it again before deleting.
-                let unsent = self.accounts.iter().find(|a| a.id == self.picked_account).map_or(0, |a| a.outbox_count);
-                return Ok(Some(json!({"op":"remove-account","account":self.picked_account,"outbox":unsent})));
+                if action != "Remove" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                // Submit the exact (account, outbox_count) snapshot shown when the dialog opened,
+                // never a later list refresh's mutated count.
+                let (account, unsent) = self
+                    .remove_account_target
+                    .clone()
+                    .ok_or(crate::i18n::tr("Select an account first."))?;
+                return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
             }
             "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
                 let expected = if form == "Discard waiting changes" { "Discard" }
@@ -8887,8 +8912,9 @@ impl Workspace {
     }
     /// Bareed is closing while the message in the open form is being sent.
     /// The first time, say what happens; closing again goes ahead.
-    fn ask_remove_account(&mut self, email: &str, unsent: u64, ui: &Desktop) {
+    fn ask_remove_account(&mut self, account: &str, email: &str, unsent: u64, ui: &Desktop) {
         self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
+        self.remove_account_target = Some((account.to_owned(), unsent));
         let mut line = crate::i18n::tr1(
             "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
             &crate::bidi::safe_address(email),
@@ -8911,7 +8937,7 @@ impl Workspace {
         acc.outbox_count = unsent;
         let email = acc.email.clone();
         self.picked_account = account.to_owned();
-        self.ask_remove_account(&email, unsent, ui);
+        self.ask_remove_account(account, &email, unsent, ui);
     }
     pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
         if sending == 0 || self.exit_warned == Some(self.form_version) {

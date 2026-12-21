@@ -859,24 +859,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     if !reply_to.is_empty() && data["body"].is_object() {
                         data["body"]["senderReplyTo"] = json!(reply_to);
                     }
-                    if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
-                        let remote = g.schedule(&data["body"], |remote| {
-                            if data["checkpoint"] == true {
-                                io.emit(&json!({"prepared":remote}))?;
-                                if io.receive()?["continue"] != true {
-                                    return Err("Scheduled send interrupted.".into());
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        return io.emit(&json!({"ok":true,"remote":remote}));
-                    }
                     let steps = data["steps"] == true;
-                    g.send_with(&data["body"], &mut |step| {
+                    let io = std::cell::RefCell::new(io);
+                    let mut emit_step = |step: graph::Step| -> Result<()> {
                         if !steps {
                             return Ok(());
                         }
-                        io.step(&match step {
+                        io.borrow_mut().step(&match step {
                             graph::Step::Creating(tag) => json!({"serverDraftTag":tag}),
                             graph::Step::Created(id, tag) => match tag {
                                 Some(tag) => json!({"serverDraft":id,"serverDraftTagRemoved":tag}),
@@ -886,8 +875,28 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             graph::Step::TagRemoved(tag) => json!({"serverDraftTagRemoved":tag}),
                             graph::Step::Handover(id) => json!({"handover":true,"serverDraft":id}),
                         })
-                    })?;
-                    io.emit(&json!({"ok":true}))
+                    };
+                    if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
+                        let remote = g.schedule(
+                            &data["body"],
+                            |remote| {
+                                if data["checkpoint"] == true {
+                                    let mut io = io.borrow_mut();
+                                    io.emit(&json!({"prepared":remote}))?;
+                                    if io.receive()?["continue"] != true {
+                                        return Err("Scheduled send interrupted.".into());
+                                    }
+                                }
+                                Ok(())
+                            },
+                            &mut emit_step,
+                        )?;
+                        let res = io.borrow_mut().emit(&json!({"ok":true,"remote":remote}));
+                        return res;
+                    }
+                    g.send_with(&data["body"], &mut emit_step)?;
+                    let res = io.borrow_mut().emit(&json!({"ok":true}));
+                    res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),

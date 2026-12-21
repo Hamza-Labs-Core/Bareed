@@ -19867,3 +19867,420 @@ fn a_late_server_sent_copy_takes_the_place_of_bareeds() {
     assert!(s.sent_copies("box", at(200 + 2 * 86_400 + 1).timestamp()).unwrap().is_empty());
     assert_eq!(imap.lock().unwrap().sent_copies, vec![41]);
 }
+
+/// P1 regression: a slow earlier delivery in a timer batch must not give a later
+/// Outlook direct send a stale `sendStartedAt`; the heuristic must stay bounded
+/// to `[sendStartedAt - 30s, uncertainAt + 5m]`; and one Sent copy must settle
+/// at most one uncertain draft across repeated syncs and restarts.
+#[test]
+fn outlook_delayed_batch_and_window_and_repeated_sync_do_not_mis_settle() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use crate::{provider::fixtures::http, reminders::Clock};
+
+    let t0 = at(0).timestamp();
+    let now_secs = Arc::new(AtomicI64::new(t0));
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let clock_for_srv = now_secs.clone();
+    let calls_for_srv = call_num.clone();
+    let (url, _log) = http(move |r| {
+        if r.method == "POST" && r.path.ends_with("/me/sendMail") {
+            let n = calls_for_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // First delivery in the batch takes 3 minutes before succeeding.
+                clock_for_srv.fetch_add(180, Ordering::SeqCst);
+                return (202, String::new());
+            }
+            // Second delivery starts at t0 + 180, hangs for 15s, then drops (uncertain).
+            clock_for_srv.fetch_add(15, Ordering::SeqCst);
+            return (0, String::new());
+        }
+        (404, String::new())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "homeId": "u.a",
+            "folders": [
+                {"id": "S", "name": "Sent", "role": "sent"},
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+            ],
+            "oauth": {"accessToken": "t", "refreshToken": "r", "expiresAt": chrono::Utc::now().timestamp() + 3600},
+            "testEnv": {"graph": format!("{url}/v1.0"), "authority": url}
+        }),
+    )
+    .unwrap();
+
+    // Queue two Outbox items due at t0.
+    let d1 = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Daily update","body":"one","outbox":true,"retryAt":t0}),
+            false,
+        )
+        .unwrap();
+    let d2 = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Daily update","body":"two","outbox":true,"retryAt":t0}),
+            false,
+        )
+        .unwrap();
+    let (id1, id2) = (val(&d1, "/id"), val(&d2, "/id"));
+
+    let clock = || chrono::DateTime::from_timestamp(now_secs.load(Ordering::SeqCst), 0).unwrap();
+    Clock::mail_due_with_clock(&s, "box", &clock).unwrap();
+
+    // Exactly one succeeded and was deleted; the second became uncertain with its OWN attempt timestamps.
+    let remaining_id = if s.record("box", "drafts", &id1).is_ok() { id1 } else { id2 };
+    let unsure = s.record("box", "drafts", &remaining_id).unwrap();
+    assert_eq!(unsure["sendStartedAt"], json!(t0 + 180), "must use attempt start, not batch start: {unsure}");
+    assert_eq!(unsure["uncertainAt"], json!(t0 + 195), "must use attempt end time: {unsure}");
+
+    let ingest_sent = |store: &Store, account: &str, id: &str, ts: i64| {
+        let mut m = mail("Daily update");
+        m["folder"] = json!("S");
+        m["remote"] = json!(format!("remote-{id}"));
+        m["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+        m["receivedDateTime"] = json!(chrono::DateTime::from_timestamp(ts, 0).unwrap().to_rfc3339());
+        store.ingest(account, id, m, &[]).unwrap();
+    };
+
+    // Sent copy from t0 + 60 (after batch start, but 2 minutes before this attempt started) must NOT match.
+    ingest_sent(&s, "box", "before-attempt", t0 + 60);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "copy sent before actual attempt must not match");
+    assert!(s.record("box", "drafts", &remaining_id).is_ok());
+
+    // Sent copy dated 10 minutes after uncertainAt (outside the +5m upper bound) must NOT match.
+    ingest_sent(&s, "box", "too-late", t0 + 195 + 600);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "copy sent well after delivery window must not match");
+    assert!(s.record("box", "drafts", &remaining_id).is_ok());
+
+    // Sent copy inside [sendStartedAt - 30s, uncertainAt + 5m] settles it.
+    ingest_sent(&s, "box", "in-window", t0 + 195 + 60);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    assert!(s.record("box", "drafts", &remaining_id).is_err());
+
+    // Repeated syncs must NEVER reuse the same Sent copy to settle a second uncertain draft.
+    let started = t0 + 10_000;
+    let ended = started + 10;
+    let make_uncertain = |body: &str| {
+        let d = s
+            .store_item(
+                "box",
+                "drafts",
+                json!({"to":"friend@example.test","subject":"Daily update","body":body,"sendStartedAt":started}),
+                true,
+            )
+            .unwrap();
+        let id = val(&d, "/id");
+        s.finish_send("box", &id, "uncertain", json!({"now":ended,"outbox":true,"error":""})).unwrap();
+        id
+    };
+    let u1 = make_uncertain("first duplicate");
+    let u2 = make_uncertain("second duplicate");
+    ingest_sent(&s, "box", "single-sent", started + 5);
+
+    // First sync settles only one of the two uncertain drafts.
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    let survivor = if s.record("box", "drafts", &u1).is_ok() { u1 } else { u2 };
+    assert_eq!(s.outbox_count("box"), 1);
+
+    // Second sync must NOT reuse `single-sent` to settle the surviving draft.
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "same Sent copy must not be reused");
+    assert!(s.record("box", "drafts", &survivor).is_ok());
+
+    // Reopening the store preserves the settled-sent record across restarts.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "settled Sent copy stays consumed across restart");
+    assert!(s.record("box", "drafts", &survivor).is_ok());
+
+    // Only a second distinct Sent copy settles the surviving draft.
+    ingest_sent(&s, "box", "second-sent", started + 8);
+    assert_eq!(s.settle_uncertain("box").unwrap(), 1);
+    assert!(s.record("box", "drafts", &survivor).is_err());
+    assert_eq!(s.outbox_count("box"), 0);
+}
+
+/// P1 regression: editing/saving an uncertain draft clears obsolete uncertainty
+/// metadata, and even a concurrent edit racing between `settle_uncertain`'s
+/// snapshot match and `drop_uncertain`'s lock never deletes the edited draft.
+#[test]
+fn sent_reconciliation_never_deletes_edited_or_concurrently_saved_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let started = at(100).timestamp();
+    let lost = at(110).timestamp();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "folders": [
+                {"id": "S", "name": "Sent", "role": "sent"},
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"}
+            ]
+        }),
+    )
+    .unwrap();
+
+    // Case 1: Explicitly editing and saving an uncertain draft clears obsolete uncertainty metadata.
+    let d = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Status","body":"old text","messageId":"<m1@outlook.test>","sendStartedAt":started}),
+            true,
+        )
+        .unwrap();
+    let id1 = val(&d, "/id");
+    s.checkpoint_step("box", &id1, &json!({"handover":true,"serverDraft":"G-old"})).unwrap();
+    s.finish_send("box", &id1, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+    let mut edited = s.record("box", "drafts", &id1).unwrap();
+    assert_eq!(edited["uncertainAt"], json!(lost));
+    assert_eq!(edited["sentAs"], json!("G-old"));
+    // Simulate a client that cloned the uncertain draft (still carrying old fields) and saved edits.
+    edited["body"] = json!("new edited text");
+    jobs::run_at(&s, "box", json!({"op":"draft","body":edited}), at(120)).unwrap();
+    let saved = s.record("box", "drafts", &id1).unwrap();
+    assert_eq!(saved["body"], "new edited text");
+    for field in ["uncertainAt", "sendStartedAt", "serverSent", "sentAs", "deliveryNote", "outbox"] {
+        assert!(saved[field].is_null(), "obsolete field {field} must be cleared on edit: {saved}");
+    }
+    let mut sent_msg = mail("Status");
+    sent_msg["folder"] = json!("S");
+    sent_msg["remote"] = json!("G-old");
+    sent_msg["internetMessageId"] = json!("<m1@outlook.test>");
+    sent_msg["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+    sent_msg["receivedDateTime"] = json!(at(105).to_rfc3339());
+    s.ingest("box", "sent-1", sent_msg, &[]).unwrap();
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "edited draft must not be deleted by reconciliation");
+    assert_eq!(s.record("box", "drafts", &id1).unwrap()["body"], "new edited text");
+
+    // Case 2: Concurrent edit racing right between `settle_uncertain`'s snapshot match
+    // and `drop_uncertain`'s transaction lock — even if stale uncertainty fields were left
+    // on the newly written revision, the revision/metadata check refuses to delete it.
+    let d2 = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Race","body":"v1","messageId":"<race@outlook.test>","sendStartedAt":started}),
+            true,
+        )
+        .unwrap();
+    let id2 = val(&d2, "/id");
+    s.finish_send("box", &id2, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+    let mut race_sent = mail("Race");
+    race_sent["folder"] = json!("S");
+    race_sent["remote"] = json!("remote-race");
+    race_sent["internetMessageId"] = json!("<race@outlook.test>");
+    race_sent["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+    race_sent["receivedDateTime"] = json!(at(105).to_rfc3339());
+    s.ingest("box", "sent-race", race_sent, &[]).unwrap();
+
+    let s_edit = s.clone();
+    let id2_edit = id2.clone();
+    crate::store::BEFORE_DROP_UNCERTAIN.set(Some(Box::new(move || {
+        let mut cur = s_edit.record("box", "drafts", &id2_edit).unwrap();
+        cur["body"] = json!("v2 concurrent edit");
+        // Deliberately leave `uncertainAt` intact to verify `drop_uncertain` checks revision too.
+        s_edit.store_item("box", "drafts", cur, false).unwrap();
+    })));
+    assert_eq!(s.settle_uncertain("box").unwrap(), 0, "concurrently edited revision must not be deleted");
+    let kept = s.record("box", "drafts", &id2).unwrap();
+    assert_eq!(kept["body"], "v2 concurrent edit");
+    assert_eq!(kept["revision"], 2);
+}
+
+/// P3 regression: lost create responses on scheduled Outlook sends, scheduled
+/// replies, and scheduled replacements still checkpoint `BareedDraftTag` before
+/// POST and delete the stray server draft on retry while keeping `serverSchedule`.
+#[test]
+fn a_stray_scheduled_outlook_draft_with_lost_create_response_is_removed_on_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::provider::fixtures::http;
+
+    let drop_next_create = Arc::new(AtomicBool::new(true));
+    let made = Arc::new(AtomicUsize::new(0));
+    // Server drafts: id -> (optional BareedDraftTag, is_draft, sent_to_outbox).
+    let drafts = Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeMap::<String, (Option<String>, bool)>::new(),
+    ));
+    let (drop_create, m, left) = (drop_next_create.clone(), made.clone(), drafts.clone());
+    let (url, log) = http(move |r| {
+        let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+        let id = path.strip_prefix("/v1.0/me/messages/").unwrap_or("").split('/').next().unwrap().to_owned();
+        match (r.method.as_str(), path) {
+            ("POST", "/v1.0/me/messages") => {
+                let id = format!("sd{}", m.fetch_add(1, Ordering::Relaxed) + 1);
+                let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                let tag = body["singleValueExtendedProperties"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["id"] == crate::provider::graph::BAREED_DRAFT_TAG_PROP)
+                    .and_then(|p| p["value"].as_str())
+                    .map(str::to_owned);
+                left.lock().unwrap().insert(id.clone(), (tag, true));
+                if drop_create.swap(false, Ordering::Relaxed) {
+                    return (0, String::new());
+                }
+                (201, json!({"id":id}).to_string())
+            }
+            ("POST", p) if p.ends_with("/createReply") || p.ends_with("/createReplyAll") => {
+                let id = format!("sr{}", m.fetch_add(1, Ordering::Relaxed) + 1);
+                let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                let tag = body["message"]["singleValueExtendedProperties"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["id"] == crate::provider::graph::BAREED_DRAFT_TAG_PROP)
+                    .and_then(|p| p["value"].as_str())
+                    .map(str::to_owned);
+                left.lock().unwrap().insert(id.clone(), (tag, true));
+                if drop_create.swap(false, Ordering::Relaxed) {
+                    return (0, String::new());
+                }
+                (201, json!({"id":id}).to_string())
+            }
+            ("PATCH", _) if left.lock().unwrap().contains_key(&id) => (200, "{}".into()),
+            ("GET", "/v1.0/me/mailFolders/drafts/messages") => {
+                let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy().into_owned();
+                let items: Vec<Value> = left
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, (tag, is_draft))| {
+                        *is_draft && tag.as_deref().is_some_and(|t| decoded.contains("BareedDraftTag") && decoded.contains(t))
+                    })
+                    .map(|(id, _)| json!({"id":id,"isDraft":true}))
+                    .collect();
+                (200, json!({"value":items}).to_string())
+            }
+            ("GET", "/v1.0/me/mailFolders/outbox") => (200, json!({"id":"outbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id":"deleteditems"}).to_string()),
+            ("DELETE", p) if p.starts_with("/v1.0/me/mailFolders/outbox/messages/") => {
+                let oid = p.rsplit('/').next().unwrap();
+                left.lock().unwrap().remove(oid);
+                (204, String::new())
+            }
+            ("POST", p) if p.ends_with("/send") => {
+                if let Some(entry) = left.lock().unwrap().get_mut(&id) {
+                    entry.1 = false;
+                }
+                (202, String::new())
+            }
+            ("GET", p) if p.starts_with("/v1.0/me/messages/") => {
+                if let Some((_, is_draft)) = left.lock().unwrap().get(&id) {
+                    let parent = if *is_draft { "drafts" } else { "outbox" };
+                    (200, json!({"id":id,"isDraft":is_draft,"parentFolderId":parent}).to_string())
+                } else {
+                    (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
+                }
+            }
+            ("DELETE", _) if left.lock().unwrap().remove(&id).is_some() => (204, String::new()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "box",
+        &json!({
+            "id": "box",
+            "provider": "outlook",
+            "email": "me@outlook.test",
+            "homeId": "u.a",
+            "folders": [{"id":"inbox","name":"Inbox","role":"inbox"}],
+            "oauth": {"accessToken":"t","refreshToken":"r","expiresAt":chrono::Utc::now().timestamp() + 3600},
+            "testEnv": {"graph": format!("{url}/v1.0"), "authority": url}
+        }),
+    )
+    .unwrap();
+    let send_at = at(3600).timestamp();
+
+    // 1. Scheduled new message with lost create response.
+    let first = jobs::run_at(
+        &s,
+        "box",
+        json!({"op":"send","body":{"to":"friend@example.test","subject":"Sched","body":"hello","sendAt":send_at}}),
+        at(0),
+    )
+    .unwrap();
+    assert!(first["error"].is_string(), "{first}");
+    let id = val(&first, "/draftId");
+    let saved = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(saved["serverDraftTags"].as_array().map(Vec::len), Some(1), "tag checkpointed before POST: {saved}");
+    assert!(saved["serverSchedule"].is_null(), "not scheduled yet: {saved}");
+    assert!(drafts.lock().unwrap().contains_key("sd1"), "stray sd1 exists on server");
+
+    // Retry scheduling: cleans up stray sd1 by marker and schedules sd2 with checkpoint.
+    let mut retry_body = saved.clone();
+    retry_body["sendAt"] = json!(send_at);
+    let second = jobs::run_at(&s, "box", json!({"op":"send","body":retry_body}), at(10)).unwrap();
+    assert_eq!(second["scheduled"], true, "{second}");
+    let scheduled = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(scheduled["serverSchedule"], "sd2");
+    assert!(scheduled["serverDraftTags"].as_array().is_none_or(|a| a.is_empty()), "{scheduled}");
+    assert!(!drafts.lock().unwrap().contains_key("sd1"), "stray sd1 must be deleted");
+    assert!(drafts.lock().unwrap().contains_key("sd2"), "scheduled sd2 kept in outbox");
+
+    // 2. Scheduled replacement (schedule-change) with lost create response.
+    drop_next_create.store(true, Ordering::Relaxed);
+    let new_at = at(7200).timestamp();
+    let repl_fail = jobs::run_at(
+        &s,
+        "box",
+        json!({"op":"schedule-change","id":id,"revision":scheduled["revision"],"at":new_at}),
+        at(20),
+    )
+    .unwrap();
+    assert!(repl_fail["error"].is_string(), "{repl_fail}");
+    let after_repl = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(after_repl["serverDraftTags"].as_array().map(Vec::len), Some(1), "replacement tag checkpointed: {after_repl}");
+    assert!(drafts.lock().unwrap().contains_key("sd3"), "stray replacement sd3 exists on server");
+
+    let mut repl_retry = after_repl.clone();
+    repl_retry["sendAt"] = json!(new_at);
+    let repl_ok = jobs::run_at(&s, "box", json!({"op":"send","body":repl_retry}), at(30)).unwrap();
+    assert_eq!(repl_ok["scheduled"], true, "{repl_ok}");
+    assert!(!drafts.lock().unwrap().contains_key("sd3"), "stray replacement sd3 must be deleted");
+    assert_eq!(s.record("box", "drafts", &id).unwrap()["serverSchedule"], "sd4");
+
+    // 3. Scheduled reply with lost createReply response.
+    drop_next_create.store(true, Ordering::Relaxed);
+    let reply_fail = jobs::run_at(
+        &s,
+        "box",
+        json!({"op":"send","body":{"replyRemote":"orig","replyMethod":"reply","to":"friend@example.test","subject":"Re: Hi","body":"later","sendAt":send_at}}),
+        at(40),
+    )
+    .unwrap();
+    assert!(reply_fail["error"].is_string(), "{reply_fail}");
+    let rid = val(&reply_fail, "/draftId");
+    let rsaved = s.record("box", "drafts", &rid).unwrap();
+    assert_eq!(rsaved["serverDraftTags"].as_array().map(Vec::len), Some(1), "reply tag checkpointed: {rsaved}");
+    assert!(drafts.lock().unwrap().contains_key("sr5"), "stray scheduled reply sr5 exists on server");
+
+    let mut rretry = rsaved.clone();
+    rretry["sendAt"] = json!(send_at);
+    let reply_ok = jobs::run_at(&s, "box", json!({"op":"send","body":rretry}), at(50)).unwrap();
+    assert_eq!(reply_ok["scheduled"], true, "{reply_ok}");
+    assert!(!drafts.lock().unwrap().contains_key("sr5"), "stray scheduled reply sr5 must be deleted");
+    assert_eq!(s.record("box", "drafts", &rid).unwrap()["serverSchedule"], "sr6");
+
+    let log = log.lock().unwrap();
+    assert!(log.iter().any(|r| r.method == "DELETE" && r.path.contains("/sd1")));
+    assert!(log.iter().any(|r| r.method == "DELETE" && r.path.contains("/sd3")));
+    assert!(log.iter().any(|r| r.method == "DELETE" && r.path.contains("/sr5")));
+}

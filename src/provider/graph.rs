@@ -1371,14 +1371,22 @@ impl Graph {
         }
         Ok(msg)
     }
-    pub fn schedule(&self, draft: &Value, prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
-        self.send_large(
+    pub fn schedule(
+        &self,
+        draft: &Value,
+        prepared: impl FnOnce(&str) -> Result<()>,
+        step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<String> {
+        let mut cleared = std::collections::HashSet::new();
+        self.remove_leftovers(draft, &mut cleared, step)?;
+        let id = self.send_large(
             draft,
             draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
             prepared,
-            // A scheduled message is followed through its own checkpoint.
-            &mut |_| Ok(()),
-        )
+            step,
+        )?;
+        let _ = self.remove_leftovers(draft, &mut cleared, &mut |_| Ok(()));
+        Ok(id)
     }
     pub fn schedule_state(&self, id: &str) -> Result<&'static str> {
         let msg = match self.req(
@@ -1467,18 +1475,13 @@ impl Graph {
     /// earlier failures are plain errors and the server draft is removed.
     fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<String> {
         let mut msg = Self::message(draft)?;
-        let tag = if draft["sendAt"].is_number() {
-            None
-        } else {
-            let tag = uuid::Uuid::new_v4().to_string();
-            let entry = json!({"id": BAREED_DRAFT_TAG_PROP, "value": tag});
-            match msg["singleValueExtendedProperties"].as_array_mut() {
-                Some(list) => list.push(entry),
-                None => msg["singleValueExtendedProperties"] = json!([entry]),
-            }
-            step(Step::Creating(&tag))?;
-            Some(tag)
-        };
+        let tag = uuid::Uuid::new_v4().to_string();
+        let tag_entry = json!({"id": BAREED_DRAFT_TAG_PROP, "value": tag});
+        match msg["singleValueExtendedProperties"].as_array_mut() {
+            Some(list) => list.push(tag_entry.clone()),
+            None => msg["singleValueExtendedProperties"] = json!([tag_entry.clone()]),
+        }
+        step(Step::Creating(&tag))?;
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
         let reply = Self::reply_method(draft)?;
@@ -1486,7 +1489,13 @@ impl Graph {
         let created = match reply {
             Some((source, method)) => {
                 let create = if method == "replyAll" { "createReplyAll" } else { "createReply" };
-                let body = if patch_reply { json!({}) } else { json!({"message":msg}) };
+                let body = if patch_reply {
+                    // Tag the reply draft at creation so a lost createReply response
+                    // is still found and cleaned up on retry, then PATCH the full reply.
+                    json!({"message": {"singleValueExtendedProperties": [tag_entry]}})
+                } else {
+                    json!({"message": msg})
+                };
                 self.req(
                     "POST",
                     &format!("/me/messages/{}/{create}", quote(&source)),
@@ -1502,7 +1511,7 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
-            step(Step::Created(&id, tag.as_deref()))?;
+            step(Step::Created(&id, Some(&tag)))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }

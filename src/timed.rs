@@ -211,6 +211,10 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "deliveryNeverSent",
             "outbox",
             "outboxReason",
+            "uncertainAt",
+            "sendStartedAt",
+            "serverSent",
+            "sentAs",
         ] {
             fields.remove(key);
         }
@@ -222,18 +226,27 @@ impl Clock {
     /// Only the small timer records are scanned. Each mutation checks its
     /// original deadline or revision again under the message lock.
     pub fn mail_due(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
+        Self::mail_due_with_clock(s, account, &|| now)
+    }
+
+    pub fn mail_due_with_clock(
+        s: &Store,
+        account: &str,
+        clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+    ) -> Result<Value> {
+        let batch_now = clock();
         let mut notices = vec![];
         let mut woke = false;
-        for item in s.due(account, "wake", now.timestamp())? {
+        for item in s.due(account, "wake", batch_now.timestamp())? {
             let id = val(&item, "/id");
-            let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":now.timestamp_micros()});
+            let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":clock().timestamp_micros()});
             match s.mail_action(account, &id, action) {
                 Ok(_) => woke = true,
                 Err(e) => notices.push(crate::i18n::tr1("Could not wake message. {}", &e)),
             }
         }
-        for item in s.due(account, "outbox", now.timestamp())? {
-            match deliver(s, account, &item, now) {
+        for item in s.due(account, "outbox", batch_now.timestamp())? {
+            match deliver(s, account, &item, clock) {
                 Ok(Some(line)) => notices.push(line),
                 Ok(None) => (),
                 Err(e) => notices.push(crate::i18n::tr1("Could not process scheduled delivery. {}", &e)),
@@ -245,7 +258,7 @@ impl Clock {
         }
         // A previous replay may have lost the account claim to sync, even
         // when automatic sync is disabled and no new wakes are due.
-        if let Err(e) = jobs::flush_moves_at(s, account, now.timestamp()) {
+        if let Err(e) = jobs::flush_moves_at(s, account, clock().timestamp()) {
             notices.push(crate::i18n::tr1("Could not sync pending changes. {}", &e));
         }
         Ok(if notices.is_empty() {
@@ -256,21 +269,27 @@ impl Clock {
     }
 }
 
-fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result<Option<String>> {
+fn deliver(
+    s: &Store,
+    account: &str,
+    item: &Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Option<String>> {
     let id = val(item, "/id");
     let Some(d) = s.timer_draft(account, &id, item)? else {
         return Ok(None);
     };
     if d["serverSchedule"].is_string() {
-        return s.mail_retries.run(account, &id, now.timestamp(), || {
+        return s.mail_retries.run(account, &id, clock().timestamp(), || {
             jobs::reconcile_schedule(s, account, d)
         });
     }
     if d["outbox"] == true {
-        return outbox_send(s, account, d, now);
+        return outbox_send(s, account, d, clock);
     }
     let at = d["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
-    let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
+    let started = clock();
+    let result = jobs::run_with_clock(s, account, json!({"op":"send","body":d,"due":true}), clock)?;
     let notice = if d["ruleSend"] == true {
         if let Some(error) = result["error"].as_str() {
             if result["certificate"] == true {
@@ -279,7 +298,7 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
                 && d["ruleAction"] == "redirect"
                 && d["rawMime"].is_string()
             {
-                match jobs::send_redirect_attachment_fallback(s, account, &d, &result, None, now)? {
+                match jobs::send_redirect_attachment_fallback(s, account, &d, &result, None, clock())? {
                     jobs::RedirectFallbackOutcome::Sent => return Ok(None),
                     jobs::RedirectFallbackOutcome::Paused => {
                         crate::i18n::tr("Automatic rule send paused after reaching the hourly limit.")
@@ -325,7 +344,7 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         }
     } else if let Some(note) = result["notice"].as_str() {
         note.to_owned()
-    } else if now.timestamp().saturating_sub(at) > 30 {
+    } else if started.timestamp().saturating_sub(at) > 30 {
         crate::i18n::tr1(
             "Sent overdue message scheduled for {} when Bareed resumed.",
             &display(&json!(at)),
@@ -339,9 +358,14 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
 /// Tries a message waiting in the Outbox again. A failure that may clear up
 /// keeps it waiting without a word; the user hears once when it goes, stops
 /// for good, or may have gone.
-fn outbox_send(s: &Store, account: &str, d: Value, now: DateTime<Utc>) -> Result<Option<String>> {
+fn outbox_send(
+    s: &Store,
+    account: &str,
+    d: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Option<String>> {
     let subject = crate::bidi::safe_identity(&val(&d, "/subject"));
-    let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
+    let result = jobs::run_with_clock(s, account, json!({"op":"send","body":d,"due":true}), clock)?;
     let Some(error) = result["error"].as_str() else {
         let sent = crate::i18n::tr1("Sent \"{}\" from the Outbox.", &subject);
         return Ok(Some(match result["notice"].as_str().filter(|n| !n.is_empty()) {
