@@ -17843,3 +17843,28 @@ mod folder_checks {
         assert_eq!(store.all_keys_for_account(&acct), 0);
     }
 }
+
+#[cfg(test)]
+mod review_probe_tests {
+    use super::*;
+
+    /// Mail stored before summaries kept their folder (2026-12-12) and not
+    /// touched since: the sender index made for it must still find it.
+    #[test]
+    fn probe_sweep_finds_mail_whose_summary_predates_the_folder_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"News","name":"News","role":""}]})).unwrap();
+        s.ingest("a", "old", json!({"folder":"Inbox","subject":"x","receivedDateTime":"2026-11-01T00:00:00Z",
+            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}}), &[]).unwrap();
+        let bkey = key(&["brief", "a", "old"]);
+        let mut brief = s.unpack(&s.db.get(&bkey).unwrap().unwrap()).unwrap();
+        brief.as_object_mut().unwrap().remove("folder");
+        s.db.put(&bkey, s.pack(&brief)).unwrap();
+        s.forget_sender_index_for_test();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap().timestamp_micros();
+        let spec = json!({"folder":"Inbox","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
+        assert_eq!(s.preview_sweep("a", &spec, now).unwrap()["count"], 1, "main's folder list finds it");
+    }
+}

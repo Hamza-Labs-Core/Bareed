@@ -19538,3 +19538,51 @@ fn archiving_every_folder_on_gmail_takes_the_inbox_alone() {
     s.run_sweeps("a", rv_now()).unwrap();
     assert_eq!(["in", "kept"].map(|id| rv_folder(&s, id)), ["[Gmail]/All Mail", "Receipts"]);
 }
+
+/// Outlook keeps a deleted folder, with its ID, inside Deleted Items. A rule
+/// aimed at it must not bring the deleted mail back out.
+#[test]
+fn probe_rule_on_a_folder_deleted_into_deleted_items_leaves_its_mail() {
+    let (_t, s) = rv_store(json!([
+        {"id":"IN","name":"Inbox","role":"inbox","parentFolderId":""},
+        {"id":"DEL","name":"Deleted Items","role":"trash","parentFolderId":""},
+        {"id":"ARC","name":"Archive","role":"archive","parentFolderId":""},
+        {"id":"NEWS","name":"Deleted Items / News","role":"","parentFolderId":"DEL"}]), "outlook");
+    rv_rule(&s, json!({"id":"r","name":"Old news","enabled":true,"order":1,"folder":"NEWS","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"age","op":"older than","value":"10"}],
+        "actions":[{"type":"move","value":"ARC"}]}));
+    rv_add(&s, "gone", "NEWS", "p@shop.test", "x", "2026-11-01");
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(rv_folder(&s, "gone"), "NEWS");
+}
+
+/// The same, as a destination: new mail is not sent into a deleted folder.
+#[test]
+fn probe_sweep_into_a_folder_deleted_into_deleted_items_is_refused() {
+    let (_t, s) = rv_store(json!([
+        {"id":"IN","name":"Inbox","role":"inbox","parentFolderId":""},
+        {"id":"DEL","name":"Deleted Items","role":"trash","parentFolderId":""},
+        {"id":"REC","name":"Deleted Items / Receipts","role":"","parentFolderId":"DEL"}]), "outlook");
+    rv_add(&s, "m", "IN", "p@shop.test", "x", "2026-12-20");
+    let r = s.sweep("a", &json!({"folder":"IN","sender":"p@shop.test","destination":"REC","action":"move","scope":"All messages","always":true}), rv_now());
+    assert!(r.is_err(), "moved {:?} into a deleted folder", r.ok());
+}
+
+/// Mail a sync moves while the sender index is first filled is still found
+/// where it now is, and never where it was.
+#[test]
+fn probe_sender_index_fill_then_moves_and_deletes() {
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    for i in 0..450 {
+        rv_add(&s, &format!("m{i:03}"), "Inbox", "p@shop.test", "x", "2026-12-01");
+    }
+    s.forget_sender_index_for_test();
+    let spec = json!({"folder":"Inbox","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
+    assert_eq!(s.preview_sweep("a", &spec, rv_now()).unwrap()["count"], 450);
+    s.user_mail_action("a", "m000", &json!({"type":"move","value":"Archive"})).unwrap();
+    s.delete_mail_record_for_test("a", "m001").unwrap();
+    assert_eq!(s.preview_sweep("a", &spec, rv_now()).unwrap()["count"], 448);
+    let arc = json!({"folder":"Archive","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
+    assert_eq!(s.preview_sweep("a", &arc, rv_now()).unwrap()["ids"], json!(["m000"]));
+}
+
