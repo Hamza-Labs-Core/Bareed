@@ -1,17 +1,21 @@
 use crate::{Desktop, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
     collections::HashMap,
     fs,
-    io::{Read, Write},
-    path::PathBuf,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +30,9 @@ pub enum StatusState {
     Blocked,
     Waiting(usize),
     RelaunchFailed,
+    /// A new version waits for a click, because downloading it unasked has
+    /// used enough data.
+    Paused,
     Failed(String),
 }
 
@@ -43,6 +50,9 @@ pub fn format_status(state: &StatusState) -> String {
         StatusState::Latest => crate::i18n::tr("You have the latest version.").to_owned(),
         StatusState::Available(v) => crate::i18n::tr1("Bareed {} is available.", v),
         StatusState::Waiting(n) => crate::i18n::tr1("Waiting for {} background tasks", n),
+        StatusState::Paused => {
+            crate::i18n::tr("An update is ready to download. Choose Check for updates to get it.").to_owned()
+        }
         StatusState::Blocked => crate::i18n::tr("Finish saving before updating.").to_owned(),
         StatusState::RelaunchFailed => {
             crate::i18n::tr("Setup failed. Check for updates to retry.").to_owned()
@@ -118,20 +128,25 @@ fn publication_floor() -> u64 {
     env!("BAREED_RELEASE_FLOOR").parse().expect("build timestamp")
 }
 
+/// Opens a file only this user can reach, creating it if needed.
+fn open_private(path: &Path) -> Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    crate::security::nofollow(&mut options, path)?;
+    let file = options.open(path)?;
+    crate::security::private_file(&file)?;
+    Ok(file)
+}
+
 fn remember_release(cache: &std::path::Path, version: &Version, published: u64) -> Result<()> {
     if published < publication_floor() {
         return Err(crate::i18n::tr("Outdated release information").into());
     }
     crate::security::directory(cache)?;
     let path = cache.join("release-watermark");
-    let lock = cache.join("release.lock");
-    let mut options = fs::File::options();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    crate::security::nofollow(&mut options, &lock)?;
-    let lock = options.open(lock)?;
-    crate::security::private_file(&lock)?;
+    let lock = open_private(&cache.join("release.lock"))?;
     lock.lock()?;
     if crate::security::plain(&path, false)? {
         let mut options = fs::File::options();
@@ -187,13 +202,77 @@ thread_local! {
     static TEST_SOURCE: RefCell<Option<(String,VerifyingKey)>> = const { RefCell::new(None) };
 }
 
+/// A request that failed on the way to the server, not because of its answer.
+#[derive(Debug)]
+struct Offline(String);
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Offline {}
+
+/// Marks connection losses while reading, so they differ from disk errors.
+struct Network<R>(R);
+impl<R: Read> Read for Network<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::Interrupted => e,
+            kind => std::io::Error::new(kind, Offline(e.to_string())),
+        })
+    }
+}
+
+/// How a check ended, which decides when the next one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// With an answer, or a failure that trying again soon won't change.
+    Settled,
+    /// The server couldn't be reached. Costs next to nothing to retry.
+    Offline,
+    /// The download broke off. What arrived is kept.
+    Stalled,
+    /// The download used its share of background data.
+    Paused,
+}
+
+#[derive(Debug)]
+struct Failure {
+    reason: String,
+    cause: Cause,
+}
+impl From<Box<dyn std::error::Error>> for Failure {
+    fn from(e: Box<dyn std::error::Error>) -> Self {
+        let inner = e.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref());
+        let cause = if inner.is_some_and(|e| e.is::<Offline>()) { Cause::Offline } else { Cause::Settled };
+        Failure { cause, reason: e.to_string() }
+    }
+}
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self {
+        Box::<dyn std::error::Error>::from(e).into()
+    }
+}
+
+fn failed_request(e: ureq::Error) -> Box<dyn std::error::Error> {
+    match e {
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed => std::io::Error::other(Offline(e.to_string())).into(),
+        e => e.into(),
+    }
+}
+
+/// A small file, all of it within `seconds`.
 fn get(url: &str, seconds: u64) -> Result<impl Read> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
         .timeout_global(Some(Duration::from_secs(seconds)))
         .build()
         .into();
-    Ok(agent.get(url).call()?.into_body().into_reader())
+    let response = agent.get(url).call().map_err(failed_request)?;
+    Ok(Network(response.into_body().into_reader()))
 }
 fn check_from(current: &str, cache: &std::path::Path) -> Result<Option<Update>> {
     let mut data = vec![];
@@ -252,14 +331,226 @@ struct Ready {
     asset: Asset,
 }
 
-fn download(release: Update, cache: PathBuf) -> Result<Ready> {
+/// How long a download may go without receiving anything. There is no limit
+/// on the whole of it, so slow connections finish too.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
+/// Data unasked downloads may use for one version, in sizes of its setup.
+const BACKGROUND_SHARE: u64 = 3;
+/// How much may arrive before the record of it is saved again.
+const SAVE_EVERY: u64 = 4 * 1024 * 1024;
+
+fn partial_file(cache: &Path) -> PathBuf {
+    cache.join("BareedSetup-partial")
+}
+fn partial_record(cache: &Path) -> PathBuf {
+    cache.join("BareedSetup-partial.json")
+}
+
+/// What is known about the setup in `partial_file`. The file stays until
+/// Bareed runs that version, so closing Bareed doesn't cost a new download.
+#[derive(Debug, Serialize, Deserialize)]
+struct Partial {
+    version: String,
+    sha256: String,
+    /// The server's mark for the file the data came from: its ETag, or its
+    /// date. Without one a download can't be resumed.
+    tag: Option<String>,
+    /// Bytes received without being asked for.
+    used: u64,
+}
+
+impl Partial {
+    /// The record for this release. One for another release goes, together
+    /// with its data.
+    fn load(cache: &Path, version: &str, asset: &Asset) -> Result<Partial> {
+        let path = partial_record(cache);
+        if crate::security::plain(&path, false)? {
+            let saved = serde_json::from_reader::<_, Partial>(open_private(&path)?.take(4096)).ok();
+            if let Some(saved) = saved.filter(|p| p.version == version && p.sha256 == asset.sha256) {
+                return Ok(saved);
+            }
+        }
+        forget_partial(cache);
+        let partial = Partial { version: version.into(), sha256: asset.sha256.clone(), tag: None, used: 0 };
+        partial.save(cache)?;
+        Ok(partial)
+    }
+
+    fn save(&self, cache: &Path) -> Result<()> {
+        let mut out = tempfile::NamedTempFile::new_in(cache)?;
+        serde_json::to_writer(&mut out, self)?;
+        out.persist(partial_record(cache))?;
+        Ok(())
+    }
+}
+
+fn forget_partial(cache: &Path) {
+    let _ = fs::remove_file(partial_file(cache));
+    let _ = fs::remove_file(partial_record(cache));
+}
+
+fn header<'a, T>(response: &'a ureq::http::Response<T>, name: &str) -> Option<&'a str> {
+    response.headers().get(name)?.to_str().ok()
+}
+
+/// What to compare a server's file by. A weak ETag may stay when bytes change.
+fn file_tag<T>(response: &ureq::http::Response<T>) -> Option<String> {
+    header(response, "etag")
+        .filter(|tag| !tag.starts_with("W/"))
+        .or_else(|| header(response, "last-modified"))
+        .map(str::to_owned)
+}
+
+/// Whether a partial answer continues our data: it starts at `have`, belongs
+/// to a file of `size` bytes and carries the same mark.
+fn continues<T>(response: &ureq::http::Response<T>, have: u64, size: u64, tag: Option<&str>) -> bool {
+    header(response, "content-range") == Some(format!("bytes {have}-{}/{size}", size - 1).as_str())
+        && file_tag(response).is_none_or(|t| Some(t.as_str()) == tag)
+}
+
+fn request(
+    url: &str,
+    have: u64,
+    tag: Option<&str>,
+    idle: Duration,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(!cfg!(test) || !url.starts_with("http://127.0.0.1:"))
+        .timeout_resolve(Some(idle))
+        .timeout_connect(Some(idle))
+        .timeout_recv_response(Some(idle))
+        .timeout_per_read(Some(idle))
+        .timeout_per_write(Some(idle))
+        .build()
+        .into();
+    let mut request = agent.get(url);
+    if let (Some(tag), true) = (tag, have > 0) {
+        // A server whose file changed, or that can't resume, sends it whole.
+        request = request.header("Range", format!("bytes={have}-")).header("If-Range", tag);
+    }
+    request.call()
+}
+
+/// Downloads the setup at `url`, continuing what an earlier try left, and
+/// returns a verified copy. Once `asked` is set the data is the user's choice
+/// and no longer counts or stops at the background share.
+fn transfer(
+    url: &str,
+    version: &str,
+    asset: &Asset,
+    cache: &Path,
+    asked: &AtomicBool,
+    idle: Duration,
+) -> std::result::Result<tempfile::TempPath, Failure> {
+    let rejected = || Failure {
+        reason: crate::i18n::tr("Installer verification failed").into(),
+        cause: Cause::Settled,
+    };
+    crate::security::directory(cache)?;
+    let mut partial = Partial::load(cache, version, asset)?;
+    let mut file = open_private(&partial_file(cache))?;
+    // One new start per call: data from before may be wrong, new data only
+    // if the server's file is.
+    let mut fresh = false;
+    loop {
+        let mut have = file.metadata()?.len();
+        if have > asset.size || fresh || (have < asset.size && partial.tag.is_none()) {
+            file.set_len(0)?;
+            have = 0;
+        }
+        fresh = have == 0;
+        if have < asset.size {
+            let response = match request(url, have, partial.tag.as_deref(), idle) {
+                Err(ureq::Error::StatusCode(416)) if !fresh => {
+                    fresh = true;
+                    continue;
+                }
+                response => response.map_err(failed_request)?,
+            };
+            if response.status() == 206 {
+                if fresh {
+                    return Err(rejected());
+                }
+                if !continues(&response, have, asset.size, partial.tag.as_deref()) {
+                    fresh = true;
+                    continue;
+                }
+            } else {
+                file.set_len(0)?;
+                have = 0;
+                fresh = true;
+                partial.tag = file_tag(&response);
+                partial.save(cache)?;
+            }
+            receive(response.into_body().into_reader(), &mut file, have, asset, &mut partial, cache, asked)?;
+        }
+        file.seek(SeekFrom::Start(0))?;
+        match stage(&file, asset, cache) {
+            Ok(path) => return Ok(path),
+            // The disk failed, not the data.
+            Err(e) if e.is::<std::io::Error>() => return Err(e.into()),
+            Err(_) => {
+                file.set_len(0)?;
+                if fresh {
+                    return Err(rejected());
+                }
+                fresh = true;
+            }
+        }
+    }
+}
+
+/// Appends the rest of the setup to `file`, which holds `have` bytes of it.
+fn receive(
+    mut reader: impl Read,
+    file: &mut fs::File,
+    mut have: u64,
+    asset: &Asset,
+    partial: &mut Partial,
+    cache: &Path,
+    asked: &AtomicBool,
+) -> std::result::Result<(), Failure> {
+    file.seek(SeekFrom::Start(have))?;
+    let share = asset.size * BACKGROUND_SHARE;
+    let mut buf = [0u8; 65536];
+    let mut saved = have;
+    let end = loop {
+        // One byte more than expected is enough to reject the file.
+        if have > asset.size {
+            break Ok(());
+        }
+        let unasked = !asked.load(Ordering::Acquire);
+        if unasked && have < asset.size && partial.used >= share {
+            break Err(Failure { reason: String::new(), cause: Cause::Paused });
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(Failure { reason: e.to_string(), cause: Cause::Stalled }),
+        };
+        file.write_all(&buf[..n])?;
+        have += n as u64;
+        if unasked {
+            partial.used += n as u64;
+        }
+        if have - saved >= SAVE_EVERY {
+            partial.save(cache)?;
+            saved = have;
+        }
+    };
+    partial.save(cache)?;
+    end
+}
+
+fn download(release: Update, cache: &Path, asked: &AtomicBool) -> std::result::Result<Ready, Failure> {
     let expected = release.version.to_string();
     let url=format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v{expected}/BareedSetup-{expected}-{TARGET}{}",std::env::consts::EXE_SUFFIX);
     #[cfg(test)]
     let url = TEST_SOURCE
         .with(|v| v.borrow().as_ref().map(|(base, _)| format!("{base}/setup")))
         .unwrap_or(url);
-    let path = stage(get(&url, 180)?, &release.asset, &cache)?;
+    let path = transfer(&url, &expected, &release.asset, cache, asked, DOWNLOAD_IDLE)?;
     Ok(Ready {
         version: expected,
         path,
@@ -542,8 +833,37 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
 /// up to 15 minutes so clients spread their requests to the feed.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RECHECK_JITTER: Duration = Duration::from_secs(15 * 60);
-/// No background check starts within 30 minutes of the last check.
+/// No background check starts within 30 minutes of the last check, except to
+/// retry one the network failed.
 const RECHECK_FLOOR: Duration = Duration::from_secs(30 * 60);
+/// How often to look whether a check is due. A timer alone would be late
+/// after sleep, which timers do not count on macOS and Linux.
+const RECHECK_TICK: Duration = Duration::from_secs(60);
+/// Retries while the server can't be reached: after 1, 2, 4, 8 and 16 minutes,
+/// then every 30. A download that broke off continues after 30.
+const RETRY_FIRST: Duration = Duration::from_secs(60);
+const RETRY_LONGEST: Duration = Duration::from_secs(30 * 60);
+
+/// Time since some fixed moment, counting time asleep. `Instant` stops during
+/// sleep on macOS and Linux; on Windows it does not.
+fn clock() -> Duration {
+    #[cfg(windows)]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        // Unlike on Linux, this one keeps counting while a Mac sleeps.
+        #[cfg(not(target_os = "linux"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(CLOCK, &mut time) };
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+}
 
 /// What the UI says about the updater when a background check is due.
 #[derive(Clone, Copy, Debug, Default)]
@@ -563,14 +883,45 @@ enum Skip {
     TooSoon,
 }
 
-/// Decides whether a background check may start. The clock is passed in.
+/// Decides when a background check is due and whether it may start. The
+/// clock is passed in.
 #[derive(Default)]
 struct Recheck {
-    last: Option<Instant>,
+    last: Option<Duration>,
+    next: Option<Duration>,
+    /// Whether the next check repeats a failed one.
+    retry: bool,
+    /// Checks in a row that couldn't reach the server.
+    failures: u32,
+    /// The last look at the clock.
+    seen: Option<Duration>,
 }
 
 impl Recheck {
-    fn background(&mut self, now: Instant, gate: Gate) -> std::result::Result<(), Skip> {
+    /// Whether the next check is due. Called every RECHECK_TICK; a much
+    /// longer gap means the computer slept, so a retry no longer waits.
+    fn due(&mut self, now: Duration) -> bool {
+        let woke = self.seen.is_some_and(|seen| now.saturating_sub(seen) > RECHECK_TICK * 3);
+        self.seen = Some(now);
+        if woke && self.retry {
+            self.failures = 0;
+            self.next = Some(now);
+        }
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    /// Plans the next check after one ended, or when Bareed starts.
+    fn plan(&mut self, now: Duration, cause: Cause, sample: u64) {
+        self.retry = matches!(cause, Cause::Offline | Cause::Stalled);
+        self.failures = if cause == Cause::Offline { self.failures.saturating_add(1) } else { 0 };
+        self.next = Some(now + match cause {
+            Cause::Offline => spread(retry_delay(self.failures), sample),
+            Cause::Stalled => spread(RETRY_LONGEST, sample),
+            Cause::Settled | Cause::Paused => recheck_delay(sample),
+        });
+    }
+
+    fn background(&mut self, now: Duration, gate: Gate) -> std::result::Result<(), Skip> {
         if !gate.installed {
             return Err(Skip::NotInstalled);
         }
@@ -583,9 +934,8 @@ impl Recheck {
         if gate.blocked {
             return Err(Skip::Blocked);
         }
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < RECHECK_FLOOR)
+        if !self.retry
+            && self.last.is_some_and(|last| now.saturating_sub(last) < RECHECK_FLOOR)
         {
             return Err(Skip::TooSoon);
         }
@@ -593,7 +943,7 @@ impl Recheck {
         Ok(())
     }
 
-    fn manual(&mut self, now: Instant) {
+    fn manual(&mut self, now: Duration) {
         self.last = Some(now);
     }
 }
@@ -602,6 +952,25 @@ impl Recheck {
 fn recheck_delay(sample: u64) -> Duration {
     let span = RECHECK_JITTER.as_secs() * 2 + 1;
     RECHECK_INTERVAL - RECHECK_JITTER + Duration::from_secs(sample % span)
+}
+
+/// Adds up to a quarter, so copies that lost the same server don't all come
+/// back to it at once.
+fn spread(wait: Duration, sample: u64) -> Duration {
+    wait + Duration::from_millis(sample % (wait.as_millis() as u64 / 4 + 1))
+}
+
+/// The wait after `failures` checks in a row that couldn't reach the server.
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(RETRY_LONGEST)
+}
+
+fn random() -> u64 {
+    let mut sample = [0u8; 8];
+    let _ = getrandom::fill(&mut sample);
+    u64::from_le_bytes(sample)
 }
 
 /// The status after a check. A failed background check keeps what was shown,
@@ -619,44 +988,116 @@ fn outcome(
     }
 }
 
+/// The check that is running. There is never more than one.
+struct Check {
+    /// Whether someone asked for it, at the start or while it ran.
+    manual: bool,
+    /// The same, for the thread that downloads.
+    asked: Arc<AtomicBool>,
+    /// What it is doing, and the status to return to if it fails unasked.
+    state: StatusState,
+    previous: StatusState,
+}
+
 thread_local! {
     static RECHECK: RefCell<Recheck> = RefCell::new(Recheck::default());
+    static CHECK: RefCell<Option<Check>> = const { RefCell::new(None) };
+}
+
+/// Notes that a check starts and returns true, or joins the one that is
+/// already running. Only a check someone asked for shows as busy.
+fn begin(ui: &Desktop, manual: bool) -> bool {
+    let running = CHECK.with(|c| {
+        c.borrow_mut().as_mut().map(|check| {
+            check.manual |= manual;
+            check.asked.fetch_or(manual, Ordering::AcqRel);
+            check.state.clone()
+        })
+    });
+    let start = running.is_none();
+    if start {
+        let previous = LAST_STATUS.with(|s| s.borrow().clone());
+        let asked = Arc::new(AtomicBool::new(manual));
+        let check = Check { manual, asked, state: StatusState::Checking, previous };
+        CHECK.with(|c| *c.borrow_mut() = Some(check));
+    }
+    if manual {
+        RECHECK.with(|r| r.borrow_mut().manual(clock()));
+        ui.set_update_busy(true);
+        ui.set_available("".into());
+        set_status_state(ui, running.unwrap_or(StatusState::Checking));
+    }
+    start
+}
+
+fn downloading(ui: &Desktop) {
+    CHECK.with(|c| {
+        if let Some(check) = c.borrow_mut().as_mut() {
+            check.state = StatusState::Downloading;
+        }
+    });
+    set_status_state(ui, StatusState::Downloading);
+}
+
+fn end(ui: &Desktop, result: std::result::Result<Option<Ready>, Failure>) {
+    let Some(check) = CHECK.with(|c| c.borrow_mut().take()) else { return };
+    let cause = result.as_ref().err().map_or(Cause::Settled, |e| e.cause);
+    RECHECK.with(|r| r.borrow_mut().plan(clock(), cause, random()));
+    if check.manual {
+        ui.set_update_busy(false);
+    }
+    if cause == Cause::Paused {
+        set_status_state(ui, StatusState::Paused);
+        return;
+    }
+    let result = result.map_err(|e| e.reason).map(|ready| {
+        ready.map(|ready| {
+            let version = ready.version.clone();
+            STAGED.with(|s| *s.borrow_mut() = Some(ready));
+            ui.set_available(version.clone().into());
+            version
+        })
+    });
+    set_status_state(ui, outcome(check.manual, check.previous, result));
+}
+
+/// Runs a check's work so that it always ends with a result, also when it
+/// panics. Otherwise the button would stay on "Please wait...".
+fn guarded<T>(
+    work: impl FnOnce() -> std::result::Result<T, Failure>,
+) -> std::result::Result<T, Failure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(broke_off()))
+}
+
+fn broke_off() -> Failure {
+    Failure {
+        reason: crate::i18n::tr("The check stopped unexpectedly. Try again.").into(),
+        cause: Cause::Settled,
+    }
 }
 
 fn check(ui: &Desktop, cache: PathBuf, manual: bool) {
-    let previous = LAST_STATUS.with(|s| s.borrow().clone());
-    ui.set_update_busy(true);
-    if manual {
-        RECHECK.with(|r| r.borrow_mut().manual(Instant::now()));
-        ui.set_available("".into());
-        set_status_state(ui, StatusState::Checking);
+    if !begin(ui, manual) {
+        return;
     }
+    let Some(asked) = CHECK.with(|c| c.borrow().as_ref().map(|c| c.asked.clone())) else { return };
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        clean(&cache);
-        let result = (|| -> Result<Option<Ready>> {
+    let started = std::thread::Builder::new().name("update check".into()).spawn(move || {
+        let result = guarded(|| {
+            #[cfg(windows)]
+            clean(&cache);
             let Some(release) = check_from(CURRENT, &cache)? else {
+                forget_partial(&cache);
                 return Ok(None);
             };
-            let _ =
-                weak.upgrade_in_event_loop(|ui| set_status_state(&ui, StatusState::Downloading));
-            download(release, cache).map(Some)
-        })()
-        .map_err(|e| e.to_string());
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            ui.set_update_busy(false);
-            let result = result.map(|ready| {
-                ready.map(|ready| {
-                    let version = ready.version.clone();
-                    STAGED.with(|s| *s.borrow_mut() = Some(ready));
-                    ui.set_available(version.clone().into());
-                    version
-                })
-            });
-            set_status_state(&ui, outcome(manual, previous, result));
+            let _ = weak.upgrade_in_event_loop(|ui| downloading(&ui));
+            download(release, &cache, &asked).map(Some)
         });
+        let _ = weak.upgrade_in_event_loop(move |ui| end(&ui, result));
     });
+    if started.is_err() {
+        end(ui, Err(broke_off()));
+    }
 }
 
 /// Starts a background check unless one would be pointless or too soon.
@@ -664,21 +1105,22 @@ fn background_check(ui: &Desktop, cache: &std::path::Path) {
     let gate = Gate {
         installed: ui.get_updates_enabled(),
         staged: STAGED.with(|s| s.borrow().is_some()),
-        busy: ui.get_update_busy(),
+        busy: ui.get_update_busy() || CHECK.with(|c| c.borrow().is_some()),
         blocked: ui.get_update_blocked(),
     };
-    if RECHECK.with(|r| r.borrow_mut().background(Instant::now(), gate)).is_ok() {
+    if RECHECK.with(|r| r.borrow_mut().background(clock(), gate)).is_ok() {
         check(ui, cache.to_owned(), false);
     }
 }
 
+/// Keeps checking while Bareed runs. A check that is due but can't start yet
+/// gets its chance at the next look.
 fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
-    let mut sample = [0u8; 8];
-    let _ = getrandom::fill(&mut sample);
-    let delay = recheck_delay(u64::from_le_bytes(sample));
-    slint::Timer::single_shot(delay, move || {
+    slint::Timer::single_shot(RECHECK_TICK, move || {
         let Some(ui) = weak.upgrade() else { return };
-        background_check(&ui, &cache);
+        if RECHECK.with(|r| r.borrow_mut().due(clock())) {
+            background_check(&ui, &cache);
+        }
         schedule_recheck(weak, cache);
     });
 }
@@ -735,6 +1177,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
             }
         });
     }
+    RECHECK.with(|r| r.borrow_mut().plan(clock(), Cause::Settled, random()));
     schedule_recheck(ui.as_weak(), cache);
 }
 
@@ -783,7 +1226,7 @@ mod tests {
 
     #[test]
     fn background_checks_keep_thirty_minutes_apart() {
-        let start = Instant::now();
+        let start = clock();
         let mut recheck = Recheck::default();
         assert_eq!(recheck.background(start, ready()), Ok(()));
         let soon = start + RECHECK_FLOOR - Duration::from_secs(1);
@@ -799,7 +1242,7 @@ mod tests {
 
     #[test]
     fn background_checks_skip_when_pointless() {
-        let now = Instant::now();
+        let now = clock();
         let cases = [
             (Gate { installed: false, ..ready() }, Skip::NotInstalled),
             (Gate { staged: true, ..ready() }, Skip::Staged),
@@ -812,6 +1255,420 @@ mod tests {
             // A skipped check does not start the 30-minute floor.
             assert_eq!(recheck.background(now, ready()), Ok(()));
         }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn network_failures_retry_soon_then_back_off() {
+        let mut recheck = Recheck::default();
+        let mut now = clock();
+        assert_eq!(recheck.background(now, ready()), Ok(()));
+        for minutes in [1, 2, 4, 8, 16, 30, 30] {
+            recheck.plan(now, Cause::Offline, 0);
+            let wait = MINUTE * minutes;
+            // Looks at the clock as often as the timer does.
+            for passed in 0..minutes {
+                assert!(!recheck.due(now + MINUTE * passed), "{minutes}: {passed}");
+            }
+            now += wait;
+            assert!(recheck.due(now), "{minutes}");
+            assert_eq!(recheck.background(now, ready()), Ok(()));
+        }
+        assert_eq!(retry_delay(u32::MAX), RETRY_LONGEST);
+        // An answer ends the retries, and the usual wait and floor are back.
+        recheck.plan(now, Cause::Settled, 0);
+        assert!(!recheck.due(now + MINUTE));
+        assert_eq!(recheck.background(now + MINUTE, ready()), Err(Skip::TooSoon));
+        assert_eq!(recheck.next, Some(now + recheck_delay(0)));
+        // So does reaching the data limit. A broken download waits longer than
+        // a missing server, and each one the same.
+        recheck.plan(now, Cause::Paused, 0);
+        assert_eq!(recheck.next, Some(now + recheck_delay(0)));
+        for _ in 0..3 {
+            recheck.plan(now, Cause::Stalled, 0);
+            assert_eq!(recheck.next, Some(now + RETRY_LONGEST));
+            assert_eq!(recheck.background(now + MINUTE, ready()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn retry_times_are_spread_a_little() {
+        for wait in [RETRY_FIRST, RETRY_LONGEST] {
+            let times: std::collections::HashSet<_> =
+                (0..50u64).map(|n| spread(wait, n.wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+            assert!(times.len() > 40, "{}", times.len());
+            assert!(times.iter().all(|t| (wait..=wait + wait / 4).contains(t)));
+        }
+    }
+
+    #[test]
+    fn waking_from_sleep_checks_at_once_when_due() {
+        let start = clock();
+        // Asleep past the 4 hours: the first look after waking checks.
+        let mut recheck = Recheck::default();
+        recheck.plan(start, Cause::Settled, 0);
+        assert!(!recheck.due(start + MINUTE));
+        assert!(recheck.due(start + MINUTE * 8 * 60));
+        // A short sleep is not a reason to check by itself.
+        recheck.plan(start, Cause::Settled, 0);
+        recheck.due(start);
+        assert!(!recheck.due(start + MINUTE * 30));
+        // But it ends a long wait to retry, and the backoff starts over.
+        for _ in 0..6 {
+            recheck.plan(start, Cause::Offline, 0);
+        }
+        recheck.due(start);
+        assert!(!recheck.due(start + MINUTE));
+        let woke = start + MINUTE * 10;
+        assert!(recheck.due(woke));
+        assert_eq!(recheck.background(woke, ready()), Ok(()));
+        recheck.plan(woke, Cause::Offline, 0);
+        assert_eq!(recheck.next, Some(woke + MINUTE));
+        // A broken download also continues on waking.
+        recheck.plan(woke, Cause::Stalled, 0);
+        recheck.due(woke);
+        assert!(!recheck.due(woke + MINUTE) && recheck.due(woke + MINUTE * 10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_runs_and_counts_sleep() {
+        let before = clock();
+        std::thread::sleep(Duration::from_millis(20));
+        let passed = clock() - before;
+        assert!(passed >= Duration::from_millis(20) && passed < Duration::from_secs(30), "{passed:?}");
+        // Since boot, sleep included, is never less than time awake.
+        #[cfg(target_os = "linux")]
+        const AWAKE: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        #[cfg(target_os = "macos")]
+        const AWAKE: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(unsafe { libc::clock_gettime(AWAKE, &mut time) }, 0);
+        assert!(clock().as_secs() + 1 >= time.tv_sec as u64);
+    }
+
+    #[test]
+    fn only_network_failures_count_as_offline() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let answer = |response: &'static str| {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.write_all(response.as_bytes()).unwrap();
+            })
+        };
+        let fetch = || -> Result<Vec<u8>> {
+            let mut data = vec![];
+            get(&url, 10)?.read_to_end(&mut data)?;
+            Ok(data)
+        };
+        let server = answer("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(Failure::from(fetch().unwrap_err()).cause, Cause::Settled);
+        server.join().unwrap();
+        // Cut off in the middle of the answer.
+        let server = answer("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc");
+        let cut = Failure::from(fetch().unwrap_err());
+        assert!(cut.cause == Cause::Offline && !cut.reason.is_empty());
+        server.join().unwrap();
+        drop(listener);
+        assert_eq!(Failure::from(fetch().unwrap_err()).cause, Cause::Offline);
+        // A full disk or a bad signature is not the network.
+        let disk = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert_eq!(Failure::from(disk).cause, Cause::Settled);
+        let rejected = Box::<dyn std::error::Error>::from("Release signature rejected");
+        assert_eq!(Failure::from(rejected).cause, Cause::Settled);
+    }
+
+    #[test]
+    fn pressing_check_joins_a_background_check() {
+        let _serial = RESTART_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        bind(&ui, true, temp.path().to_owned(), false);
+        let status = |state: StatusState| assert_eq!(ui.get_update_status().as_str(), format_status(&state));
+        let fail = || Err(Failure { reason: "offline".into(), cause: Cause::Offline });
+        set_status_state(&ui, StatusState::Latest);
+
+        // In the background nothing is disabled, and a failure stays quiet.
+        assert!(begin(&ui, false));
+        assert!(!ui.get_update_busy());
+        status(StatusState::Latest);
+        assert!(!begin(&ui, false), "a second check started");
+        downloading(&ui);
+        assert!(!ui.get_update_busy());
+        end(&ui, fail());
+        status(StatusState::Latest);
+        RECHECK.with(|r| assert_eq!(r.borrow().failures, 1));
+
+        // Pressed while one runs: it shows that check's progress and result.
+        assert!(begin(&ui, false));
+        downloading(&ui);
+        ui.invoke_update(false);
+        assert!(ui.get_update_busy());
+        status(StatusState::Downloading);
+        assert!(CHECK.with(|c| c.borrow().as_ref().is_some_and(|c| c.manual && c.asked.load(Ordering::Acquire))));
+        end(&ui, fail());
+        assert!(!ui.get_update_busy());
+        status(StatusState::Failed("offline".into()));
+
+        assert!(begin(&ui, false));
+        ui.invoke_update(false);
+        status(StatusState::Checking);
+        end(&ui, Ok(None));
+        assert!(!ui.get_update_busy() && CHECK.with(|c| c.borrow().is_none()));
+        status(StatusState::Latest);
+        RECHECK.with(|r| assert_eq!(r.borrow().failures, 0));
+
+        // Out of background data: it says what to do, and waits as usual.
+        assert!(begin(&ui, false));
+        end(&ui, Err(Failure { reason: String::new(), cause: Cause::Paused }));
+        status(StatusState::Paused);
+
+        // A crash in the check ends it like any failure.
+        assert!(begin(&ui, true));
+        end(&ui, guarded(|| panic!("a crash this test makes on purpose")));
+        assert!(!ui.get_update_busy() && CHECK.with(|c| c.borrow().is_none()));
+        status(StatusState::Failed(broke_off().reason));
+    }
+
+    /// A server for one download: answers each connection with the next step,
+    /// behind a redirect as on GitHub, and returns the requests it got.
+    struct Server {
+        url: String,
+        thread: std::thread::JoinHandle<Vec<String>>,
+    }
+    type Step = Box<dyn FnOnce(&str, &mut std::net::TcpStream) + Send>;
+    impl Server {
+        fn start(steps: Vec<Step>) -> Server {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let url = format!("{base}/setup");
+            let thread = std::thread::spawn(move || {
+                let accept = || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        socket.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                    }
+                    (socket, String::from_utf8(head).unwrap().to_lowercase())
+                };
+                steps
+                    .into_iter()
+                    .map(|step| {
+                        let (mut socket, _) = accept();
+                        write!(socket, "HTTP/1.1 302 Found\r\nLocation: {base}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        drop(socket);
+                        let (mut socket, head) = accept();
+                        assert!(head.starts_with("get /file "));
+                        step(&head, &mut socket);
+                        head
+                    })
+                    .collect()
+            });
+            Server { url, thread }
+        }
+    }
+
+    /// Sends `body[from..to]` as the answer for the whole file, or for the
+    /// part from `from` on when `status` is 206, then closes.
+    fn serve(status: u16, tag: &'static str, body: &Arc<Vec<u8>>, from: usize, to: usize) -> Step {
+        let body = body.clone();
+        Box::new(move |_, socket| {
+            head(status, tag, body.len(), from, socket);
+            let _ = socket.write_all(&body[from..to]);
+        })
+    }
+    fn head(status: u16, tag: &str, size: usize, from: usize, socket: &mut std::net::TcpStream) {
+        let range = if status == 206 { format!("Content-Range: bytes {from}-{}/{size}\r\n", size - 1) } else { String::new() };
+        let tag = if tag.is_empty() { String::new() } else { format!("ETag: {tag}\r\n") };
+        write!(socket, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{range}{tag}Connection: close\r\n\r\n", size - from).unwrap();
+    }
+
+    const IDLE: Duration = Duration::from_millis(700);
+    const HALF: usize = 100_000;
+    struct Fetch {
+        cache: tempfile::TempDir,
+        body: Arc<Vec<u8>>,
+        asset: Asset,
+    }
+    impl Fetch {
+        fn new() -> Fetch {
+            let body: Vec<u8> = (0..HALF as u32 * 2).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            let asset = Asset { size: body.len() as u64, sha256: format!("{:x}", Sha256::digest(&body)) };
+            Fetch { cache: tempfile::tempdir().unwrap(), body: Arc::new(body), asset }
+        }
+        fn folder(&self) -> PathBuf {
+            self.cache.path().join("updates")
+        }
+        fn get(&self, server: &Server, asked: bool) -> std::result::Result<tempfile::TempPath, Failure> {
+            transfer(&server.url, "1.0.0", &self.asset, &self.folder(), &AtomicBool::new(asked), IDLE)
+        }
+        /// One background try against a server that takes `steps`.
+        fn run(&self, steps: Vec<Step>) -> (std::result::Result<tempfile::TempPath, Failure>, Vec<String>) {
+            let server = Server::start(steps);
+            let result = self.get(&server, false);
+            (result, server.thread.join().unwrap())
+        }
+        /// Leaves the first half behind, as a dropped connection does.
+        fn drop_halfway(&self) {
+            let (result, requests) = self.run(vec![serve(200, "\"one\"", &self.body, 0, HALF)]);
+            assert_eq!(result.unwrap_err().cause, Cause::Stalled);
+            assert!(!requests[0].contains("range:"));
+            assert_eq!(fs::metadata(partial_file(&self.folder())).unwrap().len(), HALF as u64);
+        }
+        fn verified(&self, result: std::result::Result<tempfile::TempPath, Failure>) {
+            assert!(fs::read(result.unwrap()).unwrap() == *self.body);
+        }
+        fn used(&self) -> u64 {
+            Partial::load(&self.folder(), "1.0.0", &self.asset).unwrap().used
+        }
+    }
+
+    #[test]
+    fn a_slow_download_finishes_but_a_silent_one_stops() {
+        let fetch = Fetch::new();
+        let body = fetch.body.clone();
+        let started = std::time::Instant::now();
+        let (result, _) = fetch.run(vec![Box::new(move |_, socket| {
+            head(200, "\"one\"", body.len(), 0, socket);
+            for part in body.chunks(body.len() / 10) {
+                std::thread::sleep(IDLE / 3);
+                socket.write_all(part).unwrap();
+            }
+        })]);
+        assert!(started.elapsed() > IDLE * 2, "not slow enough to prove anything");
+        fetch.verified(result);
+
+        let fetch = Fetch::new();
+        let body = fetch.body.clone();
+        let started = std::time::Instant::now();
+        let (result, _) = fetch.run(vec![Box::new(move |_, socket| {
+            head(200, "\"one\"", body.len(), 0, socket);
+            socket.write_all(&body[..HALF]).unwrap();
+            // Until the client gives up and closes.
+            let _ = socket.read(&mut [0]);
+        })]);
+        assert_eq!(result.unwrap_err().cause, Cause::Stalled);
+        assert!(started.elapsed() >= IDLE && started.elapsed() < Duration::from_secs(20));
+        assert_eq!(fs::metadata(partial_file(&fetch.folder())).unwrap().len(), HALF as u64);
+    }
+
+    #[test]
+    fn a_dropped_download_continues_where_it_stopped() {
+        let fetch = Fetch::new();
+        fetch.drop_halfway();
+        let (result, requests) = fetch.run(vec![serve(206, "\"one\"", &fetch.body, HALF, HALF * 2)]);
+        fetch.verified(result);
+        assert!(requests[0].contains(&format!("range: bytes={HALF}-\r\n")) && requests[0].contains("if-range: \"one\"\r\n"));
+        assert_eq!(fetch.used(), fetch.asset.size, "bytes were fetched twice");
+        // Opened again before installing: no new download at all.
+        let (result, _) = fetch.run(vec![]);
+        fetch.verified(result);
+        // Another release starts from nothing.
+        assert_eq!(Partial::load(&fetch.folder(), "1.0.1", &fetch.asset).unwrap().used, 0);
+        assert!(!partial_file(&fetch.folder()).exists());
+    }
+
+    #[test]
+    fn a_changed_file_is_never_joined_to_the_old_part() {
+        // The server notices and sends the new file whole.
+        let fetch = Fetch::new();
+        let mut old = fetch.body.to_vec();
+        old[5] ^= 1;
+        let old = Arc::new(old);
+        let leave_old = |fetch: &Fetch| {
+            let (result, _) = fetch.run(vec![serve(200, "\"old\"", &old, 0, HALF)]);
+            assert_eq!(result.unwrap_err().cause, Cause::Stalled);
+        };
+        leave_old(&fetch);
+        let (result, _) = fetch.run(vec![serve(200, "\"new\"", &fetch.body, 0, HALF * 2)]);
+        fetch.verified(result);
+
+        // It continues, but marks another file, another size or another place.
+        let other = Arc::new(vec![0; HALF * 3]);
+        for wrong in [
+            serve(206, "\"new\"", &fetch.body, HALF, HALF * 2),
+            serve(206, "\"old\"", &other, HALF, HALF * 3),
+            serve(206, "\"old\"", &fetch.body, HALF + 1, HALF * 2),
+            // It says nothing and only the checksum can tell.
+            serve(206, "\"old\"", &fetch.body, HALF, HALF * 2),
+            // The part asked for is not there.
+            Box::new(|_, socket| head(416, "", 0, 0, socket)),
+        ] {
+            let fetch = Fetch::new();
+            leave_old(&fetch);
+            let (result, requests) = fetch.run(vec![wrong, serve(200, "\"new\"", &fetch.body, 0, HALF * 2)]);
+            fetch.verified(result);
+            assert!(requests[0].contains("range:") && !requests[1].contains("range:"));
+        }
+
+        // A whole file that fails the check is refused, and not kept.
+        let fetch = Fetch::new();
+        let (result, _) = fetch.run(vec![serve(200, "\"old\"", &old, 0, HALF * 2)]);
+        let error = result.unwrap_err();
+        assert_eq!((error.cause, error.reason.as_str()), (Cause::Settled, "Installer verification failed"));
+        assert_eq!(fs::metadata(partial_file(&fetch.folder())).unwrap().len(), 0);
+        let setups = fs::read_dir(fetch.folder()).unwrap().flatten()
+            .filter(|f| f.file_name() != "BareedSetup-partial" && f.file_name() != "BareedSetup-partial.json");
+        assert_eq!(setups.count(), 0);
+    }
+
+    #[test]
+    fn a_server_without_ranges_starts_over() {
+        // It ignores the request to continue and sends everything.
+        let fetch = Fetch::new();
+        fetch.drop_halfway();
+        let (result, _) = fetch.run(vec![serve(200, "\"one\"", &fetch.body, 0, HALF * 2)]);
+        fetch.verified(result);
+        // Without a mark there is no way to tell it is the same file.
+        for tag in ["", "W/\"weak\""] {
+            let fetch = Fetch::new();
+            assert!(fetch.run(vec![serve(200, tag, &fetch.body, 0, HALF)]).0.is_err());
+            let (result, requests) = fetch.run(vec![serve(200, tag, &fetch.body, 0, HALF * 2)]);
+            fetch.verified(result);
+            assert!(!requests[0].contains("range:"));
+        }
+    }
+
+    #[test]
+    fn background_downloads_stop_at_their_share_until_asked() {
+        let fetch = Fetch::new();
+        // Every try loses the connection just before the end and starts over.
+        let mut tries = 0;
+        let stopped = loop {
+            let error = fetch.run(vec![serve(200, "", &fetch.body, 0, HALF * 2 - 1)]).0.unwrap_err();
+            tries += 1;
+            if error.cause != Cause::Stalled {
+                break error;
+            }
+            assert!(tries < 10);
+        };
+        assert_eq!((stopped.cause, tries), (Cause::Paused, 4));
+        let used = fetch.used();
+        assert!(used <= fetch.asset.size * BACKGROUND_SHARE + 65536, "{used}");
+        // Asked for, it goes on and doesn't count.
+        let server = Server::start(vec![serve(200, "", &fetch.body, 0, HALF * 2)]);
+        fetch.verified(fetch.get(&server, true));
+        server.thread.join().unwrap();
+        assert_eq!(fetch.used(), used);
+    }
+
+    #[test]
+    fn a_download_that_cannot_connect_is_offline() {
+        let fetch = Fetch::new();
+        fetch.drop_halfway();
+        let gone = Server::start(vec![]);
+        let error = fetch.get(&gone, false).unwrap_err();
+        assert_eq!(error.cause, Cause::Offline);
+        assert_eq!(fs::metadata(partial_file(&fetch.folder())).unwrap().len(), HALF as u64);
     }
 
     #[test]
@@ -946,7 +1803,7 @@ mod tests {
             }
         });
         TEST_SOURCE.with(|v| *v.borrow_mut() = Some((base, key.verifying_key())));
-        let ready = download(check_from("0.6.30", &temp.path().join("updates")).unwrap().unwrap(), temp.path().join("updates")).unwrap();
+        let ready = download(check_from("0.6.30", &temp.path().join("updates")).unwrap().unwrap(), &temp.path().join("updates"), &AtomicBool::new(false)).unwrap();
         TEST_SOURCE.with(|v| *v.borrow_mut() = None);
         server.join().unwrap();
         assert_eq!(ready.version, target_version);

@@ -6725,6 +6725,42 @@ msgstr[3] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} ر�
 msgstr[4] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
 msgstr[5] "سيرسل تشغيل هذه القاعدة على {0} عدد {1} رسالة (إعادة توجيه أو تحويل أو رد)."
 
+msgid "Event"
+msgstr "حدث"
+
+msgid "Contact"
+msgstr "جهة اتصال"
+
+msgid "Task"
+msgstr "مهمة"
+
+msgid "Manage rules"
+msgstr "إدارة القواعد"
+
+msgid "Create rule"
+msgstr "إنشاء قاعدة"
+
+msgid "Report junk or phishing"
+msgstr "إبلاغ عن بريد عشوائي أو تصيّد"
+
+msgid "Undo the last action"
+msgstr "التراجع عن آخر إجراء"
+
+msgid "Archive the message"
+msgstr "أرشفة الرسالة"
+
+msgid "Unpin from ribbon"
+msgstr "إلغاء التثبيت من الشريط"
+
+msgid "Customize ribbon"
+msgstr "تخصيص الشريط"
+
+msgid "Reset ribbon"
+msgstr "إعادة ضبط الشريط"
+
+msgid "Ribbon options"
+msgstr "خيارات الشريط"
+
 # --- Windows uninstaller (BareedUninstall.exe) ---
 
 msgid "Uninstall Bareed"
@@ -6792,3 +6828,9 @@ msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({
 
 msgid "Missing {0} directory"
 msgstr "المجلد {0} غير موجود"
+
+msgid "An update is ready to download. Choose Check for updates to get it."
+msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه."
+
+msgid "The check stopped unexpectedly. Try again."
+msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
