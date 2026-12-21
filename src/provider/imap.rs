@@ -1552,11 +1552,6 @@ pub fn sync_with_options(
             let whole = body_batches(&uids, &fetched).map(|batch| (batch, "BODY.PEEK[]"));
             for (batch, body) in whole.chain(large.chunks(1).map(|batch| (batch, LARGE_BODY))) {
                 let labels = if has_gm_labels { " X-GM-LABELS" } else { "" };
-                // Bareed is told which message is under way. If this process
-                // ends or hangs on it, the next one skips it.
-                if let [uid] = batch {
-                    io.emit(&json!({"reading":remote_key(&fid, validity, *uid as u64)}))?;
-                }
                 let bodies = c.fetch(batch, &format!("({body} FLAGS INTERNALDATE{labels})"))?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
@@ -1566,6 +1561,10 @@ pub fn sync_with_options(
                         None if msg_size.is_some() => &[],
                         None => return Err("Missing IMAP body".into()),
                     };
+                    // Bareed is told which message is being parsed/emitted only
+                    // after the network fetch finishes, so a slow download or
+                    // network stall is retried normally rather than permanently
+                    // stubbed as unreadable.
                     io.emit(&json!({"reading":remote_key(&fid, validity, uid as u64)}))?;
                     let mut msg = match (attempt(uid), msg_size) {
                         (Some(attempt), _) => mime::read_skipped(raw, attempt, received(&row)),

@@ -192,6 +192,47 @@ fn a_message_that_stops_the_mail_process_does_not_stop_the_folder() {
     }
 }
 
+/// A timeout or network stall during `c.fetch` (before MIME parsing begins)
+/// fails the sync without permanently persisting an empty `read_skipped` stub,
+/// so the next sync fetches the real message intact.
+#[test]
+fn a_slow_imap_fetch_is_retried_rather_than_permanently_stubbed() {
+    let cert = cert();
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let state = Arc::new(Mutex::new(ImapState {
+        on_body_fetch: Some(Box::new(move || {
+            let _ = unblock_rx.recv_timeout(std::time::Duration::from_secs(10));
+        })),
+        ..Default::default()
+    }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["testEnv"] = json!({"ipcTimeoutMs": 1000});
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(config).unwrap();
+    let remote = imap::remote_key("INBOX", 42, 7);
+
+    // First sync stalls inside `c.fetch` past `ipcTimeoutMs`: must fail rather
+    // than retrying with `skip` and writing an empty stub.
+    let err = crate::jobs::execute(&db, &account, json!({"op":"sync"}));
+    let _ = unblock_tx.send(());
+    assert!(err.is_err(), "fetch timeout should fail the sync instead of stubbing the message");
+    assert!(
+        db.remote_id(&account, &remote).unwrap().is_none(),
+        "stalled fetch must not persist a read_skipped stub"
+    );
+
+    // Next sync (without the stall) fetches the real message intact.
+    crate::jobs::execute(&db, &account, json!({"op":"sync"})).unwrap();
+    let id = db.remote_id(&account, &remote).unwrap().unwrap();
+    let msg = db.record(&account, "Mail", &id).unwrap();
+    assert_eq!(msg["subject"], "Invoice-07.pdf");
+    assert!(msg["attachmentsSkipped"].is_null(), "expected intact message, got {msg}");
+    assert!(!val(&msg, "/body/content").trim().is_empty());
+}
+
 /// Microsoft's mail is read the same way: the message under way is named,
 /// and one named to skip is kept without its body, then without its headers.
 #[test]

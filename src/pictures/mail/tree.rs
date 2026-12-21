@@ -5,7 +5,7 @@
 //! the picture worker can resolve them without knowing the tree.
 use super::super::{tokens, StartTag, Token};
 use super::css::{self, color, unit, Unit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HtmlDir {
@@ -1447,6 +1447,7 @@ struct Open {
     anchor: usize,
     marker: String,
     skipped: bool,
+    wrap_link: bool,
     id: usize,
 }
 
@@ -1953,7 +1954,26 @@ impl Flow {
                             });
                         }
                     }
+                    let mut wrap_link = false;
                     if !style.hidden {
+                        let has_href = tag.attrs.iter().any(|a| &*a.name.local == "href");
+                        if !has_href {
+                            if let Some(pos) = self.stack.iter().rposition(|open| open.anchor > 0) {
+                                let anchor_open = &self.stack[pos];
+                                if anchor_open.skipped
+                                    && !anchor_open.link.is_empty()
+                                    && !self.stack[pos + 1..].iter().any(|open| open.wrap_link)
+                                {
+                                    let href = anchor_open
+                                        .link
+                                        .replace('&', "&amp;")
+                                        .replace('"', "&quot;")
+                                        .replace('>', "&gt;");
+                                    self.keep(|| format!("<a href=\"{href}\">"));
+                                    wrap_link = true;
+                                }
+                            }
+                        }
                         self.keep(|| {
                             let mut open = format!("<{name}");
                             for attr in tag.attrs.iter().filter(|a| matches!(&*a.name.local, "href" | "start")) {
@@ -2052,6 +2072,7 @@ impl Flow {
                         link,
                         marker,
                         skipped: style.hidden,
+                        wrap_link,
                         id: self.boxes,
                     });
                     // The run that starts in a table of a quirks document
@@ -2194,10 +2215,14 @@ impl Flow {
             anchor,
             marker,
             skipped,
+            wrap_link,
             id,
         } = self.stack.pop()?;
         if !skipped {
             self.keep(|| format!("</{name}>"));
+        }
+        if wrap_link {
+            self.keep(|| "</a>".into());
         }
         // The markup a table of a quirks document cut off is open again
         // after it. Nothing is in the run yet but markup.
@@ -2341,9 +2366,42 @@ pub(crate) fn parse_at(html: &str, pane: f32) -> Option<(Tree, Vec<Leaf>)> {
 }
 
 /// The markup of what the page shows, without its styles and what they hide.
-/// None when the caller shows rich text instead, which hides nothing.
+/// Mirrors `Document::read` by also evaluating up to `NARROW_KEPT` breakpoints
+/// from `@media (max-width: ...)` rules so narrow-only text and links stay in
+/// `shown_text()`. None when the caller shows rich text instead, which hides nothing.
 pub(crate) fn shown(html: &str) -> Option<String> {
-    read(html, f32::INFINITY, Some(String::new()))?.2
+    let (tree, _, wide) = read(html, f32::INFINITY, Some(String::new()))?;
+    let mut out = wide?;
+    if tree.breaks.is_empty() {
+        return Some(out);
+    }
+    let mut seen: HashSet<String> = crate::rich::plain(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut previous = out.clone();
+    for width in tree.breaks.iter().copied().take(super::NARROW_KEPT) {
+        let Some((_, _, Some(narrow))) = read(html, width, Some(String::new())) else {
+            continue;
+        };
+        if narrow == previous || narrow.is_empty() {
+            continue;
+        }
+        previous = narrow.clone();
+        for line in crate::rich::plain(&narrow).lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if out.len() >= crate::rich::MAX_LEN {
+                break;
+            }
+            if seen.insert(line.to_owned()) {
+                out.push_str("<p>");
+                out.push_str(&line.replace('&', "&amp;").replace('<', "&lt;"));
+                out.push_str("</p>");
+            }
+        }
+    }
+    Some(out)
 }
 
 fn read(html: &str, pane: f32, shown: Option<String>) -> Option<(Tree, Vec<Leaf>, Option<String>)> {

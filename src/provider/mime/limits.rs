@@ -3,6 +3,7 @@
 //! sender spends on it, and it has no limit of its own.
 use mail_parser::parsers::MessageStream;
 use mail_parser::{Address, Header, HeaderName, HeaderValue, MessageParser};
+use std::sync::OnceLock;
 
 /// The most parts, forwarded messages included.
 pub(super) const MAX_PARTS: usize = 20_000;
@@ -161,10 +162,18 @@ fn read_headers(raw: &[u8], start: usize, budget: &mut Budget) -> Result<Option<
     let window = &raw[..raw.len().min(start + limit)];
     let at = |header: &Header| start + header.offset_field as usize;
     // First only where each header is, which is cheap whatever is in them.
+    // Populate `header_map` with one entry: `mail-parser` ignores
+    // `default_header_*` when `header_map` is empty and falls back to full
+    // structured parsing (including `parse_content_type()`).
     let mut stream = MessageStream::new(&window[start..]);
     let mut places = vec![];
-    let plain = MessageParser::new().default_header_raw();
-    let complete = stream.parse_headers(&plain, &mut places);
+    static PLAIN: OnceLock<MessageParser> = OnceLock::new();
+    let plain = PLAIN.get_or_init(|| {
+        MessageParser::new()
+            .ignore_header(HeaderName::MimeVersion)
+            .default_header_ignore()
+    });
+    let complete = stream.parse_headers(plain, &mut places);
     if !complete && window.len() < raw.len() {
         return Err(places.last().map_or(start, at));
     }
@@ -288,6 +297,23 @@ mod tests {
         let raw = format!("{HEAD}To: {people}z@b.test\r\nX-Long: {}\r\n\r\nhi", "x".repeat(200_000));
         assert_eq!(within(raw.as_bytes()).len(), raw.len());
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn long_content_type_continuations_are_cut_without_quadratic_blowup() {
+        // A ~1 MiB Content-Type header (under MAX_HEADER_BYTES so the whole
+        // header fits in the pass-1 window) with a large x*0 value and 50,000
+        // tiny continuations. Pass 1 must skip structured parsing so
+        // `MAX_PART_HEADER` cuts it in milliseconds instead of blowing up.
+        let mut raw = format!("{HEAD}Content-Type: text/plain; x*0={}", "a".repeat(400_000));
+        for n in 1..=50_000 {
+            raw.push_str(&format!("; x*{n}=a"));
+        }
+        raw.push_str("\r\n\r\nhi");
+        assert!(raw.len() < MAX_HEADER_BYTES, "whole header must fit in pass-1 window: {}", raw.len());
+        let start = Instant::now();
+        assert_eq!(within(raw.as_bytes()), HEAD.as_bytes());
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
     }
 
     #[test]
