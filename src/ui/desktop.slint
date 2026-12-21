@@ -1764,6 +1764,13 @@ export component Desktop inherits Window {
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
     }
+    // Runs a command from Customize ribbon as More runs it: one with a menu
+    // opens that menu.
+    public function ribbon-run(item: string) {
+        Tips.dismiss();
+        root.menu-name = "More";
+        root.activate-menu-item(item);
+    }
     public function activate-menu-item(item: string) {
         if (menu-name == "Customize ribbon") {
             // The list stays open, so several buttons can be changed.
@@ -4913,6 +4920,12 @@ export component Desktop inherits Window {
             }
         }
     } }
+    // A click anywhere puts the key letters away, as in Outlook. The click
+    // only does that: it never lands on something the user was not looking
+    // at while the letters covered the ribbon.
+    if root.key-tips: TouchArea {
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.key-tips = false; } }
+    }
     if root.ribbon-menu-visible: menu := RibbonMenu {
         anchor: root.anchor; menu-width: root.menu-width;
         title: root.caption(root.menu-name == "Junk" || root.menu-name == "Not junk" ? root.flyout[0] : root.menu-name);
@@ -4938,6 +4951,13 @@ export component Desktop inherits Window {
             divider: root.menu-divider(item, j);
             opacity: self.applies ? 1 : 0.5; accessible-enabled: self.applies;
             trigger => { if (self.applies) { root.activate-menu-item(item); } }
+            // The command itself can run from the list, pinned or not.
+            if self.pins: Action {
+                x: root.rtl ? 2px : parent.width - self.width - 2px; y: 2px; width: 28px; height: 28px;
+                icon: Icons.run; hint: @tr("Run {}", root.caption(item));
+                enabled: root.command-enabled(item);
+                trigger => { root.ribbon-run(item); }
+            }
         }
         if root.picture-menu-command != "": MenuRow {
             item-index: root.flyout.length; item-count: menu.count;

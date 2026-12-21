@@ -6468,3 +6468,6 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "Run {}"
+msgstr "تشغيل {}"

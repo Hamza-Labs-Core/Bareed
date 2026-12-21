@@ -28317,6 +28317,86 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         press(Key::F10.into());
         press("z".into());
         assert_eq!((ran.borrow().len(), ui.get_flyout().row_count()), (2, 0));
+        // A click anywhere puts the letters away, and does nothing else.
+        for position in [slint::LogicalPosition::new(900., 500.), ribbon_button(ui, "Archive (Backspace)")] {
+            press(Key::F10.into());
+            assert!(ui.get_key_tips());
+            click(&v, position);
+            update_timers_and_animations();
+            assert!(!ui.get_key_tips());
+            assert_eq!(ran.borrow().len(), 2);
+        }
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn customize_ribbon_runs_a_command_pinned_or_not() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = ran.clone();
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(2240, 680));
+        update_timers_and_animations();
+        let run = |label: &str| {
+            ui.invoke_open_menu("Customize ribbon".into(), 0.);
+            update_timers_and_animations();
+            let button = ElementHandle::find_by_accessible_label(ui, label).next().unwrap_or_else(|| panic!("{label}"));
+            button.invoke_accessible_default_action();
+            update_timers_and_animations();
+        };
+        // Pinned: runs, the list closes, and the ribbon is unchanged.
+        run("Run Archive");
+        assert_eq!(*ran.borrow(), ["Archive"]);
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        assert_eq!(ribbon_hidden(ui), "");
+        // Unpinned: runs too, and stays unpinned.
+        set_ribbon_hidden(ui, "Print");
+        run("Run Print");
+        assert_eq!(*ran.borrow(), ["Archive", "Print"]);
+        assert_eq!(ribbon_hidden(ui), "Print");
+        // One with a menu opens it, as from More.
+        run("Run Move to");
+        assert_eq!(ui.get_menu_name(), "Move");
+        assert!(ui.get_flyout().row_count() > 0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn backspace_in_an_empty_search_box_never_archives() {
+        use slint::{ComponentHandle, platform::{Key, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let log = ran.clone();
+        let weak = ui.as_weak();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let log2 = log.clone();
+            crate::handle_shortcut(&ui, &text, ctrl, shift, alt, typing,
+                |cmd| log.borrow_mut().push(cmd.to_owned()), |cmd| log2.borrow_mut().push(cmd.to_owned()))
+        });
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(2240, 680));
+        update_timers_and_animations();
+        // F3 puts the keys in the search box; Backspace there edits the
+        // empty text, however many times it is pressed.
+        press_keys(&v, &[Key::F3.into()]);
+        for _ in 0..3 {
+            press_keys(&v, &[Key::Backspace.into()]);
+        }
+        update_timers_and_animations();
+        assert!(!ran.borrow().iter().any(|c| c == "Archive"), "{:?}", ran.borrow());
+        assert_eq!(ui.get_search(), "");
+        assert_eq!(v.rows().len(), 1);
+        // Out of the box, Backspace archives, as in Outlook.
+        press_keys(&v, &[Key::Escape.into()]);
+        press_keys(&v, &[Key::Backspace.into()]);
+        assert_eq!(ran.borrow().last().map(String::as_str), Some("Archive"));
         ui.hide().unwrap();
     }
 
