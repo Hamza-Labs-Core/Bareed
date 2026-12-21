@@ -5362,6 +5362,7 @@ pub(crate) fn run_with_clock(
                     "attempt",
                     "outboxReason",
                     "uncertainAt",
+                    "matchUntil",
                     "serverSent",
                     "sendStartedAt",
                     "sentAs",

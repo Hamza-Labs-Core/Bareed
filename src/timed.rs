@@ -212,6 +212,7 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "outbox",
             "outboxReason",
             "uncertainAt",
+            "matchUntil",
             "sendStartedAt",
             "serverSent",
             "sentAs",

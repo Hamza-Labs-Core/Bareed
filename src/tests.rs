@@ -20215,20 +20215,29 @@ fn crash_recovery_bounds_outlook_matching_window_across_multiday_restart() {
     };
 
     // Simulate restarting Bareed 3 days after the crash.
+    let restart_before = chrono::Utc::now().timestamp();
     let s = Store::open(tmp.path()).unwrap();
     let recovered1 = s.record("box", "drafts", &started_id).unwrap();
     assert!(recovered1["delivery"].is_null());
     assert_eq!(recovered1["sendStartedAt"], json!(crash_started));
     assert_eq!(
-        recovered1["uncertainAt"],
+        recovered1["matchUntil"],
         json!(crash_started + 300),
-        "crash recovery must cap uncertainAt relative to sendStartedAt, not restart time: {recovered1}"
+        "crash recovery must cap matchUntil relative to sendStartedAt, not restart time: {recovered1}"
+    );
+    assert!(
+        recovered1["uncertainAt"].as_i64().is_some_and(|t| t >= restart_before),
+        "crash recovery must keep uncertainAt at restart time so Retry stays gated until Sent reconciliation: {recovered1}"
     );
     let recovered2 = s.record("box", "drafts", &missing_started_id).unwrap();
     assert!(recovered2["delivery"].is_null());
     assert!(
         recovered2["sendStartedAt"].is_null(),
         "crash recovery must not backfill missing sendStartedAt to restart time: {recovered2}"
+    );
+    assert!(
+        recovered2["uncertainAt"].as_i64().is_some_and(|t| t >= restart_before),
+        "crash recovery must keep uncertainAt at restart time: {recovered2}"
     );
 
     let ingest_sent = |id: &str, ts: i64| {
@@ -20375,6 +20384,33 @@ fn outlook_heuristic_rejects_zero_send_started_at() {
     assert_eq!(s.settle_uncertain("box").unwrap(), 0, "sendStartedAt == 0 must never heuristically match");
     assert!(s.record("box", "drafts", &id).is_ok());
     assert_eq!(s.outbox_count("box"), 1);
+
+    // P2 regression (r4): a draft with zero/missing `sendStartedAt` and an exact
+    // identity (`sentAs`) must still settle against an older Sent copy (e.g. 3
+    // days before `uncertainAt`) without `since` cutting off the Sent scan.
+    let d_exact = s
+        .store_item(
+            "box",
+            "drafts",
+            json!({"to":"friend@example.test","subject":"Older exact","body":"b","sendStartedAt":0,"sentAs":"G-older-exact"}),
+            true,
+        )
+        .unwrap();
+    let exact_id = val(&d_exact, "/id");
+    s.finish_send("box", &exact_id, "uncertain", json!({"now":lost,"outbox":true,"error":""})).unwrap();
+    let mut old_exact = mail("Older exact");
+    old_exact["folder"] = json!("S");
+    old_exact["remote"] = json!("G-older-exact");
+    old_exact["toRecipients"] = json!([{"emailAddress":{"address":"friend@example.test"}}]);
+    old_exact["receivedDateTime"] = json!(chrono::DateTime::from_timestamp(lost - 3 * 86_400, 0).unwrap().to_rfc3339());
+    s.ingest("box", "old-exact-sent", old_exact, &[]).unwrap();
+    assert_eq!(
+        s.settle_uncertain("box").unwrap(),
+        1,
+        "exact sentAs match 3 days before uncertainAt must still settle when sendStartedAt == 0"
+    );
+    assert!(s.record("box", "drafts", &exact_id).is_err());
+    assert!(s.record("box", "drafts", &id).is_ok(), "heuristic-only draft must remain unsettled");
 }
 
 /// P3 regression: lost create responses on scheduled Outlook sends, scheduled

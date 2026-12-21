@@ -465,17 +465,21 @@ fn exact_sent_copy_of(d: &Value, local: &str, msg: &Value) -> bool {
 }
 /// Outlook's direct sends get a Message-ID of Microsoft's own. When no draft
 /// matches a Sent copy by exact identity, fall back to matching copies dated
-/// within the attempt's delivery window `[sendStartedAt - 30s, uncertainAt + 5m]`
+/// within the attempt's delivery window `[sendStartedAt - 30s, matchUntil/uncertainAt + 5m]`
 /// with the same subject and recipients. Requires positive `sendStartedAt`,
-/// `uncertainAt`, and `received` timestamps so missing or zero values never open
-/// a historical matching window.
+/// upper-bound timestamp, and `received` timestamp so missing or zero values
+/// never open a historical matching window.
 fn outlook_heuristic_sent_copy_of(d: &Value, msg: &Value, received: i64) -> bool {
     const CLOCK_SKEW_SECS: i64 = 30;
     const DELIVERY_WINDOW_SECS: i64 = 300;
     let Some(started) = d["sendStartedAt"].as_i64().filter(|&t| t > 0) else {
         return false;
     };
-    let Some(ended) = d["uncertainAt"].as_i64().filter(|&t| t > 0) else {
+    let Some(ended) = d["matchUntil"]
+        .as_i64()
+        .filter(|&t| t > 0)
+        .or_else(|| d["uncertainAt"].as_i64().filter(|&t| t > 0))
+    else {
         return false;
     };
     let ended = ended.max(started);
@@ -14591,18 +14595,25 @@ impl Store {
         if waiting.is_empty() {
             return Ok(0);
         }
-        let earliest = waiting
+        // Only bound the Sent scan by timestamp when every waiting draft has a
+        // reliable positive `sendStartedAt`. If any draft lacks one (e.g. crash
+        // recovery without `sendStartedAt`), keep `since = 0` so older exact
+        // `sentAs`/`messageId`/`protonDraft` matches within the 500-message cap
+        // are never skipped.
+        let since = if waiting
             .iter()
-            .filter_map(|(_, d)| {
-                d["sendStartedAt"]
-                    .as_i64()
-                    .filter(|&t| t > 0)
-                    .or_else(|| d["uncertainAt"].as_i64().filter(|&t| t > 0))
-            })
-            .min()
-            .unwrap_or(0);
-        // A message can't be dated much before Bareed started sending it.
-        let since = earliest.saturating_sub(2 * 3600).saturating_mul(1_000_000);
+            .all(|(_, d)| d["sendStartedAt"].as_i64().is_some_and(|t| t > 0))
+        {
+            let earliest = waiting
+                .iter()
+                .filter_map(|(_, d)| d["sendStartedAt"].as_i64().filter(|&t| t > 0))
+                .min()
+                .unwrap_or(0);
+            // A message can't be dated much before Bareed started sending it.
+            earliest.saturating_sub(2 * 3600).saturating_mul(1_000_000)
+        } else {
+            0
+        };
         let mut settled = 0;
         for folder in sent {
             let mut unpinned = 0usize;
@@ -14620,7 +14631,7 @@ impl Store {
                 let pinned = msg["pinned"] == true || brief["pinned"] == true;
                 if !pinned {
                     unpinned += 1;
-                    if !msg["wokeAt"].is_i64() && received != 0 && received < since {
+                    if !msg["wokeAt"].is_i64() && since > 0 && received != 0 && received < since {
                         break;
                     }
                 }
@@ -14755,6 +14766,7 @@ impl Store {
             let same_snapshot = d["revision"] == expected["revision"]
                 && d["updated"] == expected["updated"]
                 && d["uncertainAt"] == expected["uncertainAt"]
+                && d["matchUntil"] == expected["matchUntil"]
                 && d["delivery"] == expected["delivery"]
                 && d["sendStartedAt"] == expected["sendStartedAt"]
                 && d["messageId"] == expected["messageId"]
@@ -14923,27 +14935,32 @@ impl Store {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 draft.as_object_mut().unwrap().remove("deliveryNeverSent");
                 // Sync looks for it in Sent from now on (`settle_uncertain`).
+                // Keep `uncertainAt = now` so post-recovery Retry gating
+                // (`now - uncertainAt >= 86400`) never enables unconfirmed
+                // resends before Sent reconciliation runs after a multi-day
+                // restart; store the bounded Outlook heuristic ceiling in
+                // `matchUntil` instead.
                 const RECOVERY_UNCERTAIN_BOUND_SECS: i64 = 300;
                 let now = sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp());
                 let recovered = sent["recovered"] == true;
                 let started = draft["sendStartedAt"].as_i64().filter(|&t| t > 0);
-                let uncertain_at = if recovered {
-                    // Crash recovery runs at restart time, which may be days after the
-                    // interrupted attempt. Bound `uncertainAt` relative to the recorded
-                    // attempt start so reopening later never opens a multi-day Outlook
-                    // heuristic window; if `sendStartedAt` is missing or non-positive,
-                    // do not backfill it so heuristic matching stays disallowed.
+                if recovered {
                     match started {
-                        Some(s) => s.saturating_add(RECOVERY_UNCERTAIN_BOUND_SECS).min(now),
-                        None => now,
+                        Some(s) => {
+                            draft["matchUntil"] =
+                                json!(s.saturating_add(RECOVERY_UNCERTAIN_BOUND_SECS).min(now));
+                        }
+                        None => {
+                            draft.as_object_mut().unwrap().remove("matchUntil");
+                        }
                     }
                 } else {
                     if draft["sendStartedAt"].is_null() && now > 0 {
                         draft["sendStartedAt"] = json!(now);
                     }
-                    now
-                };
-                draft["uncertainAt"] = json!(uncertain_at);
+                    draft.as_object_mut().unwrap().remove("matchUntil");
+                }
+                draft["uncertainAt"] = json!(now);
                 let keeps = sent["serverSent"]
                     .as_bool()
                     .unwrap_or_else(|| self.config(account).is_ok_and(|c| server_keeps_sent(&c)));

@@ -7861,7 +7861,7 @@ impl Workspace {
                     "Edit" => {
                         let mut cloned = v.clone();
                         if let Some(fields) = cloned.as_object_mut() {
-                            for key in ["uncertainAt", "sendStartedAt", "serverSent", "sentAs"] {
+                            for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
                                 fields.remove(key);
                             }
                         }
@@ -8534,7 +8534,7 @@ impl Workspace {
                 }
                 let mut d = self.draft_base.clone();
                 if let Some(fields) = d.as_object_mut() {
-                    for key in ["uncertainAt", "sendStartedAt", "serverSent", "sentAs"] {
+                    for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
                         fields.remove(key);
                     }
                 }
