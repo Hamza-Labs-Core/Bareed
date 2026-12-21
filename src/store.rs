@@ -208,9 +208,11 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "unindexable",
     "reminded",
     "remote",
+    "rule-pass",
     "rule-rate",
     "rule-replied",
     "rule-sent",
+    "rule-touch",
     "search",
     "search2",
     "sequence",
@@ -1276,6 +1278,7 @@ struct WriteBatchCtx {
     correspondents: BTreeSet<Vec<u8>>,
     queued: Vec<(String, String, Value)>,
     dirty_deletes: BTreeSet<(String, String)>,
+    skip_rule_touch: bool,
 }
 fn is_inbox_folder(config: &Value, folder: &str) -> bool {
     folder.eq_ignore_ascii_case("inbox")
@@ -6197,6 +6200,25 @@ impl Store {
             msg
         };
         tx.put(Self::record_key(account, "Mail", id), self.pack(to_store))?;
+        if ctx.skip_rule_touch {
+            Ok(())
+        } else {
+            self.touch_for_rules(tx, account, id, &val(msg, "/folder"))
+        }
+    }
+    /// Notes for the next pass of the rules that go over mail already there
+    /// that message `id` changed, and a folder it changed in. Each note is
+    /// new, so one written after a pass read the last stays for the next.
+    fn touch_for_rules(&self, tx: &Tx, account: &str, id: &str, folder: &str) -> Result<()> {
+        let at = key(&["rule-touch", account, id]);
+        let mut folders: Vec<String> = match tx.get(&at)? {
+            Some(v) => String::from_utf8_lossy(&v).split('\n').skip(1).map(str::to_owned).collect(),
+            None => vec![],
+        };
+        if !folders.iter().any(|f| f == folder) {
+            folders.push(folder.to_owned());
+        }
+        tx.put(&at, format!("{}\n{}", latest_id(), folders.join("\n")))?;
         Ok(())
     }
     fn write_mail(
@@ -6355,6 +6377,12 @@ impl Store {
         } else {
             msg
         };
+        if !ctx.skip_rule_touch {
+            if let Some(old) = old.filter(|o| o["folder"] != msg["folder"]) {
+                // The folder it left changed too, for a rule that keeps the latest.
+                self.touch_for_rules(tx, account, id, &val(old, "/folder"))?;
+            }
+        }
         self.put_mail_record(tx, account, id, msg, ctx)?;
         Ok(())
     }
@@ -8678,11 +8706,8 @@ impl Store {
         } else {
             vec![]
         };
-        let rule_email = if kind == "Rules" {
-            self.try_config(account)?.map(|c| val(&c, "/email")).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let rule_config = if kind == "Rules" { self.try_config(account)?.unwrap_or_default() } else { Value::Null };
+        let rule_email = val(&rule_config, "/email");
         let rows: Vec<Value> = if kind == "Rules" {
             self.rules(account)?
         } else {
@@ -8707,6 +8732,7 @@ impl Store {
                 // A copy whose server rule changed, is gone or has another
                 // copy says that first: it waits for the reader's choice.
                 "Rules" => {
+                    let deleted = crate::rules::aims_at_deleted(&rule_config, &v);
                     let applies = crate::rules::format_rule_folder_scope(&v, &rule_folders);
                     let scope_text = if rule_email.is_empty() {
                         crate::i18n::tr1("Applies to: {}", &crate::bidi::safe_identity(&applies))
@@ -8721,6 +8747,8 @@ impl Store {
                         display_rule_name(&v),
                         match rule_drift_label(&v) {
                             Some(drift) => format!("{drift} · {scope_text}"),
+                            // It does nothing until another folder is chosen.
+                            None if deleted => format!("{} · {scope_text}", crate::i18n::tr("Aimed at a deleted folder")),
                             None => format!(
                                 "{} · {}",
                                 if v["paused"] == true {
@@ -8773,12 +8801,13 @@ impl Store {
                 // paused by its send rate limit.
                 rule_problem: kind == "Rules"
                     && (v["paused"] == true
+                        || crate::rules::aims_at_deleted(&rule_config, &v)
                         || (v["enabled"] != true
                             && v["source"]["gaps"]
                                 .as_array()
                                 .is_some_and(|g| !g.is_empty()))
                         || rule_drift_label(&v).is_some()),
-                rule_state: if kind == "Rules" && v["paused"] == true {
+                rule_state: if kind == "Rules" && (v["paused"] == true || crate::rules::aims_at_deleted(&rule_config, &v)) {
                     "warn".to_owned()
                 } else {
                     String::new()
@@ -11764,10 +11793,11 @@ impl Store {
         let now = Utc::now().timestamp_micros();
         // Rules never move a safe sender's mail to Junk either.
         let safe = (self.junk_senders(account)?, self.junk_folder(account)?.unwrap_or_default());
-        let past_kept = self.past_kept(account, &config, &rules, folder, now)?;
+        let prepared = crate::rules::Prepared::new(&config, &rules);
+        let past_kept = self.past_kept(account, &prepared, &rules, folder, now)?;
         let mut matched = 0;
         for id in self.folder_message_ids(account, folder)? {
-            if self.retrying(|| self.run_rules_on(account, folder, (&config, &rules, &past_kept), now, &safe, &id))? {
+            if self.retrying(|| self.run_rules_on(account, folder, (&prepared, &past_kept), now, &safe, &id))? {
                 matched += 1;
             }
         }
@@ -11779,7 +11809,7 @@ impl Store {
         &self,
         account: &str,
         folder: &str,
-        (config, rules, past_kept): (&Value, &[Value], &crate::rules::PastKept),
+        (prepared, past_kept): (&crate::rules::Prepared, &crate::rules::PastKept),
         now: i64,
         (senders, junk): &(crate::junk::Senders, String),
         id: &str,
@@ -11793,7 +11823,7 @@ impl Store {
             return Ok(false);
         }
         let mut msg = old.clone();
-        let (matched, _) = crate::rules::rules_for(config, rules, &old, now, past_kept);
+        let (matched, _) = prepared.rules_for(&old, now, past_kept);
         let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
         if actions.is_empty() {
             return Ok(false);

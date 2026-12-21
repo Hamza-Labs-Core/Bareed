@@ -1,5 +1,9 @@
 //! Mail ribbon operations performed by the store worker.
 use super::*;
+use std::collections::HashSet;
+
+/// What a sender index finished by the fill that reads each message holds.
+const SENDERS_READY: &[u8] = b"2";
 
 impl Store {
     pub fn quick_steps(&self, account: &str) -> Result<Vec<Value>> {
@@ -79,9 +83,9 @@ fn is_archive_all_folder(config: &Value, folder_id: &str) -> bool {
 }
 
 /// Whether mail can be moved to `folder`: a folder of its own, or Gmail's All
-/// Mail, where archiving puts it.
+/// Mail, where archiving puts it; never one inside Trash or Deleted Items.
 fn move_target(config: &Value, folder: &str) -> bool {
-    physical_id(config, folder) || is_archive_all_folder(config, folder)
+    (physical_id(config, folder) || is_archive_all_folder(config, folder)) && !crate::rules::in_deleted(config, folder)
 }
 
 fn move_action_for(config: &Value, destination: &str) -> Value {
@@ -131,6 +135,9 @@ fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
     };
     if sender.is_empty() || folder_scope.is_empty() || destination.is_empty() || destination == folder_scope {
         return Err(crate::i18n::tr("Choose a sender and a different destination.").into());
+    }
+    if crate::rules::in_deleted(config, &destination) || crate::rules::in_deleted(config, &folder_scope) {
+        return Err(crate::i18n::tr(crate::rules::IN_DELETED).into());
     }
     if !move_target(config, &destination) || (folder_scope != "*" && !physical_id(config, &folder_scope)) {
         return Err(crate::i18n::tr("Sweep folder no longer exists.").into());
@@ -246,17 +253,26 @@ pub(crate) struct Pick<'a> {
     /// `"read"` or `"unread"`.
     pub read: Option<&'a str>,
     /// Only these messages: the ones a preview counted.
-    pub only: Option<std::collections::HashSet<String>>,
-    /// Set when Bareed runs the rule by itself: the rules before it, any of
-    /// which may have stopped it, and no message a second time.
-    pub earlier: Option<&'a [Value]>,
+    pub only: Option<HashSet<String>>,
+    /// Set when Bareed runs the rule by itself: all the rules, made ready,
+    /// and this rule's place among them. Any rule before it may stop it, and
+    /// it goes over no message a second time.
+    pub earlier: Option<(&'a crate::rules::Prepared<'a>, usize)>,
+    /// Only these messages need a look: the ones changed since the last
+    /// pass, and those that have just grown old enough.
+    pub look: Option<Vec<String>>,
 }
+
+/// Messages a rule changes in one transaction.
+const RULE_BATCH: usize = 500;
 
 /// A message a rule acts on.
 pub(crate) struct Found {
     pub id: String,
     date: Option<i64>,
     label: String,
+    /// The record as it was when chosen: unchanged, it needs no second look.
+    seen: u64,
 }
 
 /// What a rule does here besides sending.
@@ -266,6 +282,7 @@ struct Acts {
     sends: bool,
     senders: crate::junk::Senders,
     junk: String,
+    conditions: crate::rules::Conditions,
 }
 
 /// What the caller did in the transaction, before the mail is changed.
@@ -277,6 +294,15 @@ enum Before {
     Wrote,
 }
 
+/// How one batch of a rule's work ended.
+enum Step {
+    Done(Vec<UndoEdit>, usize, Vec<String>),
+    /// The caller chose to change nothing.
+    Skipped,
+    /// A message kept as one of the latest is gone or changed: choose again.
+    Again,
+}
+
 impl Acts {
     /// The actions for `msg`: a trusted sender's mail never goes to Junk.
     fn on(&self, msg: &Value) -> Vec<Value> {
@@ -284,6 +310,13 @@ impl Acts {
         crate::junk::spare_safe(&mut actions, msg, &self.senders, &self.junk);
         actions
     }
+}
+
+fn seen(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 impl Store {
@@ -307,12 +340,14 @@ impl Store {
             sends,
             senders: self.junk_senders(account)?,
             junk: self.junk_folder(account)?.unwrap_or_default(),
+            conditions: crate::rules::Conditions::of(rule),
         })
     }
 
     /// The folders `rule` goes over: `folder`, or its own. Every folder means
     /// the inbox alone when the mail is archived to Gmail's All Mail: in any
-    /// other folder there it would lose that label.
+    /// other folder there it would lose that label. A folder inside Trash or
+    /// Deleted Items is never one.
     pub(crate) fn rule_folders(config: &Value, rule: &Value, folder: Option<&str>, subfolders: Option<bool>) -> Vec<String> {
         let scope = folder.map(str::to_owned).unwrap_or_else(|| crate::rules::rule_folder_scope(rule));
         let destination = crate::rules::move_destination(rule).unwrap_or("");
@@ -326,11 +361,12 @@ impl Store {
         folders
     }
 
-    /// Makes the sender entries of mail stored before Bareed kept them. Runs
-    /// once for each account, the first time a Sweep needs them.
+    /// Makes the sender entries of mail stored before Bareed kept them, or
+    /// before they were made from the message itself. Runs once for each
+    /// account, the first time a Sweep needs them.
     fn index_senders(&self, account: &str) -> Result<()> {
         let ready = key(&["from-ready", account]);
-        if self.db.get(&ready)?.is_some() {
+        if self.db.get(&ready)?.as_deref() == Some(SENDERS_READY) {
             return Ok(());
         }
         let mut ids: Vec<String> = self
@@ -342,14 +378,30 @@ impl Store {
             self.retrying(|| {
                 let tx = self.tx();
                 for id in batch {
-                    // Held so the message can't move between the read and the write.
-                    if tx.get_for_update(Self::record_key(account, "Mail", id), true)?.is_none() {
+                    // Held so the message can't move between the read and
+                    // the write. Its folder and sender come from the message
+                    // itself: a summary from before 2026-12-12 has no folder.
+                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
                         continue;
-                    }
+                    };
                     let summary = key(&["brief", account, id]);
-                    let Some(bytes) = tx.get(&summary)? else { continue };
-                    let brief = self.unpack(&bytes)?;
-                    for k in self.sender_keys(account, &val(&brief, "/folder"), &val(&brief, "/address"), id) {
+                    let Some(brief_bytes) = tx.get(&summary)? else {
+                        continue;
+                    };
+                    // Fall back to the summary if the cached message itself can't
+                    // be read, so one corrupt record doesn't block indexing the rest.
+                    let (folder, address) = match self.unpack(&bytes) {
+                        Ok(msg) => (val(&msg, "/folder"), val(&msg, "/from/emailAddress/address")),
+                        Err(_) => match self.unpack(&brief_bytes) {
+                            Ok(brief) => (val(&brief, "/folder"), val(&brief, "/address")),
+                            Err(_) => continue,
+                        },
+                    };
+                    // What an earlier fill put under no folder.
+                    for k in self.sender_keys(account, "", &address, id) {
+                        tx.delete(k)?;
+                    }
+                    for k in self.sender_keys(account, &folder, &address, id) {
                         tx.put(k, &summary)?;
                     }
                 }
@@ -360,7 +412,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), false)?.is_some() {
-                tx.put(&ready, b"1")?;
+                tx.put(&ready, SENDERS_READY)?;
                 tx.commit()?;
             }
             Ok(())
@@ -392,16 +444,29 @@ impl Store {
                 }
             }
         }
+        Ok(ids)
+    }
+
+    /// The messages a rule may act on, each once: those `pick` names to look
+    /// at, or every candidate; with `only`, of those the ones it counted.
+    fn rule_todo(&self, account: &str, rule: &Value, pick: &Pick, only: bool) -> Result<Vec<String>> {
+        let mut ids = match &pick.look {
+            Some(ids) => ids.clone(),
+            None => self.rule_candidates(account, rule, &pick.folders)?,
+        };
+        if let Some(counted) = pick.only.as_ref().filter(|_| only) {
+            ids.retain(|id| counted.contains(id));
+        }
         Self::sort_mail_ids_by_key(account, &mut ids);
+        ids.dedup();
         Ok(ids)
     }
 
     /// Whether `rule` acts on `msg` as it is now, before keeping the latest.
-    fn rule_fits(config: &Value, rule: &Value, acts: &Acts, pick: &Pick, id: &str, msg: &Value, now: i64) -> bool {
-        let folder = val(msg, "/folder");
+    fn rule_fits(rule: &Value, acts: &Acts, pick: &Pick, folders: &HashSet<String>, id: &str, msg: &Value, now: i64) -> bool {
         pick.only.as_ref().is_none_or(|ids| ids.contains(id))
-            && pick.folders.contains(&folder)
-            && folder != acts.destination
+            && msg["folder"].as_str().is_some_and(|f| folders.contains(f))
+            && msg["folder"] != acts.destination.as_str()
             && !msg["pendingPurge"].is_string()
             && msg["pendingPurge"] != true
             && !msg["wakeAt"].is_number()
@@ -410,28 +475,30 @@ impl Store {
                 Some("unread") => msg["isRead"] != true,
                 _ => true,
             }
-            && crate::rules::meets_conditions(rule, msg, now)
+            && acts.conditions.meets(msg, now)
             && (acts.sends || acts.actions.is_empty() || !acts.on(msg).is_empty())
-            && pick.earlier.is_none_or(|earlier| {
-                !crate::rules::already_ran(rule, msg) && !crate::rules::stopped_before(config, earlier, rule, msg, now)
+            && pick.earlier.is_none_or(|(rules, i)| {
+                !crate::rules::already_ran(rule, msg) && !rules.stopped_before(i, msg, now)
             })
     }
 
     /// The messages `rule` acts on now, and the latest ones it keeps. Every
-    /// preview, Sweep, "run now" and automatic pass asks here, so what is
-    /// counted is what is changed.
-    fn rule_picks(&self, account: &str, config: &Value, rule: &Value, acts: &Acts, pick: &Pick, now: i64) -> Result<(Vec<Found>, Vec<String>)> {
+    /// preview, Sweep, "run now" and automatic pass asks here or in
+    /// [`Self::apply_rule`], by the same checks, so what is counted is what
+    /// is changed.
+    fn rule_picks(&self, account: &str, rule: &Value, acts: &Acts, pick: &Pick, now: i64) -> Result<(Vec<Found>, Vec<Found>)> {
         // Which ones are the latest is asked of all the mail, not only of
         // what a preview counted.
-        let every = Pick { folders: pick.folders.clone(), read: pick.read, only: None, earlier: pick.earlier };
-        let ids = self.rule_candidates(account, rule, &pick.folders)?;
+        let every = Pick { folders: vec![], read: pick.read, only: None, earlier: pick.earlier, look: None };
+        let folders: HashSet<String> = pick.folders.iter().cloned().collect();
+        let ids = self.rule_todo(account, rule, pick, false)?;
         let keep = crate::rules::keep_latest_count(rule);
         let snapshot = self.db.snapshot();
         let mut found = Vec::new();
         for id in ids {
             let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else { continue };
             let msg = self.unpack(&bytes)?;
-            if !Self::rule_fits(config, rule, acts, &every, &id, &msg, now) {
+            if !Self::rule_fits(rule, acts, &every, &folders, &id, &msg, now) {
                 continue;
             }
             let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime")).ok().map(|t| t.timestamp_micros());
@@ -445,19 +512,23 @@ impl Store {
                 (_, true) => subject,
                 _ => format!("{subject} — {from}"),
             };
-            found.push(Found { id, date, label });
+            found.push(Found { id, date, label, seen: seen(&bytes) });
         }
         found.sort_by(|a, b| (b.date, &b.id).cmp(&(a.date, &a.id)));
-        let kept = keep.map_or(vec![], |n| found.drain(..n.min(found.len())).map(|f| f.id).collect());
+        let kept = keep.map_or(vec![], |n| found.drain(..n.min(found.len())).collect());
         if let Some(only) = &pick.only {
             found.retain(|f| only.contains(&f.id));
         }
         Ok((found, kept))
     }
 
-    /// Applies `rule` to the mail it picks, in one transaction. Only that mail
-    /// and the latest it keeps are locked, and each is checked again once it
-    /// is. `before` runs after the locks and before any mail is changed.
+    /// Applies `rule` to the mail it picks, a batch of messages to a
+    /// transaction. Each message is checked once, under its lock; one that
+    /// was chosen among the latest and hasn't changed since needs no second
+    /// look. `before` runs in the first transaction, before any mail is
+    /// changed. What each batch did is added to `edits` as it commits, so an
+    /// error part way leaves what was done there to undo. Returns how many
+    /// messages changed and which ones the rule acted on.
     fn apply_rule(
         &self,
         account: &str,
@@ -466,66 +537,114 @@ impl Store {
         pick: &Pick,
         now: i64,
         mut before: impl FnMut(&Tx) -> Result<Before>,
-    ) -> Result<(Vec<UndoEdit>, usize)> {
+        edits: &mut Vec<UndoEdit>,
+    ) -> Result<(usize, Vec<String>)> {
         let acts = self.acts(account, config, rule)?;
         let remembers = crate::rules::needs_sweep_pass(rule);
-        self.retrying(|| {
-            let (found, kept) = if acts.actions.is_empty() {
+        let folders: HashSet<String> = pick.folders.iter().cloned().collect();
+        let every = Pick { folders: vec![], read: pick.read, only: None, earlier: pick.earlier, look: None };
+        let (mut count, mut acted, mut began) = (0usize, Vec::new(), false);
+        for _ in 0..WRITE_ATTEMPTS {
+            // What to go over: the id, and the record as it was if chosen
+            // among the latest. The ones kept must still be there.
+            let (todo, kept): (Vec<(String, Option<u64>)>, Vec<(String, u64)>) = if acts.actions.is_empty() {
                 Default::default()
+            } else if crate::rules::keep_latest_count(rule).is_some() {
+                let (found, kept) = self.rule_picks(account, rule, &acts, pick, now)?;
+                let mut todo: Vec<_> = found.into_iter().map(|f| (f.id, Some(f.seen))).collect();
+                Self::sort_by_mail_key(account, &mut todo, |t| t.0.as_str());
+                (todo, kept.into_iter().map(|f| (f.id, f.seen)).collect())
             } else {
-                self.rule_picks(account, config, rule, &acts, pick, now)?
+                (self.rule_todo(account, rule, pick, true)?.into_iter().map(|id| (id, None)).collect(), vec![])
             };
-            let tx = self.tx();
-            let mut locks: Vec<(String, bool)> =
-                found.into_iter().map(|f| (f.id, true)).chain(kept.into_iter().map(|id| (id, false))).collect();
-            Self::sort_by_mail_key(account, &mut locks, |l| l.0.as_str());
-            let every = Pick { folders: pick.folders.clone(), read: pick.read, only: None, earlier: pick.earlier };
-            let mut picked = Vec::new();
-            for (id, act) in locks {
-                let msg = tx
-                    .get_for_update(Self::record_key(account, "Mail", &id), true)?
-                    .map(|b| self.unpack(&b))
-                    .transpose()?;
-                let fits = msg.as_ref().is_some_and(|m| Self::rule_fits(config, rule, &acts, &every, &id, m, now));
-                match msg {
-                    Some(msg) if fits && act => picked.push((id, msg)),
-                    _ if fits || act => {}
-                    // A message kept as one of the latest has gone, so
-                    // another takes its place: choose again.
-                    _ => return Err(Box::new(RemoteChanged)),
+            let mut batches: Vec<&[(String, Option<u64>)]> = todo.chunks(RULE_BATCH).collect();
+            if batches.is_empty() {
+                batches.push(&[]);
+            }
+            let mut again = false;
+            for (n, batch) in batches.into_iter().enumerate() {
+                let step = self.retrying(|| {
+                    let tx = self.tx();
+                    let mut locks: Vec<(&str, Option<u64>, bool)> = batch.iter().map(|(id, s)| (id.as_str(), *s, true)).collect();
+                    if n == 0 {
+                        locks.extend(kept.iter().map(|(id, s)| (id.as_str(), Some(*s), false)));
+                        Self::sort_by_mail_key(account, &mut locks, |l| l.0);
+                    }
+                    let mut picked = Vec::new();
+                    for (id, chosen, act) in locks {
+                        let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+                        let same = bytes.as_deref().is_some_and(|b| chosen == Some(seen(b)));
+                        let msg = bytes.as_deref().map(|b| self.unpack(b)).transpose()?;
+                        let fits = same || msg.as_ref().is_some_and(|m| Self::rule_fits(rule, &acts, &every, &folders, id, m, now));
+                        match msg {
+                            Some(msg) if fits && act && pick.only.as_ref().is_none_or(|o| o.contains(id)) => {
+                                picked.push((id.to_owned(), msg))
+                            }
+                            _ if fits || act || same => {}
+                            // A message kept as one of the latest has gone,
+                            // so another takes its place.
+                            _ => return Ok(Step::Again),
+                        }
+                    }
+                    let wrote = if began {
+                        false
+                    } else {
+                        match before(&tx)? {
+                            Before::Skip => return Ok(Step::Skipped),
+                            Before::Go => false,
+                            Before::Wrote => true,
+                        }
+                    };
+                    let mut ctx = WriteBatchCtx::default();
+                    let (mut done, mut changed, mut ids) = (Vec::new(), 0usize, Vec::new());
+                    let mut dirty = false;
+                    for (id, old) in picked {
+                        let mut msg = old.clone();
+                        for action in &acts.on(&old) {
+                            let step = msg.clone();
+                            self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
+                            done.extend(UndoEdit::capture(&id, action, &step, &msg));
+                        }
+                        let did_change = msg != old;
+                        changed += usize::from(did_change);
+                        if remembers {
+                            crate::rules::mark_ran(rule, &mut msg);
+                        }
+                        if msg != old {
+                            if let Some((prepared, idx)) = pick.earlier {
+                                ctx.skip_rule_touch = !did_change || !prepared.other_sweep_applies(idx, &val(&msg, "/folder"));
+                            }
+                            self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
+                            ctx.skip_rule_touch = false;
+                            dirty = true;
+                        }
+                        ids.push(id);
+                    }
+                    self.flush_batch_ctx(&tx, &mut ctx)?;
+                    if dirty || wrote {
+                        self.commit(tx)?;
+                    }
+                    Ok(Step::Done(done, changed, ids))
+                })?;
+                match step {
+                    Step::Done(done, changed, ids) => {
+                        began = true;
+                        edits.extend(done);
+                        count += changed;
+                        acted.extend(ids);
+                    }
+                    Step::Skipped => return Ok((count, acted)),
+                    Step::Again => {
+                        again = true;
+                        break;
+                    }
                 }
             }
-            let wrote = match before(&tx)? {
-                Before::Skip => return Ok((vec![], 0)),
-                Before::Go => false,
-                Before::Wrote => true,
-            };
-            let mut ctx = WriteBatchCtx::default();
-            let mut edits = vec![];
-            let mut count = 0usize;
-            let mut dirty = false;
-            for (id, old) in picked {
-                let mut msg = old.clone();
-                for action in &acts.on(&old) {
-                    let step = msg.clone();
-                    self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
-                    edits.extend(UndoEdit::capture(&id, action, &step, &msg));
-                }
-                count += usize::from(msg != old);
-                if remembers {
-                    crate::rules::mark_ran(rule, &mut msg);
-                }
-                if msg != old {
-                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
-                    dirty = true;
-                }
+            if !again {
+                return Ok((count, acted));
             }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
-            if dirty || wrote {
-                self.commit(tx)?;
-            }
-            Ok((edits, count))
-        })
+        }
+        Err(Box::new(RemoteChanged))
     }
 
     /// The rule a Sweep `spec` runs, and the stored one it updates.
@@ -547,7 +666,7 @@ impl Store {
         let (rule, _) = self.swept_rule(account, &plan, spec, now)?;
         let pick = Pick { folders: Self::rule_folders(&config, &rule, None, None), ..Default::default() };
         let acts = self.acts(account, &config, &rule)?;
-        let (found, _) = self.rule_picks(account, &config, &rule, &acts, &pick, now)?;
+        let (found, _) = self.rule_picks(account, &rule, &acts, &pick, now)?;
         let mut out = json!({"count": found.len(), "ids": found.iter().map(|f| &f.id).collect::<Vec<_>>()});
         let rules = self.rules(account)?;
         if let Some(existing) = crate::rules::find_existing_sweep_rule(&rules, &plan.sender, plan.match_domain, &plan.folder_scope) {
@@ -576,14 +695,14 @@ impl Store {
         folder: Option<&str>,
         subfolders: Option<bool>,
         read: Option<&str>,
-        only: Option<std::collections::HashSet<String>>,
+        only: Option<HashSet<String>>,
         now: i64,
     ) -> Result<Vec<Found>> {
         let config = self.config(account)?;
         let rule = crate::rules::migrate_sweep_rule(rule);
-        let pick = Pick { folders: Self::rule_folders(&config, &rule, folder, subfolders), read, only, earlier: None };
+        let pick = Pick { folders: Self::rule_folders(&config, &rule, folder, subfolders), read, only, ..Default::default() };
         let acts = self.acts(account, &config, &rule)?;
-        Ok(self.rule_picks(account, &config, &rule, &acts, &pick, now)?.0)
+        Ok(self.rule_picks(account, &rule, &acts, &pick, now)?.0)
     }
 
     /// Dry-run preview for any local rule (used by the local rule editor's
@@ -606,15 +725,16 @@ impl Store {
         }))
     }
 
-    /// Refuses a rule that moves mail to a folder that is gone, before any of
-    /// it runs.
+    /// Refuses a rule that moves mail to a folder that is gone, or into one
+    /// inside Trash or Deleted Items, before any of it runs.
     pub(crate) fn check_destination(&self, account: &str, rule: &Value) -> Result<()> {
         let rule = crate::rules::migrate_sweep_rule(rule);
         let config = self.config(account)?;
-        if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
-            return Err(crate::i18n::tr("Destination folder no longer exists.").into());
+        match crate::rules::move_destination(&rule) {
+            Some(d) if crate::rules::in_deleted(&config, d) => Err(crate::i18n::tr(crate::rules::IN_DELETED).into()),
+            Some(d) if !move_target(&config, d) => Err(crate::i18n::tr("Destination folder no longer exists.").into()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Runs a single local rule immediately ("Run rule now") on `folder` (with
@@ -628,9 +748,24 @@ impl Store {
         folder_override: Option<&str>,
         include_subfolders_override: Option<bool>,
         read_filter: Option<&str>,
-        only: Option<std::collections::HashSet<String>>,
+        only: Option<HashSet<String>>,
         now: i64,
     ) -> Result<usize> {
+        self.run_rule_on(account, rule, folder_override, include_subfolders_override, read_filter, only, now).map(|(count, _)| count)
+    }
+
+    /// [`Self::run_rule_now`], also saying which messages the rule acted on.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rule_on(
+        &self,
+        account: &str,
+        rule: &Value,
+        folder_override: Option<&str>,
+        include_subfolders_override: Option<bool>,
+        read_filter: Option<&str>,
+        only: Option<HashSet<String>>,
+        now: i64,
+    ) -> Result<(usize, Vec<String>)> {
         self.check_destination(account, rule)?;
         let config = self.config(account)?;
         let rule = crate::rules::migrate_sweep_rule(rule);
@@ -638,16 +773,17 @@ impl Store {
             folders: Self::rule_folders(&config, &rule, folder_override, include_subfolders_override),
             read: read_filter,
             only,
-            earlier: None,
+            ..Default::default()
         };
         let order = undo_order();
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
-        let (edits, count) = self.apply_rule(account, &config, &rule, &pick, now, |_| Ok(Before::Go))?;
+        let mut edits = Vec::new();
+        let result = self.apply_rule(account, &config, &rule, &pick, now, |_| Ok(Before::Go), &mut edits);
         if !edits.is_empty() {
             UndoGroup { order, edits, rule: None, previous_rule: None, server: None }.record(&mut stack);
         }
-        Ok(count)
+        result
     }
 
     /// Moves a sender's mail now and, with `always`, saves the rule that keeps
@@ -678,26 +814,38 @@ impl Store {
         let order = undo_order();
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
-        let (edits, count) = self.apply_rule(account, &config, &rule, &pick, now, |tx| {
-            if !always {
-                return Ok(Before::Go);
-            }
-            let at = Self::record_key(account, "Rules", &val(&rule, "/id"));
-            let current = tx.get_for_update(&at, true)?.map(|b| self.unpack(&b)).transpose()?;
-            if current != previous {
-                return Err(crate::i18n::tr("This rule changed. Open Sweep again.").into());
-            }
-            tx.put(&at, self.pack(&rule))?;
-            Ok(Before::Wrote)
-        })?;
-        if always {
+        let mut edits = Vec::new();
+        let mut saved = false;
+        let result = self.apply_rule(
+            account,
+            &config,
+            &rule,
+            &pick,
+            now,
+            |tx| {
+                if !always {
+                    return Ok(Before::Go);
+                }
+                let at = Self::record_key(account, "Rules", &val(&rule, "/id"));
+                let current = tx.get_for_update(&at, true)?.map(|b| self.unpack(&b)).transpose()?;
+                if current != previous {
+                    return Err(crate::i18n::tr("This rule changed. Open Sweep again.").into());
+                }
+                tx.put(&at, self.pack(&rule))?;
+                saved = true;
+                Ok(Before::Wrote)
+            },
+            &mut edits,
+        );
+        if saved {
             self.changed("Rules");
         }
         let server = spec.get("serverUndo").filter(|u| u.is_object()).cloned();
-        if !edits.is_empty() || always || server.is_some() {
-            UndoGroup { order, edits, rule: always.then_some(rule), previous_rule: previous, server }.record(&mut stack);
+        if !edits.is_empty() || saved || server.is_some() {
+            UndoGroup { order, edits, rule: saved.then(|| rule.clone()), previous_rule: if saved { previous } else { None }, server }
+                .record(&mut stack);
         }
-        Ok(count)
+        result.map(|(count, _)| count)
     }
 
     /// Makes the next Undo take back a server rule made without moving mail.
@@ -707,16 +855,104 @@ impl Store {
         UndoGroup { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: Some(change) }.record(&mut stack);
     }
 
+    /// The messages changed since the rules last went over the mail: each
+    /// note as read, the message, and the folders it changed in.
+    fn rule_touches(&self, account: &str) -> Result<Vec<(Vec<u8>, Vec<u8>, String, Vec<String>)>> {
+        let mut out = Vec::new();
+        for row in self.rows(key(&["rule-touch", account])) {
+            let (k, v) = row?;
+            let id = split_key(&k).last().map(|id| String::from_utf8_lossy(id).into_owned()).unwrap_or_default();
+            let text = String::from_utf8_lossy(&v).into_owned();
+            let folders = text.split('\n').skip(1).map(str::to_owned).collect();
+            out.push((k.to_vec(), v.to_vec(), id, folders));
+        }
+        Ok(out)
+    }
+
+    /// Forgets the markers a pass has seen, unless the message changed again
+    /// since: that change waits for the next pass.
+    fn forget_touches(&self, touches: &[(Vec<u8>, Vec<u8>, String, Vec<String>)]) -> Result<()> {
+        for batch in touches.chunks(RULE_BATCH) {
+            self.retrying(|| {
+                let tx = self.tx();
+                for (k, v, _, _) in batch {
+                    if tx.get_for_update(k, true)?.as_deref() == Some(v.as_slice()) {
+                        tx.delete(k)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The messages in `folders` received from `from` up to `to` (in
+    /// microseconds), read from the date-ordered list, and every message
+    /// that sorts by a snooze or a pin instead of its date.
+    fn received_between(&self, account: &str, folders: &[String], from: i64, to: i64) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        if from >= to {
+            return Ok(ids);
+        }
+        let snapshot = self.db.snapshot();
+        let mut read = |lower: Vec<u8>, upper: Vec<u8>| -> Result<()> {
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(lower..upper);
+            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+                if let Some(id) = split_key(&hit?.0).last() {
+                    ids.push(String::from_utf8_lossy(id).into_owned());
+                }
+            }
+            Ok(())
+        };
+        for folder in folders {
+            // Newest first: `to` sorts before `from`.
+            read(
+                key(&["list", account, folder, &sort_key(to.saturating_sub(1))]),
+                key(&["list", account, folder, &sort_key(from.saturating_sub(1))]),
+            )?;
+        }
+        let woke = key(&["woke", account]);
+        read(woke.clone(), prefix_upper(&woke).unwrap_or_default())?;
+        Ok(ids)
+    }
+
     /// Runs the rules that go over mail already there (Sweep, older than, keep
     /// the latest) after a sync, in their order among all the rules: one that
     /// says to stop holds here too. Each goes over a message once, so mail the
     /// reader moves back stays back.
+    ///
+    /// Once a pass has gone over everything, the next looks only at mail
+    /// changed since and mail that has just grown old enough; a rule that
+    /// keeps the latest goes over its folders again only when mail there
+    /// changed. A change to any rule or folder starts over.
     pub fn run_sweeps(&self, account: &str, now: i64) -> Result<()> {
+        let touches = self.rule_touches(account)?;
         let rules = self.rules(account)?;
         if !rules.iter().any(|r| r["enabled"] == true && crate::rules::needs_sweep_pass(r)) {
-            return Ok(());
+            return self.forget_touches(&touches);
         }
         let config = self.config(account)?;
+        let prepared = crate::rules::Prepared::new(&config, &rules);
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_string(&rules)?.hash(&mut h);
+            serde_json::to_string(&config["folders"])?.hash(&mut h);
+            format!("{:016x}", h.finish())
+        };
+        let state_key = key(&["rule-pass", account]);
+        let last = self
+            .db
+            .get(&state_key)?
+            .map(|b| self.unpack(&b))
+            .transpose()?
+            .filter(|state| state["signature"] == signature.as_str())
+            .and_then(|state| state["at"].as_i64())
+            .filter(|&at| at <= now);
+        let touched_in: HashSet<&str> = touches.iter().flat_map(|t| t.3.iter().map(String::as_str)).collect();
+        const DAY: i64 = 86_400_000_000;
         for (i, stored) in rules.iter().enumerate() {
             if stored["enabled"] != true || !crate::rules::needs_sweep_pass(stored) {
                 continue;
@@ -725,41 +961,81 @@ impl Store {
             if crate::rules::move_destination(&rule).is_some_and(|d| !move_target(&config, d)) {
                 continue;
             }
-            let pick = Pick {
-                folders: Self::rule_folders(&config, &rule, None, None),
-                earlier: Some(&rules[..i]),
-                ..Default::default()
+            let folders = Self::rule_folders(&config, &rule, None, None);
+            let crossed = |days: u64| -> Result<Vec<String>> {
+                let span = (days as i64).saturating_mul(DAY);
+                self.received_between(account, &folders, last.unwrap_or(now).saturating_sub(span), now.saturating_sub(span))
             };
-            self.apply_rule(account, &config, &rule, &pick, now, |tx| {
-                // Changed, turned off or removed since the rules were read.
-                let current = tx.get_for_update(Self::record_key(account, "Rules", &val(stored, "/id")), true)?;
-                let same = current.map(|b| self.unpack(&b)).transpose()?.as_ref() == Some(stored);
-                Ok(if same { Before::Go } else { Before::Skip })
-            })?;
+            let look = match last {
+                None => None,
+                Some(_) if crate::rules::keep_latest_count(&rule).is_some() => {
+                    let changed = folders.iter().any(|f| touched_in.contains(f.as_str()))
+                        || crate::rules::older_than_days(&rule).map(crossed).transpose()?.is_some_and(|ids| !ids.is_empty());
+                    if !changed {
+                        continue;
+                    }
+                    None
+                }
+                Some(_) => {
+                    let folder_set: HashSet<&str> = folders.iter().map(String::as_str).collect();
+                    let mut ids: Vec<String> = touches
+                        .iter()
+                        .filter(|t| t.3.iter().any(|f| folder_set.contains(f.as_str())))
+                        .map(|t| t.2.clone())
+                        .collect();
+                    if let Some(days) = crate::rules::older_than_days(&rule) {
+                        ids.extend(crossed(days)?);
+                    }
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    Some(ids)
+                }
+            };
+            let pick = Pick { folders, earlier: Some((&prepared, i)), look, ..Default::default() };
+            self.apply_rule(
+                account,
+                &config,
+                &rule,
+                &pick,
+                now,
+                |tx| {
+                    // Changed, turned off or removed since the rules were read.
+                    let current = tx.get_for_update(Self::record_key(account, "Rules", &val(stored, "/id")), true)?;
+                    let same = current.map(|b| self.unpack(&b)).transpose()?.as_ref() == Some(stored);
+                    Ok(if same { Before::Go } else { Before::Skip })
+                },
+                &mut Vec::new(),
+            )?;
         }
-        Ok(())
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), false)?.is_some() {
+                tx.put(&state_key, self.pack(&json!({"signature": signature, "at": now})))?;
+                tx.commit()?;
+            }
+            Ok(())
+        })?;
+        self.forget_touches(&touches)
     }
 
     /// For each rule that keeps the latest, the messages in `folder` past the
     /// ones it keeps. Mail an earlier rule stops or moves away isn't counted.
-    pub(super) fn past_kept(&self, account: &str, config: &Value, rules: &[Value], folder: &str, now: i64) -> Result<crate::rules::PastKept> {
+    pub(super) fn past_kept(&self, account: &str, prepared: &crate::rules::Prepared, rules: &[Value], folder: &str, now: i64) -> Result<crate::rules::PastKept> {
         let mut past = crate::rules::PastKept::new();
         for (i, rule) in rules.iter().enumerate() {
             let Some(keep) = crate::rules::keep_latest_count(rule).filter(|_| rule["enabled"] == true && !rule["sweep"].is_object()) else {
                 continue;
             };
-            if !crate::rules::applies_in(config, rule, folder) {
-                continue;
-            }
             let snapshot = self.db.snapshot();
             let mut dated = vec![];
             for id in self.rule_candidates(account, rule, &[folder.to_owned()])? {
                 let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else { continue };
                 let msg = self.unpack(&bytes)?;
-                if msg["folder"] != folder || !crate::rules::meets_conditions(rule, &msg, now) {
+                if msg["folder"] != folder || !prepared.matches(i, &msg, now) {
                     continue;
                 }
-                let (before, stopped) = crate::rules::rules_for(config, &rules[..i], &msg, now, &past);
+                let (before, stopped) = prepared.rules_before(i, &msg, now, &past);
                 let leaves = before.iter().flat_map(|m| &m.actions).any(|a| a["type"] == "move" && a["value"] != folder);
                 let date = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime")).ok();
                 if let Some(date) = date.filter(|_| !stopped && !leaves) {

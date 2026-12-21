@@ -6834,3 +6834,9 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "Aimed at a deleted folder"
+msgstr "موجّهة إلى مجلد محذوف"
+
+msgid "That folder is in Deleted Items. Choose another folder."
+msgstr "هذا المجلد ضمن العناصر المحذوفة. اختر مجلدًا آخر."

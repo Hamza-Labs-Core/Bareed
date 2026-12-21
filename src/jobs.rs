@@ -4156,6 +4156,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let conditions = b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))?;
             // A rule that can't run as written can still be turned off.
             if b["enabled"] != false {
+                if crate::rules::aims_at_deleted(&s.config(account)?, &crate::rules::migrate_sweep_rule(b)) {
+                    return Err(crate::i18n::tr(crate::rules::IN_DELETED).into());
+                }
                 for c in conditions {
                     required(c, "/value")?;
                 }
@@ -5803,14 +5806,17 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
             }));
         }
     }
-    // Sent first: what is sent is read from the server, where the rest of the
-    // rule is about to move it.
+    // Everything else first: mail is sent only for the messages the rest of
+    // the rule went through. What is sent is still read from the server,
+    // which moves them only after this.
+    let (changed, acted) = s.run_rule_on(account, &rule, folder, subfolders, read, Some(ids.iter().cloned().collect()), at)?;
+    let only_sends = rule["actions"].as_array().into_iter().flatten().all(crate::rules::is_send_action);
     let report = if sends {
-        send_for_rules(s, account, &ids, SendFor::Only(&rule_id), now, true, b["resend"] == true)?
+        let sent_for = if only_sends { &ids } else { &acted };
+        send_for_rules(s, account, sent_for, SendFor::Only(&rule_id), now, true, b["resend"] == true)?
     } else {
         RuleSendReport::default()
     };
-    let changed = s.run_rule_now(account, &rule, folder, subfolders, read, Some(ids.into_iter().collect()), at)?;
     let matched = changed.max(report.matched);
     let mut note = if b["saved"] == true {
         crate::i18n::tr_n("Rule saved and ran on {} message.", "Rule saved and ran on {} messages.", matched as i64)
@@ -6613,6 +6619,30 @@ mod rule_send_tests {
         let mut out: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
         out.sort();
         assert_eq!(out, ["Fwd: Old bill"]);
+    }
+
+    /// "Run rule now" moves first and sends only for the messages it moved:
+    /// one the rule no longer acts on (here, moved away by hand since it was
+    /// counted) gets nothing sent either.
+    #[test]
+    fn running_a_rule_sends_only_for_what_it_moved() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
+        add_inbox_msg(&s, "b2", "vendor@shop.test", "Two bill", &ts, json!({}));
+        s.save_item("sample", "Rules", json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]})).unwrap();
+        let asked = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","folder":"Inbox"}}), t0).unwrap();
+        assert_eq!((&asked["sendCount"], &asked["ids"]), (&json!(2), &json!(["b2", "b1"])));
+        s.user_mail_action("sample", "b2", &json!({"type":"move","value":"Archive"})).unwrap();
+        let mut body = asked.clone();
+        body["confirmSends"] = json!(true);
+        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(60)).unwrap();
+        let forwarded: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
+        assert_eq!((forwarded, &ran["sent"]), (vec!["Fwd: One bill".to_owned()], &json!(1)));
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
     }
 
     /// Nothing is saved or sent for a rule whose destination is gone: the mail

@@ -19586,3 +19586,168 @@ fn probe_sender_index_fill_then_moves_and_deletes() {
     assert_eq!(s.preview_sweep("a", &arc, rv_now()).unwrap()["ids"], json!(["m000"]));
 }
 
+fn deleted_folders() -> serde_json::Value {
+    json!([{"id":"IN","name":"Inbox","role":"inbox","parentFolderId":""},
+        {"id":"DEL","name":"Deleted Items","role":"trash","parentFolderId":""},
+        {"id":"ARC","name":"Archive","role":"archive","parentFolderId":""},
+        {"id":"NEWS","name":"Deleted Items / News","role":"","parentFolderId":"DEL"},
+        {"id":"OLD","name":"Deleted Items / News / Old","role":"","parentFolderId":"NEWS"}])
+}
+
+/// A rule aimed at a folder inside Deleted Items does nothing, in any way it
+/// could reach one: by name, as a subfolder, as any folder, run by hand, or
+/// as where it moves mail. The list marks it, and saving one is refused.
+#[test]
+fn rules_leave_folders_inside_deleted_items_alone_and_say_so() {
+    let (_t, s) = rv_store(deleted_folders(), "outlook");
+    for (id, folder) in [("a", "NEWS"), ("b", "OLD"), ("c", "IN")] {
+        rv_add(&s, id, folder, "p@shop.test", "x", "2026-11-01");
+    }
+    let rule = |id: &str, folder: &str, sub: bool, to: &str| json!({"id":id,"name":id,"enabled":true,"order":1,"folder":folder,
+        "includeSubfolders":sub,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"age","op":"older than","value":"10"}],
+        "actions":[{"type":"move","value":to}]});
+    rv_rule(&s, rule("named", "NEWS", true, "ARC"));
+    rv_rule(&s, rule("into", "IN", false, "NEWS"));
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(["a", "b", "c"].map(|id| rv_folder(&s, id)), ["NEWS", "OLD", "IN"]);
+    // By hand, on the folder or on every folder.
+    let any = json!({"id":"any","name":"any","enabled":true,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"}],"actions":[{"type":"move","value":"ARC"}]});
+    assert_eq!(s.run_rule_now("a", &any, Some("NEWS"), Some(true), None, None, rv_now()).unwrap(), 0);
+    assert_eq!(s.run_rule_now("a", &any, Some("*"), None, None, None, rv_now()).unwrap(), 1);
+    assert_eq!(["a", "b", "c"].map(|id| rv_folder(&s, id)), ["NEWS", "OLD", "ARC"]);
+    assert!(s.run_rule_now("a", &rule("x", "IN", false, "OLD"), None, None, None, None, rv_now()).is_err());
+    // Mail arriving there is left alone too.
+    let arriving = json!({"id":"m","folder":"OLD","subject":"x","from":{"emailAddress":{"address":"p@shop.test"}}});
+    let rules = [any.clone()];
+    assert!(crate::rules::matched_rules_in(&s.config("a").unwrap(), &rules, &arriving).is_empty());
+    // The list says which rules are aimed at a deleted folder.
+    let listed = s.items("a", "Rules", "", 0, &|| false).unwrap();
+    for entry in &listed {
+        assert_eq!(entry.rule_state, "warn", "{}", entry.title);
+        assert!(entry.subtitle.starts_with("Aimed at a deleted folder"), "{}", entry.title);
+    }
+    assert_eq!(listed.len(), 2);
+    let save = |mut rule: serde_json::Value| {
+        rule.as_object_mut().unwrap().remove("id");
+        crate::jobs::execute(&s, "a", json!({"op":"rule","body":rule})).map_err(|e| e.to_string())
+    };
+    for refused in [rule("y", "IN", false, "NEWS"), rule("z", "OLD", false, "ARC")] {
+        assert!(save(refused).is_err_and(|e| e.contains("Deleted Items")));
+    }
+    let mut off = rule("off", "OLD", false, "ARC");
+    off["enabled"] = json!(false);
+    assert!(save(off).is_ok(), "a rule can still be turned off");
+}
+
+/// After a pass, the next looks only at mail changed since and mail that has
+/// just grown old enough, and still finds both.
+#[test]
+fn the_next_pass_finds_newly_old_and_changed_mail() {
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    rv_rule(&s, json!({"id":"r","name":"old","enabled":true,"order":1,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"age","op":"older than","value":"10"}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+    rv_add(&s, "soon", "Inbox", "p@shop.test", "x", "2026-12-12");
+    rv_add(&s, "later", "Inbox", "p@shop.test", "x", "2026-12-19");
+    rv_add(&s, "elsewhere", "News", "p@shop.test", "x", "2026-10-01");
+    s.run_sweeps("a", rv_now()).unwrap();
+    assert_eq!(["soon", "later", "elsewhere"].map(|id| rv_folder(&s, id)), ["Inbox", "Inbox", "News"]);
+    // A day on, "soon" is old enough; nothing else changed.
+    let day = 86_400_000_000;
+    s.run_sweeps("a", rv_now() + day).unwrap();
+    assert_eq!(["soon", "later"].map(|id| rv_folder(&s, id)), ["Archive", "Inbox"]);
+    // Old mail moved into the inbox is found as changed.
+    s.user_mail_action("a", "elsewhere", &json!({"type":"move","value":"Inbox"})).unwrap();
+    s.run_sweeps("a", rv_now() + day + 1).unwrap();
+    assert_eq!(rv_folder(&s, "elsewhere"), "Archive");
+    // Nothing found twice: moved back, it stays.
+    s.user_mail_action("a", "soon", &json!({"type":"move","value":"Inbox"})).unwrap();
+    s.run_sweeps("a", rv_now() + 2 * day).unwrap();
+    assert_eq!(rv_folder(&s, "soon"), "Inbox");
+    // A changed rule goes over everything again.
+    rv_rule(&s, json!({"id":"r","name":"older","enabled":true,"order":1,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "activeSince":1,"conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"age","op":"older than","value":"1"}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+    s.run_sweeps("a", rv_now() + 2 * day + 1).unwrap();
+    assert_eq!(["soon", "later"].map(|id| rv_folder(&s, id)), ["Archive", "Archive"]);
+}
+
+/// Keeping the latest goes over the folder again when mail arrives there.
+#[test]
+fn keeping_the_latest_follows_new_mail_between_passes() {
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    rv_rule(&s, json!({"id":"k","name":"keep","enabled":true,"order":1,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"equals","value":"p@shop.test"},{"field":"keepLatest","op":"keep","value":"1"}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+    rv_add(&s, "one", "Inbox", "p@shop.test", "x", "2026-12-01");
+    s.run_sweeps("a", rv_now()).unwrap();
+    s.run_sweeps("a", rv_now() + 1).unwrap();
+    assert_eq!(rv_folder(&s, "one"), "Inbox");
+    rv_add(&s, "two", "Inbox", "p@shop.test", "x", "2026-12-02");
+    s.run_sweeps("a", rv_now() + 2).unwrap();
+    assert_eq!(["one", "two"].map(|id| rv_folder(&s, id)), ["Archive", "Inbox"]);
+}
+
+/// 1,000 rules over 200,000 messages. The first pass goes over every
+/// message once; the next ones only over what changed or has just grown old.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "times an optimized build")]
+fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
+    use std::time::{Duration, Instant};
+    let (_t, s) = rv_store(rv_folders(), "imap");
+    // 990 rules that each file one sender's news and stop more rules, eight
+    // that stop for a subject from anyone, one that keeps a list's latest
+    // five, and last one that archives inbox mail older than 30 days.
+    let rule = |id: String, order: usize, stop: bool, conditions: serde_json::Value, to: &str| {
+        json!({"id":id,"name":id,"enabled":true,"order":order,"mode":"all","stop":stop,"exceptions":[],
+            "conditions":conditions,"actions":[{"type":"move","value":to}]})
+    };
+    for i in 0..990 {
+        rv_rule(&s, rule(format!("s{i:04}"), i, true, json!([{"field":"sender","op":"equals","value":format!("p{i}@shop.test")},
+            {"field":"subject","op":"regex","value":"^(news|deal)"}]), "News"));
+    }
+    for i in 0..8 {
+        rv_rule(&s, rule(format!("t{i}"), 990 + i, true, json!([{"field":"subject","op":"contains","value":format!("urgent {i}")}]), "News"));
+    }
+    rv_rule(&s, rule("keep".into(), 998, false, json!([{"field":"sender","op":"equals","value":"list@news.test"},
+        {"field":"keepLatest","op":"keep","value":"5"}]), "Trash"));
+    rv_rule(&s, json!({"id":"age","name":"age","enabled":true,"order":999,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"age","op":"older than","value":"30"},{"field":"subject","op":"contains","value":" "}],
+        "actions":[{"type":"move","value":"Archive"}]}));
+    assert_eq!(s.rules("a").unwrap().len(), 1000);
+    let day = 86_400_000_000i64;
+    let message = |i: usize, at: i64| {
+        let from = if i % 97 == 0 { "list@news.test".to_owned() } else { format!("p{}@shop.test", i % 1500) };
+        let date = chrono::DateTime::from_timestamp_micros(at - (i % 400) as i64 * day - i as i64).unwrap().to_rfc3339();
+        json!({"folder":"Inbox","subject":if i % 2 == 0 { format!("news {i}") } else { format!("hello {i}") },
+            "from":{"emailAddress":{"address":from}},"receivedDateTime":date,"isRead":false})
+    };
+    let n = 200_000;
+    let start = Instant::now();
+    for chunk in (0..n).collect::<Vec<_>>().chunks(10_000) {
+        s.ingest_many("a", chunk.iter().map(|&i| (format!("m{i:06}"), message(i, rv_now()))).collect()).unwrap();
+    }
+    let stored = start.elapsed();
+    let timed = |at: i64| {
+        let start = Instant::now();
+        s.run_sweeps("a", at).unwrap();
+        start.elapsed()
+    };
+    let first = timed(rv_now());
+    let again = timed(rv_now() + 60_000_000);
+    let added: Vec<_> = (n..n + 100).map(|i| (format!("m{i:06}"), message(i, rv_now() + day))).collect();
+    s.ingest_many("a", added).unwrap();
+    let after_new_mail = timed(rv_now() + day);
+    println!(
+        "1,000 rules over {n} messages: stored in {stored:?}; first pass {first:?}; next with nothing new {again:?}; \
+         next a day on with 100 new {after_new_mail:?}"
+    );
+    // Stopped by a sender's rule: stays. No rule before it: archived.
+    assert_eq!(rv_folder(&s, "m000440"), "Inbox", "p440's news stops the later rules");
+    assert_eq!(rv_folder(&s, "m001001"), "Archive");
+    assert!(first < Duration::from_secs(120), "{first:?}");
+    assert!(again < Duration::from_secs(2), "{again:?}");
+    assert!(after_new_mail < Duration::from_secs(5), "{after_new_mail:?}");
+}
