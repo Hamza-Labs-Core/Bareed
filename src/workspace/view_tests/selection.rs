@@ -266,3 +266,121 @@ fn persisted_ribbon_hidden_deduplicates_and_guarantees_at_least_one_visible_butt
     );
     assert!(hidden.len() < all.len());
 }
+
+#[test]
+fn multi_selection_across_physical_folders_in_all_folders_search_acts_on_both() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut in_projects = message("Budget Q1", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "");
+    in_projects["folder"] = json!("Projects");
+    let mut v = View::new(
+        false,
+        &[
+            ("a", message("Budget Q2", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", in_projects),
+        ],
+    );
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Projects","name":"Projects","role":""},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    v.store.change_folders("a", Some(&folders), None).unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    // Search across All folders so rows from Inbox and Projects appear together.
+    v.ui.set_search_scope("All folders".into());
+    v.ui.set_search("Budget".into());
+    v.w.search(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["a", "b"]);
+
+    // Select both rows (a in Inbox, b in Projects).
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, true]);
+
+    // 1. Mark read acts on BOTH messages across physical folders.
+    let read_job = v.command("Mark read").unwrap().unwrap();
+    assert_eq!(read_job["op"], "selection");
+    let read_done = run_job(&v, read_job);
+    assert_eq!(read_done["messages"], 2);
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["isRead"], true);
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["isRead"], true);
+
+    // 2. Archive moves BOTH messages across physical folders, and Undo restores each to its own folder!
+    let arch_job = v.command("Archive").unwrap().unwrap();
+    assert_eq!(arch_job["op"], "selection");
+    let arch_done = run_job(&v, arch_job);
+    assert_eq!(arch_done["messages"], 2);
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Archive");
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Archive");
+    run_job(&v, json!({"op":"undo-mail"}));
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Inbox");
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Projects");
+
+    // 3. Trash moves BOTH messages across physical folders.
+    let trash_job = v.command("Trash").unwrap().unwrap();
+    assert_eq!(trash_job["op"], "selection");
+    let trash_done = run_job(&v, trash_job);
+    assert_eq!(trash_done["messages"], 2);
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Trash");
+    assert_eq!(v.store.record("a", "Mail", "b").unwrap()["folder"], "Trash");
+}
+
+#[test]
+fn ctrl_up_down_shows_visual_cursor_and_announces_target_before_ctrl_space() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = three();
+    v.w.pick(0, &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_cursor(), -1);
+    assert_eq!(v.ui.get_selection_cursor_announcement(), "");
+
+    // Press Ctrl+Down BEFORE Ctrl+Space: cursor moves to row 1 (Bob / Second),
+    // visibly exposed via selection-cursor and announced via live region & row accessible-label.
+    v.w.shortcut("Move selection cursor down", &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_cursor(), 1);
+    assert!(picked(&v).iter().all(|p| !p), "Ctrl+Down alone does not toggle selection");
+    let ann = v.ui.get_selection_cursor_announcement().to_string();
+    assert!(
+        ann.contains("Second") && ann.contains("not selected"),
+        "expected cursor announcement for unselected row 1, got: {ann:?}"
+    );
+
+    v.ui.show().unwrap();
+    slint::platform::update_timers_and_animations();
+    let rows: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows[1].accessible_label().unwrap_or_default().contains("focus cursor"),
+        "cursor target row must expose focus cursor in accessible-label: {:?}",
+        rows[1].accessible_label()
+    );
+    let live: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::selection-cursor-live").collect();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].accessible_label().unwrap_or_default(), ann);
+
+    // Now press Ctrl+Space: row 1 becomes selected, cursor remains on row 1, and announcement updates.
+    v.w.shortcut("Toggle row selection", &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, true, false]);
+    assert_eq!(v.ui.get_selection_cursor(), 1);
+    let ann_selected = v.ui.get_selection_cursor_announcement().to_string();
+    assert!(
+        ann_selected.contains("Second") && ann_selected.contains("selected") && !ann_selected.contains("not selected"),
+        "expected selected cursor announcement, got: {ann_selected:?}"
+    );
+    slint::platform::update_timers_and_animations();
+    let rows_after: Vec<_> =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect();
+    let lbl = rows_after[1].accessible_label().unwrap_or_default();
+    assert!(
+        lbl.contains("selected") && lbl.contains("focus cursor"),
+        "selected cursor row should announce both selected and focus cursor: {lbl:?}"
+    );
+
+    // Plain keyboard navigation clears the selection cursor and announcement.
+    v.w.shortcut("Next item", &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_cursor(), -1);
+    assert_eq!(v.ui.get_selection_cursor_announcement(), "");
+    v.ui.hide().unwrap();
+}

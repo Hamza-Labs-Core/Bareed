@@ -73,10 +73,16 @@ fn graph_recovers_the_picked_deleted_items_into_deleted_items() {
     assert_eq!(items[0], json!({"id":"gone-2","subject":"New","from":"Bob","address":"bob@x.test","received":"2026-12-01T09:00:00Z"}));
     assert_eq!(items[1]["id"], "gone-1");
     assert!(writes(&log).is_empty(), "listing changes nothing");
-    // Only the picked item, and only one still recoverable, is restored.
+    // Only the picked item, and only one still recoverable, is restored;
+    // missing requested IDs are explicitly reported in failed / failedIds.
     let (events, result) = run_with(json!({"op":"recover-deleted","ids":["gone-2","made-up"],"config":outlook(&url, &url)}), &[]);
     result.unwrap();
-    assert_eq!(events.last().unwrap()["recovered"], 1);
+    let last = events.last().unwrap();
+    assert_eq!(last["recovered"], 1);
+    assert_eq!(last["recoveredIds"], json!(["gone-2"]));
+    assert_eq!(last["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(last["failedIds"], json!(["made-up"]));
+    assert_eq!(last["failed"][0]["missing"], true);
     let w = writes(&log);
     assert_eq!(w.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["/v1.0/me/messages/gone-2/move"]);
     assert!(w.iter().all(|r| r.2.contains("deleteditems")));

@@ -3216,6 +3216,8 @@ impl Workspace {
         self.extra_rows.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
+        ui.set_selection_cursor(-1);
+        ui.set_selection_cursor_announcement("".into());
         self.open_intent = None;
         self.auto_read_keep = None;
         self.auto_read_pending = None;
@@ -7788,8 +7790,12 @@ impl Workspace {
                 self.reconcile_extra_rows(ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-                let source = self.picked_row().map(|i| self.entries[i].folder.as_str())
-                    .filter(|f| !f.is_empty()).unwrap_or(&self.folder);
+                let source = if target.cross_folder {
+                    ""
+                } else {
+                    self.picked_row().map(|i| self.entries[i].folder.as_str())
+                        .filter(|f| !f.is_empty()).unwrap_or(&self.folder)
+                };
                 let change = match action {
                     "Pin" | "Unpin" => json!({"type":action.to_lowercase()}),
                     "Toggle read" => json!({"type":if target.unread{"mark read"}else{"mark unread"}}),
@@ -11631,6 +11637,8 @@ impl Workspace {
                     cur.saturating_sub(1)
                 };
                 self.range_head = Some(next);
+                self.sync_selection_cursor(ui);
+                self.announce_selection_cursor(next, ui);
                 self.reveal(next, ui);
             }
             "Toggle row selection" if self.section == "Mail" => {
@@ -11643,6 +11651,7 @@ impl Workspace {
                     .unwrap_or(anchor);
                 if target != anchor {
                     self.pick_with(target, true, false, ui)?;
+                    self.announce_selection_cursor(target, ui);
                 } else if let Some((next_id, next_child)) = self.extra_rows.first().cloned() {
                     if let Some(next_idx) = self
                         .entries
@@ -11719,6 +11728,9 @@ impl Workspace {
         let mut request = target.job(&self.folder, Value::Null);
         if target.selection {
             request["body"]["selection"] = json!(true);
+            if op == "wake" && self.folder == "@snoozed" {
+                request["body"]["folder"] = json!("@snoozed");
+            }
         }
         request["op"] = json!(op);
         request["at"] = at;
@@ -11736,12 +11748,52 @@ impl Workspace {
                 .iter()
                 .any(|(id, child)| *id == row.id && *child == row.child)
     }
+    /// Syncs the keyboard multi-selection cursor row index to `Desktop`.
+    fn sync_selection_cursor(&self, ui: &Desktop) {
+        let idx = if self.section == "Mail" {
+            self.range_head
+                .filter(|&h| h < self.entries.len())
+                .map(|h| h as i32)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        if ui.get_selection_cursor() != idx {
+            ui.set_selection_cursor(idx);
+        }
+        if idx < 0 && !ui.get_selection_cursor_announcement().is_empty() {
+            ui.set_selection_cursor_announcement("".into());
+        }
+    }
+    /// Announces the keyboard selection cursor target (`Ctrl+Up/Down`) via the
+    /// polite live region so screen readers report which row `Ctrl+Space` acts on.
+    fn announce_selection_cursor(&self, row: usize, ui: &Desktop) {
+        let Some(entry) = self.entries.get(row) else {
+            ui.set_selection_cursor_announcement("".into());
+            return;
+        };
+        let label = if !entry.subtitle.is_empty() && !entry.title.is_empty() {
+            format!("{} {}", entry.subtitle, entry.title)
+        } else if !entry.title.is_empty() {
+            entry.title.clone()
+        } else {
+            entry.subtitle.clone()
+        };
+        let text = if self.is_row_selected(row) {
+            crate::i18n::tr1("Focus cursor on {}, selected", &label)
+        } else {
+            crate::i18n::tr1("Focus cursor on {}, not selected", &label)
+        };
+        ui.set_selection_cursor_announcement(text.into());
+    }
     /// Clears multi-selection extras and resets keyboard range cursor.
     fn clear_extra_rows(&mut self, ui: &Desktop) {
         self.range_head = None;
         if !self.extra_rows.is_empty() {
             self.extra_rows.clear();
             self.sync_multi(ui);
+        } else {
+            self.sync_selection_cursor(ui);
         }
     }
     /// Reconciles `extra_rows` against the current `self.entries` model,
@@ -11764,9 +11816,7 @@ impl Workspace {
             }
             seen.insert((id.clone(), *child))
         });
-        if self.extra_rows.is_empty() {
-            self.range_head = None;
-        } else if self.range_head.is_some_and(|h| h >= self.entries.len()) {
+        if self.range_head.is_some_and(|h| h >= self.entries.len()) {
             self.range_head = None;
         }
         self.sync_multi(ui);
@@ -11776,6 +11826,15 @@ impl Workspace {
         if self.section != "Mail" {
             return Some(target);
         }
+        let mut distinct_folders: std::collections::HashSet<&str> = Default::default();
+        if let Some(anchor) = self.entries.iter().find(|e| e.id == self.row_id && e.child == self.row_child) {
+            if !anchor.folder.is_empty() && !is_virtual_folder(&anchor.folder, &self.current().folders) {
+                distinct_folders.insert(anchor.folder.as_str());
+                for m in &target.messages {
+                    target.message_folders.insert(m.clone(), anchor.folder.clone());
+                }
+            }
+        }
         // Rows picked with Ctrl or Shift go along, each with all its messages.
         let mut extra = false;
         for (id, child) in &self.extra_rows {
@@ -11783,8 +11842,16 @@ impl Workspace {
                 continue;
             }
             let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
+            let row_phys = (!row.folder.is_empty() && !is_virtual_folder(&row.folder, &self.current().folders))
+                .then_some(row.folder.as_str());
+            if let Some(rf) = row_phys {
+                distinct_folders.insert(rf);
+            }
             let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
             for m in ids {
+                if let Some(rf) = row_phys {
+                    target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                }
                 if !target.messages.contains(&m) {
                     target.messages.push(m);
                     extra = true;
@@ -11796,6 +11863,16 @@ impl Workspace {
         if extra {
             target.selection = true;
             target.conversation.clear();
+            let spans_folders = distinct_folders.len() > 1
+                || (self.in_virtual_folder() && self.folder != "@snoozed")
+                || (!self.folder.is_empty()
+                    && distinct_folders.iter().any(|f| *f != self.folder.as_str()));
+            target.cross_folder = spans_folders;
+            if !spans_folders {
+                target.message_folders.clear();
+            }
+        } else {
+            target.message_folders.clear();
         }
         Some(target)
     }
@@ -11835,6 +11912,7 @@ impl Workspace {
         if !ui.get_row_multi().iter().eq(flags.iter().copied()) {
             ui.set_row_multi(model(flags));
         }
+        self.sync_selection_cursor(ui);
     }
     fn clear_thread(&mut self, ui: &Desktop) {
         self.thread.clear();
@@ -13058,11 +13136,25 @@ struct ListTarget {
     flagged: bool,
     /// Several rows picked with Ctrl or Shift: every message of them.
     selection: bool,
+    /// True when a multi-selection spans physical folders (e.g. All folders
+    /// search or virtual views), so `selection` validates per-message folders
+    /// instead of restricting all rows to one single folder.
+    cross_folder: bool,
+    /// Per-message expected physical folder when `cross_folder` is true.
+    message_folders: std::collections::BTreeMap<String, String>,
 }
 impl ListTarget {
     fn job(&self, folder: &str, change: Value) -> Value {
         if self.selection {
-            json!({"op":"selection","body":{"folder":folder,"messages":self.messages,"action":change}})
+            if self.cross_folder {
+                let mut body = json!({"folder":"","messages":self.messages,"action":change});
+                if !self.message_folders.is_empty() {
+                    body["folders"] = json!(self.message_folders);
+                }
+                json!({"op":"selection","body":body})
+            } else {
+                json!({"op":"selection","body":{"folder":folder,"messages":self.messages,"action":change}})
+            }
         } else if self.conversation.is_empty() {
             json!({"op":"mail","id":self.messages[0],"body":change})
         } else {
@@ -13096,6 +13188,8 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
             unread: row.unread,
             flagged: row.flagged || (shown_flag && row.members.iter().any(|m| m == shown_id)),
             selection: false,
+            cross_folder: false,
+            message_folders: Default::default(),
         });
     }
     let current = row.id == shown_id && shown.is_object();
@@ -13105,6 +13199,8 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         unread: if current { shown["isRead"] != true } else { row.unread },
         flagged: if current { shown_flag } else { row.flagged },
         selection: false,
+        cross_folder: false,
+        message_folders: Default::default(),
     })
 }
 /// Builds the print job for the current Mail or Drafts selection:

@@ -2409,6 +2409,9 @@ export component Desktop inherits Window {
     // Rows picked besides the one shown, with Ctrl or Shift: the toolbar
     // acts on all of them.
     in property <[bool]> row-multi;
+    // Active keyboard focus cursor row for Ctrl+Up/Down before Ctrl+Space.
+    in property <int> selection-cursor: -1;
+    in property <string> selection-cursor-announcement;
     callback pick-row(int, bool, bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-favorite-folder(int); callback toggle-favorite-folder(int); callback remove-favorite-folder(int); callback select-account(int);
     pure callback highlight-sieve(string) -> styled-text;
@@ -3503,6 +3506,15 @@ export component Desktop inherits Window {
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
                     list-scroll := ScrollView { content-width:self.width;vertical-stretch:1;
+                        // Polite live region announcing Ctrl+Up/Down selection cursor moves.
+                        selection-cursor-live := Rectangle {
+                            width: 0px;
+                            height: 0px;
+                            clip: true;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                            accessible-label: root.selection-cursor-announcement;
+                        }
                         // Positive sentinel (content-y is always <= 0px): allows keyboard
                         // reveal() to scroll without dismissing the newly focused row's
                         // pending badge tip, while any user scroll dismisses it immediately.
@@ -3540,6 +3552,7 @@ export component Desktop inherits Window {
                                 property <int> i: root.mode == "Rules" ? r.rule-group : j;
                                 property <bool> is-picked: root.mode == "Rules" ? mailrow.i == root.rule-pick-source : mailrow.i == root.picked;
                                 property <bool> in-multi: root.mode != "Rules" && j < root.row-multi.length && root.row-multi[j];
+                                property <bool> is-cursor: root.mode == "Mail" && root.selection-cursor >= 0 && mailrow.i == root.selection-cursor;
                                 property <bool> row-selected: mailrow.is-picked || mailrow.in-multi;
                                 property <string> base-accessible-label: r.verified ? (
                                     r.count > 1 ? (
@@ -3552,7 +3565,10 @@ export component Desktop inherits Window {
                                 ) : (
                                     r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title
                                 );
-                                height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: mailrow.is-picked || mailrow.in-multi ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0);
+                                background: mailrow.is-picked || mailrow.in-multi ? Colors.paper : (mailrow.is-cursor || rh.has-hover) ? Colors.hover : Colors.list;
+                                border-width: mailrow.is-cursor ? 2px : 0px;
+                                border-color: mailrow.is-cursor ? Colors.accent : transparent;
                                 if mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 if mailrow.in-multi && !mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent.transparentize(0.5);}
                                 rh := TouchArea {
@@ -3733,7 +3749,13 @@ export component Desktop inherits Window {
                                 accessible-role:button;
                                 accessible-checkable: root.mode == "Mail";
                                 accessible-checked: root.mode == "Mail" && mailrow.row-selected;
-                                accessible-label: root.mode == "Mail" && mailrow.in-multi ? @tr("{}, selected", mailrow.base-accessible-label) : mailrow.base-accessible-label;
+                                accessible-label: root.mode == "Mail" ? (
+                                    mailrow.is-cursor ? (
+                                        mailrow.row-selected ? @tr("{}, selected, focus cursor", mailrow.base-accessible-label)
+                                                             : @tr("{}, focus cursor", mailrow.base-accessible-label)
+                                    ) : mailrow.in-multi ? @tr("{}, selected", mailrow.base-accessible-label)
+                                                         : mailrow.base-accessible-label
+                                ) : mailrow.base-accessible-label;
                                 accessible-action-default => {
                                     if (!root.modal-open) {
                                         root.kb-nav = false;

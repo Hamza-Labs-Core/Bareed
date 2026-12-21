@@ -1162,10 +1162,26 @@ pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
     out
 }
 pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
+    let listed = c.list()?;
+    build_folders(config, c, listed)
+}
+
+/// Like [`folders`], but uses [`Imap::list_checked`] and fails closed if any
+/// `LIST` line is malformed so post-mutation refreshes never prune unrelated
+/// cached folders from an incomplete server response.
+pub fn folders_checked(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
+    let listed = checked_list(c)?;
+    build_folders(config, c, listed)
+}
+
+fn build_folders(
+    config: &Value,
+    c: &mut Imap,
+    listed: Vec<(Vec<String>, String, String)>,
+) -> Result<Vec<Value>> {
     let proton = config["provider"] == "proton";
     let has_gmail_ext = config["provider"] == "imap" && c.has("X-GM-EXT-1");
     let (prefix, _) = c.namespace()?;
-    let listed = c.list()?;
     // Pass 1: collect selectable folders and record which special-use roles the server
     // explicitly advertised via RFC 6154 flags so a user-created folder named "Sent" or
     // "Drafts" can NEVER usurp or duplicate a server-assigned role.
@@ -2606,6 +2622,14 @@ pub fn folder_command(config: &Value, c: &mut Imap, op: &str, data: &Value) -> R
             return Err(crate::i18n::tr("This mailbox has no Deleted Items folder.").into());
         }
         op = "folder-move";
+    }
+    if let Some(expected_validity) = data["expectedValidity"].as_u64() {
+        if matches!(op, "folder-rename" | "folder-delete" | "folder-move") && !id.is_empty() {
+            let meta = c.select(&id, true)?;
+            if meta.validity != expected_validity {
+                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            }
+        }
     }
     match op {
         "folder" => {

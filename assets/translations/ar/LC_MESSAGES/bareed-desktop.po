@@ -7314,3 +7314,30 @@ msgstr[2] "تم تغيير رسالتين."
 msgstr[3] "تم تغيير {} رسائل."
 msgstr[4] "تم تغيير {} رسالة."
 msgstr[5] "تم تغيير {} رسالة."
+
+msgid "This item is no longer available to recover."
+msgstr "لم يعد هذا العنصر متاحاً للاستعادة."
+
+msgid "Recovered {} of {} items to Deleted Items. {} could not be recovered."
+msgstr "تمت استعادة {} من {} عنصراً إلى العناصر المحذوفة. تعذرت استعادة {}."
+
+msgid "Could not recover {} item."
+msgid_plural "Could not recover {} items."
+msgstr[0] "لم تتعذر استعادة أي عنصر."
+msgstr[1] "تعذرت استعادة عنصر واحد."
+msgstr[2] "تعذرت استعادة عنصرين."
+msgstr[3] "تعذرت استعادة {} عناصر."
+msgstr[4] "تعذرت استعادة {} عنصراً."
+msgstr[5] "تعذرت استعادة {} عنصر."
+
+msgid "{}, selected, focus cursor"
+msgstr "{}، محدد، مؤشر التركيز"
+
+msgid "{}, focus cursor"
+msgstr "{}، مؤشر التركيز"
+
+msgid "Focus cursor on {}, selected"
+msgstr "مؤشر التركيز على {}، محدد"
+
+msgid "Focus cursor on {}, not selected"
+msgstr "مؤشر التركيز على {}، غير محدد"

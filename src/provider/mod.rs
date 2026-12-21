@@ -952,17 +952,24 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "recover-deleted" => {
                     // Only the items picked, and only ones still recoverable.
-                    // Record per-item outcomes so partial success refreshes
-                    // restored items and offers only failed items for retry.
-                    let picked: std::collections::HashSet<String> =
-                        data["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    // Record per-item outcomes (including requested IDs absent
+                    // from the fresh listing) so missing items are reported as
+                    // failed instead of silently dropped.
+                    let mut requested = vec![];
+                    let mut picked = std::collections::HashSet::new();
+                    for id in data["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !id.is_empty() && picked.insert(id.to_owned()) {
+                            requested.push(id.to_owned());
+                        }
+                    }
                     let mut items = vec![];
+                    let mut found_ids = std::collections::HashSet::new();
                     g.pages(
                         "/me/mailFolders/recoverableitemsdeletions/messages",
                         &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
                         |m| {
                             let id = val(&m, "/id");
-                            if !id.is_empty() && picked.contains(&id) {
+                            if !id.is_empty() && picked.contains(&id) && found_ids.insert(id.clone()) {
                                 items.push(json!({
                                     "id": id,
                                     "subject": val(&m, "/subject"),
@@ -989,6 +996,19 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                                 item["error"] = json!(e.to_string());
                                 failed.push(item);
                             }
+                        }
+                    }
+                    for id in &requested {
+                        if !found_ids.contains(id) {
+                            failed.push(json!({
+                                "id": id,
+                                "subject": "",
+                                "from": "",
+                                "address": "",
+                                "received": "",
+                                "missing": true,
+                                "error": crate::i18n::tr("This item is no longer available to recover."),
+                            }));
                         }
                     }
                     let failed_ids: Vec<String> = failed.iter().map(|f| val(f, "/id")).collect();
@@ -1252,7 +1272,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "queue" => queue(io, &config, &mut c),
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
                     let outcome = imap::folder_command(&config, &mut c, &op, &data)?;
-                    let mut out = json!({"folders":imap::folders(&config, &mut c)?});
+                    let mut out = json!({"folders":imap::folders_checked(&config, &mut c)?});
                     if let Some((from, to, delim)) = outcome.renamed {
                         out["renamedFrom"] = json!(from);
                         out["renamedTo"] = json!(to);
@@ -1263,7 +1283,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "recover-deleted" | "recover-list" => Err("Recovering deleted items needs a Microsoft account.".into()),
                 "folder" if !val(&data, "/parent").is_empty() => {
                     let outcome = imap::folder_command(&config, &mut c, &op, &data)?;
-                    let mut out = json!({"folders":imap::folders(&config, &mut c)?,"created":outcome.created});
+                    let mut out = json!({"folders":imap::folders_checked(&config, &mut c)?,"created":outcome.created});
                     if let Some(created_id) = outcome.created_id {
                         out["createdId"] = json!(created_id);
                     }
@@ -1273,10 +1293,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let name = val(&data, "/name");
                     let created = imap::create_folder_checked(&config, &mut c, &name);
                     let (folders, was_created, created_id) = match created {
-                        Ok((target, true)) => (imap::folders(&config, &mut c)?, true, Some(target)),
-                        Ok((_, false)) => (imap::folders(&config, &mut c)?, false, None),
+                        Ok((target, true)) => (imap::folders_checked(&config, &mut c)?, true, Some(target)),
+                        Ok((_, false)) => (imap::folders_checked(&config, &mut c)?, false, None),
                         Err(e) if data["ensure"] == true => {
-                            let folders = imap::folders(&config, &mut c)?;
+                            let folders = imap::folders_checked(&config, &mut c)?;
                             config["folders"] = json!(folders);
                             if crate::timed::folder(&config, "name", &name).is_none() {
                                 return Err(e);

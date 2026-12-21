@@ -188,6 +188,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-job",
     "folder-relocate",
     "folder-target",
+    "folder-tokens",
     "from",
     "from-ready",
     "focused-reindex",
@@ -3151,7 +3152,15 @@ impl Store {
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
         let tx = self.tx();
-        tx.put(key(&["account", id]), self.pack(config))?;
+        let ak = key(&["account", id]);
+        let prior = tx
+            .get_for_update(&ak, true)?
+            .and_then(|raw| self.unpack(&raw).ok())
+            .map(|c| c["folders"].clone());
+        tx.put(ak, self.pack(config))?;
+        if config["folders"].is_array() {
+            self.sync_folder_tokens_in_tx(&tx, id, prior.as_ref(), &config["folders"], &[])?;
+        }
         self.commit(tx)
     }
     /// Saves rotated sign-in tokens from a provider job into the account
@@ -3345,6 +3354,9 @@ impl Store {
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
+            if next_cfg["folders"].is_array() {
+                self.sync_folder_tokens_in_tx(&tx, &id, None, &next_cfg["folders"], &[])?;
+            }
             self.commit(tx)?;
             Ok(id)
         })
@@ -3506,6 +3518,13 @@ impl Store {
                         layout.revision += 1;
                         tx.put(layout_key, self.pack(&json!(layout)))?;
                     }
+                    self.sync_folder_tokens_in_tx(
+                        &tx,
+                        account,
+                        Some(&original["folders"]),
+                        &config["folders"],
+                        &[],
+                    )?;
                 }
                 tx.put(k, self.pack(&config))?;
                 self.commit(tx)?;
@@ -5947,8 +5966,18 @@ impl Store {
     }
 
     /// A toolbar command on several picked rows at once: each message
-    /// still in `folder` changes, as one change Undo puts back.
-    pub fn selection_action(&self, account: &str, folder: &str, ids: &[String], action: &Value) -> Result<(usize, bool)> {
+    /// matching `folder` (or, when `folder` is empty for cross-folder search /
+    /// virtual views, each message matching its own expected physical folder
+    /// if provided in `message_folders`, or any physical folder otherwise)
+    /// changes as one Undo group.
+    pub fn selection_action(
+        &self,
+        account: &str,
+        folder: &str,
+        message_folders: Option<&std::collections::HashMap<String, String>>,
+        ids: &[String],
+        action: &Value,
+    ) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
             "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize" | "classify" | "snooze" | "wake"
@@ -5958,7 +5987,7 @@ impl Store {
         if ids.is_empty() {
             return Err(crate::i18n::tr("Select an item first.").into());
         }
-        self.edit_mail(account, Some((folder, "")), ids, action, None, undo_order())
+        self.edit_mail_with_folders(account, Some((folder, "")), message_folders, ids, action, None, undo_order())
     }
 
     fn history(&self, account: &str) -> MailHistory {
@@ -6002,6 +6031,19 @@ impl Store {
 
     pub(crate) fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
         rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
+        self.edit_mail_with_folders(account, conversation, None, ids, action, rule, order)
+    }
+
+    pub(crate) fn edit_mail_with_folders(
+        &self,
+        account: &str,
+        conversation: Option<(&str, &str)>,
+        message_folders: Option<&std::collections::HashMap<String, String>>,
+        ids: &[String],
+        action: &Value,
+        rule: Option<Value>,
+        order: u64,
+    ) -> Result<(usize, bool)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = ids.to_vec();
@@ -6040,6 +6082,10 @@ impl Store {
                 if let Some((folder, "")) = conversation {
                     let folder_ok = if folder == "@snoozed" && action["type"] == "wake" {
                         old["wakeAt"].is_number()
+                    } else if let Some(expected) = message_folders.and_then(|m| m.get(*id)) {
+                        old["folder"] == expected.as_str()
+                    } else if folder.is_empty() {
+                        !val(old, "/folder").is_empty()
                     } else {
                         old["folder"] == folder
                     };

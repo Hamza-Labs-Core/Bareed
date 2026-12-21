@@ -895,7 +895,9 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     }
     let before_rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
     let before: Vec<String> = before_rows.iter().map(|f| val(f, "/id")).collect();
-    // Revalidate folder identity before executing an undo action.
+    // Revalidate folder identity (ID, monotonic local instance token, and IMAP
+    // UIDVALIDITY when known) before executing an undo action so Undo never
+    // acts on a deleted-and-recreated folder at the same path.
     if b["undoing"] == true {
         if let Some(expected) = b["expectedId"].as_str() {
             if expected != id {
@@ -904,6 +906,16 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         }
         if !before.iter().any(|f| f == &id) {
             return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+        }
+        if let Some(expected_token) = b["expectedToken"].as_u64() {
+            if s.folder_instance_token(account, &id)? != Some(expected_token) {
+                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            }
+        }
+        if let Some(expected_validity) = b["expectedValidity"].as_u64() {
+            if s.folder_cursor_validity(account, &id)? != Some(expected_validity) {
+                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            }
         }
     }
     // Undoing a new folder takes it away only while nothing is in it, and
@@ -935,6 +947,11 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         }
         if b["ifEmpty"] == true {
             req["ifEmpty"] = json!(true);
+        }
+        if b["undoing"] == true {
+            if let Some(expected_validity) = b["expectedValidity"].as_u64() {
+                req["expectedValidity"] = json!(expected_validity);
+            }
         }
         let reply = call(s, &config, req)?;
         let created_id = (reply["created"] == true)
@@ -981,10 +998,9 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         .filter(|f| !after.contains(*f) && !all_moves.contains_key(*f))
         .cloned()
         .collect();
-    s.relocate_folders(account, &rows, pins, sorted, &all_moves, &renamed, &gone)?;
+    let local = s.relocate_folders(account, &rows, pins, sorted, &all_moves, &renamed, &gone)?;
     let mut out = json!({"ok":true,"folders":rows,"renamed":renamed});
     if matches!(op, "folder-rename" | "folder-move") {
-        let local = s.rename_rule_folders(account, &renamed)?;
         let srv = server_rule_folders(s, &config, &names);
         let mut note = String::new();
         if local + srv.updated > 0 {
@@ -1021,7 +1037,7 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     }
     if b["undoing"] != true {
         let moved_ids = if op == "folder-delete" { &trashed } else { &renamed };
-        if let Some(inverse) = folder_inverse(
+        if let Some(mut inverse) = folder_inverse(
             &provider,
             op,
             b,
@@ -1030,11 +1046,29 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
             moved_ids,
             created_id.as_deref(),
         ) {
+            stamp_folder_undo_identity(s, account, &mut inverse)?;
             s.record_folder_undo(account, inverse);
             out["undoable"] = json!(true);
         }
     }
     Ok(out)
+}
+
+/// Captures the immutable folder instance generation token (and IMAP
+/// `UIDVALIDITY` when known) on a folder Undo inverse so Undo refuses to act
+/// if the folder is deleted and later recreated at the same path.
+fn stamp_folder_undo_identity(s: &Store, account: &str, inverse: &mut Value) -> Result<()> {
+    let target_id = val(inverse, "/body/id");
+    if target_id.is_empty() {
+        return Ok(());
+    }
+    if let Some(token) = s.ensure_folder_instance_token(account, &target_id)? {
+        inverse["body"]["expectedToken"] = json!(token);
+    }
+    if let Some(validity) = s.folder_cursor_validity(account, &target_id)? {
+        inverse["body"]["expectedValidity"] = json!(validity);
+    }
+    Ok(())
 }
 /// The folder job that puts a folder change back, from what the pane
 /// knew before it (`undo`: the folder's parent and name then): a new
@@ -4687,10 +4721,28 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let note = crate::print::launch(&path)?;
             return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
         }
-        // One change to the messages of a conversation the user saw in one folder.
+        // One change to the messages of picked rows (single-folder or across
+        // physical folders in All folders search / virtual views).
         "selection" => {
             let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
-            let (covered, recorded) = s.selection_action(account, &required(b, "/folder")?, &ids, &b["action"])?;
+            let folder = val(b, "/folder");
+            let message_folders: Option<std::collections::HashMap<String, String>> =
+                b["folders"].as_object().map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (k.clone(), s.to_owned()))
+                        })
+                        .collect()
+                });
+            let (covered, recorded) = s.selection_action(
+                account,
+                &folder,
+                message_folders.as_ref(),
+                &ids,
+                &b["action"],
+            )?;
             let mut result = json!({"messages":covered, "undoable":recorded,
                 "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", covered as i64)});
             if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
@@ -4783,7 +4835,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 let before: Vec<String> = config["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
                 let after: std::collections::HashSet<String> =
                     s.config(account)?["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
-                if let Some(inverse) = folder_inverse(
+                if let Some(mut inverse) = folder_inverse(
                     &provider,
                     "folder",
                     b,
@@ -4792,6 +4844,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     &Default::default(),
                     created_id.as_deref(),
                 ) {
+                    stamp_folder_undo_identity(s, account, &mut inverse)?;
                     s.record_folder_undo(account, inverse);
                     return Ok(json!({"ok":true,"undoable":true}));
                 }
@@ -4862,20 +4915,37 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let recovered_ids = result["recoveredIds"].clone();
             let failed = result["failed"].as_array().cloned().unwrap_or_default();
             let failed_ids = result["failedIds"].clone();
+            let retryable: Vec<Value> = failed
+                .iter()
+                .filter(|item| item["missing"] != true)
+                .cloned()
+                .collect();
             if count > 0 {
                 let _ = sync(s, account, now);
             }
             if !failed.is_empty() {
-                let note = if count > 0 {
+                let note = if count > 0 && !retryable.is_empty() {
                     let total = count + failed.len() as i64;
                     crate::i18n::tr_fmt(
                         "Recovered {} of {} items to Deleted Items. {} could not be recovered; retry the remaining items.",
                         &[&count, &total, &(failed.len() as i64)],
                     )
-                } else {
+                } else if count > 0 {
+                    let total = count + failed.len() as i64;
+                    crate::i18n::tr_fmt(
+                        "Recovered {} of {} items to Deleted Items. {} could not be recovered.",
+                        &[&count, &total, &(failed.len() as i64)],
+                    )
+                } else if !retryable.is_empty() {
                     crate::i18n::tr_n(
                         "Could not recover {} item. Try restoring it again.",
                         "Could not recover {} items. Try restoring them again.",
+                        failed.len() as i64,
+                    )
+                } else {
+                    crate::i18n::tr_n(
+                        "Could not recover {} item.",
+                        "Could not recover {} items.",
                         failed.len() as i64,
                     )
                 };
@@ -4886,7 +4956,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     "recoveredIds": recovered_ids,
                     "failed": failed,
                     "failedIds": failed_ids,
-                    "items": failed,
+                    "items": retryable,
                     "note": note,
                 }));
             }
@@ -9116,4 +9186,199 @@ fn recover_deleted_partial_success_syncs_recovered_and_offers_only_failed_for_re
     assert_eq!(done["ok"], true);
     assert_eq!(done["recovered"], 1);
     assert_eq!(done["failed"], json!([]));
+}
+
+#[test]
+fn folder_undo_refuses_to_act_on_deleted_and_recreated_folder_at_same_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "sample",
+        &json!({"id":"sample","provider":"sample","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},
+            {"id":"Projects","name":"Projects","role":""}
+        ]}),
+    )
+    .unwrap();
+    // 1. Create folder "Temp" with undo recorded (captures instance token T1).
+    let made = execute(&s, "sample", json!({"op":"folder","body":{"name":"Temp","undo":{}}})).unwrap();
+    assert_eq!(made["undoable"], true);
+    let token1 = s.folder_instance_token("sample", "Temp").unwrap().unwrap();
+    // 2. Delete "Temp" permanently (no undo recorded) and recreate "Temp" at the same path (token T2 > T1).
+    execute(&s, "sample", json!({"op":"folder-delete","body":{"id":"Temp","permanent":true}})).unwrap();
+    execute(&s, "sample", json!({"op":"folder","body":{"name":"Temp"}})).unwrap();
+    let token2 = s.folder_instance_token("sample", "Temp").unwrap().unwrap();
+    assert_ne!(token1, token2, "recreated folder at same path must get a new generation token");
+    // 3. Undo MUST refuse to delete the recreated "Temp" folder!
+    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
+    assert!(err.contains("changed"), "undo should refuse recreated folder: {err}");
+    assert!(
+        s.config("sample").unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "Temp"),
+        "recreated folder must remain intact"
+    );
+
+    // 4. Rename Projects -> Work (with undo), delete Work, recreate Work -> Undo must refuse to rename recreated Work!
+    let ren = execute(
+        &s,
+        "sample",
+        json!({"op":"folder-rename","body":{"id":"Projects","name":"Work","undo":{"name":"Projects"}}}),
+    )
+    .unwrap();
+    assert_eq!(ren["undoable"], true);
+    execute(&s, "sample", json!({"op":"folder-delete","body":{"id":"Work","permanent":true}})).unwrap();
+    execute(&s, "sample", json!({"op":"folder","body":{"name":"Work"}})).unwrap();
+    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
+    assert!(err.contains("changed"), "undo rename should refuse recreated folder: {err}");
+    assert!(
+        s.config("sample").unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "Work"),
+        "recreated Work folder must remain intact"
+    );
+}
+
+#[test]
+fn imap_post_mutation_malformed_list_refuses_to_prune_cached_folders() {
+    use crate::provider::fixtures::{cert, imap, ImapState};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        list_replies: VecDeque::from([
+            // Pre-mutation LIST succeeds cleanly.
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Projects""#.into(),
+                r#"(\HasNoChildren) "/" "KeepMe""#.into(),
+            ],
+            // Post-mutation LIST has a malformed line so KeepMe vanishes if parsed permissively!
+            vec![
+                r#"(\HasNoChildren) "/" "INBOX""#.into(),
+                r#"(\HasNoChildren) "/" "Work""#.into(),
+                "MALFORMED_UNPARSABLE_KEEPME_LINE".into(),
+            ],
+        ]),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state);
+    let cfg = json!({
+        "provider": "imap",
+        "email": "local@example.test",
+        "username": "local",
+        "password": "fixture",
+        "imapHost": "127.0.0.1",
+        "imapPort": port,
+        "imapTls": "STARTTLS",
+        "smtpHost": "127.0.0.1",
+        "smtpPort": "1",
+        "smtpTls": "STARTTLS",
+        "certificate": cert.pem,
+        "testPinnedTls": true,
+        "folders": [
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Projects","name":"Projects","role":""},
+            {"id":"KeepMe","name":"KeepMe","role":""}
+        ]
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(cfg).unwrap();
+    s.ingest(
+        &acct,
+        "m-keep",
+        json!({
+            "folder":"KeepMe","subject":"Important","isRead":true,
+            "receivedDateTime":"2026-12-01T09:00:00Z",
+            "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Post-mutation malformed LIST must fail closed and refuse to prune KeepMe or its cached mail!
+    let err = execute(
+        &s,
+        &acct,
+        json!({"op":"folder-rename","body":{"id":"Projects","name":"Work"}}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("incomplete folder list"), "{err}");
+    assert!(
+        s.config(&acct).unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "KeepMe"),
+        "unrelated cached folder KeepMe must not be pruned on malformed post-mutation LIST"
+    );
+    assert_eq!(s.record(&acct, "Mail", "m-keep").unwrap()["folder"], "KeepMe");
+}
+
+#[test]
+fn recover_deleted_reports_missing_requested_ids_as_failed() {
+    let (base, _log) = crate::provider::fixtures::http(move |r| {
+        let path = r.path.split('?').next().unwrap_or_default();
+        match (r.method.as_str(), path) {
+            ("GET", "/v1.0/me/mailFolders/recoverableitemsdeletions/messages") => (
+                200,
+                json!({"value":[
+                    {"id":"gone-1","subject":"First","receivedDateTime":"2026-11-01T09:00:00Z","from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}}}
+                ]})
+                .to_string(),
+            ),
+            ("POST", "/v1.0/me/messages/gone-1/move") => (200, json!({"id":"restored-1"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => (
+                200,
+                json!({"value":[
+                    {"id":"in","displayName":"Inbox","childFolderCount":0},
+                    {"id":"del","displayName":"Deleted Items","childFolderCount":0}
+                ]})
+                .to_string(),
+            ),
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"in","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id":"del","displayName":"Deleted Items"}).to_string()),
+            ("GET", p) if p.contains("/messages/delta") => (200, json!({"value":[],"@odata.deltaLink":"delta-1"}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "email": "me@outlook.com",
+            "homeId": "u.9188040d-6c67-4c5b-b112-36a304b66dad",
+            "oauth": {"accessToken": "live", "expiresAt": Utc::now().timestamp() + 3600, "refreshToken": "r"},
+            "folders": [
+                {"id": "in", "name": "Inbox", "role": "inbox"},
+                {"id": "del", "name": "Deleted Items", "role": "trash"}
+            ],
+            "testEnv": {"graph": format!("{base}/v1.0"), "authority": base}
+        }))
+        .unwrap();
+
+    // Request 2 IDs where 1 is absent from the fresh recoverable-items listing.
+    let res = execute(
+        &s,
+        &acct,
+        json!({"op":"recover-deleted","body":{"ids":["gone-1","gone-missing"]}}),
+    )
+    .unwrap();
+    assert_eq!(res["partial"], true);
+    assert_eq!(res["recovered"], 1);
+    assert_eq!(res["recoveredIds"], json!(["gone-1"]));
+    assert_eq!(res["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(res["failedIds"], json!(["gone-missing"]));
+    assert_eq!(res["failed"][0]["missing"], true);
+    assert_eq!(res["items"], json!([]), "missing items are not offered in retry dialog");
 }
