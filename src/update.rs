@@ -380,7 +380,7 @@ impl Partial {
             }
         }
         if !forget_partial(cache) {
-            return Err("Previous setup is still in use".into());
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
         }
         let partial = Partial { version: version.into(), sha256: asset.sha256.clone(), tag: None, used: 0 };
         partial.save(cache)?;
@@ -2456,7 +2456,7 @@ mod tests {
         //    later forget_installed removes both files cleanly.
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join("updates");
-        fs::create_dir_all(&cache).unwrap();
+        crate::security::directory(&cache).unwrap();
         let partial = Partial {
             version: CURRENT.into(),
             sha256: "00".repeat(32),
