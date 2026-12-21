@@ -596,6 +596,7 @@ pub fn format_folder_name(id: &str, name: &str, role: &str) -> String {
         "@star" => return tr("Starred").to_owned(),
         "@draft" => return tr("Drafts").to_owned(),
         "@scheduled" => return tr("Scheduled").to_owned(),
+        "@outbox" => return tr("Outbox").to_owned(),
         "@snoozed" => return tr("Snoozed").to_owned(),
         _ => {}
     }

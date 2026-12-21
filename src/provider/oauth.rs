@@ -340,13 +340,17 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
         }
         let detail = val(&body, "/error_description");
         let detail = crate::bidi::strip_bidi_controls(detail.lines().next().unwrap_or(""));
-        return Err(crate::i18n::tr_fmt(
+        let failed = crate::i18n::tr_fmt(
             "{} sign-in failed (HTTP {}). {}",
             &[&provider, &status, &detail],
         )
         .trim()
-        .to_owned()
-        .into());
+        .to_owned();
+        // The sign-in server is down or busy, not refusing: mail waits for it.
+        if status == 429 || status >= 500 {
+            return Err(Box::new(net::Unreachable(failed)));
+        }
+        return Err(failed.into());
     }
     Ok(body)
 }

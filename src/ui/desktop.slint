@@ -2321,6 +2321,9 @@ export component Desktop inherits Window {
         if (id == "Add account") { return @tr("Add account"); }
         if (id == "Enable directory photos") { return @tr("Enable directory photos"); }
         if (id == "Aliases") { return @tr("Aliases"); }
+        if (id == "Sender name") { return @tr("Sender name"); }
+        if (id == "Retry") { return @tr("Retry"); }
+        if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
@@ -2775,7 +2778,7 @@ export component Desktop inherits Window {
                             }
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
-                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover) ? Colors.hover : transparent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
@@ -2801,7 +2804,7 @@ export component Desktop inherits Window {
                             Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
                             for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
-                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled")));
+                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover) ? Colors.hover : transparent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
@@ -4585,6 +4588,7 @@ export component Desktop inherits Window {
                                     Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
                                         Image { width:15px; height:15px; source:Icons.accounts; colorize:Colors.chip-ink; } }
                                     Label { text:name; horizontal-stretch:1; }
+                                    IconAction { command:"Sender name"; hint:@tr("Sender name and reply-to address for {}", name); trigger=>{root.account-setting("Sender name", i);} }
                                     Action { text:@tr("Aliases"); hint:@tr("Aliases for {}", name); height:30px; trigger=>{root.account-setting("Aliases", i);} }
                                     Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
                                     Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
