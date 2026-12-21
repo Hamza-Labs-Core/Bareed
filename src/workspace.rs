@@ -28493,6 +28493,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         // blocked submenus keep Customize ribbon intact instead of corrupting menu-name
         // to "More", while Rules still opens its menu.
         ui.set_tools(ModelRc::default());
+        update_timers_and_animations();
         ui.invoke_open_menu("Customize ribbon".into(), 0.);
         update_timers_and_animations();
         ui.invoke_ribbon_run("Move".into());
