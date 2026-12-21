@@ -28483,14 +28483,18 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(*ran.borrow(), ["Archive", "Print"]);
         assert_eq!(ribbon_hidden(ui), "Print");
         assert_eq!(ui.get_menu_name(), "Customize ribbon");
+        assert!(ui.get_flyout().row_count() > 1);
         // Calling ribbon-run on a disabled command directly is also a no-op.
         ui.invoke_ribbon_run("Snooze".into());
         update_timers_and_animations();
         assert_eq!(*ran.borrow(), ["Archive", "Print"]);
         assert_eq!(ui.get_menu_name(), "Customize ribbon");
-        // When tools are temporarily empty, blocked submenus keep Customize ribbon intact
-        // instead of corrupting menu-name to "More", while Rules still opens its menu.
+        // When tools are temporarily empty, Customize ribbon can still be opened;
+        // blocked submenus keep Customize ribbon intact instead of corrupting menu-name
+        // to "More", while Rules still opens its menu.
         ui.set_tools(ModelRc::default());
+        ui.invoke_open_menu("Customize ribbon".into(), 0.);
+        update_timers_and_animations();
         ui.invoke_ribbon_run("Move".into());
         update_timers_and_animations();
         assert_eq!(ui.get_menu_name(), "Customize ribbon");
