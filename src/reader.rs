@@ -644,6 +644,7 @@ fn read_selected(
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
+                "drafts" if folder == "@outbox" => store.items(&account, "waiting", &query, page, &cancelled)?,
                 "Rules" => {
                     let mut all_rules = Vec::new();
                     for a in &accounts {

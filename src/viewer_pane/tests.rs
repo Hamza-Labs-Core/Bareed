@@ -369,10 +369,24 @@ fn a_removed_accounts_copy_is_taken_off_the_clipboard_and_no_other() {
 fn a_print_that_is_stuck_keeps_the_next_one_out() {
     // A print thread that has not ended, as one stuck in an engine has not.
     let stuck = viewers::PrintRun::begin();
-    assert!(!may_print());
+    assert!(may_print().is_none());
     // Turned away without taking the place.
     assert!(!PRINTING.load(Ordering::SeqCst));
     drop(stuck);
+    // The place is given back when the print is over, however it ends:
+    // also when the thread that holds it panics.
+    PRINTING.store(true, Ordering::SeqCst);
+    let place = PrintPlace;
+    let ended = std::thread::spawn(move || {
+        let _held = place;
+        panic!("a print that went wrong");
+    })
+    .join();
+    assert!(ended.is_err());
+    assert!(!PRINTING.load(Ordering::SeqCst));
+    // Nothing but that guard gives it back.
+    let source = include_str!("../viewer_pane.rs");
+    assert_eq!(source.matches("PRINTING.store(false").count(), 1);
 }
 
 #[test]
@@ -390,10 +404,68 @@ fn the_attachment_menu_lists_outlooks_items_in_outlooks_order() {
     };
     assert_eq!(menu("a.pdf", false), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all", "Copy"]);
     // A file Bareed does not show: nothing that needs its pages.
-    assert_eq!(menu("notes.txt", false), ["Open", "Save as", "Save all", "Copy"]);
+    assert_eq!(menu("song.mp3", false), ["Open", "Save as", "Save all", "Copy"]);
+    // Text, a web page and a saved message are shown too.
+    for name in ["notes.txt", "mail.eml", "mail.msg"] {
+        assert_eq!(menu(name, false), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all", "Copy"]);
+    }
+    // A web page is shown here, cleaned, but never handed to another program.
+    assert_eq!(menu("page.html", true), ["Preview", "Quick print", "Print", "Save as", "Save all"]);
     // A program: saved on purpose or not at all.
     assert_eq!(menu("run.exe", true), ["Save as", "Save all"]);
     assert_eq!(menu("", false), ["Open", "Save as", "Save all", "Copy"]);
+}
+
+#[test]
+fn a_file_that_acts_from_its_folder_is_never_saved_or_copied_from_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["report.pdf", "invoice.url", "a.lnk", "search.search-ms", "desktop.ini", "\u{202E}fdp.library-ms"];
+    let sources: Vec<Source> = names.iter().map(|name| source("a", "m", name)).collect();
+    let (missed, _) = save_files(&sources, dir.path(), |source| Ok((source.name.clone(), b"hello".to_vec())));
+    assert_eq!(missed, names[1..]);
+    let written: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(written, ["report.pdf"]);
+    // The message names why.
+    let why = attachments::unsafe_to_save("invoice.url").unwrap();
+    assert!(save_report(dir.path(), names.len(), &missed, true).ends_with(&why));
+    for source in &sources[1..] {
+        let copied = copy_file(source, |source| Ok((source.name.clone(), vec![1])), |_, _| panic!("it was written"));
+        assert!(copied.is_err(), "{}", source.name);
+    }
+    // Save as from a preview asks the same question before it asks for a place.
+    let pane = include_str!("../viewer_pane.rs").replace("\r\n", "\n");
+    let save = &pane[pane.find("\nfn save(id: u32) {").unwrap()..];
+    assert!(save.find("attachments::unsafe_to_save(").unwrap() < save.find("AsyncFileDialog").unwrap());
+}
+
+#[test]
+fn a_copy_from_a_preview_is_marked_kept_apart_and_cleared_away() {
+    use crate::security::handoff;
+    let root = tempfile::tempdir().unwrap();
+    let copy = |name: &str| {
+        let write = |name: &str, bytes: &[u8]| handoff::write_named(root.path(), "a", name, bytes).map_err(|e| e.to_string());
+        copy_file(&source("a", "m", name), |source| Ok((source.name.clone(), b"%PDF-".to_vec())), write).unwrap().1
+    };
+    let first = copy("Report.pdf");
+    assert_eq!(std::fs::read(&first).unwrap(), b"%PDF-");
+    // Alone in a folder of its own, under the private folder for such copies.
+    assert_eq!(std::fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
+    #[cfg(windows)]
+    {
+        let mut mark = first.clone().into_os_string();
+        mark.push(":Zone.Identifier");
+        assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"), "marked as downloaded");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o077, 0, "for this person only");
+    }
+    // The next copy takes its place, and the account's go with the account.
+    let second = copy("Second.pdf");
+    assert!(!first.exists() && second.exists());
+    handoff::remove_account(root.path(), "a");
+    assert!(!second.exists());
 }
 
 #[test]
@@ -438,6 +510,142 @@ fn saving_all_goes_on_past_a_file_that_fails_and_says_which() {
 }
 
 #[test]
+fn save_all_offers_every_file_ticked_and_saves_only_the_ticked_ones() {
+    let mut files: Vec<(Source, bool)> =
+        ["one.pdf", "two.docx", "three.png"].iter().map(|name| (source("a", "m", name), true)).collect();
+    let names = |rows: &[SaveChoice]| rows.iter().map(|row| (row.name.to_string(), row.picked)).collect::<Vec<_>>();
+    let (rows, picked) = choice_rows(&files);
+    assert_eq!(names(&rows), [("one.pdf".to_owned(), true), ("two.docx".to_owned(), true), ("three.png".to_owned(), true)]);
+    assert_eq!(picked, 3);
+    // Unticking one leaves the others; ticking it again brings it back.
+    tick(&mut files, 1);
+    assert_eq!(choice_rows(&files).1, 2);
+    assert_eq!(ticked(files.clone()).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["one.pdf", "three.png"]);
+    tick(&mut files, 1);
+    assert_eq!(choice_rows(&files).1, 3);
+    // A row that is not there changes nothing.
+    tick(&mut files, 3);
+    tick(&mut files, -1);
+    assert_eq!(choice_rows(&files).1, 3);
+    tick_every(&mut files, false);
+    assert_eq!(choice_rows(&files).1, 0);
+    assert!(ticked(files.clone()).is_empty());
+    tick_every(&mut files, true);
+    assert_eq!(ticked(files).len(), 3);
+}
+
+#[test]
+fn the_save_all_dialog_has_a_checkbox_for_every_file() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let ui = Desktop::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    let files: Vec<(Source, bool)> = vec![(source("a", "m", "one.pdf"), true), (source("a", "m", "two.docx"), false)];
+    let (rows, picked) = choice_rows(&files);
+    ui.set_save_all_files(ModelRc::new(VecModel::from(rows)));
+    ui.set_save_all_picked(picked);
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    let done = Rc::new(RefCell::new(Vec::new()));
+    let (saw_toggle, saw_done) = (toggled.clone(), done.clone());
+    ui.on_save_all_toggle(move |i| saw_toggle.borrow_mut().push(i));
+    ui.on_save_all_done(move |save| saw_done.borrow_mut().push(save));
+    // Closed: nothing of it is there.
+    assert!(ElementHandle::find_by_accessible_label(&ui, "one.pdf").next().is_none());
+    ui.set_save_all_open(true);
+    let one = ElementHandle::find_by_accessible_label(&ui, "one.pdf").next().expect("the first file's checkbox");
+    let two = ElementHandle::find_by_accessible_label(&ui, "two.docx").next().expect("the second file's checkbox");
+    assert_eq!((one.accessible_checked(), two.accessible_checked()), (Some(true), Some(false)));
+    two.invoke_accessible_default_action();
+    assert_eq!(*toggled.borrow(), [1]);
+    // Save says which files it means, and Cancel saves nothing.
+    let save = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Save the ticked files")).next().expect("Save");
+    assert_eq!(save.accessible_enabled(), Some(true));
+    save.invoke_accessible_default_action();
+    let cancel = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Close without saving")).next().expect("Cancel");
+    cancel.invoke_accessible_default_action();
+    assert_eq!(*done.borrow(), [true, false]);
+    // With nothing ticked there is nothing to save.
+    ui.set_save_all_picked(0);
+    let save = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Save the ticked files")).next().expect("Save");
+    assert_eq!(save.accessible_enabled(), Some(false));
+}
+
+#[test]
+fn back_puts_the_keys_on_the_preview_button_of_the_row_the_file_came_from() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, WindowEvent};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let ui = Desktop::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let file = |name: &str| crate::Attachment {
+        name: name.into(),
+        size: "1 KB".into(),
+        risky: false,
+        viewable: true,
+        menu: ModelRc::new(VecModel::from(Vec::<slint::SharedString>::new())),
+    };
+    // A message is open in the reading pane, with two files.
+    ui.set_profile_loaded(true);
+    ui.set_subject("Two files".into());
+    ui.set_attachments(ModelRc::new(VecModel::from(vec![file("one.pdf"), file("two.pdf")])));
+    ui.show().unwrap();
+    // What the row asks for, in order: (action, row).
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let saw = asked.clone();
+    ui.on_attachment(move |action, row| saw.borrow_mut().push((action.to_string(), row)));
+    // Back closes the file, as the app does.
+    let weak = ui.as_weak();
+    ui.on_file_action(move |name| {
+        if name == "back" {
+            weak.unwrap().set_file_view(crate::FileView::default());
+        }
+    });
+    let press = |key: slint::SharedString| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: key });
+        slint::platform::update_timers_and_animations();
+    };
+    slint::platform::update_timers_and_animations();
+    // Before any file was shown, Enter is not on a Preview button.
+    press(Key::Return.into());
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+    // The second row's file is shown...
+    let preview = ElementHandle::find_by_accessible_label(&ui, &i18n::tr1("Show {} here", &"two.pdf")).next().expect("the second row's Preview");
+    preview.invoke_accessible_default_action();
+    assert_eq!(*asked.borrow(), [("Preview".to_owned(), 1)]);
+    ui.set_file_view(crate::FileView { open: true, state: "ready".into(), name: "two.pdf".into(), ..Default::default() });
+    slint::platform::update_timers_and_animations();
+    // ...and while it is, Enter does not reach the row under it.
+    press(Key::Return.into());
+    assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+
+    // Back: the file is gone and the keys are on that row's Preview button.
+    let back = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Back to message")).next().expect("Back");
+    back.invoke_accessible_default_action();
+    slint::platform::update_timers_and_animations();
+    assert!(!ui.get_file_view().open);
+    assert_eq!((ui.get_file_return(), ui.get_file_return_tick()), (1, 1));
+    press(Key::Return.into());
+    assert_eq!(*asked.borrow(), [("Preview".to_owned(), 1), ("Preview".to_owned(), 1)]);
+}
+
+#[test]
 fn a_copied_file_keeps_its_name_and_a_program_is_never_copied() {
     let file = source("a", "m", "Quarterly report.pdf");
     let copied = copy_file(
@@ -476,13 +684,13 @@ fn a_copied_file_keeps_its_name_and_a_program_is_never_copied() {
 #[test]
 fn quick_print_sends_every_page_and_calls_the_job_off_when_one_fails() {
     let job = spool::Job::start("report.pdf").unwrap();
-    let sent = print_to(job, |mut each| {
+    let outcome = print_to(job, |mut each| {
         for _ in 0..3 {
             assert!(each(page(4, 4)));
         }
         Ok((3, false))
     });
-    assert_eq!(sent, Ok((3, false)));
+    assert_eq!(outcome, Ok((3, false)));
 
     // Pages left out are reported as left out.
     let job = spool::Job::start("long.pdf").unwrap();
@@ -506,4 +714,13 @@ fn quick_print_sends_every_page_and_calls_the_job_off_when_one_fails() {
     assert_eq!(spool::Job::start("no printer").err(), Some(spool::Fault::NoPrinter));
     assert!(fault(spool::Fault::NoPrinter) != fault(spool::Fault::Failed));
     assert!(!fault(spool::Fault::NoPrinter).is_empty());
+    // Print… asks the system's dialog first. Closing it prints nothing and says so.
+    assert_eq!(spool::Job::choose("cancelled").err(), Some(spool::Fault::Cancelled));
+    assert_eq!(fault(spool::Fault::Cancelled), i18n::tr("Nothing was printed."));
+    // Where there is no dialog, Print… falls back to the print view.
+    assert_eq!(spool::Job::choose("no dialog").err(), Some(spool::Fault::NoDialog));
+    // A printer picked there gets the pages as a quick print does.
+    let job = spool::Job::choose("picked.pdf").unwrap();
+    assert_eq!(print_to(job, |mut each| Ok((usize::from(each(page(4, 2))), false))), Ok((1, false)));
+    assert_eq!(sent("a.pdf", 1, false), i18n::tr1("Sent {} to the printer.", &crate::bidi::isolate_auto("a.pdf")));
 }

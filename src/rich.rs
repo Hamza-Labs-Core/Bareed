@@ -614,6 +614,17 @@ pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
+/// The longest link any part of Bareed handles.
+pub const MAX_LINK: usize = 32 * 1024;
+
+/// A mailto: link has no place to jump to, so a `#` in one that was not
+/// encoded is part of its subject or text. Read as a web address, the link
+/// would lose that and all after it.
+pub fn whole_mailto(raw: &str) -> std::borrow::Cow<'_, str> {
+    let mail = raw.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
+    if mail && raw.contains('#') { raw.replace('#', "%23").into() } else { raw.into() }
+}
+
 /// A link target StyledText can hold: http, https or mailto, with the
 /// characters that would end a markdown link destination percent-encoded.
 pub(crate) fn url(href: &str) -> Option<String> {
@@ -661,7 +672,7 @@ fn bare_target(s: &str) -> String {
         .to_owned()
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(amp) = rest.find('&') {

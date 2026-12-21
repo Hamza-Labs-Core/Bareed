@@ -2400,19 +2400,30 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     }
     Ok(json!({"remote":remote}))
 }
-pub fn append_sent(config: &Value, data: &[u8]) -> Result<()> {
+/// Saves the Sent copy of a message that just went out, unless the server
+/// saved one itself. A redirected message (`redirected`) keeps the original's
+/// Message-ID, so a message with that ID in Sent says nothing about it.
+pub fn append_sent(config: &Value, data: &[u8], redirected: bool) -> Result<()> {
     let host = val(config, "/smtpHost").to_ascii_lowercase();
     if config["provider"] == "proton" || matches!(host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com") {
         return Ok(());
     }
-    append_copy(config, open(config)?, data)
+    // Microsoft saves the copy itself, a few seconds later.
+    let looks = if matches!(host.as_str(), "smtp.office365.com" | "smtp-mail.outlook.com" | "outlook.office365.com") { 8 } else { 2 };
+    append_copy(config, open(config)?, data, if redirected { 0 } else { looks })
 }
-pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8]) -> Result<()> {
-    let result = append_message(config, &mut c, data);
+/// `looks`: how many times, a second apart, to look for the server's own copy.
+pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8], looks: u32) -> Result<()> {
+    let result = append_message(config, &mut c, data, looks);
     c.logout();
     result
 }
-fn append_message(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
+/// The messages in the open folder with this Message-ID. An answer that can't
+/// be read counts as none: a copy too many is better than no copy.
+fn with_message_id(c: &mut Imap, id: &str) -> Vec<u32> {
+    c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())]).unwrap_or_default()
+}
+fn append_message(config: &Value, c: &mut Imap, data: &[u8], looks: u32) -> Result<()> {
     let sent = match crate::timed::folder(config, "role", "sent") {
         Some(id) => id,
         None => folders(config, c)?
@@ -2421,12 +2432,39 @@ fn append_message(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
             .map(|f| val(&f, "/id"))
             .ok_or("No Sent folder found.")?,
     };
-    c.command(&[
+    let id = mail_parser::MessageParser::default()
+        .parse_headers(data)
+        .and_then(|m| m.message_id().map(str::to_owned))
+        .filter(|id| looks > 0 && !id.is_empty());
+    if let Some(id) = &id {
+        if c.select(&sent, true).is_ok() {
+            for look in 0..looks {
+                if look > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                if !with_message_id(c, id).is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let saved = c.command(&[
         Arg::Raw("APPEND"),
         Arg::Str(utf7_encode(&sent).as_bytes()),
         Arg::Raw(r"(\Seen)"),
         Arg::Str(data),
     ])?;
+    // The server saved its own copy in the meantime: take Bareed's back.
+    // Only with the number the server gave it, so no other message can go.
+    let own = code(&saved.text, "APPENDUID").and_then(|t| t.split_whitespace().nth(1)?.parse::<u32>().ok());
+    if let (Some(id), Some(own), true) = (&id, own, c.has("UIDPLUS")) {
+        if c.select(&sent, false).is_ok() {
+            let copies = with_message_id(c, id);
+            if copies.len() > 1 && copies.contains(&own) && c.store(own, true, r"\Deleted").is_ok() {
+                let _ = c.command(&[Arg::Raw(&format!("UID EXPUNGE {own}"))]);
+            }
+        }
+    }
     Ok(())
 }
 pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {

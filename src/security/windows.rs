@@ -22,18 +22,9 @@ const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
-/// Libraries asked for by name come only from Windows' own folder and
-/// Bareed's, never from the folder Bareed was started in or the PATH, where
-/// someone else may have put one of the same name.
+/// Bareed's own folder is as safe as Bareed is: both are written by its setup.
 pub(crate) fn system_libraries_only() {
-    use windows_sys::Win32::System::LibraryLoader::{
-        SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
-        LOAD_LIBRARY_SEARCH_SYSTEM32,
-    };
-    unsafe {
-        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
-        SetDllDirectoryW([0u16].as_ptr());
-    }
+    crate::system_libraries::only_from_windows(true);
 }
 
 struct HandleGuard(HANDLE);

@@ -151,6 +151,14 @@ pub enum PhotoResponse {
     Oversized,
 }
 
+/// How far a send has come.
+pub enum Step<'a> {
+    /// A draft was made on the server; it must go again if the send fails.
+    Created(&'a str),
+    Removed(&'a str),
+    /// The message leaves next. From here it may be delivered.
+    Handover(&'a str),
+}
 impl Graph {
     /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
     /// 404 is treated as `NotFound` (definite "no photo").
@@ -1188,13 +1196,47 @@ impl Graph {
     /// within what one Graph request may carry goes in one request; larger
     /// ones go through a server draft, with each file too large for one
     /// request in an upload session.
+    #[cfg(test)]
     pub fn send(&self, draft: &Value) -> Result<()> {
+        self.send_with(draft, &mut |_| Ok(()))
+    }
+    /// `step` hears how far the send has come; if it fails, nothing is sent.
+    pub fn send_with(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        self.remove_leftovers(draft, step)?;
+        self.send_once(draft, step)?;
+        // Those that wouldn't go before the send get one more try.
+        let _ = self.remove_leftovers(draft, &mut |_| Ok(()));
+        Ok(())
+    }
+    /// Removes the drafts earlier attempts left on the server because the
+    /// connection dropped before they could. One that has been sent since,
+    /// or is gone, is left alone.
+    fn remove_leftovers(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        for id in draft["serverDrafts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let path = format!("/me/messages/{}", quote(id));
+            let gone = match self.req("GET", &path, &[("$select", "isDraft")], None) {
+                Ok(m) if m["isDraft"] == true => match self.req("DELETE", &path, &[], None) {
+                    Ok(_) => true,
+                    Err(e) => missing_item(e.as_ref()),
+                },
+                Ok(_) => true,
+                // Offline: the send would fail the same way.
+                Err(e) if super::unreachable(e.as_ref()) => return Err(e),
+                Err(e) => missing_item(e.as_ref()),
+            };
+            if gone {
+                step(Step::Removed(id))?;
+            }
+        }
+        Ok(())
+    }
+    fn send_once(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
-            return self.send_large(draft, files, |_| Ok(())).map(drop);
+            return self.send_large(draft, files, |_| Ok(()), step).map(drop);
         }
-        self.send_inline(draft, &ids)
+        self.send_inline(draft, &ids, step)
     }
     /// The size of the one-request form of a message, as sent: counted
     /// without copying the files.
@@ -1214,6 +1256,12 @@ impl Graph {
         }
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
+        }
+        // Microsoft sends under the mailbox's own display name; a Reply-To
+        // set in the account settings goes with every message.
+        let reply_to = val(draft, "/senderReplyTo");
+        if !reply_to.trim().is_empty() {
+            msg["replyTo"] = mime::graph_recipients(&reply_to)?;
         }
         if let Some(at) = draft["sendAt"].as_i64() {
             let time = chrono::DateTime::from_timestamp(at, 0).ok_or("Invalid scheduled time")?;
@@ -1255,6 +1303,8 @@ impl Graph {
             draft,
             draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
             prepared,
+            // A scheduled message is followed through its own checkpoint.
+            &mut |_| Ok(()),
         )
     }
     pub fn schedule_state(&self, id: &str) -> Result<&'static str> {
@@ -1342,7 +1392,7 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
+    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<String> {
         let msg = Self::message(draft)?;
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
@@ -1367,24 +1417,31 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
+            step(Step::Created(&id))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }
             for file in files {
                 self.upload(&path, file, ids)?;
             }
-            prepared(&id)
+            prepared(&id)?;
+            step(Step::Handover(&id))
         };
         if let Err(e) = upload() {
-            let _ = self.req("DELETE", &path, &[], None);
+            // If this fails too, the draft stays on record and the next try removes it.
+            if self.req("DELETE", &path, &[], None).is_ok() {
+                let _ = step(Step::Removed(&id));
+            }
             return Err(e);
         }
         // A clear refusal means nothing went out: the server draft goes too.
         // An uncertain result keeps the server draft and warns the user
         // to check Sent. Never retry an ambiguous submission automatically.
         const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
-        let discard = |e: Box<dyn std::error::Error>| -> Result<String> {
-            let _ = self.req("DELETE", &path, &[], None);
+        let mut discard = |e: Box<dyn std::error::Error>| -> Result<String> {
+            if self.req("DELETE", &path, &[], None).is_err() {
+                let _ = step(Step::Created(&id));
+            }
             Err(e)
         };
         match self.call("POST", &format!("{path}/send"), &[], None)? {
@@ -1495,7 +1552,7 @@ impl Graph {
         }
         Ok(())
     }
-    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
+    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
@@ -1511,6 +1568,7 @@ impl Graph {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
+        step(Step::Handover(""))?;
         match self.call("POST", &path, &[], Some(&json!({"message":msg})))? {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
