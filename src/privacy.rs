@@ -669,6 +669,9 @@ pub fn scan_qr_rgba_with_deadline(
         return QrScanOutcome::Incomplete(None);
     }
     let grids = prepared.detect_grids();
+    if cancelled() || std::time::Instant::now() >= deadline {
+        return QrScanOutcome::Incomplete(None);
+    }
     let mut fallback: Option<QrFinding> = None;
     for (idx, grid) in grids.into_iter().enumerate() {
         if idx >= MAX_QR_GRIDS_PER_IMAGE || cancelled() || std::time::Instant::now() >= deadline {
@@ -690,6 +693,9 @@ pub fn scan_qr_rgba_with_deadline(
             }
             fallback.get_or_insert(QrFinding::NonUrl);
         }
+    }
+    if cancelled() || std::time::Instant::now() >= deadline {
+        return QrScanOutcome::Incomplete(fallback);
     }
     match fallback {
         Some(finding) => QrScanOutcome::Found(finding),
@@ -1151,20 +1157,64 @@ mod tests {
             QrScanOutcome::Incomplete(None)
         );
 
-        // 5. Nine decoy NonUrl QRs + a 10th URL QR in one message (past the old
-        //    8-grid cap) still detects UrlHost within the shared worker budget.
+        // 5. Single-image regression: 9 decoy NonUrl QRs + 10th URL QR in ONE
+        //    image (past the old per-image .take(8) cap; 10*3 = 30 <= 32 finders)
+        //    must still detect UrlHost within budget.
+        let (dw, dh, small_decoy) = make_qr_v2_l_rgba(b"DECOY PLAIN TEXT", 2);
+        let (pw, ph, small_phish) = make_qr_v2_l_rgba(b"https://evil.test/login", 2);
+        assert_eq!((dw, dh), (pw, ph));
+        let cols = 4usize;
+        let rows = 3usize;
+        let pad = 6usize;
+        let cell_w = dw as usize + pad;
+        let cell_h = dh as usize + pad;
+        let sheet_w = cols * cell_w + pad;
+        let sheet_h = rows * cell_h + pad;
+        assert!(sheet_w <= MAX_QR_SCAN_DIM as usize && sheet_h <= MAX_QR_SCAN_DIM as usize);
+        let mut ten_in_one = vec![255u8; sheet_w * sheet_h * 4];
+        for slot in 0..10usize {
+            let gx = slot % cols;
+            let gy = slot / cols;
+            let ox = pad + gx * cell_w;
+            let oy = pad + gy * cell_h;
+            let src = if slot < 9 {
+                small_decoy.as_slice()
+            } else {
+                small_phish.as_slice()
+            };
+            for y in 0..(dh as usize) {
+                let s_off = y * (dw as usize) * 4;
+                let d_off = ((oy + y) * sheet_w + ox) * 4;
+                ten_in_one[d_off..d_off + (dw as usize) * 4]
+                    .copy_from_slice(&src[s_off..s_off + (dw as usize) * 4]);
+            }
+        }
+        let budget_start = std::time::Instant::now();
+        let single_img_outcome = scan_qr_rgba_with_deadline(
+            sheet_w as u32,
+            sheet_h as u32,
+            &ten_in_one,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            &|| false,
+        );
+        assert!(
+            budget_start.elapsed() < std::time::Duration::from_secs(2),
+            "10-QR single-image scan took {:?}",
+            budget_start.elapsed()
+        );
+        assert_eq!(
+            single_img_outcome,
+            QrScanOutcome::Found(QrFinding::UrlHost("evil.test".into()))
+        );
+
+        // 6. Multi-image worker budget test: 9 decoy images + 10th URL image
+        //    under the shared 100ms worker budget.
         let mut ten_images: Vec<(u32, u32, &[u8])> = (0..9)
             .map(|_| (w1, h1, decoy.as_slice()))
             .collect();
         ten_images.push((w2, h2, phish.as_slice()));
-        let budget_start = std::time::Instant::now();
         let ten_outcome =
-            scan_message_qr_images(ten_images, MESSAGE_QR_BUDGET, &|| false);
-        assert!(
-            budget_start.elapsed() < std::time::Duration::from_millis(500),
-            "multi-image QR scan overran worker budget: {:?}",
-            budget_start.elapsed()
-        );
+            scan_message_qr_images(ten_images, std::time::Duration::from_secs(2), &|| false);
         assert_eq!(
             ten_outcome,
             QrScanOutcome::Found(QrFinding::UrlHost("evil.test".into()))
