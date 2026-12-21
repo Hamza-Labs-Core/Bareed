@@ -675,7 +675,7 @@ fn shut_in() -> bool {
     // Older Macs' profiles have no rules by number, and one they do not know
     // would refuse the whole profile, and with it every preview: there the
     // rules by name above stand alone.
-    rules.push_str(&format!("(if (defined? 'syscall-unix) (deny syscall-unix (syscall-number {})))\n", numbers.join(" ")));
+    rules.push_str(&format!("(if (and (defined? 'syscall-unix) (defined? 'syscall-number)) (deny syscall-unix (syscall-number {})))\n", numbers.join(" ")));
     for folder in font_folders() {
         // A name that would end the rule early is left out.
         if let Some(folder) = folder.to_str().filter(|name| !name.contains(['"', '\\', '\n'])) {
@@ -1524,9 +1524,16 @@ mod jail {
     /// so one whose number was given to another process since is known for
     /// what it is. This Bareed's own, at its start, are an older one's.
     pub(crate) fn left_over(name: &str, me: u32) -> bool {
-        let Some(rest) = name.get(CONTAINER.len()..) else { return false };
-        let mut parts = rest.split('.');
-        let (Some(pid), Some(start)) = (parts.next(), parts.next()) else { return true };
+        let Some(prefix) = name.get(..CONTAINER.len()) else { return false };
+        if !prefix.eq_ignore_ascii_case(CONTAINER) {
+            return false;
+        }
+        let mut parts = name[CONTAINER.len()..].split('.');
+        let (Some(pid), Some(start), Some(_alone), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return true;
+        };
         let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), u64::from_str_radix(start, 16)) else { return true };
         pid == me || started(pid).is_ok_and(|began| began != Some(start))
     }
