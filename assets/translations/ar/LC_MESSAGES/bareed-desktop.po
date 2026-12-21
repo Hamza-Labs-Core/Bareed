@@ -6414,6 +6414,84 @@ msgstr "النسخة تفعل بالفعل ما تفعله قاعدة الخاد
 msgid "The copy changed while Bareed was checking the server. Check it and try again."
 msgstr "تغيّرت النسخة بينما كان بريد يفحص الخادم. راجعها وحاول مرة أخرى."
 
+msgid "Enter an HTTP or SOCKS5 proxy URL, such as socks5h://127.0.0.1:9050 or http://proxy.example:8080."
+msgstr "أدخل عنوان وكيل HTTP أو SOCKS5، مثل socks5h://127.0.0.1:9050 أو http://proxy.example:8080."
+
+msgid "Picture proxy must use http://, https://, socks5://, or socks5h://."
+msgstr "يجب أن يستخدم وكيل الصور أحد البروتوكولات http:// أو https:// أو socks5:// أو socks5h://."
+
+msgid "Enter a proxy address with a host name or IP."
+msgstr "أدخل عنوان وكيل يحتوي على اسم مضيف أو عنوان IP."
+
+msgid "Enter a proxy address without a path."
+msgstr "أدخل عنوان وكيل دون مسار."
+
+msgid "Enter a proxy address without query parameters."
+msgstr "أدخل عنوان وكيل دون معاملات استعلام."
+
+msgid "Normal inbox mail shows pictures automatically. Downloading pictures lets the sender and image host see your IP address. Junk, blocked senders, and suspicious messages are always blocked. Turn this on to ask before downloading pictures from senders you have not trusted."
+msgstr "يعرض البريد الوارد العادي الصور تلقائيًا. يتيح تنزيل الصور للمرسِل ومضيف الصور رؤية عنوان IP الخاص بك. تُحظر صور البريد العشوائي والمرسِلين المحظورين والرسائل المشبوهة دائمًا. فعّل هذا الخيار للسؤال قبل تنزيل الصور من المرسِلين الذين لم توثّقهم."
+
+msgid "Ask before loading pictures from senders I have never written to"
+msgstr "السؤال قبل تحميل الصور من مرسِلين لم أراسلهم من قبل"
+
+msgid "Load pictures through a proxy"
+msgstr "تحميل الصور عبر وكيل"
+
+msgid "Optional (off by default). Enter an HTTP or SOCKS5 proxy URL (for example socks5h://127.0.0.1:9050 or http://proxy.example:8080) to route picture downloads only."
+msgstr "اختياري (معطّل افتراضيًا). أدخل عنوان وكيل HTTP أو SOCKS5 (مثل socks5h://127.0.0.1:9050 أو http://proxy.example:8080) لتوجيه تنزيل الصور فقط."
+
+msgid "Proxy URL (empty to turn off)"
+msgstr "عنوان الوكيل (اتركه فارغًا للتعطيل)"
+
+msgid "Save proxy"
+msgstr "حفظ الوكيل"
+
+msgid "Clear proxy"
+msgstr "مسح الوكيل"
+
+msgid "Picture proxy saved."
+msgstr "تم حفظ وكيل الصور."
+
+msgid "Picture proxy turned off."
+msgstr "تم تعطيل وكيل الصور."
+
+msgid "By default, verifies authenticated sender domains using your system DNS resolver and displays logos embedded in verified Mark Certificates, caching results locally. Lookups happen only for contacts, people you have written to, allowed senders, and messages you open. When \"Ask before downloading pictures\" is on, no new lookups are made and only already-cached logos are shown."
+msgstr "يتحقق افتراضيًا من نطاقات المرسِلين الموثَّقين باستخدام محلِّل DNS في النظام ويعرض الشعارات المضمّنة في شهادات العلامات الموثَّقة، مع تخزين النتائج محليًا. تُجرى عمليات البحث فقط لجهات الاتصال والأشخاص الذين راسلتهم والمرسِلين المسموح بهم والرسائل التي تفتحها. عند تفعيل «السؤال قبل تنزيل الصور»، لا تُجرى أي عمليات بحث جديدة وتُعرض الشعارات المخزّنة مسبقًا فقط."
+
+msgid "This message contains a tracking picture."
+msgstr "تحتوي هذه الرسالة على صورة تتبّع."
+
+msgid "A picture in this message contains a QR code linking to {}."
+msgstr "تحتوي صورة في هذه الرسالة على رمز QR يشير إلى {}."
+
+msgid "A picture in this message contains a QR code."
+msgstr "تحتوي صورة في هذه الرسالة على رمز QR."
+
+msgid "{} invitation from someone you don't know"
+msgid_plural "{} invitations from people you don't know"
+msgstr[0] "لا توجد دعوات من أشخاص لا تعرفهم"
+msgstr[1] "دعوة واحدة من شخص لا تعرفه"
+msgstr[2] "دعوتان من أشخاص لا تعرفهم"
+msgstr[3] "{} دعوات من أشخاص لا تعرفهم"
+msgstr[4] "{} دعوة من أشخاص لا تعرفهم"
+msgstr[5] "{} دعوة من أشخاص لا تعرفهم"
+
+msgid "Review invitations from people you don't know"
+msgstr "مراجعة الدعوات من أشخاص لا تعرفهم"
+
+msgid "Invitations from people you don't know"
+msgstr "دعوات من أشخاص لا تعرفهم"
+
+msgid "These invitations are kept out of your calendar and reminders until you accept them. Nothing is changed on the server until you choose an answer."
+msgstr "تُبقى هذه الدعوات خارج تقويمك وتذكيراتك حتى تقبلها. لا يتغيّر أي شيء على الخادم قبل أن تختار ردًّا."
+
+msgid "Close invitations list"
+msgstr "إغلاق قائمة الدعوات"
+
+msgid "Busy. Try again in a moment."
+msgstr "مشغول حاليًا. حاول مرة أخرى بعد لحظة."
+
 # --- Sweep Two-Tab Dialog & Enhanced Local Rules ---
 
 msgid "Local"

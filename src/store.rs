@@ -988,6 +988,13 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Opt-in: ask before loading pictures from senders the user has never
+    /// written to (default false, SEC-16).
+    ask_pictures_unknown_senders: std::sync::atomic::AtomicBool,
+    ask_pictures_unknown_senders_rev: AtomicU64,
+    /// Opt-in user proxy URL (SOCKS5 or HTTP) for picture fetches only (default empty, SEC-16).
+    picture_proxy: Mutex<String>,
+    picture_proxy_rev: AtomicU64,
     /// Live in-memory mirror of `settings/show-sender-logos` (default true).
     show_sender_logos: std::sync::atomic::AtomicBool,
     /// Monotonic revision of UI-thread BIMI toggle publications.
@@ -1622,6 +1629,19 @@ impl Store {
             .get(key(&["settings", "ask-before-pictures"]))?
             .as_deref()
             == Some(b"1");
+        let ask_unknown_pictures = db
+            .get(key(&["settings", "ask-pictures-unknown-senders"]))?
+            .as_deref()
+            == Some(b"1");
+        let picture_proxy_val = match db.get(key(&["settings", "picture-proxy"]))? {
+            None => String::new(),
+            Some(raw) => std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|s| cipher.decrypt(s).ok())
+                .and_then(|plain| serde_json::from_slice::<String>(&plain).ok())
+                // Fail closed if a stored proxy entry exists but is corrupt.
+                .unwrap_or_else(|| "invalid://corrupt-picture-proxy".to_owned()),
+        };
         let show_logos = db
             .get(key(&["settings", "show-sender-logos"]))?
             .as_deref()
@@ -1676,6 +1696,10 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            ask_pictures_unknown_senders: std::sync::atomic::AtomicBool::new(ask_unknown_pictures),
+            ask_pictures_unknown_senders_rev: AtomicU64::new(0),
+            picture_proxy: Mutex::new(picture_proxy_val),
+            picture_proxy_rev: AtomicU64::new(0),
             show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
             show_sender_logos_rev: AtomicU64::new(0),
             bimi_use_doh: std::sync::atomic::AtomicBool::new(bimi_use_doh),
@@ -1756,6 +1780,10 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                ask_pictures_unknown_senders,
+                ask_pictures_unknown_senders_rev,
+                picture_proxy,
+                picture_proxy_rev,
                 show_sender_logos,
                 show_sender_logos_rev,
                 bimi_use_doh,
@@ -1826,6 +1854,10 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                ask_pictures_unknown_senders,
+                ask_pictures_unknown_senders_rev,
+                picture_proxy,
+                picture_proxy_rev,
                 show_sender_logos,
                 show_sender_logos_rev,
                 bimi_use_doh,
@@ -3695,7 +3727,7 @@ impl Store {
         })
     }
     fn changed(&self, kind: &str) {
-        if kind == "calendar" {
+        if kind == "calendar" || kind == "people" {
             self.calendar_changed();
         }
     }
@@ -7322,13 +7354,138 @@ impl Store {
         let to = whole.as_ref().map_or_else(|| norm("/to"), |m| crate::search::normalize(&recipients(m)));
         Ok(f.to.iter().all(|w| to.contains(w)))
     }
+    /// True when `organizer_address` belongs to someone the user knows:
+    /// own address, contact, correspondent, allowed/safe sender, or same
+    /// non-consumer organisation (SEC-21).
+    pub fn is_known_organizer(&self, account: &str, organizer_address: &str) -> bool {
+        let norm = organizer_address.trim().to_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        if self.is_own_address(account, &norm).unwrap_or(false)
+            || self.is_contact(account, &norm).unwrap_or(false)
+            || self.is_correspondent(account, &norm).unwrap_or(false)
+            || self.pictures_allowed(account, &norm, false).unwrap_or(false)
+            || self
+                .junk_senders(account)
+                .is_ok_and(|senders| senders.is_safe(&norm))
+        {
+            return true;
+        }
+        if let Some(org_dom) = crate::pictures::address_domain(&norm) {
+            if let Ok(Some(tenant)) = self.account_tenant(account) {
+                if !tenant.consumer && tenant.owns(&org_dom) {
+                    return true;
+                }
+            }
+            if let Ok(Some(own_dom)) = self.account_domain(account) {
+                if !own_dom.is_empty()
+                    && !crate::pictures::is_shared_mailbox_domain(&own_dom)
+                    && org_dom == own_dom
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// True when a calendar event is an unanswered invitation from someone the
+    /// user does not know, which must stay out of calendar views, Today views,
+    /// counts, and reminders until the user accepts it (SEC-21).
+    ///
+    /// Never holds events the user owns/created, events in shared, delegate,
+    /// secondary, or read-only/subscription calendars, events with no
+    /// organizer, non-RSVP events, or events without an unanswered status.
+    pub fn is_held_unknown_invite(
+        &self,
+        account: &str,
+        event: &Value,
+        calendars: &[Value],
+    ) -> bool {
+        if account.is_empty() || account == crate::calendar::LOCAL {
+            return false;
+        }
+        // Only hold invitations the signed-in user can actually answer.
+        if !crate::calendar::is_invite(event) {
+            return false;
+        }
+        // Require an explicit unanswered response from the server.
+        let resp = val(event, "/responseStatus/response").to_ascii_lowercase();
+        if !matches!(resp.as_str(), "notresponded" | "none") {
+            return false;
+        }
+        // Never hold events from shared, delegate, secondary, or subscription/read-only calendars.
+        if event["isShared"] == true || event["calendarReadOnly"] == true {
+            return false;
+        }
+        let cal_id = val(event, "/calendarId");
+        if !cal_id.is_empty() {
+            if let Some(cal) = calendars.iter().find(|c| val(c, "/id") == cal_id) {
+                if cal["canEdit"] == false
+                    || cal["isDefaultCalendar"] == false
+                    || cal["isShared"] == true
+                    || cal["isSharedWithMe"] == true
+                {
+                    return false;
+                }
+                let owner = val(cal, "/owner/address");
+                if !owner.trim().is_empty() && !self.is_own_address(account, &owner).unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+        }
+        // When attendees are listed, confirm the user has not already answered
+        // and (unless the server explicitly marked `notResponded`) is an attendee.
+        if let Some(attendees) = event["attendees"].as_array().filter(|a| !a.is_empty()) {
+            let own = attendees.iter().find(|a| {
+                let addr = val(a, "/emailAddress/address");
+                !addr.trim().is_empty() && self.is_own_address(account, &addr).unwrap_or(false)
+            });
+            match own {
+                Some(entry) => {
+                    let st = val(entry, "/status/response").to_ascii_lowercase();
+                    if !matches!(st.as_str(), "" | "none" | "notresponded") {
+                        return false;
+                    }
+                }
+                None if resp != "notresponded" => return false,
+                None => {}
+            }
+        }
+        let organizer = val(event, "/organizer/emailAddress/address");
+        if organizer.trim().is_empty() {
+            return false;
+        }
+        !self.is_known_organizer(account, &organizer)
+    }
     pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden=self.hidden_calendars(account)?;
-        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1))
-            .filter(|v| v.as_ref().map_or(true, |v| !hidden.contains(&val(v,"/calendarId"))));
-        let mut month=crate::calendar::month(date,query,events)?;
-        month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        let calendars=self.calendars(account)?;
+        let mut held_invites = Vec::new();
+        let mut visible = Vec::new();
+        for row in self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()) {
+            let v = self.unpack(&row?.1)?;
+            if hidden.contains(&val(&v,"/calendarId")) {
+                continue;
+            }
+            if self.is_held_unknown_invite(account, &v, &calendars) {
+                held_invites.push(crate::calendar::HeldInvite::from_event(&v));
+                continue;
+            }
+            visible.push(Ok(v));
+        }
+        held_invites.sort_by(|a, b| {
+            a.start_ts
+                .unwrap_or(i64::MAX)
+                .cmp(&b.start_ts.unwrap_or(i64::MAX))
+                .then_with(|| a.start_raw.cmp(&b.start_raw))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut month=crate::calendar::month(date,query,visible.into_iter())?;
+        month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        month.held_invites = held_invites;
         Ok(month)
     }
     /// Reads all visible calendar events overlapping `[start, end)` plus mini-month
@@ -7343,17 +7500,36 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::calendar::CalendarRange> {
         let hidden = self.hidden_calendars(account)?;
-        let events = self
+        let calendars = self.calendars(account)?;
+        let mut held_invites = Vec::new();
+        let mut visible = Vec::new();
+        for row in self
             .rows(key(&["record", account, "calendar"]))
             .take_while(|_| !cancelled())
-            .map(|row| self.unpack(&row?.1))
-            .filter(|v| v.as_ref().map_or(true, |v| !hidden.contains(&val(v, "/calendarId"))));
-        let mut range = crate::calendar::range(start, end, mini_anchor, query, events)?;
-        range.calendars = self
-            .calendars(account)?
+        {
+            let v = self.unpack(&row?.1)?;
+            if hidden.contains(&val(&v, "/calendarId")) {
+                continue;
+            }
+            if self.is_held_unknown_invite(account, &v, &calendars) {
+                held_invites.push(crate::calendar::HeldInvite::from_event(&v));
+                continue;
+            }
+            visible.push(Ok(v));
+        }
+        held_invites.sort_by(|a, b| {
+            a.start_ts
+                .unwrap_or(i64::MAX)
+                .cmp(&b.start_ts.unwrap_or(i64::MAX))
+                .then_with(|| a.start_raw.cmp(&b.start_raw))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
+        range.calendars = calendars
             .iter()
             .map(|c| crate::calendar::Source::from(c, &hidden))
             .collect();
+        range.held_invites = held_invites;
         Ok(range)
     }
     /// Every stored event of one account (or of the local calendar).
@@ -8030,6 +8206,64 @@ impl Store {
     pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
         let rev = self.publish_ask_before_pictures(ask);
         self.persist_ask_before_pictures(ask, rev)
+    }
+    /// Opt-in: ask before loading pictures from senders the user has never
+    /// written to (default `false`, SEC-16).
+    pub fn ask_pictures_unknown_senders(&self) -> Result<bool> {
+        Ok(self.ask_pictures_unknown_senders.load(Ordering::Acquire))
+    }
+    pub fn publish_ask_pictures_unknown_senders(&self, ask: bool) -> u64 {
+        self.ask_pictures_unknown_senders.store(ask, Ordering::Release);
+        self.bump_picture_policy_epoch();
+        self.bump_bimi_policy_epoch();
+        self.ask_pictures_unknown_senders_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub fn persist_ask_pictures_unknown_senders(&self, ask: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.ask_pictures_unknown_senders_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "ask-pictures-unknown-senders"]),
+            if ask { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_ask_pictures_unknown_senders(&self, ask: bool) -> Result<()> {
+        let rev = self.publish_ask_pictures_unknown_senders(ask);
+        self.persist_ask_pictures_unknown_senders(ask, rev)
+    }
+    /// Optional SOCKS5 or HTTP proxy URL for picture fetches only (empty = off, SEC-16).
+    pub fn picture_proxy(&self) -> Result<String> {
+        Ok(self.picture_proxy.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    pub fn publish_picture_proxy(&self, raw: &str) -> Result<(String, u64)> {
+        let normalized = match crate::privacy::parse_picture_proxy(raw)? {
+            crate::privacy::PictureFetchRoute::Direct => String::new(),
+            crate::privacy::PictureFetchRoute::UserProxy(u) => u,
+        };
+        *self.picture_proxy.lock().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+        self.bump_picture_policy_epoch();
+        let rev = self.picture_proxy_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((normalized, rev))
+    }
+    pub fn persist_picture_proxy(&self, normalized: &str, rev: u64) -> Result<()> {
+        if rev != 0 && self.picture_proxy_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        let k = key(&["settings", "picture-proxy"]);
+        if normalized.is_empty() {
+            self.db.delete(k)?;
+        } else {
+            self.db.put(k, self.pack(&json!(normalized)))?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_picture_proxy(&self, raw: &str) -> Result<String> {
+        let (norm, rev) = self.publish_picture_proxy(raw)?;
+        self.persist_picture_proxy(&norm, rev)?;
+        Ok(norm)
     }
     /// Whether BIMI sender brand logos are enabled (default `true`).
     pub fn show_sender_logos(&self) -> Result<bool> {
@@ -8813,7 +9047,7 @@ impl Store {
         if keys.is_empty() && dom_entries.is_empty() {
             return Ok(());
         }
-        self.retrying(|| {
+        let changed = self.retrying(|| {
             let tx = self.tx();
             let mut added = false;
             for k in &keys {
@@ -8831,8 +9065,12 @@ impl Store {
             if added {
                 tx.commit()?;
             }
-            Ok(())
-        })
+            Ok(added)
+        })?;
+        if changed {
+            self.calendar_changed();
+        }
+        Ok(())
     }
     /// All local rules for `account` matching `query`, in execution order.
     pub fn rule_entries(
@@ -9281,6 +9519,7 @@ impl Store {
             self.commit(tx)?;
             self.bump_picture_policy_epoch();
             self.bump_bimi_sender_stamp(account, &sender);
+            self.calendar_changed();
             Ok(allow)
         })
     }
@@ -9471,6 +9710,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, &out.0);
+        self.calendar_changed();
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
@@ -18217,6 +18457,341 @@ mod folder_checks {
             "late save_favorite_folders must fail after account removal"
         );
         assert_eq!(store.all_keys_for_account(&acct), 0);
+    }
+
+    /// SEC-21: Server-added calendar invitations from unknown organizers must NEVER
+    /// appear in calendar views, Today views, counts, mini-month dots, or reminders
+    /// until accepted; they surface in `held_invites` for review, are not deleted
+    /// or declined on the server, and appear normally once accepted. Events the user
+    /// created, already accepted, or from a contact, correspondent, allowed sender,
+    /// or own organisation always show.
+    #[test]
+    fn sec21_unknown_organizer_invites_held_from_calendar_today_counts_and_reminders() {
+        use crate::reminders::Backend;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let acct = "work";
+        let tenant_id = "aaaaaaaa-1111-2222-3333-444444444444";
+        store
+            .save_config(
+                acct,
+                &json!({
+                    "id": acct,
+                    "email": "me@contoso.test",
+                    "provider": "outlook",
+                    "homeId": format!("00000000-0000-0000-0000-000000000001.{tenant_id}"),
+                    "tenant": {
+                        "id": tenant_id,
+                        "domains": ["contoso.test", "contoso.onmicrosoft.com"],
+                        "consumer": false
+                    }
+                }),
+            )
+            .unwrap();
+
+        // Populate known people: contact, correspondent, allowed sender.
+        store
+            .store_item(
+                acct,
+                "people",
+                json!({
+                    "displayName": "Known Contact",
+                    "emailAddresses": [{"address": "contact@partner.test"}]
+                }),
+                false,
+            )
+            .unwrap();
+        store
+            .note_correspondents(acct, &["written@vendor.test".into()])
+            .unwrap();
+        store
+            .pictures_allowed(acct, "allowed@service.test", true)
+            .unwrap();
+
+        store
+            .set_calendars(
+                acct,
+                &json!([
+                    {"id": "primary", "name": "Calendar", "isDefaultCalendar": true, "canEdit": true},
+                    {"id": "shared-team", "name": "Team Shared", "isDefaultCalendar": false, "canEdit": true},
+                    {"id": "holidays-sub", "name": "Public Holidays", "isDefaultCalendar": false, "canEdit": false}
+                ]),
+            )
+            .unwrap();
+
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let make_ev = |id: &str, subject: &str, org: &str, is_org: bool, resp: &str| {
+            json!({
+                "id": id,
+                "subject": subject,
+                "calendarId": "primary",
+                "isOrganizer": is_org,
+                "isCancelled": false,
+                "isReminderOn": true,
+                "reminderMinutesBeforeStart": 15,
+                "responseRequested": true,
+                "responseStatus": {"response": resp},
+                "organizer": {"emailAddress": {"name": subject, "address": org}},
+                "start": {"dateTime": "2026-12-21T10:00:00Z", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-21T11:00:00Z", "timeZone": "UTC"},
+                "location": {"displayName": "Online"}
+            })
+        };
+
+        // 1. Unknown stranger invite (no email needed!) -> MUST be held!
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-stranger", "Crypto Pitch", "stranger@outside.test", false, "notResponded"),
+            )
+            .unwrap();
+        // 2. Own created event -> always shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-own", "My Planning", "me@contoso.test", true, "organizer"),
+            )
+            .unwrap();
+        // 2b. User-created event with no isOrganizer / organizer fields -> always shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                json!({
+                    "id": "ev-no-org",
+                    "subject": "Dentist",
+                    "calendarId": "primary",
+                    "isCancelled": false,
+                    "start": {"dateTime": "2026-12-21T12:00:00Z", "timeZone": "UTC"},
+                    "end": {"dateTime": "2026-12-21T13:00:00Z", "timeZone": "UTC"}
+                }),
+            )
+            .unwrap();
+        // 2c. Shared/delegate calendar event with unknown organizer -> NEVER held!
+        let mut shared_ev = make_ev("ev-shared-cal", "Shared Room", "external@delegate.test", false, "notResponded");
+        shared_ev["calendarId"] = json!("shared-team");
+        store.save_item(acct, "calendar", shared_ev).unwrap();
+        // 2d. Calendar subscription / read-only calendar event -> NEVER held!
+        let mut sub_ev = make_ev("ev-subscription", "Solstice", "feed@holidays.test", false, "notResponded");
+        sub_ev["calendarId"] = json!("holidays-sub");
+        store.save_item(acct, "calendar", sub_ev).unwrap();
+        // 2e. Broadcast event with responseRequested=false -> NEVER held!
+        let mut no_rsvp = make_ev("ev-no-rsvp", "FYI Announcement", "announce@outside.test", false, "notResponded");
+        no_rsvp["responseRequested"] = json!(false);
+        store.save_item(acct, "calendar", no_rsvp).unwrap();
+        // 2f. Event with empty responseStatus -> NEVER held!
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-empty-resp", "Static Entry", "other@outside.test", false, ""),
+            )
+            .unwrap();
+        // 2g. Event where user is NOT an attendee and status is `none` -> NEVER held!
+        let mut not_attendee = make_ev("ev-other-attendees", "Colleague Call", "host@outside.test", false, "none");
+        not_attendee["attendees"] = json!([{"emailAddress": {"name": "Alice", "address": "alice@elsewhere.test"}, "status": {"response": "none"}}]);
+        store.save_item(acct, "calendar", not_attendee).unwrap();
+        // 3. Already accepted invite from stranger -> shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-accepted", "Accepted Call", "stranger2@outside.test", false, "accepted"),
+            )
+            .unwrap();
+        // 4. Invite from contact -> shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-contact", "Partner Sync", "contact@partner.test", false, "none"),
+            )
+            .unwrap();
+        // 5. Invite from correspondent -> shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-corr", "Vendor Review", "written@vendor.test", false, "none"),
+            )
+            .unwrap();
+        // 6. Invite from allowed sender -> shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-allowed", "Service Demo", "allowed@service.test", false, "none"),
+            )
+            .unwrap();
+        // 7. Invite from same organisation -> shows.
+        store
+            .save_item(
+                acct,
+                "calendar",
+                make_ev("ev-org", "Team Standup", "colleague@contoso.test", false, "none"),
+            )
+            .unwrap();
+
+        let range = store
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .unwrap();
+        let visible_ids: Vec<&str> = range
+            .day(day)
+            .map(|d| d.events.iter().map(|e| e.id.as_str()).collect())
+            .unwrap_or_default();
+        assert!(!visible_ids.contains(&"ev-stranger"), "unknown invite must NOT appear in calendar/Today");
+        for expected in [
+            "ev-own",
+            "ev-no-org",
+            "ev-shared-cal",
+            "ev-subscription",
+            "ev-no-rsvp",
+            "ev-empty-resp",
+            "ev-other-attendees",
+            "ev-accepted",
+            "ev-contact",
+            "ev-corr",
+            "ev-allowed",
+            "ev-org",
+        ] {
+            assert!(visible_ids.contains(&expected), "expected {expected} to be visible");
+        }
+        assert_eq!(range.held_invites.len(), 1);
+        assert_eq!(range.held_invites[0].id, "ev-stranger");
+
+        let month = store.month(acct, day, "", &|| false).unwrap();
+        assert_eq!(month.held_invites.len(), 1);
+        assert!(!month
+            .day(day)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.id == "ev-stranger"));
+
+        let due = store.reminders(acct).unwrap();
+        assert!(
+            !due.iter().any(|d| d.key.contains("ev-stranger")),
+            "unknown invite must NOT schedule a reminder"
+        );
+        assert!(due.iter().any(|d| d.key.contains("ev-own")));
+
+        // Event stays intact in store (not deleted or declined automatically).
+        assert!(store.record(acct, "calendar", "ev-stranger").is_ok());
+
+        // Accepting the invite makes it appear normally in calendar, counts, and reminders!
+        let mut accepted = store.record(acct, "calendar", "ev-stranger").unwrap();
+        accepted["responseStatus"] = json!({"response": "accepted"});
+        store.save_item(acct, "calendar", accepted).unwrap();
+
+        let range_after = store
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .unwrap();
+        assert!(range_after.held_invites.is_empty());
+        assert!(range_after
+            .day(day)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.id == "ev-stranger"));
+        assert!(store
+            .reminders(acct)
+            .unwrap()
+            .iter()
+            .any(|d| d.key.contains("ev-stranger")));
+
+        // Consumer account (outlook.com): another outlook.com stranger is NOT "own organisation"!
+        let consumer = "personal";
+        store
+            .save_config(
+                consumer,
+                &json!({"id": consumer, "email": "me@outlook.com", "provider": "outlook"}),
+            )
+            .unwrap();
+        store
+            .save_item(
+                consumer,
+                "calendar",
+                make_ev("ev-spam", "Free Prize", "spammer@outlook.com", false, "notResponded"),
+            )
+            .unwrap();
+        let c_range = store
+            .calendar_range(consumer, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .unwrap();
+        assert!(c_range.day(day).map_or(true, |d| d.events.is_empty()));
+        assert!(!c_range.mini_event_days.contains(&day), "held invite must not add mini-month dot/count");
+        assert_eq!(c_range.held_invites.len(), 1);
+        assert!(store.reminders(consumer).unwrap().is_empty());
+    }
+
+    /// SEC-16: Picture proxy and "ask before loading pictures from unknown senders"
+    /// settings default to off and round-trip across store restarts (encrypted).
+    #[test]
+    fn sec16_picture_privacy_settings_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert!(!store.ask_pictures_unknown_senders().unwrap());
+            assert_eq!(store.picture_proxy().unwrap(), "");
+            assert!(store.set_picture_proxy("ftp://proxy.local:21").is_err());
+
+            store.set_ask_pictures_unknown_senders(true).unwrap();
+            let norm = store.set_picture_proxy("socks5://127.0.0.1:9050").unwrap();
+            assert_eq!(norm, "socks5h://127.0.0.1:9050");
+        }
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert!(store.ask_pictures_unknown_senders().unwrap());
+            assert_eq!(store.picture_proxy().unwrap(), "socks5h://127.0.0.1:9050");
+            assert_eq!(store.set_picture_proxy("").unwrap(), "");
+            store.set_ask_pictures_unknown_senders(false).unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.ask_pictures_unknown_senders().unwrap());
+        assert_eq!(store.picture_proxy().unwrap(), "");
+    }
+
+    #[test]
+    fn sec21_held_invites_sort_chronologically_by_rfc3339_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = "work";
+        store
+            .save_config(
+                acct,
+                &json!({"id": acct, "email": "me@contoso.test", "provider": "outlook"}),
+            )
+            .unwrap();
+        let mk = |id: &str, start: &str, end: &str, tz: &str| {
+            json!({
+                "id": id,
+                "subject": id,
+                "calendarId": "primary",
+                "isOrganizer": false,
+                "isCancelled": false,
+                "responseRequested": true,
+                "responseStatus": {"response": "notResponded"},
+                "organizer": {"emailAddress": {"name": "Stranger", "address": "stranger@outside.test"}},
+                "start": {"dateTime": start, "timeZone": tz},
+                "end": {"dateTime": end, "timeZone": tz}
+            })
+        };
+        store.save_item(acct, "calendar", mk("ev-jan", "2027-01-05T09:00:00Z", "2027-01-05T10:00:00Z", "UTC")).unwrap();
+        // Timezone-less Graph UTC timestamp (07:30Z) must sort ahead of 08:00Z RFC 3339.
+        store.save_item(acct, "calendar", mk("ev-graph-utc", "2026-12-21T07:30:00.0000000", "2026-12-21T08:00:00.0000000", "UTC")).unwrap();
+        // RFC 3339 with explicit offset (+03:00 -> 08:00Z).
+        store.save_item(acct, "calendar", mk("ev-dec-early", "2026-12-21T11:00:00+03:00", "2026-12-21T12:00:00+03:00", "UTC")).unwrap();
+        // Timezone-less Graph Eastern Standard Time (05:00 EST -> 10:00Z) must sort between 08:00Z and 15:00Z.
+        store.save_item(acct, "calendar", mk("ev-graph-est", "2026-12-21T05:00:00.0000000", "2026-12-21T06:00:00.0000000", "Eastern Standard Time")).unwrap();
+        store.save_item(acct, "calendar", mk("ev-dec-late", "2026-12-21T15:00:00Z", "2026-12-21T16:00:00Z", "UTC")).unwrap();
+
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let range = store
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .unwrap();
+        let ids: Vec<&str> = range.held_invites.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["ev-graph-utc", "ev-dec-early", "ev-graph-est", "ev-dec-late", "ev-jan"]);
     }
 
     #[test]

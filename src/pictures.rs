@@ -307,6 +307,12 @@ pub fn data_image(src: &str) -> Option<(ImageFormat, &str)> {
 }
 
 fn remote(src: &str) -> Option<Vec<u8>> {
+    remote_with_route(src, &crate::privacy::PictureFetchRoute::Direct)
+}
+pub(crate) fn remote_with_route(
+    src: &str,
+    route: &crate::privacy::PictureFetchRoute,
+) -> Option<Vec<u8>> {
     let url = url::Url::parse(src).ok()?;
     if url.scheme() != "https"
         || url.port().is_some()
@@ -315,9 +321,26 @@ fn remote(src: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let config = remote_config();
-    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
-    fetch(&agent, url.as_str())
+    match route {
+        crate::privacy::PictureFetchRoute::Direct => {
+            let config = remote_config();
+            let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
+            fetch(&agent, url.as_str())
+        }
+        crate::privacy::PictureFetchRoute::UserProxy(proxy_url) => {
+            if !crate::privacy::target_url_allowed_for_proxy(&url) {
+                return None;
+            }
+            let proxy = ureq::Proxy::new(proxy_url).ok()?;
+            let config = ureq::Agent::config_builder()
+                .proxy(Some(proxy))
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(12)))
+                .build();
+            let agent = ureq::Agent::new_with_config(config);
+            fetch(&agent, url.as_str())
+        }
+    }
 }
 fn remote_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
@@ -1884,7 +1907,7 @@ impl OwnTenant {
     }
 
     /// Whether `identity` is one of this organization's own domains.
-    fn owns(&self, identity: &str) -> bool {
+    pub(crate) fn owns(&self, identity: &str) -> bool {
         self.domains.iter().any(|d| d == identity)
             || (self.consumer && is_microsoft_consumer_domain(identity))
     }
@@ -2117,6 +2140,9 @@ pub struct PolicyInput {
     pub sender_blocked: bool,
     pub picture_blocked: bool,
     pub ask_before_downloading: bool,
+    /// Opt-in: ask before loading pictures from senders the user has never
+    /// written to (default false, SEC-16).
+    pub ask_before_unknown_senders: bool,
     /// True when the raw message carried more than one `From` header or more
     /// than one mailbox in `From` (SEC-03).
     pub multiple_from: bool,
@@ -2346,6 +2372,7 @@ pub fn policy_input_from_map(
         sender_blocked: false,
         picture_blocked: false,
         ask_before_downloading: false,
+        ask_before_unknown_senders: false,
         multiple_from,
         recipients_present,
         recipients,
@@ -3146,7 +3173,7 @@ const SHARED_MAILBOX_EXTRA: [&str; 15] = [
 /// Mailbox providers whose domain is shared by every one of their users, so a
 /// signature from it says nothing about a link that names the domain. Takes a
 /// registrable domain; the families cover the providers' country domains.
-fn is_shared_mailbox_domain(domain: &str) -> bool {
+pub(crate) fn is_shared_mailbox_domain(domain: &str) -> bool {
     const FAMILIES: [&str; 9] = [
         "outlook", "hotmail", "live", "yahoo", "gmx", "yandex", "fastmail", "zoho", "sina",
     ];
@@ -3925,6 +3952,7 @@ pub(crate) struct Judgement {
     pub decision: Decision,
     pub detail: Option<WarningDetail>,
     pub authorship: Authorship,
+    pub tracking_picture: bool,
 }
 
 fn link_text_mismatch(
@@ -4527,16 +4555,42 @@ pub fn has_provider_spam_flag(
 /// display-name or link-domain impersonation, provider spam flag (unless cleared
 /// by a local Not-junk override outside Junk), or global "Ask before downloading"
 /// for untrusted senders. Anything missing, unresolved, or ambiguous allows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SenderTrust {
+    /// Explicit allow, safe sender, correspondent, or contact (`ask_before_downloading`).
+    pub general: bool,
+    /// Explicit allow or correspondent only (`ask_before_unknown_senders`, SEC-16).
+    pub written: bool,
+}
+
 pub(crate) fn judge_pictures(
     input: &PolicyInput,
     trusted_sender: impl FnOnce(&str, &str) -> bool,
 ) -> Judgement {
+    judge_pictures_with_trust(input, |a, s| {
+        let trusted = trusted_sender(a, s);
+        SenderTrust {
+            general: trusted,
+            written: trusted,
+        }
+    })
+}
+
+/// Evaluates picture policy with separate general (`ask_before_downloading`)
+/// and written-to (`ask_before_unknown_senders`, SEC-16) trust flags.
+pub(crate) fn judge_pictures_with_trust(
+    input: &PolicyInput,
+    trust: impl FnOnce(&str, &str) -> SenderTrust,
+) -> Judgement {
     let authorship = authorship(input);
-    let (decision, detail) = decide_pictures_with_authorship(input, &authorship, trusted_sender);
+    let (decision, detail) = decide_pictures_with_authorship(input, &authorship, trust);
+    let tracking_picture = crate::privacy::html_has_tracking_picture(&input.picture_html)
+        || crate::privacy::html_has_tracking_picture(&input.html);
     Judgement {
         decision,
         detail,
         authorship,
+        tracking_picture,
     }
 }
 
@@ -4689,7 +4743,7 @@ pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship)
 fn decide_pictures_with_authorship(
     input: &PolicyInput,
     authorship: &Authorship,
-    trusted_sender: impl FnOnce(&str, &str) -> bool,
+    trust: impl FnOnce(&str, &str) -> SenderTrust,
 ) -> (Decision, Option<WarningDetail>) {
     // Hard blocks cannot be bypassed by one-time consent.
     if is_hard_junk_input(input) {
@@ -4728,14 +4782,19 @@ fn decide_pictures_with_authorship(
     // Links nobody read are not taken on trust, unless the mail is the
     // reader's own or from a sender the reader trusts.
     let unchecked = links_unchecked(&input.html) || (input.picture_html != input.html && links_unchecked(&input.picture_html));
-    if input.ask_before_downloading || unchecked {
+    if input.ask_before_downloading || input.ask_before_unknown_senders || unchecked {
         if input.own_sender && is_own_mail_role(&input.folder_role, input.folder_role_source) {
             return (Decision::Allow, None);
         }
-        if trusted_sender(&input.account, &input.sender) {
+        // "Ask before loading pictures from senders I have never written to"
+        // trusts ONLY explicitly allowed senders and correspondents (not Contacts or Safe Senders).
+        let sender_trust = trust(&input.account, &input.sender);
+        let ask_unknown_blocked = input.ask_before_unknown_senders && !sender_trust.written;
+        let general_blocked = (input.ask_before_downloading || unchecked) && !sender_trust.general;
+        if !ask_unknown_blocked && !general_blocked {
             return (Decision::Allow, None);
         }
-        if unchecked {
+        if unchecked && general_blocked {
             return (Decision::Block(BlockReason::LinkDomainMismatch), Some(WarningDetail::Unchecked));
         }
         return (Decision::Block(BlockReason::AskBeforeDownloading), None);
@@ -4784,16 +4843,18 @@ pub(crate) fn early_block(
     policy.sender_blocked = senders.is_blocked(sender);
     policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
     policy.ask_before_downloading = store.ask_before_pictures().ok()?;
+    policy.ask_before_unknown_senders = store.ask_pictures_unknown_senders().ok()?;
     if policy.own_addresses.is_empty() {
         policy.own_addresses = store.own_addresses(account).unwrap_or_default();
     }
     policy.own_sender = is_own_sender(&policy.sender, &policy.own_addresses);
     let allowed = store.pictures_allowed(account, sender, false).ok()?;
-    let verdict = judge_pictures(&policy, |account, address| {
-        allowed
+    let verdict = judge_pictures_with_trust(&policy, |account, address| {
+        let written = allowed || store.is_correspondent(account, address).unwrap_or(false);
+        let general = written
             || senders.is_safe(address)
-            || store.is_correspondent(account, address).unwrap_or(false)
-            || store.is_contact(account, address).unwrap_or(false)
+            || store.is_contact(account, address).unwrap_or(false);
+        SenderTrust { general, written }
     });
     match verdict.decision {
         Decision::Block(reason) => Some(reason.ui_code()),
@@ -4922,6 +4983,28 @@ pub(crate) fn set_picture_reason(
 /// never presented as verified, and it is not a warning either. The note names
 /// only what was verified: another domain SPF or DKIM passed for, or the
 /// sending organization.
+pub(crate) fn set_privacy_notes(
+    ui: &Desktop,
+    tracking_picture: bool,
+    qr_note: Option<&crate::privacy::QrFinding>,
+) {
+    ui.set_tracking_picture(tracking_picture);
+    match qr_note {
+        Some(crate::privacy::QrFinding::UrlHost(host)) => {
+            ui.set_qr_note_kind("url".into());
+            ui.set_qr_note_host(crate::bidi::safe_address(host).into());
+        }
+        Some(crate::privacy::QrFinding::NonUrl) => {
+            ui.set_qr_note_kind("plain".into());
+            ui.set_qr_note_host("".into());
+        }
+        None => {
+            ui.set_qr_note_kind("".into());
+            ui.set_qr_note_host("".into());
+        }
+    }
+}
+
 pub(crate) fn set_authorship_note(ui: &Desktop, authorship: &Authorship, sender: &str) {
     let mut note = crate::AuthorshipNote::default();
     let (kind, named) = match authorship {
@@ -5064,12 +5147,16 @@ pub(crate) fn render_judged_fixture(
     policy.sender_blocked = senders.is_blocked(&job.sender);
     policy.picture_blocked = store.is_picture_blocked(&job.account, &job.sender).unwrap();
     policy.ask_before_downloading = store.ask_before_pictures().unwrap();
-    let Judgement { decision, detail, authorship } = judge_pictures(&policy, |account, address| {
-        explicitly_allowed
-            || senders.is_safe(address)
-            || store.is_correspondent(account, address).unwrap_or(false)
-            || store.is_contact(account, address).unwrap_or(false)
-    });
+    policy.ask_before_unknown_senders = store.ask_pictures_unknown_senders().unwrap();
+    let Judgement { decision, detail, authorship, tracking_picture } =
+        judge_pictures_with_trust(&policy, |account, address| {
+            let written =
+                explicitly_allowed || store.is_correspondent(account, address).unwrap_or(false);
+            let general = written
+                || senders.is_safe(address)
+                || store.is_contact(account, address).unwrap_or(false);
+            SenderTrust { general, written }
+        });
     let block_reason = match decision {
         Decision::Block(reason) => Some(reason),
         Decision::Allow => None,
@@ -5089,6 +5176,7 @@ pub(crate) fn render_judged_fixture(
         enrichment_pending: false,
     };
     install_with_banner(w, ui, banner, version(&job.html, &blocks), job.prepared.structured, blocks);
+    set_privacy_notes(ui, tracking_picture, None);
     (decision, detail)
 }
 
@@ -5308,8 +5396,14 @@ fn awaits_evidence(input: &PolicyInput, first: Decision) -> bool {
     };
     // Judge the message as if its sender's domain had signed it: anything
     // still suspicious then does not depend on the missing headers.
-    let (decision, _) =
-        decide_pictures_with_authorship(input, &Authorship::Signed(domain), |_, _| true);
+    let (decision, _) = decide_pictures_with_authorship(
+        input,
+        &Authorship::Signed(domain),
+        |_, _| SenderTrust {
+            general: true,
+            written: true,
+        },
+    );
     !matches!(decision, Decision::Block(reason) if reason.ui_code() == "suspicious")
 }
 
@@ -5942,7 +6036,14 @@ impl Worker {
         epoch: Arc<AtomicU64>,
         picture_epoch: Arc<AtomicU64>,
     ) -> (Self, std::thread::JoinHandle<()>) {
-        Self::start_with_epochs(store, ui, epoch, picture_epoch, remote, |_, _| {})
+        Self::start_with_epochs_and_enrichment(
+            store,
+            ui,
+            epoch,
+            picture_epoch,
+            None,
+            |_, _, _| {},
+        )
     }
     #[cfg(test)]
     fn start(
@@ -5969,7 +6070,7 @@ impl Worker {
         picture_epoch: Arc<AtomicU64>,
         on_banner: impl Fn(bool, bool, bool) + Send + 'static,
     ) -> (Self, std::thread::JoinHandle<()>) {
-        Self::start_with_epochs_and_enrichment(store, ui, epoch, picture_epoch, |_| None, on_banner)
+        Self::start_with_epochs_and_enrichment(store, ui, epoch, picture_epoch, Some(|_| None), on_banner)
     }
     fn start_with_epochs(
         store: Arc<Store>,
@@ -5984,7 +6085,7 @@ impl Worker {
             ui,
             epoch,
             picture_epoch,
-            download,
+            Some(download),
             move |blocked, failed, _| completed(blocked, failed),
         )
     }
@@ -5993,7 +6094,7 @@ impl Worker {
         ui: slint::Weak<Desktop>,
         epoch: Arc<AtomicU64>,
         picture_epoch: Arc<AtomicU64>,
-        download: fn(&str) -> Option<Vec<u8>>,
+        download: Option<fn(&str) -> Option<Vec<u8>>>,
         completed: impl Fn(bool, bool, bool) + Send + 'static,
     ) -> (Self, std::thread::JoinHandle<()>) {
         let pending = Arc::new(Mutex::new(None::<Request>));
@@ -6236,6 +6337,10 @@ impl Worker {
                             report_err(e);
                             false
                         });
+                        let ask_unknown = store.ask_pictures_unknown_senders().unwrap_or_else(|e| {
+                            report_err(e);
+                            false
+                        });
                         let mut policy = job.policy.clone();
                         policy.account = job.account.clone();
                         policy.sender = job.sender.clone();
@@ -6250,6 +6355,7 @@ impl Worker {
                         policy.sender_blocked = sender_blocked;
                         policy.picture_blocked = picture_blocked;
                         policy.ask_before_downloading = ask_before;
+                        policy.ask_before_unknown_senders = ask_unknown;
                         policy.folder_role_source = store
                             .folder_role_source(&job.account, &policy.folder)
                             .unwrap_or(RoleSource::NameInferred);
@@ -6277,25 +6383,27 @@ impl Worker {
                             decision: base_decision,
                             detail,
                             authorship,
-                        } = judge_pictures(&policy, |acct, addr| {
+                            tracking_picture: _,
+                        } = judge_pictures_with_trust(&policy, |acct, addr| {
                             let k = (acct.to_owned(), addr.to_owned());
                             if denied.contains(&k) || denied_blocked_senders.contains(&k) {
-                                return false;
+                                return SenderTrust {
+                                    general: false,
+                                    written: false,
+                                };
                             }
-                            if explicitly_allowed || (!junk_read_failed && junk_senders.is_safe(addr))
-                            {
-                                return true;
-                            }
-                            store
-                                .is_correspondent(acct, addr)
-                                .unwrap_or_else(|e| {
+                            let written = explicitly_allowed
+                                || store.is_correspondent(acct, addr).unwrap_or_else(|e| {
                                     report_err(e);
                                     false
-                                })
+                                });
+                            let general = written
+                                || (!junk_read_failed && junk_senders.is_safe(addr))
                                 || store.is_contact(acct, addr).unwrap_or_else(|e| {
                                     report_err(e);
                                     false
-                                })
+                                });
+                            SenderTrust { general, written }
                         });
 
                         // Drop any prior grant whenever selection lifetime advances OR classification changes.
@@ -6475,24 +6583,43 @@ impl Worker {
                                                     Ok(false) => {}
                                                     Err(e) => report_http_err(e),
                                                 }
-                                                let ask_on = st
+                                                let ask_all = st
                                                     .ask_before_pictures()
                                                     .unwrap_or_else(|e| {
                                                         report_http_err(e);
                                                         false
                                                     });
-                                                if ask_on
+                                                let ask_unknown = st
+                                                    .ask_pictures_unknown_senders()
+                                                    .unwrap_or_else(|e| {
+                                                        report_http_err(e);
+                                                        false
+                                                    });
+                                                if (ask_all || ask_unknown)
                                                     && !own_mail_folder
                                                     && !explicitly_allowed_sender
                                                 {
-                                                    let trusted = st
-                                                        .trusted_sender_non_picture(&acct, &sndr)
-                                                        .unwrap_or_else(|e| {
-                                                            report_http_err(e);
-                                                            false
-                                                        });
-                                                    if !trusted {
-                                                        return None;
+                                                    if ask_unknown {
+                                                        let written = st
+                                                            .is_correspondent(&acct, &sndr)
+                                                            .unwrap_or_else(|e| {
+                                                                report_http_err(e);
+                                                                false
+                                                            });
+                                                        if !written {
+                                                            return None;
+                                                        }
+                                                    }
+                                                    if ask_all {
+                                                        let trusted = st
+                                                            .trusted_sender_non_picture(&acct, &sndr)
+                                                            .unwrap_or_else(|e| {
+                                                                report_http_err(e);
+                                                                false
+                                                            });
+                                                        if !trusted {
+                                                            return None;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -6511,7 +6638,23 @@ impl Worker {
                                             if cancelled_now() {
                                                 return None;
                                             }
-                                            download(&src)
+                                            if let Some(custom) = download {
+                                                custom(&src)
+                                            } else {
+                                                let stored_proxy = match st.picture_proxy() {
+                                                    Ok(raw) => raw,
+                                                    Err(e) => {
+                                                        report_http_err(e);
+                                                        return None;
+                                                    }
+                                                };
+                                                // Fail closed: never fall back to Direct if a
+                                                // non-empty stored proxy fails validation.
+                                                let route = crate::privacy::resolve_stored_picture_proxy(
+                                                    &stored_proxy,
+                                                )?;
+                                                remote_with_route(&src, &route)
+                                            }
                                         })
                                     })
                                 });
@@ -6525,6 +6668,30 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     let failed_pictures = blocks.iter().any(|b| b.failed);
+                    let tracking_picture = crate::privacy::html_has_tracking_picture(&job.html)
+                        || blocks.iter().any(|b| {
+                            https(&b.src)
+                                && b.pixels.as_ref().is_some_and(|p| {
+                                    crate::privacy::is_tracking_pixel_dimensions(
+                                        p.pixels.width(),
+                                        p.pixels.height(),
+                                    )
+                                })
+                        });
+                    let qr_note = match crate::privacy::scan_message_qr_images(
+                        blocks.iter().filter_map(|b| {
+                            b.pixels.as_ref().map(|p| {
+                                (p.pixels.width(), p.pixels.height(), p.pixels.as_bytes())
+                            })
+                        }),
+                        crate::privacy::MESSAGE_QR_BUDGET,
+                        &stale,
+                    ) {
+                        crate::privacy::QrScanOutcome::Found(finding)
+                        | crate::privacy::QrScanOutcome::Incomplete(Some(finding)) => Some(finding),
+                        crate::privacy::QrScanOutcome::Incomplete(None)
+                        | crate::privacy::QrScanOutcome::None => None,
+                    };
                     let enrichment_pending =
                         enrichment_spawned && !tightened.load(Ordering::Acquire);
                     completed(blocked, failed_pictures, enrichment_pending);
@@ -6570,6 +6737,7 @@ impl Worker {
                                 structured,
                                 blocks,
                             );
+                            set_privacy_notes(&ui, tracking_picture, qr_note.as_ref());
                         });
                     });
                 }));
@@ -12452,6 +12620,150 @@ mod authorship_published {
         assert!(!h.hybrid && !h.sfp_1501 && !h.helo_mismatch, "{h:?}");
         assert!(matches!(authorship(&p), Authorship::PathOnly { .. }), "{:?}", authorship(&p));
         assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+    }
+
+    /// SEC-16: Opt-in unknown-sender picture hold (default off), tracking-picture
+    /// note (default still Allow), and picture proxy routing (`CONNECT t.test:443`).
+    #[test]
+    fn sec16_picture_privacy_options_proxy_and_tracker() {
+        // 1. Opt-in "ask before loading pictures from senders I have never written to".
+        let mut p = input(
+            ReceivingProvider::Generic,
+            "stranger@example.test",
+            &[],
+            PathHints::default(),
+        );
+        // Default off: both unknown and correspondent are Allow (Outlook-like default).
+        assert!(!p.ask_before_unknown_senders);
+        assert_eq!(decide_pictures(&p, |_, _| false), Decision::Allow);
+        assert_eq!(decide_pictures(&p, |_, _| true), Decision::Allow);
+
+        // Opt-in on: unknown sender blocked with AskBeforeDownloading, correspondent Allowed.
+        p.ask_before_unknown_senders = true;
+        assert_eq!(
+            decide_pictures(&p, |_, _| false),
+            Decision::Block(BlockReason::AskBeforeDownloading)
+        );
+        assert_eq!(decide_pictures(&p, |_, _| true), Decision::Allow);
+
+        // 2. Tracking picture fixture: Judgement stays Allow, tracking_picture is true.
+        let mut p_track = input(
+            ReceivingProvider::Generic,
+            "news@example.test",
+            &[],
+            PathHints::default(),
+        );
+        p_track.picture_html =
+            r#"<p>Hello</p><img src="https://t.mailtrack.io/trace/mail/abc.png">"#.into();
+        let j = judge_pictures(&p_track, |_, _| false);
+        assert_eq!(j.decision, Decision::Allow);
+        assert!(j.tracking_picture);
+
+        // 3. Loopback recording HTTP CONNECT proxy: request arrives at the proxy as
+        //    `CONNECT t.test:443` and never attempts a direct connection.
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let proxy_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut first_line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut first_line);
+                let _ = tx.send(first_line.trim_end_matches(['\r', '\n']).to_owned());
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let route = crate::privacy::parse_picture_proxy(&format!("http://{addr}")).unwrap();
+        let _ = remote_with_route("https://t.test/pic.png", &route);
+        let seen = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("proxy must receive CONNECT request");
+        assert!(
+            seen.starts_with("CONNECT t.test:443 "),
+            "expected CONNECT t.test:443 at proxy, got: {seen:?}"
+        );
+        let _ = proxy_thread.join();
+    }
+
+    #[test]
+    fn sec16_ask_unknown_senders_blocks_contact_not_written_to_while_ask_before_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+        // Sender is in Contacts (is_contact == true), NOT written to (is_correspondent == false).
+        store
+            .store_item(
+                &acct,
+                "people",
+                json!({
+                    "displayName": "Directory Contact",
+                    "emailAddresses": [{"address": "contact@partner.test"}]
+                }),
+                false,
+            )
+            .unwrap();
+        // Second sender has been written to (is_correspondent == true).
+        store
+            .note_correspondents(&acct, &["written@partner.test".into()])
+            .unwrap();
+
+        let html = r#"<img src="https://cdn.partner.test/banner.png">"#;
+        let prepared = layout(html).unwrap();
+        let base_policy = PolicyInput {
+            account: acct.clone(),
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Generic,
+            html: html.into(),
+            picture_html: html.into(),
+            ..Default::default()
+        };
+
+        // 1. `ask_before_pictures` allows a Contact (even if never written to).
+        store.set_ask_before_pictures(true).unwrap();
+        store.set_ask_pictures_unknown_senders(false).unwrap();
+        assert_eq!(
+            early_block(&store, &prepared, &base_policy, &acct, "contact@partner.test", html, false),
+            None,
+            "ask_before_pictures must allow Contacts"
+        );
+
+        // 2. `ask_before_unknown_senders` ("senders I have never written to")
+        //    MUST block a Contact that the user has never written to, while
+        //    allowing a correspondent they HAVE written to!
+        store.set_ask_before_pictures(false).unwrap();
+        store.set_ask_pictures_unknown_senders(true).unwrap();
+        assert_eq!(
+            early_block(&store, &prepared, &base_policy, &acct, "contact@partner.test", html, false),
+            Some("privacy"),
+            "ask_before_unknown_senders must block Contacts never written to"
+        );
+        assert_eq!(
+            early_block(&store, &prepared, &base_policy, &acct, "written@partner.test", html, false),
+            None,
+            "ask_before_unknown_senders must allow correspondents"
+        );
+    }
+
+    #[test]
+    fn sec16_corrupt_stored_proxy_fails_closed_never_connects_direct() {
+        // A non-empty stored proxy that fails parse_picture_proxy must return None
+        // from resolve_stored_picture_proxy (never falling back to PictureFetchRoute::Direct).
+        assert_eq!(
+            crate::privacy::resolve_stored_picture_proxy("http://user:%ZZ@proxy.example:8080"),
+            None
+        );
+        assert_eq!(
+            crate::privacy::resolve_stored_picture_proxy("invalid://corrupt-picture-proxy"),
+            None
+        );
     }
 
     /// SEC-03: Raw mail with two `From` headers (or one `From` with multiple
