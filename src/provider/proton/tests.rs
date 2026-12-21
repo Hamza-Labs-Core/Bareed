@@ -1525,3 +1525,44 @@ fn incomplete_proton_locate_keeps_recheck_and_unread_state() {
     assert_eq!(settled["isRead"], false);
     assert_eq!(settled["flagged"], true);
 }
+#[test]
+fn folder_pane_commands_rewrite_proton_folders() {
+    let (base, log) = fixtures::http(|r| {
+        let result = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/labels?Type=3") => json!({"Code":1000,"Labels":[
+                {"ID":"f1","Name":"Trips","Path":"Trips","Color":"#123456","ParentID":null},
+                {"ID":"f2","Name":"Home","Path":"Home","Color":"#654321","ParentID":null}]}),
+            ("GET", "/core/v4/labels?Type=1") => json!({"Code":1000,"Labels":[]}),
+            _ => json!({"Code":1000}),
+        };
+        (200, result.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    for req in [
+        json!({"op":"folder","body":{"name":"Hotels","parent":"f1"}}),
+        json!({"op":"folder-rename","body":{"id":"f1","name":"Travel"}}),
+        json!({"op":"folder-move","body":{"id":"f1","parent":"f2"}}),
+        json!({"op":"folder-delete","body":{"id":"f2","permanent":true}}),
+    ] {
+        jobs::execute(&store, "a", req.clone()).unwrap_or_else(|e| panic!("{req}: {e}"));
+    }
+    let writes: Vec<(String, String, Value)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method != "GET" && r.path.starts_with("/core/v4/labels"))
+        .map(|r| (r.method.clone(), r.path.clone(), serde_json::from_str(&r.body).unwrap_or(Value::Null)))
+        .collect();
+    assert_eq!(writes.len(), 4, "{writes:?}");
+    assert_eq!((writes[0].0.as_str(), writes[0].2["ParentID"].as_str()), ("POST", Some("f1")));
+    assert_eq!((writes[1].0.as_str(), writes[1].1.as_str()), ("PUT", "/core/v4/labels/f1"));
+    // A rename keeps the folder's colour and place.
+    assert_eq!(writes[1].2, json!({"Name":"Travel","Color":"#123456","ParentID":null}));
+    assert_eq!(writes[2].2["ParentID"], "f2");
+    assert_eq!((writes[3].0.as_str(), writes[3].1.as_str()), ("DELETE", "/core/v4/labels/f2"));
+    // A system folder has no label to change.
+    let refused = jobs::execute(&store, "a", json!({"op":"folder-rename","body":{"id":"0","name":"Mine"}}));
+    assert!(refused.is_err());
+}

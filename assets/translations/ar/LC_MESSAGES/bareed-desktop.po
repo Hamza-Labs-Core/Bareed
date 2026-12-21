@@ -6446,6 +6446,144 @@ msgstr "حُظرت الصور. يستخدم رابط في هذه الرسالة 
 msgid "Pictures blocked. The sender name uses look-alike letters similar to {}."
 msgstr "حُظرت الصور. يستخدم اسم المرسِل أحرفًا متشابهة الشكل قريبة من {}."
 
+msgid "Create new subfolder"
+msgstr "إنشاء مجلد فرعي جديد"
+
+msgid "Rename"
+msgstr "إعادة تسمية"
+
+msgid "Delete folder"
+msgstr "حذف المجلد"
+
+msgid "Mark all as read"
+msgstr "وضع علامة مقروء على الكل"
+
+msgid "Copy folder"
+msgstr "نسخ المجلد"
+
+msgid "Move up in Favorites"
+msgstr "نقل لأعلى في المفضلة"
+
+msgid "Move down in Favorites"
+msgstr "نقل لأسفل في المفضلة"
+
+msgid "Sort subfolders A to Z"
+msgstr "فرز المجلدات الفرعية من أ إلى ي"
+
+msgid "Recover deleted items"
+msgstr "استرداد العناصر المحذوفة"
+
+msgid "Properties"
+msgstr "خصائص"
+
+msgid "Create new folder"
+msgstr "إنشاء مجلد جديد"
+
+msgid "Sort folders A to Z"
+msgstr "فرز المجلدات من أ إلى ي"
+
+msgid "Account settings"
+msgstr "إعدادات الحساب"
+
+msgid "Rename folder"
+msgstr "إعادة تسمية المجلد"
+
+msgid "Move folder"
+msgstr "نقل المجلد"
+
+msgid "This is a view, not a folder of its own."
+msgstr "هذا عرض، وليس مجلدًا قائمًا بذاته."
+
+msgid "Proton labels can't have subfolders."
+msgstr "لا يمكن أن تحتوي تسميات Proton على مجلدات فرعية."
+
+msgid "Gmail can't nest labels under its system labels."
+msgstr "لا يتيح Gmail وضع تسميات تحت تسمياته الخاصة بالنظام."
+
+msgid "Proton Mail keeps subfolders under your own folders only."
+msgstr "يضع Proton Mail المجلدات الفرعية تحت مجلداتك الخاصة فقط."
+
+msgid "Outlook keeps this special folder in place."
+msgstr "يُبقي Outlook هذا المجلد الخاص في مكانه."
+
+msgid "Proton labels can't move into folders."
+msgstr "لا يمكن نقل تسميات Proton إلى داخل المجلدات."
+
+msgid "Proton Mail can't copy folders."
+msgstr "لا يستطيع Proton Mail نسخ المجلدات."
+
+msgid "Proton Mail empties only Trash and Spam."
+msgstr "يُفرغ Proton Mail سلة المهملات والبريد العشوائي فقط."
+
+msgid "This folder has no subfolders."
+msgstr "لا يحتوي هذا المجلد على مجلدات فرعية."
+
+msgid "This folder is first in Favorites."
+msgstr "هذا المجلد هو الأول في المفضلة."
+
+msgid "This folder is last in Favorites."
+msgstr "هذا المجلد هو الأخير في المفضلة."
+
+msgid "Recovering deleted items needs a Microsoft account."
+msgstr "يتطلب استرداد العناصر المحذوفة حساب Microsoft."
+
+msgid "Are you sure you want to delete \"{}\" and move all its contents into the Deleted Items folder?"
+msgstr "هل تريد بالتأكيد حذف \"{}\" ونقل كل محتوياته إلى مجلد العناصر المحذوفة؟"
+
+msgid "Are you sure you want to permanently delete \"{}\" and all its contents? This cannot be undone."
+msgstr "هل تريد بالتأكيد حذف \"{}\" وكل محتوياته نهائيًا؟ لا يمكن التراجع عن ذلك."
+
+msgid "Restore every item recently deleted from Deleted Items? They go back to Deleted Items."
+msgstr "هل تريد استعادة كل العناصر المحذوفة مؤخرًا من العناصر المحذوفة؟ ستعود إلى العناصر المحذوفة."
+
+msgid "Top of {}"
+msgstr "أعلى {}"
+
+msgid "Name the folder."
+msgstr "أدخل اسمًا للمجلد."
+
+msgid "Copying needs a Microsoft or IMAP account."
+msgstr "يتطلب النسخ حساب Microsoft أو IMAP."
+
+msgid "Proton Mail keeps this folder in place."
+msgstr "يُبقي Proton Mail هذا المجلد في مكانه."
+
+msgid "A folder can't go inside itself."
+msgstr "لا يمكن وضع مجلد داخل نفسه."
+
+msgid "The mail server did not list the folders."
+msgstr "لم يُدرج خادم البريد المجلدات."
+
+msgid "{}: {} items, {} unread."
+msgstr "{}: {} من العناصر، {} غير مقروءة."
+
+msgid "Size: {} KB."
+msgstr "الحجم: {} ك.ب."
+
+msgid "Folder actions"
+msgstr "إجراءات المجلد"
+
+msgid "Shift+F10 for folder actions"
+msgstr "Shift+F10 لإجراءات المجلد"
+
+msgid "Recovered {} item to Deleted Items."
+msgid_plural "Recovered {} items to Deleted Items."
+msgstr[0] "لم يُسترد أي عنصر إلى العناصر المحذوفة."
+msgstr[1] "استُرد عنصر واحد إلى العناصر المحذوفة."
+msgstr[2] "استُرد عنصران إلى العناصر المحذوفة."
+msgstr[3] "استُردت {} عناصر إلى العناصر المحذوفة."
+msgstr[4] "استُرد {} عنصرًا إلى العناصر المحذوفة."
+msgstr[5] "استُرد {} عنصر إلى العناصر المحذوفة."
+
+msgid "Marked {} message as read."
+msgid_plural "Marked {} messages as read."
+msgstr[0] "لم توضع علامة مقروء على أي رسالة."
+msgstr[1] "وُضعت علامة مقروء على رسالة واحدة."
+msgstr[2] "وُضعت علامة مقروء على رسالتين."
+msgstr[3] "وُضعت علامة مقروء على {} رسائل."
+msgstr[4] "وُضعت علامة مقروء على {} رسالة."
+msgstr[5] "وُضعت علامة مقروء على {} رسالة."
+
 msgid "Outbox"
 msgstr "صندوق الصادر"
 
@@ -6657,6 +6795,15 @@ msgstr "يوجد تحديث جاهز للتنزيل. اختر «التحقق م�
 
 msgid "The check stopped unexpectedly. Try again."
 msgstr "توقف التحقق بشكل غير متوقع. حاول مرة أخرى."
+
+msgid "This mailbox has no Deleted Items folder."
+msgstr "لا يحتوي صندوق البريد هذا على مجلد العناصر المحذوفة."
+
+msgid "Delete \"{}\"? Its messages are not deleted: they stay in All Mail."
+msgstr "هل تريد حذف \"{}\"؟ لن تُحذف رسائله: ستبقى في كل البريد."
+
+msgid "This is a label, not a folder of its own."
+msgstr "هذه تسمية، وليست مجلدًا قائمًا بذاته."
 
 msgid "Run {}"
 msgstr "تشغيل {}"
