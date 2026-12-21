@@ -20527,8 +20527,9 @@ fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
     );
 
     let (_t, s) = rv_store(rv_folders(), "imap");
-    rv_rule(&s, json!({"id":"r-keep","name":"k","enabled":true,"order":1,"folder":"Inbox","sweepRule":true,"mode":"keepLatest","keepLatest":1,"stop":false,"exceptions":[],
-        "conditions":[{"field":"sender","op":"domain","value":"shop.test"}],"actions":[{"type":"move","value":"News"}]}));
+    rv_rule(&s, json!({"id":"r-keep","name":"k","enabled":true,"order":1,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"sender","op":"domain","value":"shop.test"},{"field":"keepLatest","op":"keep","value":"1"}],
+        "actions":[{"type":"move","value":"News"}]}));
     rv_add(&s, "keep_old", "Inbox", "p@shop.test", "1", "2026-12-01");
     s.run_sweeps("a", rv_now()).unwrap();
     assert_eq!(rv_folder(&s, "keep_old"), "Inbox");
