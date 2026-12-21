@@ -2614,6 +2614,9 @@ msgstr "لا يستطيع محرك الأقراص هذا وضع علامة عل�
 msgid "Bareed didn't open this link. It opens only safe web and email addresses."
 msgstr "لم يفتح بريد هذا الرابط. لا يفتح إلا عناوين الويب والبريد الإلكتروني الآمنة."
 
+msgid "This link is too long for this computer to open from Bareed. Copy it and paste it into your browser."
+msgstr "هذا الرابط أطول من أن يفتحه هذا الكمبيوتر من بريد. انسخه والصقه في متصفحك."
+
 msgid "No app on this computer opens this kind of file. Use Save instead."
 msgstr "لا يوجد تطبيق على هذا الكمبيوتر يفتح هذا النوع من الملفات. استخدم حفظ بدلًا من ذلك."
 
