@@ -2,11 +2,12 @@
 use std::path::PathBuf;
 use crate::{closing::{close, settle, Hold}, paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
+#[cfg(any(windows, test))]
+use std::thread;
 use std::{
     fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::Duration,
 };
 
@@ -140,7 +141,7 @@ fn switch(
             return Err(msg.into());
         }
         if let Some(ae) = aside_err {
-            return Err(ae);
+            return Err(ae.into());
         }
     }
     result
