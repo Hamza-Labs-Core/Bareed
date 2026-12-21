@@ -9,9 +9,18 @@ default-run = "bareed-desktop"
 
 [workspace]
 members = ["xtask"]
+exclude = ["fuzz"]
 
 [features]
 installer = ["dep:tar"]
+fuzz-lib = []
+
+[lib]
+name = "bareed_fuzz_lib"
+path = "src/fuzz_lib.rs"
+test = false
+doctest = false
+bench = false
 
 [[bin]]
 name = "bareed-setup"
@@ -38,7 +47,7 @@ unicode-script = "0.5"
 unicode-normalization = "0.1"
 ed25519-dalek = "3.0"
 ureq = {version="3.1", default-features=false, features=["rustls", "socks-proxy"]}
-rqrr = "0.10"
+rqrr = "0.11"
 semver = "1"
 tar = {version="0.4", optional=true}
 flate2 = "1"

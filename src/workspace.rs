@@ -7909,6 +7909,16 @@ impl Workspace {
             }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
                 let now = chrono::Utc::now().timestamp();
+                if v["protonKeyChanges"].is_array()
+                    && !crate::proton_keys::parse_changes(&v["protonKeyChanges"]).is_empty()
+                {
+                    self.open_proton_key_change_dialog(
+                        &v["protonKeyChanges"],
+                        json!({"op":"outbox-retry","id":id,"revision":v["revision"]}),
+                        ui,
+                    );
+                    return Ok(None);
+                }
                 if crate::jobs::send_again_needs_confirmation(&v) {
                     self.dialog(ui, "Send again", vec![], None, &["Cancel", "Send again"]);
                     self.draft_base = json!({"op":"outbox-retry","id":id,"revision":v["revision"],"confirmed":true});
@@ -8851,6 +8861,13 @@ impl Workspace {
                 ui.set_status(crate::i18n::tr("Sending...").into());
                 return Ok(Some(self.draft_base.clone()));
             }
+            "Recipient key changed" => {
+                if action != "Trust new key & send" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                ui.set_status(crate::i18n::tr("Sending...").into());
+                return Ok(Some(self.draft_base.clone()));
+            }
             "Exit Bareed?" => {
                 if action != "Exit" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
@@ -9492,7 +9509,10 @@ impl Workspace {
             } else if proton {
                 crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
             } else if known {
-                crate::i18n::tr("Enter your password to connect.").to_owned()
+                crate::provider::autoconfig::known_servers_note(
+                    &val(&self.setup, "/imapHost"),
+                    &val(&self.setup, "/smtpHost"),
+                )
             } else {
                 crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
             }
@@ -9513,10 +9533,7 @@ impl Workspace {
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
-                v["note"] = json!(crate::i18n::tr1(
-                    "Found settings published by {}. Enter your password.",
-                    &crate::bidi::safe_identity(&val(&v, "/source")),
-                ));
+                v["note"] = json!(crate::provider::autoconfig::setup_note(&v, &self.setup_email));
                 v
             }
             Ok(v) if v["imapHost"].is_string() => v,
@@ -10116,6 +10133,36 @@ impl Workspace {
     fn stale_draft(&self, id: &str, shown: &Value) -> bool {
         self.written_drafts.get(id).is_some_and(|&r| shown["revision"].as_u64().unwrap_or(0) < r)
     }
+    /// Asks the user before sending when a Proton recipient's encryption keys
+    /// changed since Bareed first saw them.
+    pub fn confirm_proton_key_change(&mut self, result: &Value, from_outbox: bool, ui: &Desktop) {
+        let id = val(result, "/draftId");
+        let rev = result["revision"].clone();
+        let job = if from_outbox {
+            json!({"op":"outbox-retry","id":id,"revision":rev})
+        } else {
+            json!({"op":"send","fromSavedDraft":true,"id":id,"revision":rev})
+        };
+        self.open_proton_key_change_dialog(&result["keyChanges"], job, ui);
+    }
+
+    fn open_proton_key_change_dialog(&mut self, raw_changes: &Value, mut job: Value, ui: &Desktop) {
+        let changes = crate::proton_keys::parse_changes(raw_changes);
+        if changes.is_empty() {
+            return;
+        }
+        job["acceptKeyChanges"] = crate::proton_keys::accept_map_from_changes(&changes);
+        self.dialog(
+            ui,
+            "Recipient key changed",
+            vec![],
+            None,
+            &["Cancel", "Trust new key & send"],
+        );
+        self.draft_base = job;
+        ui.set_status(crate::proton_keys::change_prompt(&changes).into());
+    }
+
     pub fn failed_draft(&mut self, id: &str, revision: Option<u64>) {
         self.editing = id.into();
         self.draft_base["retrySaved"] = json!(true);

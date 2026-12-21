@@ -7434,3 +7434,57 @@ msgstr "مؤشر التركيز على {}، محدد"
 
 msgid "Focus cursor on {}, not selected"
 msgstr "مؤشر التركيز على {}، غير محدد"
+
+msgid "Found settings published by {}. Your password will be sent to {}."
+msgstr "تم العثور على الإعدادات المنشورة من {}. ستُرسل كلمة المرور إلى {}."
+
+msgid "Found settings published by {}. Your password will be sent to {} (IMAP) and {} (SMTP)."
+msgstr "تم العثور على الإعدادات المنشورة من {}. ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
+
+msgid "Note: {} is outside your email domain. Check it before entering your password."
+msgstr "ملاحظة: {} خارج نطاق بريدك الإلكتروني. تحقّق منه قبل إدخال كلمة المرور."
+
+msgid "Note: {} and {} are outside your email domain. Check them before entering your password."
+msgstr "ملاحظة: {} و{} خارج نطاق بريدك الإلكتروني. تحقّق منهما قبل إدخال كلمة المرور."
+
+msgid "Enter your password to connect. Your password will be sent to {}."
+msgstr "أدخل كلمة المرور للاتصال. ستُرسل كلمة المرور إلى {}."
+
+msgid "Enter your password to connect. Your password will be sent to {} (IMAP) and {} (SMTP)."
+msgstr "أدخل كلمة المرور للاتصال. ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
+
+msgid "Unauthenticated Proton message refused."
+msgstr "تم رفض رسالة Proton غير موثّقة السلامة."
+
+msgid "Recipient encryption key changed. Sending stopped."
+msgstr "تغيّر مفتاح التشفير الخاص بالمستلم. تم إيقاف الإرسال."
+
+msgid "no encryption key"
+msgstr "بلا مفتاح تشفير"
+
+msgid "Recipient encryption key changed for {}. Review before sending."
+msgstr "تغيّر مفتاح التشفير الخاص بـ {}. راجعه قبل الإرسال."
+
+msgid "Recipient encryption keys changed for {}. Review before sending."
+msgstr "تغيّرت مفاتيح التشفير الخاصة بـ {}. راجعها قبل الإرسال."
+
+msgid "Proton no longer returned an encryption key for {} (previously {}). Sending would not be end-to-end encrypted. Send anyway?"
+msgstr "لم تعد Proton تُرجع مفتاح تشفير لـ {} (سابقاً {}). لن تكون الرسالة مشفّرة من طرف إلى طرف. هل تريد الإرسال على أي حال؟"
+
+msgid "The Proton encryption key for {} changed ({} → {}). This is normal after a key rotation, or could mean the key was altered. Trust the new key and send?"
+msgstr "تغيّر مفتاح تشفير Proton لـ {} ({} ← {}). هذا طبيعي بعد تدوير المفاتيح، أو قد يعني أنه تم تعديل المفتاح. هل تثق بالمفتاح الجديد وترسل؟"
+
+msgid "The Proton encryption keys changed: {}. This is normal after a key rotation, or could mean a key was altered. Trust the new keys and send?"
+msgstr "تغيّرت مفاتيح تشفير Proton: {}. هذا طبيعي بعد تدوير المفاتيح، أو قد يعني أنه تم تعديل أحد المفاتيح. هل تثق بالمفاتيح الجديدة وترسل؟"
+
+msgid "Scheduled message \"{}\" is waiting in the Outbox because a recipient's Proton key changed. Open Outbox to review and send."
+msgstr "تنتظر الرسالة المجدولة «{}» في علبة الصادر بسبب تغيّر مفتاح Proton لأحد المستلمين. افتح علبة الصادر للمراجعة والإرسال."
+
+msgid "\"{}\" is waiting in the Outbox because a recipient's Proton key changed. Open Outbox to review and send."
+msgstr "تنتظر «{}» في علبة الصادر بسبب تغيّر مفتاح Proton لأحد المستلمين. افتح علبة الصادر للمراجعة والإرسال."
+
+msgid "Recipient key changed"
+msgstr "تغيّر مفتاح المستلم"
+
+msgid "Trust new key & send"
+msgstr "الوثوق بالمفتاح الجديد والإرسال"

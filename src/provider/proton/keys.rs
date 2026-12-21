@@ -36,9 +36,22 @@ fn unlock_one(k: &Value, pass: &[u8]) -> Result<SignedSecretKey> {
     }
     Ok(secret)
 }
+fn ensure_authenticated(msg: &Message<'_>) -> Result<()> {
+    match msg {
+        Message::Encrypted {
+            edata: pgp::composed::Edata::SymEncryptedProtectedData { .. },
+            ..
+        } => Ok(()),
+        _ => Err("Unauthenticated Proton message refused.".into()),
+    }
+}
 fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>> {
+    ensure_authenticated(&msg)?;
     let mut msg = msg.decrypt_with_keys(vec![&Password::empty()], keys.iter().collect())?;
     for _ in 0..8 {
+        if matches!(msg, Message::Encrypted { .. }) {
+            return Err("Unauthenticated Proton message refused.".into());
+        }
         if msg.literal_data_header()?.is_some() {
             return Ok(msg);
         }
@@ -590,6 +603,61 @@ mod tests {
         ser::Serialize,
     };
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    #[test]
+    fn refuse_unauthenticated_sed_and_accept_seipd() {
+        use pgp::packet::{Packet, PacketParser, PublicKeyEncryptedSessionKey};
+        let mut rng = UnwrapErr(SysRng);
+        let secret = super::super::tests::test_key("test");
+        let unlocked = unlock_one(
+            &json!({"PrivateKey": secret.to_armored_string(Default::default()).unwrap()}),
+            b"test",
+        )
+        .unwrap();
+        let public = unlocked.to_public_key();
+
+        // 1. SEIPD v1 message (integrity-protected) decrypts cleanly.
+        let mut seipd = MessageBuilder::from_bytes("", b"integrity ok".to_vec())
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        seipd
+            .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
+            .unwrap();
+        let seipd_bytes = seipd.to_vec(&mut rng).unwrap();
+        let mut dec = decrypt(
+            Message::from_bytes(&seipd_bytes[..]).unwrap(),
+            std::slice::from_ref(&unlocked),
+        )
+        .unwrap();
+        assert_eq!(&*read(&mut dec).unwrap(), b"integrity ok");
+
+        // 2. Legacy SymEncryptedData (packet tag 9, no MDC/integrity protection) is refused.
+        let pkesk_bytes = PacketParser::new(&seipd_bytes[..])
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        assert!(matches!(
+            PacketParser::new(&pkesk_bytes[..]).next().unwrap().unwrap(),
+            Packet::PublicKeyEncryptedSessionKey(PublicKeyEncryptedSessionKey::V3 { .. })
+                | Packet::PublicKeyEncryptedSessionKey(PublicKeyEncryptedSessionKey::V6 { .. })
+        ));
+        let mut sed_bytes = pkesk_bytes;
+        // New-format packet header for tag 9 (SymEncryptedData): 0xC0 | 9 = 0xC9, length = 32.
+        sed_bytes.push(0xC9);
+        sed_bytes.push(32);
+        sed_bytes.extend_from_slice(&[0x55; 32]);
+        let parsed = Message::from_bytes(&sed_bytes[..]).unwrap();
+        assert!(matches!(
+            parsed,
+            Message::Encrypted {
+                edata: pgp::composed::Edata::SymEncryptedData { .. },
+                ..
+            }
+        ));
+        let err = decrypt(parsed, std::slice::from_ref(&unlocked)).unwrap_err();
+        assert_eq!(err.to_string(), "Unauthenticated Proton message refused.");
+    }
+
     #[test]
     fn refuse_plain_packets_and_verify_encrypted_file_signature() {
         let mut rng = UnwrapErr(SysRng);

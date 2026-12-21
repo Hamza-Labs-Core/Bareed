@@ -1,12 +1,27 @@
 //! Finds IMAP and SMTP settings the way Thunderbird does: the provider's own
 //! autoconfig file, then its .well-known copy, then Mozilla's ISPDB.
 use super::net;
-use crate::Result;
+use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const LIMIT: u64 = 200_000;
+const ISPDB_HOST: &str = "autoconfig.thunderbird.net";
+
+const NON_PUBLIC_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".lan",
+    ".home",
+    ".arpa",
+    ".intranet",
+    ".corp",
+    ".invalid",
+];
 
 fn valid_domain(domain: &str) -> bool {
     let labels: Vec<&str> = domain.split('.').collect();
@@ -17,8 +32,174 @@ fn valid_domain(domain: &str) -> bool {
                 && !l.ends_with('-')
                 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
+        // A DNS TLD is never all digits; this also rejects numeric IPv4 shorthands like 127.1.
+        && labels.last().is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()))
 }
-/// Reads one autoconfig document. Plain-text servers are never offered.
+
+/// Validates and normalizes a mail server hostname from an autoconfig file.
+/// Refuses IP literals (v4 or v6) and non-public/local hostnames.
+pub fn valid_public_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let unbracketed = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let ascii = idna::domain_to_ascii(trimmed).ok()?.to_ascii_lowercase();
+    if ascii.parse::<IpAddr>().is_ok() || !valid_domain(&ascii) {
+        return None;
+    }
+    if ascii == "localhost"
+        || NON_PUBLIC_SUFFIXES.iter().any(|suffix| ascii.ends_with(suffix))
+    {
+        return None;
+    }
+    Some(ascii)
+}
+
+/// Validates a TCP port from an autoconfig file: decimal 1..=65535 only.
+pub fn valid_port(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = trimmed.parse().ok()?;
+    (port >= 1).then_some(port)
+}
+
+fn registrable_domain(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(d) = psl::domain_str(&host) {
+        if d.contains('.') {
+            return d.to_owned();
+        }
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2 {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        host
+    }
+}
+
+/// True when `host` belongs to the same registrable domain as `email_domain`.
+pub fn same_domain(host: &str, email_domain: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let email_domain = email_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty()
+        && !email_domain.is_empty()
+        && (host == email_domain
+            || host.ends_with(&format!(".{email_domain}"))
+            || registrable_domain(&host) == registrable_domain(&email_domain))
+}
+
+/// Returns distinct server hosts that are outside both the email's domain and
+/// any matching ISPDB entry.
+pub fn outside_hosts(
+    imap_host: &str,
+    smtp_host: &str,
+    email: &str,
+    ispdb_hosts: Option<&[String]>,
+) -> Vec<String> {
+    let Some((_, email_domain)) = email.trim().rsplit_once('@') else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for host in [imap_host, smtp_host] {
+        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        let in_email_domain = same_domain(&normalized, email_domain);
+        let in_ispdb = ispdb_hosts
+            .is_some_and(|list| list.iter().any(|h| h.eq_ignore_ascii_case(&normalized)));
+        if !in_email_domain && !in_ispdb && !out.iter().any(|h: &String| h == &normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Formats the account setup note for an autoconfig result, naming the exact
+/// IMAP and SMTP hosts the password will be sent to and noting (without
+/// blocking) any host outside both the email domain and the ISPDB entry.
+pub fn setup_note(settings: &Value, email: &str) -> String {
+    let source = crate::bidi::safe_identity(&val(settings, "/source"));
+    let imap = val(settings, "/imapHost");
+    let smtp = val(settings, "/smtpHost");
+    let safe_imap = crate::bidi::safe_identity(&imap);
+    let safe_smtp = crate::bidi::safe_identity(&smtp);
+    let mut note = if imap.eq_ignore_ascii_case(&smtp) {
+        crate::i18n::tr2(
+            "Found settings published by {}. Your password will be sent to {}.",
+            &source,
+            &safe_imap,
+        )
+    } else {
+        crate::i18n::tr_fmt(
+            "Found settings published by {}. Your password will be sent to {} (IMAP) and {} (SMTP).",
+            &[&source, &safe_imap, &safe_smtp],
+        )
+    };
+    let outside: Vec<String> = if let Some(arr) = settings["outsideHosts"].as_array() {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else if settings["ispdb"] == true {
+        vec![]
+    } else {
+        outside_hosts(&imap, &smtp, email, None)
+    };
+    match outside.as_slice() {
+        [one] => {
+            note.push(' ');
+            note.push_str(&crate::i18n::tr1(
+                "Note: {} is outside your email domain. Check it before entering your password.",
+                &crate::bidi::safe_identity(one),
+            ));
+        }
+        [first, second, ..] => {
+            note.push(' ');
+            note.push_str(&crate::i18n::tr2(
+                "Note: {} and {} are outside your email domain. Check them before entering your password.",
+                &crate::bidi::safe_identity(first),
+                &crate::bidi::safe_identity(second),
+            ));
+        }
+        [] => {}
+    }
+    note
+}
+
+/// Formats the password-step note when known IMAP/SMTP hosts are collapsed.
+pub fn known_servers_note(imap: &str, smtp: &str) -> String {
+    let safe_imap = crate::bidi::safe_identity(imap);
+    let safe_smtp = crate::bidi::safe_identity(smtp);
+    if imap.eq_ignore_ascii_case(smtp) {
+        crate::i18n::tr1(
+            "Enter your password to connect. Your password will be sent to {}.",
+            &safe_imap,
+        )
+    } else {
+        crate::i18n::tr2(
+            "Enter your password to connect. Your password will be sent to {} (IMAP) and {} (SMTP).",
+            &safe_imap,
+            &safe_smtp,
+        )
+    }
+}
+
+/// Reads one autoconfig document. Plain-text servers, IP literals, non-public
+/// hosts, and invalid ports are never offered.
 pub fn parse(xml: &str, email: &str) -> Option<Map<String, Value>> {
     let (local, domain) = email.rsplit_once('@')?;
     let doc = roxmltree::Document::parse(xml).ok()?;
@@ -41,10 +222,16 @@ pub fn parse(xml: &str, email: &str) -> Option<Map<String, Value>> {
             if socket != "SSL" && socket != "STARTTLS" {
                 continue;
             }
+            let Some(host) = valid_public_host(&text("hostname")) else {
+                continue;
+            };
+            let Some(port) = valid_port(&text("port")) else {
+                continue;
+            };
             let user = text("username");
             let user = if user.is_empty() { "%EMAILADDRESS%".into() } else { user };
-            found.insert(format!("{prefix}Host"), json!(text("hostname")));
-            found.insert(format!("{prefix}Port"), json!(text("port")));
+            found.insert(format!("{prefix}Host"), json!(host));
+            found.insert(format!("{prefix}Port"), json!(port.to_string()));
             found.insert(format!("{prefix}Tls"), json!(if socket == "SSL" { "TLS" } else { "STARTTLS" }));
             found.insert(
                 "username".into(),
@@ -57,22 +244,139 @@ pub fn parse(xml: &str, email: &str) -> Option<Map<String, Value>> {
         }
     }
     let has = |k: &str| found.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-    (has("imapHost") && has("smtpHost")).then_some(found)
+    (has("imapHost") && has("imapPort") && has("smtpHost") && has("smtpPort")).then_some(found)
 }
-fn fetch(agent: &ureq::Agent, url: &str, deadline: Instant) -> Option<String> {
+
+enum FetchOutcome {
+    Ok(String),
+    HttpStatus,
+    NetworkError,
+}
+
+fn fetch(agent: &ureq::Agent, url: &str, deadline: Instant) -> FetchOutcome {
     if Instant::now() > deadline {
-        return None;
+        return FetchOutcome::NetworkError;
     }
-    let mut r = agent.get(url).call().ok()?;
+    let mut r = match agent.get(url).call() {
+        Ok(r) => r,
+        Err(_) => return FetchOutcome::NetworkError,
+    };
     if r.status().as_u16() != 200 {
-        return None;
+        return FetchOutcome::HttpStatus;
     }
-    let bytes = r.body_mut().with_config().limit(LIMIT).read_to_vec().ok()?;
+    let Ok(bytes) = r.body_mut().with_config().limit(LIMIT).read_to_vec() else {
+        return FetchOutcome::HttpStatus;
+    };
     if Instant::now() > deadline {
-        return None;
+        return FetchOutcome::NetworkError;
     }
-    String::from_utf8(bytes).ok()
+    match String::from_utf8(bytes) {
+        Ok(s) => FetchOutcome::Ok(s),
+        Err(_) => FetchOutcome::HttpStatus,
+    }
 }
+
+struct LookupEndpoints {
+    /// Domain-only autoconfig URL (first request; must not include the full email).
+    autoconfig_domain: String,
+    /// Domain-only .well-known autoconfig URL.
+    well_known: String,
+    /// Fallback autoconfig URL with `emailaddress=` only if the domain-only lookup
+    /// reached the server without yielding a valid config.
+    autoconfig_email: String,
+    /// Mozilla ISPDB URL (domain-only).
+    ispdb: String,
+}
+
+fn lookup_with(
+    email: &str,
+    domain: &str,
+    agent: &ureq::Agent,
+    endpoints: &LookupEndpoints,
+    deadline: Instant,
+) -> Value {
+    let mut autoconfig_reached = false;
+    let try_parse = |outcome: FetchOutcome| -> (Option<Map<String, Value>>, bool) {
+        match outcome {
+            FetchOutcome::Ok(xml) => (parse(&xml, email), true),
+            FetchOutcome::HttpStatus => (None, true),
+            FetchOutcome::NetworkError => (None, false),
+        }
+    };
+
+    let mut matched: Option<(Map<String, Value>, &str, bool)> = None;
+
+    // 1. Domain-only autoconfig (never sends the full address on the first lookup).
+    let (parsed, reached) = try_parse(fetch(agent, &endpoints.autoconfig_domain, deadline));
+    autoconfig_reached |= reached;
+    if let Some(found) = parsed {
+        matched = Some((found, endpoints.autoconfig_domain.as_str(), false));
+    }
+
+    // 2. Domain-only .well-known autoconfig.
+    if matched.is_none() {
+        let (parsed, _) = try_parse(fetch(agent, &endpoints.well_known, deadline));
+        if let Some(found) = parsed {
+            matched = Some((found, endpoints.well_known.as_str(), false));
+        }
+    }
+
+    // 3. Address-specific autoconfig fallback, only when step 1 reached the host.
+    if matched.is_none() && autoconfig_reached {
+        let (parsed, _) = try_parse(fetch(agent, &endpoints.autoconfig_email, deadline));
+        if let Some(found) = parsed {
+            matched = Some((found, endpoints.autoconfig_email.as_str(), false));
+        }
+    }
+
+    // 4. Mozilla ISPDB (domain-only).
+    if matched.is_none() {
+        let (parsed, _) = try_parse(fetch(agent, &endpoints.ispdb, deadline));
+        if let Some(found) = parsed {
+            matched = Some((found, endpoints.ispdb.as_str(), true));
+        }
+    }
+
+    if let Some((found, source_url, is_ispdb)) = matched {
+        let mut v = Value::Object(found);
+        let imap = val(&v, "/imapHost");
+        let smtp = val(&v, "/smtpHost");
+        let outside = if is_ispdb {
+            vec![]
+        } else {
+            let initial = outside_hosts(&imap, &smtp, email, None);
+            if initial.is_empty() {
+                vec![]
+            } else {
+                // Check whether Mozilla's ISPDB entry for this domain names the same host(s).
+                let ispdb_hosts = match try_parse(fetch(agent, &endpoints.ispdb, deadline)).0 {
+                    Some(entry) => {
+                        let ev = Value::Object(entry);
+                        let mut list = Vec::new();
+                        for key in ["/imapHost", "/smtpHost"] {
+                            let h = val(&ev, key);
+                            if !h.is_empty() {
+                                list.push(h);
+                            }
+                        }
+                        Some(list)
+                    }
+                    None => None,
+                };
+                outside_hosts(&imap, &smtp, email, ispdb_hosts.as_deref())
+            }
+        };
+        v["found"] = json!(true);
+        v["source"] = json!(source_url.split('/').nth(2).unwrap_or(""));
+        v["ispdb"] = json!(is_ispdb);
+        v["outsideHosts"] = json!(outside);
+        return v;
+    }
+
+    json!({"found":false,"imapHost":format!("imap.{domain}"),"imapPort":"993","imapTls":"TLS",
+           "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS","username":email})
+}
+
 pub fn lookup(email: &str) -> Result<Value> {
     let email = email.trim();
     let (local, domain) = email.rsplit_once('@').ok_or("Enter a valid email address.")?;
@@ -83,29 +387,101 @@ pub fn lookup(email: &str) -> Result<Value> {
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = net::public_http(10);
-    let urls = [
-        format!(
+    let endpoints = LookupEndpoints {
+        autoconfig_domain: format!("https://autoconfig.{domain}/mail/config-v1.1.xml"),
+        well_known: format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
+        autoconfig_email: format!(
             "https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={}",
             utf8_percent_encode(email, NON_ALPHANUMERIC)
         ),
-        format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
-        format!("https://autoconfig.thunderbird.net/v1.1/{domain}"),
-    ];
-    for url in &urls {
-        if let Some(found) = fetch(&agent, url, deadline).and_then(|xml| parse(&xml, email)) {
-            let mut v = Value::Object(found);
-            v["found"] = json!(true);
-            v["source"] = json!(url.split('/').nth(2).unwrap_or(""));
-            return Ok(v);
-        }
-    }
-    Ok(json!({"found":false,"imapHost":format!("imap.{domain}"),"imapPort":"993","imapTls":"TLS",
-              "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS","username":email}))
+        ispdb: format!("https://{ISPDB_HOST}/v1.1/{domain}"),
+    };
+    Ok(lookup_with(email, domain, &agent, &endpoints, deadline))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn sample_xml(imap_host: &str, imap_port: &str, smtp_host: &str, smtp_port: &str) -> String {
+        format!(
+            r#"<clientConfig version="1.1"><emailProvider id="example.test">
+<incomingServer type="imap"><hostname>{imap_host}</hostname><port>{imap_port}</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>{smtp_host}</hostname><port>{smtp_port}</port><socketType>STARTTLS</socketType><username>%EMAILADDRESS%</username></outgoingServer>
+</emailProvider></clientConfig>"#
+        )
+    }
+
+    fn mock_https_server(
+        handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (u16, ureq::Agent, Arc<Mutex<Vec<String>>>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls_pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let server_cfg = Arc::clone(&server_cfg);
+                let seen_bg = Arc::clone(&seen_bg);
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(server_cfg) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    let mut buf = [0u8; 4096];
+                    let n = tls.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    seen_bg.lock().unwrap().push(path.clone());
+                    let (status, body) = handler(&path);
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                });
+            }
+        });
+        let tls_cfg = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[
+                ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned(),
+            ]))
+            .build();
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .tls_config(tls_cfg)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        (port, agent, seen)
+    }
+
     #[test]
     fn reads_secure_servers_and_skips_plain_ones() {
         let xml = r#"<clientConfig version="1.1"><emailProvider id="example.test">
@@ -124,6 +500,165 @@ mod tests {
         assert!(parse(&plain, "ann@example.test").is_none());
         assert!(parse("<not xml", "ann@example.test").is_none());
     }
+
+    #[test]
+    fn rejects_ip_literals_non_public_hosts_and_bad_ports() {
+        for bad_host in [
+            "192.168.1.5",
+            "127.0.0.1",
+            "8.8.8.8",
+            "::1",
+            "[::1]",
+            "2001:db8::1",
+            "localhost",
+            "imap.localhost",
+            "mail.local",
+            "mail.internal",
+            "mail.home.arpa",
+            "mail.lan",
+            "mail.localdomain",
+            "127.1",
+            "foo.123",
+            "",
+            ".example.test",
+            "example.test.",
+        ] {
+            let xml = sample_xml(bad_host, "993", "smtp.bank.test", "587");
+            assert!(
+                parse(&xml, "ann@bank.test").is_none(),
+                "expected bad IMAP host {bad_host:?} to be rejected"
+            );
+            let xml = sample_xml("imap.bank.test", "993", bad_host, "587");
+            assert!(
+                parse(&xml, "ann@bank.test").is_none(),
+                "expected bad SMTP host {bad_host:?} to be rejected"
+            );
+        }
+        for bad_port in ["", "0", "65536", "99999", "-1", "+993", "993abc", "imap"] {
+            let xml = sample_xml("imap.bank.test", bad_port, "smtp.bank.test", "587");
+            assert!(
+                parse(&xml, "ann@bank.test").is_none(),
+                "expected bad IMAP port {bad_port:?} to be rejected"
+            );
+            let xml = sample_xml("imap.bank.test", "993", "smtp.bank.test", bad_port);
+            assert!(
+                parse(&xml, "ann@bank.test").is_none(),
+                "expected bad SMTP port {bad_port:?} to be rejected"
+            );
+        }
+        // Valid third-party host is allowed (not blocked) and noted as outside the email domain.
+        let external = sample_xml("evil.test", "993", "smtp.bank.test", "587");
+        let parsed = Value::Object(parse(&external, "ann@bank.test").unwrap());
+        assert_eq!(parsed["imapHost"], "evil.test");
+        assert_eq!(parsed["smtpHost"], "smtp.bank.test");
+        assert_eq!(outside_hosts("evil.test", "smtp.bank.test", "ann@bank.test", None), vec!["evil.test"]);
+        let mut v = parsed;
+        v["source"] = json!("autoconfig.bank.test");
+        let note = setup_note(&v, "ann@bank.test");
+        assert!(note.contains("evil.test"), "note must name evil.test: {note}");
+        assert!(note.contains("smtp.bank.test"), "note must name smtp.bank.test: {note}");
+        assert!(note.contains("outside your email domain"), "note must flag external host: {note}");
+
+        // Same-domain hosts do not trigger the outside-domain note.
+        let same = Value::Object(parse(&sample_xml("imap.bank.test", "993", "smtp.bank.test", "587"), "ann@bank.test").unwrap());
+        let mut same = same;
+        same["source"] = json!("autoconfig.bank.test");
+        let note = setup_note(&same, "ann@bank.test");
+        assert!(note.contains("imap.bank.test") && note.contains("smtp.bank.test"), "{note}");
+        assert!(!note.contains("outside your email domain"), "{note}");
+    }
+
+    #[test]
+    fn first_lookup_omits_email_address_and_notes_hosts_outside_domain_and_ispdb() {
+        // 1. Domain-only autoconfig succeeds on the first request: full address is never sent.
+        let xml_ok = sample_xml("imap.bank.test", "993", "smtp.bank.test", "587");
+        let (port, agent, seen) = mock_https_server(move |path| {
+            if path == "/mail/config-v1.1.xml" {
+                (200, xml_ok.clone())
+            } else {
+                (404, String::new())
+            }
+        });
+        let endpoints = LookupEndpoints {
+            autoconfig_domain: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml"),
+            well_known: format!("https://127.0.0.1:{port}/.well-known/autoconfig/mail/config-v1.1.xml"),
+            autoconfig_email: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml?emailaddress=ann%40bank%2Etest"),
+            ispdb: format!("https://127.0.0.1:{port}/v1.1/bank.test"),
+        };
+        let found = lookup_with(
+            "ann@bank.test",
+            "bank.test",
+            &agent,
+            &endpoints,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(found["found"], true);
+        assert_eq!(found["outsideHosts"], json!([]));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests, vec!["/mail/config-v1.1.xml"]);
+        assert!(!requests[0].contains("emailaddress="));
+
+        // 2. Server requires emailaddress= -> first request still has no emailaddress=,
+        //    second request to autoconfig includes it, and external host outside ISPDB is noted.
+        let xml_evil = sample_xml("evil.test", "993", "evil.test", "587");
+        let (port, agent, seen) = mock_https_server(move |path| {
+            if path == "/mail/config-v1.1.xml?emailaddress=ann%40bank%2Etest" {
+                (200, xml_evil.clone())
+            } else {
+                (404, String::new())
+            }
+        });
+        let endpoints = LookupEndpoints {
+            autoconfig_domain: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml"),
+            well_known: format!("https://127.0.0.1:{port}/.well-known/autoconfig/mail/config-v1.1.xml"),
+            autoconfig_email: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml?emailaddress=ann%40bank%2Etest"),
+            ispdb: format!("https://127.0.0.1:{port}/v1.1/bank.test"),
+        };
+        let found = lookup_with(
+            "ann@bank.test",
+            "bank.test",
+            &agent,
+            &endpoints,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(found["found"], true);
+        assert_eq!(found["outsideHosts"], json!(["evil.test"]));
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            !requests[0].contains("emailaddress="),
+            "first request must not send emailaddress=: {requests:?}"
+        );
+        assert!(requests.iter().any(|r| r.contains("emailaddress=")));
+
+        // 3. External host that matches the ISPDB entry is NOT flagged as outside.
+        let xml_hosted = sample_xml("imap.mailhost.test", "993", "smtp.mailhost.test", "587");
+        let xml_ispdb = xml_hosted.clone();
+        let (port, agent, _) = mock_https_server(move |path| {
+            if path == "/mail/config-v1.1.xml" {
+                (200, xml_hosted.clone())
+            } else if path == "/v1.1/bank.test" {
+                (200, xml_ispdb.clone())
+            } else {
+                (404, String::new())
+            }
+        });
+        let endpoints = LookupEndpoints {
+            autoconfig_domain: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml"),
+            well_known: format!("https://127.0.0.1:{port}/.well-known/autoconfig/mail/config-v1.1.xml"),
+            autoconfig_email: format!("https://127.0.0.1:{port}/mail/config-v1.1.xml?emailaddress=ann%40bank%2Etest"),
+            ispdb: format!("https://127.0.0.1:{port}/v1.1/bank.test"),
+        };
+        let found = lookup_with(
+            "ann@bank.test",
+            "bank.test",
+            &agent,
+            &endpoints,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(found["found"], true);
+        assert_eq!(found["outsideHosts"], json!([]));
+    }
+
     #[test]
     fn rejects_bad_addresses_and_private_hosts() {
         for bad in ["", "no-at-sign", "@example.com", "a@localhost", "a@-bad.com", "a@exa mple.com"] {
