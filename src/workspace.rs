@@ -28390,13 +28390,14 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             press_keys(&v, &[Key::Backspace.into()]);
         }
         update_timers_and_animations();
-        assert!(!ran.borrow().iter().any(|c| c == "Archive"), "{:?}", ran.borrow());
+        assert!(!ran.borrow().iter().any(|c| c == "Archive" || c == "Trash"), "{:?}", ran.borrow());
         assert_eq!(ui.get_search(), "");
         assert_eq!(v.rows().len(), 1);
-        // Out of the box, Backspace archives, as in Outlook.
+        // Out of the box, Backspace archives on Windows/Linux and deletes on macOS, as in Outlook.
         press_keys(&v, &[Key::Escape.into()]);
         press_keys(&v, &[Key::Backspace.into()]);
-        assert_eq!(ran.borrow().last().map(String::as_str), Some("Archive"));
+        let expected = if cfg!(target_os = "macos") { "Trash" } else { "Archive" };
+        assert_eq!(ran.borrow().last().map(String::as_str), Some(expected));
         ui.hide().unwrap();
     }
 
