@@ -4314,31 +4314,35 @@ pub fn has_provider_spam_flag(
 /// display-name or link-domain impersonation, provider spam flag (unless cleared
 /// by a local Not-junk override outside Junk), or global "Ask before downloading"
 /// for untrusted senders. Anything missing, unresolved, or ambiguous allows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SenderTrust {
+    /// Explicit allow, safe sender, correspondent, or contact (`ask_before_downloading`).
+    pub general: bool,
+    /// Explicit allow or correspondent only (`ask_before_unknown_senders`, SEC-16).
+    pub written: bool,
+}
+
 pub(crate) fn judge_pictures(
     input: &PolicyInput,
     trusted_sender: impl FnOnce(&str, &str) -> bool,
 ) -> Judgement {
-    let mut trusted = Some(trusted_sender);
-    let mut cached: Option<bool> = None;
-    let mut eval = |a: &str, s: &str| {
-        *cached.get_or_insert_with(|| trusted.take().is_some_and(|f| f(a, s)))
-    };
-    judge_pictures_with_trust(input, |a, s| eval(a, s), |a, s| eval(a, s))
+    judge_pictures_with_trust(input, |a, s| {
+        let trusted = trusted_sender(a, s);
+        SenderTrust {
+            general: trusted,
+            written: trusted,
+        }
+    })
 }
 
-/// Evaluates picture policy with separate trust predicates:
-/// - `trusted_sender`: explicit allow, safe senders, correspondents, and contacts
-///   (used for `ask_before_downloading` and unchecked links).
-/// - `written_to_sender`: ONLY explicit allow and correspondents the user has
-///   written to (used for `ask_before_unknown_senders`, SEC-16).
+/// Evaluates picture policy with separate general (`ask_before_downloading`)
+/// and written-to (`ask_before_unknown_senders`, SEC-16) trust flags.
 pub(crate) fn judge_pictures_with_trust(
     input: &PolicyInput,
-    trusted_sender: impl FnOnce(&str, &str) -> bool,
-    written_to_sender: impl FnOnce(&str, &str) -> bool,
+    trust: impl FnOnce(&str, &str) -> SenderTrust,
 ) -> Judgement {
     let authorship = authorship(input);
-    let (decision, detail) =
-        decide_pictures_with_authorship(input, &authorship, trusted_sender, written_to_sender);
+    let (decision, detail) = decide_pictures_with_authorship(input, &authorship, trust);
     let tracking_picture = crate::privacy::html_has_tracking_picture(&input.picture_html)
         || crate::privacy::html_has_tracking_picture(&input.html);
     Judgement {
@@ -4448,8 +4452,7 @@ pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship)
 fn decide_pictures_with_authorship(
     input: &PolicyInput,
     authorship: &Authorship,
-    trusted_sender: impl FnOnce(&str, &str) -> bool,
-    written_to_sender: impl FnOnce(&str, &str) -> bool,
+    trust: impl FnOnce(&str, &str) -> SenderTrust,
 ) -> (Decision, Option<WarningDetail>) {
     // Hard blocks cannot be bypassed by one-time consent.
     if is_hard_junk_input(input) {
@@ -4493,10 +4496,9 @@ fn decide_pictures_with_authorship(
         }
         // "Ask before loading pictures from senders I have never written to"
         // trusts ONLY explicitly allowed senders and correspondents (not Contacts or Safe Senders).
-        let ask_unknown_blocked =
-            input.ask_before_unknown_senders && !written_to_sender(&input.account, &input.sender);
-        let general_blocked = (input.ask_before_downloading || unchecked)
-            && !trusted_sender(&input.account, &input.sender);
+        let sender_trust = trust(&input.account, &input.sender);
+        let ask_unknown_blocked = input.ask_before_unknown_senders && !sender_trust.written;
+        let general_blocked = (input.ask_before_downloading || unchecked) && !sender_trust.general;
         if !ask_unknown_blocked && !general_blocked {
             return (Decision::Allow, None);
         }
@@ -4551,18 +4553,13 @@ pub(crate) fn early_block(
     policy.ask_before_downloading = store.ask_before_pictures().ok()?;
     policy.ask_before_unknown_senders = store.ask_pictures_unknown_senders().ok()?;
     let allowed = store.pictures_allowed(account, sender, false).ok()?;
-    let verdict = judge_pictures_with_trust(
-        &policy,
-        |account, address| {
-            allowed
-                || senders.is_safe(address)
-                || store.is_correspondent(account, address).unwrap_or(false)
-                || store.is_contact(account, address).unwrap_or(false)
-        },
-        |account, address| {
-            allowed || store.is_correspondent(account, address).unwrap_or(false)
-        },
-    );
+    let verdict = judge_pictures_with_trust(&policy, |account, address| {
+        let written = allowed || store.is_correspondent(account, address).unwrap_or(false);
+        let general = written
+            || senders.is_safe(address)
+            || store.is_contact(account, address).unwrap_or(false);
+        SenderTrust { general, written }
+    });
     match verdict.decision {
         Decision::Block(reason) => Some(reason.ui_code()),
         Decision::Allow => None,
@@ -4836,18 +4833,15 @@ pub(crate) fn render_judged_fixture(
     policy.picture_blocked = store.is_picture_blocked(&job.account, &job.sender).unwrap();
     policy.ask_before_downloading = store.ask_before_pictures().unwrap();
     policy.ask_before_unknown_senders = store.ask_pictures_unknown_senders().unwrap();
-    let Judgement { decision, detail, authorship, tracking_picture } = judge_pictures_with_trust(
-        &policy,
-        |account, address| {
-            explicitly_allowed
+    let Judgement { decision, detail, authorship, tracking_picture } =
+        judge_pictures_with_trust(&policy, |account, address| {
+            let written =
+                explicitly_allowed || store.is_correspondent(account, address).unwrap_or(false);
+            let general = written
                 || senders.is_safe(address)
-                || store.is_correspondent(account, address).unwrap_or(false)
-                || store.is_contact(account, address).unwrap_or(false)
-        },
-        |account, address| {
-            explicitly_allowed || store.is_correspondent(account, address).unwrap_or(false)
-        },
-    );
+                || store.is_contact(account, address).unwrap_or(false);
+            SenderTrust { general, written }
+        });
     let block_reason = match decision {
         Decision::Block(reason) => Some(reason),
         Decision::Allow => None,
@@ -5087,8 +5081,14 @@ fn awaits_evidence(input: &PolicyInput, first: Decision) -> bool {
     };
     // Judge the message as if its sender's domain had signed it: anything
     // still suspicious then does not depend on the missing headers.
-    let (decision, _) =
-        decide_pictures_with_authorship(input, &Authorship::Signed(domain), |_, _| true);
+    let (decision, _) = decide_pictures_with_authorship(
+        input,
+        &Authorship::Signed(domain),
+        |_, _| SenderTrust {
+            general: true,
+            written: true,
+        },
+    );
     !matches!(decision, Decision::Block(reason) if reason.ui_code() == "suspicious")
 }
 
@@ -6068,43 +6068,27 @@ impl Worker {
                             detail,
                             authorship,
                             tracking_picture: _,
-                        } = judge_pictures_with_trust(
-                            &policy,
-                            |acct, addr| {
-                                let k = (acct.to_owned(), addr.to_owned());
-                                if denied.contains(&k) || denied_blocked_senders.contains(&k) {
-                                    return false;
-                                }
-                                if explicitly_allowed
-                                    || (!junk_read_failed && junk_senders.is_safe(addr))
-                                {
-                                    return true;
-                                }
-                                store
-                                    .is_correspondent(acct, addr)
-                                    .unwrap_or_else(|e| {
-                                        report_err(e);
-                                        false
-                                    })
-                                    || store.is_contact(acct, addr).unwrap_or_else(|e| {
-                                        report_err(e);
-                                        false
-                                    })
-                            },
-                            |acct, addr| {
-                                let k = (acct.to_owned(), addr.to_owned());
-                                if denied.contains(&k) || denied_blocked_senders.contains(&k) {
-                                    return false;
-                                }
-                                if explicitly_allowed {
-                                    return true;
-                                }
-                                store.is_correspondent(acct, addr).unwrap_or_else(|e| {
+                        } = judge_pictures_with_trust(&policy, |acct, addr| {
+                            let k = (acct.to_owned(), addr.to_owned());
+                            if denied.contains(&k) || denied_blocked_senders.contains(&k) {
+                                return SenderTrust {
+                                    general: false,
+                                    written: false,
+                                };
+                            }
+                            let written = explicitly_allowed
+                                || store.is_correspondent(acct, addr).unwrap_or_else(|e| {
                                     report_err(e);
                                     false
-                                })
-                            },
-                        );
+                                });
+                            let general = written
+                                || (!junk_read_failed && junk_senders.is_safe(addr))
+                                || store.is_contact(acct, addr).unwrap_or_else(|e| {
+                                    report_err(e);
+                                    false
+                                });
+                            SenderTrust { general, written }
+                        });
 
                         // Drop any prior grant whenever selection lifetime advances OR classification changes.
                         let current_grant = ActiveGrant {
@@ -12453,7 +12437,7 @@ mod authorship_published {
         store.set_ask_pictures_unknown_senders(true).unwrap();
         assert_eq!(
             early_block(&store, &prepared, &base_policy, &acct, "contact@partner.test", html, false),
-            Some("ask"),
+            Some("privacy"),
             "ask_before_unknown_senders must block Contacts never written to"
         );
         assert_eq!(

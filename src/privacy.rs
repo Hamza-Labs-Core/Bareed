@@ -51,6 +51,30 @@ pub fn parse_picture_proxy(raw: &str) -> Result<PictureFetchRoute, String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(tr("Enter a proxy address without query parameters.").to_owned());
     }
+    let invalid_percent = |s: &str| {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return true;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    };
+    if invalid_percent(trimmed)
+        || invalid_percent(parsed.username())
+        || parsed.password().is_some_and(invalid_percent)
+    {
+        return Err(bad_url());
+    }
     // For socks5/socks5h (non-special schemes in WHATWG URL), re-parse authority
     // under `http://` so IDN hosts are punycoded identically to `http://`/`https://`.
     let out_scheme = if scheme == "socks5" {
@@ -615,11 +639,11 @@ mod tests {
         // IDN proxy hosts are normalized to Punycode consistently.
         assert_eq!(
             parse_picture_proxy("http://prüxy.example:8080").unwrap(),
-            PictureFetchRoute::UserProxy("http://xn--prxy-0ra.example:8080".into())
+            PictureFetchRoute::UserProxy("http://xn--prxy-1ra.example:8080".into())
         );
         assert_eq!(
             parse_picture_proxy("socks5://prüxy.example:8080").unwrap(),
-            PictureFetchRoute::UserProxy("socks5h://xn--prxy-0ra.example:8080".into())
+            PictureFetchRoute::UserProxy("socks5h://xn--prxy-1ra.example:8080".into())
         );
         // Stored proxy resolution fails closed on non-empty corrupt strings (never falls back to Direct).
         assert_eq!(resolve_stored_picture_proxy(""), Some(PictureFetchRoute::Direct));

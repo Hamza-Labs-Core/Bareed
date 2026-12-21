@@ -31485,7 +31485,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 }),
             )
             .unwrap();
-        v.w.section("Calendar", &v.ui).unwrap();
+        v.command("Calendar").unwrap();
         v.run(Lane::List);
         assert_eq!(v.ui.get_cal_held_invites().row_count(), 1);
         assert!(!v.ui.get_cal_held_banner().is_empty());
