@@ -28,12 +28,15 @@ pub(crate) const DELETE_OTHER: &str = "Delete other copy";
 
 /// What the toolbar offers for a Bareed rule: the usual commands, then
 /// those of its link and its versions.
-pub(super) fn tools(rule: &Value) -> Vec<&'static str> {
+pub(super) fn tools(rule: &Value, can_reorder: bool) -> Vec<&'static str> {
     let mut tools = vec!["New", "Edit"];
     if rule["paused"] == true {
         tools.push("Resume");
     }
-    tools.extend(["Toggle", "Run on folder"]);
+    tools.extend(["Toggle", "Run rule now", "Run on folder"]);
+    if can_reorder {
+        tools.extend(["Move up", "Move down"]);
+    }
     tools.push(if linked::linked(rule) {
         DELETE_COPY
     } else {

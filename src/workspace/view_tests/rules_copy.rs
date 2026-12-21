@@ -37,8 +37,8 @@ fn bareed_rules_say_they_run_on_this_account() {
             .find(|e| e.id == "@rules/")
             .expect("the Bareed rules source");
     assert_eq!(
-        source.subtitle,
-        "Run in Bareed while it's open, on this account."
+        crate::bidi::strip_bidi_controls(&source.subtitle),
+        "Run in Bareed while it's open, on alex@outlook.com."
     );
 }
 

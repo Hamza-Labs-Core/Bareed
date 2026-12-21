@@ -128,7 +128,10 @@ fn a_copy_says_what_it_is_linked_to_and_its_server_rule_says_it_was_copied() {
     // A rule that is no copy has none of it.
     let own = val(&stored(&v, "Flag mail from the school"), "/id");
     pick(&mut v, &own);
-    assert_eq!(v.tools(), ["New", "Edit", "Toggle", "Run on folder", "Delete"]);
+    assert_eq!(
+        v.tools(),
+        ["New", "Edit", "Toggle", "Run rule now", "Run on folder", "Move up", "Move down", "Delete"]
+    );
     assert!(!v.ui.get_body().contains("Linked to"));
     // From the copy to its server rule, and back.
     pick(&mut v, &id);
@@ -176,9 +179,9 @@ fn a_listing_flags_the_copies_whose_rules_changed_or_are_gone_and_changes_nothin
         v.w.entries.iter().find(|e| e.id == id).cloned().unwrap()
     };
     assert!(row(&v, &changed).rule_problem);
-    assert_eq!(row(&v, &changed).subtitle, "Server rule changed");
+    assert!(row(&v, &changed).subtitle.starts_with("Server rule changed"));
     assert!(row(&v, &gone).rule_problem);
-    assert_eq!(row(&v, &gone).subtitle, "Server rule deleted");
+    assert!(row(&v, &gone).subtitle.starts_with("Server rule deleted"));
     assert!(!row(&v, &stored(&v, "Messages from Motorola")).rule_problem);
     // Each offers what can be done about it.
     pick(&mut v, &val(&changed, "/id"));
@@ -499,7 +502,7 @@ fn one_of_two_copies_of_a_server_rule_is_kept() {
     assert_eq!(stored(&v, SHOP)["enabled"], true);
     let row = v.w.entries.iter().find(|e| e.id == new_id).unwrap();
     assert!(row.rule_problem);
-    assert_eq!(row.subtitle, "Two copies of this server rule");
+    assert!(row.subtitle.starts_with("Two copies of this server rule"));
     // The updated one is kept, after asking: the earlier one is deleted.
     pick(&mut v, &new_id);
     assert!(has(&v, KEEP_COPY), "{:?}", v.tools());
@@ -613,7 +616,7 @@ fn a_flagged_copy_is_told_in_arabic() {
     let (mut v, id, _) = changed_view();
     assert!(crate::i18n::is_rtl());
     let row = v.w.entries.iter().find(|e| e.id == id).unwrap();
-    assert_eq!(row.subtitle, "تغيّرت قاعدة الخادم");
+    assert!(row.subtitle.starts_with("تغيّرت قاعدة الخادم"));
     let body = v.ui.get_body().to_string();
     assert!(body.contains("مرتبطة بقاعدة الخادم"), "{body}");
     assert!(body.contains("تغيّرت قاعدة الخادم"), "{body}");
@@ -780,7 +783,7 @@ fn a_copy_kept_as_it_is_is_left_alone_when_the_rules_are_copied_again() {
     let request = v.command(KEEP).unwrap().unwrap();
     job(&mut v, request).unwrap();
     let result = copy_all(&mut v);
-    assert_eq!(result["import"]["updated"], 0, "{}", result["import"]);
+    assert_eq!(result["import"]["updated"], 0);
     assert_eq!(result["import"]["copied"], 0);
     assert_eq!(result["import"]["already"], 10);
     assert_eq!(v.store.rules("a").unwrap().len(), 13);
@@ -1177,9 +1180,9 @@ fn no_keep_deletes_the_only_copy_of_a_part_the_server_rule_has() {
     let told = by_id(&v, &q).unwrap();
     assert_eq!(told["source"]["twin"], c.as_str(), "{}", told["source"]);
     assert_eq!(told["source"]["twinOnly"], true);
-    let offered = super::super::rules_link::tools(&told);
+    let offered = super::super::rules_link::tools(&told, true);
     assert!(!offered.contains(&KEEP_COPY) && offered.contains(&KEEP_UNLINKED), "{offered:?}");
-    assert!(super::super::rules_link::tools(&by_id(&v, &c).unwrap()).contains(&KEEP_COPY));
+    assert!(super::super::rules_link::tools(&by_id(&v, &c).unwrap(), true).contains(&KEEP_COPY));
     // Every keep there is to ask for is asked for, the unsafe ones first.
     let keep = |id: &str| {
         let twin = by_id(&v, id).map(|rule| val(&rule, "/source/twin")).unwrap_or_default();

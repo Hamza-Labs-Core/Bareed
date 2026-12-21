@@ -570,6 +570,8 @@ impl Store {
                 order,
                 edits,
                 rule: None,
+                previous_rule: None,
+                server: None,
                 folder: None,
             }
             .record(&mut stack);
@@ -1098,6 +1100,8 @@ impl Store {
             order: undo_order(),
             edits: vec![],
             rule: None,
+            previous_rule: None,
+            server: None,
             folder: Some(inverse),
         }
         .record(&mut stack);

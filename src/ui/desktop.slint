@@ -617,6 +617,201 @@ component ConflictPane inherits Rectangle {
         }
     }
 }
+component SearchableCombo inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <[string]> choices;
+    in property <[string]> choice-keys;
+    in property <bool> open: false;
+    in property <bool> locked: false;
+    in property <bool> rtl: false;
+    in property <string> error-description;
+    in property <string> placeholder: @tr("Type to filter…");
+    in-out property <string> query: "";
+    in-out property <int> active-pos: 0;
+    pure callback filter-items([string], [string], string) -> [int];
+    callback toggle();
+    callback close();
+    callback picked(int, string);
+    property <[int]> matched: root.open ? root.filter-items(root.choices, root.choice-keys, root.query) : [];
+    // How far the list is scrolled, so the choice the keys are on stays in view.
+    property <length> list-y: 0px;
+    property <length> list-height: min(160px, root.matched.length * 28px + 4px);
+    function show(pos: int) {
+        root.active-pos = max(0, min(root.matched.length - 1, pos));
+        root.list-y = min(-root.active-pos * 28px + root.list-height - 28px, max(-root.active-pos * 28px, root.list-y));
+        root.list-y = min(0px, root.list-y);
+    }
+    spacing: 4px;
+    changed open => {
+        if (root.open) {
+            root.query = "";
+            root.show(0);
+        }
+    }
+    trigger-box := Rectangle {
+        height: 32px;
+        border-radius: 5px;
+        border-width: trigger-keys.has-focus ? 2px : 1px;
+        border-color: trigger-keys.has-focus ? Colors.accent : Colors.edge;
+        background: root.locked ? Colors.list : (trigger-ta.has-hover ? Colors.hover : Colors.paper);
+        opacity: root.locked ? 0.55 : 1;
+        accessible-role: combobox;
+        accessible-label: root.label;
+        accessible-value: root.value;
+        accessible-description: root.error-description;
+        accessible-enabled: !root.locked;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { if (!root.locked) { root.toggle(); } }
+        forward-focus: trigger-keys;
+        trigger-keys := FocusScope {
+            enabled: !root.locked;
+            key-pressed(e) => {
+                if (e.text == " " || e.text == Key.Return || e.text == Key.DownArrow) {
+                    root.toggle();
+                    return accept;
+                }
+                if (e.text == Key.Escape && root.open) {
+                    root.close();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        Image {
+            x: root.rtl ? 8px : parent.width - 22px;
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            source: Icons.drop;
+            colorize: Colors.muted;
+        }
+        Label {
+            x: root.rtl ? 28px : 10px;
+            width: max(0px, parent.width - 38px);
+            height: parent.height;
+            text: root.value;
+            color: root.locked ? Colors.muted : Colors.ink;
+            horizontal-alignment: root.rtl ? right : left;
+            overflow: elide;
+        }
+        trigger-ta := TouchArea {
+            mouse-cursor: root.locked ? default : pointer;
+            clicked => {
+                if (!root.locked) {
+                    root.toggle();
+                }
+            }
+        }
+    }
+    if root.open && !root.locked: Rectangle {
+        background: Colors.paper;
+        border-width: 1px;
+        border-color: Colors.accent;
+        border-radius: 6px;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            FocusScope {
+                height: 30px;
+                forward-focus: filter-edit;
+                // Before the text field, which would keep these keys to itself.
+                capture-key-pressed(e) => {
+                    if (e.text == Key.Escape) {
+                        root.close();
+                        return accept;
+                    }
+                    if (e.text == Key.DownArrow) {
+                        root.show(root.active-pos + 1);
+                        return accept;
+                    }
+                    if (e.text == Key.UpArrow) {
+                        root.show(root.active-pos - 1);
+                        return accept;
+                    }
+                    if (e.modifiers.shift || e.modifiers.control || e.modifiers.alt || e.modifiers.meta) {
+                        return reject;
+                    }
+                    if (e.text == Key.Home) {
+                        root.show(0);
+                        return accept;
+                    }
+                    if (e.text == Key.End) {
+                        root.show(root.matched.length - 1);
+                        return accept;
+                    }
+                    if (e.text == Key.Return) {
+                        if (root.matched.length > 0) {
+                            let idx = root.matched[clamp(root.active-pos, 0, root.matched.length - 1)];
+                            let key = idx >= 0 && idx < root.choice-keys.length ? root.choice-keys[idx] : root.choices[idx];
+                            root.picked(idx, key);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+                filter-edit := LineEdit {
+                    width: parent.width;
+                    height: 30px;
+                    horizontal-alignment: Dir.start;
+                    placeholder-text: root.placeholder;
+                    accessible-label: root.label;
+                    init => { self.focus(); }
+                    edited(s) => {
+                        root.query = s;
+                        root.show(0);
+                    }
+                }
+            }
+            if root.matched.length == 0: Label {
+                height: 28px;
+                text: @tr("No matching options");
+                color: Colors.muted;
+                horizontal-alignment: Dir.start;
+            }
+            if root.matched.length > 0: ScrollView {
+                height: root.list-height;
+                content-width: self.width;
+                content-y <=> root.list-y;
+                VerticalLayout {
+                    spacing: 2px;
+                    alignment: start;
+                    for orig-idx[pos] in root.matched: Rectangle {
+                        height: 26px;
+                        border-radius: 4px;
+                        background: pos == root.active-pos
+                            ? Colors.chip
+                            : (item-ta.has-hover ? Colors.hover : transparent);
+                        accessible-role: list-item;
+                        accessible-label: root.choices[orig-idx];
+                        accessible-action-default => {
+                            let key = orig-idx >= 0 && orig-idx < root.choice-keys.length ? root.choice-keys[orig-idx] : root.choices[orig-idx];
+                            root.picked(orig-idx, key);
+                        }
+                        Label {
+                            x: 8px;
+                            width: max(0px, parent.width - 16px);
+                            height: parent.height;
+                            text: root.choices[orig-idx];
+                            color: Colors.ink;
+                            font-weight: root.choices[orig-idx] == root.value ? 600 : 400;
+                            horizontal-alignment: root.rtl ? right : left;
+                            overflow: elide;
+                        }
+                        item-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                let key = orig-idx >= 0 && orig-idx < root.choice-keys.length ? root.choice-keys[orig-idx] : root.choices[orig-idx];
+                                root.picked(orig-idx, key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 component HeaderPicker inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
@@ -2238,6 +2433,17 @@ export component Desktop inherits Window {
     in property <int> rule-error-focus: 0;
     in-out property <bool> rule-error-focus-pending: false;
     in-out property <int> rule-picker-open-index: -1;
+    in-out property <string> open-combo-id: "";
+    pure callback filter-choices([string], [string], string) -> [int];
+    in property <string> rule-editor-account;
+    in property <string> rule-pattern-help;
+    in property <bool> rule-subfolders-visible: false;
+    in-out property <bool> rule-include-subfolders: false;
+    in property <bool> rule-stop-visible: false;
+    in-out property <bool> rule-stop: false;
+    in property <bool> rule-run-now-visible: false;
+    in-out property <bool> rule-run-now: false;
+    callback rule-option-changed();
     in-out property <bool> rule-preview-open: false;
     in property <string> rule-preview-summary;
     in property <string> rule-preview-note;
@@ -2286,6 +2492,38 @@ export component Desktop inherits Window {
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
     callback action-finished(string,string);
+    // Two-tab Sweep dialog properties (Server tab + enhanced Local tab).
+    in property <bool> sweep-has-server: false;
+    in property <string> sweep-server-label;
+    in property <string> sweep-tab: "local";
+    in property <int> sweep-server-option: 0;
+    in property <[string]> sweep-server-options;
+    in property <[string]> sweep-destinations;
+    in property <string> sweep-server-dest;
+    in property <string> sweep-server-note;
+    in property <bool> sweep-server-fallback: false;
+    in property <bool> sweep-needs-consent: false;
+    in property <string> sweep-sender-text;
+    in property <bool> sweep-has-domain: false;
+    in property <string> sweep-domain-label;
+    in property <bool> sweep-match-domain: false;
+    in property <[string]> sweep-folder-choices;
+    in property <string> sweep-folder-value;
+    in property <[string]> sweep-keep-choices;
+    in property <string> sweep-keep-value;
+    in property <string> sweep-keep-mode: "all";
+    in property <string> sweep-keep-n: "1";
+    in property <string> sweep-older-days: "10";
+    in property <[string]> sweep-action-choices;
+    in property <string> sweep-action-value;
+    in property <bool> sweep-action-needs-folder: true;
+    in property <string> sweep-local-dest;
+    in property <[string]> sweep-when-choices;
+    in property <string> sweep-when-value;
+    in property <string> sweep-dup-notice;
+    in property <bool> sweep-update-existing: true;
+    in property <string> sweep-preview;
+    callback sweep-change(string, string);
     // Shown across the mail view while the mailbox's automatic replies are on.
     in property <string> auto-reply-note;
     // "Signature" or "Automatic replies" for the account at an index (Settings page).
@@ -2427,6 +2665,7 @@ export component Desktop inherits Window {
         if (action == "Test rule") { return Icons.run; }
         if (action == "Resume") { return Icons.run; }
         if (action == "Run on folder") { return Icons.inbox; }
+        if (action == "Run rule now") { return Icons.run; }
         if (action == "Move up") { return Icons.move-up; }
         if (action == "Move down") { return Icons.move-down; }
         if (action == "Delete" || action == "Delete copy") { return Icons.delete; }
@@ -2494,6 +2733,8 @@ export component Desktop inherits Window {
         if (id == "Resume") { return @tr("Resume"); }
         if (id == "Toggle") { return @tr("Toggle"); }
         if (id == "Run on folder") { return @tr("Run on folder"); }
+        if (id == "Run rule now") { return @tr("Run rule now"); }
+        if (id == "Run now") { return @tr("Run now"); }
         if (id == "Run without sending") { return @tr("Run without sending"); }
         if (id == "Run rules") { return @tr("Run rules"); }
         if (id == "Delete") { return @tr("Delete"); }
@@ -2543,6 +2784,7 @@ export component Desktop inherits Window {
         if (id == "Move to Trash") { return @tr("Move to Trash"); }
         if (id == "Move to Deleted Items") { return @tr("Move to Deleted Items"); }
         if (id == "Sweep") { return @tr("Sweep"); }
+        if (id == "Save locally") { return @tr("Save locally"); }
         if (id == "Ignore") { return @tr("Ignore"); }
         if (id == "Bold") { return @tr("Bold"); }
         if (id == "Italic") { return @tr("Italic"); }
@@ -5693,6 +5935,10 @@ export component Desktop inherits Window {
             return reject;
         }
         key-pressed(e) => {
+            if (e.text == Key.Escape && root.open-combo-id != "") {
+                root.open-combo-id = "";
+                return accept;
+            }
             if (e.text == Key.Escape && root.rule-picker-open-index >= 0) {
                 root.rule-picker-open-index = -1;
                 return accept;
@@ -5723,6 +5969,15 @@ export component Desktop inherits Window {
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
+                        if root.rule-editor-account != "" && (root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now"): Label {
+                            text: root.rule-editor-account;
+                            color: Colors.muted;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            horizontal-alignment: Dir.start;
+                            accessible-role: text;
+                            accessible-label: root.rule-editor-account;
+                        }
                         if root.form-message!="": formmsg := Text {text:root.form-message;color:Colors.body;font-size:13.5px;wrap:word-wrap;horizontal-alignment:Dir.start;accessible-role:text;accessible-label:root.form-message;}
                         if root.form-check-text != "": Rectangle {
                             height: 32px;
@@ -6053,8 +6308,34 @@ export component Desktop inherits Window {
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus-pending && !form-modal.conflict-locked) { root.rule-error-focus-pending = false; self.focus(); } }
                                 edited(s)=>{ if (!form-modal.conflict-locked) { root.change-field(i,s); } }
                             }
+                            if i == 3 && root.rule-pattern-help != "" && (root.form == "New rule" || root.form == "Edit rule"): Text {
+                                text: root.rule-pattern-help;
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-alignment: Dir.start;
+                                accessible-role: text;
+                                accessible-label: root.rule-pattern-help;
+                            }
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
-                            if field.choices.length>0 && !field.editable-choices: Rectangle {
+                            if field.choices.length>0 && !field.editable-choices && (root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): SearchableCombo {
+                                label: field.label;
+                                value: field.value;
+                                choices: field.choices;
+                                choice-keys: field.choice-keys;
+                                rtl: root.rtl;
+                                locked: form-modal.conflict-locked;
+                                error-description: is-err ? root.rule-error : "";
+                                open: root.open-combo-id == ("field-" + i);
+                                filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                toggle => { root.open-combo-id = root.open-combo-id == ("field-" + i) ? "" : ("field-" + i); }
+                                close => { root.open-combo-id = ""; }
+                                picked(idx, key) => {
+                                    root.open-combo-id = "";
+                                    root.change-field(i, key);
+                                }
+                            }
+                            if field.choices.length>0 && !field.editable-choices && !(root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): Rectangle {
                                 preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
                                 picker := ComboBox {
                                 width:parent.width;
@@ -6091,6 +6372,84 @@ export component Desktop inherits Window {
                                 }
                             }
                         }
+                        if root.rule-subfolders-visible && (root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now"): Rectangle {
+                            height: 30px;
+                            border-radius: 6px;
+                            background: sub-ta.has-hover ? Colors.hover : transparent;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: root.rule-include-subfolders;
+                            accessible-label: @tr("Include subfolders");
+                            accessible-action-default => { root.rule-include-subfolders = !root.rule-include-subfolders; root.rule-option-changed(); }
+                            Rectangle {
+                                x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                border-color: root.rule-include-subfolders ? Colors.accent : Colors.muted;
+                                background: root.rule-include-subfolders ? Colors.accent : transparent;
+                                if root.rule-include-subfolders: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Label {
+                                x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                text: @tr("Include subfolders");
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            sub-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.rule-include-subfolders = !root.rule-include-subfolders; root.rule-option-changed(); }
+                            }
+                        }
+                        if root.rule-stop-visible && (root.form == "New rule" || root.form == "Edit rule"): Rectangle {
+                            height: 30px;
+                            border-radius: 6px;
+                            background: stop-ta.has-hover ? Colors.hover : transparent;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: root.rule-stop;
+                            accessible-label: @tr("Stop processing more rules");
+                            accessible-action-default => { root.rule-stop = !root.rule-stop; }
+                            Rectangle {
+                                x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                border-color: root.rule-stop ? Colors.accent : Colors.muted;
+                                background: root.rule-stop ? Colors.accent : transparent;
+                                if root.rule-stop: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Label {
+                                x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                text: @tr("Stop processing more rules");
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            stop-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.rule-stop = !root.rule-stop; }
+                            }
+                        }
+                        if root.rule-run-now-visible && (root.form == "New rule" || root.form == "Edit rule"): Rectangle {
+                            height: 30px;
+                            border-radius: 6px;
+                            background: runnow-ta.has-hover ? Colors.hover : transparent;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: root.rule-run-now;
+                            accessible-label: @tr("Run rule now");
+                            accessible-action-default => { root.rule-run-now = !root.rule-run-now; }
+                            Rectangle {
+                                x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                border-color: root.rule-run-now ? Colors.accent : Colors.muted;
+                                background: root.rule-run-now ? Colors.accent : transparent;
+                                if root.rule-run-now: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Label {
+                                x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                text: @tr("Run rule now");
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            runnow-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.rule-run-now = !root.rule-run-now; }
+                            }
+                        }
                         if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
                             if !root.rtl: Avatar {
                                 size: 48px;
@@ -6109,6 +6468,364 @@ export component Desktop inherits Window {
                                 has-photo: root.contact-has-photo;
                                 initials: root.contact-photo-initials;
                                 label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                            }
+                        }
+                        if root.form == "Sweep": sweep-panel := VerticalLayout {
+                            spacing: 10px;
+                            if root.sweep-has-server: FlexboxLayout {
+                                flex-direction: Dir.row;
+                                flex-wrap: no-wrap;
+                                spacing: 6px;
+                                alignment: start;
+                                height: 34px;
+                                Rectangle {
+                                    height: 32px;
+                                    width: max(96px, srv-tab-lbl.preferred-width + 24px);
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.sweep-tab == "server" ? Colors.accent : Colors.edge;
+                                    background: root.sweep-tab == "server" ? Colors.accent : (srv-tab-ta.has-hover ? Colors.hover : Colors.list);
+                                    accessible-role: tab;
+                                    accessible-label: root.sweep-server-label;
+                                    accessible-action-default => { root.sweep-change("tab", "server"); }
+                                    srv-tab-lbl := Text {
+                                        text: root.sweep-server-label;
+                                        color: root.sweep-tab == "server" ? (Colors.dark ? #1d1633 : white) : Colors.ink;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    srv-tab-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sweep-change("tab", "server"); }
+                                    }
+                                }
+                                Rectangle {
+                                    height: 32px;
+                                    width: max(96px, loc-tab-lbl.preferred-width + 24px);
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.sweep-tab == "local" ? Colors.accent : Colors.edge;
+                                    background: root.sweep-tab == "local" ? Colors.accent : (loc-tab-ta.has-hover ? Colors.hover : Colors.list);
+                                    accessible-role: tab;
+                                    accessible-label: @tr("Local");
+                                    accessible-action-default => { root.sweep-change("tab", "local"); }
+                                    loc-tab-lbl := Text {
+                                        text: @tr("Local");
+                                        color: root.sweep-tab == "local" ? (Colors.dark ? #1d1633 : white) : Colors.ink;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    loc-tab-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sweep-change("tab", "local"); }
+                                    }
+                                }
+                            }
+                            if root.sweep-has-server && root.sweep-tab == "server": VerticalLayout {
+                                spacing: 8px;
+                                for opt[idx] in root.sweep-server-options: Rectangle {
+                                    min-height: 34px;
+                                    border-radius: 6px;
+                                    background: opt-ta.has-hover ? Colors.hover : transparent;
+                                    accessible-role: checkbox;
+                                    accessible-checkable: true;
+                                    accessible-checked: root.sweep-server-option == idx;
+                                    accessible-label: opt;
+                                    accessible-action-default => { root.sweep-change("server-option", "" + idx); }
+                                    FlexboxLayout {
+                                        flex-direction: Dir.row;
+                                        flex-wrap: no-wrap;
+                                        spacing: 10px;
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        Rectangle {
+                                            width: 16px;
+                                            height: 16px;
+                                            border-radius: 8px;
+                                            border-width: 1.5px;
+                                            border-color: root.sweep-server-option == idx ? Colors.accent : Colors.muted;
+                                            background: transparent;
+                                            if root.sweep-server-option == idx: Rectangle {
+                                                x: 4px;
+                                                y: 4px;
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                background: Colors.accent;
+                                            }
+                                        }
+                                        Text {
+                                            text: opt;
+                                            color: Colors.ink;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            horizontal-alignment: Dir.start;
+                                        }
+                                    }
+                                    opt-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sweep-change("server-option", "" + idx); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Label { text: @tr("Move to"); color: Colors.body; font-weight: 500; height: 22px; horizontal-alignment: Dir.start; }
+                                    SearchableCombo {
+                                        label: @tr("Move to");
+                                        value: root.sweep-server-dest;
+                                        choices: root.sweep-destinations;
+                                        rtl: root.rtl;
+                                        open: root.open-combo-id == "sweep-server-dest";
+                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        toggle => { root.open-combo-id = root.open-combo-id == "sweep-server-dest" ? "" : "sweep-server-dest"; }
+                                        close => { root.open-combo-id = ""; }
+                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("server-dest", "" + idx); }
+                                    }
+                                }
+                                if root.sweep-server-note != "": VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.sweep-server-note;
+                                        color: root.sweep-needs-consent ? Colors.accent : Colors.muted;
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                        accessible-role: text;
+                                        accessible-label: root.sweep-server-note;
+                                    }
+                                    if root.sweep-server-fallback: FlexboxLayout {
+                                        flex-direction: Dir.row;
+                                        flex-wrap: no-wrap;
+                                        alignment: start;
+                                        height: 28px;
+                                        Action {
+                                            modal: true;
+                                            height: 26px;
+                                            text: @tr("Customize in Local tab");
+                                            trigger => { root.sweep-change("customize-local", ""); }
+                                        }
+                                    }
+                                }
+                                if root.sweep-dup-notice != "": VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.sweep-dup-notice;
+                                        color: Colors.accent;
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                    }
+                                    Rectangle {
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: srv-dup-ta.has-hover ? Colors.hover : transparent;
+                                        accessible-role: checkbox;
+                                        accessible-checkable: true;
+                                        accessible-checked: root.sweep-update-existing;
+                                        accessible-label: @tr("Update existing Sweep rule");
+                                        accessible-action-default => { root.sweep-change("update-existing", root.sweep-update-existing ? "false" : "true"); }
+                                        Rectangle {
+                                            x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                            y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                            border-color: root.sweep-update-existing ? Colors.accent : Colors.muted;
+                                            background: root.sweep-update-existing ? Colors.accent : transparent;
+                                            if root.sweep-update-existing: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        Label {
+                                            x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                            text: @tr("Update existing Sweep rule");
+                                            horizontal-alignment: root.rtl ? right : left;
+                                        }
+                                        srv-dup-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sweep-change("update-existing", root.sweep-update-existing ? "false" : "true"); }
+                                        }
+                                    }
+                                }
+                            }
+                            if !root.sweep-has-server || root.sweep-tab != "server": VerticalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Label { text: @tr("Condition"); color: Colors.body; font-weight: 600; height: 22px; horizontal-alignment: Dir.start; }
+                                    Text {
+                                        text: root.sweep-sender-text;
+                                        color: Colors.ink;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                    }
+                                    if root.sweep-has-domain: Rectangle {
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: dom-ta.has-hover ? Colors.hover : transparent;
+                                        accessible-role: checkbox;
+                                        accessible-checkable: true;
+                                        accessible-checked: root.sweep-match-domain;
+                                        accessible-label: root.sweep-domain-label;
+                                        accessible-action-default => { root.sweep-change("match-domain", root.sweep-match-domain ? "false" : "true"); }
+                                        Rectangle {
+                                            x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                            y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                            border-color: root.sweep-match-domain ? Colors.accent : Colors.muted;
+                                            background: root.sweep-match-domain ? Colors.accent : transparent;
+                                            if root.sweep-match-domain: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        Label {
+                                            x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                            text: root.sweep-domain-label;
+                                            horizontal-alignment: root.rtl ? right : left;
+                                        }
+                                        dom-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sweep-change("match-domain", root.sweep-match-domain ? "false" : "true"); }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    Label { text: @tr("Folder"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                    SearchableCombo {
+                                        label: @tr("Folder");
+                                        value: root.sweep-folder-value;
+                                        choices: root.sweep-folder-choices;
+                                        rtl: root.rtl;
+                                        open: root.open-combo-id == "sweep-folder";
+                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        toggle => { root.open-combo-id = root.open-combo-id == "sweep-folder" ? "" : "sweep-folder"; }
+                                        close => { root.open-combo-id = ""; }
+                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("folder-scope", idx == 1 ? "all" : "this"); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    Label { text: @tr("What to keep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                    SearchableCombo {
+                                        label: @tr("What to keep");
+                                        value: root.sweep-keep-value;
+                                        choices: root.sweep-keep-choices;
+                                        rtl: root.rtl;
+                                        open: root.open-combo-id == "sweep-keep";
+                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        toggle => { root.open-combo-id = root.open-combo-id == "sweep-keep" ? "" : "sweep-keep"; }
+                                        close => { root.open-combo-id = ""; }
+                                        picked(idx, _) => {
+                                            root.open-combo-id = "";
+                                            root.sweep-change("keep-mode", idx == 1 ? "keep-latest" : (idx == 2 ? "older-than" : "all"));
+                                        }
+                                    }
+                                    if root.sweep-keep-mode == "keep-latest": VerticalLayout {
+                                        spacing: 3px;
+                                        Label { text: @tr("Number of messages to keep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                        LineEdit {
+                                            horizontal-alignment: Dir.start;
+                                            accessible-label: @tr("Number of messages to keep");
+                                            text: root.sweep-keep-n;
+                                            edited(s) => { root.sweep-change("keep-n", s); }
+                                        }
+                                    }
+                                    if root.sweep-keep-mode == "older-than": VerticalLayout {
+                                        spacing: 3px;
+                                        Label { text: @tr("Older than (days)"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                        LineEdit {
+                                            horizontal-alignment: Dir.start;
+                                            accessible-label: @tr("Older than (days)");
+                                            text: root.sweep-older-days;
+                                            edited(s) => { root.sweep-change("older-days", s); }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    Label { text: @tr("Action"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                    SearchableCombo {
+                                        label: @tr("Action");
+                                        value: root.sweep-action-value;
+                                        choices: root.sweep-action-choices;
+                                        rtl: root.rtl;
+                                        open: root.open-combo-id == "sweep-action";
+                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        toggle => { root.open-combo-id = root.open-combo-id == "sweep-action" ? "" : "sweep-action"; }
+                                        close => { root.open-combo-id = ""; }
+                                        picked(idx, _) => {
+                                            root.open-combo-id = "";
+                                            root.sweep-change("local-action", idx == 1 ? "delete" : (idx == 2 ? "archive" : (idx == 3 ? "mark-read-move" : "move")));
+                                        }
+                                    }
+                                    if root.sweep-action-needs-folder: VerticalLayout {
+                                        spacing: 3px;
+                                        Label { text: @tr("Destination folder"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                        SearchableCombo {
+                                            label: @tr("Destination folder");
+                                            value: root.sweep-local-dest;
+                                            choices: root.sweep-destinations;
+                                            rtl: root.rtl;
+                                            open: root.open-combo-id == "sweep-local-dest";
+                                            filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                            toggle => { root.open-combo-id = root.open-combo-id == "sweep-local-dest" ? "" : "sweep-local-dest"; }
+                                            close => { root.open-combo-id = ""; }
+                                            picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("local-dest", "" + idx); }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    Label { text: @tr("When"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                    SearchableCombo {
+                                        label: @tr("When");
+                                        value: root.sweep-when-value;
+                                        choices: root.sweep-when-choices;
+                                        rtl: root.rtl;
+                                        open: root.open-combo-id == "sweep-when";
+                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        toggle => { root.open-combo-id = root.open-combo-id == "sweep-when" ? "" : "sweep-when"; }
+                                        close => { root.open-combo-id = ""; }
+                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("when", idx == 1 ? "future" : "now"); }
+                                    }
+                                }
+                                if root.sweep-dup-notice != "": VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.sweep-dup-notice;
+                                        color: Colors.accent;
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: Dir.start;
+                                    }
+                                    Rectangle {
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: loc-dup-ta.has-hover ? Colors.hover : transparent;
+                                        accessible-role: checkbox;
+                                        accessible-checkable: true;
+                                        accessible-checked: root.sweep-update-existing;
+                                        accessible-label: @tr("Update existing Sweep rule");
+                                        accessible-action-default => { root.sweep-change("update-existing", root.sweep-update-existing ? "false" : "true"); }
+                                        Rectangle {
+                                            x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                            y: 7px; width: 16px; height: 16px; border-radius: 4px; border-width: 1.5px;
+                                            border-color: root.sweep-update-existing ? Colors.accent : Colors.muted;
+                                            background: root.sweep-update-existing ? Colors.accent : transparent;
+                                            if root.sweep-update-existing: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        Label {
+                                            x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
+                                            text: @tr("Update existing Sweep rule");
+                                            horizontal-alignment: root.rtl ? right : left;
+                                        }
+                                        loc-dup-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sweep-change("update-existing", root.sweep-update-existing ? "false" : "true"); }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if root.form == "Aliases": alias-panel := VerticalLayout {
@@ -6508,6 +7225,14 @@ export component Desktop inherits Window {
                     read-only: true;
                     wrap: word-wrap;
                     accessible-label: @tr("Details");
+                }
+                if root.form == "Sweep" && root.sweep-preview != "": Label {
+                    text: root.sweep-preview;
+                    color: Colors.ink;
+                    font-weight: 600;
+                    horizontal-alignment: Dir.start;
+                    accessible-role: text;
+                    accessible-label: root.sweep-preview;
                 }
                 if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
