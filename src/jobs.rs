@@ -10,7 +10,7 @@ use crate::{
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     sync::{mpsc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -2921,7 +2921,13 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     s.prune_layout(account)?;
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
     let rule_sends = if !new_inbox_ids.is_empty() {
-        execute_rule_sends(s, account, &new_inbox_ids, now, false, false).unwrap_or_else(|e| {
+        // These all arrived in the inbox. A rule may have moved them since, and
+        // it still sends what it said it would.
+        let inbox_folder = s.config(account)?["folders"]
+            .as_array()
+            .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+            .map(|f| val(f, "/id"));
+        send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
             RuleSendReport::default()
         })
@@ -3883,9 +3889,73 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return Ok(json!({"ok":true,"undoable":recorded}));
         }
         "sweep" => {
-            let count = s.sweep(account, b, false, now.timestamp_micros())?;
-            return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
-                "note":crate::i18n::tr_n("Sweep moved {} message.", "Sweep moved {} messages.", count as i64)}));
+            let count = s.sweep(account, b, now.timestamp_micros())?;
+            let action = b["action"].as_str().unwrap_or("move");
+            let note = match action {
+                "delete" => crate::i18n::tr_n(
+                    "Sweep deleted {} message.",
+                    "Sweep deleted {} messages.",
+                    count as i64,
+                ),
+                "archive" => crate::i18n::tr_n(
+                    "Sweep archived {} message.",
+                    "Sweep archived {} messages.",
+                    count as i64,
+                ),
+                _ => crate::i18n::tr_n(
+                    "Sweep moved {} message.",
+                    "Sweep moved {} messages.",
+                    count as i64,
+                ),
+            };
+            return Ok(json!({
+                "ok": true,
+                "undoable": count > 0 || b["always"] == true,
+                "count": count,
+                "note": note,
+            }));
+        }
+        "sweep-preview" => {
+            let mut out = s.preview_sweep(account, b, now.timestamp_micros())?;
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
+        }
+        "sweep-tab" => {
+            let tab = val(b, "/tab");
+            s.set_sweep_tab(account, &tab)?;
+            return Ok(json!({"ok": true}));
+        }
+        "sweep-server" => return sweep_on_server(s, account, &req, now),
+        "undo-server-rule" => return undo_server_rule(s, account, &req["change"]),
+        "local-rule-preview" => {
+            let folder_ov = req["folder"].as_str().filter(|s| !s.is_empty());
+            let sub_ov = req["includeSubfolders"].as_bool();
+            let read_filter = req["readFilter"].as_str().filter(|s| !s.is_empty());
+            let rule_val = if let Some(rid) = req["ruleId"].as_str().filter(|s| !s.is_empty()) {
+                s.record(account, "Rules", rid)?
+            } else {
+                b.clone()
+            };
+            let mut out = s.preview_local_rule_details(
+                account,
+                &rule_val,
+                folder_ov,
+                sub_ov,
+                read_filter,
+                now.timestamp_micros(),
+            )?;
+            if req["revision"].is_u64() {
+                out["revision"] = req["revision"].clone();
+            }
+            return Ok(out);
+        }
+        "run-rule-now" => return run_one_rule(s, account, b, now),
+        "reorder-rule" => {
+            let delta = req["delta"].as_i64().unwrap_or(0) as isize;
+            let changed = s.reorder_rule(account, &id, delta)?;
+            return Ok(json!({"ok": true, "changed": changed}));
         }
         "ignore-conversation" => {
             let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
@@ -4111,7 +4181,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if result["reported"] != true { return Err(crate::i18n::tr("Microsoft did not confirm the report.").into()); }
             return Ok(result);
         }
-        "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
+        "undo-mail" => {
+            let (messages, server) = s.undo_mail_and_server(account)?;
+            return Ok(json!({"ok":true, "messages":messages, "serverUndo":server}));
+        }
         "mail" => {
             // Use the same transactional provider queue, without replacing the
             // last user-initiated action in Undo.
@@ -4292,7 +4365,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             let matched = s.run_rules(account, &folder)?;
             let report = if confirm_sends && !skip_sends {
-                execute_rule_sends(s, account, &ids, now, true, resend)?
+                send_for_rules(s, account, &ids, SendFor::Folder(Some(&folder)), now, true, resend)?
             } else {
                 RuleSendReport::default()
             };
@@ -4375,9 +4448,25 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             )}));
         }
         "rule" => {
+            if req["runNow"] == true {
+                // Found out now, not once the rule is saved and the run fails.
+                s.check_destination(account, b)?;
+            }
             required(b, "/name")?;
-            for c in b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))? {
-                required(c, "/value")?;
+            let conditions = b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))?;
+            // A rule that can't run as written can still be turned off.
+            if b["enabled"] != false {
+                if crate::rules::aims_at_deleted(&s.config(account)?, &crate::rules::migrate_sweep_rule(b)) {
+                    return Err(crate::i18n::tr(crate::rules::IN_DELETED).into());
+                }
+                for c in conditions {
+                    required(c, "/value")?;
+                }
+                for c in conditions.iter().chain(b["exceptions"].as_array().into_iter().flatten()) {
+                    if c["op"] == "regex" {
+                        crate::rules::validate_regex(c["value"].as_str().unwrap_or(""))?;
+                    }
+                }
             }
             // Validate send actions, stamp activeSince, and keep version history + link.
             // A change to what the rule matches or does keeps the rule as
@@ -4386,24 +4475,59 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // back.
             // The stored rule is held from the read to the write, so
             // what a listing or another save wrote meanwhile is kept.
-            let mut rule = b.clone();
+            let mut rule = crate::rules::migrate_sweep_rule(b);
             validate_and_prepare_rule(s, account, &mut rule, now)?;
             let at = now.timestamp();
-            let changed = match rule["id"].as_str() {
-                Some(id) => s.change_rule(account, id, |old| {
-                    let mut new = rule.clone();
-                    if old["source"].is_object() {
-                        new["source"] = old["source"].clone();
+            let saved_id = match rule["id"].as_str().map(str::to_owned) {
+                Some(id) => {
+                    let changed = s.change_rule(account, &id, |old| {
+                        let mut new = rule.clone();
+                        if old["order"].is_u64() && !new["order"].is_u64() {
+                            new["order"] = old["order"].clone();
+                        }
+                        if old["source"].is_object() {
+                            new["source"] = old["source"].clone();
+                        }
+                        crate::server_rules::linked::record(old, &mut new, "edit", at);
+                        *old = new;
+                        Ok(true)
+                    })?;
+                    if changed.is_some() {
+                        id
+                    } else {
+                        if !rule["order"].is_u64() {
+                            let existing = s.rules(account)?;
+                            let next = existing
+                                .iter()
+                                .filter_map(|r| r["order"].as_u64())
+                                .max()
+                                .unwrap_or(existing.len() as u64)
+                                + 1;
+                            rule["order"] = json!(next);
+                        }
+                        crate::server_rules::linked::made(&mut rule, "new", at);
+                        save_rule_with_versions(s, account, rule.clone())?
                     }
-                    crate::server_rules::linked::record(old, &mut new, "edit", at);
-                    *old = new;
-                    Ok(true)
-                })?,
-                None => None,
+                }
+                None => {
+                    if !rule["order"].is_u64() {
+                        let existing = s.rules(account)?;
+                        let next = existing
+                            .iter()
+                            .filter_map(|r| r["order"].as_u64())
+                            .max()
+                            .unwrap_or(existing.len() as u64)
+                            + 1;
+                        rule["order"] = json!(next);
+                    }
+                    crate::server_rules::linked::made(&mut rule, "new", at);
+                    save_rule_with_versions(s, account, rule.clone())?
+                }
             };
-            if changed.is_none() {
-                crate::server_rules::linked::made(&mut rule, "new", at);
-                save_rule_with_versions(s, account, rule)?;
+            if req["runNow"] == true {
+                let mut done = run_one_rule(s, account, &json!({"ruleId": saved_id, "saved": true}), now)?;
+                done["ok"] = json!(true);
+                return Ok(done);
             }
         }
         "resume-rule" => {
@@ -6066,6 +6190,287 @@ fn strip_prepended_resent_headers(raw: &[u8]) -> Vec<u8> {
     crate::rules::strip_bcc_headers(rest)
 }
 
+/// Runs one rule now: only its own actions, on exactly the messages it picks
+/// in `b["folder"]` (or its own folder), or on those of them in `b["ids"]`,
+/// the ones a preview counted. Says how many it would send before sending any.
+fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Result<Value> {
+    let rule_id = required(b, "/ruleId")?;
+    let rule = s.record(account, "Rules", &rule_id)?;
+    s.check_destination(account, &rule)?;
+    let at = now.timestamp_micros();
+    let folder = b["folder"].as_str().filter(|f| !f.is_empty());
+    let subfolders = b["includeSubfolders"].as_bool();
+    let read = b["readFilter"].as_str().filter(|r| !r.is_empty());
+    let only = b["ids"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    let found = s.rule_matches(account, &rule, folder, subfolders, read, only, at)?;
+    let ids: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+    let source_folders: HashMap<String, String> =
+        found.into_iter().map(|f| (f.id, f.folder)).collect();
+    let sends = b["skipSends"] != true && !crate::rules::sends_of(&rule).is_empty();
+    let confirm_sends = b["confirmSends"] == true;
+    if sends && !confirm_sends {
+        let preview = s.count_one_rule_sends(account, &rule, &ids)?;
+        if preview.new_sends > 0 || preview.already_sent > 0 {
+            let scope = crate::rules::rule_folder_scope(&rule);
+            let shown = match folder {
+                Some(f) => f.to_owned(),
+                None if !scope.is_empty() => scope,
+                None => s.config(account)?["folders"]
+                    .as_array()
+                    .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+                    .map(|f| val(f, "/id"))
+                    .unwrap_or_default(),
+            };
+            return Ok(json!({
+                "confirmSends": true,
+                "ruleId": rule_id,
+                "folder": shown,
+                "includeSubfolders": subfolders.unwrap_or(rule["includeSubfolders"] == true),
+                "readFilter": read.unwrap_or("all"),
+                "ids": ids,
+                "sendCount": preview.new_sends,
+                "alreadySent": preview.already_sent,
+            }));
+        }
+    }
+    // Everything else first: mail is sent only for the messages the rest of
+    // the rule went through. What is sent is still read from the server,
+    // which moves them only after this. Never send without confirmation or for
+    // a message whose pre-move folder (e.g. Junk) blocked sending.
+    let (changed, acted) = s.run_rule_on(account, &rule, folder, subfolders, read, Some(ids.iter().cloned().collect()), at)?;
+    let only_sends = rule["actions"].as_array().into_iter().flatten().all(crate::rules::is_send_action);
+    let report = if sends && confirm_sends {
+        let sent_for = if only_sends { &ids } else { &acted };
+        send_for_rules(
+            s,
+            account,
+            sent_for,
+            SendFor::Only(&rule_id, Some(&source_folders)),
+            now,
+            true,
+            b["resend"] == true,
+        )?
+    } else {
+        RuleSendReport::default()
+    };
+    let matched = changed.max(report.matched);
+    let mut note = if b["saved"] == true {
+        crate::i18n::tr_n("Rule saved and ran on {} message.", "Rule saved and ran on {} messages.", matched as i64)
+    } else {
+        crate::i18n::tr_n("Rule ran on {} message.", "Rule ran on {} messages.", matched as i64)
+    };
+    let mut add = |line: &str| {
+        note.push(' ');
+        note.push_str(line);
+    };
+    if report.sent > 0 {
+        add(&crate::i18n::tr_n("Sent {} message.", "Sent {} messages.", report.sent as i64));
+    }
+    if report.paused > 0 {
+        add(crate::i18n::tr("A rule was paused after reaching the hourly send limit."));
+    }
+    if report.skipped > 0 {
+        add(&crate::i18n::tr_n("{} rule send was skipped.", "{} rule sends were skipped.", report.skipped as i64));
+    }
+    if report.retrying > 0 {
+        add(&crate::i18n::tr_n(
+            "{} rule send is waiting to retry.",
+            "{} rule sends are waiting to retry.",
+            report.retrying as i64,
+        ));
+    }
+    Ok(json!({
+        "ok": true,
+        "undoable": changed > 0,
+        "matched": matched,
+        "sent": report.sent,
+        "note": note,
+    }))
+}
+
+fn server_rule_id(rule: &Value) -> &str {
+    rule["id"].as_str().or_else(|| rule["ID"].as_str()).unwrap_or("")
+}
+
+/// Whether the server runs `rule`. Gmail has no switch: a filter there is on.
+fn server_rule_on(config: &Value, rule: &Value) -> bool {
+    config["google"] == true || rule["isEnabled"] == true || rule["enabled"] == true || rule["Status"] == 1
+}
+
+/// Why a change to the server's rules wasn't made, or wasn't seen to be.
+fn server_refused(res: &Value) -> bool {
+    ["needsConsent", "notApplied", "outcomeUnknown", "conflict", "unsupported"].iter().any(|k| res[*k] == true)
+}
+
+/// Saves a Sweep as a rule on the server, checks that the server runs it, and
+/// only then moves the mail already here. Anything less is reported as it is,
+/// in the dialog, with no mail moved.
+fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) -> Result<Value> {
+    let b = &req["body"];
+    let config = s.config(account)?;
+    let ask = |change: &Value| call(s, &config, json!({"op": "server-rules", "change": change}));
+    let failed = |detail: &str, res: Value| -> Result<Value> {
+        let mut res = res;
+        if res["rules"].is_array() {
+            let _ = link_server_rules(s, account, &mut res, None);
+        }
+        Ok(json!({
+            "ok": false,
+            "needsConsent": res["needsConsent"] == true,
+            "detail": detail,
+            "serverRules": res,
+        }))
+    };
+    let error = |e: Box<dyn std::error::Error>| -> Result<Value> {
+        if crate::provider::oauth::is_consent_required(e.as_ref()) {
+            return Ok(json!({"ok": false, "needsConsent": true, "detail": e.to_string()}));
+        }
+        Err(e)
+    };
+    let mut change = req["change"].clone();
+    let mut activate = req["activateAfterCreate"] == true;
+    if activate {
+        // A server like this runs one script. The dialog saw none running,
+        // maybe because it had no list yet: turning on a new one would turn
+        // off a script that is, so look now and add to that one instead.
+        let list = match ask(&json!({"kind": "list"})) {
+            Ok(list) if !server_refused(&list) && list["rules"].is_array() => list,
+            Ok(list) => return failed(&val(&list, "/detail"), list),
+            Err(e) => return error(e),
+        };
+        (change, activate) = crate::workspace::sweep::sieve_sweep_change(&val(b, "/sender"), &val(b, "/destination"), Some(&list))?;
+    }
+    let mut res = match ask(&change) {
+        Ok(res) if server_refused(&res) => return failed(&val(&res, "/detail"), res),
+        Ok(res) => res,
+        Err(e) => return error(e),
+    };
+    let created = change["kind"] == "create";
+    let mut id = if created { val(&res, "/createdId") } else { server_rule_id(&change["before"]).to_owned() };
+    let sender = val(b, "/sender").trim().to_lowercase();
+    let find = |res: &Value, id: &str| -> Option<Value> {
+        res["rules"]
+            .as_array()?
+            .iter()
+            .filter(|r| id.is_empty() || server_rule_id(r) == id)
+            .filter(|r| r.to_string().to_lowercase().contains(&sender))
+            .next_back()
+            .cloned()
+    };
+    // The answer can come without the rule: the list after the change failed,
+    // or the server hasn't listed it yet.
+    let look = |res: &mut Value, id: &str| -> Option<Value> {
+        if let Some(found) = find(res, id) {
+            return Some(found);
+        }
+        let fresh = ask(&json!({"kind": "list"})).ok().filter(|l| !server_refused(l) && l["rules"].is_array())?;
+        *res = fresh;
+        find(res, id)
+    };
+    let mut rule = look(&mut res, &id);
+    if let Some(made) = &rule {
+        id = server_rule_id(made).to_owned();
+    }
+    if let Some(made) = rule.clone().filter(|_| activate) {
+        let on = ask(&json!({"kind": "toggle", "enabled": true, "before": made, "expectedActive": ""}));
+        match on {
+            Ok(on) if on["rules"].is_array() => res = on,
+            // What happened isn't known from this answer: the list tells.
+            _ => res["rules"] = Value::Null,
+        }
+        rule = look(&mut res, &id);
+    }
+    let Some(rule) = rule else {
+        return failed(
+            crate::i18n::tr("Couldn't confirm that the server rule is on, so no messages were moved. Check it in Rules."),
+            res,
+        );
+    };
+    if !server_rule_on(&config, &rule) {
+        return failed(
+            crate::i18n::tr("The rule was saved on the server, but it isn't on, so no messages were moved. Turn it on in Rules."),
+            res,
+        );
+    }
+    let undo = if !created {
+        json!({"kind": "update", "before": rule, "patch": {"script": change["before"]["script"]}})
+    } else if activate {
+        json!({"kind": "deactivate-and-delete", "before": rule})
+    } else {
+        json!({"kind": "delete", "before": rule})
+    };
+    let people = s.items(account, "people", "", 0, &|| false)?;
+    res["contacts"] = json!(people
+        .iter()
+        .map(|e| &e.subtitle)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>());
+    let _ = link_server_rules(s, account, &mut res, None);
+    let mut spec = b.clone();
+    spec["always"] = json!(false);
+    spec["serverUndo"] = undo.clone();
+    let (count, note) = match s.sweep(account, &spec, now.timestamp_micros()) {
+        Ok(count) => (count, crate::i18n::tr_n(
+            "Sweep moved {} message and saved the server rule.",
+            "Sweep moved {} messages and saved the server rule.",
+            count as i64,
+        )),
+        Err(e) => {
+            s.record_server_undo(account, undo);
+            (0, crate::i18n::tr1("The server rule is on, but the messages here weren't moved: {}", &e))
+        }
+    };
+    Ok(json!({
+        "ok": true,
+        "undoable": true,
+        "count": count,
+        "serverRules": res,
+        "note": note,
+    }))
+}
+
+/// Takes back the server rule of an undone Sweep. The mail is back by now, so
+/// a rule that stays on is said, never left for the reader to find out.
+fn undo_server_rule(s: &Store, account: &str, change: &Value) -> Result<Value> {
+    let config = s.config(account)?;
+    let ask = |change: &Value| call(s, &config, json!({"op": "server-rules", "change": change}));
+    let id = server_rule_id(&change["before"]).to_owned();
+    let script = change["patch"]["script"].as_str();
+    let gone = |res: &Value| {
+        res["rules"].as_array().is_some_and(|rules| {
+            let left = rules.iter().find(|r| server_rule_id(r) == id);
+            match script {
+                // The script stays, without what the Sweep added to it.
+                Some(script) => left.is_some_and(|r| {
+                    r["script"].as_str().is_some_and(|now| now.replace('\r', "").trim() == script.replace('\r', "").trim())
+                }),
+                None => left.is_none(),
+            }
+        })
+    };
+    let mut res = ask(change).unwrap_or_else(|e| json!({"detail": e.to_string()}));
+    if !res["rules"].is_array() {
+        if let Ok(list) = ask(&json!({"kind": "list"})) {
+            res = list;
+        }
+    }
+    let ok = gone(&res);
+    if res["rules"].is_array() {
+        let _ = link_server_rules(s, account, &mut res, None);
+    }
+    Ok(json!({
+        "ok": ok,
+        "serverRules": res,
+        "note": crate::i18n::tr(if ok {
+            "Action undone. The rule on the server was removed too."
+        } else {
+            "The messages are back, but the rule on the server stays on. Delete it in Rules."
+        }),
+    }))
+}
+
 /// Replaces a permanently-rejected `Resent-*` redirect draft with a
 /// forward-as-attachment (`.eml`) fallback draft, counting the fallback send
 /// against the per-rule and global hourly limits. Used both on immediate send
@@ -6211,6 +6616,7 @@ fn prepare_redirect_draft(
 /// for `message_ids`, enforcing safety/junk/phishing/loop checks, per-rule and
 /// global hourly rate limits, once-per-conversation replies, and routing every
 /// send through Bareed's normal outbox/sent-items pipeline.
+#[cfg(test)]
 pub(crate) fn execute_rule_sends(
     s: &Store,
     account: &str,
@@ -6219,13 +6625,41 @@ pub(crate) fn execute_rule_sends(
     confirmed_manual_run: bool,
     resend: bool,
 ) -> Result<RuleSendReport> {
-    let mut rules = s.rules(account)?;
+    send_for_rules(s, account, message_ids, SendFor::Folder(None), now, confirmed_manual_run, resend)
+}
+
+/// Which rules send, in [`send_for_rules`].
+#[derive(Clone, Copy)]
+enum SendFor<'a> {
+    /// Every rule that matches, as the mail was in this folder (`None`: where
+    /// it is now), before any rule moved it.
+    Folder(Option<&'a str>),
+    /// One rule, on exactly these messages: its matches are already picked,
+    /// along with each message's pre-move folder when known.
+    Only(&'a str, Option<&'a HashMap<String, String>>),
+}
+
+fn send_for_rules(
+    s: &Store,
+    account: &str,
+    message_ids: &[String],
+    send_for: SendFor,
+    now: DateTime<Utc>,
+    confirmed_manual_run: bool,
+    resend: bool,
+) -> Result<RuleSendReport> {
+    let current = || match send_for {
+        SendFor::Only(id, _) => Ok(s.record_if_present(account, "Rules", id)?.into_iter().collect()),
+        SendFor::Folder(_) => s.rules(account),
+    };
+    let mut rules: Vec<Value> = current()?;
     let has_active_send_rule = |list: &[Value]| {
-        list.iter().any(|r| {
-            r["enabled"] == true
+        list.iter().any(|r| match send_for {
+            SendFor::Only(_, _) => !crate::rules::sends_of(r).is_empty(),
+            SendFor::Folder(_) => r["enabled"] == true
                 && r["paused"] != true
                 && !r["sweep"].is_object()
-                && crate::rules::rule_has_send_action(r)
+                && crate::rules::rule_has_send_action(r),
         })
     };
     if !has_active_send_rule(&rules) {
@@ -6240,7 +6674,7 @@ pub(crate) fn execute_rule_sends(
 
     for msg_id in message_ids {
         if rules_dirty {
-            rules = s.rules(account)?;
+            rules = current()?;
             rules_dirty = false;
             if !has_active_send_rule(&rules) {
                 break;
@@ -6252,17 +6686,28 @@ pub(crate) fn execute_rule_sends(
         if msg["pendingPurge"].is_string() {
             continue;
         }
-        let matched = crate::rules::matched_rules(&rules, &msg);
-        let send_pairs: Vec<(Value, Value)> = matched
-            .into_iter()
-            .flat_map(|m| {
-                let rule = m.rule.clone();
-                m.actions
+        let send_pairs: Vec<(Value, Value)> = match send_for {
+            SendFor::Only(_, _) => rules
+                .iter()
+                .flat_map(|r| crate::rules::sends_of(r).into_iter().map(|a| (r.clone(), a)))
+                .collect(),
+            SendFor::Folder(folder) => {
+                let here = msg["folder"].take();
+                msg["folder"] = folder.map_or_else(|| here.clone(), |f| json!(f));
+                let pairs = crate::rules::matched_rules_in(&config, &rules, &msg)
                     .into_iter()
-                    .filter(crate::rules::is_send_action)
-                    .map(move |a| (rule.clone(), a))
-            })
-            .collect();
+                    .flat_map(|m| {
+                        let rule = m.rule.clone();
+                        m.actions
+                            .into_iter()
+                            .filter(crate::rules::is_send_action)
+                            .map(move |a| (rule.clone(), a))
+                    })
+                    .collect();
+                msg["folder"] = here;
+                pairs
+            }
+        };
         if send_pairs.is_empty() {
             continue;
         }
@@ -6316,7 +6761,11 @@ pub(crate) fn execute_rule_sends(
                 tracing::debug!(account, msg_id, rule_id, "skipping already-sent rule action for message");
                 continue;
             }
-            if let Err(reason) = crate::rules::check_send_safety(
+            let pre_move_folder = match send_for {
+                SendFor::Folder(folder) => folder,
+                SendFor::Only(_, folders) => folders.and_then(|m| m.get(msg_id).map(String::as_str)),
+            };
+            let safety = crate::rules::check_send_safety(
                 &action,
                 &rule,
                 &msg,
@@ -6324,7 +6773,26 @@ pub(crate) fn execute_rule_sends(
                 &senders,
                 &own,
                 confirmed_manual_run,
-            ) {
+            )
+            .and_then(|()| match pre_move_folder {
+                Some(pre) if msg["folder"].as_str() != Some(pre) => {
+                    let current_folder = msg["folder"].take();
+                    msg["folder"] = json!(pre);
+                    let res = crate::rules::check_send_safety(
+                        &action,
+                        &rule,
+                        &msg,
+                        &config,
+                        &senders,
+                        &own,
+                        confirmed_manual_run,
+                    );
+                    msg["folder"] = current_folder;
+                    res
+                }
+                _ => Ok(()),
+            });
+            if let Err(reason) = safety {
                 tracing::debug!(
                     account,
                     msg_id,
@@ -6591,6 +7059,160 @@ mod rule_send_tests {
             .into_iter()
             .filter_map(|id| s.record_if_present("sample", "Mail", &id).ok().flatten())
             .collect()
+    }
+
+    #[test]
+    fn review_run_rule_now_sends_for_that_rule_only() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        for (id, word, to) in [("r-bill", "bill", "acct@work.test"), ("r-party", "party", "pal@else.test")] {
+            run_at(&s, "sample", json!({"op":"rule","body":{"id":id,"name":id,"enabled":true,"mode":"all","stop":false,
+                "conditions":[{"field":"subject","op":"contains","value":word}],"exceptions":[],
+                "actions":[{"type":"forward","value":to}]}}), t0).unwrap();
+        }
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "Old bill", &ts, json!({"isRead": false}));
+        add_inbox_msg(&s, "b2", "vendor@shop.test", "Read bill", &ts, json!({"isRead": true}));
+        add_inbox_msg(&s, "p1", "friend@shop.test", "Old party", &ts, json!({"isRead": false}));
+        let ids: Vec<String> = s.rules("sample").unwrap().iter().map(|r| format!("{}={}", val(r, "/name"), val(r, "/id"))).collect();
+        let bill = ids.iter().find_map(|x| x.strip_prefix("r-bill=")).unwrap().to_owned();
+        let body = json!({"ruleId":bill,"folder":"Inbox","includeSubfolders":false,"readFilter":"unread","confirmSends":true});
+        run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(200)).unwrap();
+        let mut out: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
+        out.sort();
+        assert_eq!(out, ["Fwd: Old bill"]);
+    }
+
+    /// "Run rule now" moves first and sends only for the messages it moved:
+    /// one the rule no longer acts on (here, moved away by hand since it was
+    /// counted) gets nothing sent either.
+    #[test]
+    fn running_a_rule_sends_only_for_what_it_moved() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
+        add_inbox_msg(&s, "b2", "vendor@shop.test", "Two bill", &ts, json!({}));
+        s.save_item("sample", "Rules", json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]})).unwrap();
+        let asked = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","folder":"Inbox"}}), t0).unwrap();
+        assert_eq!((&asked["sendCount"], &asked["ids"]), (&json!(2), &json!(["b2", "b1"])));
+        s.user_mail_action("sample", "b2", &json!({"type":"move","value":"Archive"})).unwrap();
+        let mut body = asked.clone();
+        body["confirmSends"] = json!(true);
+        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(60)).unwrap();
+        let forwarded: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
+        assert_eq!((forwarded, &ran["sent"]), (vec!["Fwd: One bill".to_owned()], &json!(1)));
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
+    }
+
+    /// A move-from-Junk + forward/reply rule run on Junk must never send
+    /// without confirmation — and even when confirmed, pre-move Junk
+    /// eligibility is preserved so Junk mail is never forwarded or replied to.
+    #[test]
+    fn move_from_junk_and_send_rule_never_sends_without_confirmation_or_from_junk() {
+        let (_tmp, s) = sample_store();
+        let mut cfg = s.config("sample").unwrap();
+        if !cfg["folders"].as_array().is_some_and(|fs| fs.iter().any(|f| f["id"] == "Junk")) {
+            cfg["folders"].as_array_mut().unwrap().push(json!({"id":"Junk","name":"Junk","role":"junk"}));
+            s.save_config("sample", &cfg).unwrap();
+        }
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        s.save_item("sample", "Templates", json!({"id":"t1","name":"Auto","subject":"Thanks","body":"Got it."})).unwrap();
+        s.save_item("sample", "Rules", json!({"id":"r-junk-fwd","name":"Rescue and forward","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Inbox"},{"type":"forward","value":"acct@work.test"},{"type":"reply","value":"t1"}]})).unwrap();
+
+        // Unconfirmed manual run on Junk: preview sees 0 sends (source is Junk),
+        // execution moves the message out of Junk, and must NOT send anything.
+        add_inbox_msg(&s, "j1", "vendor@shop.test", "Junk bill 1", &ts, json!({"folder":"Junk"}));
+        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk"}}), t0).unwrap();
+        assert_ne!(ran["confirmSends"], true, "preview must report 0 sends for Junk");
+        assert_eq!(ran["sent"], 0, "must not forward or reply without confirmation");
+        assert_eq!(s.record("sample", "Mail", "j1").unwrap()["folder"], "Inbox");
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 1"));
+
+        // Even with confirmSends=true, pre-move Junk eligibility blocks sends.
+        add_inbox_msg(&s, "j2", "vendor@shop.test", "Junk bill 2", &ts, json!({"folder":"Junk"}));
+        let ran2 = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(30)).unwrap();
+        assert_eq!(ran2["sent"], 0, "confirmed run on Junk must still block sends for Junk source mail");
+        assert_eq!(s.record("sample", "Mail", "j2").unwrap()["folder"], "Inbox");
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 2"));
+
+        // Running all rules on Junk with confirmSends=true also preserves pre-move Junk protection.
+        add_inbox_msg(&s, "j3", "vendor@shop.test", "Junk bill 3", &ts, json!({"folder":"Junk"}));
+        let ran3 = run_at(&s, "sample", json!({"op":"run","body":{"folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(60)).unwrap();
+        assert_eq!(ran3["sent"], 0);
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 3"));
+    }
+
+    /// Nothing is saved or sent for a rule whose destination is gone: the mail
+    /// would go out and the rest of the rule would then fail.
+    #[test]
+    fn running_a_rule_whose_destination_is_gone_sends_nothing() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
+        let rule = json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"gone"},{"type":"forward","value":"acct@work.test"}]});
+        let before = s.rules("sample").unwrap().len();
+        let mut new = rule.clone();
+        new.as_object_mut().unwrap().remove("id");
+        assert!(run_at(&s, "sample", json!({"op":"rule","runNow":true,"body":new}), t0).is_err());
+        assert_eq!(s.rules("sample").unwrap().len(), before);
+        s.save_item("sample", "Rules", rule).unwrap();
+        for confirm in [false, true] {
+            assert!(run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","ids":["b1"],"confirmSends":confirm}}), t0).is_err());
+        }
+        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:")));
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Inbox");
+    }
+
+    /// Save and run now on every folder says what that rule sends, and sends
+    /// for the counted messages alone, before moving them.
+    #[test]
+    fn saving_and_running_a_rule_everywhere_counts_its_sends_first() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        run_at(&s, "sample", json!({"op":"rule","body":{"name":"other","enabled":true,"mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],"actions":[{"type":"forward","value":"pal@else.test"}]}}), t0).unwrap();
+        add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
+        let asked = run_at(&s, "sample", json!({"op":"rule","runNow":true,"body":{"name":"bills","enabled":true,"folder":"*","mode":"all","stop":false,
+            "exceptions":[],"conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]}}), t0).unwrap();
+        let forwards = |s: &Store| sent_messages(s).iter().filter(|m| val(m, "/subject").starts_with("Fwd:")).map(|m| val(m, "/to")).collect::<Vec<_>>();
+        assert_eq!((&asked["confirmSends"], &asked["sendCount"], &asked["ids"]), (&json!(true), &json!(1), &json!(["b1"])));
+        assert!(forwards(&s).is_empty());
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Inbox", "nothing moves before the answer");
+        add_inbox_msg(&s, "b2", "vendor@shop.test", "Two bill", &ts, json!({}));
+        let mut body = asked.clone();
+        body["confirmSends"] = json!(true);
+        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(60)).unwrap();
+        assert_eq!((&ran["sent"], &ran["matched"]), (&json!(1), &json!(1)));
+        assert_eq!(forwards(&s).len(), 1);
+        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
+        assert_eq!(s.record("sample", "Mail", "b2").unwrap()["folder"], "Inbox");
+    }
+
+    /// A rule for the inbox that files and forwards still forwards, once its
+    /// first action has taken the mail out of the inbox.
+    #[test]
+    fn an_inbox_rule_that_moves_mail_still_sends_it() {
+        let (_tmp, s) = sample_store();
+        let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        run_at(&s, "sample", json!({"op":"rule","body":{"name":"bills","enabled":true,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
+            "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+            "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]}}), t0).unwrap();
+        add_inbox_msg(&s, "b", "vendor@shop.test", "One bill", &ts, json!({"folder":"Archive"}));
+        let ids = ["b".to_owned()];
+        let now = t0 + chrono::Duration::seconds(90);
+        assert_eq!(send_for_rules(&s, "sample", &ids, SendFor::Folder(Some("Inbox")), now, false, false).unwrap().sent, 1);
     }
 
     #[test]

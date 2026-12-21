@@ -187,6 +187,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-coverage",
     "folder-job",
     "folder-target",
+    "from",
+    "from-ready",
     "focused-reindex",
     "junk-filtered",
     "junk-senders",
@@ -207,9 +209,11 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "unindexable",
     "reminded",
     "remote",
+    "rule-pass",
     "rule-rate",
     "rule-replied",
     "rule-sent",
+    "rule-touch",
     "search",
     "search2",
     "sequence",
@@ -272,30 +276,33 @@ pub fn terminal_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
 /// A Bareed rule on one line, for its row in the rules list: what it
 /// matches, then what it does.
 pub fn rule_line(v: &Value) -> String {
-    let side = |key: &str, parts: &[&str]| {
+    let side = |key: &str| {
         v[key]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|row| parts.iter().filter_map(|k| row[*k].as_str()).collect::<Vec<_>>().join(" "))
+            .map(crate::rules::format_condition_summary)
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let mut when = side("conditions", &["field", "op", "value"]);
-    let except = side("exceptions", &["field", "op", "value"]);
+    let mut when = side("conditions");
+    let except = side("exceptions");
     if !except.is_empty() {
         let except = format!("{} {except}", crate::i18n::tr("Exceptions"));
         when = if when.is_empty() { except } else { format!("{when}; {except}") };
     }
-    let then = v["actions"]
+    let mut then_parts: Vec<String> = v["actions"]
         .as_array()
         .into_iter()
         .flatten()
         .map(crate::rules::format_action_summary)
         .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
+    if v["stop"] == true {
+        then_parts.push(crate::i18n::tr("Stop processing more rules").to_owned());
+    }
+    let then = then_parts.join(", ");
     let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
     [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
 }
@@ -887,6 +894,10 @@ struct UndoGroup {
     order: u64,
     edits: Vec<UndoEdit>,
     rule: Option<Value>,
+    previous_rule: Option<Value>,
+    /// The change that takes back a rule the same action made on the server.
+    /// Only the server can make it, so it is handed back by `undo_mail_and_server`.
+    server: Option<Value>,
 }
 impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
@@ -1320,6 +1331,7 @@ struct WriteBatchCtx {
     correspondent_domains: std::collections::BTreeMap<Vec<u8>, String>,
     queued: Vec<(String, String, Value)>,
     dirty_deletes: BTreeSet<(String, String)>,
+    skip_rule_touch: bool,
 }
 fn is_inbox_folder(config: &Value, folder: &str) -> bool {
     folder.eq_ignore_ascii_case("inbox")
@@ -1698,6 +1710,7 @@ impl Store {
         store.index_queue()?;
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
+        store.migrate_all_sweep_rules()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -3919,8 +3932,27 @@ impl Store {
                 keys.push(key(&["search2", account, view, &t, &sort, id]));
             }
         }
+        keys.extend(self.sender_keys(account, &folder, &val(msg, "/from/emailAddress/address"), id));
         keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
+    }
+    /// A message's entries under its sender and the sender's domain, so a
+    /// Sweep reads that sender's mail alone.
+    fn sender_keys(&self, account: &str, folder: &str, address: &str, id: &str) -> Vec<Vec<u8>> {
+        use unicode_casefold::UnicodeCaseFold;
+        let address: String = address.trim().case_fold().collect();
+        if address.is_empty() {
+            return vec![];
+        }
+        let mut keys = vec![key(&["from", account, &self.sender_tag(&address, false), folder, id])];
+        if let Some((_, domain)) = address.rsplit_once('@').filter(|(_, d)| !d.trim().is_empty()) {
+            keys.push(key(&["from", account, &self.sender_tag(domain.trim(), true), folder, id]));
+        }
+        keys
+    }
+    /// The index tag of an address or, with `domain`, of everyone there.
+    fn sender_tag(&self, sender: &str, domain: bool) -> String {
+        self.keyed_tag(if domain { b"from-domain" } else { b"from" }, sender)
     }
     /// The conversation index entries of one message, each pointing at its
     /// summary: the folder's messages newest first, with the conversation
@@ -5960,7 +5992,7 @@ impl Store {
         self.edit_mail(account, None, &[id.to_owned()], action, None, undo_order()).map(|(_, recorded)| recorded)
     }
 
-    fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
+    pub(crate) fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
         rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
@@ -6023,22 +6055,36 @@ impl Store {
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule }.record(&mut stack);
+            UndoGroup { order, edits: changes, rule, previous_rule: None, server: None }.record(&mut stack);
         }
         Ok((count, recorded))
     }
 
+    #[cfg(test)]
     pub fn undo_mail(&self, account: &str) -> Result<usize> {
+        self.undo_mail_and_server(account).map(|(count, _)| count)
+    }
+    /// Undoes the last action. When it also made a rule on the server, returns
+    /// the change that takes that rule back, for the caller to send. An error
+    /// leaves the server rule on, and says so.
+    pub fn undo_mail_and_server(&self, account: &str) -> Result<(usize, Option<Value>)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let group = stack.back().ok_or(crate::i18n::tr("Nothing to undo."))?;
         let changes = &group.edits;
+        let server = group.server.clone();
+        let refused = |why: &str| -> Box<dyn std::error::Error> {
+            match server {
+                Some(_) => format!("{why} {}", crate::i18n::tr("The rule on the server stays on. You can delete it in Rules.")).into(),
+                None => why.into(),
+            }
+        };
         if changes.iter().any(|edit| edit.field == "folder") {
             let config = self.config(account)?;
             if changes.iter().any(|edit| edit.field == "folder" && !config["folders"].as_array()
                 .is_some_and(|folders| folders.iter().any(|f| f["id"] == edit.inverse["value"]))) {
                 stack.pop_back();
-                return Err(crate::i18n::tr("The original folder no longer exists.").into());
+                return Err(refused(crate::i18n::tr("The original folder no longer exists.")));
             }
         }
         // Capture order was sorted by record key. Lock every message before
@@ -6058,7 +6104,11 @@ impl Store {
                 let key = Self::record_key(account, "Rules", &val(rule, "/id"));
                 if let Some(bytes) = tx.get_for_update(&key, true)? {
                     if self.unpack(&bytes)? != *rule { return Ok(false); }
-                    tx.delete(key)?;
+                    if let Some(prev) = &group.previous_rule {
+                        tx.put(&key, self.pack(prev))?;
+                    } else {
+                        tx.delete(&key)?;
+                    }
                 }
             }
             let mut ctx = WriteBatchCtx::default();
@@ -6076,8 +6126,8 @@ impl Store {
         })?;
         let count = changes.len();
         stack.pop_back();
-        if !result { return Err(crate::i18n::tr("The message changed. This action could not be undone.").into()); }
-        Ok(count)
+        if !result { return Err(refused(crate::i18n::tr("The message changed. This action could not be undone."))); }
+        Ok((count, server))
     }
     fn account_meta<'a>(&self, ctx: &'a mut WriteBatchCtx, account: &str) -> &'a AccountMeta {
         ctx.accounts.entry(account.to_owned()).or_insert_with(|| {
@@ -6265,6 +6315,25 @@ impl Store {
             msg
         };
         tx.put(Self::record_key(account, "Mail", id), self.pack(to_store))?;
+        if ctx.skip_rule_touch {
+            Ok(())
+        } else {
+            self.touch_for_rules(tx, account, id, &val(msg, "/folder"))
+        }
+    }
+    /// Notes for the next pass of the rules that go over mail already there
+    /// that message `id` changed, and a folder it changed in. Each note is
+    /// new, so one written after a pass read the last stays for the next.
+    fn touch_for_rules(&self, tx: &Tx, account: &str, id: &str, folder: &str) -> Result<()> {
+        let at = key(&["rule-touch", account, id]);
+        let mut folders: Vec<String> = match tx.get(&at)? {
+            Some(v) => String::from_utf8_lossy(&v).split('\n').skip(1).map(str::to_owned).collect(),
+            None => vec![],
+        };
+        if !folders.iter().any(|f| f == folder) {
+            folders.push(folder.to_owned());
+        }
+        tx.put(&at, format!("{}\n{}", latest_id(), folders.join("\n")))?;
         Ok(())
     }
     fn write_mail(
@@ -6436,6 +6505,12 @@ impl Store {
         } else {
             msg
         };
+        if !ctx.skip_rule_touch {
+            if let Some(old) = old.filter(|o| o["folder"] != msg["folder"]) {
+                // The folder it left changed too, for a rule that keeps the latest.
+                self.touch_for_rules(tx, account, id, &val(old, "/folder"))?;
+            }
+        }
         self.put_mail_record(tx, account, id, msg, ctx)?;
         Ok(())
     }
@@ -8759,6 +8834,99 @@ impl Store {
             Ok(())
         })
     }
+    /// All local rules for `account` matching `query`, in execution order.
+    pub fn rule_entries(
+        &self,
+        account: &str,
+        query: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        let mut out = vec![];
+        let query = crate::search::normalize(query);
+        let rule_config = self.try_config(account)?.unwrap_or_default();
+        let rule_folders: Vec<(String, String, String, bool)> = rule_config["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
+            .collect();
+        let rule_email = val(&rule_config, "/email");
+        for v in self.rules(account)? {
+            if cancelled() {
+                break;
+            }
+            let deleted = crate::rules::aims_at_deleted(&rule_config, &v);
+            let applies = crate::rules::format_rule_folder_scope(&v, &rule_folders);
+            let scope_text = if rule_email.is_empty() {
+                crate::i18n::tr1("Applies to: {}", &crate::bidi::safe_identity(&applies))
+            } else {
+                crate::i18n::tr2(
+                    "{} · Applies to: {}",
+                    &crate::bidi::safe_address(&rule_email),
+                    &crate::bidi::safe_identity(&applies),
+                )
+            };
+            let title = display_rule_name(&v);
+            let subtitle = match rule_drift_label(&v) {
+                Some(drift) => format!("{drift} · {scope_text}"),
+                // It does nothing until another folder is chosen.
+                None if deleted => format!("{} · {scope_text}", crate::i18n::tr("Aimed at a deleted folder")),
+                None => format!(
+                    "{} · {}",
+                    if v["paused"] == true {
+                        crate::i18n::tr("Paused")
+                    } else if v["enabled"] == true {
+                        crate::i18n::tr("Enabled")
+                    } else {
+                        crate::i18n::tr("Disabled")
+                    },
+                    scope_text
+                ),
+            };
+            // A rule is found by what it does too.
+            let line = rule_line(&v);
+            if !crate::search::normalize(&format!("{title} {subtitle} {line}")).contains(&query) {
+                continue;
+            }
+            out.push(Entry {
+                id: val(&v, "/id"),
+                title,
+                subtitle,
+                rule_on: Some(v["enabled"] == true),
+                rule_enabled: v["enabled"] == true,
+                // A copy of a server rule that left part of it out, until
+                // it has been looked at and turned on; a linked copy whose
+                // server rule changed, is gone or has another copy; or a rule
+                // paused by its send rate limit.
+                rule_problem: v["paused"] == true
+                    || deleted
+                    || (v["enabled"] != true
+                        && v["source"]["gaps"]
+                            .as_array()
+                            .is_some_and(|g| !g.is_empty()))
+                    || rule_drift_label(&v).is_some(),
+                rule_state: if v["paused"] == true || deleted {
+                    "warn".to_owned()
+                } else {
+                    String::new()
+                },
+                meta: rule_drift_label(&v).unwrap_or_default().to_owned(),
+                rule_source: if v["source"].is_object() {
+                    v["source"].to_string()
+                } else {
+                    String::new()
+                },
+                rule_stops: if v["stop"] == true {
+                    json!({"mode": v["mode"], "conditions": v["conditions"], "exceptions": v["exceptions"]}).to_string()
+                } else {
+                    String::new()
+                },
+                preview: line,
+                ..Default::default()
+            });
+        }
+        Ok(out)
+    }
     /// Returns a per-message caching matcher for `known_domain_matches_skeleton`
     /// so IDN-heavy messages scan the account's contacts at most once.
     pub(crate) fn known_domain_matcher<'a>(&'a self, account: &'a str) -> KnownDomainMatcher<'a> {
@@ -8862,6 +9030,14 @@ impl Store {
         page: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
+        if kind == "Rules" {
+            return Ok(self
+                .rule_entries(account, query, cancelled)?
+                .into_iter()
+                .skip(page * PAGE)
+                .take(PAGE + 1)
+                .collect());
+        }
         let mut out = vec![];
         let mut skip = page * PAGE;
         let query = crate::search::normalize(query);
@@ -8884,25 +9060,6 @@ impl Store {
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
-                // A copy whose server rule changed, is gone or has another
-                // copy says that first: it waits for the reader's choice.
-                "Rules" => (
-                    display_rule_name(&v),
-                    match rule_drift_label(&v) {
-                        Some(drift) => drift.to_owned(),
-                        None => format!(
-                            "{} · {}",
-                            if v["paused"] == true {
-                                crate::i18n::tr("Paused")
-                            } else if v["enabled"] == true {
-                                crate::i18n::tr("Enabled")
-                            } else {
-                                crate::i18n::tr("Disabled")
-                            },
-                            val(&v, "/conditions/0/value")
-                        ),
-                    },
-                ),
                 "people" => (
                     val(&v, "/displayName"),
                     val(&v, "/emailAddresses/0/address"),
@@ -8911,11 +9068,7 @@ impl Store {
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
                 _ => (val(&v, "/subject"), val(&v, "/to")),
             };
-            // A rule is found by what it does too.
-            let line = if kind == "Rules" { rule_line(&v) } else { String::new() };
-            if !crate::search::normalize(&format!("{title} {subtitle} {line}"))
-                .contains(&query)
-            {
+            if !crate::search::normalize(&format!("{title} {subtitle}")).contains(&query) {
                 continue;
             }
             if skip > 0 {
@@ -8933,40 +9086,6 @@ impl Store {
                 subtitle,
                 address,
                 sender_name,
-                rule_on: (kind == "Rules").then(|| v["enabled"] == true),
-                rule_enabled: kind == "Rules" && v["enabled"] == true,
-                // A copy of a server rule that left part of it out, until
-                // it has been looked at and turned on; a linked copy whose
-                // server rule changed, is gone or has another copy; or a rule
-                // paused by its send rate limit.
-                rule_problem: kind == "Rules"
-                    && (v["paused"] == true
-                        || (v["enabled"] != true
-                            && v["source"]["gaps"]
-                                .as_array()
-                                .is_some_and(|g| !g.is_empty()))
-                        || rule_drift_label(&v).is_some()),
-                rule_state: if kind == "Rules" && v["paused"] == true {
-                    "warn".to_owned()
-                } else {
-                    String::new()
-                },
-                meta: if kind == "Rules" {
-                    rule_drift_label(&v).unwrap_or_default().to_owned()
-                } else {
-                    String::new()
-                },
-                rule_source: if kind == "Rules" && v["source"].is_object() {
-                    v["source"].to_string()
-                } else {
-                    String::new()
-                },
-                rule_stops: if kind == "Rules" && v["stop"] == true {
-                    json!({"mode": v["mode"], "conditions": v["conditions"], "exceptions": v["exceptions"]}).to_string()
-                } else {
-                    String::new()
-                },
-                preview: line,
                 ..Default::default()
             });
             if out.len() > PAGE {
@@ -10880,10 +10999,11 @@ impl Store {
         let mut msg = msg;
         msg["id"] = json!(id);
         let mut ctx = WriteBatchCtx::default();
-        for action in crate::rules::actions(rules, &msg)
-            .into_iter()
-            .filter(|a| !crate::rules::is_send_action(a))
-        {
+        let config = self.config(account).unwrap_or_default();
+        let arrived = msg.clone();
+        let matched = crate::rules::matched_rules_in(&config, rules, &arrived);
+        crate::rules::mark_all_ran(&matched, &mut msg);
+        for action in crate::rules::changes_of(&matched) {
             self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
         }
         self.write_mail_with(&tx, account, id, None, &msg, &mut ctx)?;
@@ -10954,6 +11074,15 @@ impl Store {
     pub fn corrupt_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
         self.db.put(Self::record_key(account, "Mail", id), b"not a valid record")?;
         Ok(())
+    }
+    /// Leaves the profile as one from before the sender index.
+    #[cfg(test)]
+    pub fn forget_sender_index_for_test(&self) {
+        for family in ["from", "from-ready"] {
+            for row in self.rows(key(&[family])) {
+                self.db.delete(row.unwrap().0).unwrap();
+            }
+        }
     }
     #[cfg(test)]
     pub fn delete_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
@@ -11402,10 +11531,116 @@ impl Store {
             Ok(true)
         })
     }
+    pub fn sweep_tab(&self, account: &str) -> Result<Option<String>> {
+        let Some(raw) = self.db.get(key(&["sweep-tab", account]))? else {
+            return Ok(None);
+        };
+        let v = self.unpack(&raw)?;
+        Ok(v.as_str().map(str::to_owned))
+    }
+    pub fn set_sweep_tab(&self, account: &str, tab: &str) -> Result<()> {
+        if !matches!(tab, "local" | "server") {
+            return Ok(());
+        }
+        self.put_account_setting("sweep-tab", account, &json!(tab))
+    }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
-        self.rows(key(&["record", account, "Rules"]))
+        let mut list: Vec<Value> = self
+            .rows(key(&["record", account, "Rules"]))
             .map(|r| self.unpack(&r?.1))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        list.sort_by(|a, b| {
+            let oa = a["order"].as_u64().unwrap_or(u64::MAX);
+            let ob = b["order"].as_u64().unwrap_or(u64::MAX);
+            oa.cmp(&ob).then_with(|| val(a, "/id").cmp(&val(b, "/id")))
+        });
+        Ok(list)
+    }
+    /// Moves a local rule up (`delta < 0`) or down (`delta > 0`) in run order.
+    pub fn reorder_rule(&self, account: &str, id: &str, delta: isize) -> Result<bool> {
+        if delta == 0 {
+            return Ok(false);
+        }
+        let changed = self.retrying(|| {
+            let tx = self.tx();
+            let prefix = key(&["record", account, "Rules"]);
+            let keys = self.tx_keys(&tx, prefix)?;
+            let mut rules: Vec<(Vec<u8>, Value)> = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(raw) = tx.get_for_update(&k, true)? {
+                    rules.push((k.to_vec(), self.unpack(&raw)?));
+                }
+            }
+            rules.sort_by(|a, b| {
+                let oa = a.1["order"].as_u64().unwrap_or(u64::MAX);
+                let ob = b.1["order"].as_u64().unwrap_or(u64::MAX);
+                oa.cmp(&ob).then_with(|| val(&a.1, "/id").cmp(&val(&b.1, "/id")))
+            });
+            let Some(pos) = rules.iter().position(|(_, r)| val(r, "/id") == id) else {
+                return Ok(false);
+            };
+            let target = pos as isize + delta;
+            if target < 0 || target as usize >= rules.len() {
+                return Ok(false);
+            }
+            let target = target as usize;
+            let item = rules.remove(pos);
+            rules.insert(target, item);
+            for (idx, (k, mut rule)) in rules.into_iter().enumerate() {
+                rule["order"] = json!((idx + 1) as u64);
+                tx.put(&k, self.pack(&rule))?;
+            }
+            self.commit(tx)?;
+            Ok(true)
+        })?;
+        if changed {
+            self.changed("Rules");
+        }
+        Ok(changed)
+    }
+    /// Migrates all legacy saved `sweep` rules for `account` into the unified
+    /// editable local rule format without losing any rule or setting.
+    pub fn migrate_sweep_rules(&self, account: &str) -> Result<usize> {
+        let migrated = self.retrying(|| {
+            let tx = self.tx();
+            let prefix = key(&["record", account, "Rules"]);
+            let keys = self.tx_keys(&tx, prefix)?;
+            let mut count = 0usize;
+            for k in keys {
+                let Some(raw) = tx.get_for_update(&k, true)? else {
+                    continue;
+                };
+                let rule = self.unpack(&raw)?;
+                if !crate::rules::is_legacy_sweep_rule(&rule) {
+                    continue;
+                }
+                let updated = crate::rules::migrate_sweep_rule(&rule);
+                tx.put(&k, self.pack(&updated))?;
+                count += 1;
+            }
+            if count > 0 {
+                self.commit(tx)?;
+            }
+            Ok(count)
+        })?;
+        if migrated > 0 {
+            self.changed("Rules");
+        }
+        Ok(migrated)
+    }
+    fn migrate_all_sweep_rules(&self) -> Result<()> {
+        let mut accounts = Vec::new();
+        for row in self.rows(key(&["account"])) {
+            let v = self.unpack(&row?.1)?;
+            let id = val(&v, "/id");
+            if !id.is_empty() {
+                accounts.push(id);
+            }
+        }
+        for account in accounts {
+            let _ = self.migrate_sweep_rules(&account)?;
+        }
+        Ok(())
     }
     pub fn templates(&self, account: &str) -> Result<Vec<Value>> {
         self.templates_in(&self.db.snapshot(), account)
@@ -11697,7 +11932,6 @@ impl Store {
         account: &str,
         folder: &str,
     ) -> Result<RuleSendPreview> {
-        let mut preview = RuleSendPreview::default();
         let rules = self.rules(account)?;
         if !rules.iter().any(|r| {
             r["enabled"] == true
@@ -11705,9 +11939,33 @@ impl Store {
                 && !r["sweep"].is_object()
                 && crate::rules::rule_has_send_action(r)
         }) {
-            return Ok(preview);
+            return Ok(RuleSendPreview::default());
         }
         let config = self.config(account)?;
+        let ids = self.folder_message_ids(account, folder)?;
+        self.count_sends(account, &config, &ids, |msg| {
+            if msg["folder"] != folder {
+                return vec![];
+            }
+            crate::rules::matched_rules_in(&config, &rules, msg).into_iter().map(|m| (m.rule.clone(), m.actions)).collect()
+        })
+    }
+    /// How many messages `rule` alone would send for `ids`.
+    pub fn count_one_rule_sends(&self, account: &str, rule: &Value, ids: &[String]) -> Result<RuleSendPreview> {
+        let sends = crate::rules::sends_of(rule);
+        if sends.is_empty() {
+            return Ok(RuleSendPreview::default());
+        }
+        self.count_sends(account, &self.config(account)?, ids, |_| vec![(rule.clone(), sends.clone())])
+    }
+    fn count_sends(
+        &self,
+        account: &str,
+        config: &Value,
+        ids: &[String],
+        matched: impl Fn(&Value) -> Vec<(Value, Vec<Value>)>,
+    ) -> Result<RuleSendPreview> {
+        let mut preview = RuleSendPreview::default();
         let senders = self.junk_senders(account)?;
         let own = self.own_addresses(account)?;
         let templates = self.templates(account)?;
@@ -11715,29 +11973,28 @@ impl Store {
         let mut replied_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut sender_preview: std::collections::HashSet<(String, String)> = Default::default();
         let mut sent_preview: std::collections::HashSet<(String, String)> = Default::default();
-        for id in self.folder_message_ids(account, folder)? {
-            let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
+        for id in ids {
+            let Some(msg) = self.record_if_present(account, "Mail", id)? else {
                 continue;
             };
-            if msg["folder"] != folder || msg["pendingPurge"].is_string() {
+            if msg["pendingPurge"].is_string() {
                 continue;
             }
             let msg_dedupe = crate::rules::message_dedupe_key(&msg);
-            for matched in crate::rules::matched_rules(&rules, &msg) {
-                let rule_id = val(matched.rule, "/id");
+            for (rule, actions) in matched(&msg) {
+                let rule_id = val(&rule, "/id");
                 let already = self.rule_has_sent(account, &rule_id, &msg_dedupe)?
                     || sent_preview.contains(&(rule_id.clone(), msg_dedupe.clone()));
                 let mut rule_counted_new = false;
-                for action in matched
-                    .actions
+                for action in actions
                     .iter()
                     .filter(|a| crate::rules::is_send_action(a))
                 {
                     match crate::rules::check_send_safety(
                         action,
-                        matched.rule,
+                        &rule,
                         &msg,
-                        &config,
+                        config,
                         &senders,
                         &own,
                         true,
@@ -11774,18 +12031,19 @@ impl Store {
         }
         Ok(preview)
     }
+    /// Runs every rule, in order, on the mail in `folder`; returns how many
+    /// messages one matched.
     pub fn run_rules(&self, account: &str, folder: &str) -> Result<usize> {
         let rules = self.rules(account)?;
+        let config = self.config(account)?;
+        let now = Utc::now().timestamp_micros();
         // Rules never move a safe sender's mail to Junk either.
         let safe = (self.junk_senders(account)?, self.junk_folder(account)?.unwrap_or_default());
+        let prepared = crate::rules::Prepared::new(&config, &rules);
+        let past_kept = self.past_kept(account, &prepared, &rules, folder, now)?;
         let mut matched = 0;
-        for row in self.rows(key(&["list", account, folder])) {
-            let ptr = row?.1;
-            let Some(brief) = self.db.get(ptr)? else {
-                continue;
-            };
-            let id = val(&self.unpack(&brief)?, "/id");
-            if self.retrying(|| self.run_rules_on(account, folder, &rules, &safe, &id))? {
+        for id in self.folder_message_ids(account, folder)? {
+            if self.retrying(|| self.run_rules_on(account, folder, (&prepared, &past_kept), now, &safe, &id))? {
                 matched += 1;
             }
         }
@@ -11797,7 +12055,8 @@ impl Store {
         &self,
         account: &str,
         folder: &str,
-        rules: &[Value],
+        (prepared, past_kept): (&crate::rules::Prepared, &crate::rules::PastKept),
+        now: i64,
         (senders, junk): &(crate::junk::Senders, String),
         id: &str,
     ) -> Result<bool> {
@@ -11810,10 +12069,8 @@ impl Store {
             return Ok(false);
         }
         let mut msg = old.clone();
-        let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
-            .into_iter()
-            .filter(|a| !crate::rules::is_send_action(a))
-            .collect();
+        let (matched, _) = prepared.rules_for(&old, now, past_kept);
+        let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
         if actions.is_empty() {
             return Ok(false);
         }
@@ -11822,6 +12079,7 @@ impl Store {
         for a in actions {
             self.apply_with(&tx, account, id, &mut msg, &a, &mut ctx)?;
         }
+        crate::rules::mark_all_ran(&matched, &mut msg);
         if old != msg {
             self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
             self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -13827,10 +14085,10 @@ impl Store {
                     tx.put(key(&["focused-reindex", account, &id]), b"")?;
                 }
             }
-            let mut actions: Vec<Value> = crate::rules::actions(rules, &msg)
-                .into_iter()
-                .filter(|a| !crate::rules::is_send_action(a))
-                .collect();
+            let arrived = msg.clone();
+            let matched = crate::rules::matched_rules_in(&config, rules, &arrived);
+            let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
+            crate::rules::mark_all_ran(&matched, &mut msg);
             if let Some(folder) = junk {
                 let senders: crate::junk::Senders = match tx.get_for_update(key(&["junk-senders", account]), false)? {
                     Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
@@ -18066,5 +18324,76 @@ mod folder_checks {
         // Exact same ASCII domain does not self-match.
         assert!(!matcher.matches("aco.com", "aco.com"));
         assert!(matcher.contact_domains.borrow().is_some());
+    }
+}
+
+#[cfg(test)]
+mod review_probe_tests {
+    use super::*;
+
+    /// Mail stored before summaries kept their folder (2026-12-12) and not
+    /// touched since: the sender index made for it must still find it.
+    #[test]
+    fn probe_sweep_finds_mail_whose_summary_predates_the_folder_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"News","name":"News","role":""}]})).unwrap();
+        s.ingest("a", "old", json!({"folder":"Inbox","subject":"x","receivedDateTime":"2026-11-01T00:00:00Z",
+            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}}), &[]).unwrap();
+        let bkey = key(&["brief", "a", "old"]);
+        let mut brief = s.unpack(&s.db.get(&bkey).unwrap().unwrap()).unwrap();
+        brief.as_object_mut().unwrap().remove("folder");
+        s.db.put(&bkey, s.pack(&brief)).unwrap();
+        s.forget_sender_index_for_test();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap().timestamp_micros();
+        let spec = json!({"folder":"Inbox","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
+        assert_eq!(s.preview_sweep("a", &spec, now).unwrap()["count"], 1, "main's folder list finds it");
+    }
+
+    /// Non-rule lists (drafts and Outbox) must stream pagination without
+    /// materializing every record in RocksDB up front.
+    #[test]
+    fn non_rule_lists_stream_pagination_without_full_materialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"}]);
+        s.save_config("a", &json!({"id":"a","email":"a@x.test","provider":"imap","folders":folders})).unwrap();
+        s.save_config("b", &json!({"id":"b","email":"b@x.test","provider":"imap","folders":folders})).unwrap();
+        for i in 0..60 {
+            let d = json!({
+                "id": format!("d{i:03}"),
+                "subject": format!("Draft {i:03}"),
+                "to": "x@example.test"
+            });
+            s.db.put(Store::record_key("a", "drafts", &format!("d{i:03}")), s.pack(&d)).unwrap();
+            let o = json!({
+                "id": format!("o{i:03}"),
+                "subject": format!("Outbox {i:03}"),
+                "to": "x@example.test",
+                "outbox": true
+            });
+            s.db.put(Store::record_key("b", "drafts", &format!("o{i:03}")), s.pack(&o)).unwrap();
+        }
+        // Corrupt the final draft and final outbox record (past PAGE + 1).
+        // Streaming page 0 must stop at PAGE + 1 without ever reading/unpacking them.
+        s.db.put(Store::record_key("a", "drafts", "d059"), b"not valid json").unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), b"not valid json").unwrap();
+
+        let drafts_p0 = s.items("a", "drafts", "", 0, &|| false).unwrap();
+        assert_eq!(drafts_p0.len(), PAGE + 1, "drafts page 0 streams up to PAGE + 1");
+        assert_eq!(drafts_p0[0].id, "d000");
+
+        let outbox_p0 = s.items("b", "waiting", "", 0, &|| false).unwrap();
+        assert_eq!(outbox_p0.len(), PAGE + 1, "outbox page 0 streams up to PAGE + 1");
+        assert_eq!(outbox_p0[0].id, "o000");
+
+        // Restoring the last records lets page 1 return the remaining items cleanly.
+        let d59 = json!({"id":"d059","subject":"Draft 059","to":"x@example.test"});
+        let o59 = json!({"id":"o059","subject":"Outbox 059","to":"x@example.test","outbox":true});
+        s.db.put(Store::record_key("a", "drafts", "d059"), s.pack(&d59)).unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), s.pack(&o59)).unwrap();
+        assert_eq!(s.items("a", "drafts", "", 1, &|| false).unwrap().len(), 10);
+        assert_eq!(s.items("b", "waiting", "", 1, &|| false).unwrap().len(), 10);
     }
 }

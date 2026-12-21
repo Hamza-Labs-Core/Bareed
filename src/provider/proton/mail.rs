@@ -134,7 +134,8 @@ impl Client {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(f["Name"].as_str().unwrap_or_default());
-            folders.push(json!({"id":required(f,"/ID")?,"name":name,"role":""}))
+            folders.push(json!({"id":required(f,"/ID")?,"name":name,"role":"",
+                "parentFolderId":f["ParentID"].as_str().unwrap_or("")}))
         }
         folders.push(json!({"id":"5","name":"All Mail","role":"all","roleSource":"provider"}));
         Ok((

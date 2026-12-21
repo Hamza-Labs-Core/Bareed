@@ -110,62 +110,1008 @@ fn glob(pattern: &str, value: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
-fn matches(c: &Value, m: &Value) -> bool {
-    let pattern: String = c["value"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .case_fold()
-        .collect();
-    let check = |s: &str| {
-        let s: String = s.case_fold().collect();
-        match c["op"].as_str() {
-            Some("wildcard") => glob(&pattern, &s),
-            Some("equals") => s == pattern,
-            Some("starts with") => s.starts_with(&pattern),
-            Some("ends with") => s.ends_with(&pattern),
-            Some("contains") => s.contains(&pattern),
-            _ => false,
-        }
+/// Validates a regular expression for local rules (case-insensitive, bounded
+/// compiled size so untrusted patterns cannot exhaust memory).
+pub fn validate_regex(pattern: &str) -> crate::Result<regex::Regex> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(crate::i18n::tr("Enter a regular expression pattern.").into());
+    }
+    regex::RegexBuilder::new(trimmed)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .map_err(|_| crate::i18n::tr("That regular expression isn't valid.").into())
+}
+
+/// Formats a folder's full hierarchy path (e.g. `Inbox › Projects › 2026`, or
+/// RTL `2026 ‹ Projects ‹ البريد الوارد`), localizing known system root folders.
+pub fn format_folder_path(id: &str, name: &str, role: &str) -> String {
+    let raw = if name.trim().is_empty() { id } else { name };
+    let parts: Vec<&str> = if raw.contains('/') {
+        raw.split('/').filter(|s| !s.is_empty()).collect()
+    } else if raw.contains('.') && raw.to_ascii_lowercase().starts_with("inbox.") {
+        raw.split('.').filter(|s| !s.is_empty()).collect()
+    } else {
+        vec![raw]
     };
-    match c["field"].as_str() {
-        Some("conversationId") => m["conversationId"].is_string() && m["conversationId"] == c["value"],
-        Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
-            crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == &pattern)
-        }),
-        Some("to" | "cc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
+    if parts.len() <= 1 {
+        return crate::i18n::format_folder_name(id, name, role);
+    }
+    let formatted: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            if i == 0 {
+                let seg_role = match seg.to_ascii_lowercase().as_str() {
+                    "inbox" => "inbox",
+                    "trash" | "deleted items" => "trash",
+                    "archive" => "archive",
+                    "sent" | "sent items" => "sent",
+                    "drafts" => "drafts",
+                    "junk" | "junk email" | "spam" => "junk",
+                    _ => "",
+                };
+                if !seg_role.is_empty() {
+                    crate::i18n::format_folder_name(seg, seg, seg_role)
+                } else {
+                    crate::bidi::strip_bidi_controls(seg)
+                }
+            } else {
+                crate::bidi::strip_bidi_controls(seg)
+            }
+        })
+        .collect();
+    let sep = if crate::i18n::is_rtl() { " ‹ " } else { " › " };
+    formatted.join(sep)
+}
+
+/// The entry of folder `id` in an account's folder list.
+fn folder_row<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
+    config["folders"].as_array()?.iter().find(|f| f["id"] == id)
+}
+
+/// The folder that holds `folder`, from the tree the provider reported
+/// (`parentFolderId`, empty for a top-level folder).
+///
+/// A list saved before Bareed kept the tree has no such field until the next
+/// sync. Only then is the nearest listed folder whose path leads to this one
+/// used, with the separator that provider writes.
+fn parent_folder<'a>(config: &'a Value, folder: &'a Value) -> Option<&'a Value> {
+    if let Some(parent) = folder.get("parentFolderId") {
+        return folder_row(config, parent.as_str().filter(|p| !p.is_empty())?);
+    }
+    let path = |f: &'a Value| {
+        f["name"].as_str().filter(|n| !n.is_empty()).or_else(|| f["id"].as_str()).unwrap_or("")
+    };
+    let name = path(folder);
+    let separators: &[&str] = match config["provider"].as_str() {
+        Some("outlook") => &[" / "],
+        Some("imap" | "proton") if name.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("inbox.")) => &["."],
+        Some("imap" | "proton" | "proton-native") => &["/"],
+        _ => &[" / ", "/"],
+    };
+    let leads_here = |base: &str| {
+        name.get(..base.len()).is_some_and(|head| {
+            head == base || (base.eq_ignore_ascii_case("inbox") && head.eq_ignore_ascii_case(base))
+        }) && separators.iter().any(|sep| name[base.len()..].starts_with(sep))
+    };
+    config["folders"]
+        .as_array()?
+        .iter()
+        .filter(|f| !path(f).is_empty() && leads_here(path(f)))
+        .max_by_key(|f| path(f).len())
+}
+
+/// True for a folder "every folder" and "include subfolders" never mean:
+/// Trash, Junk, Drafts, Sent and Outbox. A server that marks none of them is
+/// read by the usual names.
+fn set_aside(folder: &Value) -> bool {
+    let role = folder["role"].as_str().unwrap_or("").to_ascii_lowercase();
+    if !role.is_empty() {
+        return matches!(role.as_str(), "trash" | "junk" | "spam" | "draft" | "drafts" | "sent" | "outbox");
+    }
+    let name = folder["name"].as_str().filter(|n| !n.is_empty()).or_else(|| folder["id"].as_str()).unwrap_or("");
+    let last = name.rsplit(['/', '.']).next().unwrap_or("").trim().to_lowercase();
+    crate::junk::junk_name(&last, "")
+        || matches!(
+            last.as_str(),
+            "trash" | "bin" | "deleted" | "deleted items" | "deleted messages" | "junk" | "junk email" | "junk e-mail"
+                | "spam" | "bulk mail" | "drafts" | "draft" | "sent" | "sent items" | "sent mail" | "sent messages"
+                | "outbox" | "المهملات" | "العناصر المحذوفة" | "البريد غير الهام" | "البريد العشوائي" | "المسودات"
+                | "البريد المرسل" | "العناصر المرسلة" | "المرسل" | "علبة الصادر" | "البريد الصادر"
+        )
+}
+
+/// Trash or Deleted Items, by its role, or by its usual name where the
+/// server marks none.
+fn is_trash(folder: &Value) -> bool {
+    let role = folder["role"].as_str().unwrap_or("").to_ascii_lowercase();
+    if !role.is_empty() {
+        return role == "trash";
+    }
+    let name = folder["name"].as_str().filter(|n| !n.is_empty()).or_else(|| folder["id"].as_str()).unwrap_or("");
+    let last = name.rsplit(['/', '.']).next().unwrap_or("").trim().to_lowercase();
+    matches!(
+        last.as_str(),
+        "trash" | "bin" | "deleted" | "deleted items" | "deleted messages" | "المهملات" | "العناصر المحذوفة"
+    )
+}
+
+/// Whether `folder` is inside Trash or Deleted Items. Outlook keeps a folder
+/// the reader deletes there, with the same ID: its mail is deleted mail, and
+/// no rule takes it out or puts more in.
+pub fn in_deleted(config: &Value, folder: &str) -> bool {
+    folder_line(config, folder).iter().skip(1).any(|f| is_trash(f))
+}
+
+/// Why no rule or Sweep acts in, or moves mail into, a folder inside Trash or
+/// Deleted Items.
+pub const IN_DELETED: &str = "That folder is in Deleted Items. Choose another folder.";
+
+/// Whether `rule` is aimed at a deleted folder: it names one to act in, or
+/// moves mail into one. Such a rule does nothing until it is changed.
+pub fn aims_at_deleted(config: &Value, rule: &Value) -> bool {
+    let scope = rule_folder_scope(rule);
+    (!matches!(scope.as_str(), "" | "*") && in_deleted(config, &scope))
+        || move_destination(rule).is_some_and(|d| in_deleted(config, d))
+}
+
+/// `id` and every folder holding it, up to the top. A list that loops ends.
+fn folder_line<'a>(config: &'a Value, id: &str) -> Vec<&'a Value> {
+    let mut line: Vec<&Value> = vec![];
+    let mut next = folder_row(config, id);
+    while let Some(folder) = next {
+        if line.iter().any(|seen| seen["id"] == folder["id"]) {
+            break;
+        }
+        line.push(folder);
+        next = parent_folder(config, folder);
+    }
+    line
+}
+
+fn holds_mail(folder: &Value) -> bool {
+    crate::store::physical_folder(folder["role"].as_str().unwrap_or(""), folder["virtual"] == true)
+}
+
+/// Whether `folder` is one of "every folder": it holds mail of its own, and
+/// neither it nor a folder around it is Trash, Junk, Drafts, Sent or Outbox.
+pub fn in_every_folder(config: &Value, folder: &str) -> bool {
+    let line = folder_line(config, folder);
+    line.first().is_some_and(|f| holds_mail(f)) && !line.iter().any(|f| set_aside(f))
+}
+
+/// Whether `folder` is inside `base` in the folder tree, with no Trash, Junk,
+/// Drafts, Sent or Outbox on the way: a server may keep those inside Inbox.
+/// Never matches a folder inside Trash or Deleted Items, even when `base` is
+/// Trash itself.
+fn inside(config: &Value, base: &str, folder: &str) -> bool {
+    let line = folder_line(config, folder);
+    let Some(at) = line.iter().position(|f| f["id"] == base) else { return false };
+    at > 0
+        && holds_mail(line[0])
+        && !line[..at].iter().any(|f| set_aside(f))
+        && !line.iter().skip(1).any(|f| is_trash(f))
+}
+
+/// `folder_id` and, when `include_subfolders` is true, every folder inside it.
+pub fn resolve_folder_with_subfolders(
+    config: &Value,
+    folder_id: &str,
+    include_subfolders: bool,
+) -> Vec<String> {
+    let Some(folders) = config["folders"].as_array() else {
+        return if folder_id.is_empty() { vec![] } else { vec![folder_id.to_owned()] };
+    };
+    if !folder_row(config, folder_id).is_some_and(holds_mail) || in_deleted(config, folder_id) {
+        return vec![];
+    }
+    let mut out = vec![folder_id.to_owned()];
+    if include_subfolders {
+        out.extend(
+            folders
+                .iter()
+                .filter_map(|f| f["id"].as_str())
+                .filter(|id| !id.is_empty() && !in_deleted(config, id) && inside(config, folder_id, id))
+                .map(str::to_owned),
+        );
+    }
+    out
+}
+
+fn inbox_id(config: &Value) -> Option<&str> {
+    config["folders"].as_array()?.iter().find(|f| f["role"] == "inbox" && holds_mail(f))?["id"].as_str()
+}
+
+/// The folders a scope covers when a rule goes over mail already there:
+/// `"*"` is every folder, `""` is the inbox, anything else that folder.
+pub fn scope_folders(config: &Value, scope: &str, include_subfolders: bool) -> Vec<String> {
+    match scope {
+        "*" => config["folders"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|x| {
-                check(
-                    x.pointer("/emailAddress/address")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                )
-            }),
-        Some("category") => m["categories"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|x| check(x.as_str().unwrap_or(""))),
-        Some("attachments") => check(if m["hasAttachments"] == true {
-            "yes"
-        } else {
-            "no"
-        }),
-        Some(k) => check(
-            m.pointer(match k {
-                "sender" => "/from/emailAddress/address",
-                "body" => "/body/content",
-                "subject" => "/subject",
-                "importance" => "/importance",
-                _ => return false,
-            })
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+            .filter_map(|f| f["id"].as_str())
+            .filter(|id| !id.is_empty() && in_every_folder(config, id))
+            .map(str::to_owned)
+            .collect(),
+        "" => inbox_id(config)
+            .map(|inbox| resolve_folder_with_subfolders(config, inbox, include_subfolders))
+            .unwrap_or_default(),
+        folder => resolve_folder_with_subfolders(config, folder, include_subfolders),
+    }
+}
+
+/// Whether `rule` applies in `folder`. A rule with no folder applies in any,
+/// unless it goes over old mail by itself (`needs_sweep_pass`): that one
+/// stays in the inbox.
+pub fn applies_in(config: &Value, rule: &Value, folder: &str) -> bool {
+    if folder.is_empty() {
+        return true;
+    }
+    if in_deleted(config, folder) {
+        return false;
+    }
+    let include = rule["includeSubfolders"] == true;
+    match rule_folder_scope(rule).as_str() {
+        "*" => in_every_folder(config, folder),
+        "" if !needs_sweep_pass(rule) => true,
+        "" => inbox_id(config).is_some_and(|inbox| inbox == folder || (include && inside(config, inbox, folder))),
+        scope => scope == folder || (include && inside(config, scope, folder)),
+    }
+}
+
+/// Which folders `rule` acts in, in the reader's words.
+pub fn format_rule_folder_scope(
+    rule: &Value,
+    folders: &[(String, String, String, bool)],
+) -> String {
+    let scope = rule_folder_scope(rule);
+    if scope == "*" {
+        return crate::i18n::tr("All folders").to_owned();
+    }
+    if scope.is_empty() && !needs_sweep_pass(rule) {
+        return crate::i18n::tr("Any folder").to_owned();
+    }
+    let include_sub = rule["includeSubfolders"] == true;
+    let label = if scope.is_empty() {
+        folders
+            .iter()
+            .find(|f| f.2 == "inbox")
+            .map(|f| format_folder_path(&f.0, &f.1, &f.2))
+            .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
+    } else if let Some(f) = folders.iter().find(|f| f.0 == scope) {
+        format_folder_path(&f.0, &f.1, &f.2)
+    } else {
+        missing_folder_label(&scope)
+    };
+    if include_sub {
+        crate::i18n::tr1("{} (including subfolders)", &crate::bidi::safe_identity(&label))
+    } else {
+        label
+    }
+}
+
+/// A folder a rule names that the account no longer has.
+pub fn missing_folder_label(id: &str) -> String {
+    crate::i18n::tr1("{} (folder not found)", &crate::bidi::safe_identity(id))
+}
+
+/// Filters searchable dropdown choices by `query`, matching both localized
+/// display labels and canonical keys in English and Arabic using normalized
+/// text search. Returns matching 0-based indices into `choices`.
+pub fn filter_combo_choices(choices: &[String], keys: &[String], query: &str) -> Vec<usize> {
+    let needle = crate::search::normalize(query.trim());
+    if needle.is_empty() {
+        return (0..choices.len()).collect();
+    }
+    let tokens: Vec<&str> = needle.split_whitespace().collect();
+    choices
+        .iter()
+        .enumerate()
+        .filter(|(i, label)| {
+            let norm_label = crate::search::normalize(label);
+            let norm_key = keys
+                .get(*i)
+                .map(|k| crate::search::normalize(k))
+                .unwrap_or_default();
+            tokens
+                .iter()
+                .all(|tok| norm_label.contains(tok) || norm_key.contains(tok))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Plain-language inline help shown below the Pattern input in the local rule
+/// editor, explaining case-insensitivity, wildcards/patterns, and examples.
+pub fn pattern_help(field: &str, op: &str) -> &'static str {
+    if field == "attachments" {
+        return crate::i18n::tr(
+            "Case-insensitive. Enter \"yes\" for messages with attachments or \"no\" for messages without them.",
+        );
+    }
+    match op {
+        "equals" => crate::i18n::tr(
+            "Case-insensitive exact match for the full value. Example: \"news@example.com\".",
         ),
-        None => false,
+        "starts with" => crate::i18n::tr(
+            "Case-insensitive. Matches values beginning with this text. Example: \"Re:\" or \"alerts@\".",
+        ),
+        "ends with" => crate::i18n::tr(
+            "Case-insensitive. Matches values ending with this text. Example: \"@example.com\".",
+        ),
+        "wildcard" => crate::i18n::tr(
+            "Case-insensitive. Use * for any text and ? for one character. Example: \"*invoice*\" or \"order-????\".",
+        ),
+        "domain" => crate::i18n::tr(
+            "Case-insensitive exact sender domain (with or without @). Example: \"example.com\" matches anyone@example.com.",
+        ),
+        "regex" => crate::i18n::tr(
+            "Case-insensitive regular expression. Use | for several terms (e.g. \"invoice|receipt\" or \"order #\\d+\"). Click Test rule to see matching messages.",
+        ),
+        _ => crate::i18n::tr(
+            "Case-insensitive. Matches anywhere in the text. Example: \"invoice\" matches \"Monthly Invoice #42\". Use regex with | to match several values.",
+        ),
+    }
+}
+
+/// Extracts the normalized lowercase domain part of an email address.
+pub fn sender_domain(address: &str) -> Option<String> {
+    let trimmed = address.trim().trim_start_matches('@');
+    let domain = match trimmed.rsplit_once('@') {
+        Some((_, d)) => d,
+        None => trimmed,
+    };
+    let domain = domain.trim().to_ascii_lowercase();
+    (!domain.is_empty() && domain.contains('.') && !domain.contains(char::is_whitespace))
+        .then_some(domain)
+}
+
+/// True if `address` belongs to `domain` (exact domain match, case-insensitive,
+/// ignoring an optional leading `@` on `domain`).
+pub fn address_matches_domain(address: &str, domain: &str) -> bool {
+    let target = domain.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return false;
+    }
+    let Some((_, addr_domain)) = address.trim().rsplit_once('@') else {
+        return false;
+    };
+    let a: String = addr_domain.trim().case_fold().collect();
+    let d: String = target.case_fold().collect();
+    !a.is_empty() && a == d
+}
+
+/// One condition or exception, with its text read and its pattern compiled
+/// once for all the mail it is checked against.
+struct Cond {
+    c: Value,
+    pattern: String,
+    re: Option<regex::Regex>,
+}
+
+impl Cond {
+    fn new(c: &Value) -> Self {
+        let pattern: String = c["value"].as_str().unwrap_or("").trim().case_fold().collect();
+        let re = (c["op"] == "regex").then(|| validate_regex(c["value"].as_str().unwrap_or("")).ok()).flatten();
+        Cond { c: c.clone(), pattern, re }
+    }
+
+    fn hit(&self, m: &Value, now_micros: i64) -> bool {
+        let (c, pattern) = (&self.c, &self.pattern);
+        // Text left empty would match all mail.
+        let check = |s: &str| {
+            if pattern.is_empty() {
+                return false;
+            }
+            let s: String = s.case_fold().collect();
+            match c["op"].as_str() {
+                Some("wildcard") => glob(pattern, &s),
+                Some("equals") => s == *pattern,
+                Some("starts with") => s.starts_with(pattern.as_str()),
+                Some("ends with") => s.ends_with(pattern.as_str()),
+                Some("contains") => s.contains(pattern.as_str()),
+                Some("domain") => address_matches_domain(&s, pattern),
+                Some("regex") => self.re.as_ref().is_some_and(|re| re.is_match(&s)),
+                _ => false,
+            }
+        };
+        match c["field"].as_str() {
+            Some("age") => {
+                let days = c["value"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .or_else(|| c["value"].as_u64())
+                    .filter(|&d| d > 0);
+                let Some(days) = days else {
+                    return false;
+                };
+                let Some(received) = m["receivedDateTime"]
+                    .as_str()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| t.timestamp_micros())
+                else {
+                    return false;
+                };
+                let cutoff = now_micros.saturating_sub(days_to_micros(days));
+                received < cutoff
+            }
+            Some("keepLatest") => true,
+            Some("conversationId") => m["conversationId"].is_string() && m["conversationId"] == c["value"],
+            Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
+                crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == pattern)
+            }),
+            Some("to" | "cc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| {
+                    check(
+                        x.pointer("/emailAddress/address")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                }),
+            Some("category") => m["categories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| check(x.as_str().unwrap_or(""))),
+            Some("attachments") => check(if m["hasAttachments"] == true {
+                "yes"
+            } else {
+                "no"
+            }),
+            Some(k) => check(
+                m.pointer(match k {
+                    "sender" => "/from/emailAddress/address",
+                    "body" => "/body/content",
+                    "subject" => "/subject",
+                    "importance" => "/importance",
+                    _ => return false,
+                })
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            ),
+            None => false,
+        }
+    }
+}
+
+/// Returns the N in a `keepLatest` condition (or legacy Sweep `"Keep latest"`),
+/// when this rule keeps the N newest matching messages.
+pub fn keep_latest_count(rule: &Value) -> Option<usize> {
+    if let Some(arr) = rule["conditions"].as_array() {
+        for c in arr {
+            if c["field"] == "keepLatest" {
+                let n = c["value"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .or_else(|| c["value"].as_u64().and_then(|n| usize::try_from(n).ok()))
+                    .filter(|&n| n > 0);
+                if n.is_some() {
+                    return n;
+                }
+            }
+        }
+    }
+    if rule["sweep"].is_object() && rule["sweep"]["scope"] == "Keep latest" {
+        return Some(1);
+    }
+    None
+}
+
+/// Duration in microseconds for `days` days, saturating at `i64::MAX` so
+/// large `u64` day counts never wrap negative.
+pub fn days_to_micros(days: u64) -> i64 {
+    i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(86_400_000_000)
+}
+
+/// Returns the N days in an `age` (`older than`) condition (or legacy Sweep
+/// `"Older than 10 days"`).
+pub fn older_than_days(rule: &Value) -> Option<u64> {
+    if let Some(arr) = rule["conditions"].as_array() {
+        let max_days = arr
+            .iter()
+            .filter(|c| c["field"] == "age")
+            .filter_map(|c| {
+                c["value"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .or_else(|| c["value"].as_u64())
+                    .filter(|&n| n > 0)
+            })
+            .max();
+        if max_days.is_some() {
+            return max_days;
+        }
+    }
+    if rule["sweep"].is_object() && rule["sweep"]["scope"] == "Older than 10 days" {
+        return Some(10);
+    }
+    None
+}
+
+/// Optional folder scope of a local rule (`""` = any folder / incoming,
+/// `"*"` = every physical folder, otherwise a specific folder ID).
+pub fn rule_folder_scope(rule: &Value) -> String {
+    let f = rule["folder"].as_str().unwrap_or("").trim();
+    if !f.is_empty() {
+        return f.to_owned();
+    }
+    rule["sweep"]["folder"].as_str().unwrap_or("").trim().to_owned()
+}
+
+/// True if this rule needs folder-level sweep evaluation after sync (legacy
+/// Sweep rules, migrated Sweep rules, `keepLatest` rules, or `age` rules).
+pub fn needs_sweep_pass(rule: &Value) -> bool {
+    rule["sweep"].is_object()
+        || rule["sweepRule"] == true
+        || keep_latest_count(rule).is_some()
+        || older_than_days(rule).is_some()
+}
+
+/// True if `rule` is a legacy unmigrated Sweep rule with the old `sweep` object.
+pub fn is_legacy_sweep_rule(rule: &Value) -> bool {
+    rule["sweep"].is_object()
+}
+
+/// Migrates a legacy saved `sweep` rule (using the old `scope` strings
+/// `"All messages"`, `"Keep latest"`, `"Older than 10 days"`) into the
+/// unified editable local rule format without losing any fields.
+/// Idempotent: already-migrated or ordinary rules are returned unchanged.
+pub fn migrate_sweep_rule(rule: &Value) -> Value {
+    if !rule["sweep"].is_object() {
+        return rule.clone();
+    }
+    let sweep = &rule["sweep"];
+    let sender = sweep["sender"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .or_else(|| {
+            rule["conditions"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|c| c["value"].as_str())
+                .map(|s| s.trim().to_lowercase())
+        })
+        .unwrap_or_default();
+    let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
+    let dest = sweep["destination"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            rule["actions"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["type"] == "move"))
+                .and_then(|x| x["value"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let scope = sweep["scope"].as_str().unwrap_or("All messages");
+    let mut conditions = vec![json!({
+        "field": "sender",
+        "op": "equals",
+        "value": sender,
+    })];
+    match scope {
+        "Keep latest" => conditions.push(json!({
+            "field": "keepLatest",
+            "op": "keep",
+            "value": "1",
+        })),
+        "Older than 10 days" => conditions.push(json!({
+            "field": "age",
+            "op": "older than",
+            "value": "10",
+        })),
+        _ => {}
+    }
+    // Anything else the rule asks for still narrows it.
+    for c in rule["conditions"].as_array().into_iter().flatten() {
+        let sender_again = c["field"] == "sender"
+            && c["op"] == "equals"
+            && c["value"].as_str().is_some_and(|v| v.trim().to_lowercase() == conditions[0]["value"].as_str().unwrap_or(""));
+        if !sender_again && !conditions.contains(c) {
+            conditions.push(c.clone());
+        }
+    }
+    let actions = if rule["actions"].as_array().is_some_and(|a| !a.is_empty()) {
+        rule["actions"].clone()
+    } else if !dest.is_empty() {
+        json!([{"type": "move", "value": dest}])
+    } else {
+        json!([])
+    };
+    let mut out = rule.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("sweep");
+        obj.insert("sweepRule".into(), json!(true));
+        if !sender.is_empty() {
+            obj.insert("sweepSender".into(), json!(sender));
+        }
+        if !folder.is_empty() {
+            obj.insert("folder".into(), json!(folder));
+        }
+        obj.insert("conditions".into(), Value::Array(conditions));
+        obj.insert("actions".into(), actions);
+        if obj.get("mode").is_none() {
+            obj.insert("mode".into(), json!("all"));
+        }
+        if obj.get("exceptions").is_none() {
+            obj.insert("exceptions".into(), json!([]));
+        }
+        if obj.get("stop").is_none() {
+            obj.insert("stop".into(), json!(false));
+        }
+    }
+    out
+}
+
+/// An exception that can't be read as written: an invalid regular expression
+/// or no text. It can't say which mail to leave alone, so the rule leaves all
+/// of it alone rather than acting on mail the exception was there to protect.
+fn unreadable_exception(e: &Value) -> bool {
+    let text = e["value"].as_str().unwrap_or("").trim();
+    match e["op"].as_str() {
+        Some("regex") => validate_regex(text).is_err(),
+        Some("wildcard" | "equals" | "starts with" | "ends with" | "contains" | "domain") => text.is_empty(),
+        _ => false,
+    }
+}
+
+/// A rule's conditions and exceptions, read and compiled once.
+/// An age always narrows: in a rule that matches any condition, the message
+/// must be that old and meet one of the others. Keeping the latest is decided
+/// over all the matching mail, not here.
+pub struct Conditions {
+    ages: Vec<Cond>,
+    others: Vec<Cond>,
+    exceptions: Vec<Cond>,
+    any: bool,
+    /// No condition, or an exception that can't be read: it matches nothing.
+    none: bool,
+}
+
+impl Conditions {
+    pub fn of(rule: &Value) -> Self {
+        let conditions = rule["conditions"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let (ages, others): (Vec<&Value>, Vec<&Value>) =
+            conditions.iter().filter(|c| c["field"] != "keepLatest").partition(|c| c["field"] == "age");
+        let exceptions = rule["exceptions"].as_array().map(Vec::as_slice).unwrap_or_default();
+        Conditions {
+            none: (ages.is_empty() && others.is_empty()) || exceptions.iter().any(unreadable_exception),
+            any: rule["mode"] == "any" && !others.is_empty(),
+            ages: ages.into_iter().map(Cond::new).collect(),
+            others: others.into_iter().map(Cond::new).collect(),
+            exceptions: exceptions.iter().map(Cond::new).collect(),
+        }
+    }
+
+    pub fn meets(&self, msg: &Value, now_micros: i64) -> bool {
+        if self.none {
+            return false;
+        }
+        let mut others = self.others.iter().map(|c| c.hit(msg, now_micros));
+        let pass = if self.any { others.any(|hit| hit) } else { others.all(|hit| hit) };
+        pass && self.ages.iter().all(|c| c.hit(msg, now_micros)) && !self.exceptions.iter().any(|e| e.hit(msg, now_micros))
+    }
+}
+
+/// Where `rule` moves mail, when it does.
+pub fn move_destination(rule: &Value) -> Option<&str> {
+    rule["actions"].as_array()?.iter().find(|a| a["type"] == "move")?["value"].as_str().filter(|v| !v.is_empty())
+}
+
+/// One rule as [`Prepared`] keeps it, each part worked out when first asked.
+struct Ready<'a> {
+    rule: std::borrow::Cow<'a, Value>,
+    conditions: std::cell::OnceCell<Conditions>,
+    /// Whether it applies in a folder, by folder.
+    folders: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    destination: Option<String>,
+    /// It moves mail into a deleted folder, so it does nothing.
+    into_deleted: std::cell::OnceCell<bool>,
+}
+
+/// An account's rules made ready for many messages: each pattern compiled
+/// once, where each rule applies worked out once a folder, and the rules that
+/// stop more rules found by sender. Making it costs next to nothing; the work
+/// is done as rules are checked.
+pub struct Prepared<'a> {
+    config: &'a Value,
+    rules: &'a [Value],
+    ready: Vec<Ready<'a>>,
+    /// Rules that stop more rules, by the address or domain every match of
+    /// theirs comes from, and those that name none.
+    stops_from: std::collections::HashMap<String, Vec<usize>>,
+    stops_at: std::collections::HashMap<String, Vec<usize>>,
+    stops: Vec<usize>,
+    /// Enabled rules that run on mail already in a folder.
+    sweeps: Vec<usize>,
+}
+
+impl<'a> Prepared<'a> {
+    pub fn new(config: &'a Value, rules: &'a [Value]) -> Self {
+        let mut prepared = Prepared {
+            config,
+            rules,
+            ready: Vec::with_capacity(rules.len()),
+            stops_from: Default::default(),
+            stops_at: Default::default(),
+            stops: vec![],
+            sweeps: vec![],
+        };
+        for (i, r) in rules.iter().enumerate() {
+            let rule = if is_legacy_sweep_rule(r) {
+                std::borrow::Cow::Owned(migrate_sweep_rule(r))
+            } else {
+                std::borrow::Cow::Borrowed(r)
+            };
+            if r["enabled"] == true {
+                if r["stop"] == true {
+                    match only_sender(&rule) {
+                        Some((from, false)) => prepared.stops_from.entry(from).or_default().push(i),
+                        Some((domain, true)) => prepared.stops_at.entry(domain).or_default().push(i),
+                        None => prepared.stops.push(i),
+                    }
+                }
+                if needs_sweep_pass(&rule) {
+                    prepared.sweeps.push(i);
+                }
+            }
+            prepared.ready.push(Ready {
+                destination: move_destination(&rule).map(str::to_owned),
+                rule,
+                conditions: Default::default(),
+                folders: Default::default(),
+                into_deleted: Default::default(),
+            });
+        }
+        prepared
+    }
+
+    fn conditions(&self, i: usize) -> &Conditions {
+        let r = &self.ready[i];
+        r.conditions.get_or_init(|| Conditions::of(&r.rule))
+    }
+
+    fn into_deleted(&self, i: usize) -> bool {
+        let r = &self.ready[i];
+        *r.into_deleted.get_or_init(|| r.destination.as_deref().is_some_and(|d| in_deleted(self.config, d)))
+    }
+
+    /// Whether rule `i` applies in `folder`.
+    fn applies(&self, i: usize, folder: &str) -> bool {
+        if folder.is_empty() {
+            return true;
+        }
+        let r = &self.ready[i];
+        if let Some(&known) = r.folders.borrow().get(folder) {
+            return known;
+        }
+        let here = applies_in(self.config, &r.rule, folder);
+        r.folders.borrow_mut().insert(folder.to_owned(), here);
+        here
+    }
+
+    /// Whether rule `i` acts on `msg` by its folder, conditions and exceptions.
+    pub fn matches(&self, i: usize, msg: &Value, now_micros: i64) -> bool {
+        self.applies(i, msg["folder"].as_str().unwrap_or("")) && self.conditions(i).meets(msg, now_micros)
+    }
+
+    /// Whether a rule before rule `i` says to stop processing more rules for
+    /// `msg`.
+    ///
+    /// A rule that moved the mail out of its own folder still holds there,
+    /// unless rule `i` is aimed at exactly that folder: "shop mail to News,
+    /// stop" must not keep "News, older than 30 days" from working.
+    pub fn stopped_before(&self, i: usize, msg: &Value, now_micros: i64) -> bool {
+        let folder = msg["folder"].as_str().unwrap_or("");
+        let scope = rule_folder_scope(&self.ready[i].rule);
+        let holds = |&j: &usize| {
+            let r = &self.ready[j];
+            j < i
+                && if r.destination.as_deref() == Some(folder) { scope != folder } else { self.applies(j, folder) }
+                && self.conditions(j).meets(msg, now_micros)
+        };
+        let from: String = val_str(msg, "/from/emailAddress/address").case_fold().collect();
+        let domain = from.rsplit_once('@').map(|(_, d)| d.trim().to_owned());
+        self.stops.iter().any(holds)
+            || self.stops_from.get(&from).is_some_and(|rules| rules.iter().any(holds))
+            || domain.and_then(|d| self.stops_at.get(&d)).is_some_and(|rules| rules.iter().any(holds))
+    }
+
+    /// Whether another enabled rule that goes over old mail applies in `folder`.
+    pub fn other_sweep_applies(&self, except: usize, folder: &str) -> bool {
+        self.sweeps.iter().any(|&k| k != except && self.applies(k, folder))
+    }
+
+    /// Every enabled rule that matches `message` at `now_micros`, in order, up
+    /// to and including the first one that stops more rules; and whether one
+    /// did.
+    ///
+    /// This is the order for every kind of rule: ordinary, Sweep, age and keep
+    /// the latest. One that keeps the latest acts only on what `past_kept`
+    /// holds for it, but stops later rules for all the mail it matches, the
+    /// kept included. A paused rule still matches and stops, with only its
+    /// sends left out.
+    pub fn rules_for(&self, message: &Value, now_micros: i64, past_kept: &PastKept) -> (Vec<MatchedRule<'a>>, bool) {
+        self.rules_before(self.rules.len(), message, now_micros, past_kept)
+    }
+
+    /// [`Self::rules_for`] with only the rules before rule `upto`.
+    pub fn rules_before(&self, upto: usize, message: &Value, now_micros: i64, past_kept: &PastKept) -> (Vec<MatchedRule<'a>>, bool) {
+        let mut out = vec![];
+        for (i, r) in self.rules[..upto].iter().enumerate() {
+            if r["enabled"] != true || r["sweep"].is_object() || !self.matches(i, message, now_micros) {
+                continue;
+            }
+            let acts = !self.into_deleted(i)
+                && (keep_latest_count(r).is_none()
+                    || past_kept
+                        .get(r["id"].as_str().unwrap_or(""))
+                        .is_some_and(|ids| message["id"].as_str().is_some_and(|id| ids.contains(id))));
+            if acts {
+                let paused = r["paused"] == true;
+                let actions = r["actions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| !paused || !is_send_action(a))
+                    .cloned()
+                    .collect();
+                out.push(MatchedRule { rule: r, actions });
+            }
+            if r["stop"] == true {
+                return (out, true);
+            }
+        }
+        (out, false)
+    }
+
+    /// [`matched_rules_in`], with the rules already made ready.
+    pub fn arriving(&self, message: &Value) -> Vec<MatchedRule<'a>> {
+        self.rules_for(message, Utc::now().timestamp_micros(), &PastKept::new()).0
+    }
+}
+
+fn val_str<'v>(v: &'v Value, pointer: &str) -> &'v str {
+    v.pointer(pointer).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Marks that `rule` has gone over `msg` by itself. A rule does so once for
+/// each message, so mail the reader moves back, marks or unflags afterwards
+/// stays as they left it. Editing the rule starts it over.
+pub fn mark_ran(rule: &Value, msg: &mut Value) {
+    let Some(id) = rule["id"].as_str().filter(|id| !id.is_empty()) else { return };
+    if !msg["ruleRuns"].is_object() {
+        msg["ruleRuns"] = json!({});
+    }
+    msg["ruleRuns"][id] = json!(rule["activeSince"].as_i64().unwrap_or(0));
+}
+pub fn already_ran(rule: &Value, msg: &Value) -> bool {
+    rule["id"].as_str().is_some_and(|id| {
+        msg["ruleRuns"][id].as_i64() == Some(rule["activeSince"].as_i64().unwrap_or(0))
+    })
+}
+
+/// The one sender every match of `rule` comes from, when its conditions name
+/// one: an address, or a domain (`true`). Only that sender's mail is read.
+pub fn only_sender(rule: &Value) -> Option<(String, bool)> {
+    let conditions = rule["conditions"].as_array()?;
+    let others = conditions.iter().filter(|c| !matches!(c["field"].as_str(), Some("age" | "keepLatest")));
+    if rule["mode"] == "any" && others.clone().count() != 1 {
+        return None;
+    }
+    others.filter(|c| c["field"] == "sender").find_map(|c| {
+        let value: String = c["value"].as_str()?.trim().case_fold().collect();
+        match c["op"].as_str()? {
+            "equals" if !value.is_empty() => Some((value, false)),
+            "domain" => Some(value.trim_start_matches('@').to_owned()).filter(|d| !d.is_empty()).map(|d| (d, true)),
+            _ => None,
+        }
+    })
+}
+
+/// Finds an existing local Sweep rule matching `sender` (or its domain when
+/// `match_domain` is true) so Sweeping the same sender again can offer to
+/// update the existing rule instead of creating a duplicate.
+///
+/// One for the same `folder` comes first; one for another folder is still
+/// returned, for the reader to decide on.
+pub fn find_existing_sweep_rule<'a>(
+    rules: &'a [Value],
+    sender: &str,
+    match_domain: bool,
+    folder: &str,
+) -> Option<&'a Value> {
+    let target = if match_domain {
+        sender_domain(sender)?
+    } else {
+        sender.trim().to_lowercase()
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let same_sender = |raw: &&Value| {
+        let is_sweep = raw["sweep"].is_object()
+            || raw["sweepRule"] == true
+            || raw["name"].as_str().is_some_and(|n| n.starts_with("Sweep:"));
+        if !is_sweep {
+            return false;
+        }
+        // Only a rule for this one sender: one that takes other mail too
+        // can't be turned into a Sweep of it.
+        only_sender(&migrate_sweep_rule(raw)) == Some((target.case_fold().collect(), match_domain))
+    };
+    rules
+        .iter()
+        .filter(same_sender)
+        .find(|r| rule_folder_scope(r) == folder)
+        .or_else(|| rules.iter().find(same_sender))
+}
+
+/// What a Sweep keeps of the rule it updates: everything but the sender, how
+/// much to keep, the folder and where the mail goes.
+pub fn sweep_extras(rule: &Value) -> (Vec<Value>, Vec<Value>) {
+    let rule = migrate_sweep_rule(rule);
+    let own_sender = only_sender(&rule);
+    let rows = |key: &str| rule[key].as_array().cloned().unwrap_or_default();
+    let mut sender_seen = false;
+    let conditions = rows("conditions")
+        .into_iter()
+        .filter(|c| match c["field"].as_str() {
+            Some("age" | "keepLatest") => false,
+            Some("sender") if !sender_seen && own_sender.is_some() && matches!(c["op"].as_str(), Some("equals" | "domain")) => {
+                sender_seen = true;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let actions = rows("actions").into_iter().filter(|a| !matches!(a["type"].as_str(), Some("move" | "mark read"))).collect();
+    (conditions, actions)
+}
+
+/// Human-readable summary of one Bareed rule condition for the reading pane
+/// (`local_when_do`) and rules list preview (`rule_line`).
+pub fn format_condition_summary(cond: &Value) -> String {
+    let field = cond["field"].as_str().unwrap_or("");
+    let op = cond["op"].as_str().unwrap_or("");
+    let value = cond["value"].as_str().unwrap_or("").trim();
+    match field {
+        "keepLatest" => {
+            let n = value.parse::<i64>().unwrap_or(1).max(1);
+            crate::i18n::tr_n(
+                "Keep latest {} message",
+                "Keep latest {} messages",
+                n,
+            )
+        }
+        "age" => {
+            let n = value.parse::<i64>().unwrap_or(10).max(1);
+            crate::i18n::tr_n(
+                "Older than {} day",
+                "Older than {} days",
+                n,
+            )
+        }
+        "sender" if op == "domain" => {
+            crate::i18n::tr1("From domain {}", &crate::bidi::safe_identity(value.trim_start_matches('@')))
+        }
+        _ => ["field", "op", "value"]
+            .iter()
+            .filter_map(|k| cond[*k].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -184,51 +1130,39 @@ pub fn rule_has_send_action(rule: &Value) -> bool {
         .is_some_and(|list| list.iter().any(is_send_action))
 }
 
-/// Returns every enabled rule that matches `message`, stopping at the first
-/// matching rule with `stop: true`. A paused rule still matches and honours
-/// `stop: true` (and runs non-send actions), with only its send actions dropped.
-pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
-    let mut out = vec![];
-    for r in rules {
-        // Sweep needs the whole folder after sync to determine the newest message.
-        if r["enabled"] != true || r["sweep"].is_object() {
-            continue;
-        }
-        let Some(c) = r["conditions"].as_array() else {
-            continue;
-        };
-        if c.is_empty() {
-            continue;
-        }
-        let pass = if r["mode"] == "any" {
-            c.iter().any(|v| matches(v, message))
-        } else {
-            c.iter().all(|v| matches(v, message))
-        };
-        if pass
-            && !r["exceptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|v| matches(v, message))
-        {
-            let paused = r["paused"] == true;
-            let actions = r["actions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| !paused || !is_send_action(a))
-                .cloned()
-                .collect();
-            out.push(MatchedRule { rule: r, actions });
-            if r["stop"] == true {
-                break;
-            }
-        }
-    }
-    out
+/// The messages each "keep the latest" rule goes over, by rule ID: the ones
+/// past those it keeps. Empty where only arriving mail is looked at.
+pub type PastKept = std::collections::HashMap<String, HashSet<String>>;
+
+/// Every enabled rule that matches `message` as it arrives. Rules that keep
+/// the latest go over the whole folder after the sync instead.
+pub fn matched_rules_in<'a>(config: &'a Value, rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
+    Prepared::new(config, rules).arriving(message)
 }
 
+/// What the matched rules do to the message itself, in order: all but sending.
+pub fn changes_of(matched: &[MatchedRule]) -> Vec<Value> {
+    matched.iter().flat_map(|m| &m.actions).filter(|a| !is_send_action(a)).cloned().collect()
+}
+
+/// [`mark_ran`] for each matched rule that also goes over old mail.
+pub fn mark_all_ran(matched: &[MatchedRule], msg: &mut Value) {
+    for m in matched.iter().filter(|m| needs_sweep_pass(m.rule)) {
+        mark_ran(m.rule, msg);
+    }
+}
+
+/// What `rule` sends when run by itself: nothing while it is paused.
+pub fn sends_of(rule: &Value) -> Vec<Value> {
+    let actions = rule["actions"].as_array().into_iter().flatten();
+    actions.filter(|a| rule["paused"] != true && is_send_action(a)).cloned().collect()
+}
+
+#[cfg(test)]
+pub fn matched_rules<'a>(rules: &'a [Value], message: &Value) -> Vec<MatchedRule<'a>> {
+    matched_rules_in(&Value::Null, rules, message)
+}
+#[cfg(test)]
 pub fn actions(rules: &[Value], message: &Value) -> Vec<Value> {
     matched_rules(rules, message)
         .into_iter()
@@ -1854,6 +2788,28 @@ Bcc: keep-this-body-line@example.test\r\n";
                 check_send_safety(act, &rule, &looped, &cfg, &senders, &own, false),
                 Err(SkipReason::SenderIsTarget),
                 "X-Loop for own address must block {act}"
+            );
+        }
+    }
+
+    #[test]
+    fn age_condition_with_u64_max_days_never_wraps_negative() {
+        assert_eq!(days_to_micros(u64::MAX), i64::MAX);
+        assert_eq!(days_to_micros(i64::MAX as u64 + 1), i64::MAX);
+        let now = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let recent = json!({
+            "receivedDateTime": (now - chrono::Duration::seconds(60)).to_rfc3339(),
+            "subject": "Recent"
+        });
+        for val in [json!(u64::MAX.to_string()), json!(u64::MAX), json!((i64::MAX as u64 + 1).to_string())] {
+            let rule = json!({
+                "mode": "all",
+                "conditions": [{"field": "age", "op": "older than", "value": val}],
+                "exceptions": []
+            });
+            assert!(
+                !Conditions::of(&rule).meets(&recent, now.timestamp_micros()),
+                "huge day value {val} must not wrap negative and match recent mail"
             );
         }
     }
