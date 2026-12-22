@@ -385,7 +385,7 @@ impl AvatarCacheEntry {
     }
 }
 
-fn is_email_format_char(c: char) -> bool {
+pub(crate) fn is_email_format_char(c: char) -> bool {
     crate::bidi::is_bidi_control(c)
         || matches!(
             c,
@@ -395,6 +395,29 @@ fn is_email_format_char(c: char) -> bool {
             | '\u{200B}'..='\u{200D}' // ZWSP, ZWNJ, ZWJ
             | '\u{2060}'..='\u{2064}' // Word Joiner & invisible operators
             | '\u{FEFF}' // BOM / ZWNBSP
+        )
+}
+
+/// Explicit list of prohibited / spoofing email characters (T3):
+/// - invisible format & bidi control characters (`is_email_format_char`)
+/// - ASCII / Unicode control characters (`c.is_control()`)
+/// - full-width ASCII forms (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
+/// - compatibility / spoofing single-letter symbols whose case mapping collides
+///   with an ASCII letter (`U+212A` Kelvin -> k, `U+017F` long s -> s,
+///   `U+2126` Ohm, `U+212B` Angstrom).
+/// Ordinary international letters of any script (including German `ß`, Turkish `ı`/`İ`,
+/// accented Latin, Arabic, Cyrillic, etc.) stay valid as themselves.
+pub(crate) fn is_confusable_email_char(c: char) -> bool {
+    is_email_format_char(c)
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{FF01}'..='\u{FF5E}'
+                | '\u{3000}'
+                | '\u{2126}'
+                | '\u{212A}'
+                | '\u{212B}'
+                | '\u{017F}'
         )
 }
 
@@ -410,27 +433,15 @@ pub fn normalize_email(address: &str) -> String {
 }
 
 /// Returns `true` only when `raw_address` is safe to use as a positive photo lookup/cache key:
-/// denies addresses containing bidi/invisible format characters or control characters (whose
-/// stripped form would collide with a different clean address such as `a\u{200B}lice@corp` or
-/// `ali\u{00AD}ce@corp`) and denies non-ASCII characters that fold to ASCII or compatibility
+/// denies addresses containing bidi/invisible format characters, control characters,
+/// full-width ASCII lookalikes, or non-ASCII characters that fold to ASCII or compatibility
 /// singleton letters (`U+212A` Kelvin, `U+212B` Angstrom, `U+2126` Ohm).
 pub fn address_photo_eligible(raw_address: &str) -> bool {
     let core = raw_address.trim().trim_matches(['<', '>']).trim();
     if core.is_empty() {
         return false;
     }
-    for c in core.chars() {
-        if is_email_format_char(c) || c.is_control() {
-            return false;
-        }
-        if !c.is_ascii()
-            && (matches!(c, '\u{2126}' | '\u{212A}' | '\u{212B}')
-                || c.to_lowercase().any(|lc| lc.is_ascii()))
-        {
-            return false;
-        }
-    }
-    true
+    !core.chars().any(is_confusable_email_char)
 }
 
 /// Deterministic accessible background/foreground colours for initials circles (WCAG AA).

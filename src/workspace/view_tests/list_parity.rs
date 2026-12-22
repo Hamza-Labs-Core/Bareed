@@ -1046,3 +1046,143 @@ fn s5_create_rule_carries_folder_to_local_rule_editor_and_omits_from_server_rule
         "server rule editor must not show a folder scope field that does nothing"
     );
 }
+
+#[test]
+fn pr68_compose_pane_coexists_with_multi_forward_context_menu_sweep_rule_body_search_and_undo() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    struct ComposeHostGuard;
+    impl Drop for ComposeHostGuard {
+        fn drop(&mut self) {
+            crate::compose_pane::uninstall_for_test();
+        }
+    }
+
+    let mut m1 = message("Alpha subject", "Ann", "2026-03-03T10:00:00Z", "<a@x>", "");
+    m1["body"]["content"] = json!("Regular opening text with unique-token-coexist-alpha at the end.");
+    let mut m2 = message("Beta subject", "Bob", "2026-03-02T10:00:00Z", "<b@x>", "");
+    m2["body"]["content"] = json!("Second message body containing unique-token-coexist-beta.");
+    let mut v = View::new(false, &[("a", m1), ("b", m2)]);
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    v.store
+        .save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders}))
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+
+    let captured_jobs: std::rc::Rc<std::cell::RefCell<Vec<(u64, String, Value)>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cj = captured_jobs.clone();
+    let _guard = ComposeHostGuard;
+    crate::compose_pane::install(
+        &v.ui,
+        crate::compose_pane::ComposeHostCallbacks::simple(std::rc::Rc::new(
+            move |sid, _acct, req, _files, _auto| {
+                let op = req["op"].as_str().unwrap_or("").to_owned();
+                cj.borrow_mut().push((sid, op, req));
+            },
+        )),
+    );
+
+    // 1. Open a first inline draft tab.
+    assert!(v.w.command("Compose", &v.ui).unwrap().is_none());
+    assert!(v.ui.get_compose_view().open, "inline compose pane must open");
+    assert_eq!(v.ui.get_compose_tabs().row_count(), 1);
+
+    // 2. Multi-select both messages and Forward -> opens a second compose tab with
+    // prebuilt attachedMessages + .eml files and no bogus "0 B" sizes.
+    v.w.shortcut("Select all", &v.ui).unwrap();
+    assert!(v.w.command("Forward", &v.ui).unwrap().is_none());
+    assert!(v.ui.get_compose_view().open);
+    assert_eq!(v.ui.get_compose_tabs().row_count(), 2, "multi-forward opens second compose tab");
+    let files_model = v.ui.get_compose_files();
+    assert_eq!(files_model.row_count(), 2, "both selected messages attached as .eml");
+    let f0 = files_model.row_data(0).unwrap();
+    let f1 = files_model.row_data(1).unwrap();
+    assert_eq!(f0.id.as_str(), "original-eml-0");
+    assert_eq!(f1.id.as_str(), "original-eml-1");
+    assert!(f0.size.is_empty() && f1.size.is_empty(), "prebuilt .eml chips must not display 0 B");
+
+    // Save the multi-forward tab -> first draft job has attachedMessages + attachmentPlan;
+    // after save completes, attachedMessages is cleared so a subsequent save does not duplicate.
+    v.ui.invoke_compose_action("save".into(), "".into());
+    let (sid, op, req) = captured_jobs.borrow_mut().pop().expect("first draft save job");
+    assert_eq!(op, "draft");
+    let attached = req["body"]["attachedMessages"].as_array().expect("attachedMessages array");
+    assert_eq!(attached.len(), 2);
+    let plan = req["body"]["attachmentPlan"].as_array().expect("attachmentPlan array");
+    assert!(plan.iter().any(|e| e["keep"] == "original-eml-0"));
+    assert!(plan.iter().any(|e| e["keep"] == "original-eml-1"));
+    crate::compose_pane::on_job_done(sid, "draft", false, Ok(json!({"id": "d-multi", "revision": 1})));
+    v.ui.invoke_compose_action("save".into(), "".into());
+    let (_, op2, req2) = captured_jobs.borrow_mut().pop().expect("second draft save job");
+    assert_eq!(op2, "draft");
+    assert!(
+        req2["body"].get("attachedMessages").is_none(),
+        "attachedMessages must be cleared after successful draft save"
+    );
+
+    // 3. While inline compose pane is open, Ctrl+Z (Latin & Arabic) must NOT trigger list Undo.
+    let undo_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    for key in ["z", "ئ"] {
+        let uh = undo_hits.clone();
+        let cmd = crate::handle_shortcut(&v.ui, key, true, false, false, false, |_| {}, move |c| {
+            if c == "Undo" {
+                uh.set(uh.get() + 1);
+            }
+        });
+        assert_eq!(cmd.as_str(), "", "Ctrl+{key} must not fire list Undo while inline compose is open");
+    }
+    assert_eq!(undo_hits.get(), 0);
+
+    // 4. Right-click menu on non-open row 1 ("b") still offers Sweep & Create rule and targets Bob.
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    let menu: Vec<String> = v.w.row_context(1).iter().map(|s| s.to_string()).collect();
+    assert!(menu.iter().any(|m| m == "Sweep"), "Sweep missing from row menu beside compose pane");
+    assert!(
+        menu.iter().any(|m| m == "Create rule from this message"),
+        "Create rule missing from row menu beside compose pane"
+    );
+
+    assert!(v.w.row_command(1, "Sweep", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.ui.get_form(), "Sweep", "Sweep dialog must open beside compose pane");
+    assert_eq!(v.w.sweep.as_ref().unwrap().sender, "bob@x.test");
+    assert_eq!(v.w.sweep.as_ref().unwrap().folder_id, "Inbox");
+    v.w.close_form(&v.ui);
+
+    assert!(v.w.row_command(1, "Create rule from this message", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.section, "Rules");
+    let _job = v.w.take_pending_deferred_job().expect("rules list job");
+    v.w.server_result("a", Ok(json!({"unsupported": true})), &v.ui);
+    assert_eq!(v.ui.get_form(), "New rule");
+    let pat = v.w.fields.iter().find(|f| f.key == "Pattern").expect("Pattern field");
+    assert_eq!(pat.value.as_str(), "bob@x.test");
+    v.w.close_form(&v.ui);
+
+    // 5. Body search still works next to the open inline compose pane and its tabs.
+    v.w.navigate("Mail", &v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.ui.get_compose_view().open && v.ui.get_compose_tabs().row_count() == 2);
+    v.ui.set_search("unique-token-coexist-beta".into());
+    v.w.search(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["b"], "body search must find Bob's message next to compose pane");
+
+    // 6. Hiding inline compose ("Back to mail") keeps both tabs minimized and restores Ctrl+Z list Undo.
+    crate::compose_pane::hide_inline_temporarily();
+    assert!(!v.ui.get_compose_view().open);
+    assert_eq!(v.ui.get_compose_tabs().row_count(), 2);
+    let uh = undo_hits.clone();
+    let cmd = crate::handle_shortcut(&v.ui, "z", true, false, false, false, |_| {}, move |c| {
+        if c == "Undo" {
+            uh.set(uh.get() + 1);
+        }
+    });
+    assert_eq!(cmd.as_str(), "Undo", "Ctrl+Z must work for list Undo once inline compose is hidden");
+    assert_eq!(undo_hits.get(), 1);
+}

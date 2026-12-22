@@ -1,10 +1,12 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
-import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar } from "widgets.slint";
+import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
-export { Colors, Dir, Tool, Toolbar, Tips } from "widgets.slint";
+export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
@@ -33,16 +35,6 @@ export struct RuleRow { index: int, order: int, title: string, summary: string, 
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem {
     sender: string, info: string, preview: string, text: string, open: bool, unread: bool,
-    avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
-    avatar-bg: color, avatar-fg: color,
-}
-export struct RecipientChip {
-    field-index: int, name: string, address: string,
-    avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
-    avatar-bg: color, avatar-fg: color,
-}
-export struct AutocompleteItem {
-    name: string, address: string,
     avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
     avatar-bg: color, avatar-fg: color,
 }
@@ -418,127 +410,7 @@ export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
-export struct KeyChangeRow { recipient: string, detail: string }
 
-component Avatar inherits Rectangle {
-    in property <length> size: 36px;
-    in property <image> photo;
-    in property <bool> has-photo;
-    in property <string> initials;
-    in property <string> label;
-    in property <color> bg: Colors.chip;
-    in property <color> fg: Colors.chip-ink;
-    width: size;
-    height: size;
-    border-radius: size / 2;
-    clip: true;
-    background: has-photo ? transparent : bg;
-    accessible-role: image;
-    accessible-label: label;
-    if !has-photo: Text {
-        text: initials;
-        color: fg;
-        font-size: size * 0.39;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
-    }
-    if has-photo: Image {
-        width: parent.width;
-        height: parent.height;
-        source: photo;
-        image-fit: cover;
-        accessible-role: none;
-    }
-}
-component ChipRemoveButton inherits FocusScope {
-    in property <string> label;
-    callback trigger;
-    width: 24px;
-    height: 24px;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.trigger(); } }
-    key-pressed(e) => {
-        if (!root.enabled) { return reject; }
-        if (e.text == Key.Return || e.text == " ") {
-            root.trigger();
-            return accept;
-        }
-        return reject;
-    }
-    Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 18px;
-        height: 18px;
-        border-radius: 9px;
-        border-width: root.enabled && root.has-focus ? 2px : 0px;
-        border-color: root.enabled && root.has-focus ? Colors.accent : transparent;
-        background: root.enabled && (rc-rm.has-hover || root.has-focus) ? Colors.hover : transparent;
-        Text { text: "×"; color: !root.enabled ? Colors.chip-disabled : (root.has-focus ? Colors.ink : Colors.muted); font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
-    }
-    rc-rm := TouchArea {
-        width: parent.width;
-        height: parent.height;
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { if (root.enabled) { root.trigger(); } }
-    }
-}
-component RecipientChipBar inherits FlexboxLayout {
-    in property <[RecipientChip]> chips;
-    in property <int> field-index;
-    callback remove(int, string);
-    flex-direction: Dir.row;
-    flex-wrap: wrap;
-    spacing: 5px;
-    alignment: start;
-    for chip in root.chips: rc-chip := Rectangle {
-        height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 60px);
-        clip: true;
-        border-radius: 13px;
-        background: Colors.chip;
-        border-width: 1px;
-        border-color: Colors.edge;
-        FlexboxLayout {
-            flex-direction: Dir.row;
-            flex-wrap: no-wrap;
-            cross-axis-alignment: center;
-            alignment: start;
-            padding-left: Dir.rtl ? 2px : 3px;
-            padding-right: Dir.rtl ? 3px : 2px;
-            spacing: 4px;
-            Avatar {
-                size: 20px;
-                photo: chip.avatar-photo;
-                has-photo: chip.has-avatar-photo;
-                initials: chip.avatar-initials;
-                label: chip.has-avatar-photo
-                    ? @tr("Photo of {}", chip.name != "" ? chip.name : chip.address)
-                    : @tr("Initials for {}", chip.name != "" ? chip.name : chip.address);
-                bg: chip.avatar-bg;
-                fg: chip.avatar-fg;
-            }
-            rc-lbl := Text {
-                text: chip.name != "" ? chip.name : chip.address;
-                color: Colors.chip-ink;
-                font-size: 11.5px;
-                vertical-alignment: center;
-                overflow: elide;
-                max-width: 178px;
-                horizontal-stretch: 1;
-            }
-            ChipRemoveButton {
-                label: @tr("Remove {}", chip.address);
-                trigger => { root.remove(root.field-index, chip.address); }
-            }
-        }
-    }
-}
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
     in property <bool> rtl;
@@ -2168,6 +2040,48 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> preview-blocks;
     in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
+    // Non-blocking multi-draft rich text compose state (inline in reading pane).
+    in property <ComposeView> compose-view;
+    in property <[ComposeTab]> compose-tabs;
+    in property <[string]> compose-account-choices;
+    in property <[string]> compose-schedule-preset-labels;
+    in property <[string]> compose-spell-lang-labels;
+    in property <[RecipientChip]> compose-to-chips;
+    in property <[RecipientChip]> compose-cc-chips;
+    in property <[RecipientChip]> compose-bcc-chips;
+    in property <[AutocompleteItem]> compose-autocomplete-items;
+    in property <[ComposeRun]> compose-runs;
+    in property <[ComposeDecor]> compose-decor;
+    in property <[ComposeRect]> compose-selection-rects;
+    in property <[ComposePicture]> compose-pictures;
+    in property <[ComposeFileRow]> compose-files;
+    in property <[string]> compose-spell-suggestions;
+    in property <[KeyChangeRow]> compose-key-changes;
+    in property <int> open-drafts-count: 0;
+    callback compose-action(string, string);
+    callback compose-switch-tab(int);
+    callback compose-switch-account(int);
+    callback compose-field-edited(string, string);
+    callback compose-recipient-focus(int, bool);
+    callback compose-remove-recipient(int, string);
+    callback compose-pick-autocomplete(int, string);
+    callback compose-dismiss-autocomplete();
+    callback compose-hover-autocomplete(int);
+    callback compose-recipient-key(int, string, bool, bool, bool) -> bool;
+    callback compose-key-pressed(string, bool, bool, bool) -> bool;
+    callback compose-pointer-down(length, length, bool, int);
+    callback compose-pointer-move(length, length);
+    callback compose-pointer-up();
+    callback compose-hover-body(bool);
+    callback compose-resized(length);
+    callback compose-viewport-scrolled(length, length);
+    callback compose-bounds(length, length, length, length, length, length, length, length);
+    callback compose-focus-changed(bool);
+    callback compose-set-value(string);
+    callback compose-set-selection(int, int);
+    callback compose-remove-file(string);
+    callback compose-apply-spell(string);
+    callback compose-show-inline();
     in property <[string]> alias-chips;
     in property <[string]> provider-alias-chips;
     in property <string> provider-alias-heading;
@@ -5658,6 +5572,69 @@ export component Desktop inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+                // Non-blocking inline compose pane inside the reading pane.
+                if root.compose-view.open && root.mode != "Settings": ComposePane {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 5px;
+                    view: root.compose-view;
+                    tabs: root.compose-tabs;
+                    account-choices: root.compose-account-choices;
+                    schedule-preset-labels: root.compose-schedule-preset-labels;
+                    spell-lang-labels: root.compose-spell-lang-labels;
+                    to-chips: root.compose-to-chips;
+                    cc-chips: root.compose-cc-chips;
+                    bcc-chips: root.compose-bcc-chips;
+                    autocomplete-items: root.compose-autocomplete-items;
+                    runs: root.compose-runs;
+                    decor: root.compose-decor;
+                    selection-rects: root.compose-selection-rects;
+                    pictures: root.compose-pictures;
+                    files: root.compose-files;
+                    spell-suggestions: root.compose-spell-suggestions;
+                    key-change-rows: root.compose-key-changes;
+                    action(name, arg) => { root.compose-action(name, arg); }
+                    switch-tab(id) => { root.compose-switch-tab(id); }
+                    switch-account(idx) => { root.compose-switch-account(idx); }
+                    field-edited(f, v) => { root.compose-field-edited(f, v); }
+                    recipient-focus(fi, foc) => { root.compose-recipient-focus(fi, foc); }
+                    remove-recipient(fi, addr) => { root.compose-remove-recipient(fi, addr); }
+                    pick-autocomplete(fi, addr) => { root.compose-pick-autocomplete(fi, addr); }
+                    dismiss-autocomplete() => { root.compose-dismiss-autocomplete(); }
+                    hover-autocomplete(j) => { root.compose-hover-autocomplete(j); }
+                    recipient-key(fi, t, c, s, a) => { return root.compose-recipient-key(fi, t, c, s, a); }
+                    key-pressed(t, c, s, a) => { return root.compose-key-pressed(t, c, s, a); }
+                    editor-pointer-down(x, y, s, n) => { root.compose-pointer-down(x, y, s, n); }
+                    editor-pointer-move(x, y) => { root.compose-pointer-move(x, y); }
+                    editor-pointer-up() => { root.compose-pointer-up(); }
+                    editor-hover-body(h) => { root.compose-hover-body(h); }
+                    editor-resized(w) => { root.compose-resized(w); }
+                    viewport-scrolled(sy, vh) => { root.compose-viewport-scrolled(sy, vh); }
+                    bounds-changed(px, py, pw, ph, bx, by, bw, bh) => { root.compose-bounds(px, py, pw, ph, bx, by, bw, bh); }
+                    editor-focus-changed(f) => { root.compose-focus-changed(f); }
+                    editor-set-value(v) => { root.compose-set-value(v); }
+                    editor-set-selection(a, f) => { root.compose-set-selection(a, f); }
+                    remove-file(fid) => { root.compose-remove-file(fid); }
+                    apply-spell(sug) => { root.compose-apply-spell(sug); }
+                }
+                // Compact pill to jump back to open inline drafts while reading other mail.
+                if !root.compose-view.open && root.compose-tabs.length > 0 && root.mode != "Settings": Rectangle {
+                    x: root.rtl ? 12px : parent.width - self.width - 12px;
+                    y: parent.height - 42px;
+                    height: 30px;
+                    width: draft-pill-btn.preferred-width + 8px;
+                    border-radius: 15px;
+                    background: Colors.paper;
+                    border-width: 1px;
+                    border-color: Colors.accent;
+                    drop-shadow-color: #0003;
+                    drop-shadow-blur: 6px;
+                    draft-pill-btn := Action {
+                        x: 4px; y: 1px; height: 28px;
+                        text: @tr("Open drafts ({})", root.compose-tabs.length);
+                        icon: Icons.compose;
+                        hint: @tr("Return to your open draft");
+                        trigger => { root.compose-show-inline(); }
                     }
                 }
                 // A file of the message, shown in its place until the reader goes back.

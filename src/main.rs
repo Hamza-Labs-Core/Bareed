@@ -9,6 +9,8 @@ mod body_index;
 mod calendar;
 mod categories;
 mod compose;
+mod compose_pane;
+mod compose_recipients;
 mod focused;
 mod hijri;
 mod holders;
@@ -32,6 +34,7 @@ mod provider;
 mod reader;
 mod reminders;
 mod rich;
+mod rich_editor;
 mod rules;
 mod server_rules;
 mod search;
@@ -44,6 +47,7 @@ mod sec_b5_review_tests;
 mod security;
 mod shortcuts;
 mod signature;
+mod spellcheck;
 #[cfg(windows)]
 mod snap;
 mod store;
@@ -164,6 +168,7 @@ fn is_dark(mode: &str) -> bool {
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
     ui.set_dark(is_dark(mode));
+    compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
     #[cfg(windows)]
     window_theme::apply(ui.window(), ui.get_dark());
     #[cfg(unix)]
@@ -197,6 +202,8 @@ fn wire_notices(ui: &Desktop) {
 fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
     i18n::set_lang(lang);
     i18n::apply_ui_lang(ui);
+    compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
+    compose_pane::refresh_language();
     ui.set_color_presets(workspace::color_presets());
     set_shortcut_help(ui);
     update::refresh_status(ui);
@@ -629,13 +636,72 @@ fn dispatch_held_invite_rsvp(
     }
 }
 
+fn finish_exit_after_save(ui: &Desktop, failures: usize, started: std::time::Instant) {
+    if SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
+        || started.elapsed() > Duration::from_secs(30)
+    {
+        compose_pane::surface_dirty_draft(None);
+        ui.set_status(i18n::tr("Save failed").into());
+        return;
+    }
+    match compose_pane::check_close_safety(None) {
+        compose_pane::CloseSafety::ActiveWork => {
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(60), move || {
+                if let Some(ui) = weak.upgrade() {
+                    finish_exit_after_save(&ui, failures, started);
+                }
+            });
+        }
+        compose_pane::CloseSafety::Safe => {
+            EXIT_CONFIRMED.with(|c| c.set(true));
+            viewer_pane::close_all();
+            compose_pane::close_all();
+            let _ = ui.hide();
+            let _ = slint::quit_event_loop();
+        }
+        compose_pane::CloseSafety::UnsavedDrafts => {
+            compose_pane::surface_dirty_draft(None);
+            ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
+        }
+    }
+}
+
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
     match req {
+        Ok(Some(request)) if request["op"] == "exit-save-drafts" => {
+            w.close_form(ui);
+            let failures = SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
+            compose_pane::save_all_dirty_for_close(true);
+            finish_exit_after_save(ui, failures, std::time::Instant::now());
+        }
         Ok(Some(request)) if request["op"] == "exit-app" => {
+            // N12: recheck compose sessions right before final exit.
+            let safety = compose_pane::check_close_safety(None);
+            if safety == compose_pane::CloseSafety::ActiveWork {
+                w.close_form(ui);
+                compose_pane::surface_dirty_draft(None);
+                ui.set_status(
+                    i18n::tr(
+                        "Wait for open drafts to finish saving or sending before closing Bareed.",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if safety == compose_pane::CloseSafety::UnsavedDrafts
+                && request["allowUnsavedDrafts"] != true
+            {
+                w.close_form(ui);
+                compose_pane::surface_dirty_draft(None);
+                w.confirm_exit_with_unsaved_drafts(ui);
+                return;
+            }
             EXIT_CONFIRMED.with(|c| c.set(true));
             w.close_form(ui);
             viewer_pane::close_all();
+            compose_pane::close_all();
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
         }
@@ -701,7 +767,12 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .find(|a| a.id == account)
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
+            let is_remove_account = work.request["op"] == "remove-account";
             if !sender.submit(work, &target_provider) {
+                if is_remove_account {
+                    // Q1: unfreeze sessions if account-removal job failed to enqueue.
+                    compose_pane::finish_account_removal(&account, false);
+                }
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
@@ -1143,9 +1214,16 @@ fn workers(
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
+                            compose_pane::finish_account_removal(&account, true);
+                        } else if op == "remove-account" {
+                            // Q1: unfreeze compose sessions when removal failed or outbox changed.
+                            compose_pane::finish_account_removal(&account, false);
                         }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
+                    } else if op == "remove-account" {
+                        // Q1: unfreeze compose sessions when remove-account returned Err.
+                        compose_pane::finish_account_removal(&account, false);
                     }
                     // A background check that fails (offline, or a mailbox signed
                     // in before Bareed asked to manage automatic replies) stays quiet.
@@ -1362,11 +1440,13 @@ fn workers(
                                 w.selected["revision"] = v["revision"].clone();
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
-                                        ui.set_status(if op == "outbox-edit" {
+                                        let msg = if op == "outbox-edit" {
                                             i18n::tr("Moved out of the Outbox. Bareed won't send it until you choose Send.")
                                         } else {
                                             i18n::tr("Schedule cancelled. Choose Send later to reschedule.")
-                                        }.into())
+                                        };
+                                        compose_pane::set_active_status(msg);
+                                        ui.set_status(msg.into());
                                     }
                                     Err(e) => ui.set_status(e.to_string().into()),
                                 }
@@ -1475,27 +1555,13 @@ fn workers(
                             ui.set_show_undo(v["undoable"] == true);
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
-                            let status = if op == "send" && note.is_some() {
-                                submission_status(&v)
+                            let status = if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
+                                format_submit_status(&op, &w.current().provider, &v)
                             } else if let Some(note) = note {
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
-                                    "send" if v["queued"] == true => i18n::tr(
-                                        "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
-                                    )
-                                    .to_owned(),
                                     "sender-identity" => i18n::tr("Sender name saved.").to_owned(),
-                                    "send" | "schedule-change" if v["scheduled"] == true => {
-                                        if w.current().provider == "outlook" {
-                                            i18n::tr("Scheduled with Microsoft.").to_owned()
-                                        } else {
-                                            i18n::tr("Scheduled. If Bareed is closed, it will send on next start.").to_owned()
-                                        }
-                                    }
-                                    "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
-                                    "send" | "schedule-change" | "outbox-edit" | "outbox-retry" => submission_status(&v),
-                                    "draft" => i18n::tr("Draft saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
                                     "account" => i18n::tr("Account connected.").to_owned(),
@@ -1684,6 +1750,7 @@ pub(crate) fn handle_shortcut(
     let reading = ui.get_mail_active()
         || ui.get_mail_chosen()
         || ui.get_mail_ring_doc() != 0
+        || ui.get_compose_view().open
         || ui.get_cat_menu_open()
         || ui.get_mail_menu().row_count() > 0
         || ui.get_flyout().row_count() > 0
@@ -2612,6 +2679,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 return;
                             }
                             with_state(|w| {
+                                if compose_pane::is_installed() {
+                                    compose_pane::on_autocomplete_results(
+                                        gen,
+                                        &acct,
+                                        field,
+                                        &query,
+                                        items.clone(),
+                                        Some(w),
+                                    );
+                                }
                                 if w.current().id != acct
                                     || ui.get_form() != "New message"
                                     || !ui.get_recipient_focused()
@@ -3141,6 +3218,160 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     viewer_pane::install(&ui, send.clone());
+    compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
+        run_job: {
+            let weak = ui.as_weak();
+            Rc::new(move |session_id, account, mut req, files, autosave| {
+                let Some(store) = DB.with(|db| db.borrow().clone()) else {
+                    compose_pane::on_job_done(
+                        session_id,
+                        req["op"].as_str().unwrap_or("draft"),
+                        autosave,
+                        Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
+                    );
+                    return;
+                };
+                let op = req["op"].as_str().unwrap_or("draft").to_owned();
+                if op == "send" && req["body"]["afterReply"].is_object() {
+                    req["replyOrder"] = json!(store::undo_order());
+                }
+                // Include compose writes in main's pending-write accounting (Pending + writes_pending).
+                let pending_guard = Pending::new();
+                with_state(|w| w.writes_pending += 1);
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    let _held = files;
+                    let _hold = store.holders.hold(holders::Holder::BackgroundTask);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        jobs::execute(&store, &account, req)
+                    }))
+                    .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
+                    .map_err(|e| e.to_string());
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+                            SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                        drop(pending_guard);
+                        with_state(|w| {
+                            w.writes_pending = w.writes_pending.saturating_sub(1);
+                            if let Ok(v) = &result {
+                                if let (Some(id), Some(rev)) = (
+                                    v["id"].as_str().or_else(|| v["draftId"].as_str()),
+                                    v["revision"].as_u64(),
+                                ) {
+                                    w.draft_written(id, rev);
+                                }
+                            }
+                            if op == "send" || !autosave {
+                                let _ = w.refresh(&ui);
+                            }
+                        });
+                        compose_pane::on_job_done(session_id, &op, autosave, result);
+                    });
+                });
+            })
+        },
+        submit_autocomplete: Rc::new(move |session_id, acct, field, query| {
+            LAST_COMPOSE_AC_SESSION.with(|c| c.set(Some(session_id)));
+            AUTOCOMPLETE.with(|c| c.borrow().as_ref().map(|worker| worker.submit(acct, field, query)))
+        }),
+        cancel_autocomplete: Rc::new(move |session_id| {
+            let should_clear = LAST_COMPOSE_AC_SESSION.with(|c| {
+                if c.get() == Some(session_id) {
+                    c.set(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_clear {
+                AUTOCOMPLETE.with(|c| {
+                    if let Some(worker) = c.borrow().as_ref() {
+                        worker.clear();
+                    }
+                });
+            }
+        }),
+        resolve_avatar: Rc::new(move |account, name, addr, policy| {
+            STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|w| w.resolve_ui_avatar(account, name, addr, policy)))
+                    .unwrap_or_else(|| avatar::ResolvedAvatar::initials_only(name, addr))
+            })
+        }),
+        resolve_policy: Rc::new(move |account, recipients, field_opt, addr, eligible| {
+            STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref().map(|w| match field_opt {
+                            Some(fi) => recipients.recipient_chip_avatar_policy(account, fi, addr, w),
+                            None => recipients.autocomplete_avatar_policy(account, addr, eligible, w),
+                        })
+                    })
+                    .unwrap_or_else(avatar::AvatarPolicy::trusted_surface)
+            })
+        }),
+        request_visible_avatars: Rc::new(move || {
+            STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(w) = b.as_ref() {
+                        w.request_visible_avatars();
+                    }
+                }
+            });
+        }),
+        load_saved_pictures: Rc::new(move |session_id, account, draft_id, pic_ids| {
+            let Some(store) = DB.with(|db| db.borrow().clone()) else {
+                return;
+            };
+            std::thread::spawn(move || {
+                use base64::Engine;
+                let Ok(rec) = store.record(&account, "drafts", &draft_id) else {
+                    return;
+                };
+                let mut decoded = Vec::new();
+                for att in rec["attachments"].as_array().into_iter().flatten() {
+                    let fid = store::val(att, "/fileId");
+                    if !pic_ids.iter().any(|p| p == &fid) {
+                        continue;
+                    }
+                    let Some(b64) = att["contentBytes"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                        continue;
+                    };
+                    let Ok(img) = image::load_from_memory(&raw) else {
+                        continue;
+                    };
+                    let rgba = img.into_rgba8();
+                    let (w, h) = (rgba.width(), rgba.height());
+                    decoded.push((fid, rgba.into_raw(), w, h, raw));
+                }
+                if !decoded.is_empty() {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        compose_pane::apply_saved_picture_previews(session_id, decoded);
+                    });
+                }
+            });
+        }),
+        notify_status: {
+            let weak = ui.as_weak();
+            Rc::new(move |msg, undoable| {
+                if let Some(ui) = weak.upgrade() {
+                    if undoable {
+                        ui.set_show_undo(true);
+                    }
+                    if !msg.is_empty() {
+                        ui.set_status(msg.into());
+                    }
+                }
+            })
+        },
+    });
+    ui.on_compose_show_inline(|| compose_pane::show_inline_drafts());
     ui.on_attachment({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -4104,6 +4335,27 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
+                if !confirmed {
+                    match compose_pane::check_close_safety(None) {
+                        compose_pane::CloseSafety::ActiveWork => {
+                            compose_pane::surface_dirty_draft(None);
+                            ui.set_status(
+                                i18n::tr("Wait for open drafts to finish saving or sending before closing Bareed.").into(),
+                            );
+                            ui.window().set_minimized(false);
+                            return slint::CloseRequestResponse::KeepWindowShown;
+                        }
+                        compose_pane::CloseSafety::UnsavedDrafts => {
+                            compose_pane::surface_dirty_draft(None);
+                            with_state(|w| {
+                                w.confirm_exit_with_unsaved_drafts(&ui);
+                            });
+                            ui.window().set_minimized(false);
+                            return slint::CloseRequestResponse::KeepWindowShown;
+                        }
+                        compose_pane::CloseSafety::Safe => {}
+                    }
+                }
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
                 if !confirmed {
                     let waiting = across(store::Store::unsent_count);
@@ -4119,8 +4371,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 }
             }
-            // File windows belong to this one: they do not outlive it.
+            // File and compose windows belong to this one: they do not outlive it.
             viewer_pane::close_all();
+            compose_pane::close_all();
             slint::CloseRequestResponse::HideWindow
         }
     });
@@ -4160,6 +4413,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     let ran = slint::run_event_loop();
     viewer_pane::close_all();
+    compose_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.
@@ -4186,8 +4440,13 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
             told = true;
             let request = request.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                // Wait for saves and sends already started to finish.
-                let idle = workspace_available(&ui) && !ui.get_busy() && !pending_writes();
+                // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
+                let idle = app_idle_for_setup(
+                    workspace_available(&ui),
+                    ui.get_busy(),
+                    pending_writes(),
+                    compose_pane::check_close_safety(None),
+                );
                 if can_close_for_setup(idle, updating()) && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
                 } else if !updating() && !idle && tell && setup_waiting(&request) {
@@ -4216,6 +4475,44 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
         })
     })
 }
+pub(crate) fn app_idle_for_setup(
+    workspace_avail: bool,
+    busy: bool,
+    pending: bool,
+    compose_safety: compose_pane::CloseSafety,
+) -> bool {
+    workspace_avail && !busy && !pending && compose_safety == compose_pane::CloseSafety::Safe
+}
+
+pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> String {
+    let note = v["note"].as_str().filter(|s| !s.is_empty());
+    if op == "send" && note.is_some() {
+        return submission_status(v);
+    }
+    if let Some(note) = note {
+        return note.to_owned();
+    }
+    match op {
+        "send" if v["queued"] == true => i18n::tr(
+            "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
+        )
+        .to_owned(),
+        "send" | "schedule-change" if v["scheduled"] == true => {
+            if provider == "outlook" {
+                i18n::tr("Scheduled with Microsoft.").to_owned()
+            } else {
+                i18n::tr("Scheduled. If Bareed is closed, it will send on next start.").to_owned()
+            }
+        }
+        "schedule-change" if v["sent"] == true => {
+            i18n::tr("Message already sent. Check Sent.").to_owned()
+        }
+        "send" | "schedule-change" | "outbox-edit" | "outbox-retry" => submission_status(v),
+        "draft" => i18n::tr("Draft saved.").to_owned(),
+        _ => i18n::tr("Saved.").to_owned(),
+    }
+}
+
 fn submission_status(v: &Value) -> String {
     let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
         if v["cancelled"] == true {
@@ -4244,6 +4541,7 @@ thread_local! {
     static EXIT_CONFIRMED: Cell<bool> = const { Cell::new(false) };
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
+    static LAST_COMPOSE_AC_SESSION: Cell<Option<u64>> = const { Cell::new(None) };
 }
 /// Stops every background part that keeps the mailbox open, and lets go of
 /// the window's own handles on it. An update calls this before it waits for

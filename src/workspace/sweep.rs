@@ -77,6 +77,21 @@ pub(crate) fn server_tab_label(account: &Account, cache: Option<&Value>) -> Opti
     }
 }
 
+/// The address a server rule matches. Servers compare it ignoring case, and
+/// folding a look-alike (a Kelvin sign for `k`) would name the genuine sender,
+/// so the rule would move or delete that person's mail: refused instead.
+fn server_rule_sender(sender: &str) -> Result<String> {
+    use crate::junk::{RawSender, SenderCheck};
+    match RawSender::new(sender).check_trust() {
+        SenderCheck::Empty => Ok(String::new()),
+        SenderCheck::Trusted(key) => Ok(key.as_str().to_owned()),
+        SenderCheck::Forbidden => Err(crate::i18n::tr(
+            "This sender's address uses look-alike characters, so a server rule could catch someone else's mail. Use the Local tab.",
+        )
+        .into()),
+    }
+}
+
 /// Builds the server-rules `change` payload (and whether a newly created
 /// ManageSieve script must be activated afterwards) for Outlook's
 /// `"Move all messages from the <folder> folder and any future messages"`
@@ -89,7 +104,7 @@ pub(crate) fn build_server_sweep_change(
     dest_role: &str,
     cache: Option<&Value>,
 ) -> Result<(Value, bool)> {
-    let sender = sender.trim().to_lowercase();
+    let sender = server_rule_sender(sender)?;
     if sender.is_empty() {
         return Err(crate::i18n::tr("Choose a sender in this folder.").into());
     }
@@ -185,7 +200,7 @@ pub(crate) fn build_server_sweep_change(
 /// script it runs, or a new script, to be turned on once made (`true`).
 /// `cache` is the server's rules list.
 pub(crate) fn sieve_sweep_change(sender: &str, dest_id: &str, cache: Option<&Value>) -> Result<(Value, bool)> {
-    let sender = sender.trim().to_lowercase();
+    let sender = server_rule_sender(sender)?;
     let dest_id = dest_id.trim();
     if sender.is_empty() || dest_id.is_empty() {
         return Err(crate::i18n::tr("Choose a sender in this folder.").into());
@@ -318,8 +333,8 @@ impl Workspace {
         else {
             return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
         };
-        let sender = val(v, "/from/emailAddress/address").trim().to_owned();
-        if sender.is_empty() {
+        let sender = crate::junk::RawSender::from_message(v).as_raw().trim_matches(' ').to_owned();
+        if sender.trim().is_empty() {
             return Err(crate::i18n::tr("Choose a sender in this folder.").into());
         }
         let mut folders: Vec<(String, String, String)> = self

@@ -41,6 +41,71 @@ fn has_list(mode: &str) -> bool {
     !matches!(mode, "Calendar" | "Settings")
 }
 
+/// Formatting and editing shortcuts active inside the compose body editor.
+/// Maps both Latin letters and Windows Arabic 101 physical-key equivalents so
+/// Ctrl+B/I/U/K/L/E/R/Z/Y/S work regardless of active keyboard layout.
+pub fn compose_command(p: Press, _mac: bool) -> Option<&'static str> {
+    if p.alt && !p.ctrl && !p.shift {
+        let k = arabic_key_to_latin(p.text);
+        if k == "s" {
+            return Some("Send");
+        }
+        return None;
+    }
+    if !p.ctrl || p.alt {
+        return None;
+    }
+    if is(p.text, Key::Return) && !p.shift {
+        return Some("Send");
+    }
+    if p.text == " " && !p.shift {
+        return Some("Clear");
+    }
+    let k = arabic_key_to_latin(p.text);
+    match (k.as_str(), p.shift) {
+        ("b", false) => Some("Bold"),
+        ("i", false) => Some("Italic"),
+        ("u", false) => Some("Underline"),
+        ("k", false) => Some("Link"),
+        ("l", true) => Some("Bullets"),
+        ("o", true) => Some("Numbers"),
+        ("]", false) | (">", true) | (".", true) => Some("Grow font"),
+        ("[", false) | ("<", true) | (",", true) => Some("Shrink font"),
+        ("l", false) => Some("Align left"),
+        ("e", false) => Some("Align center"),
+        ("r", false) => Some("Align right"),
+        ("j", false) => Some("Justify"),
+        ("z", false) => Some("Editor undo"),
+        ("y", false) | ("z", true) => Some("Editor redo"),
+        ("s", false) => Some("Save draft"),
+        ("v", true) => Some("Paste plain"),
+        _ => None,
+    }
+}
+
+/// Maps Windows Arabic 101 key glyphs to their Latin physical key equivalent
+/// for Ctrl/Alt compose shortcuts.
+fn arabic_key_to_latin(text: &str) -> String {
+    match text {
+        "لا" | "لآ" => "b".into(),
+        "ه" | "÷" => "i".into(),
+        "ع" | "‘" => "u".into(),
+        "ن" | "،" => "k".into(),
+        "م" | "/" => "l".into(),
+        "ث" | "ُ" => "e".into(),
+        "ق" | "ٌ" => "r".into(),
+        "ت" | "ـ" => "j".into(),
+        "خ" | "×" => "o".into(),
+        "ئ" | "~" => "z".into(),
+        "غ" | "إ" => "y".into(),
+        "س" | "ٍ" => "s".into(),
+        "ر" | "{" => "v".into(),
+        "ج" => "[".into(),
+        "د" => "]".into(),
+        other => other.to_lowercase(),
+    }
+}
+
 pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     let plain = !p.ctrl && !p.alt;
     let escape = is(p.text, Key::Escape) && plain && !p.shift;
@@ -242,6 +307,13 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k("Ctrl+A"), tr("Select all messages in the list")),
         (k("Ctrl++ / Ctrl+- / Ctrl+0"), tr("Zoom reading pane in, out, or reset")),
         (k("Ctrl+Enter"), tr("Send (in a new message)")),
+        (k("Ctrl+S"), tr("Save draft (in compose)")),
+        (k("Ctrl+B / I / U"), tr("Bold, italic, underline (in compose)")),
+        (k("Ctrl+K"), tr("Insert link (in compose)")),
+        (k("Ctrl+Shift+L"), tr("Bulleted list (in compose)")),
+        (k("Ctrl+[ / ]"), tr("Decrease or increase font size (in compose)")),
+        (k("Ctrl+L / E / R"), tr("Align left, center, right (in compose)")),
+        (k("Ctrl+Space"), tr("Clear formatting (in compose)")),
         ("Esc".into(), tr("Close the dialog, or leave search")),
         ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
         ("Enter".into(), tr("Open the row; expands a conversation")),
@@ -518,5 +590,48 @@ mod tests {
         let mac = Context { mac: true, ..mail() };
         assert_eq!(command(press("E", true, true), &mac), Some("Archive"));
         assert_eq!(command(press("ث", true, true), &mac), Some("Archive"));
+    }
+
+    #[test]
+    fn compose_formatting_keys_cover_outlook_and_arabic_keyboard() {
+        let cases: &[(&str, bool, bool, bool, Option<&str>)] = &[
+            ("b", true, false, false, Some("Bold")),
+            ("B", true, false, false, Some("Bold")),
+            ("لا", true, false, false, Some("Bold")),
+            ("i", true, false, false, Some("Italic")),
+            ("ه", true, false, false, Some("Italic")),
+            ("u", true, false, false, Some("Underline")),
+            ("ع", true, false, false, Some("Underline")),
+            ("k", true, false, false, Some("Link")),
+            ("L", true, true, false, Some("Bullets")),
+            ("O", true, true, false, Some("Numbers")),
+            ("]", true, false, false, Some("Grow font")),
+            ("[", true, false, false, Some("Shrink font")),
+            (">", true, true, false, Some("Grow font")),
+            ("<", true, true, false, Some("Shrink font")),
+            (" ", true, false, false, Some("Clear")),
+            ("l", true, false, false, Some("Align left")),
+            ("e", true, false, false, Some("Align center")),
+            ("r", true, false, false, Some("Align right")),
+            ("j", true, false, false, Some("Justify")),
+            ("z", true, false, false, Some("Editor undo")),
+            ("y", true, false, false, Some("Editor redo")),
+            ("Z", true, true, false, Some("Editor redo")),
+            ("s", true, false, false, Some("Save draft")),
+            ("s", false, false, true, Some("Send")),
+            ("V", true, true, false, Some("Paste plain")),
+            ("b", false, false, false, None),
+        ];
+        for &(text, ctrl, shift, alt, want) in cases {
+            assert_eq!(
+                compose_command(Press { text, ctrl, shift, alt }, false),
+                want,
+                "{text} ctrl={ctrl} shift={shift} alt={alt}"
+            );
+        }
+        assert_eq!(
+            compose_command(Press { text: &key(Key::Return), ctrl: true, shift: false, alt: false }, false),
+            Some("Send")
+        );
     }
 }

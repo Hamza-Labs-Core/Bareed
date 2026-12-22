@@ -6605,6 +6605,9 @@ msgstr "تعذّرت مطابقة هذا المجلد مع تصنيف Gmail. ح�
 msgid "Couldn't save the server rule."
 msgstr "تعذّر حفظ قاعدة الخادم."
 
+msgid "This sender's address uses look-alike characters, so a server rule could catch someone else's mail. Use the Local tab."
+msgstr "يستخدم عنوان هذا المرسل أحرفًا شبيهة، لذا قد تشمل قاعدة الخادم بريد شخص آخر. استخدم تبويب «محلي»."
+
 msgid "Your active Sieve script couldn't be updated automatically. Use the Local tab or edit it in Rules."
 msgstr "تعذّر تحديث نص Sieve النشط تلقائيًا. استخدم تبويب «محلي» أو عدّله من القواعد."
 
@@ -7507,6 +7510,281 @@ msgstr "مستوى تكبير غير مدعوم"
 msgid "Delete permanently"
 msgstr "حذف نهائياً"
 
+# --- Rich Compose, Formatting Toolbar, Multi-Draft, Autosave, Drop & Spellcheck ---
+
+msgid "{} words"
+msgstr "{} كلمة"
+
+msgid "Add a subject"
+msgstr "إضافة موضوع"
+
+msgid "Align center"
+msgstr "توسيط"
+
+msgid "Align left"
+msgstr "محاذاة إلى اليسار"
+
+msgid "Align left, center, right (in compose)"
+msgstr "محاذاة إلى اليسار أو الوسط أو اليمين (في الإنشاء)"
+
+msgid "Align right"
+msgstr "محاذاة إلى اليمين"
+
+msgid "Amber"
+msgstr "كهرماني"
+
+msgid "Arabic"
+msgstr "العربية"
+
+msgid "Auto"
+msgstr "تلقائي"
+
+msgid "Automatic"
+msgstr "تلقائي"
+
+msgid "Autosave paused"
+msgstr "تم إيقاف الحفظ التلقائي مؤقتاً"
+
+msgid "Back to mail"
+msgstr "العودة إلى البريد"
+
+msgid "Bold, italic, underline (in compose)"
+msgstr "غامق، مائل، مسطّر (في الإنشاء)"
+
+msgid "Bulleted list"
+msgstr "قائمة نقطية"
+
+msgid "Bulleted list (in compose)"
+msgstr "قائمة نقطية (في الإنشاء)"
+
+msgid "Cancel scheduling"
+msgstr "إلغاء الجدولة"
+
+msgid "Cc/Bcc"
+msgstr "نسخة/نسخة مخفية"
+
+msgid "Clear formatting"
+msgstr "مسح التنسيق"
+
+msgid "Clear formatting (in compose)"
+msgstr "مسح التنسيق (في الإنشاء)"
+
+msgid "Code"
+msgstr "برمجة"
+
+msgid "Cyan"
+msgstr "سماوي"
+
+msgid "Decrease font size"
+msgstr "تصغير حجم الخط"
+
+msgid "Decrease indent"
+msgstr "إنقاص المسافة البادئة"
+
+msgid "Decrease or increase font size (in compose)"
+msgstr "تصغير أو تكبير حجم الخط (في الإنشاء)"
+
+msgid "Discard draft"
+msgstr "تجاهل المسودة"
+
+msgid "Dock in reading pane"
+msgstr "تثبيت في جزء القراءة"
+
+msgid "Drop files to attach, or drop pictures into the message body"
+msgstr "أفلت الملفات لإرفاقها، أو أفلت الصور في نص الرسالة"
+
+msgid "Finishing draft save before sending…"
+msgstr "جارٍ إنهاء حفظ المسودة قبل الإرسال…"
+
+msgid "Font"
+msgstr "الخط"
+
+msgid "Font colour"
+msgstr "لون الخط"
+
+msgid "Font colour:"
+msgstr "لون الخط:"
+
+msgid "Font size"
+msgstr "حجم الخط"
+
+msgid "From: {}"
+msgstr "من: {}"
+
+msgid "Grey"
+msgstr "رمادي"
+
+msgid "Hide Cc/Bcc"
+msgstr "إخفاء نسخة/نسخة مخفية"
+
+msgid "Highlight colour"
+msgstr "لون التمييز"
+
+msgid "Highlight:"
+msgstr "التمييز:"
+
+msgid "Increase font size"
+msgstr "تكبير حجم الخط"
+
+msgid "Increase indent"
+msgstr "زيادة المسافة البادئة"
+
+msgid "Inline picture"
+msgstr "صورة مضمّنة"
+
+msgid "Insert horizontal line"
+msgstr "إدراج خط أفقي"
+
+msgid "Insert link"
+msgstr "إدراج رابط"
+
+msgid "Insert link (in compose)"
+msgstr "إدراج رابط (في الإنشاء)"
+
+msgid "Justify"
+msgstr "ضبط"
+
+msgid "Keep editing"
+msgstr "متابعة التحرير"
+
+msgid "Left-to-right text direction"
+msgstr "اتجاه النص من اليسار إلى اليمين"
+
+msgid "Light grey"
+msgstr "رمادي فاتح"
+
+msgid "Lime"
+msgstr "ليموني"
+
+msgid "Link:"
+msgstr "الرابط:"
+
+msgid "Magenta"
+msgstr "أرجواني"
+
+msgid "Mailbox store is not open yet."
+msgstr "مخزن صندوق البريد غير مفتوح بعد."
+
+msgid "New draft"
+msgstr "مسودة جديدة"
+
+msgid "No suggestions"
+msgstr "لا توجد اقتراحات"
+
+msgid "Numbered list"
+msgstr "قائمة مرقّمة"
+
+msgid "Open drafts ({})"
+msgstr "المسودات المفتوحة ({})"
+
+msgid "Peach"
+msgstr "خوخي"
+
+msgid "Pink"
+msgstr "وردي"
+
+msgid "Plain"
+msgstr "نص عادي"
+
+msgid "Pop out to window"
+msgstr "فتح في نافذة منفصلة"
+
+msgid "Proofing language"
+msgstr "لغة التدقيق"
+
+msgid "Quote"
+msgstr "اقتباس"
+
+msgid "Quoted original message included"
+msgstr "الرسالة الأصلية المقتبسة مضمّنة"
+
+msgid "Quoted: {}"
+msgstr "مقتبس: {}"
+
+msgid "Read other mail without closing your drafts"
+msgstr "قراءة رسائل أخرى دون إغلاق مسوداتك"
+
+msgid "Recipients"
+msgstr "المستلمون"
+
+msgid "Redo"
+msgstr "إعادة"
+
+msgid "Return to your open draft"
+msgstr "العودة إلى مسودتك المفتوحة"
+
+msgid "Rich"
+msgstr "منسّق"
+
+msgid "Right-to-left text direction"
+msgstr "اتجاه النص من اليمين إلى اليسار"
+
+msgid "Save draft (in compose)"
+msgstr "حفظ المسودة (في الإنشاء)"
+
+msgid "Save or discard open drafts before closing Bareed."
+msgstr "احفظ المسودات المفتوحة أو تجاهلها قبل إغلاق بريد."
+
+msgid "Save or discard this draft? Unsaved changes will be lost."
+msgstr "هل تريد حفظ هذه المسودة أم تجاهلها؟ ستُفقد التغييرات غير المحفوظة."
+
+msgid "Saved"
+msgstr "تم الحفظ"
+
+msgid "Send at:"
+msgstr "الإرسال في:"
+
+msgid "Sending…"
+msgstr "جارٍ الإرسال…"
+
+msgid "Spelling off"
+msgstr "إيقاف التدقيق"
+
+msgid "Spelling: {}"
+msgstr "التدقيق الإملائي: {}"
+
+msgid "Strikethrough"
+msgstr "يتوسطه خط"
+
+msgid "Switch to formatted HTML"
+msgstr "التبديل إلى تنسيق HTML"
+
+msgid "Switch to plain text"
+msgstr "التبديل إلى نص عادي"
+
+msgid "This draft is already being sent or scheduled."
+msgstr "هذه المسودة قيد الإرسال أو مجدولة بالفعل."
+
+msgid "This picture would take the message past the attachment size limit."
+msgstr "ستتجاوز هذه الصورة حد حجم المرفقات للرسالة."
+
+msgid "Too many attachments."
+msgstr "عدد المرفقات كبير جداً."
+
+msgid "Unsaved changes"
+msgstr "تغييرات غير محفوظة"
+
+msgid "YYYY-MM-DD HH:MM"
+msgstr "YYYY-MM-DD HH:MM"
+
+msgid "From account"
+msgstr "من الحساب"
+
+msgid "Save failed"
+msgstr "فشل الحفظ"
+
+msgid "Wait for this message to finish sending."
+msgstr "انتظر حتى ينتهي إرسال هذه الرسالة."
+
+msgid "Wait for open drafts to finish saving or sending before closing Bareed."
+msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إغلاق بريد."
+
+msgid "Wait for open drafts to finish saving or sending before removing this account."
+msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إزالة هذا الحساب."
+
+msgid "Save or discard open drafts for this account before removing it."
+msgstr "احفظ المسودات المفتوحة لهذا الحساب أو تجاهلها قبل إزالته."
+
 msgid "Found settings published by {}. Your password will be sent to {}."
 msgstr "تم العثور على الإعدادات المنشورة من {}. ستُرسل كلمة المرور إلى {}."
 
@@ -7596,3 +7874,27 @@ msgstr "تم رفض هذه الرسالة لتعذّر التحقق من تشف�
 
 msgid "{} selected, {} not on this page"
 msgstr "تم تحديد {}، منها {} ليست في هذه الصفحة"
+
+msgid "Invalid recipient: {}"
+msgstr "مستلم غير صالح: {}"
+
+msgid "Paste is too large for this message."
+msgstr "المحتوى الملصق كبير جداً لهذه الرسالة."
+
+msgid "Plain text mode: formatting and inline pictures will be left out when sending."
+msgstr "وضع النص العادي: سيُستبعد التنسيق والصور المضمّنة عند الإرسال."
+
+msgid "Plain text mode: formatting will be left out when sending."
+msgstr "وضع النص العادي: سيُستبعد التنسيق عند الإرسال."
+
+msgid "You have unsaved drafts. Save them before closing Bareed?"
+msgstr "لديك مسودات غير محفوظة. هل تريد حفظها قبل إغلاق بريد؟"
+
+msgid "This draft is too large to open in the editor."
+msgstr "هذه المسودة أكبر من أن تُفتح في المحرّر."
+
+msgid "This message has reached the maximum paragraph limit."
+msgstr "بلغت هذه الرسالة الحدّ الأقصى لعدد الفقرات."
+
+msgid "Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters."
+msgstr "عُرضت الصور مرة واحدة. لم يُحفظ الإذن لأن عنوان هذا المرسِل يحتوي على أحرف مخفية أو متشابهة."

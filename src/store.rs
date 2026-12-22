@@ -2589,7 +2589,10 @@ impl Store {
             }
             let account = String::from_utf8_lossy(parts[1]).into_owned();
             if let Ok(rec) = self.unpack(&raw) {
-                let addr = val(&rec, "/address").trim().to_lowercase();
+                // Same key as set_focused_override uses, so a look-alike never
+                // moves onto the genuine sender's choice.
+                let address = val(&rec, "/address");
+                let addr = crate::rules::fold_address_raw(address.trim_matches(' '));
                 if !addr.is_empty() {
                     let new_k = key(&["override", &account, &self.override_tag(&addr)]);
                     if old_k.as_ref() != new_k.as_slice() {
@@ -6127,15 +6130,19 @@ impl Store {
                         }
                         for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                             for r in msg[field].as_array().into_iter().flatten() {
-                                let addr = val(r, "/emailAddress/address").trim().to_lowercase();
-                                if !addr.is_empty() {
+                                // Kept as written: folding case first would turn a
+                                // look-alike letter into the ASCII one it imitates.
+                                let addr = val(r, "/emailAddress/address");
+                                if !addr.trim().is_empty() {
                                     addrs.push(addr);
                                 }
                             }
                         }
                     }
                     if !addrs.is_empty() {
-                        self.note_correspondents(&account, &addrs)?;
+                        let raw: Vec<crate::junk::RawSender<'_>> =
+                            addrs.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+                        self.note_correspondents_raw(&account, &raw)?;
                     }
                     chunks_done += 1;
                 }
@@ -7424,10 +7431,11 @@ impl Store {
         if self.account_meta(ctx, account).is_sent(&val(msg, "/folder")) {
             for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                 for r in msg[field].as_array().into_iter().flatten() {
-                    let addr = val(r, "/emailAddress/address").trim().to_lowercase();
-                    if !addr.is_empty() {
+                    let raw = val(r, "/emailAddress/address");
+                    if let Some(trusted) = crate::junk::RawSender::new(&raw).trust_key() {
+                        let addr = trusted.as_str();
                         ctx.correspondents
-                            .insert(key(&["correspondent", account, &self.correspondent_tag(&addr)]));
+                            .insert(key(&["correspondent", account, &self.correspondent_tag(addr)]));
                         if let Some((_, dom)) = addr.rsplit_once('@') {
                             if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
                                 ctx.correspondent_domains.insert(
@@ -9118,22 +9126,25 @@ impl Store {
     /// True when `organizer_address` belongs to someone the user knows:
     /// own address, contact, correspondent, allowed/safe sender, or same
     /// non-consumer organisation (SEC-21).
+    /// T2: evaluates raw sender eligibility via `RawSender::trust_key` BEFORE any
+    /// lowercasing so spoofing characters (e.g. Kelvin U+212A) never gain trust.
     pub fn is_known_organizer(&self, account: &str, organizer_address: &str) -> bool {
-        let norm = organizer_address.trim().to_lowercase();
-        if norm.is_empty() {
+        let raw = crate::junk::RawSender::new(organizer_address);
+        let Some(tk) = raw.trust_key() else {
             return false;
-        }
-        if self.is_own_address(account, &norm).unwrap_or(false)
-            || self.is_contact(account, &norm).unwrap_or(false)
-            || self.is_correspondent(account, &norm).unwrap_or(false)
-            || self.pictures_allowed(account, &norm, false).unwrap_or(false)
+        };
+        let norm = tk.as_str();
+        if self.is_own_address(account, norm).unwrap_or(false)
+            || self.is_contact(account, organizer_address).unwrap_or(false)
+            || self.is_correspondent(account, organizer_address).unwrap_or(false)
+            || self.pictures_allowed(account, organizer_address, false).unwrap_or(false)
             || self
                 .junk_senders(account)
-                .is_ok_and(|senders| senders.is_safe(&norm))
+                .is_ok_and(|senders| senders.sender_may_be_trusted(raw))
         {
             return true;
         }
-        if let Some(org_dom) = crate::pictures::address_domain(&norm) {
+        if let Some(org_dom) = crate::pictures::address_domain(norm) {
             if let Ok(Some(tenant)) = self.account_tenant(account) {
                 if !tenant.consumer && tenant.owns(&org_dom) {
                     return true;
@@ -10504,7 +10515,7 @@ impl Store {
     /// Stored Focused/Other sender override ("focused" or "other") for `address`.
     #[cfg(test)]
     pub fn sender_override(&self, account: &str, address: &str) -> Result<Option<String>> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::rules::fold_address_raw(crate::junk::RawSender::new(address).as_raw());
         if addr.is_empty() {
             return Ok(None);
         }
@@ -10517,7 +10528,7 @@ impl Store {
         }
     }
     fn sender_override_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<Option<String>> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::rules::fold_address_raw(crate::junk::RawSender::new(address).as_raw());
         if addr.is_empty() {
             return Ok(None);
         }
@@ -10547,16 +10558,17 @@ impl Store {
         *v += 1;
         *v
     }
-    /// Persists a per-sender Focused/Other override ("Always move to Focused/Other").
-    pub fn set_sender_override(
+    /// Persists a per-sender Focused/Other override ("Always move to Focused/Other"),
+    /// taking a [`RawSender`] so Kelvin/confusable characters never fold into a different user (X2).
+    pub fn set_sender_override_raw(
         &self,
         account: &str,
-        address: &str,
+        sender: crate::junk::RawSender<'_>,
         name: &str,
         classify_as: &str,
         remote_id: Option<&str>,
     ) -> Result<()> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::rules::fold_address_raw(sender.as_raw());
         if addr.is_empty() {
             return Err(crate::i18n::tr("Missing sender address.").into());
         }
@@ -10587,6 +10599,24 @@ impl Store {
         *v += 1;
         Ok(())
     }
+    /// Persists a per-sender Focused/Other override ("Always move to Focused/Other").
+    #[cfg(test)]
+    pub fn set_sender_override(
+        &self,
+        account: &str,
+        address: &str,
+        name: &str,
+        classify_as: &str,
+        remote_id: Option<&str>,
+    ) -> Result<()> {
+        self.set_sender_override_raw(
+            account,
+            crate::junk::RawSender::new(address),
+            name,
+            classify_as,
+            remote_id,
+        )
+    }
     /// Synchronizes cached sender overrides for `account` with the list returned
     /// by Microsoft Graph. Drops stale sync snapshots overtaken by a concurrent
     /// user override (`read_at`), retries transient lock conflicts, and diffs
@@ -10599,7 +10629,8 @@ impl Store {
     ) -> Result<bool> {
         let mut desired: std::collections::BTreeMap<Vec<u8>, Value> = Default::default();
         for item in overrides {
-            let addr = val(item, "/senderEmailAddress/address").trim().to_lowercase();
+            let raw_str = val(item, "/senderEmailAddress/address");
+            let addr = crate::rules::fold_address_raw(crate::junk::RawSender::new(&raw_str).as_raw());
             let Some(tab) = crate::focused::normalize(&val(item, "/classifyAs")) else {
                 continue;
             };
@@ -10669,10 +10700,29 @@ impl Store {
             .map(|row| self.unpack(&row?.1))
             .collect()
     }
+    /// Moves every message in `folder` (Inbox) from `sender` to `classify_as`.
+    pub fn reclassify_sender_in_inbox_raw(
+        &self,
+        account: &str,
+        folder: &str,
+        sender: crate::junk::RawSender<'_>,
+        classify_as: &str,
+        queue_remote: bool,
+    ) -> Result<usize> {
+        self.reclassify_sender_in_inbox_in(
+            account,
+            folder,
+            sender.as_raw(),
+            classify_as,
+            queue_remote,
+            RECLASSIFY_BATCH,
+        )
+    }
     /// Moves every message in `folder` (Inbox) from `address` to `classify_as`.
     /// Processes matching records in bounded sorted batches with per-batch
     /// commit and lock-conflict retry so large senders never hold one huge
     /// transaction and partial progress survives retries cleanly.
+    #[cfg(test)]
     pub fn reclassify_sender_in_inbox(
         &self,
         account: &str,
@@ -10681,7 +10731,13 @@ impl Store {
         classify_as: &str,
         queue_remote: bool,
     ) -> Result<usize> {
-        self.reclassify_sender_in_inbox_in(account, folder, address, classify_as, queue_remote, RECLASSIFY_BATCH)
+        self.reclassify_sender_in_inbox_raw(
+            account,
+            folder,
+            crate::junk::RawSender::new(address),
+            classify_as,
+            queue_remote,
+        )
     }
     /// Like [`Self::reclassify_sender_in_inbox`], with an explicit transaction batch size.
     pub fn reclassify_sender_in_inbox_in(
@@ -10693,7 +10749,7 @@ impl Store {
         queue_remote: bool,
         batch_size: usize,
     ) -> Result<usize> {
-        let addr = address.trim().to_lowercase();
+        let addr = crate::rules::fold_address_raw(crate::junk::RawSender::new(address).as_raw());
         let Some(target) = crate::focused::normalize(classify_as) else {
             return Err(crate::i18n::tr("Unknown inbox tab.").into());
         };
@@ -10708,7 +10764,7 @@ impl Store {
         for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
             let Some(bytes) = snapshot.get(hit?.1)? else { continue };
             let brief = self.unpack(&bytes)?;
-            if val(&brief, "/address").trim().eq_ignore_ascii_case(&addr) {
+            if crate::rules::fold_address_raw(&val(&brief, "/address")) == addr {
                 let id = val(&brief, "/id");
                 if !id.is_empty() {
                     ids.push(id);
@@ -10737,7 +10793,9 @@ impl Store {
                 let mut changed = 0;
                 for (id, old) in &locked {
                     if old["folder"] != folder || old["pendingPurge"].is_string()
-                        || !val(old, "/from/emailAddress/address").trim().eq_ignore_ascii_case(&addr)
+                        || crate::rules::fold_address_raw(
+                            crate::junk::RawSender::from_message(old).as_raw(),
+                        ) != addr
                     {
                         continue;
                     }
@@ -10770,11 +10828,10 @@ impl Store {
     }
     /// True if the user has previously sent mail to `address` from `account`.
     pub fn is_correspondent(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() {
+        let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
-        }
-        Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
+        };
+        Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
     }
     /// True if `address` appears in the address book (`people`) for `account`
     /// or in the local profile address book, via the O(1) keyed HMAC index.
@@ -10801,28 +10858,38 @@ impl Store {
         Ok(false)
     }
     fn is_correspondent_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() {
+        let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
-        }
-        Ok(tx.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
+        };
+        Ok(tx.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
     }
-    /// Records recipients the user sent mail to as correspondents for `account`.
-    /// Keys are sorted by RocksDB key bytes and written under `retrying` so
-    /// concurrent sends/syncs cannot deadlock on key order.
+    #[cfg(test)]
     pub fn note_correspondents(&self, account: &str, addresses: &[String]) -> Result<()> {
-        let mut keys: Vec<Vec<u8>> = addresses
+        let raw: Vec<crate::junk::RawSender<'_>> =
+            addresses.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+        self.note_correspondents_raw(account, &raw)
+    }
+    /// Records recipients the user sent mail to as correspondents for `account`,
+    /// accepting [`RawSender`] entries and deriving `TrustKey` here so confusable
+    /// addresses are never persisted as trusted correspondents (X2).
+    pub fn note_correspondents_raw(
+        &self,
+        account: &str,
+        addresses: &[crate::junk::RawSender<'_>],
+    ) -> Result<()> {
+        let trusted: Vec<crate::junk::TrustKey> = addresses
             .iter()
-            .map(|a| a.trim().to_lowercase())
-            .filter(|a| !a.is_empty())
-            .map(|addr| key(&["correspondent", account, &self.correspondent_tag(&addr)]))
+            .filter_map(|raw| raw.trust_key())
+            .collect();
+        let mut keys: Vec<Vec<u8>> = trusted
+            .iter()
+            .map(|tk| key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))
             .collect();
         keys.sort();
         keys.dedup();
         let mut dom_entries: std::collections::BTreeMap<Vec<u8>, String> = Default::default();
-        for a in addresses {
-            let norm = a.trim().to_lowercase();
-            if let Some((_, dom)) = norm.rsplit_once('@') {
+        for tk in &trusted {
+            if let Some((_, dom)) = tk.as_str().rsplit_once('@') {
                 if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
                     dom_entries.insert(
                         key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
@@ -11119,30 +11186,35 @@ impl Store {
         }
         Ok(out)
     }
-    fn address_list_contains(&self, family: &str, account: &str, sender: &str) -> Result<bool> {
-        let sender = sender.trim().to_lowercase();
-        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
+    fn address_list_contains_exact(&self, family: &str, account: &str, entry: &str) -> Result<bool> {
+        if entry.is_empty() || entry.len() > 320 || entry.contains(['\0', '\r', '\n']) {
             return Ok(false);
         }
         let Some(raw) = self.db.get(key(&[family, account]))? else {
             return Ok(false);
         };
         let list: std::collections::BTreeSet<String> = serde_json::from_value(self.unpack(&raw)?)?;
-        Ok(list.contains(&sender))
+        Ok(list.contains(entry))
     }
     /// True if `sender` is on `account`'s unified junk blocked-senders list.
     #[allow(dead_code)]
     pub fn is_blocked_sender(&self, account: &str, sender: &str) -> Result<bool> {
-        Ok(self.junk_senders(account)?.is_blocked(sender))
+        Ok(self.junk_senders(account)?.sender_is_blocked(crate::junk::RawSender::new(sender)))
     }
-    /// Adds or removes `sender` on `account`'s unified `junk-senders` blocked list.
-    /// Blocking a sender also revokes any prior explicit picture allow in strict
-    /// encoded-key order (`account` (len 7) < `pictures` (len 8) < `junk-senders` (len 12) < `junk-version` (len 12)).
-    #[allow(dead_code)]
-    pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
-        let Some(sender) = crate::junk::normalize_address(sender) else {
+    /// Adds or removes a [`RawSender`] on `account`'s unified `junk-senders` blocked list (X2).
+    /// Blocking a confusable sender stores its non-spoofing-folded raw entry so that sender is
+    /// really blocked without blocking an innocent clean user; revokes prior explicit picture
+    /// allow only for a matching `TrustKey`.
+    pub fn set_blocked_sender_raw(
+        &self,
+        account: &str,
+        sender: crate::junk::RawSender<'_>,
+        blocked: bool,
+    ) -> Result<bool> {
+        let Some(entry) = sender.block_store_entry() else {
             return Ok(false);
         };
+        let trust_key = sender.trust_key();
         let k_allow = key(&["pictures", account]);
         let k_junk = key(&["junk-senders", account]);
         let k_ver = key(&["junk-version", account]);
@@ -11170,8 +11242,10 @@ impl Store {
                 .map(u64::from_be_bytes)
                 .unwrap_or(0);
             if blocked {
-                let revoked = allowed.remove(&sender);
-                if let Err(err) = senders.block(&sender) {
+                let revoked = trust_key
+                    .as_ref()
+                    .is_some_and(|tk| allowed.remove(tk.as_str()));
+                if let Err(err) = senders.block_raw(sender) {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
@@ -11180,7 +11254,7 @@ impl Store {
                     return Err(err.into());
                 }
             } else {
-                senders.blocked.retain(|b| b != &sender);
+                senders.unblock_raw(sender);
             }
             let next = current + 1;
             tx.put(&k_allow, self.pack(&json!(allowed)))?;
@@ -11190,80 +11264,127 @@ impl Store {
             Ok(blocked)
         })?;
         self.bump_picture_policy_epoch();
-        self.bump_bimi_sender_stamp(account, &sender);
+        self.bump_bimi_sender_stamp(account, &entry);
         Ok(out)
     }
+    #[allow(dead_code)]
+    pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
+        self.set_blocked_sender_raw(account, crate::junk::RawSender::new(sender), blocked)
+    }
     /// True if the user explicitly chose "Block pictures" for `sender`.
+    /// Checks exact raw stored entry (for blocked confusables without blocking clean users)
+    /// AND `block_key` (so blocking clean `bad@evil.test` still blocks `b\u{200B}ad@evil.test`).
     pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
-        self.address_list_contains("pictures-blocked", account, sender)
+        let raw = crate::junk::RawSender::new(sender);
+        if let Some(exact) = raw.block_store_entry() {
+            if self.address_list_contains_exact("pictures-blocked", account, &exact)? {
+                return Ok(true);
+            }
+        }
+        // The same fallback `picture_permission_raw` stores for `anna@office`.
+        if let Some(denial) = raw
+            .block_key()
+            .or_else(|| raw.trust_key().map(|tk| tk.as_str().to_owned()))
+        {
+            return self.address_list_contains_exact("pictures-blocked", account, &denial);
+        }
+        Ok(false)
     }
     /// True if `sender` is on `account`'s unified `junk-senders` safe-senders list
     /// ("Never block sender" / safe senders).
     pub fn is_safe_sender(&self, account: &str, sender: &str) -> Result<bool> {
-        Ok(self.junk_senders(account)?.is_safe(sender))
+        Ok(self.junk_senders(account)?.sender_may_be_trusted(crate::junk::RawSender::new(sender)))
     }
     #[cfg(test)]
-    pub fn set_safe_sender(&self, account: &str, sender: &str, safe: bool) -> Result<bool> {
-        let Some(norm) = crate::junk::normalize_address(sender) else {
+    pub fn set_safe_sender_raw(
+        &self,
+        account: &str,
+        sender: crate::junk::RawSender<'_>,
+        safe: bool,
+    ) -> Result<bool> {
+        let Some(norm) = sender.trust_address() else {
             return Ok(false);
         };
         self.change_junk_senders(account, |list| {
             if safe {
-                list.trust(&norm)
+                list.trust_raw(sender)
             } else {
-                list.safe.retain(|e| e != &norm);
+                list.safe.retain(|e| e != norm.as_str());
                 Ok(())
             }
         })?;
         Ok(safe)
+    }
+    #[cfg(test)]
+    pub fn set_safe_sender(&self, account: &str, sender: &str, safe: bool) -> Result<bool> {
+        self.set_safe_sender_raw(account, crate::junk::RawSender::new(sender), safe)
     }
     /// Hook deciding whether `address` is a trusted sender for `account`.
     /// Checks explicitly allowed picture senders, addresses the user has sent
     /// mail to, the user's contacts/address book, and the account's safe senders.
     #[allow(dead_code)]
     pub fn trusted_sender(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+        if crate::junk::RawSender::new(address).trust_key().is_none() {
             return Ok(false);
         }
-        if self.pictures_allowed(account, &addr, false)? {
+        if self.pictures_allowed(account, address, false)? {
             return Ok(true);
         }
-        self.trusted_sender_non_picture(account, &addr)
+        self.trusted_sender_non_picture(account, address)
     }
     /// Same as [`Self::trusted_sender`] without re-reading/decrypting the
     /// `"pictures"` allow-list (used when the caller already checked it).
     #[allow(dead_code)]
     pub fn trusted_sender_non_picture(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+        if crate::junk::RawSender::new(address).trust_key().is_none() {
             return Ok(false);
         }
-        if self.is_correspondent(account, &addr)? {
+        if self.is_correspondent(account, address)? {
             return Ok(true);
         }
-        if self.is_contact(account, &addr)? {
+        if self.is_contact(account, address)? {
             return Ok(true);
         }
-        if self.is_safe_sender(account, &addr)? {
+        if self.is_safe_sender(account, address)? {
             return Ok(true);
         }
         Ok(false)
     }
     /// Accessed by the single picture worker. Keep sender addresses encrypted.
     pub fn pictures_allowed(&self, account: &str, sender: &str, remember: bool) -> Result<bool> {
-        self.picture_permission(account, sender, remember.then_some(true))
+        self.picture_permission_raw(
+            account,
+            crate::junk::RawSender::new(sender),
+            remember.then_some(true),
+        )
     }
-    pub fn picture_permission(
+    /// Queries or updates picture allow/block permission for a [`RawSender`] (X2).
+    /// - Allow/query derives a validated `TrustKey` here; untrustable senders save nothing.
+    /// - Block stores `RawSender::block_store_entry()` (never folding Kelvin `\u{212A}` into `k`)
+    ///   and only revokes from `allowed` if the sender has a matching `TrustKey`.
+    pub fn picture_permission_raw(
         &self,
         account: &str,
-        sender: &str,
+        raw_sender: crate::junk::RawSender<'_>,
         change: Option<bool>,
     ) -> Result<bool> {
-        let sender = sender.trim().to_lowercase();
-        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
-            return Ok(false);
-        }
+        let trust_key = raw_sender.trust_key();
+        let entry = if change != Some(false) {
+            let Some(tk) = &trust_key else {
+                return Ok(false);
+            };
+            tk.as_str().to_owned()
+        } else {
+            // A sender without a dot in its domain (`anna@office`) can be allowed,
+            // so taking that back must work for it too.
+            let Some(be) = raw_sender
+                .block_store_entry()
+                .or_else(|| trust_key.as_ref().map(|tk| tk.as_str().to_owned()))
+            else {
+                return Ok(false);
+            };
+            be
+        };
         let k_allow = key(&["pictures", account]);
         let k_block = key(&["pictures-blocked", account]);
         let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
@@ -11273,7 +11394,7 @@ impl Store {
             }
         };
         let Some(allow) = change else {
-            return Ok(unpack(self.db.get(&k_allow)?)?.contains(&sender));
+            return Ok(unpack(self.db.get(&k_allow)?)?.contains(&entry));
         };
         self.retrying(|| {
             let tx = self.tx();
@@ -11284,14 +11405,16 @@ impl Store {
             let mut allowed = unpack(tx.get_for_update(&k_allow, true)?)?;
             let mut blocked = unpack(tx.get_for_update(&k_block, true)?)?;
             if allow {
-                if allowed.len() >= 1024 && !allowed.contains(&sender) {
+                if allowed.len() >= 1024 && !allowed.contains(&entry) {
                     return Err(PictureLimitReached.into());
                 }
-                allowed.insert(sender.clone());
-                blocked.remove(&sender);
+                allowed.insert(entry.clone());
+                blocked.remove(&entry);
             } else {
-                let revoked = allowed.remove(&sender);
-                if blocked.len() >= 1024 && !blocked.contains(&sender) {
+                let revoked = trust_key
+                    .as_ref()
+                    .is_some_and(|tk| allowed.remove(tk.as_str()));
+                if blocked.len() >= 1024 && !blocked.contains(&entry) {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
@@ -11299,16 +11422,24 @@ impl Store {
                     self.bump_picture_policy_epoch();
                     return Err(PictureLimitReached.into());
                 }
-                blocked.insert(sender.clone());
+                blocked.insert(entry.clone());
             }
             tx.put(&k_allow, self.pack(&json!(allowed)))?;
             tx.put(&k_block, self.pack(&json!(blocked)))?;
             self.commit(tx)?;
             self.bump_picture_policy_epoch();
-            self.bump_bimi_sender_stamp(account, &sender);
+            self.bump_bimi_sender_stamp(account, &entry);
             self.calendar_changed();
             Ok(allow)
         })
+    }
+    pub fn picture_permission(
+        &self,
+        account: &str,
+        sender: &str,
+        change: Option<bool>,
+    ) -> Result<bool> {
+        self.picture_permission_raw(account, crate::junk::RawSender::new(sender), change)
     }
     /// An account's signature, kept encrypted like its other settings.
     #[cfg(test)]
@@ -11500,36 +11631,74 @@ impl Store {
         self.calendar_changed();
         Ok(out)
     }
-    /// Moves the messages from `address` in `folders` to the Junk folder
-    /// `junk`, each through the change queue; returns how many moved.
-    pub fn junk_sender_mail(&self, account: &str, address: &str, folders: &[String], junk: &str) -> Result<usize> {
-        let Some(address) = crate::junk::normalize_address(address) else {
+    /// Moves the messages from `sender` ([`RawSender`]) in `folders` to the Junk folder
+    /// `junk`, each through the change queue; returns how many moved (X2).
+    pub fn junk_sender_mail_raw(
+        &self,
+        account: &str,
+        sender: crate::junk::RawSender<'_>,
+        folders: &[String],
+        junk: &str,
+    ) -> Result<usize> {
+        let Some(target) = sender.block_store_entry() else {
             return Ok(0);
         };
+        let clean_target = sender.trust_address().is_some();
         if junk.is_empty() {
             return Ok(0);
         }
+        let matches = |msg_addr: &str| {
+            let r = crate::junk::RawSender::new(msg_addr);
+            if clean_target {
+                r.block_key().as_deref() == Some(target.as_str())
+            } else {
+                r.block_store_entry().as_deref() == Some(target.as_str())
+            }
+        };
         let mut moved = 0;
         for folder in folders.iter().filter(|f| *f != junk) {
             let mut ids = vec![];
             for row in self.rows(key(&["list", account, folder])) {
                 let Some(brief) = self.db.get(row?.1)? else { continue };
                 let brief = self.unpack(&brief)?;
-                if crate::junk::normalize_address(&val(&brief, "/address")).as_deref() == Some(address.as_str()) {
+                if matches(&val(&brief, "/address")) {
                     ids.push(val(&brief, "/id"));
                 }
             }
-            moved += self.move_sender_mail(account, &address, &ids, folder, junk)?;
+            moved += self.move_sender_mail_raw(account, sender, &ids, folder, junk, true)?;
         }
         Ok(moved)
     }
+    /// Moves the messages from `address` in `folders` to the Junk folder
+    /// `junk`, each through the change queue; returns how many moved.
+    #[cfg(test)]
+    pub fn junk_sender_mail(&self, account: &str, address: &str, folders: &[String], junk: &str) -> Result<usize> {
+        self.junk_sender_mail_raw(account, crate::junk::RawSender::new(address), folders, junk)
+    }
     /// Moves those of messages `ids` that are still in folder `from` and
-    /// were sent by `address` to folder `to`, each through the change queue;
-    /// the checks and the move share one transaction. Returns how many moved.
-    pub fn move_sender_mail(&self, account: &str, address: &str, ids: &[String], from: &str, to: &str) -> Result<usize> {
-        let Some(address) = crate::junk::normalize_address(address) else {
-            return Ok(0);
+    /// were sent by `sender` ([`RawSender`]) to folder `to`, each through the change queue;
+    /// the checks and the move share one transaction. Returns how many moved (X2).
+    pub fn move_sender_mail_raw(
+        &self,
+        account: &str,
+        sender: crate::junk::RawSender<'_>,
+        ids: &[String],
+        from: &str,
+        to: &str,
+        for_block: bool,
+    ) -> Result<usize> {
+        let target = if for_block {
+            let Some(t) = sender.block_store_entry() else {
+                return Ok(0);
+            };
+            t
+        } else {
+            let Some(tk) = sender.trust_address() else {
+                return Ok(0);
+            };
+            tk.as_str().to_owned()
         };
+        let clean_target = sender.trust_address().is_some();
         if from.is_empty() || to.is_empty() || from == to {
             return Ok(0);
         }
@@ -11541,7 +11710,18 @@ impl Store {
                     return Ok(false);
                 };
                 let old = self.unpack(&bytes)?;
-                if old["folder"] != from || crate::junk::sender(&old) != address {
+                let msg_raw = crate::junk::RawSender::from_message(&old);
+                let sender_matches = if for_block {
+                    if clean_target {
+                        msg_raw.block_key().as_deref() == Some(target.as_str())
+                    } else {
+                        msg_raw.block_store_entry().as_deref() == Some(target.as_str())
+                    }
+                } else {
+                    msg_raw.trust_address().map(|tk| tk.as_str().to_owned()).as_deref()
+                        == Some(target.as_str())
+                };
+                if old["folder"] != from || !sender_matches {
                     return Ok(false);
                 }
                 let mut msg = old.clone();
@@ -11555,6 +11735,13 @@ impl Store {
             moved += usize::from(done);
         }
         Ok(moved)
+    }
+    /// Moves those of messages `ids` that are still in folder `from` and
+    /// were sent by `address` to folder `to`, each through the change queue;
+    /// the checks and the move share one transaction. Returns how many moved.
+    #[cfg(test)]
+    pub fn move_sender_mail(&self, account: &str, address: &str, ids: &[String], from: &str, to: &str) -> Result<usize> {
+        self.move_sender_mail_raw(account, crate::junk::RawSender::new(address), ids, from, to, false)
     }
     /// Forgets the messages Bareed moved to Junk on sync before `cutoff`
     /// (Unix seconds), so the record stays bounded.
@@ -13531,7 +13718,7 @@ impl Store {
         override_tab: &str,
         corr_addr: &str,
     ) -> Result<()> {
-        let ov_addr = override_addr.trim().to_lowercase();
+        let ov_addr = crate::rules::fold_address_raw(override_addr.trim());
         let c_addr = corr_addr.trim().to_lowercase();
         let ov_rec = json!({"address": ov_addr, "name": "Legacy", "classifyAs": override_tab});
         self.db.put(key(&["override", account, &self.tag(&ov_addr)]), self.pack(&ov_rec))?;
@@ -17111,6 +17298,9 @@ mod outlook_html_tests {
         drop(held);
         assert!(s.picture_permission("missing","1@test",Some(true)).is_err());
         assert!(!s.picture_permission("a"," 1@TEST ",Some(false)).unwrap());
+        assert!(!s.pictures_allowed("a","1@test",false).unwrap());
+        assert!(s.is_picture_blocked("a","1@Test").unwrap());
+        assert!(!s.is_picture_blocked("a","2@test").unwrap());
         assert!(s.pictures_allowed("a","new@test",true).unwrap());
     }
     #[test]

@@ -1,0 +1,1742 @@
+// SPDX-License-Identifier: MPL-2.0
+// Non-blocking rich-text compose pane (shown inline in the reading pane) and
+// pop-out ComposeWindow (multiple drafts open side by side).
+import { LineEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Icon, TipBubble } from "@maktab_kit/kit.slint";
+import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
+
+export struct ComposeTab {
+    id: int,
+    title: string,
+    active: bool,
+    dirty: bool,
+    popped: bool,
+}
+
+export struct ComposeRun {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    text: string,
+    font-family: string,
+    font-size: length,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    is-link: bool,
+    has-color: bool,
+    color: color,
+    rtl: bool,
+}
+
+// kind: 0 ListMarker, 1 QuoteBar, 2 CodeBg, 3 HorizontalRule, 4 TextHighlight,
+//       5 Underline, 6 Strikethrough, 7 ImePreedit, 8 SpellWave
+export struct ComposeDecor {
+    kind: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    text: string,
+    has-color: bool,
+    color: color,
+    rtl: bool,
+}
+
+export struct ComposeRect {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
+export struct ComposePicture {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    id: string,
+    alt: string,
+    image: image,
+}
+
+export struct ComposeFileRow {
+    id: string,
+    name: string,
+    size: string,
+    inline: bool,
+}
+
+export struct ComposeFormatState {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    code: bool,
+    bullets: bool,
+    numbers: bool,
+    quote: bool,
+    heading: int,
+    align: string,
+    dir: string,
+    font-family: string,
+    font-size: int,
+    has-color: bool,
+    color: color,
+    has-highlight: bool,
+    highlight: color,
+    can-undo: bool,
+    can-redo: bool,
+    plain-text: bool,
+    spell-lang: string,
+    word-count: int,
+}
+
+export struct ComposeView {
+    open: bool,
+    session-id: int,
+    windowed: bool,
+    title: string,
+    account-label: string,
+    can-switch-account: bool,
+    account-index: int,
+    to: string,
+    cc: string,
+    bcc: string,
+    subject: string,
+    show-cc-bcc: bool,
+    focused-recipient-field: int,
+    autocomplete-field: int,
+    autocomplete-index: int,
+    autocomplete-stale: bool,
+    has-quote: bool,
+    quote-summary: string,
+    delivery-note: string,
+    scheduling: bool,
+    schedule-preset: string,
+    schedule-custom: string,
+    schedule-note: string,
+    autosave-note: string,
+    status: string,
+    busy: bool,
+    dirty: bool,
+    discard-confirm: bool,
+    key-change-open: bool,
+    key-change-prompt: string,
+    key-change-focus-tick: int,
+    drop-hover: bool,
+    link-open: bool,
+    link-url: string,
+    spell-word: string,
+    spell-block: int,
+    spell-start: int,
+    spell-end: int,
+    spell-popup-x: length,
+    spell-popup-y: length,
+    caret-x: length,
+    caret-y: length,
+    caret-h: length,
+    caret-visible: bool,
+    content-height: length,
+    accessible-text: string,
+    accessible-anchor: int,
+    accessible-focus: int,
+    accessible-tick: int,
+    accessible-format: string,
+    fmt: ComposeFormatState,
+}
+
+// Compact vector-icon button matching Bareed's toolbar style & Tips tooltip system,
+// preserving focus on the rich text editor so formatting buttons never steal the caret.
+component FormatButton inherits Rectangle {
+    in property <IconShape> shape;
+    in property <bool> directional;
+    in property <string> label-text;
+    in property <string> hint;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <color> indicator-color: transparent;
+    callback trigger;
+
+    width: label-text != "" ? max(30px, lbl.preferred-width + 12px) : 30px;
+    height: 28px;
+    border-radius: 5px;
+    border-width: root.selected ? 1px : 0px;
+    border-color: Colors.accent;
+    background: !root.enabled ? transparent
+        : hit.pressed ? Colors.hover.darker(0.1)
+        : hit.has-hover ? Colors.hover
+        : root.selected ? Colors.chip
+        : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.hint != "" ? root.hint : root.label-text;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
+
+    property <int> request: -1;
+    function schedule() {
+        if (root.hint != "" && !hit.pressed) {
+            Tips.dismiss();
+            request = Tips.generation;
+        }
+    }
+    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 450ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && hit.has-hover) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.hint;
+            }
+        }
+    }
+
+    if root.shape.path != "": Icon {
+        x: (parent.width - self.width) / 2;
+        y: root.indicator-color != transparent ? 3px : (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        icon: root.shape;
+        directional: root.directional;
+        color: root.selected ? Colors.accent : Colors.ink;
+    }
+    lbl := Text {
+        visible: root.label-text != "";
+        text: root.label-text;
+        color: root.selected ? Colors.accent : Colors.ink;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        y: root.indicator-color != transparent ? -2px : 0px;
+        accessible-role: none;
+    }
+    if root.indicator-color != transparent: Rectangle {
+        x: 6px;
+        y: parent.height - 5px;
+        width: parent.width - 12px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.indicator-color;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
+        clicked => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
+    }
+}
+
+component ColorSwatch inherits Rectangle {
+    in property <color> swatch;
+    in property <string> label;
+    in property <bool> selected;
+    callback pick;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    background: root.swatch;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Colors.accent : Colors.edge;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.pick(); }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.pick(); }
+    }
+}
+
+export component ComposePane inherits Rectangle {
+    in property <ComposeView> view;
+    in property <[ComposeTab]> tabs;
+    in property <[string]> account-choices;
+    in property <[string]> schedule-preset-labels;
+    in property <[string]> spell-lang-labels;
+    in property <[RecipientChip]> to-chips;
+    in property <[RecipientChip]> cc-chips;
+    in property <[RecipientChip]> bcc-chips;
+    in property <[AutocompleteItem]> autocomplete-items;
+    in property <[ComposeRun]> runs;
+    in property <[ComposeDecor]> decor;
+    in property <[ComposeRect]> selection-rects;
+    in property <[ComposePicture]> pictures;
+    in property <[ComposeFileRow]> files;
+    in property <[string]> spell-suggestions;
+    in property <[KeyChangeRow]> key-change-rows;
+
+    callback action(string, string);
+    callback switch-tab(int);
+    callback switch-account(int);
+    callback field-edited(string, string);
+    callback recipient-focus(int, bool);
+    callback remove-recipient(int, string);
+    callback pick-autocomplete(int, string);
+    callback dismiss-autocomplete();
+    callback hover-autocomplete(int);
+    callback recipient-key(int, string, bool, bool, bool) -> bool;
+    callback key-pressed(string, bool, bool, bool) -> bool;
+    callback editor-pointer-down(length, length, bool, int);
+    callback editor-pointer-move(length, length);
+    callback editor-pointer-up();
+    callback editor-hover-body(bool);
+    callback editor-resized(length);
+    callback viewport-scrolled(length, length);
+    callback bounds-changed(length, length, length, length, length, length, length, length);
+    callback editor-focus-changed(bool);
+    callback editor-set-value(string);
+    callback editor-set-selection(int, int);
+    callback remove-file(string);
+    callback apply-spell(string);
+
+    property <bool> color-picker-open: false;
+    property <bool> highlight-picker-open: false;
+    property <bool> caret-blink: true;
+    property <bool> editor-focused: false;
+    property <int> local-focused-recipient: -1;
+    property <int> to-focus-seq: 0;
+    property <int> cc-focus-seq: 0;
+    property <int> bcc-focus-seq: 0;
+    property <int> click-count: 0;
+    property <length> last-click-x: -100px;
+    property <length> last-click-y: -100px;
+    property <int> key-changes-scroll-tick: 0;
+    property <string> key-changes-scroll-dir: "";
+    property <bool> dragging: false;
+
+    function report-bounds() {
+        root.bounds-changed(
+            root.absolute-position.x,
+            root.absolute-position.y,
+            root.width,
+            root.height,
+            editor-box.absolute-position.x,
+            editor-box.absolute-position.y,
+            editor-box.width,
+            editor-box.height,
+        );
+    }
+
+    property <length> tracked-pane-w: self.width;
+    property <length> tracked-pane-h: self.height;
+    property <length> tracked-pane-x: self.absolute-position.x;
+    property <length> tracked-pane-y: self.absolute-position.y;
+    changed tracked-pane-w => { root.report-bounds(); }
+    changed tracked-pane-h => { root.report-bounds(); }
+    changed tracked-pane-x => { root.report-bounds(); }
+    changed tracked-pane-y => { root.report-bounds(); }
+    init => { root.report-bounds(); }
+
+    // Color swatches matching Outlook's standard compose palette.
+    property <[{ hex: string, c: color, name: string }]> text-colors: [
+        { hex: "#000000", c: #000000, name: @tr("Black") },
+        { hex: "#595959", c: #595959, name: @tr("Grey") },
+        { hex: "#c4314b", c: #c4314b, name: @tr("Red") },
+        { hex: "#d83b01", c: #d83b01, name: @tr("Orange") },
+        { hex: "#ca5010", c: #ca5010, name: @tr("Amber") },
+        { hex: "#107c10", c: #107c10, name: @tr("Green") },
+        { hex: "#038387", c: #038387, name: @tr("Teal") },
+        { hex: "#0078d4", c: #0078d4, name: @tr("Blue") },
+        { hex: "#5c2d91", c: #5c2d91, name: @tr("Purple") },
+        { hex: "#b4009e", c: #b4009e, name: @tr("Magenta") },
+    ];
+    property <[{ hex: string, c: color, name: string }]> highlight-colors: [
+        { hex: "#fff100", c: #fff100, name: @tr("Yellow") },
+        { hex: "#bad80a", c: #bad80a, name: @tr("Lime") },
+        { hex: "#9cebff", c: #9cebff, name: @tr("Cyan") },
+        { hex: "#ffc0cb", c: #ffc0cb, name: @tr("Pink") },
+        { hex: "#ffe0b2", c: #ffe0b2, name: @tr("Peach") },
+        { hex: "#e1dfdd", c: #e1dfdd, name: @tr("Light grey") },
+    ];
+
+    background: Colors.paper;
+    clip: true;
+
+    Timer {
+        interval: 530ms;
+        running: root.editor-focused;
+        triggered => { root.caret-blink = !root.caret-blink; }
+    }
+
+    Timer {
+        interval: 420ms;
+        running: root.click-count > 0;
+        triggered => { root.click-count = 0; }
+    }
+
+    public function focus-body() {
+        body-keys.focus();
+    }
+
+    // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule), Ctrl+S (Save draft),
+    // and recipient field keys (Down/Up/Enter/Tab/Escape/Backspace) across both pane and pop-out.
+    pane-keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        capture-key-pressed(e) => {
+            if (root.view.key-change-open) {
+                if (e.text == Key.Escape) {
+                    root.action("key-change-cancel", "");
+                    return accept;
+                }
+                if (root.key-change-rows.length > 0) {
+                    if (e.text == Key.PageDown) { root.key-changes-scroll-dir = "page-down"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.DownArrow) { root.key-changes-scroll-dir = "down"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.End) { root.key-changes-scroll-dir = "end"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.PageUp) { root.key-changes-scroll-dir = "page-up"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.UpArrow) { root.key-changes-scroll-dir = "up"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.Home) { root.key-changes-scroll-dir = "home"; root.key-changes-scroll-tick += 1; return accept; }
+                }
+                if (e.text == Key.Return && e.modifiers.control) {
+                    return accept;
+                }
+                if ((e.text == "s" || e.text == "S" || e.text == "س") && e.modifiers.control) {
+                    return accept;
+                }
+                return reject;
+            }
+            if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
+                if (!root.view.busy) {
+                    root.action(root.view.scheduling ? "schedule" : "send", "");
+                }
+                return accept;
+            }
+            if ((e.text == "s" || e.text == "S" || e.text == "س") && e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt) {
+                if (!root.view.busy) {
+                    root.action("save", "");
+                }
+                return accept;
+            }
+            if (root.local-focused-recipient >= 0 && !root.view.busy) {
+                if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == Key.Tab || e.text == Key.Escape || e.text == Key.Backspace) {
+                    if (root.recipient-key(root.local-focused-recipient, e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
+                        return accept;
+                    }
+                }
+            }
+            return reject;
+        }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Draft tab bar (inline pane only) so multiple open drafts and mail reading stay one click away.
+        if !root.view.windowed && root.tabs.length > 0: Rectangle {
+            height: 34px;
+            background: Colors.list;
+            FlexboxLayout {
+                flex-direction: Dir.row;
+                flex-wrap: no-wrap;
+                alignment: start;
+                cross-axis-alignment: center;
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                Action {
+                    text: @tr("Back to mail");
+                    hint: @tr("Read other mail without closing your drafts");
+                    height: 26px;
+                    trigger => { root.action("hide-inline", ""); }
+                }
+                for tab in root.tabs: Rectangle {
+                    height: 26px;
+                    width: min(170px, tab-lbl.preferred-width + 26px);
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: tab.active ? Colors.accent : Colors.edge;
+                    background: tab.active ? Colors.paper : (tab-hit.has-hover ? Colors.hover : transparent);
+                    accessible-role: AccessibleRole.tab;
+                    accessible-label: tab.title;
+                    accessible-action-default => { root.switch-tab(tab.id); }
+                    tab-hit := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.switch-tab(tab.id); }
+                    }
+                    FlexboxLayout {
+                        flex-direction: Dir.row;
+                        flex-wrap: no-wrap;
+                        cross-axis-alignment: center;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        tab-lbl := Label {
+                            text: (tab.dirty ? "● " : "") + tab.title;
+                            font-size: 12px;
+                            font-weight: tab.active ? 600 : 400;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                Action {
+                    icon: Icons.new;
+                    hint: @tr("New draft");
+                    height: 26px;
+                    trigger => { root.action("new-draft", ""); }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Top action strip: Send, Send later, Save draft, Attach, Pop out/Dock, Discard, Autosave state.
+        Rectangle {
+            height: 44px;
+            background: Colors.toolbar;
+            FlexboxLayout {
+                flex-direction: Dir.row;
+                flex-wrap: no-wrap;
+                alignment: stretch;
+                cross-axis-alignment: center;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                Action {
+                    text: root.view.scheduling ? @tr("Schedule") : @tr("Send");
+                    icon: Dir.rtl ? Icons.sent-rtl : Icons.sent;
+                    primary: true;
+                    enabled: !root.view.busy;
+                    hint: root.view.scheduling
+                        ? @tr("Schedule send")
+                        : @tr("Send") + (Toolbar.mac ? " (Cmd+Enter)" : " (Ctrl+Enter)");
+                    trigger => { root.action(root.view.scheduling ? "schedule" : "send", ""); }
+                }
+                Action {
+                    icon: Icons.clock;
+                    text: root.view.scheduling ? @tr("Back") : @tr("Send later");
+                    enabled: !root.view.busy;
+                    hint: root.view.scheduling ? @tr("Cancel scheduling") : @tr("Schedule send");
+                    trigger => { root.action("toggle-schedule", ""); }
+                }
+                Action {
+                    text: @tr("Save draft");
+                    enabled: !root.view.busy;
+                    hint: @tr("Save draft") + (Toolbar.mac ? " (Cmd+S)" : " (Ctrl+S)");
+                    trigger => { root.action("save", ""); }
+                }
+                Action {
+                    icon: Icons.attach;
+                    enabled: !root.view.busy;
+                    hint: @tr("Attach files");
+                    trigger => { root.action("attach", ""); }
+                }
+                Action {
+                    icon: root.view.windowed ? Icons.minimize : Icons.maximize;
+                    hint: root.view.windowed ? @tr("Dock in reading pane") : @tr("Pop out to window");
+                    trigger => { root.action(root.view.windowed ? "dock" : "popout", ""); }
+                }
+                Action {
+                    icon: Icons.delete;
+                    enabled: !root.view.busy;
+                    hint: @tr("Discard draft");
+                    trigger => { root.action("discard", ""); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.view.autosave-note != "": Label {
+                    text: root.view.autosave-note;
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                }
+                if root.view.fmt.word-count > 0: Label {
+                    text: @tr("{} words", root.view.fmt.word-count);
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Discard confirmation bar (never silently lose text).
+        if root.view.discard-confirm: Rectangle {
+            background: Colors.chip;
+            height: 40px;
+            FlexboxLayout {
+                flex-direction: Dir.row;
+                flex-wrap: no-wrap;
+                alignment: stretch;
+                cross-axis-alignment: center;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Label {
+                    text: @tr("Save or discard this draft? Unsaved changes will be lost.");
+                    font-weight: 600;
+                    font-size: 12.5px;
+                    horizontal-stretch: 1;
+                }
+                Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
+                Action { text: @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
+                Action { text: @tr("Discard"); primary: true; height: 26px; trigger => { root.action("discard-confirm", ""); } }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Outbox / delivery warning banner when editing a previously failed or uncertain draft.
+        if root.view.delivery-note != "": Rectangle {
+            background: Colors.list;
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+                InfoBar {
+                    message: root.view.delivery-note;
+                    emphasized: true;
+                    rtl: Dir.rtl;
+                    wrap: true;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Schedule send bar when "Send later" is toggled.
+        if root.view.scheduling: Rectangle {
+            background: Colors.list;
+            height: root.view.schedule-note != "" ? 68px : 44px;
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px; spacing: 4px;
+                FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 8px; height: 30px;
+                    Label { text: @tr("Send at:"); font-weight: 600; font-size: 12px; }
+                    sched-combo := ComboBox {
+                        width: 160px;
+                        enabled: !root.view.busy;
+                        model: root.schedule-preset-labels;
+                        current-index: root.view.schedule-preset == "Monday 08:00" ? 1
+                            : root.view.schedule-preset == "Custom" ? 2
+                            : 0;
+                        accessible-label: @tr("When (local time)");
+                        selected(_) => {
+                            if (!root.view.busy) {
+                                root.field-edited(
+                                    "schedule-preset",
+                                    self.current-index == 1 ? "Monday 08:00"
+                                        : self.current-index == 2 ? "Custom"
+                                        : "Tomorrow 08:00"
+                                );
+                            }
+                        }
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        read-only: root.view.busy;
+                        property <string> shown-value: root.view.schedule-custom;
+                        text: self.shown-value;
+                        changed shown-value => {
+                            if (self.text != self.shown-value) {
+                                self.text = self.shown-value;
+                                self.select-all();
+                                self.clear-selection();
+                            }
+                        }
+                        placeholder-text: @tr("YYYY-MM-DD HH:MM");
+                        accessible-label: @tr("Custom date and time (YYYY-MM-DD HH:MM)");
+                        edited(s) => { if (!root.view.busy) { root.field-edited("schedule-custom", s); } }
+                    }
+                }
+                if root.view.schedule-note != "": Label {
+                    text: root.view.schedule-note;
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Header fields: Account (From picker when multiple accounts), To/Cc/Bcc with chips & autocomplete, Subject.
+        Rectangle {
+            background: Colors.paper;
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 6px; spacing: 6px;
+                if root.view.can-switch-account && root.account-choices.length > 1: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 30px;
+                    Label { text: @tr("From"); color: Colors.muted; width: 52px; font-weight: 500; }
+                    from-picker := ComboBox {
+                        horizontal-stretch: 1;
+                        enabled: !root.view.busy;
+                        model: root.account-choices;
+                        current-index: root.view.account-index;
+                        accessible-label: @tr("From account");
+                        selected(_) => { if (!root.view.busy) { root.switch-account(self.current-index); } }
+                    }
+                }
+                if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
+                    text: @tr("From: {}", root.view.account-label);
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                }
+
+                // To field with recipient chips + autocomplete dropdown
+                if root.to-chips.length > 0: RecipientChipBar {
+                    chips: root.to-chips;
+                    field-index: 0;
+                    enabled: !root.view.busy;
+                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.to-focus-seq += 1; }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    Label { text: @tr("To"); color: Colors.muted; width: 52px; font-weight: 500; }
+                    to-edit := LineEdit {
+                        property <int> focus-seq: root.to-focus-seq;
+                        changed focus-seq => { self.focus(); }
+                        horizontal-stretch: 1;
+                        horizontal-alignment: Dir.start;
+                        read-only: root.view.busy;
+                        property <string> shown-value: root.view.to;
+                        text: self.shown-value;
+                        changed shown-value => {
+                            if (self.text != self.shown-value) {
+                                self.text = self.shown-value;
+                                self.select-all();
+                                self.clear-selection();
+                            }
+                        }
+                        placeholder-text: @tr("Recipients");
+                        accessible-label: @tr("To");
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                root.local-focused-recipient = 0;
+                                root.recipient-focus(0, true);
+                            } else if (root.local-focused-recipient == 0) {
+                                root.local-focused-recipient = -1;
+                                root.recipient-focus(0, false);
+                            }
+                        }
+                        edited(s) => { if (!root.view.busy) { root.field-edited("to", s); } }
+                    }
+                    Action {
+                        text: root.view.show-cc-bcc ? @tr("Hide Cc/Bcc") : @tr("Cc/Bcc");
+                        height: 26px;
+                        enabled: !root.view.busy;
+                        trigger => { root.action("toggle-cc-bcc", ""); }
+                    }
+                }
+                if root.view.autocomplete-field == 0 && root.autocomplete-items.length > 0: AutocompleteDropdown {
+                    items: root.autocomplete-items;
+                    field-index: 0;
+                    current-index: root.view.autocomplete-index;
+                    stale: root.view.autocomplete-stale;
+                    hover-index(j) => { root.hover-autocomplete(j); }
+                    pick(fi, addr) => { root.pick-autocomplete(fi, addr); root.to-focus-seq += 1; }
+                }
+
+                // Cc field with recipient chips + autocomplete dropdown
+                if root.view.show-cc-bcc && root.cc-chips.length > 0: RecipientChipBar {
+                    chips: root.cc-chips;
+                    field-index: 1;
+                    enabled: !root.view.busy;
+                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.cc-focus-seq += 1; }
+                }
+                if root.view.show-cc-bcc: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    Label { text: @tr("Cc"); color: Colors.muted; width: 52px; font-weight: 500; }
+                    cc-edit := LineEdit {
+                        property <int> focus-seq: root.cc-focus-seq;
+                        changed focus-seq => { self.focus(); }
+                        horizontal-stretch: 1;
+                        horizontal-alignment: Dir.start;
+                        read-only: root.view.busy;
+                        property <string> shown-value: root.view.cc;
+                        text: self.shown-value;
+                        changed shown-value => {
+                            if (self.text != self.shown-value) {
+                                self.text = self.shown-value;
+                                self.select-all();
+                                self.clear-selection();
+                            }
+                        }
+                        accessible-label: @tr("Cc");
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                root.local-focused-recipient = 1;
+                                root.recipient-focus(1, true);
+                            } else if (root.local-focused-recipient == 1) {
+                                root.local-focused-recipient = -1;
+                                root.recipient-focus(1, false);
+                            }
+                        }
+                        edited(s) => { if (!root.view.busy) { root.field-edited("cc", s); } }
+                    }
+                }
+                if root.view.show-cc-bcc && root.view.autocomplete-field == 1 && root.autocomplete-items.length > 0: AutocompleteDropdown {
+                    items: root.autocomplete-items;
+                    field-index: 1;
+                    current-index: root.view.autocomplete-index;
+                    stale: root.view.autocomplete-stale;
+                    hover-index(j) => { root.hover-autocomplete(j); }
+                    pick(fi, addr) => { root.pick-autocomplete(fi, addr); root.cc-focus-seq += 1; }
+                }
+
+                // Bcc field with recipient chips + autocomplete dropdown
+                if root.view.show-cc-bcc && root.bcc-chips.length > 0: RecipientChipBar {
+                    chips: root.bcc-chips;
+                    field-index: 2;
+                    enabled: !root.view.busy;
+                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.bcc-focus-seq += 1; }
+                }
+                if root.view.show-cc-bcc: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    Label { text: @tr("Bcc"); color: Colors.muted; width: 52px; font-weight: 500; }
+                    bcc-edit := LineEdit {
+                        property <int> focus-seq: root.bcc-focus-seq;
+                        changed focus-seq => { self.focus(); }
+                        horizontal-stretch: 1;
+                        horizontal-alignment: Dir.start;
+                        read-only: root.view.busy;
+                        property <string> shown-value: root.view.bcc;
+                        text: self.shown-value;
+                        changed shown-value => {
+                            if (self.text != self.shown-value) {
+                                self.text = self.shown-value;
+                                self.select-all();
+                                self.clear-selection();
+                            }
+                        }
+                        accessible-label: @tr("Bcc");
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                root.local-focused-recipient = 2;
+                                root.recipient-focus(2, true);
+                            } else if (root.local-focused-recipient == 2) {
+                                root.local-focused-recipient = -1;
+                                root.recipient-focus(2, false);
+                            }
+                        }
+                        edited(s) => { if (!root.view.busy) { root.field-edited("bcc", s); } }
+                    }
+                }
+                if root.view.show-cc-bcc && root.view.autocomplete-field == 2 && root.autocomplete-items.length > 0: AutocompleteDropdown {
+                    items: root.autocomplete-items;
+                    field-index: 2;
+                    current-index: root.view.autocomplete-index;
+                    stale: root.view.autocomplete-stale;
+                    hover-index(j) => { root.hover-autocomplete(j); }
+                    pick(fi, addr) => { root.pick-autocomplete(fi, addr); root.bcc-focus-seq += 1; }
+                }
+
+                FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    Label { text: @tr("Subject"); color: Colors.muted; width: 52px; font-weight: 500; }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        horizontal-alignment: Dir.start;
+                        read-only: root.view.busy;
+                        property <string> shown-value: root.view.subject;
+                        text: self.shown-value;
+                        changed shown-value => {
+                            if (self.text != self.shown-value) {
+                                self.text = self.shown-value;
+                                self.select-all();
+                                self.clear-selection();
+                            }
+                        }
+                        placeholder-text: @tr("Add a subject");
+                        accessible-label: @tr("Subject");
+                        edited(s) => { if (!root.view.busy) { root.field-edited("subject", s); } }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Fuller formatting toolbar following Bareed's icon toolbar style.
+        Rectangle {
+            background: Colors.toolbar;
+            VerticalLayout {
+                padding-left: 10px; padding-right: 10px; padding-top: 4px; padding-bottom: 4px; spacing: 4px;
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: wrap;
+                    alignment: start;
+                    cross-axis-alignment: center;
+                    spacing: 2px;
+
+                    FormatButton {
+                        shape: EditIcons.undo; directional: true;
+                        enabled: !root.view.busy && root.view.fmt.can-undo;
+                        hint: @tr("Undo") + (Toolbar.mac ? " (Cmd+Z)" : " (Ctrl+Z)");
+                        trigger => { root.action("undo", ""); }
+                    }
+                    FormatButton {
+                        shape: EditIcons.redo; directional: true;
+                        enabled: !root.view.busy && root.view.fmt.can-redo;
+                        hint: @tr("Redo") + (Toolbar.mac ? " (Cmd+Y)" : " (Ctrl+Y)");
+                        trigger => { root.action("redo", ""); }
+                    }
+
+                    // Font family & size pickers
+                    ComboBox {
+                        width: 118px;
+                        height: 26px;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        model: ["Default", "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
+                        current-value: root.view.fmt.font-family == "" ? "Default" : root.view.fmt.font-family;
+                        accessible-label: @tr("Font");
+                        selected(v) => { root.action("font", v == "Default" ? "" : v); body-keys.focus(); }
+                    }
+                    ComboBox {
+                        width: 62px;
+                        height: 26px;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
+                        current-value: root.view.fmt.font-size > 0 ? ("" + root.view.fmt.font-size) : "14";
+                        accessible-label: @tr("Font size");
+                        selected(v) => { root.action("size", v); body-keys.focus(); }
+                    }
+                    FormatButton {
+                        label-text: "A-";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Decrease font size") + (Toolbar.mac ? " (Cmd+[)" : " (Ctrl+[)");
+                        trigger => { root.action("shrink-font", ""); }
+                    }
+                    FormatButton {
+                        label-text: "A+";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Increase font size") + (Toolbar.mac ? " (Cmd+])" : " (Ctrl+])");
+                        trigger => { root.action("grow-font", ""); }
+                    }
+
+                    // Inline styles
+                    FormatButton {
+                        shape: FormatIcons.bold;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.bold;
+                        hint: @tr("Bold") + (Toolbar.mac ? " (Cmd+B)" : " (Ctrl+B)");
+                        trigger => { root.action("bold", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.italic;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.italic;
+                        hint: @tr("Italic") + (Toolbar.mac ? " (Cmd+I)" : " (Ctrl+I)");
+                        trigger => { root.action("italic", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.underline;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.underline;
+                        hint: @tr("Underline") + (Toolbar.mac ? " (Cmd+U)" : " (Ctrl+U)");
+                        trigger => { root.action("underline", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.strikethrough;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.strikethrough;
+                        hint: @tr("Strikethrough");
+                        trigger => { root.action("strike", ""); }
+                    }
+                    FormatButton {
+                        label-text: "</>";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.code;
+                        hint: @tr("Code");
+                        trigger => { root.action("code", ""); }
+                    }
+
+                    // Text colour & highlight pickers
+                    FormatButton {
+                        label-text: "A";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.color-picker-open;
+                        indicator-color: root.view.fmt.has-color ? root.view.fmt.color : Colors.ink;
+                        hint: @tr("Font colour");
+                        trigger => {
+                            root.highlight-picker-open = false;
+                            root.color-picker-open = !root.color-picker-open;
+                        }
+                    }
+                    FormatButton {
+                        label-text: "ab";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.highlight-picker-open;
+                        indicator-color: root.view.fmt.has-highlight ? root.view.fmt.highlight : #fff100;
+                        hint: @tr("Highlight colour");
+                        trigger => {
+                            root.color-picker-open = false;
+                            root.highlight-picker-open = !root.highlight-picker-open;
+                        }
+                    }
+
+                    // Lists & Indent
+                    FormatButton {
+                        shape: FormatIcons.bullets; directional: true;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.bullets;
+                        hint: @tr("Bulleted list") + (Toolbar.mac ? " (Cmd+Shift+L)" : " (Ctrl+Shift+L)");
+                        trigger => { root.action("bullets", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.numbering; directional: true;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.numbers;
+                        hint: @tr("Numbered list") + (Toolbar.mac ? " (Cmd+Shift+O)" : " (Ctrl+Shift+O)");
+                        trigger => { root.action("numbers", ""); }
+                    }
+                    FormatButton {
+                        label-text: "⇤";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Decrease indent") + " (Shift+Tab)";
+                        trigger => { root.action("outdent", ""); }
+                    }
+                    FormatButton {
+                        label-text: "⇥";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Increase indent") + " (Tab)";
+                        trigger => { root.action("indent", ""); }
+                    }
+
+                    // Alignment & Direction
+                    FormatButton {
+                        shape: FormatIcons.align-start; directional: false;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.align == "left";
+                        hint: @tr("Align left") + (Toolbar.mac ? " (Cmd+L)" : " (Ctrl+L)");
+                        trigger => { root.action("align-left", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.align-center;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.align == "center";
+                        hint: @tr("Align center") + (Toolbar.mac ? " (Cmd+E)" : " (Ctrl+E)");
+                        trigger => { root.action("align-center", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.align-end; directional: false;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.align == "right";
+                        hint: @tr("Align right") + (Toolbar.mac ? " (Cmd+R)" : " (Ctrl+R)");
+                        trigger => { root.action("align-right", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.justify;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.align == "justify";
+                        hint: @tr("Justify") + (Toolbar.mac ? " (Cmd+J)" : " (Ctrl+J)");
+                        trigger => { root.action("align-justify", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.paragraph-ltr;
+                        enabled: !root.view.busy;
+                        selected: root.view.fmt.dir == "ltr";
+                        hint: @tr("Left-to-right text direction");
+                        trigger => { root.action("dir-ltr", ""); }
+                    }
+                    FormatButton {
+                        shape: FormatIcons.paragraph-rtl;
+                        enabled: !root.view.busy;
+                        selected: root.view.fmt.dir == "rtl";
+                        hint: @tr("Right-to-left text direction");
+                        trigger => { root.action("dir-rtl", ""); }
+                    }
+
+                    // Quote, HR, Link, Pictures, Clear formatting, Proofing, Plain text
+                    FormatButton {
+                        label-text: "❝";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.fmt.quote;
+                        hint: @tr("Quote");
+                        trigger => { root.action("quote", ""); }
+                    }
+                    FormatButton {
+                        label-text: "—";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Insert horizontal line");
+                        trigger => { root.action("hr", ""); }
+                    }
+                    FormatButton {
+                        shape: InsertIcons.link;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        selected: root.view.link-open;
+                        hint: @tr("Insert link") + (Toolbar.mac ? " (Cmd+K)" : " (Ctrl+K)");
+                        trigger => { root.action("toggle-link", ""); }
+                    }
+                    FormatButton {
+                        shape: InsertIcons.image;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Insert picture");
+                        trigger => { root.action("insert-picture", ""); }
+                    }
+                    Action {
+                        icon: Icons.paste;
+                        height: 28px;
+                        min-btn-width: 30px;
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Paste picture");
+                        trigger => { root.action("paste-picture", ""); }
+                    }
+                    FormatButton {
+                        label-text: "Tx";
+                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        hint: @tr("Clear formatting") + (Toolbar.mac ? " (Cmd+Space)" : " (Ctrl+Space)");
+                        trigger => { root.action("clear", ""); }
+                    }
+                    FormatButton {
+                        label-text: root.view.fmt.plain-text ? @tr("Rich") : @tr("Plain");
+                        enabled: !root.view.busy;
+                        selected: root.view.fmt.plain-text;
+                        hint: root.view.fmt.plain-text ? @tr("Switch to formatted HTML") : @tr("Switch to plain text");
+                        trigger => { root.action("toggle-plain", ""); }
+                    }
+                    ComboBox {
+                        width: 96px;
+                        height: 26px;
+                        enabled: !root.view.busy;
+                        model: root.spell-lang-labels;
+                        current-index: root.view.fmt.spell-lang == "en" ? 1
+                            : root.view.fmt.spell-lang == "ar" ? 2
+                            : root.view.fmt.spell-lang == "off" ? 3
+                            : 0;
+                        accessible-label: @tr("Proofing language");
+                        selected(_) => {
+                            if (!root.view.busy) {
+                                root.action("spell-lang",
+                                    self.current-index == 1 ? "en"
+                                    : self.current-index == 2 ? "ar"
+                                    : self.current-index == 3 ? "off"
+                                    : "auto");
+                                body-keys.focus();
+                            }
+                        }
+                    }
+                }
+
+                // Inline colour palette strip when opened.
+                if root.color-picker-open: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 5px;
+                    Label { text: @tr("Font colour:"); font-size: 11.5px; color: Colors.muted; }
+                    Action {
+                        text: @tr("Automatic"); height: 22px;
+                        trigger => { root.color-picker-open = false; root.action("color", ""); body-keys.focus(); }
+                    }
+                    for sw in root.text-colors: ColorSwatch {
+                        swatch: sw.c; label: sw.name;
+                        pick => { root.color-picker-open = false; root.action("color", sw.hex); body-keys.focus(); }
+                    }
+                }
+                if root.highlight-picker-open: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 5px;
+                    Label { text: @tr("Highlight:"); font-size: 11.5px; color: Colors.muted; }
+                    Action {
+                        text: @tr("None"); height: 22px;
+                        trigger => { root.highlight-picker-open = false; root.action("highlight", ""); body-keys.focus(); }
+                    }
+                    for sw in root.highlight-colors: ColorSwatch {
+                        swatch: sw.c; label: sw.name;
+                        pick => { root.highlight-picker-open = false; root.action("highlight", sw.hex); body-keys.focus(); }
+                    }
+                }
+
+                // Inline link editor strip (Ctrl+K or Link button).
+                if root.view.link-open: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 30px;
+                    Label { text: @tr("Link:"); font-size: 12px; color: Colors.muted; }
+                    link-input := LineEdit {
+                        horizontal-stretch: 1;
+                        horizontal-alignment: left;
+                        text: root.view.link-url;
+                        placeholder-text: "https://";
+                        accessible-label: @tr("Link address");
+                        edited(s) => { root.field-edited("link-url", s); }
+                        accepted(s) => { root.action("apply-link", s); body-keys.focus(); }
+                    }
+                    Action { text: @tr("Apply"); height: 26px; primary: true; trigger => { root.action("apply-link", link-input.text); body-keys.focus(); } }
+                    Action { text: @tr("Remove"); height: 26px; trigger => { root.action("remove-link", ""); body-keys.focus(); } }
+                    Action { text: @tr("Close"); height: 26px; trigger => { root.action("toggle-link", ""); body-keys.focus(); } }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Rich text editing surface (formatted while typing!).
+        editor-box := Rectangle {
+            vertical-stretch: 1;
+            background: Colors.paper;
+            clip: true;
+
+            property <length> tracked-body-x: self.absolute-position.x;
+            property <length> tracked-body-y: self.absolute-position.y;
+            property <length> tracked-body-w: self.width;
+            property <length> tracked-body-h: self.height;
+            changed tracked-body-x => { root.report-bounds(); }
+            changed tracked-body-y => { root.report-bounds(); }
+            changed tracked-body-w => { root.report-bounds(); }
+            changed tracked-body-h => { root.report-bounds(); }
+
+            body-scroll := ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: max(120px, self.visible-width);
+                content-height: max(self.visible-height, root.view.content-height);
+
+                property <length> tracked-w: self.visible-width;
+                property <length> tracked-h: self.visible-height;
+                property <length> tracked-sy: -self.content-y;
+                changed tracked-w => { root.editor-resized(self.tracked-w); }
+                changed tracked-h => { root.viewport-scrolled(self.tracked-sy, self.tracked-h); }
+                changed tracked-sy => { root.viewport-scrolled(self.tracked-sy, self.tracked-h); }
+                init => {
+                    root.editor-resized(self.visible-width);
+                    root.viewport-scrolled(0px, self.visible-height);
+                }
+
+                property <length> caret-y-track: root.view.caret-y;
+                changed caret-y-track => {
+                    if (self.caret-y-track + self.content-y < 8px) {
+                        self.content-y = -max(0px, self.caret-y-track - 12px);
+                    }
+                    if (self.caret-y-track + root.view.caret-h + self.content-y > self.visible-height - 12px) {
+                        self.content-y = -(self.caret-y-track + root.view.caret-h - self.visible-height + 24px);
+                    }
+                }
+
+                body-canvas := Rectangle {
+                    width: body-scroll.content-width;
+                    height: body-scroll.content-height;
+                    background: transparent;
+
+                    body-keys := FocusScope {
+                        width: parent.width;
+                        height: parent.height;
+                        accessible-role: text-input;
+                        accessible-label: @tr("Message body");
+                        accessible-description: root.view.accessible-format;
+                        accessible-value: root.view.accessible-text;
+                        accessible-enabled: !root.view.busy;
+                        accessible-action-set-value(v) => { if (!root.view.busy) { root.editor-set-value(v); } }
+                        accessible-action-set-selection-offsets(a, f) => { root.editor-set-selection(a, f); }
+
+                        // Visually transparent multiline TextInput exposed to Slint's AccessKit
+                        // adapter (`find_exposed_text_input`), publishing Role::MultilineTextInput,
+                        // TextRuns, and exact UTF-8 selection/caret offsets for mixed Arabic & English.
+                        a11y-mirror := TextInput {
+                            accessible-role: none;
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            single-line: false;
+                            read-only: true;
+                            enabled: false;
+                            color: transparent;
+                            selection-background-color: transparent;
+                            selection-foreground-color: transparent;
+                            text: root.view.accessible-text;
+                        }
+                        property <int> a11y-sync: root.view.accessible-tick;
+                        changed a11y-sync => {
+                            a11y-mirror.set-selection-offsets(
+                                root.view.accessible-anchor,
+                                root.view.accessible-focus,
+                            );
+                        }
+                        init => {
+                            a11y-mirror.set-selection-offsets(
+                                root.view.accessible-anchor,
+                                root.view.accessible-focus,
+                            );
+                        }
+
+                        changed has-focus => {
+                            root.editor-focused = self.has-focus;
+                            root.caret-blink = true;
+                            root.editor-focus-changed(self.has-focus);
+                        }
+                        key-pressed(e) => {
+                            root.caret-blink = true;
+                            if (root.key-pressed(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    // 1. Background block decorations (CodeBg, QuoteBar, HR, TextHighlight)
+                    for d in root.decor: Rectangle {
+                        visible: d.kind == 1 || d.kind == 2 || d.kind == 3 || d.kind == 4;
+                        x: d.x; y: d.y; width: d.w; height: d.h;
+                        border-radius: d.kind == 2 ? 5px : d.kind == 1 ? 1.5px : 0px;
+                        background: d.kind == 1 ? Colors.accent
+                            : d.kind == 2 ? Colors.list
+                            : d.kind == 3 ? Colors.edge
+                            : d.has-color ? d.color
+                            : transparent;
+                    }
+
+                    // 2. Selection highlights
+                    for sel in root.selection-rects: Rectangle {
+                        x: sel.x; y: sel.y; width: sel.w; height: sel.h;
+                        background: Colors.accent.with-alpha(0.24);
+                    }
+
+                    // 3. List bullet / number markers
+                    for d in root.decor: Text {
+                        visible: d.kind == 0;
+                        x: d.x; y: d.y; width: d.w; height: d.h;
+                        text: d.text;
+                        color: Colors.muted;
+                        font-size: 13px;
+                        horizontal-alignment: d.rtl ? left : right;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    // 4. Positioned formatted text runs
+                    for run in root.runs: Text {
+                        x: run.x; y: run.y; width: run.w; height: run.h;
+                        text: run.text;
+                        font-family: run.font-family;
+                        font-size: run.font-size;
+                        font-weight: run.bold ? 700 : 400;
+                        font-italic: run.italic;
+                        color: run.is-link ? Colors.accent
+                            : run.has-color ? run.color
+                            : Colors.ink;
+                        horizontal-alignment: run.rtl ? right : left;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    // 5. Underline, Strikethrough, IME preedit, Spellcheck red underline
+                    for d in root.decor: Rectangle {
+                        visible: d.kind == 5 || d.kind == 6 || d.kind == 7 || d.kind == 8;
+                        x: d.x; y: d.y; width: d.w; height: d.h;
+                        background: d.kind == 8 ? #d13438
+                            : d.kind == 7 ? Colors.accent
+                            : d.has-color ? d.color
+                            : Colors.ink;
+                    }
+
+                    // 6. Inline pictures
+                    for pic in root.pictures: Rectangle {
+                        x: pic.x; y: pic.y; width: pic.w; height: pic.h;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: Colors.edge;
+                        clip: true;
+                        accessible-role: image;
+                        accessible-label: pic.alt != "" ? pic.alt : @tr("Inline picture");
+                        Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: pic.image;
+                            image-fit: contain;
+                        }
+                    }
+
+                    // 7. Caret
+                    if root.editor-focused && root.caret-blink && root.view.caret-visible: Rectangle {
+                        x: root.view.caret-x;
+                        y: root.view.caret-y;
+                        width: 2px;
+                        height: max(16px, root.view.caret-h);
+                        background: Colors.accent;
+                    }
+
+                    // Pointer interaction layer
+                    body-touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: text;
+                        changed has-hover => { root.editor-hover-body(self.has-hover); }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                body-keys.focus();
+                                root.caret-blink = true;
+                                root.color-picker-open = false;
+                                root.highlight-picker-open = false;
+                                if (abs(self.mouse-x - root.last-click-x) < 6px && abs(self.mouse-y - root.last-click-y) < 6px) {
+                                    root.click-count += 1;
+                                } else {
+                                    root.click-count = 1;
+                                }
+                                root.last-click-x = self.mouse-x;
+                                root.last-click-y = self.mouse-y;
+                                root.dragging = true;
+                                root.editor-pointer-down(self.mouse-x, self.mouse-y, e.modifiers.shift, root.click-count);
+                            } else if (e.kind == PointerEventKind.move && root.dragging) {
+                                root.editor-pointer-move(self.mouse-x, self.mouse-y);
+                            } else if (e.kind == PointerEventKind.up) {
+                                root.dragging = false;
+                                root.editor-pointer-up();
+                            }
+                        }
+                    }
+
+                    // Spellcheck suggestion popup anchored near clicked misspelled word.
+                    if root.view.spell-word != "": Rectangle {
+                        x: clamp(root.view.spell-popup-x, 8px, max(8px, body-canvas.width - self.width - 8px));
+                        y: clamp(root.view.spell-popup-y, 8px, max(8px, body-canvas.height - self.height - 8px));
+                        width: 196px;
+                        background: Colors.paper;
+                        border-width: 1px;
+                        border-color: Colors.edge;
+                        border-radius: 6px;
+                        drop-shadow-color: #0004;
+                        drop-shadow-blur: 8px;
+                        drop-shadow-offset-y: 2px;
+                        VerticalLayout {
+                            padding: 6px; spacing: 3px;
+                            Label { text: @tr("Spelling: {}", root.view.spell-word); font-size: 11.5px; color: Colors.muted; font-weight: 600; }
+                            if root.spell-suggestions.length == 0: Label {
+                                text: @tr("No suggestions");
+                                font-size: 12px; color: Colors.muted;
+                            }
+                            for sug in root.spell-suggestions: Action {
+                                text: sug; height: 26px;
+                                trigger => { root.apply-spell(sug); body-keys.focus(); }
+                            }
+                            Rectangle { height: 1px; background: Colors.edge; }
+                            FlexboxLayout {
+                                flex-direction: Dir.row; flex-wrap: no-wrap; spacing: 4px;
+                                Action { text: @tr("Ignore"); height: 24px; trigger => { root.action("spell-ignore", root.view.spell-word); body-keys.focus(); } }
+                                Action { text: @tr("Add"); height: 24px; trigger => { root.action("spell-add", root.view.spell-word); body-keys.focus(); } }
+                                Action { text: "×"; height: 24px; min-btn-width: 24px; hint: @tr("Close"); trigger => { root.action("spell-close", ""); body-keys.focus(); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drag-and-drop visual overlay.
+            if root.view.drop-hover: Rectangle {
+                x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                border-radius: 8px;
+                border-width: 2px;
+                border-color: Colors.accent;
+                background: Colors.accent.with-alpha(0.10);
+                Label {
+                    text: @tr("Drop files to attach, or drop pictures into the message body");
+                    color: Colors.accent;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Quoted original summary strip (quoted mail survives editing!).
+        if root.view.has-quote: Rectangle {
+            background: Colors.list;
+            height: 32px;
+            FlexboxLayout {
+                flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
+                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                Label {
+                    text: root.view.quote-summary != "" ? root.view.quote-summary : @tr("Quoted original message included");
+                    color: Colors.muted;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                }
+                Action {
+                    text: @tr("Remove quoted message");
+                    height: 24px;
+                    enabled: !root.view.busy;
+                    trigger => { root.action("remove-quote", ""); }
+                }
+            }
+            Rectangle { y: 0px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Attachments strip.
+        if root.files.length > 0: Rectangle {
+            background: Colors.list;
+            VerticalLayout {
+                padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px; spacing: 4px;
+                FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+                    for f in root.files: Rectangle {
+                        height: 26px;
+                        width: min(260px, fname.preferred-width + fsize.preferred-width + 58px);
+                        border-radius: 13px;
+                        background: Colors.paper;
+                        border-width: 1px;
+                        border-color: Colors.edge;
+                        FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
+                            padding-left: 8px; padding-right: 4px; spacing: 5px;
+                            Image { width: 13px; height: 13px; source: f.inline ? Icons.picture : Icons.attach; colorize: Colors.muted; }
+                            fname := Label { text: f.name; font-size: 12px; horizontal-stretch: 1; }
+                            fsize := Label { text: f.size; font-size: 11px; color: Colors.muted; }
+                            Action {
+                                text: "×";
+                                height: 20px;
+                                min-btn-width: 20px;
+                                enabled: !root.view.busy;
+                                hint: @tr("Remove {}", f.name);
+                                trigger => { root.remove-file(f.id); }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { y: 0px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+
+        // Status line for errors / notices inside compose.
+        if root.view.status != "": Rectangle {
+            height: 28px;
+            background: Colors.toolbar;
+            Label {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: root.view.status;
+                color: Colors.muted;
+                font-size: 12px;
+            }
+            Rectangle { y: 0px; height: 1px; width: parent.width; background: Colors.edge; }
+        }
+    }
+
+    // Session-scoped Proton recipient key-change prompt (belongs strictly to this pane or pop-out window).
+    if root.view.key-change-open: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        background: #00000055;
+        TouchArea { width: parent.width; height: parent.height; }
+        Rectangle {
+            width: min(560px, max(320px, parent.width - 40px));
+            height: min(max(300px, parent.height - 48px), 520px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Colors.edge;
+            background: Colors.paper;
+            drop-shadow-color: #0005;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 4px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Label {
+                    text: @tr("Recipient key changed");
+                    color: Colors.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: Dir.start;
+                }
+                Label {
+                    text: root.view.key-change-prompt;
+                    color: Colors.body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.start;
+                    accessible-role: text;
+                    accessible-label: root.view.key-change-prompt;
+                }
+                if root.key-change-rows.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 110px;
+                    background: Colors.list;
+                    border-width: kc-list-focus.has-focus ? 2px : 1px;
+                    border-color: kc-list-focus.has-focus ? Colors.accent : Colors.edge;
+                    border-radius: 6px;
+                    kc-list-focus := FocusScope {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        accessible-role: list;
+                        accessible-label: @tr("Changed recipient keys");
+                        kc-scroll := ScrollView {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            content-width: self.width;
+                            property <int> scroll-tick: root.key-changes-scroll-tick;
+                            changed scroll-tick => {
+                                if (root.key-changes-scroll-dir == "down" || root.key-changes-scroll-dir == "page-down" || root.key-changes-scroll-dir == "end") {
+                                    self.content-y = max(
+                                        min(0px, self.visible-height - self.content-height),
+                                        root.key-changes-scroll-dir == "end"
+                                            ? -1000000000px
+                                            : self.content-y - (root.key-changes-scroll-dir == "page-down" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                } else if (root.key-changes-scroll-dir == "up" || root.key-changes-scroll-dir == "page-up" || root.key-changes-scroll-dir == "home") {
+                                    self.content-y = min(
+                                        0px,
+                                        root.key-changes-scroll-dir == "home"
+                                            ? 0px
+                                            : self.content-y + (root.key-changes-scroll-dir == "page-up" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 8px;
+                                spacing: 6px;
+                                for item in root.key-change-rows: Rectangle {
+                                    border-radius: 4px;
+                                    background: Colors.paper;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Label {
+                                            text: item.recipient;
+                                            color: Colors.ink;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.recipient;
+                                        }
+                                        Label {
+                                            text: item.detail;
+                                            color: Colors.body;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.detail;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: no-wrap;
+                    alignment: end;
+                    spacing: 8px;
+                    kc-cancel-scope := FocusScope {
+                        property <int> tick: root.view.key-change-focus-tick;
+                        init => { self.focus(); }
+                        changed tick => { self.focus(); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Return || e.text == " ") {
+                                root.action("key-change-cancel", "");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        Action {
+                            text: @tr("Cancel");
+                            height: 30px;
+                            trigger => { root.action("key-change-cancel", ""); }
+                        }
+                    }
+                    Action {
+                        text: @tr("Trust new key & send");
+                        primary: true;
+                        height: 30px;
+                        trigger => { root.action("key-change-trust", ""); }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+// Popped-out compose window: allows writing multiple messages side by side and
+// reading other mail in the main window at the same time.
+export component ComposeWindow inherits Window {
+    in property <ComposeView> view;
+    in property <[string]> account-choices;
+    in property <[string]> schedule-preset-labels;
+    in property <[string]> spell-lang-labels;
+    in property <[RecipientChip]> to-chips;
+    in property <[RecipientChip]> cc-chips;
+    in property <[RecipientChip]> bcc-chips;
+    in property <[AutocompleteItem]> autocomplete-items;
+    in property <[ComposeRun]> runs;
+    in property <[ComposeDecor]> decor;
+    in property <[ComposeRect]> selection-rects;
+    in property <[ComposePicture]> pictures;
+    in property <[ComposeFileRow]> files;
+    in property <[string]> spell-suggestions;
+    in property <[KeyChangeRow]> key-change-rows;
+    in-out property <bool> dark;
+    in-out property <bool> rtl;
+
+    callback action(string, string);
+    callback switch-account(int);
+    callback field-edited(string, string);
+    callback recipient-focus(int, bool);
+    callback remove-recipient(int, string);
+    callback pick-autocomplete(int, string);
+    callback dismiss-autocomplete();
+    callback hover-autocomplete(int);
+    callback recipient-key(int, string, bool, bool, bool) -> bool;
+    callback key-pressed(string, bool, bool, bool) -> bool;
+    callback editor-pointer-down(length, length, bool, int);
+    callback editor-pointer-move(length, length);
+    callback editor-pointer-up();
+    callback editor-hover-body(bool);
+    callback editor-resized(length);
+    callback viewport-scrolled(length, length);
+    callback bounds-changed(length, length, length, length, length, length, length, length);
+    callback editor-focus-changed(bool);
+    callback editor-set-value(string);
+    callback editor-set-selection(int, int);
+    callback remove-file(string);
+    callback apply-spell(string);
+
+    title: root.view.title != "" ? root.view.title : @tr("New message");
+    preferred-width: 820px;
+    preferred-height: 680px;
+    min-width: 520px;
+    min-height: 420px;
+    background: Colors.paper;
+    default-font-family: BareedTheme.font;
+
+    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed rtl => { Dir.rtl = rtl; }
+    init => {
+        Colors.dark = dark;
+        Dir.rtl = rtl;
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+        pane.focus-body();
+    }
+
+    pane := ComposePane {
+        width: parent.width;
+        height: parent.height;
+        view: root.view;
+        account-choices: root.account-choices;
+        schedule-preset-labels: root.schedule-preset-labels;
+        spell-lang-labels: root.spell-lang-labels;
+        to-chips: root.to-chips;
+        cc-chips: root.cc-chips;
+        bcc-chips: root.bcc-chips;
+        autocomplete-items: root.autocomplete-items;
+        runs: root.runs;
+        decor: root.decor;
+        selection-rects: root.selection-rects;
+        pictures: root.pictures;
+        files: root.files;
+        spell-suggestions: root.spell-suggestions;
+        key-change-rows: root.key-change-rows;
+
+        action(name, arg) => { root.action(name, arg); }
+        switch-account(idx) => { root.switch-account(idx); }
+        field-edited(field, val) => { root.field-edited(field, val); }
+        recipient-focus(fi, foc) => { root.recipient-focus(fi, foc); }
+        remove-recipient(fi, addr) => { root.remove-recipient(fi, addr); }
+        pick-autocomplete(fi, addr) => { root.pick-autocomplete(fi, addr); }
+        dismiss-autocomplete() => { root.dismiss-autocomplete(); }
+        hover-autocomplete(j) => { root.hover-autocomplete(j); }
+        recipient-key(fi, t, c, s, a) => { return root.recipient-key(fi, t, c, s, a); }
+        key-pressed(t, c, s, a) => { return root.key-pressed(t, c, s, a); }
+        editor-pointer-down(x, y, s, n) => { root.editor-pointer-down(x, y, s, n); }
+        editor-pointer-move(x, y) => { root.editor-pointer-move(x, y); }
+        editor-pointer-up() => { root.editor-pointer-up(); }
+        editor-hover-body(h) => { root.editor-hover-body(h); }
+        editor-resized(w) => { root.editor-resized(w); }
+        viewport-scrolled(sy, vh) => { root.viewport-scrolled(sy, vh); }
+        bounds-changed(px, py, pw, ph, bx, by, bw, bh) => { root.bounds-changed(px, py, pw, ph, bx, by, bw, bh); }
+        editor-focus-changed(f) => { root.editor-focus-changed(f); }
+        editor-set-value(v) => { root.editor-set-value(v); }
+        editor-set-selection(a, f) => { root.editor-set-selection(a, f); }
+        remove-file(id) => { root.remove-file(id); }
+        apply-spell(s) => { root.apply-spell(s); }
+    }
+
+    TipBubble {
+        bounds-width: root.width;
+        bounds-height: root.height;
+    }
+}

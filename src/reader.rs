@@ -46,6 +46,12 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    /// Loads the full editable draft record (bounded to `MAX_EDITABLE_DRAFT_BYTES`)
+    /// so drafts longer than the 8,192-character Detail preview page reopen intact.
+    EditDraft {
+        account: String,
+        id: String,
+    },
     #[cfg_attr(not(test), allow(dead_code))]
     Month {
         account: String,
@@ -65,6 +71,7 @@ pub enum Query {
 pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
+    EditDraft(Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
         String,
@@ -89,7 +96,7 @@ pub enum Lane {
 impl Query {
     pub fn lane(&self) -> Lane {
         match self {
-            Query::Detail { .. } => Lane::Detail,
+            Query::Detail { .. } | Query::EditDraft { .. } => Lane::Detail,
             Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
@@ -257,6 +264,25 @@ impl Reader {
         let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
         Self { generations: Default::default(), list: slot(), detail: slot(), pictures: None, threads: vec![] }
     }
+    /// A manual reader whose picture permission/fetch worker is live against `store`.
+    #[cfg(test)]
+    pub fn manual_with_pictures(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
+        let generations = Arc::new(Generations::default());
+        let (pictures, picture_thread) = crate::pictures::Worker::new(
+            store,
+            ui,
+            generations.detail_epoch(),
+            generations.picture_epoch(),
+        );
+        let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
+        Self {
+            generations,
+            list: slot(),
+            detail: slot(),
+            pictures: Some(pictures),
+            threads: vec![picture_thread],
+        }
+    }
     /// The newest request of `lane` not yet taken, while it is current.
     #[cfg(test)]
     pub fn take(&self, lane: Lane) -> Option<(u64, Query)> {
@@ -286,10 +312,13 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
+        (_, Ok(Data::EditDraft(record))) => {
+            w.open_loaded_draft_for_edit(generation, record, ui)
+        }
         (_, Ok(Data::Detail(i, value, interim))) => {
             let blocked = value["pictureBlock"].as_str().map(str::to_owned);
             let expected = blocked.is_none();
-            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_owned();
             let result = w.detail_arrived(generation, i, value, ui);
             if result.is_ok() {
                 // Pictures already shown were allowed: only the worker may take them back.
@@ -341,6 +370,26 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::EditDraft { account, id } => {
+            let mut record = store.record(&account, "drafts", &id)?;
+            // T4: judge size on the editable document ONLY using the exact same
+            // validation function used at Save (`compose::finish`), so derived text
+            // (list markers, quotes, `[Picture]` expansions) never causes a refusal.
+            crate::rich_editor::RichDocument::validate_draft_for_editor(&record)?;
+            if let Some(fields) = record.as_object_mut() {
+                fields.remove("quoteHtml");
+                fields.remove("quoteText");
+                let files = fields.remove("attachments");
+                let loaded = files.as_ref().is_some_and(Value::is_array);
+                fields.insert("attachmentsCached".into(), Value::Bool(loaded));
+                let list = files
+                    .as_ref()
+                    .map(crate::attachments::summary)
+                    .unwrap_or_else(|| Value::Array(vec![]));
+                fields.insert("attachmentList".into(), list);
+            }
+            Ok(Data::EditDraft(record))
+        }
         Query::Month {
             account,
             anchor,
@@ -439,10 +488,11 @@ fn read_selected(
                     // The UI thread gets names and sizes; the files stay in the store.
                     fields.remove("quoteHtml");
                     fields.remove("quoteText");
-                    // Only small, editable drafts cross the event-loop boundary.
+                    // Only small, editable drafts cross the event-loop boundary in Detail previews.
                     if fields.get("editorText").and_then(Value::as_str).is_some_and(|s| s.chars().take(8193).count() > 8192) {
                         fields.remove("editorText");
                         fields.remove("formats");
+                        fields.insert("editorTextTruncated".into(), Value::Bool(true));
                     }
                     let files = fields.remove("attachments");
                     let loaded = files.as_ref().is_some_and(Value::is_array);
@@ -562,11 +612,23 @@ fn read_selected(
                                     .flatten()
                                     .unwrap_or_default();
                             }
-                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
-                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                            // T2: keep raw sender unmodified (never lowercase before trust/block
+                            // decisions so Kelvin U+212A etc. can never fold into an allowed sender).
+                            let sender = fields
+                                .get("from")
+                                .and_then(|v| v.pointer("/emailAddress/address"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
                             let html = pictures.clone();
                             use sha2::{Digest, Sha256};
-                            let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
+                            let permission = consent.is_some_and(|(message, from)| {
+                                message == id
+                                    && (from.trim() == sender
+                                        || (crate::junk::RawSender::new(&sender).trust_key().is_some()
+                                            && from.trim().eq_ignore_ascii_case(&sender)))
+                            });
                             // Install the text in the same event-loop turn as the
                             // detail. Never wait for permission I/O or a decoder.
                             // Only mark `pictureJobPending = true` when `layout(&html)` actually
