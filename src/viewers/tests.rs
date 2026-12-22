@@ -1104,7 +1104,7 @@ fn child_entry() {
                 if std::env::var_os("PATH").is_some() {
                     done |= 16;
                 }
-                if std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg("--help").output().is_ok() {
+                if maktab_kit::update::command_without_console(std::env::current_exe().unwrap_or_default()).arg("--help").output().is_ok() {
                     done |= 32;
                 }
                 // Where the system says it may keep things of its own: on
@@ -1193,7 +1193,7 @@ impl Sibling {
     fn start() -> Sibling {
         let me = std::env::current_exe().unwrap();
         Sibling(
-            std::process::Command::new(me)
+            maktab_kit::update::command_without_console(me)
                 .args(["viewers::tests::child_entry", "--exact", "--nocapture"])
                 .env(SIBLING, "1")
                 .stdout(std::process::Stdio::null())
@@ -1547,7 +1547,7 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_calls_refused_on_the_mac_are_the_ones_named() {
-    let sdk = std::process::Command::new("xcrun").arg("--show-sdk-path").output().unwrap();
+    let sdk = maktab_kit::update::command_without_console("xcrun").arg("--show-sdk-path").output().unwrap();
     let sdk = String::from_utf8(sdk.stdout).unwrap();
     let header = std::fs::read_to_string(std::path::Path::new(sdk.trim()).join("usr/include/sys/syscall.h")).unwrap();
     let defined: BTreeMap<&str, u32> = header
@@ -1656,7 +1656,7 @@ fn a_container_windows_would_not_delete_is_tried_again() {
 #[test]
 fn a_leftover_container_is_known_by_its_bareeds_number_and_start() {
     let name = |pid: u32, began: u64| format!("HamzaLabs.Bareed.AttachmentViewer.{pid}.{began:x}.0123abcd");
-    let mut other = std::process::Command::new("cmd")
+    let mut other = maktab_kit::update::command_without_console("cmd")
         .args(["/c", "ping", "-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .spawn()

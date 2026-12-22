@@ -55,7 +55,7 @@ switch ($Case) {
   { $_ -in "legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-failure" } {
     $modern = $Case -eq "legacy-failure"
     $rollback = $Case -in "rollback-0.6.34","rollback-0.6.57"
-    $failure = $modern -or $rollback -or $Case -eq "legacy-0.6.34"
+    $failure = $modern -or $rollback
     $expectsFlag = $modern -or $Case -eq "rollback-0.6.57"
     $installed = switch ($Case) {
       "legacy-failure"  { "999.0.0" }
@@ -106,8 +106,8 @@ switch ($Case) {
         }
       }
       $arguments = "--update en Dark invalid"
-    } elseif ($failure -and !$modern) {
-      # An unmanaged backup makes the real bare update fail after closing Bareed.
+    } elseif ($Case -eq "legacy-0.6.34") {
+      # An empty backup left by a prior update must allow the swap.
       New-Item -ItemType Directory -Path $previous | Out-Null
     }
     $p = Start-Iso $Setup $arguments
@@ -121,7 +121,7 @@ switch ($Case) {
     if ($expectsFlag -and !(Wait-Event -SourceIdentifier $eventId -Timeout 10)) {
       throw "relaunched desktop did not consume the failure reason"
     }
-    if ((Test-Path "$App\old-install") -ne $failure -or
+    if ((Get-Content "$App\old-install" -Raw) -ne "legacy" -or
         (Get-Content "$App\.bareed-version").Trim() -ne $wanted) {throw "wrong legacy installation after update"}
     Start-Sleep 3
     if (!(Get-Bareed | Where-Object ProcessId -eq $b.ProcessId)) { throw "relaunched client exited" }

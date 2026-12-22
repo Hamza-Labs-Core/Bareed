@@ -634,7 +634,7 @@ impl Ready {
 
     fn spawn(self, configure: impl FnOnce(&mut Command)) -> Result<std::process::Child> {
         let child = self.with_verified(|exe| {
-            let mut cmd = Command::new(exe);
+            let mut cmd = maktab_kit::update::command_without_console(exe);
             cmd.arg("--update").current_dir(std::env::temp_dir());
             configure(&mut cmd);
             cmd.arg(format!("{}:{}", self.asset.sha256, self.asset.size));
@@ -749,7 +749,7 @@ fn finish(ui: &Desktop, ready: Ready, store: std::sync::Arc<crate::store::Store>
                 }
                 if std::env::current_exe()
                     .and_then(|exe| {
-                        Command::new(exe)
+                        maktab_kit::update::command_without_console(exe)
                             .arg(crate::install_paths::UPDATE_FAILED)
                             .spawn()
                     })
@@ -1887,7 +1887,7 @@ mod tests {
         let ready = Ready { version: "1.0.0".into(), path, asset };
         ready.with_verified(|exe| {
             assert!(fs::OpenOptions::new().write(true).open(exe)?.set_len(0).is_err());
-            assert!(Command::new(exe).status()?.success());
+            assert!(maktab_kit::update::command_without_console(exe).status()?.success());
             Ok(())
         }).unwrap();
         assert!(ready.spawn(|_| {}).unwrap().wait().unwrap().success());
@@ -2119,7 +2119,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
-        let out = Command::new(std::env::current_exe().unwrap())
+        let out = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .output()
@@ -2554,7 +2554,7 @@ mod tests {
         partial.save(&target).unwrap();
 
         let link = tmp.path().join("updates-link");
-        let status = std::process::Command::new("cmd")
+        let status = maktab_kit::update::command_without_console("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(&target)

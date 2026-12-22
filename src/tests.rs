@@ -204,7 +204,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     use std::{
         io::Read,
         net::TcpListener,
-        process::{Child, Command},
+        process::Child,
         thread,
         time::Duration,
     };
@@ -250,7 +250,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
         .find(|exe| exe.parent().is_some_and(|d| d.ends_with("release")) && exe.is_file())
         .expect("Build the release executable first");
     let mut app = FixtureProcess(
-        Command::new(exe)
+        maktab_kit::update::command_without_console(exe)
             .arg("--data-dir")
             .arg(tmp.path())
             .spawn()
@@ -18800,7 +18800,7 @@ fn hint_only_profile_and_redirected_root() {
     std::fs::create_dir(&victim).unwrap();
     let link = tmp.path().join("link");
     #[cfg(windows)]
-    assert!(std::process::Command::new("cmd")
+    assert!(maktab_kit::update::command_without_console("cmd")
         .args(["/d", "/c", "mklink", "/J"])
         .arg(&link)
         .arg(&victim)

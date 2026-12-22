@@ -120,8 +120,21 @@ fn is_version(v: &str) -> bool {
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn helper(program: impl AsRef<OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        let mut command = command;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 fn cmd(program: impl AsRef<OsStr>, args: &[&str]) -> Command {
-    let mut c = Command::new(program);
+    let mut c = crate::helper(program);
     c.args(args);
     c
 }
@@ -157,7 +170,7 @@ fn authenticode(path: &Path) -> Result {
     };
     let signtool = env::var_os("BAREED_SIGNTOOL").unwrap_or_else(|| "signtool".into());
     let sign = || {
-        let mut c = Command::new(&signtool);
+        let mut c = crate::helper(&signtool);
         c.args(["sign", "/sha1", &thumbprint, "/fd", "sha256", "/tr", TIMESTAMP_URL, "/td", "sha256", "/d", "Bareed", "/du", "https://bareed.hamzalabs.dev"])
             .arg(path);
         status(c)
@@ -172,14 +185,14 @@ fn authenticode(path: &Path) -> Result {
         thread::sleep(Duration::from_secs(10 * attempt));
         attempt += 1;
     }
-    let mut verify = Command::new(&signtool);
+    let mut verify = crate::helper(&signtool);
     verify.args(["verify", "/pa", "/tw"]).arg(path);
     status(verify)
 }
 
 /// Run a system tool with a mix of text and path arguments.
 fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
-    let mut c = Command::new(program);
+    let mut c = crate::helper(program);
     c.args(args.iter().map(|a| a.as_ref()));
     status(c)
 }
@@ -478,7 +491,7 @@ fn test_setup(target: &str) -> Result {
         env::set_var("BAREED_TEST_REGISTRY_ROOT", format!(r"HKCU\{}", key.0));
     }
     for _ in 0..2 {
-        let mut c = Command::new(&setup);
+        let mut c = crate::helper(&setup);
         c.arg("--quiet");
         if target == "windows-x64" {
             // Both, so a test install never touches the real Start menu or app folder.
@@ -551,7 +564,7 @@ fi
             }
             fs::rename(base.join("current"), &previous)?;
             let launcher = base.join(".bareed-recover");
-            let launch = || Command::new(&launcher).arg("--launch")
+            let launch = || crate::helper(&launcher).arg("--launch")
                 .env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share")).spawn();
             let mut first = launch()?;
             let mut second = launch()?;
@@ -575,7 +588,7 @@ fi
             let staged = h.join("BareedSetup");
             fs::copy(&setup, &staged)?;
             let log = h.join("setup-stderr");
-            let mut command = Command::new(&staged);
+            let mut command = crate::helper(&staged);
             command.arg("--update").env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share"))
                 .stderr(fs::File::create(&log)?);
             if legacy {
@@ -608,7 +621,8 @@ fi
             if !fs::read_to_string(&log)?.contains("A newer version is already installed.") {
                 return Err(format!("Setup stopped before downgrade validation (legacy={legacy})").into());
             }
-            if fs::read_to_string(&reason)? != "A newer version is already installed." {
+            // Check the entire versioned handoff, including its ownership header.
+            if fs::read(&reason)? != b"maktab-update-failure-v1\nA newer version is already installed." {
                 return Err("Automatic setup did not reach the version check".into());
             }
         }
@@ -677,7 +691,7 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     if legacy.is_none() && env::var_os("CI").is_some() {
         return Err(format!("CI requires released {old} installer in {fixture}; refusing to substitute current setup").into());
     }
-    let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
+    let mut install = crate::helper(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
     install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
     status(install)?;
     if legacy.is_none() {
@@ -688,11 +702,18 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     }
     let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
     let original = sha256(&current.join(relative))?;
+    // Pre-manifest Linux executables cannot be authenticated as kit-owned.
+    // The kit preserves them next to the replacement on a name collision.
+    let old_image = if !mac && !current.join(".maktab-manifest").exists() {
+        current.join("Bareed (kept)")
+    } else {
+        base.join(".bareed-previous").join(relative)
+    };
     let staged = h.join("BareedSetup");
     fs::copy(setup, &staged)?;
     let expected = format!("{}:{}", sha256(&staged)?, fs::metadata(&staged)?.len());
     let (args, unlink_after_spawn) = legacy_update_args(old, &expected);
-    let mut update = Command::new(&staged)
+    let mut update = crate::helper(&staged)
         .args(&args)
         .env("HOME", h)
         .env("XDG_DATA_HOME", &data)
@@ -718,7 +739,7 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let payload = if mac { packaged.join("Bareed.app") } else { packaged };
     if fs::read_to_string(&marker)?.trim() != version
         || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
-        || sha256(&base.join(".bareed-previous").join(relative))? != original
+        || sha256(&old_image)? != original
     {
         return Err("Legacy setup did not replace the installation".into());
     }
@@ -772,7 +793,7 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     // A request file left by a setup that was killed must not close Bareed.
     fs::write(h.join("Local/Programs/Bareed/.bareed-quit"), b"")?;
     // Started like the Start menu shortcut does, from its own folder.
-    let mut running = Command::new(app)
+    let mut running = crate::helper(app)
         .current_dir(app.parent().ok_or("No install folder")?)
         .arg("--data-dir")
         .arg(profile.path())
@@ -796,7 +817,7 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     if let Some(s) = running.try_wait()? {
         return Err(format!("A leftover setup request closed Bareed ({s})").into());
     }
-    let mut c = Command::new(setup);
+    let mut c = crate::helper(setup);
     // Like an update Bareed started: setup begins inside the folder it moves.
     c.args(["--quiet", "--close"])
         .current_dir(app.parent().ok_or("No install folder")?)
@@ -843,7 +864,7 @@ struct TestKey(String);
 impl Drop for TestKey {
     fn drop(&mut self) {
         if cfg!(windows) {
-            let _ = Command::new("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+            let _ = crate::helper("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
                 .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
     }
@@ -851,7 +872,7 @@ impl Drop for TestKey {
 
 /// One value of the test install's Settings > Apps entry, as `reg` prints it.
 fn listed(key: &TestKey, name: &str) -> Option<String> {
-    let out = Command::new("reg")
+    let out = crate::helper("reg")
         .args(["query", &format!(r"HKCU\{}\Uninstall\Bareed", key.0), "/v", name])
         .output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -877,14 +898,16 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     let profile = h.join("Local/Bareed/Desktop");
     fs::create_dir_all(profile.join("updates"))?;
     fs::write(profile.join("keep-me"), b"mail")?;
-    fs::write(profile.join("updates/BareedSetup-test.exe"), b"staged")?;
-    let mut c = Command::new(&uninstaller);
+    fs::write(profile.join("updates/BareedSetup-Ab12Cd.exe"), b"staged")?;
+    let mut c = crate::helper(&uninstaller);
     c.arg("--quiet")
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
     if base.exists() {
-        return Err(format!("Uninstall left {}", base.display()).into());
+        let entries = fs::read_dir(&base)?.map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        return Err(format!("Uninstall left {} containing {entries:?}", base.display()).into());
     }
     if listed(key, "DisplayName").is_some() {
         return Err("Uninstall left Bareed in Settings > Apps".into());
@@ -892,8 +915,9 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
         return Err("Uninstall left the Start menu shortcut".into());
     }
-    if profile.join("updates/BareedSetup-test.exe").exists() {
-        return Err("Uninstall left a downloaded update".into());
+    // A matching name does not prove ownership without a publisher signature.
+    if fs::read(profile.join("updates/BareedSetup-Ab12Cd.exe"))? != b"staged" {
+        return Err("Uninstall changed an unsigned download".into());
     }
     if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
         return Err("Uninstall touched the mail profile".into());
@@ -906,7 +930,7 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
 fn smoke() -> Result {
     let profile = tempfile::tempdir()?;
     let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
-    let mut child = Command::new(&app).arg("--data-dir").arg(profile.path()).spawn()?;
+    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path()).spawn()?;
     let current = profile.path().join("mail.rocks/CURRENT");
     let start = Instant::now();
     let result = loop {
