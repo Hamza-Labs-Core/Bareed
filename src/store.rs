@@ -5419,15 +5419,19 @@ impl Store {
                         }
                         for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                             for r in msg[field].as_array().into_iter().flatten() {
-                                let addr = val(r, "/emailAddress/address").trim().to_lowercase();
-                                if !addr.is_empty() {
+                                // Kept as written: folding case first would turn a
+                                // look-alike letter into the ASCII one it imitates.
+                                let addr = val(r, "/emailAddress/address");
+                                if !addr.trim().is_empty() {
                                     addrs.push(addr);
                                 }
                             }
                         }
                     }
                     if !addrs.is_empty() {
-                        self.note_correspondents(&account, &addrs)?;
+                        let raw: Vec<crate::junk::RawSender<'_>> =
+                            addrs.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+                        self.note_correspondents_raw(&account, &raw)?;
                     }
                     chunks_done += 1;
                 }

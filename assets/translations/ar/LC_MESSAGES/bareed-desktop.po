@@ -6605,6 +6605,9 @@ msgstr "تعذّرت مطابقة هذا المجلد مع تصنيف Gmail. ح�
 msgid "Couldn't save the server rule."
 msgstr "تعذّر حفظ قاعدة الخادم."
 
+msgid "This sender's address uses look-alike characters, so a server rule could catch someone else's mail. Use the Local tab."
+msgstr "يستخدم عنوان هذا المرسل أحرفًا شبيهة، لذا قد تشمل قاعدة الخادم بريد شخص آخر. استخدم تبويب «محلي»."
+
 msgid "Your active Sieve script couldn't be updated automatically. Use the Local tab or edit it in Rules."
 msgstr "تعذّر تحديث نص Sieve النشط تلقائيًا. استخدم تبويب «محلي» أو عدّله من القواعد."
 

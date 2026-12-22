@@ -8249,6 +8249,16 @@ fn legacy_imap_migration_classifies_using_sender_heuristics_headers_and_sent_cor
         "body": {"content": "Thanks"},
         "receivedDateTime": "2026-12-08T10:00:00Z"
     }), &[]).unwrap();
+    // A look-alike of kate@example.test (Kelvin sign), and a mixed-case address.
+    s.ingest(&acct, "sent-2", json!({
+        "folder": "Sent",
+        "subject": "Re: Hello",
+        "isRead": true,
+        "from": {"emailAddress": {"address": "me@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "\u{212A}ate@example.test"}}, {"emailAddress": {"address": "Mixed@Example.test"}}],
+        "body": {"content": "Hi"},
+        "receivedDateTime": "2026-12-08T11:00:00Z"
+    }), &[]).unwrap();
 
     let add = |id: &str, addr: &str, subject: &str, extra: Value| {
         let mut m = json!({
@@ -8285,6 +8295,12 @@ fn legacy_imap_migration_classifies_using_sender_heuristics_headers_and_sent_cor
     assert!(s.focused_index_ready().unwrap());
     assert!(s.is_correspondent(&acct, "partner@example.test").unwrap(), "correspondents seeded from legacy Sent");
     assert!(s.is_correspondent(&acct, "noreply@trusted.test").unwrap(), "CC correspondents seeded from legacy Sent");
+    assert!(!s.is_correspondent(&acct, "kate@example.test").unwrap(), "a look-alike never vouches for the real person");
+    assert!(s.is_correspondent(&acct, "mixed@example.test").unwrap(), "case is still ignored");
+    let from = |a: &str| crate::focused::sender_address(&json!({"from": {"emailAddress": {"address": a}}}));
+    assert_eq!(from(" Partner@Example.test "), "partner@example.test");
+    assert!(!s.is_correspondent(&acct, &from("\u{212A}ate@example.test")).unwrap());
+    assert_eq!(from("\u{212A}ate@example.test"), "\u{212A}ate@example.test");
 
     // Verify classification results: 3 Focused (personal, trusted-noreply, partner-bulk), 3 Other (noreply, newsletter, bulk-header).
     assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 3));
