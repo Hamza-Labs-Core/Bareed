@@ -417,6 +417,7 @@ export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
+export struct KeyChangeRow { recipient: string, detail: string }
 
 component Avatar inherits Rectangle {
     in property <length> size: 36px;
@@ -2169,6 +2170,7 @@ export component Desktop inherits Window {
     // none when its text is empty.
     in property <string> form-check-text;
     in-out property <bool> form-check: false;
+    in property <[KeyChangeRow]> form-key-changes;
     in property <bool> form-lock-dismiss: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
@@ -2513,6 +2515,7 @@ export component Desktop inherits Window {
         if (id == "Sender name") { return @tr("Sender name"); }
         if (id == "Retry") { return @tr("Retry"); }
         if (id == "Send again") { return @tr("Send again"); }
+        if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
@@ -5820,6 +5823,8 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="" && !root.inspecting: form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         property <string> conflict-banner: root.rule-conflict;
+        property <int> key-changes-scroll-tick: 0;
+        property <string> key-changes-scroll-dir: "";
         property <bool> conflict-locked: root.rule-conflict-active || (root.mode == "Rules" && root.busy);
         property <string> reconcile-announcement: root.rule-reconcile-kind != ""
             ? (root.sign-in-announcement != ""
@@ -5827,6 +5832,8 @@ export component Desktop inherits Window {
                 : (root.rule-reconcile-hint != "" ? root.rule-reconcile-text + " " + root.rule-reconcile-hint : root.rule-reconcile-text))
             : "";
         init => { self.focus(); }
+        property <int> generation: root.dialog-generation;
+        changed generation => { if (root.form-focus-target == "") { self.focus(); } }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
@@ -5869,6 +5876,14 @@ export component Desktop inherits Window {
             if (e.text == Key.Escape && root.rule-picker-open-index >= 0) {
                 root.rule-picker-open-index = -1;
                 return accept;
+            }
+            if (root.form == "Recipient key changed" && root.form-key-changes.length > 0) {
+                if (e.text == Key.PageDown) { form-modal.key-changes-scroll-dir = "page-down"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.DownArrow) { form-modal.key-changes-scroll-dir = "down"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.End) { form-modal.key-changes-scroll-dir = "end"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.PageUp) { form-modal.key-changes-scroll-dir = "page-up"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.UpArrow) { form-modal.key-changes-scroll-dir = "up"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.Home) { form-modal.key-changes-scroll-dir = "home"; form-modal.key-changes-scroll-tick += 1; return accept; }
             }
             root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
             if (root.key-result != "") { return accept; }
@@ -6920,6 +6935,102 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
                                 Action{modal:true;text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
+                            }
+                        }
+                    }
+                }
+                if root.form == "Recipient key changed" && root.form-key-changes.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    background: Colors.list;
+                    border-width: key-changes-focus.has-focus ? 2px : 1px;
+                    border-color: key-changes-focus.has-focus ? Colors.accent : Colors.edge;
+                    border-radius: 6px;
+                    key-changes-focus := FocusScope {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        accessible-role: list;
+                        accessible-label: @tr("Changed recipient keys");
+                        key-pressed(e) => {
+                            if (e.text == Key.PageDown || e.text == Key.DownArrow || e.text == Key.End) {
+                                key-changes-scroll.content-y = max(
+                                    min(0px, key-changes-scroll.visible-height - key-changes-scroll.content-height),
+                                    e.text == Key.End
+                                        ? -1000000000px
+                                        : key-changes-scroll.content-y - (e.text == Key.PageDown ? max(40px, key-changes-scroll.visible-height - 40px) : 40px)
+                                );
+                                return accept;
+                            }
+                            if (e.text == Key.PageUp || e.text == Key.UpArrow || e.text == Key.Home) {
+                                key-changes-scroll.content-y = min(
+                                    0px,
+                                    e.text == Key.Home
+                                        ? 0px
+                                        : key-changes-scroll.content-y + (e.text == Key.PageUp ? max(40px, key-changes-scroll.visible-height - 40px) : 40px)
+                                );
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        key-changes-scroll := ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: self.width;
+                            property <int> scroll-tick: form-modal.key-changes-scroll-tick;
+                            changed scroll-tick => {
+                                if (form-modal.key-changes-scroll-dir == "down" || form-modal.key-changes-scroll-dir == "page-down" || form-modal.key-changes-scroll-dir == "end") {
+                                    self.content-y = max(
+                                        min(0px, self.visible-height - self.content-height),
+                                        form-modal.key-changes-scroll-dir == "end"
+                                            ? -1000000000px
+                                            : self.content-y - (form-modal.key-changes-scroll-dir == "page-down" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                } else if (form-modal.key-changes-scroll-dir == "up" || form-modal.key-changes-scroll-dir == "page-up" || form-modal.key-changes-scroll-dir == "home") {
+                                    self.content-y = min(
+                                        0px,
+                                        form-modal.key-changes-scroll-dir == "home"
+                                            ? 0px
+                                            : self.content-y + (form-modal.key-changes-scroll-dir == "page-up" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 8px;
+                                spacing: 6px;
+                                for item in root.form-key-changes: Rectangle {
+                                    border-radius: 4px;
+                                    background: Colors.paper;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Label {
+                                            text: item.recipient;
+                                            color: Colors.ink;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.recipient;
+                                        }
+                                        Label {
+                                            text: item.detail;
+                                            color: Colors.body;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.detail;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

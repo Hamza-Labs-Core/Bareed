@@ -85,7 +85,7 @@ jobs:
         run: |
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
+            BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
             cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
             xvfb-run -a cargo xtask smoke
           '

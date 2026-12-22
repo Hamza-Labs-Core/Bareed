@@ -1,0 +1,33 @@
+From: a@example.test
+From: b@example.test
+To: me@example.test
+Subject: =?utf-8?B?VGVzdA==?=
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+Content-Transfer-Encoding: 7bit
+Content-Transfer-Encoding: base64
+
+--outer
+Content-Type: multipart/mixed; boundary="inner1"
+
+--inner1
+Content-Type: multipart/mixed; boundary="inner2"
+
+--inner2
+Content-Type: message/rfc822
+
+From: nested@example.test
+Subject: nested
+MIME-Version: 1.0
+Content-Type: text/plain
+
+Nested body
+--inner2
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*=windows-1256''%CA%DE%D1%ED%D1.pdf
+Content-Transfer-Encoding: base64
+
+!!!!not-valid-base64====
+--inner2--
+--inner1--
+--outer--

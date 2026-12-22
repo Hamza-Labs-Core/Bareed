@@ -23,6 +23,7 @@ mod lookalike;
 mod pictures;
 mod print;
 mod privacy;
+mod proton_keys;
 mod proton_prompt;
 mod provider;
 mod reader;
@@ -31,6 +32,12 @@ mod rich;
 mod rules;
 mod server_rules;
 mod search;
+#[cfg(test)]
+mod fuzz_corpus_tests;
+#[cfg(test)]
+mod sec09_corpus_tests;
+#[cfg(test)]
+mod sec_b5_review_tests;
 mod security;
 mod shortcuts;
 mod signature;
@@ -1379,6 +1386,10 @@ fn workers(
                             if op == "outbox-retry" {
                                 // The message stays in the Outbox; show what it says now.
                                 let _ = w.refresh(&ui);
+                                if v["protonKeyChanged"] == true {
+                                    w.confirm_proton_key_change(&v, true, &ui);
+                                    return;
+                                }
                                 let error = store::val(&v, "/error");
                                 let line = if v["retry"] == true {
                                     i18n::tr1("Still can't send. The message stays in the Outbox and Bareed will try again. {}", &error)
@@ -1386,6 +1397,14 @@ fn workers(
                                     error
                                 };
                                 ui.set_status(line.into());
+                                return;
+                            }
+                            if op == "send" && v["protonKeyChanged"] == true {
+                                if let Some(id) = v["draftId"].as_str() {
+                                    w.failed_draft(id, v["revision"].as_u64());
+                                }
+                                let _ = w.refresh(&ui);
+                                w.confirm_proton_key_change(&v, false, &ui);
                                 return;
                             }
                             if op == "send" && v["uncertain"] == true {
