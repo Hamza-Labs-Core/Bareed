@@ -51,8 +51,8 @@ switch ($Case) {
   { $_ -in "legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-failure" } {
     $modern = $Case -eq "legacy-failure"
     $rollback = $Case -eq "rollback-0.6.34"
-    $failure = $modern -or $rollback -or $Case -eq "legacy-0.6.34"
-    $installed = if ($modern) { "999.0.0" } elseif ($failure) { "0.6.34" } else { "0.6.33" }
+    $failure = $modern -or $rollback
+    $installed = if ($modern) { "999.0.0" } elseif ($rollback -or $Case -eq "legacy-0.6.34") { "0.6.34" } else { "0.6.33" }
     if ($modern) {
       [IO.File]::WriteAllText("$App\.bareed-version", $installed)
     } elseif ($version -ne $installed) {
@@ -93,8 +93,8 @@ switch ($Case) {
         }
       }
       $arguments = "--update en Dark invalid"
-    } elseif ($failure -and !$modern) {
-      # An unmanaged backup makes the real bare update fail after closing Bareed.
+    } elseif ($Case -eq "legacy-0.6.34") {
+      # An empty rollback folder from an interrupted cleanup must allow the update.
       New-Item -ItemType Directory -Path $previous | Out-Null
     }
     $p = Start-Iso $Setup $arguments

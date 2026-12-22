@@ -60,6 +60,47 @@ fn check(hr: HRESULT, what: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn create(target: &Path, link: &Path) -> Result<(), String> {
+    let folder = link.parent().ok_or("Missing shortcut folder.")?;
+    let _guard = super::verified_file::pin(folder).map_err(|e| e.to_string())?;
+    let kept = || format!("Kept the existing shortcut at {}.", link.display());
+    if fs_entry_exists(link)? {
+        return match super::shortcut_digest(link, target) {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(kept()),
+        };
+    }
+    // IPersistFile::Save overwrites its destination. Only give it our
+    // temporary file and publish with an atomic no-replace move.
+    let temp = tempfile::Builder::new()
+        .suffix(".lnk")
+        .tempfile_in(folder)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    save(target, &temp)?;
+    temp.persist_noclobber(link).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            kept()
+        } else {
+            e.error.to_string()
+        }
+    })
+}
+
+fn fs_entry_exists(link: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(link) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Parallel shell link writers can abort inside Windows.FileExplorer.Common
+// during SetPath while another apartment releases its link. Keep each COM
+// session together, including release and apartment teardown.
+static SHELL_LINK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn save(target: &Path, link: &Path) -> Result<(), String> {
+    let _session = SHELL_LINK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
         check(init, "Starting the Windows shell")?;
@@ -116,6 +157,7 @@ type GetPath = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void
 // Ask the shell for the stored target, without resolving, searching for or
 // launching anything. A relative path or an icon string alone is not proof.
 pub fn target(link: &Path) -> Option<std::path::PathBuf> {
+    let _session = SHELL_LINK.lock().unwrap_or_else(|e| e.into_inner());
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     unsafe {
         if CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) < 0 {

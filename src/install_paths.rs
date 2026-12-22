@@ -179,12 +179,29 @@ pub const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90)
     .saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
 
-/// A retained earlier tree can occupy the usual backup slot. A valid
-/// rollback in the second slot is then the most recent installation.
+/// Old transfers may each have a locked document. A new swap gets its
+/// own destination, and later setup runs retry every unfinished transfer.
+pub fn pending_backups(dir: &Path) -> Vec<PathBuf> {
+    let mut slots = vec![dir.with_file_name(".bareed-previous"), dir.with_file_name(".bareed-rollback")];
+    if let Some(entries) = dir.parent().and_then(|base| fs::read_dir(base).ok())
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().and_then(|s| s.strip_prefix(".bareed-rollback-"))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                slots.push(entry.path());
+            }
+        }
+    }
+    slots.retain(|path| plain(path, true));
+    slots
+}
+
 pub fn recovery_source(dir: &Path) -> PathBuf {
-    let alternate = dir.with_file_name(".bareed-rollback");
-    if managed_version(&alternate).is_ok() { alternate }
-    else { dir.with_file_name(".bareed-previous") }
+    pending_backups(dir).into_iter().rev()
+        .find(|path| managed_version(path).is_ok())
+        .unwrap_or_else(|| dir.with_file_name(".bareed-previous"))
 }
 
 /// The returned shared lock must outlive validation and process creation.

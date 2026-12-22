@@ -350,6 +350,7 @@ fn remove_app(dir: &Path, running: bool, done: &mut Done, plan: &Plan) -> io::Re
         if running && name == UNINSTALLER && plain(&path, false) { continue; }
         let meta = fs::symlink_metadata(&path)?;
         if reparse(&meta) {
+            if running { done.kept.push(path); continue; }
             unlink(&path)?;
             done.links.push(path);
             continue;
