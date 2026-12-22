@@ -2121,3 +2121,113 @@ fn unauthenticated_proton_message_does_not_block_sync_or_loop_and_shows_translat
     );
     crate::i18n::set_lang(crate::i18n::Lang::En);
 }
+
+#[test]
+fn proton_refused_clears_on_draft_refresh_and_successful_body_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config("a", &config("https://mail.proton.test"))
+        .unwrap();
+    let meta = store.sync_meta("a");
+    let no_bridge = std::collections::HashSet::new();
+
+    // Path A: A Proton draft with a cached protonRefused drops it when a fresh
+    // draft snapshot is merged (via PROTON_DRAFT_CACHED_FIELDS).
+    let draft_patch = json!({
+        "id": "draft_remote_1",
+        "remote": "draft_remote_1",
+        "folder": "8",
+        "subject": "Draft subject",
+        "isDraft": true,
+        "isRead": true,
+        "flagged": false,
+        "categories": [],
+        "protonBody": true,
+        "body": {"content": "", "contentType": "text"}
+    });
+    let draft_id = store
+        .merge_synced("a", "draft_remote_1", &draft_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    store
+        .cache_proton_body(
+            "a",
+            &draft_id,
+            "draft_remote_1",
+            &json!({
+                "body": {"content": "", "contentType": "text"},
+                "protonRefused": "Unauthenticated Proton message refused."
+            }),
+        )
+        .unwrap();
+    let cached_draft = store.record("a", "Mail", &draft_id).unwrap();
+    assert_eq!(
+        cached_draft["protonRefused"],
+        "Unauthenticated Proton message refused."
+    );
+
+    // Merging the refreshed draft metadata (without protonRefused) must clear it.
+    store
+        .merge_synced("a", "draft_remote_1", &draft_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    let refreshed_draft = store.record("a", "Mail", &draft_id).unwrap();
+    assert!(
+        refreshed_draft.get("protonRefused").is_none() || refreshed_draft["protonRefused"].is_null(),
+        "draft refresh must clear stale protonRefused: {refreshed_draft}"
+    );
+
+    // Path B: Storing a readable body via cache_proton_body clears any prior protonRefused.
+    let msg_patch = json!({
+        "id": "msg_remote_1",
+        "remote": "msg_remote_1",
+        "folder": "0",
+        "subject": "Inbox message",
+        "isDraft": false,
+        "isRead": false,
+        "flagged": false,
+        "categories": [],
+        "protonBody": true,
+        "body": {"content": "", "contentType": "text"}
+    });
+    let msg_id = store
+        .merge_synced("a", "msg_remote_1", &msg_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    store
+        .cache_proton_body(
+            "a",
+            &msg_id,
+            "msg_remote_1",
+            &json!({
+                "body": {"content": "", "contentType": "text"},
+                "protonRefused": "Unauthenticated Proton message refused."
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        store.record("a", "Mail", &msg_id).unwrap()["protonRefused"],
+        "Unauthenticated Proton message refused."
+    );
+
+    let updated = store
+        .cache_proton_body(
+            "a",
+            &msg_id,
+            "msg_remote_1",
+            &json!({
+                "body": {"content": "Now readable body", "contentType": "text"},
+                "html": "<p>Now readable body</p>"
+            }),
+        )
+        .unwrap();
+    assert!(
+        updated.get("protonRefused").is_none() || updated["protonRefused"].is_null(),
+        "successful cache_proton_body must clear protonRefused: {updated}"
+    );
+    assert_eq!(updated["body"]["content"], "Now readable body");
+    let persisted = store.record("a", "Mail", &msg_id).unwrap();
+    assert!(
+        persisted.get("protonRefused").is_none() || persisted["protonRefused"].is_null(),
+        "persisted record must clear protonRefused: {persisted}"
+    );
+    assert_eq!(persisted["body"]["content"], "Now readable body");
+}

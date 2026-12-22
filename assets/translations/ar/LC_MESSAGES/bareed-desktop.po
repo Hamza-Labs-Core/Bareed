@@ -7512,3 +7512,6 @@ msgstr "ستُرسل كلمة المرور إلى {}."
 
 msgid "Your password will be sent to {} (IMAP) and {} (SMTP)."
 msgstr "ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
+
+msgid "Changed recipient keys"
+msgstr "مفاتيح المستلمين المتغيّرة"

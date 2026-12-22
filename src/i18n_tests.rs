@@ -2791,12 +2791,12 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         w.open_category_dialog(false, &ui);
         assert_eq!(ui.get_cat_manage_account().to_string(), "\u{2066}userspoof@example.test\u{2069}");
 
-        // Setup instructions translate under Arabic.
+        // Setup instructions translate under Arabic (rendered in the scrollable form message).
         w.autoconfig_done(Err("not found".into()), &ui);
-        let setup_status = ui.get_status().to_string();
+        let setup_note = ui.get_form_message().to_string();
         assert!(
-            setup_status.contains("تعذّر العثور على إعدادات هذا العنوان"),
-            "Expected translated setup status, got: {setup_status}"
+            setup_note.contains("تعذّر العثور على إعدادات هذا العنوان"),
+            "Expected translated setup note, got: {setup_note}"
         );
     }
 }

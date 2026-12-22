@@ -11224,6 +11224,13 @@ impl Store {
                 return Err(crate::i18n::tr("Proton message changed. Refresh and try again.").into());
             }
             let mut msg = old.clone();
+            if patch
+                .get("protonRefused")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                msg.as_object_mut().unwrap().remove("protonRefused");
+            }
             for field in [
                 "body",
                 "html",
@@ -14417,6 +14424,7 @@ impl Store {
             "pictureHtml",
             "attachments",
             "attachmentsSkipped",
+            "protonRefused",
             "protonSignature",
             "authHeaders",
             "authResults",

@@ -165,12 +165,16 @@ pub fn current_setup_note(values: &Value, fallback_email: &str) -> String {
     let safe_imap = crate::bidi::safe_identity(&imap);
     let safe_smtp = crate::bidi::safe_identity(&smtp);
 
+    let orig_email = val(values, "/autoconfigEmail").trim().to_owned();
+    let same_email = orig_email.is_empty() || orig_email.eq_ignore_ascii_case(email.trim());
     let orig_imap = val(values, "/autoconfigImapHost");
     let orig_smtp = val(values, "/autoconfigSmtpHost");
     let unchanged_autoconfig = values["found"] == true
+        && same_email
         && (orig_imap.is_empty() || orig_imap.eq_ignore_ascii_case(&imap))
         && (orig_smtp.is_empty() || orig_smtp.eq_ignore_ascii_case(&smtp));
     let unchanged_guess = values["autoconfigFailed"] == true
+        && same_email
         && orig_imap.eq_ignore_ascii_case(&imap)
         && orig_smtp.eq_ignore_ascii_case(&smtp);
 
@@ -212,13 +216,16 @@ pub fn current_setup_note(values: &Value, fallback_email: &str) -> String {
         )
     };
 
-    let ispdb_hosts: Option<Vec<String>> = values["ispdbHosts"].as_array().map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .collect()
-    });
+    let ispdb_hosts: Option<Vec<String>> = same_email
+        .then(|| values["ispdbHosts"].as_array())
+        .flatten()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
     let outside: Vec<String> = if unchanged_autoconfig && values["outsideHosts"].is_array() {
         values["outsideHosts"]
             .as_array()
@@ -445,6 +452,7 @@ fn lookup_with(
         v["source"] = json!(source_url.split('/').nth(2).unwrap_or(""));
         v["ispdb"] = json!(is_ispdb);
         v["outsideHosts"] = json!(outside);
+        v["autoconfigEmail"] = json!(email);
         v["autoconfigImapHost"] = json!(imap);
         v["autoconfigSmtpHost"] = json!(smtp);
         if let Some(hosts) = ispdb_hosts {

@@ -11,6 +11,7 @@ static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn test_ui() -> (tempfile::TempDir, Workspace, Desktop) {
     i_slint_backend_testing::init_no_event_loop();
+    i18n::register_bundled_fonts();
     i18n::set_lang(i18n::Lang::En);
     let ui = Desktop::new().unwrap();
     i18n::apply_ui_lang(&ui);
@@ -103,7 +104,11 @@ fn server_settings_host_edit_recomputes_password_destination_note() {
         "outsideHosts": []
     });
     w.autoconfig_done(Ok(found), &ui);
-    let initial = ui.get_status().to_string();
+    let initial = ui.get_form_message().to_string();
+    assert!(
+        ui.get_status().is_empty(),
+        "setup password destination note must live in form_message, not the 54 px status label"
+    );
     assert!(
         initial.contains("imap.bank.test") && initial.contains("smtp.bank.test"),
         "initial note must name discovered hosts: {initial}"
@@ -117,11 +122,15 @@ fn server_settings_host_edit_recomputes_password_destination_note() {
         .find(|&i| fields.row_data(i).unwrap().key.as_str() == "Incoming (IMAP) server")
         .expect("IMAP server field must be visible");
 
-    // Finding 3: editing IMAP host must immediately recompute the status note
-    // from the values Connect will actually use, dropping the stale host name
-    // and noting that the new host is outside ann@bank.test's domain.
+    // Finding 3 (round 1 & round 2): editing IMAP host must immediately recompute the
+    // wrapped setup note from the values Connect will actually use, dropping the stale
+    // host name and noting that the new host is outside ann@bank.test's domain.
     w.edit_field(imap_idx, "mail.other-provider.test".into(), &ui);
-    let edited = ui.get_status().to_string();
+    let edited = ui.get_form_message().to_string();
+    assert!(
+        ui.get_status().is_empty(),
+        "edited setup note must stay in form_message, not status"
+    );
     assert!(
         !edited.contains("imap.bank.test"),
         "stale autoconfig host must not remain in note: {edited}"
@@ -137,7 +146,7 @@ fn server_settings_host_edit_recomputes_password_destination_note() {
 
     // Editing it back to the original host clears the outside-domain note.
     w.edit_field(imap_idx, "imap.bank.test".into(), &ui);
-    let restored = ui.get_status().to_string();
+    let restored = ui.get_form_message().to_string();
     assert!(restored.contains("imap.bank.test"), "{restored}");
     assert!(!restored.contains("mail.other-provider.test"), "{restored}");
     assert!(!restored.contains("outside your email domain"), "{restored}");
@@ -234,5 +243,441 @@ fn audit_workflow_avoids_duplicate_pr_build_and_desktop_sets_fuzz_secs() {
         desktop_yml.matches("BAREED_FUZZ_SECS=").count(),
         1,
         "desktop.yml must set BAREED_FUZZ_SECS on exactly one job"
+    );
+}
+
+#[test]
+fn proton_key_change_cancel_restores_compose_and_trust_sends_post_send_edits() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut w, ui) = test_ui();
+
+    // Open the compose form and fill recipients, subject, body, and an attachment.
+    assert!(w.command("Compose", &ui).unwrap().is_none());
+    assert_eq!(ui.get_form().as_str(), "New message");
+    w.edit_field(0, "bob@proton.me".into(), &ui);
+    w.edit_field(1, "carol@proton.me".into(), &ui);
+    w.edit_field(3, "Quarterly report".into(), &ui);
+    ui.set_editor_body("Initial paragraph.".into());
+    w.edit_body("Initial paragraph.", &ui);
+
+    let form_ver = ui.get_dialog_generation() as u64;
+    let picked = Arc::new(crate::attachments::Picked {
+        id: "att-1".into(),
+        name: "budget.pdf".into(),
+        bytes: b"%PDF-1.4 dummy".to_vec(),
+    });
+    w.add_files(form_ver, vec![picked], vec![], &ui);
+    assert_eq!(ui.get_form_files().row_count(), 1);
+    assert_eq!(ui.get_form_files().row_data(0).unwrap().name.as_str(), "budget.pdf");
+
+    // User clicks Send; while the send is pending the compose editor remains open
+    // and the user types additional edits into subject, To, and body.
+    w.edit_field(3, "Quarterly report (updated)".into(), &ui);
+    let post_send_body = "Initial paragraph.\nPost-send paragraph typed while pending.";
+    ui.set_editor_body(post_send_body.into());
+    w.edit_body(post_send_body, &ui);
+
+    // Proton key-change response arrives for saved draft d42 revision 7.
+    let key_change_res = json!({
+        "draftId": "d42",
+        "revision": 7,
+        "protonKeyChanged": true,
+        "keyChanges": [{
+            "email": "bob@proton.me",
+            "previous": ["AAAA111100001111"],
+            "current": ["BBBB222200002222"]
+        }]
+    });
+    w.confirm_proton_key_change(&key_change_res, false, &ui);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+
+    // 1. Cancel must return the user to the exact same compose form with every
+    // post-Send edit, recipient, subject, attachment, and draft id/revision intact.
+    assert!(w.submit("Cancel", &ui).unwrap().is_none());
+    assert_eq!(ui.get_form().as_str(), "New message");
+    assert_eq!(ui.get_fields().row_data(0).unwrap().value.as_str(), "bob@proton.me");
+    assert_eq!(ui.get_fields().row_data(1).unwrap().value.as_str(), "carol@proton.me");
+    assert_eq!(
+        ui.get_fields().row_data(3).unwrap().value.as_str(),
+        "Quarterly report (updated)"
+    );
+    assert_eq!(ui.get_editor_body().as_str(), post_send_body);
+    assert_eq!(ui.get_form_files().row_count(), 1);
+    assert_eq!(ui.get_form_files().row_data(0).unwrap().name.as_str(), "budget.pdf");
+
+    // Next Save draft must update draft d42 at revision 7 (no duplicate, no conflict).
+    let save_job = w
+        .submit("Save draft", &ui)
+        .unwrap()
+        .expect("Save draft must return a draft job");
+    assert_eq!(save_job["op"], "draft");
+    assert_eq!(save_job["body"]["id"], "d42");
+    assert_eq!(save_job["body"]["revision"], 7);
+    assert_eq!(save_job["body"]["retrySaved"], true);
+    assert_eq!(save_job["body"]["subject"], "Quarterly report (updated)");
+    assert_eq!(save_job["body"]["body"], post_send_body);
+    assert_eq!(save_job["body"]["attachmentPlan"], json!([{"keep": "att-1"}]));
+
+    // 2. "Trust new key & send" must submit the live edited compose draft (saving
+    // post-Send edits first onto draft d42 rev 8) with approval tied to the exact
+    // fingerprints shown in the prompt.
+    let extra_edit = "Initial paragraph.\nPost-send paragraph typed while pending.\nOne more line.";
+    ui.set_editor_body(extra_edit.into());
+    w.edit_body(extra_edit, &ui);
+    let key_change_res_2 = json!({
+        "draftId": "d42",
+        "revision": 8,
+        "protonKeyChanged": true,
+        "keyChanges": [{
+            "email": "bob@proton.me",
+            "previous": ["AAAA111100001111"],
+            "current": ["BBBB222200002222"]
+        }]
+    });
+    w.confirm_proton_key_change(&key_change_res_2, false, &ui);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+
+    let send_job = w
+        .submit("Trust new key & send", &ui)
+        .unwrap()
+        .expect("Trust new key & send must return a send job");
+    assert_eq!(send_job["op"], "send");
+    assert_eq!(send_job["body"]["id"], "d42");
+    assert_eq!(send_job["body"]["revision"], 8);
+    assert_eq!(send_job["body"]["subject"], "Quarterly report (updated)");
+    assert_eq!(send_job["body"]["body"], extra_edit);
+    assert_eq!(send_job["body"]["attachmentPlan"], json!([{"keep": "att-1"}]));
+    assert_eq!(
+        send_job["acceptKeyChanges"],
+        json!({"bob@proton.me": ["BBBB222200002222"]})
+    );
+
+    // 3. Outbox retries have no compose form, so Cancel closes cleanly.
+    w.close_form(&ui);
+    let outbox_res = json!({
+        "draftId": "d99",
+        "revision": 2,
+        "protonKeyChanged": true,
+        "keyChanges": [{
+            "email": "bob@proton.me",
+            "previous": ["AAAA111100001111"],
+            "current": ["CCCC333300003333"]
+        }]
+    });
+    w.confirm_proton_key_change(&outbox_res, true, &ui);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    assert!(w.submit("Cancel", &ui).unwrap().is_none());
+    assert!(
+        ui.get_form().is_empty(),
+        "Cancel on an Outbox key-change prompt must close without restoring compose"
+    );
+}
+
+#[test]
+fn setup_password_destination_note_renders_unclipped_in_scrollable_form() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut w, ui) = test_ui();
+    ui.window().set_size(slint::LogicalSize::new(1000.0, 760.0));
+
+    // Autoconfig failed with long fallback explanation + two long external hosts +
+    // outside-domain warning: this easily exceeds the old 54 px status label height.
+    let long_imap = "imap-incoming-gateway-europe-west.hosting-provider-example.test";
+    let long_smtp = "smtp-outgoing-relay-europe-west.hosting-provider-example.test";
+    let fallback = json!({
+        "found": false,
+        "email": "ann@very-long-company-domain.test",
+        "username": "ann@very-long-company-domain.test",
+        "imapHost": long_imap,
+        "imapPort": "993",
+        "imapTls": "TLS",
+        "smtpHost": long_smtp,
+        "smtpPort": "465",
+        "smtpTls": "TLS"
+    });
+    w.autoconfig_done(Ok(fallback), &ui);
+
+    let note = ui.get_form_message().to_string();
+    assert!(
+        ui.get_status().is_empty(),
+        "long setup note must not be put in the 54 px status label"
+    );
+    assert!(
+        note.contains("Couldn't find settings")
+            && note.contains(long_imap)
+            && note.contains(long_smtp)
+            && note.contains("outside your email domain"),
+        "full wrapped setup note must include fallback, both hosts, and warning: {note}"
+    );
+
+    slint::platform::update_timers_and_animations();
+    let rendered = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, &note)
+        .find(|e| e.size().width > 100.0)
+        .expect("full setup note must be rendered inside the scrollable form");
+    assert!(
+        rendered.size().height > 54.0,
+        "wrapped note should grow past the old 54 px clip cap, got {} px",
+        rendered.size().height
+    );
+}
+
+#[test]
+fn proton_key_change_dialog_focuses_cancel_scrolls_by_keyboard_and_escape_restores_compose() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{Key, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, w, ui) = test_ui();
+    ui.window().set_size(slint::LogicalSize::new(1000.0, 760.0));
+
+    let state = Rc::new(RefCell::new(w));
+    let submitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // Wire submit and shortcut just like main.rs.
+    {
+        let state = state.clone();
+        let submitted = submitted.clone();
+        let weak = ui.as_weak();
+        ui.on_submit(move |action| {
+            submitted.borrow_mut().push(action.to_string());
+            if let Some(ui) = weak.upgrade() {
+                let _ = state.borrow_mut().submit(action.as_str(), &ui);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let submitted = submitted.clone();
+        let weak = ui.as_weak();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let Some(ui) = weak.upgrade() else {
+                return "".into();
+            };
+            crate::handle_shortcut(
+                &ui,
+                &text,
+                ctrl,
+                shift,
+                alt,
+                typing,
+                |cmd| {
+                    submitted.borrow_mut().push(cmd.to_owned());
+                    let _ = state.borrow_mut().submit(cmd, &ui);
+                },
+                |cmd| {
+                    let _ = state.borrow_mut().shortcut(cmd, &ui);
+                },
+            )
+        });
+    }
+
+    // Open compose, type post-Send text, and let key-change replace the open form.
+    {
+        let mut w = state.borrow_mut();
+        assert!(w.command("Compose", &ui).unwrap().is_none());
+        w.edit_field(0, "user1@proton.me".into(), &ui);
+        w.edit_field(3, "Keep this draft".into(), &ui);
+        ui.set_editor_body("Typed after Send.".into());
+        w.edit_body("Typed after Send.", &ui);
+    }
+    slint::platform::update_timers_and_animations();
+
+    // Long list of 12 recipients so the key-change list genuinely overflows and scrolls.
+    let changes: Vec<_> = (1..=12)
+        .map(|i| {
+            json!({
+                "email": format!("user{i}@proton.me"),
+                "previous": [format!("AAAA0000000000{:02}", i)],
+                "current": [format!("BBBB0000000000{:02}", i)],
+            })
+        })
+        .collect();
+    let result = json!({
+        "draftId": "d77",
+        "revision": 4,
+        "protonKeyChanged": true,
+        "keyChanges": changes,
+    });
+    state
+        .borrow_mut()
+        .confirm_proton_key_change(&result, false, &ui);
+    slint::platform::update_timers_and_animations();
+
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    assert_eq!(ui.get_form_focus_target().as_str(), "Cancel");
+    assert!(ui.get_form_focus_tick() > 0);
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, "Changed recipient keys")
+            .next()
+            .is_some(),
+        "focusable scrollable key-changes list must be exposed"
+    );
+
+    // 1. Keyboard scrolling works on a long list (DownArrow / PageDown shift rows upward,
+    // and Home returns to the top).
+    let row_label = |idx: usize| -> String {
+        ui.get_form_key_changes()
+            .row_data(idx)
+            .expect("recipient row data must exist")
+            .recipient
+            .to_string()
+    };
+    let first_recipient = row_label(0);
+    let third_recipient = row_label(2);
+    let y_first_top = ElementHandle::find_by_accessible_label(&ui, &first_recipient)
+        .next()
+        .expect("first recipient row must exist at top")
+        .absolute_position()
+        .y;
+    let y_third_before = ElementHandle::find_by_accessible_label(&ui, &third_recipient)
+        .next()
+        .expect("third recipient row must exist")
+        .absolute_position()
+        .y;
+    let send_key = |key: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        slint::platform::update_timers_and_animations();
+    };
+    send_key(Key::DownArrow);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    let y_third_after_down = ElementHandle::find_by_accessible_label(&ui, &third_recipient)
+        .next()
+        .expect("third recipient row must remain visible after DownArrow")
+        .absolute_position()
+        .y;
+    assert!(
+        y_third_after_down < y_third_before - 20.0,
+        "DownArrow must scroll the long recipient list (y before={y_third_before}, after={y_third_after_down})"
+    );
+    send_key(Key::PageDown);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    send_key(Key::Home);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    let y_first_after_home = ElementHandle::find_by_accessible_label(&ui, &first_recipient)
+        .next()
+        .expect("first recipient row must return to view after Home")
+        .absolute_position()
+        .y;
+    assert!(
+        (y_first_after_home - y_first_top).abs() < 2.0,
+        "Home must scroll back to top (top={y_first_top}, after Home={y_first_after_home})"
+    );
+
+    // 2. Pressing Escape when the dialog replaced an open compose form runs Cancel
+    // and restores the compose form with its post-Send edits intact.
+    send_key(Key::Escape);
+    assert_eq!(ui.get_form().as_str(), "New message");
+    assert_eq!(ui.get_editor_body().as_str(), "Typed after Send.");
+    assert_eq!(
+        submitted.borrow().last().map(String::as_str),
+        Some("Cancel")
+    );
+
+    // 3. Re-opening the key-change dialog over the open compose form starts keyboard
+    // focus on Cancel, so pressing Return activates Cancel (never Trust new key & send).
+    submitted.borrow_mut().clear();
+    state
+        .borrow_mut()
+        .confirm_proton_key_change(&result, false, &ui);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+
+    send_key(Key::Return);
+    assert_eq!(
+        submitted.borrow().as_slice(),
+        ["Cancel"],
+        "initial focus must be on Cancel so Return cancels instead of trusting changed keys"
+    );
+    assert_eq!(ui.get_form().as_str(), "New message");
+    assert_eq!(ui.get_editor_body().as_str(), "Typed after Send.");
+}
+
+#[test]
+fn server_settings_email_edit_recomputes_outside_domain_and_drops_published_note() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut w, ui) = test_ui();
+
+    // Autoconfig found imap.bank.test / smtp.bank.test for ann@bank.test (in-domain).
+    let found = json!({
+        "found": true,
+        "source": "autoconfig.bank.test",
+        "email": "ann@bank.test",
+        "username": "ann@bank.test",
+        "imapHost": "imap.bank.test",
+        "imapPort": "993",
+        "imapTls": "TLS",
+        "smtpHost": "smtp.bank.test",
+        "smtpPort": "587",
+        "smtpTls": "STARTTLS",
+        "autoconfigEmail": "ann@bank.test",
+        "autoconfigImapHost": "imap.bank.test",
+        "autoconfigSmtpHost": "smtp.bank.test",
+        "ispdb": false,
+        "outsideHosts": []
+    });
+    w.autoconfig_done(Ok(found), &ui);
+    let initial = ui.get_form_message().to_string();
+    assert!(
+        initial.contains("Found settings published by") && initial.contains("autoconfig.bank.test"),
+        "{initial}"
+    );
+    assert!(!initial.contains("outside your email domain"), "{initial}");
+
+    // Edit the Email field to another domain while keeping imap.bank.test / smtp.bank.test.
+    let fields = ui.get_fields();
+    let email_idx = (0..fields.row_count())
+        .find(|&i| fields.row_data(i).unwrap().key.as_str() == "Email")
+        .expect("Email field must be visible");
+    w.edit_field(email_idx, "ann@other.test".into(), &ui);
+
+    let after_email_edit = ui.get_form_message().to_string();
+    assert!(
+        !after_email_edit.contains("Found settings published by"),
+        "must not claim settings were published for an email that was not looked up: {after_email_edit}"
+    );
+    assert!(
+        after_email_edit.contains("imap.bank.test") && after_email_edit.contains("smtp.bank.test"),
+        "must still name the hosts the password will go to: {after_email_edit}"
+    );
+    assert!(
+        after_email_edit.contains("outside your email domain"),
+        "must recompute the outside-domain warning for ann@other.test: {after_email_edit}"
+    );
+
+    // Inverse case: hosts were outside ann@bank.test, then user edits email to match those hosts.
+    let external_found = json!({
+        "found": true,
+        "source": "autoconfig.bank.test",
+        "email": "ann@bank.test",
+        "username": "ann@bank.test",
+        "imapHost": "imap.external.test",
+        "imapPort": "993",
+        "imapTls": "TLS",
+        "smtpHost": "smtp.external.test",
+        "smtpPort": "587",
+        "smtpTls": "STARTTLS",
+        "autoconfigEmail": "ann@bank.test",
+        "autoconfigImapHost": "imap.external.test",
+        "autoconfigSmtpHost": "smtp.external.test",
+        "ispdb": false,
+        "outsideHosts": ["imap.external.test", "smtp.external.test"]
+    });
+    w.autoconfig_done(Ok(external_found), &ui);
+    assert!(ui.get_form_message().as_str().contains("outside your email domain"));
+    let fields = ui.get_fields();
+    let email_idx = (0..fields.row_count())
+        .find(|&i| fields.row_data(i).unwrap().key.as_str() == "Email")
+        .expect("Email field must be visible");
+    w.edit_field(email_idx, "ann@external.test".into(), &ui);
+    let matching_email = ui.get_form_message().to_string();
+    assert!(
+        !matching_email.contains("Found settings published by"),
+        "must drop published-by note for unlooked-up email: {matching_email}"
+    );
+    assert!(
+        !matching_email.contains("outside your email domain"),
+        "warning must clear once email matches the hosts: {matching_email}"
     );
 }
