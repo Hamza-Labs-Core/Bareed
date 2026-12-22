@@ -45,7 +45,7 @@ fn yes(v: &Value) -> bool {
 }
 #[cfg(test)]
 type PromptFn = fn(&str, &str) -> Result<Zeroizing<String>>;
-struct Client {
+pub(crate) struct Client {
     paid_mail: bool,
     agent: ureq::Agent,
     base: String,

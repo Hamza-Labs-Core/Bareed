@@ -25,9 +25,11 @@ pub fn classification_of(msg: &Value) -> &'static str {
     normalize(&val(msg, "/inferenceClassification")).unwrap_or(FOCUSED)
 }
 
-/// Normalized lowercase sender address of a message, or empty if absent.
+/// Lowercase sender address of a message, or empty if absent. Look-alike and
+/// hidden characters stay as received, so the sender never passes for the
+/// person it imitates.
 pub fn sender_address(msg: &Value) -> String {
-    val(msg, "/from/emailAddress/address").trim().to_lowercase()
+    crate::rules::fold_address_raw(val(msg, "/from/emailAddress/address").trim_matches(' '))
 }
 
 /// Local parts commonly used by automated, bulk, and newsletter senders.

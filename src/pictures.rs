@@ -2202,13 +2202,14 @@ pub fn policy_input_from_map(
     provider: ReceivingProvider,
     html: &str,
 ) -> PolicyInput {
+    // T2: keep policy.sender raw (never lowercase before trust/block checks).
     let sender = fields
         .get("from")
         .and_then(|v| v.pointer("/emailAddress/address"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
-        .to_lowercase();
+        .to_owned();
     let from_name = fields
         .get("from")
         .and_then(|v| v.pointer("/emailAddress/name"))
@@ -4849,8 +4850,9 @@ pub(crate) fn early_block(
     }
     policy.once = once;
     // A store that cannot be read says nothing: the worker reports it.
+    let raw_sender = crate::junk::RawSender::new(sender);
     let senders = store.junk_senders(account).ok()?;
-    policy.sender_blocked = senders.is_blocked(sender);
+    policy.sender_blocked = senders.sender_is_blocked(raw_sender);
     policy.picture_blocked = store.is_picture_blocked(account, sender).ok()?;
     policy.ask_before_downloading = store.ask_before_pictures().ok()?;
     policy.ask_before_unknown_senders = store.ask_pictures_unknown_senders().ok()?;
@@ -4858,11 +4860,21 @@ pub(crate) fn early_block(
         policy.own_addresses = store.own_addresses(account).unwrap_or_default();
     }
     policy.own_sender = is_own_sender(&policy.sender, &policy.own_addresses);
-    let allowed = store.pictures_allowed(account, sender, false).ok()?;
+    let allowed = raw_sender
+        .trust_key()
+        .is_some()
+        && store.pictures_allowed(account, sender, false).ok()?;
     let verdict = judge_pictures_with_trust(&policy, |account, address| {
+        let raw_addr = crate::junk::RawSender::new(address);
+        if raw_addr.trust_key().is_none() {
+            return SenderTrust {
+                general: false,
+                written: false,
+            };
+        }
         let written = allowed || store.is_correspondent(account, address).unwrap_or(false);
         let general = written
-            || senders.is_safe(address)
+            || senders.sender_may_be_trusted(raw_addr)
             || store.is_contact(account, address).unwrap_or(false);
         SenderTrust { general, written }
     });
@@ -6129,16 +6141,18 @@ impl Worker {
                 for op in permissions.try_iter() {
                     match op {
                         PermissionOp::Pictures(account, sender, allow) => {
+                            let folded = crate::rules::fold_address_raw(&sender);
                             if !allow {
-                                if active_grant
-                                    .as_ref()
-                                    .is_some_and(|g| g.account == account && g.sender == sender)
-                                {
+                                if active_grant.as_ref().is_some_and(|g| {
+                                    g.account == account
+                                        && crate::rules::fold_address_raw(&g.sender) == folded
+                                }) {
                                     active_grant = None;
                                 }
                             }
-                            let result = store.picture_permission(&account, &sender, Some(allow));
-                            let key = (account, sender);
+                            let raw = crate::junk::RawSender::new(&sender);
+                            let result = store.picture_permission_raw(&account, raw, Some(allow));
+                            let key = (account, folded);
                             let error = match result {
                                 Ok(saved) if saved == allow => {
                                     denied.remove(&key);
@@ -6160,16 +6174,18 @@ impl Worker {
                         }
                         #[cfg(test)]
                         PermissionOp::BlockSender(account, sender, blocked) => {
+                            let folded = crate::rules::fold_address_raw(&sender);
                             if blocked {
-                                if active_grant
-                                    .as_ref()
-                                    .is_some_and(|g| g.account == account && g.sender == sender)
-                                {
+                                if active_grant.as_ref().is_some_and(|g| {
+                                    g.account == account
+                                        && crate::rules::fold_address_raw(&g.sender) == folded
+                                }) {
                                     active_grant = None;
                                 }
                             }
-                            let result = store.set_blocked_sender(&account, &sender, blocked);
-                            let key = (account, sender);
+                            let raw = crate::junk::RawSender::new(&sender);
+                            let result = store.set_blocked_sender_raw(&account, raw, blocked);
+                            let key = (account, folded);
                             let error = match result {
                                 Ok(saved) if saved == blocked => {
                                     denied_blocked_senders.remove(&key);
@@ -6190,7 +6206,7 @@ impl Worker {
                     }
                 }
                 let Some(mut job) = job else { continue };
-                job.sender = job.sender.trim().to_lowercase();
+                // T2: keep job.sender raw (never lowercase before trust/block checks).
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let generation = job.generation;
                     let picture_generation = job.picture_generation;
@@ -6395,6 +6411,13 @@ impl Worker {
                             authorship,
                             tracking_picture: _,
                         } = judge_pictures_with_trust(&policy, |acct, addr| {
+                            let raw_addr = crate::junk::RawSender::new(addr);
+                            if raw_addr.trust_key().is_none() {
+                                return SenderTrust {
+                                    general: false,
+                                    written: false,
+                                };
+                            }
                             let k = (acct.to_owned(), addr.to_owned());
                             if denied.contains(&k) || denied_blocked_senders.contains(&k) {
                                 return SenderTrust {
@@ -6408,7 +6431,7 @@ impl Worker {
                                     false
                                 });
                             let general = written
-                                || (!junk_read_failed && junk_senders.is_safe(addr))
+                                || (!junk_read_failed && junk_senders.sender_may_be_trusted(raw_addr))
                                 || store.is_contact(acct, addr).unwrap_or_else(|e| {
                                     report_err(e);
                                     false
@@ -6769,7 +6792,7 @@ impl Worker {
         )
     }
     pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
-        let sender = sender.trim().to_lowercase();
+        // X2: preserve the raw sender all the way to the store (never lowercase here!).
         self.changes
             .send(PermissionOp::Pictures(account, sender, allow))
             .map_err(|_| crate::i18n::tr("Picture worker unavailable."))?;
@@ -6778,7 +6801,7 @@ impl Worker {
     }
     #[cfg(test)]
     pub fn block_sender(&self, account: String, sender: String, blocked: bool) -> Result<()> {
-        let sender = sender.trim().to_lowercase();
+        // X2: preserve the raw sender all the way to the store (never lowercase here!).
         self.changes
             .send(PermissionOp::BlockSender(account, sender, blocked))
             .map_err(|_| "Picture worker unavailable.")?;
@@ -13289,5 +13312,128 @@ mod authorship_published {
 
         // Different recipient still triggers NotAddressedToYou.
         check("info@bücher.de", "other@xn--bcher-kva.de", false);
+    }
+
+    #[test]
+    fn t2_kelvin_sender_never_gets_picture_permission_through_reader_and_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.seed().unwrap();
+        let acct = store.accounts().unwrap()[0].id.clone();
+
+        // Enable "Ask before downloading pictures" and allow clean kate@safe.test.
+        store.set_ask_before_pictures(true).unwrap();
+        store.pictures_allowed(&acct, "kate@safe.test", true).unwrap();
+        store.set_safe_sender(&acct, "kate@safe.test", true).unwrap();
+        store.note_correspondents(&acct, &["kate@safe.test".into()]).unwrap();
+
+        // Store a clean message from kate@safe.test to confirm she IS allowed,
+        // and a spoofed message whose raw From uses Kelvin sign U+212A instead of 'K'.
+        let html = r#"<p>Hello</p><img src="https://img.example.test/banner.png" width="200" height="80">"#;
+        let clean_stored = store
+            .store_item(
+                &acct,
+                "Mail",
+                json!({
+                    "folder": "inbox",
+                    "from": {"emailAddress": {"name": "Kate", "address": "kate@safe.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+                    "subject": "Newsletter clean",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "body": {"content": "Hello"},
+                    "html": html,
+                    "pictureHtml": html,
+                }),
+                false,
+            )
+            .unwrap();
+        let clean_id = crate::store::val(&clean_stored, "/id");
+        let mut clean_job = None;
+        let clean_data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: acct.clone(),
+                kind: "Mail".into(),
+                id: clean_id,
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 1,
+                thread: String::new(),
+            },
+            1,
+            &mut clean_job,
+            || false,
+        )
+        .unwrap();
+        let clean_detail = match clean_data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected Detail"),
+        };
+        assert!(
+            clean_detail["pictureBlock"].is_null(),
+            "clean allowed kate@safe.test must be allowed pictures, got {:?}",
+            clean_detail["pictureBlock"]
+        );
+
+        let stored = store
+            .store_item(
+                &acct,
+                "Mail",
+                json!({
+                    "folder": "inbox",
+                    "from": {"emailAddress": {"name": "Kate", "address": "\u{212A}ate@safe.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+                    "subject": "Newsletter",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "body": {"content": "Hello"},
+                    "html": html,
+                    "pictureHtml": html,
+                }),
+                false,
+            )
+            .unwrap();
+        let id = crate::store::val(&stored, "/id");
+
+        // Real reader::read Detail entry point must keep raw sender and block pictures!
+        let mut pic_job = None;
+        let data = crate::reader::read(
+            &store,
+            crate::reader::Query::Detail {
+                account: acct.clone(),
+                kind: "Mail".into(),
+                id,
+                index: 0,
+                part: 0,
+                consent: None,
+                selection: 1,
+                thread: String::new(),
+            },
+            1,
+            &mut pic_job,
+            || false,
+        )
+        .unwrap();
+        let detail = match data {
+            crate::reader::Data::Detail(_, v, _) => v,
+            _ => panic!("expected Detail"),
+        };
+        assert!(
+            detail["pictureBlock"].as_str().is_some_and(|s| !s.is_empty()),
+            "T2: reader::read early_block must block pictures for Kelvin-sign sender, got detail pictureBlock={:?}",
+            detail["pictureBlock"]
+        );
+        let req = pic_job.expect("picture request must be queued");
+        assert!(
+            req.sender.contains('\u{212A}'),
+            "T2: pictures::Request must preserve raw sender without lowercasing Kelvin sign, got {:?}",
+            req.sender
+        );
+        // Also verify is_known_organizer rejects Kelvin sign without lowercasing first.
+        assert!(store.is_known_organizer(&acct, "kate@safe.test"));
+        assert!(
+            !store.is_known_organizer(&acct, "\u{212A}ate@safe.test"),
+            "T2: is_known_organizer must NOT fold Kelvin sign to k"
+        );
     }
 }

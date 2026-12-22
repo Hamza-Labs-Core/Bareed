@@ -150,10 +150,33 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
     ]
     .into();
     let generic_attrs: HashSet<&str> = ["dir"].into();
+    let outgoing_mode = images && !remote;
     if images {
         tags.extend(["img", "font"]);
-        attrs.insert("img", ["src"].into());
-        attrs.insert("font", ["size"].into());
+        attrs.insert(
+            "img",
+            if outgoing_mode {
+                ["src", "alt"].into()
+            } else {
+                ["src"].into()
+            },
+        );
+        attrs.insert(
+            "font",
+            if outgoing_mode {
+                ["size", "color", "face"].into()
+            } else {
+                ["size"].into()
+            },
+        );
+        if outgoing_mode {
+            for styled_tag in [
+                "span", "p", "div", "li", "ol", "ul", "blockquote", "h1", "h2", "h3", "h4", "h5",
+                "h6", "code", "pre", "hr",
+            ] {
+                attrs.entry(styled_tag).or_default().insert("style");
+            }
+        }
     }
     if remote {
         tags.insert("center");
@@ -221,8 +244,32 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
                     return None;
                 }
             }
-            if tag == "font" && !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
-                return None;
+            if tag == "img" && attr == "alt" && outgoing_mode {
+                let clean: String = value
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && !crate::bidi::is_bidi_control(*c))
+                    .take(512)
+                    .collect();
+                return (!clean.is_empty()).then(|| clean.into());
+            }
+            if tag == "font" {
+                if outgoing_mode {
+                    return match attr {
+                        "size" if matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") => {
+                            Some(value.into())
+                        }
+                        "color" => clean_hex_color(value).map(Into::into),
+                        "face" => crate::rich_editor::sanitize_font_family(value).map(Into::into),
+                        _ => None,
+                    };
+                }
+                if !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                    return None;
+                }
+            }
+            if attr == "style" && outgoing_mode {
+                return clean_outgoing_style(value).map(Into::into);
             }
             if tag == "ol" && attr == "start" {
                 let trimmed = value.trim();
@@ -260,4 +307,81 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
     if copy.is_empty() { return cleaned; }
     copy.push_str(&cleaned);
     copy
+}
+
+fn clean_hex_color(value: &str) -> Option<String> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", hex.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Strictly allowlists safe CSS declarations emitted by Bareed's rich compose editor.
+/// Never allows `url(...)`, `expression(...)`, `@import`, CSS comments/escapes,
+/// `!important`, layout/hiding properties, duplicates, or unknown properties.
+fn clean_outgoing_style(style: &str) -> Option<String> {
+    if style.len() > 512
+        || style.chars().any(|c| c.is_control() || crate::bidi::is_bidi_control(c))
+        || style.contains("/*")
+        || style.contains("*/")
+        || style.contains(['\\', '"', '\'', '<', '>', '@', '!'])
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    for decl in style.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        let lower = val.to_ascii_lowercase();
+        if lower.contains("url(")
+            || lower.contains("expression(")
+            || lower.contains("import")
+            || !seen.insert(key.clone())
+        {
+            continue;
+        }
+        let cleaned = match key.as_str() {
+            "color" | "background-color" => clean_hex_color(val),
+            "font-family" => crate::rich_editor::sanitize_font_family(val),
+            "font-size" => {
+                if let Some(n) = lower.strip_suffix("px").and_then(|s| s.trim().parse::<u16>().ok()) {
+                    (8..=72).contains(&n).then(|| format!("{n}px"))
+                } else if let Some(n) = lower.strip_suffix("pt").and_then(|s| s.trim().parse::<u16>().ok()) {
+                    (6..=54).contains(&n).then(|| format!("{n}pt"))
+                } else {
+                    None
+                }
+            }
+            "text-align" => matches!(
+                lower.as_str(),
+                "left" | "center" | "right" | "justify" | "start" | "end"
+            )
+            .then(|| lower.clone()),
+            "margin-left" | "margin-right" | "padding-left" | "padding-right" => lower
+                .strip_suffix("px")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&n| n <= 320)
+                .map(|n| format!("{n}px")),
+            "text-decoration" => matches!(
+                lower.as_str(),
+                "underline" | "line-through" | "underline line-through"
+            )
+            .then(|| lower.clone()),
+            _ => None,
+        };
+        if let Some(v) = cleaned {
+            kept.push(format!("{key}:{v}"));
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(";"))
 }

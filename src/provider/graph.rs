@@ -21,6 +21,9 @@ pub const SYNC_SCHEMA_VERSION: u32 = 2;
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
 const INLINE_LIMIT: u64 = 3 << 20;
+/// Maximum real serialized JSON body size for a single Microsoft Graph message
+/// creation / update / sendMail request (safety margin below Graph's 4 MB HTTP cap, T8).
+const GRAPH_MESSAGE_LIMIT: u64 = (4 << 20) - (64 << 10);
 /// Room for the JSON around one downloaded file's base64.
 const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
@@ -1309,7 +1312,19 @@ impl Graph {
         Ok(())
     }
     fn send_once(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
-        let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let files_owned: Vec<Value>;
+        let files: &[Value] = if draft["plainTextOnly"] == true {
+            files_owned = draft["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| crate::pictures::inline_id(f).is_none())
+                .cloned()
+                .collect();
+            &files_owned
+        } else {
+            draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        };
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
             return self.send_large(draft, files, |_| Ok(()), step).map(drop);
@@ -1327,9 +1342,9 @@ impl Graph {
         // Room for the attachments array itself.
         Ok(size + 64)
     }
-    fn message(draft: &Value) -> Result<Value> {
+    pub(crate) fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
-        if !val(draft, "/html").is_empty() {
+        if draft["plainTextOnly"] != true && !val(draft, "/html").is_empty() {
             msg["body"] = json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
         }
         for field in ["to", "cc", "bcc"] {
@@ -1475,6 +1490,33 @@ impl Graph {
             None => Ok(None),
         }
     }
+    /// Verifies the REAL serialized JSON payload size before sending a single
+    /// request to Microsoft Graph (T8). Returns a plain-language non-`Uncertain`
+    /// error telling the user what to shorten if over Graph's 4 MB request cap,
+    /// leaving the local draft intact and never marking it sent.
+    fn check_graph_payload_size(draft: &Value, payload: &Value) -> Result<()> {
+        let serialized = serde_json::to_vec(payload)?;
+        if (serialized.len() as u64) <= GRAPH_MESSAGE_LIMIT {
+            return Ok(());
+        }
+        let has_quote = draft["quoted"] == true
+            || !val(draft, "/quoteHtml").is_empty()
+            || !val(draft, "/quoteText").is_empty();
+        let html_len = val(draft, "/html").len();
+        let body_len = val(draft, "/body").len();
+        let heavy_formatting = html_len > body_len.saturating_add(512 * 1024);
+        let msg = if has_quote && heavy_formatting {
+            "This message is too large for Outlook/Microsoft 365 to send (over 4 MB). Shorten the message text, remove some formatting, or trim the quoted text and try again."
+        } else if has_quote {
+            "This message is too large for Outlook/Microsoft 365 to send (over 4 MB). Shorten the message text or trim the quoted text and try again."
+        } else if heavy_formatting {
+            "This message is too large for Outlook/Microsoft 365 to send (over 4 MB). Shorten the message text or remove some formatting and try again."
+        } else {
+            "This message is too large for Outlook/Microsoft 365 to send (over 4 MB). Shorten the message text and try again."
+        };
+        Err(msg.into())
+    }
+
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
@@ -1486,11 +1528,17 @@ impl Graph {
             Some(list) => list.push(tag_entry.clone()),
             None => msg["singleValueExtendedProperties"] = json!([tag_entry.clone()]),
         }
+        // T8: check REAL serialized JSON size before creating any draft or sending any request!
+        let reply = Self::reply_method(draft)?;
+        let patch_reply = reply.is_some() && draft["sendAt"].is_number();
+        if reply.is_some() && !patch_reply {
+            Self::check_graph_payload_size(draft, &json!({"message": &msg}))?;
+        } else {
+            Self::check_graph_payload_size(draft, &msg)?;
+        }
         step(Step::Creating(&tag))?;
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
-        let reply = Self::reply_method(draft)?;
-        let patch_reply = reply.is_some() && draft["sendAt"].is_number();
         let created = match reply {
             Some((source, method)) => {
                 let create = if method == "replyAll" { "createReplyAll" } else { "createReply" };
@@ -1657,18 +1705,22 @@ impl Graph {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|a| draft["plainTextOnly"] != true || crate::pictures::inline_id(a).is_none())
             .map(|a| {
                 let mut file = Self::file_shell(a, Some(ids));
                 file["contentBytes"] = a["contentBytes"].clone();
                 file
             })
             .collect::<Vec<_>>());
+        let payload = json!({"message":msg});
+        // T8: verify real serialized sendMail / reply JSON fits within Graph's 4 MB cap before handover.
+        Self::check_graph_payload_size(draft, &payload)?;
         let path = match Self::reply_method(draft)? {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
         step(Step::Handover(""))?;
-        match self.call("POST", &path, &[], Some(&json!({"message":msg})))? {
+        match self.call("POST", &path, &[], Some(&payload))? {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(

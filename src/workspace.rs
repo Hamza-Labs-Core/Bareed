@@ -2,6 +2,11 @@ use crate::{
     avatar::{self, AvatarLoader, ResolvedAvatar},
     calendar::{self, CalendarRange, CalendarView, Month},
     categories::{self, Category},
+    compose_recipients::{
+        avatar_policy_from_json, parse_recipient_entries, policy_is_clean_own_mail,
+        trailing_autocomplete_query, ComposePrefilledInit, ComposeRecipientState, ComposeSource,
+        PrefilledRecipient, RecipientPolicyEnv, RestoredProvenance,
+    },
     store::{val, Account, Cursor, Entry, PAGE},
     Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
     CalSource, CategoryChip, CategoryOption, ColorPreset, ConflictLine, Desktop, Field, MiniDay,
@@ -269,35 +274,6 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
     }
 }
 
-fn split_display_and_email(raw: &str) -> (String, String) {
-    let trimmed = raw.trim();
-    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if lt < gt {
-            let name = trimmed[..lt].trim().trim_matches('"').trim().to_owned();
-            let addr = trimmed[lt + 1..gt].trim().to_owned();
-            return (name, addr);
-        }
-    }
-    (String::new(), trimmed.to_owned())
-}
-
-fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for part in raw.split([',', ';']) {
-        let (name, addr) = split_display_and_email(part);
-        let norm = avatar::normalize_email(&addr);
-        if norm.contains('@')
-            && !norm.starts_with('@')
-            && !norm.ends_with('@')
-            && seen.insert(norm)
-        {
-            out.push((name, addr));
-        }
-    }
-    out
-}
-
 fn time_fields(at: &Value) -> Vec<Field> {
     let preset = if at.is_number() {
         "Custom"
@@ -505,31 +481,6 @@ pub(crate) mod sweep;
 pub(crate) mod folders;
 pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
-#[derive(Clone, Debug)]
-struct PrefilledRecipient {
-    source_account: String,
-    source_id: String,
-    policy: avatar::AvatarPolicy,
-    own_from: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ComposeSource {
-    account: String,
-    id: String,
-    addresses: Vec<String>,
-    policy: avatar::AvatarPolicy,
-    own_from: bool,
-}
-
-#[derive(Clone, Debug)]
-struct RestoredProvenance {
-    prefilled: Vec<((usize, String), PrefilledRecipient)>,
-    junk: Vec<String>,
-    ineligible: Vec<String>,
-    source: Option<ComposeSource>,
-}
-
 /// Snapshot of an open compose editor paused behind the Proton recipient
 /// key-change prompt so Cancel/Escape restores every edit and "Trust new key &
 /// send" submits the exact live draft. Kept behind a small capture/restore
@@ -546,32 +497,6 @@ struct CapturedCompose {
     compose_files: Vec<ComposeFile>,
     compose_bytes: u64,
     provenance: RestoredProvenance,
-}
-
-enum ComposePrefilledInit {
-    None,
-    FromSource(String, String, avatar::AvatarPolicy, String, bool),
-    Restored(RestoredProvenance),
-}
-
-fn avatar_policy_to_json(p: &avatar::AvatarPolicy) -> Value {
-    json!({
-        "folder": p.folder,
-        "folderRole": p.folder_role,
-        "suspicious": p.suspicious,
-        "picturesAllowed": p.pictures_allowed,
-        "authorship": p.authorship.as_str(),
-    })
-}
-
-fn avatar_policy_from_json(v: &Value) -> avatar::AvatarPolicy {
-    avatar::AvatarPolicy {
-        folder: val(v, "/folder"),
-        folder_role: val(v, "/folderRole"),
-        suspicious: v["suspicious"] == true,
-        pictures_allowed: v["picturesAllowed"] == true,
-        authorship: avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -827,29 +752,15 @@ pub struct Workspace {
     contact_photo_gen: u64,
     /// True while an async contact-photo file pick or decode is in flight for the open Contact dialog.
     contact_photo_picking: bool,
-    /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
-    autocomplete_field: i32,
-    /// Trailing query token that produced the currently shown autocomplete suggestions.
-    autocomplete_query: String,
-    /// True while visible autocomplete rows belong to an older query awaiting debounced results.
-    autocomplete_stale: bool,
-    autocomplete_candidates: Vec<(String, String, bool)>,
-    /// Per-(field, normalized address) policies inherited from the source message when
-    /// Reply / Reply all / Forward prefills recipient fields; unchanged addresses retain
-    /// their inherited policy even when other recipients in the same field are edited,
-    /// and late verdicts on the source message reconcile these entries in place.
-    compose_prefilled_policies: std::collections::HashMap<(usize, String), PrefilledRecipient>,
-    /// Source `(account, message_id, original normalized addresses, source policy)` for the
-    /// open Reply / Reply all / Forward (or reopened draft) dialog. While the source verdict
-    /// is pending/unknown, `policy` acts as a conservative floor for those addresses in ANY
-    /// compose field; a late Warn/Junk verdict permanently adds all of them to `compose_junk_addresses`.
-    compose_source: Option<ComposeSource>,
-    /// Addresses prefilled from a Junk or suspicious message; remain denied for remote avatar
-    /// lookups even after editing the compose field.
-    compose_junk_addresses: std::collections::HashSet<String>,
-    /// Addresses picked from an avatar-ineligible autocomplete suggestion (e.g. unsigned
-    /// recent correspondent); remain denied across chip refresh, edits, and saved drafts.
-    compose_ineligible_addresses: std::collections::HashSet<String>,
+    /// Shared compose recipient autocomplete & avatar-provenance state for the legacy modal.
+    compose_recipients: ComposeRecipientState,
+    /// Snapshot of dirty compose sessions `(session_id, edit_gen)` captured when
+    /// the "Exit Bareed?" dialog opened so edits in a pop-out are caught before exit (N12).
+    exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
+    /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
+    pending_edit_draft_gen: Option<u64>,
+    /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
+    pending_after_reply: Option<(Value, String)>,
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
@@ -1065,14 +976,10 @@ impl Workspace {
             contact_photo_png: None,
             contact_photo_gen: 0,
             contact_photo_picking: false,
-            autocomplete_field: -1,
-            autocomplete_query: String::new(),
-            autocomplete_stale: false,
-            autocomplete_candidates: Vec::new(),
-            compose_prefilled_policies: std::collections::HashMap::new(),
-            compose_source: None,
-            compose_junk_addresses: std::collections::HashSet::new(),
-            compose_ineligible_addresses: std::collections::HashSet::new(),
+            compose_recipients: ComposeRecipientState::default(),
+            exit_unsaved_snapshot: None,
+            pending_edit_draft_gen: None,
+            pending_after_reply: None,
             viewport_top: 0.0,
             viewport_height: 0.0,
         };
@@ -1183,13 +1090,26 @@ impl Workspace {
             val(&self.selected, "/html"),
         )
     }
+    /// Connected accounts formatted for the compose `From` account switcher.
+    pub(crate) fn compose_account_choices(&self) -> Vec<crate::compose_pane::ComposeAccountChoice> {
+        self.accounts
+            .iter()
+            .map(|a| crate::compose_pane::ComposeAccountChoice {
+                id: a.id.clone(),
+                email: a.email.clone(),
+                label: crate::bidi::safe_address(&a.email),
+                provider: a.provider.clone(),
+                signature: a.signature.clone(),
+            })
+            .collect()
+    }
     /// Updates the currently visible viewport of the message/people list and queues visible rows.
     pub fn set_list_viewport(&mut self, top: f32, height: f32) {
         self.viewport_top = top.max(0.0);
         self.viewport_height = height.max(0.0);
         self.request_visible_avatars();
     }
-    fn resolve_ui_avatar(
+    pub(crate) fn resolve_ui_avatar(
         &self,
         account: &str,
         name: &str,
@@ -1353,57 +1273,9 @@ impl Workspace {
                     })
             })
     }
-    /// Own-mail exemption for compose source floors: applies ONLY when the source message's
-    /// normalized From is one of the account's own addresses/aliases AND it lives in a
-    /// trusted server- or provider-assigned own-mail role (`sent`/`sentitems`/`drafts`/`outbox`),
-    /// never on name-inferred IMAP folders or foreign senders dragged into Sent/Drafts.
-    fn policy_is_clean_own_mail(
-        p: &avatar::AvatarPolicy,
-        role_source: crate::pictures::RoleSource,
-        own_from: bool,
-    ) -> bool {
-        own_from
-            && !p.suspicious
-            && p.pictures_allowed
-            && crate::pictures::is_own_mail_role(&p.folder_role, role_source)
-    }
     fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
-        let norm = avatar::normalize_email(addr);
-        let blocked = norm.is_empty()
-            || self.current().junk.is_blocked(&norm)
-            || self.compose_junk_addresses.contains(&norm);
-        if !avatar_eligible
-            || blocked
-            || !avatar::address_photo_eligible(addr)
-            || self.compose_ineligible_addresses.contains(&norm)
-        {
-            return avatar::AvatarPolicy {
-                suspicious: blocked,
-                pictures_allowed: false,
-                authorship: avatar::AuthorshipVerdict::Unknown,
-                ..Default::default()
-            };
-        }
-        let mut policy = avatar::AvatarPolicy::trusted_surface();
-        if let Some(ref src) = self.compose_source {
-            let src_role_src = self.folder_role_source_in(&src.account, &src.policy.folder);
-            if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy, src_role_src, src.own_from)
-                && src.addresses.iter().any(|a| a == &norm)
-            {
-                policy = policy.merge_conservative(&src.policy);
-            }
-        }
-        for ((_, a), pref) in &self.compose_prefilled_policies {
-            let pref_role_src = self.folder_role_source_in(&pref.source_account, &pref.policy.folder);
-            if a == &norm
-                && !pref.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&pref.policy, pref_role_src, pref.own_from)
-            {
-                policy = policy.merge_conservative(&pref.policy);
-            }
-        }
-        policy
+        self.compose_recipients
+            .autocomplete_avatar_policy(&self.current().id, addr, avatar_eligible, self)
     }
     /// Computes the avatar policy directly from a full Mail source record `v`
     /// (for Reply / Reply all / Forward prefilled chips) rather than trusting a
@@ -1601,109 +1473,12 @@ impl Workspace {
             crate::i18n::tr1("Initials for {}", &label_name)
         }
     }
-    /// Computes the avatar policy for a Compose recipient chip:
-    /// - Blocked senders and addresses inherited from Junk/suspicious mail are always denied.
-    /// - Addresses picked from avatar-ineligible autocomplete suggestions remain denied.
-    /// - Whenever the Reply/Forward source message's policy does not allow photos (pending,
-    ///   PathOnly, ForeignTenant, Unknown, or Failed), that source policy acts as a
-    ///   conservative floor for its source addresses across ALL fields (even if retyped or
-    ///   moved to Cc/Bcc). Only a `Signed` clean source releases it.
-    /// - Prefilled Reply/Forward recipients keep their source message's policy for each
-    ///   unchanged normalized address even if other recipients in the same field are edited.
-    /// - User-entered recipients use `trusted_surface()`.
     fn recipient_chip_avatar_policy(&self, field_idx: usize, addr: &str) -> avatar::AvatarPolicy {
-        let norm = avatar::normalize_email(addr);
-        if norm.is_empty()
-            || self.current().junk.is_blocked(&norm)
-            || self.compose_junk_addresses.contains(&norm)
-        {
-            return avatar::AvatarPolicy {
-                suspicious: true,
-                pictures_allowed: false,
-                authorship: avatar::AuthorshipVerdict::Unknown,
-                ..Default::default()
-            };
-        }
-        if !avatar::address_photo_eligible(addr) || self.compose_ineligible_addresses.contains(&norm) {
-            return avatar::AvatarPolicy {
-                suspicious: false,
-                pictures_allowed: false,
-                authorship: avatar::AuthorshipVerdict::Unknown,
-                ..Default::default()
-            };
-        }
-        let mut policy = self
-            .compose_prefilled_policies
-            .get(&(field_idx, norm.clone()))
-            .map(|pref| {
-                let pref_role_src = self.folder_role_source_in(&pref.source_account, &pref.policy.folder);
-                if Self::policy_is_clean_own_mail(&pref.policy, pref_role_src, pref.own_from) {
-                    avatar::AvatarPolicy::trusted_surface()
-                } else {
-                    pref.policy.clone()
-                }
-            })
-            .unwrap_or_else(avatar::AvatarPolicy::trusted_surface);
-        if let Some(ref src) = self.compose_source {
-            let src_role_src = self.folder_role_source_in(&src.account, &src.policy.folder);
-            if !src.policy.allows_photo()
-                && !Self::policy_is_clean_own_mail(&src.policy, src_role_src, src.own_from)
-                && src.addresses.iter().any(|a| a == &norm)
-            {
-                policy = policy.merge_conservative(&src.policy);
-            }
-        }
-        policy
+        self.compose_recipients
+            .recipient_chip_avatar_policy(&self.current().id, field_idx, addr, self)
     }
-    /// Serializes active compose recipient provenance (`compose_prefilled_policies`,
-    /// `compose_junk_addresses`, `compose_ineligible_addresses`, `compose_source`) into a
-    /// draft JSON payload so saving and reopening a draft preserves every inherited restriction.
     fn export_compose_provenance(&self) -> Option<Value> {
-        if self.compose_prefilled_policies.is_empty()
-            && self.compose_junk_addresses.is_empty()
-            && self.compose_ineligible_addresses.is_empty()
-            && self.compose_source.is_none()
-        {
-            return None;
-        }
-        let mut prefilled: Vec<Value> = self
-            .compose_prefilled_policies
-            .iter()
-            .map(|((fi, norm), pref)| {
-                json!({
-                    "field": *fi,
-                    "address": norm,
-                    "sourceAccount": pref.source_account,
-                    "sourceId": pref.source_id,
-                    "policy": avatar_policy_to_json(&pref.policy),
-                    "ownFrom": pref.own_from,
-                })
-            })
-            .collect();
-        prefilled.sort_by(|a, b| {
-            (a["field"].as_u64(), a["address"].as_str())
-                .cmp(&(b["field"].as_u64(), b["address"].as_str()))
-        });
-        let mut junk: Vec<String> = self.compose_junk_addresses.iter().cloned().collect();
-        junk.sort();
-        let mut ineligible: Vec<String> =
-            self.compose_ineligible_addresses.iter().cloned().collect();
-        ineligible.sort();
-        let source = self.compose_source.as_ref().map(|src| {
-            json!({
-                "account": src.account,
-                "id": src.id,
-                "addresses": src.addresses,
-                "policy": avatar_policy_to_json(&src.policy),
-                "ownFrom": src.own_from,
-            })
-        });
-        Some(json!({
-            "prefilled": prefilled,
-            "junk": junk,
-            "ineligible": ineligible,
-            "source": source,
-        }))
+        self.compose_recipients.export_provenance()
     }
     /// Restores compose recipient provenance from a saved draft before `dialog_with_prefilled`
     /// issues its first `request_visible_avatars()` call. Reconciles against any newer
@@ -1845,7 +1620,7 @@ impl Workspace {
                                 }
                             }
                         } else if current_rec.is_some()
-                            && Self::policy_is_clean_own_mail(&live_pol, live_role_src, live_own_from)
+                            && policy_is_clean_own_mail(&live_pol, live_role_src, live_own_from)
                         {
                             if !src.policy.suspicious {
                                 src.own_from = true;
@@ -1919,69 +1694,27 @@ impl Workspace {
         }
         ComposePrefilledInit::None
     }
-    /// Reconciles prefilled recipient policies for field `field_idx` (`0=To, 1=Cc, 2=Bcc`)
-    /// after a user edit: retains the inherited policy for every unchanged normalized address
-    /// still present in that field and releases only addresses the user removed or replaced.
-    /// Addresses in `compose_junk_addresses` (and pending `compose_source` addresses) stay denied.
     pub fn note_compose_recipient_edited(&mut self, field_idx: usize) {
         if field_idx >= 3 {
             return;
         }
-        let present: std::collections::HashSet<String> = self
+        let text = self
             .fields
             .get(field_idx)
-            .map(|f| {
-                parse_recipient_entries(f.value.as_str())
-                    .into_iter()
-                    .map(|(_, a)| avatar::normalize_email(&a))
-                    .filter(|a| !a.is_empty())
-                    .collect()
-            })
+            .map(|f| f.value.to_string())
             .unwrap_or_default();
-        self.compose_prefilled_policies
-            .retain(|(fi, norm), _| *fi != field_idx || present.contains(norm));
+        self.compose_recipients.note_recipient_edited(field_idx, &text);
     }
-    /// Updates open Reply/Forward prefilled recipient policies and `compose_source` when an
-    /// asynchronous verdict settles on their source message: a late `Signed` releases the
-    /// chip's photo lookup, while a late `Warn`/`Failed`/Junk permanently adds those source
-    /// addresses to `compose_junk_addresses`.
     fn reconcile_compose_prefilled_for_source(
         &mut self,
         account: &str,
         message_id: &str,
         new_policy: &avatar::AvatarPolicy,
     ) {
-        if account.is_empty() || message_id.is_empty() {
-            return;
-        }
-        let is_junk = new_policy.suspicious
-            || crate::pictures::is_junk_folder(
-                &new_policy.folder,
-                &new_policy.folder_role,
-                self.receiving_provider(),
-            );
-        let mut newly_junk = Vec::new();
-        for ((_, norm), pref) in &mut self.compose_prefilled_policies {
-            if pref.source_account == account && pref.source_id == message_id {
-                pref.policy = new_policy.clone();
-                if is_junk {
-                    newly_junk.push(norm.clone());
-                }
-            }
-        }
-        if let Some(ref mut src) = self.compose_source {
-            if src.account == account && src.id == message_id {
-                src.policy = new_policy.clone();
-                if is_junk {
-                    for norm in &src.addresses {
-                        newly_junk.push(norm.clone());
-                    }
-                }
-            }
-        }
-        for norm in newly_junk {
-            self.compose_junk_addresses.insert(norm);
-        }
+        let provider = self.receiving_provider();
+        self.compose_recipients
+            .reconcile_for_source(account, message_id, new_policy, provider);
+        crate::compose_pane::reconcile_source_policy(account, message_id, new_policy, self);
     }
 
     /// Called by `pictures::install_with_banner` once a picture decision arrives for the
@@ -2163,8 +1896,8 @@ impl Workspace {
         }
         // 5. Visible compose autocomplete suggestions (candidate list keeps unclassified
         // Outlook senders; only avatar lookup is gated by `avatar_eligible`).
-        if self.autocomplete_field >= 0 {
-            for (name, addr, avatar_eligible) in &self.autocomplete_candidates {
+        if self.compose_recipients.autocomplete_field >= 0 {
+            for (name, addr, avatar_eligible) in &self.compose_recipients.autocomplete_candidates {
                 if !addr.is_empty() {
                     let policy = self.autocomplete_avatar_policy(addr, *avatar_eligible);
                     targets.push(avatar::AvatarRequest {
@@ -2176,6 +1909,8 @@ impl Workspace {
                 }
             }
         }
+        // 6. Visible non-blocking compose pane and popped-out compose windows for `acct`.
+        crate::compose_pane::collect_avatar_requests(self, &acct, &mut targets);
         loader.set_visible(&acct, &targets);
     }
     /// Stamped UI callback entry point: verifies that the loader's `(gen, purge_ver, policy_rev)`
@@ -2412,6 +2147,7 @@ impl Workspace {
                     if let Some(mut sug) = sugs.row_data(i) {
                         if avatar::normalize_email(sug.address.as_str()) == norm {
                             let eligible = self
+                                .compose_recipients
                                 .autocomplete_candidates
                                 .get(i)
                                 .is_some_and(|(_, a, ok)| *ok && avatar::normalize_email(a) == norm);
@@ -2434,6 +2170,7 @@ impl Workspace {
                 }
             }
         }
+        crate::compose_pane::refresh_avatars_with(self);
     }
     fn refresh_all_visible_avatars(&self, ui: &Desktop) {
         let acct = self.current().id.clone();
@@ -2511,6 +2248,7 @@ impl Workspace {
                 for i in 0..sugs.row_count() {
                     if let Some(mut sug) = sugs.row_data(i) {
                         let eligible = self
+                            .compose_recipients
                             .autocomplete_candidates
                             .get(i)
                             .is_some_and(|(_, _, ok)| *ok);
@@ -2526,6 +2264,7 @@ impl Workspace {
                 }
             }
         }
+        crate::compose_pane::refresh_avatars_with(self);
     }
     /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars,
     /// enforcing per-chip policies (prefilled Reply/Forward policies + blocked/junk denial).
@@ -2538,19 +2277,54 @@ impl Workspace {
         let mut to_fetch = Vec::new();
         for fi in 0..3 {
             let Some(f) = self.fields.get(fi) else { continue };
-            for (name, addr) in parse_recipient_entries(f.value.as_str()) {
-                let policy = self.recipient_chip_avatar_policy(fi, &addr);
-                let av = self.resolve_ui_avatar(&acct, &name, &addr, &policy);
-                to_fetch.push((name.clone(), addr.clone()));
-                let chip = RecipientChip {
-                    field_index: fi as i32,
-                    name: name.into(),
-                    address: addr.into(),
-                    avatar_photo: av.slint_image(),
-                    has_avatar_photo: av.photo.is_some(),
-                    avatar_initials: av.initials.as_str().into(),
-                    avatar_bg: av.slint_bg(),
-                    avatar_fg: av.slint_fg(),
+            let mut seen_valid = std::collections::HashSet::new();
+            let mut seen_invalid = std::collections::HashSet::new();
+            for item in crate::provider::mime::parse_mailbox_list(f.value.as_str()) {
+                let chip = match item {
+                    crate::provider::mime::ParsedMailbox::Valid { name, address, .. } => {
+                        let norm = avatar::normalize_email(&address);
+                        if norm.is_empty() || !seen_valid.insert(norm) {
+                            continue;
+                        }
+                        let policy = self.recipient_chip_avatar_policy(fi, &address);
+                        let av = self.resolve_ui_avatar(&acct, &name, &address, &policy);
+                        to_fetch.push((name.clone(), address.clone()));
+                        RecipientChip {
+                            field_index: fi as i32,
+                            name: name.into(),
+                            address: address.into(),
+                            avatar_photo: av.slint_image(),
+                            has_avatar_photo: av.photo.is_some(),
+                            avatar_initials: av.initials.as_str().into(),
+                            avatar_bg: av.slint_bg(),
+                            avatar_fg: av.slint_fg(),
+                            invalid: false,
+                        }
+                    }
+                    crate::provider::mime::ParsedMailbox::Invalid { raw } => {
+                        // C1/R1/R7: keep invalid / format-char / confusable / tab addresses
+                        // verbatim as visible invalid chips with NO photo lookup and NO
+                        // contact matching, matched verbatim in their own identity class.
+                        let trimmed = crate::provider::mime::trim_mailbox_edge(&raw);
+                        if trimmed.is_empty()
+                            || !trimmed.contains('@')
+                            || !seen_invalid.insert(trimmed.to_owned())
+                        {
+                            continue;
+                        }
+                        let av = ResolvedAvatar::initials_only("", trimmed);
+                        RecipientChip {
+                            field_index: fi as i32,
+                            name: "".into(),
+                            address: trimmed.into(),
+                            avatar_photo: av.slint_image(),
+                            has_avatar_photo: false,
+                            avatar_initials: av.initials.as_str().into(),
+                            avatar_bg: av.slint_bg(),
+                            avatar_fg: av.slint_fg(),
+                            invalid: true,
+                        }
+                    }
                 };
                 match fi {
                     0 => to_chips.push(chip.clone()),
@@ -2573,12 +2347,7 @@ impl Workspace {
         if ui.get_form() != "New message" || field_idx >= 3 {
             return None;
         }
-        let text = self.fields.get(field_idx)?.value.as_str();
-        let tail = text.rsplit([',', ';']).next().unwrap_or("").trim();
-        if tail.is_empty() || tail.contains('@') && tail.contains(' ') {
-            return None;
-        }
-        Some(tail.to_owned())
+        trailing_autocomplete_query(self.fields.get(field_idx)?.value.as_str())
     }
     /// Installs compose autocomplete suggestions with explicit per-candidate avatar eligibility.
     pub fn set_autocomplete_with_eligibility(
@@ -2588,10 +2357,7 @@ impl Workspace {
         ui: &Desktop,
     ) {
         if ui.get_form() != "New message" {
-            self.autocomplete_field = -1;
-            self.autocomplete_query.clear();
-            self.autocomplete_stale = false;
-            self.autocomplete_candidates.clear();
+            self.compose_recipients.clear_autocomplete();
             ui.set_autocomplete_field(-1);
             ui.set_autocomplete_index(-1);
             ui.set_autocomplete_stale(false);
@@ -2599,16 +2365,17 @@ impl Workspace {
             return;
         }
         let acct = self.current().id.clone();
-        self.autocomplete_field = if items.is_empty() { -1 } else { field };
-        self.autocomplete_stale = false;
-        self.autocomplete_query = if self.autocomplete_field >= 0 {
-            self.compose_autocomplete_query(self.autocomplete_field as usize, ui)
+        let active_query = if !items.is_empty() && field >= 0 {
+            self.compose_autocomplete_query(field as usize, ui)
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        self.autocomplete_candidates = items.clone();
-        let rows: Vec<AutocompleteItem> = items
+        self.compose_recipients
+            .set_autocomplete(field, active_query, items);
+        let rows: Vec<AutocompleteItem> = self
+            .compose_recipients
+            .autocomplete_candidates
             .iter()
             .map(|(name, addr, eligible)| {
                 let pol = self.autocomplete_avatar_policy(addr, *eligible);
@@ -2624,9 +2391,9 @@ impl Workspace {
                 }
             })
             .collect();
-        ui.set_autocomplete_field(self.autocomplete_field);
-        ui.set_autocomplete_index(if self.autocomplete_field >= 0 { 0 } else { -1 });
-        ui.set_autocomplete_stale(false);
+        ui.set_autocomplete_field(self.compose_recipients.autocomplete_field);
+        ui.set_autocomplete_index(self.compose_recipients.autocomplete_index);
+        ui.set_autocomplete_stale(self.compose_recipients.autocomplete_stale);
         ui.set_autocomplete_items(model(rows));
         self.request_visible_avatars();
     }
@@ -2634,13 +2401,15 @@ impl Workspace {
     /// change WITHOUT collapsing the inline list (avoiding layout jumps on every keystroke)
     /// until the debounced results for the new query arrive.
     pub fn clear_stale_autocomplete_for_query(&mut self, field_idx: usize, query: &str, ui: &Desktop) {
-        if self.autocomplete_field == field_idx as i32 && !self.autocomplete_candidates.is_empty() {
-            if self.autocomplete_query.to_lowercase() != query.to_lowercase() {
-                self.autocomplete_stale = true;
-                ui.set_autocomplete_index(-1);
-                ui.set_autocomplete_stale(true);
-            }
-        } else if self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0 {
+        let had = self.compose_recipients.autocomplete_field == field_idx as i32
+            && !self.compose_recipients.autocomplete_candidates.is_empty();
+        self.compose_recipients.mark_stale_for_query(field_idx, query);
+        if had && self.compose_recipients.autocomplete_stale {
+            ui.set_autocomplete_index(-1);
+            ui.set_autocomplete_stale(true);
+        } else if self.compose_recipients.autocomplete_field < 0
+            && (ui.get_autocomplete_field() >= 0 || ui.get_autocomplete_index() >= 0)
+        {
             self.set_autocomplete(-1, vec![], ui);
         }
     }
@@ -2669,7 +2438,7 @@ impl Workspace {
                 None
             }
         } else {
-            if self.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0 {
+            if self.compose_recipients.autocomplete_field >= 0 || ui.get_autocomplete_index() >= 0 {
                 self.set_autocomplete(-1, vec![], ui);
             }
             None
@@ -2685,26 +2454,14 @@ impl Workspace {
         if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
             return;
         }
-        let target = avatar::normalize_email(address);
-        let kept: Vec<String> = self.fields[field_idx]
-            .value
-            .as_str()
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|entry| {
-                let (_, addr) = split_display_and_email(entry);
-                avatar::normalize_email(&addr) != target
-            })
-            .map(str::to_owned)
-            .collect();
-        let next: SharedString = kept.join(", ").into();
-        change_field(&mut self.fields, field_idx, next, ui.get_fields());
-        ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
-        self.note_compose_recipient_edited(field_idx);
-        // Clear any open autocomplete suggestions so a stale click can never pop
-        // a surviving recipient after a chip is removed.
-        if self.autocomplete_field >= 0 {
+        let current = self.fields[field_idx].value.to_string();
+        let next = self
+            .compose_recipients
+            .remove_recipient(field_idx, &current, address);
+        change_field(&mut self.fields, field_idx, next.into(), ui.get_fields());
+        ui.get_fields()
+            .set_row_data(field_idx, self.fields[field_idx].clone());
+        if ui.get_autocomplete_field() >= 0 {
             self.set_autocomplete(-1, vec![], ui);
         }
         self.refresh_recipient_chips(ui);
@@ -2844,59 +2601,22 @@ impl Workspace {
     /// Only replaces the trailing token when it matches the active query that produced the
     /// open suggestions, preventing stale autocomplete clicks from overwriting an existing recipient.
     pub fn pick_autocomplete(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
-        if ui.get_form() != "New message"
-            || self.autocomplete_stale
-            || field_idx >= 3
-            || field_idx >= self.fields.len()
-        {
-            return;
-        }
-        if self.autocomplete_field != field_idx as i32 {
-            self.set_autocomplete(-1, vec![], ui);
+        if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
             return;
         }
         let current = self.fields[field_idx].value.to_string();
-        let active_query = self.compose_autocomplete_query(field_idx, ui);
-        if !self.autocomplete_query.is_empty() {
-            let matches = active_query
-                .as_deref()
-                .is_some_and(|q| q.to_lowercase() == self.autocomplete_query.to_lowercase());
-            if !matches {
+        let Some(next) = self
+            .compose_recipients
+            .pick_autocomplete(field_idx, &current, address)
+        else {
+            if self.compose_recipients.autocomplete_field < 0 && ui.get_autocomplete_field() >= 0 {
                 self.set_autocomplete(-1, vec![], ui);
-                return;
             }
-        }
-        let mut parts: Vec<String> = current
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let trailing_sep = current.trim_end().ends_with([',', ';']);
-        if !trailing_sep {
-            if !self.autocomplete_query.is_empty() {
-                parts.pop();
-            } else if parts
-                .last()
-                .is_some_and(|last| parse_recipient_entries(last).is_empty())
-            {
-                parts.pop();
-            }
-        }
-        let target = avatar::normalize_email(address);
-        let picked_ineligible = self.autocomplete_candidates.iter().any(|(_, a, eligible)| {
-            avatar::normalize_email(a) == target && !*eligible
-        });
-        if picked_ineligible && !target.is_empty() {
-            self.compose_ineligible_addresses.insert(target.clone());
-        }
-        if !parts.iter().any(|p| avatar::normalize_email(&split_display_and_email(p).1) == target) {
-            parts.push(address.trim().to_owned());
-        }
-        let next: SharedString = parts.join(", ").into();
-        change_field(&mut self.fields, field_idx, next, ui.get_fields());
-        ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
-        self.note_compose_recipient_edited(field_idx);
+            return;
+        };
+        change_field(&mut self.fields, field_idx, next.into(), ui.get_fields());
+        ui.get_fields()
+            .set_row_data(field_idx, self.fields[field_idx].clone());
         self.set_autocomplete(-1, vec![], ui);
         self.refresh_recipient_chips(ui);
     }
@@ -3160,14 +2880,22 @@ impl Workspace {
                 if action == "Block sender" && self.in_virtual_folder() {
                     return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
                 }
-                let address = crate::junk::sender(&self.selected);
-                if address.is_empty() {
-                    return Err(crate::i18n::tr(crate::junk::NO_ADDRESS).into());
-                }
                 let list = match action {
                     "Block sender" => "blocked",
                     "Unblock sender" => "unblock",
                     _ => "safe",
+                };
+                // X2: carry the raw sender from the message; "Never block sender" requires
+                // a trust-eligible address, while Block/Unblock accepts confusable senders
+                // using their non-spoofing-folded raw form.
+                let raw = crate::junk::RawSender::from_message(&self.selected);
+                let address = if list == "safe" {
+                    raw.trust_address()
+                        .map(|tk| tk.as_str().to_owned())
+                        .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
+                } else {
+                    raw.block_store_entry()
+                        .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
                 };
                 json!({"op":"sender","body":{"address":address,"list":list,
                     "folder":self.folder,"messages":target.messages}})
@@ -6632,83 +6360,15 @@ impl Workspace {
         ui.set_to_chips(model(vec![]));
         ui.set_cc_chips(model(vec![]));
         ui.set_bcc_chips(model(vec![]));
-        self.compose_prefilled_policies.clear();
-        self.compose_source = None;
-        self.compose_junk_addresses.clear();
-        self.compose_ineligible_addresses.clear();
-        // Install or restore source-message policies BEFORE `request_visible_avatars()` so no
-        // Reply / Reply all / Forward / reopened Draft recipient chip can ever queue a
-        // `trusted_surface()` lookup before its provenance restrictions are in place.
-        match prefilled_init {
-            ComposePrefilledInit::FromSource(src_acct, src_id, src_pol, src_sender, src_own_from) => {
-                let src_junk = src_pol.suspicious
-                    || crate::pictures::is_junk_folder(
-                        &src_pol.folder,
-                        &src_pol.folder_role,
-                        self.receiving_provider(),
-                    );
-                let mut orig_addrs: Vec<String> = Vec::new();
-                for fi in 0..3 {
-                    let Some(f) = self.fields.get(fi) else { continue };
-                    for (_, addr) in parse_recipient_entries(f.value.as_str()) {
-                        let norm = avatar::normalize_email(&addr);
-                        if norm.is_empty() {
-                            continue;
-                        }
-                        self.compose_prefilled_policies.insert(
-                            (fi, norm.clone()),
-                            PrefilledRecipient {
-                                source_account: src_acct.clone(),
-                                source_id: src_id.clone(),
-                                policy: src_pol.clone(),
-                                own_from: src_own_from,
-                            },
-                        );
-                        if !orig_addrs.contains(&norm) {
-                            orig_addrs.push(norm.clone());
-                        }
-                        if src_junk {
-                            self.compose_junk_addresses.insert(norm);
-                        }
-                    }
-                }
-                let norm_sender = avatar::normalize_email(&src_sender);
-                if !norm_sender.is_empty() {
-                    if !orig_addrs.contains(&norm_sender) {
-                        orig_addrs.push(norm_sender.clone());
-                    }
-                    if src_junk {
-                        self.compose_junk_addresses.insert(norm_sender);
-                    }
-                }
-                if !src_acct.is_empty() && !src_id.is_empty() {
-                    self.compose_source = Some(ComposeSource {
-                        account: src_acct,
-                        id: src_id,
-                        addresses: orig_addrs,
-                        policy: src_pol,
-                        own_from: src_own_from,
-                    });
-                }
-            }
-            ComposePrefilledInit::Restored(restored) => {
-                for (key, pref) in restored.prefilled {
-                    self.compose_prefilled_policies.insert(key, pref);
-                }
-                for norm in restored.junk {
-                    self.compose_junk_addresses.insert(norm);
-                }
-                for norm in restored.ineligible {
-                    self.compose_ineligible_addresses.insert(norm);
-                }
-                self.compose_source = restored.source;
-            }
-            ComposePrefilledInit::None => {}
-        }
-        self.autocomplete_field = -1;
-        self.autocomplete_query.clear();
-        self.autocomplete_stale = false;
-        self.autocomplete_candidates.clear();
+        let to_val = self.fields.first().map(|f| f.value.to_string()).unwrap_or_default();
+        let cc_val = self.fields.get(1).map(|f| f.value.to_string()).unwrap_or_default();
+        let bcc_val = self.fields.get(2).map(|f| f.value.to_string()).unwrap_or_default();
+        let provider = self.receiving_provider();
+        self.compose_recipients.init_from_prefilled(
+            [&to_val, &cc_val, &bcc_val],
+            prefilled_init,
+            provider,
+        );
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
@@ -6813,14 +6473,7 @@ impl Workspace {
         ui.set_to_chips(model(vec![]));
         ui.set_cc_chips(model(vec![]));
         ui.set_bcc_chips(model(vec![]));
-        self.compose_prefilled_policies.clear();
-        self.compose_source = None;
-        self.compose_junk_addresses.clear();
-        self.compose_ineligible_addresses.clear();
-        self.autocomplete_field = -1;
-        self.autocomplete_query.clear();
-        self.autocomplete_stale = false;
-        self.autocomplete_candidates.clear();
+        self.compose_recipients.clear();
         self.request_visible_avatars();
         ui.set_autocomplete_field(-1);
         ui.set_autocomplete_index(-1);
@@ -7518,10 +7171,16 @@ impl Workspace {
             if step["first"] == "Reply" {
                 let folder = val(&self.selected, "/folder");
                 if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unavailable.").into()); }
-                self.command("Reply", ui)?;
-                self.draft_base["afterReply"] = step;
-                self.draft_base["afterReply"]["originalFolder"] = json!(folder);
-                ui.set_status(crate::i18n::tr("The original will move only after the reply is sent.").into());
+                let mut after = step;
+                after["originalFolder"] = json!(folder);
+                let note = crate::i18n::tr("The original will move only after the reply is sent.").to_owned();
+                self.pending_after_reply = Some((after.clone(), note.clone()));
+                let res = self.command("Reply", ui);
+                self.pending_after_reply = None;
+                res?;
+                // Also keep legacy dialog behavior when compose_pane is not installed.
+                self.draft_base["afterReply"] = after;
+                ui.set_status(note.into());
                 return Ok(None);
             }
             return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
@@ -7559,11 +7218,20 @@ impl Workspace {
                     return Err(crate::i18n::tr("Select an item first.").into());
                 }
                 if self.picked_row().is_some() || self.retained_open_mail() {
-                    let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
+                    // X2: keep the raw sender unmodified from the click all the way to the store
+                    // so Kelvin-sign Kate etc. never folds into a different person's address.
+                    let raw_sender = val(&v, "/from/emailAddress/address");
+                    let raw = crate::junk::RawSender::new(&raw_sender);
                     if action == "Download pictures" {
-                        self.consent = Some((id, sender));
+                        self.consent = Some((id, raw_sender));
+                    } else if action == "Always allow pictures" && raw.trust_key().is_none() {
+                        // X2: untrustable sender -> show pictures once at most, save NOTHING, and say why.
+                        self.consent = Some((id, raw_sender));
+                        ui.set_status(
+                            crate::i18n::tr("Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters.").into(),
+                        );
                     } else {
-                        self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                        self.reader.picture_permission(self.current().id.clone(), raw_sender, action == "Always allow pictures")?;
                         if action == "Block pictures" {
                             self.picture_version = None;
                             self.hide_pictures(ui);
@@ -7828,6 +7496,17 @@ impl Workspace {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
+                match crate::compose_pane::check_close_safety(Some(&acc.id)) {
+                    crate::compose_pane::CloseSafety::ActiveWork => {
+                        crate::compose_pane::surface_dirty_draft(Some(&acc.id));
+                        return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
+                    }
+                    crate::compose_pane::CloseSafety::UnsavedDrafts => {
+                        crate::compose_pane::surface_dirty_draft(Some(&acc.id));
+                        return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                    }
+                    crate::compose_pane::CloseSafety::Safe => {}
+                }
                 let (account, email, unsent) = (acc.id.clone(), acc.email.clone(), acc.outbox_count);
                 self.ask_remove_account(&account, &email, unsent, ui);
             }
@@ -8063,6 +7742,49 @@ impl Workspace {
                 if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                     return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                 }
+                if crate::compose_pane::is_installed() {
+                    let body = signed_body("Compose", "", self.current());
+                    let mut draft_base = json!({"attachedMessage": id});
+                    draft_base["quoted"] = json!(false);
+                    let status_note = crate::i18n::tr("The attached .eml is rebuilt from the saved message when you send or save.").to_owned();
+                    let accounts = self.compose_account_choices();
+                    crate::compose_pane::open_draft(
+                        crate::compose_pane::DraftInit {
+                            account: self.current().id.clone(),
+                            account_label: crate::bidi::safe_address(&self.current().email),
+                            provider: self.current().provider.clone(),
+                            accounts,
+                            can_switch_account: false,
+                            draft_id: None,
+                            draft_base,
+                            to: String::new(),
+                            cc: String::new(),
+                            bcc: String::new(),
+                            subject: format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                            body,
+                            has_quote: false,
+                            quote_summary: String::new(),
+                            delivery_note: String::new(),
+                            initial_status: status_note.clone(),
+                            files: vec![crate::compose_pane::SessionFile {
+                                id: "original-eml".into(),
+                                name: "Original message.eml".into(),
+                                size: 0,
+                                kind: crate::compose_pane::AttachmentKind::Regular,
+                                picked: None,
+                                raw_bytes: None,
+                                preview: None,
+                            }],
+                            default_rtl: crate::i18n::is_rtl(),
+                            prefilled_init: ComposePrefilledInit::None,
+                            receiving_provider: self.receiving_provider(),
+                        },
+                        Some(self),
+                    );
+                    self.request_visible_avatars();
+                    ui.set_status(status_note.into());
+                    return Ok(None);
+                }
                 self.command("Compose", ui)?;
                 self.fields[3].value = format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))).into();
                 ui.set_fields(model(self.fields.clone()));
@@ -8082,137 +7804,20 @@ impl Workspace {
                 if action == "Edit" && (v["delivery"].is_string() || v["sendAt"].is_number()) {
                     return Err(crate::i18n::tr("This draft is locked by its delivery status.").into());
                 }
-                let long = v["moreText"] == true || v["textPart"].as_u64().unwrap_or(0) > 0;
+                let long = v["moreText"] == true
+                    || v["textPart"].as_u64().unwrap_or(0) > 0
+                    || v["editorTextTruncated"] == true;
                 if action == "Edit" && long && !v["editorText"].is_string() {
-                    return Err(crate::i18n::tr("This draft exceeds the native editor's current size limit.").into());
+                    // N9: load the full editable draft via its own bounded request
+                    // instead of refusing drafts over 8,192 characters.
+                    let gen = self.reader.request(crate::reader::Query::EditDraft {
+                        account: self.current().id.clone(),
+                        id: id.clone(),
+                    });
+                    self.pending_edit_draft_gen = Some(gen);
+                    return Ok(None);
                 }
-                self.editing = if action == "Edit" {
-                    id.clone()
-                } else {
-                    String::new()
-                };
-                self.draft_base = match action {
-                    "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
-                    "Reply all" => {
-                        let (_, cc) = reply_all(&v, &self.current().email);
-                        json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
-                    }
-                    "Edit" => {
-                        let mut cloned = v.clone();
-                        if let Some(fields) = cloned.as_object_mut() {
-                            for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
-                                fields.remove(key);
-                            }
-                        }
-                        cloned
-                    }
-                    "Forward" => {
-                        if v["hasAttachments"] == true && v["attachmentsCached"] != true {
-                            return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
-                        }
-                        json!({"forwardSource":id})
-                    }
-                    _ => json!({}),
-                };
-                let (to, subject, body) = match action {
-                    "Edit" => (
-                        crate::bidi::strip_bidi_controls(&val(&v, "/to")),
-                        crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
-                        v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
-                    ),
-                    "Reply" => (
-                        crate::bidi::strip_bidi_controls(
-                            v.pointer("/replyTo/0/emailAddress/address")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&val(&v, "/from/emailAddress/address")),
-                        ),
-                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    "Reply all" => (
-                        crate::bidi::strip_bidi_controls(&reply_all(&v, &self.current().email).0),
-                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    "Forward" => (
-                        String::new(),
-                        format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    _ => Default::default(),
-                };
-                if matches!(action, "Forward" | "Reply" | "Reply all") {
-                    self.draft_base["quoteSource"] = json!(id);
-                    if self.current().provider == "proton-native" && v["remote"].is_string() {
-                        self.draft_base["protonParent"] = v["remote"].clone();
-                        self.draft_base["protonAction"] = json!(match action {
-                            "Reply all" => 1,
-                            "Forward" => 2,
-                            _ => 0,
-                        });
-                    }
-                }
-                let prefilled_init = if matches!(action, "Forward" | "Reply" | "Reply all") {
-                    let acct = self.current().id.clone();
-                    let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
-                    let src_sender = val(&v, "/from/emailAddress/address");
-                    let src_own_from = self.is_own_account_address(&acct, &src_sender);
-                    ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender, src_own_from)
-                } else if action == "Edit" {
-                    self.restore_draft_provenance(&v)
-                } else {
-                    ComposePrefilledInit::None
-                };
-                let body = signed_body(action, &body, self.current());
-                self.editor = crate::compose::Editor::open(&body, &self.draft_base);
-                self.dialog_with_prefilled(
-                    ui,
-                    "New message",
-                    vec![
-                        field("To", to),
-                        field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
-                        field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
-                        field("Subject", subject),
-                    ],
-                    Some(body),
-                    &["Cancel", "Save draft", "Send later", "Send"],
-                    prefilled_init,
-                );
-                // Forwarded files and a draft's own files start out attached.
-                if matches!(action, "Forward" | "Edit") {
-                    let pictures=self.editor.pictures();
-                    self.compose_files = v["attachmentList"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|a| ComposeFile {
-                            quoted_picture: a["inline"]==true && !pictures.contains(&val(a,"/id"))
-                                && (action=="Forward" || self.draft_base["quoted"]==true),
-                            id: val(a, "/id"),
-                            name: val(a, "/name"),
-                            size: a["size"].as_u64().unwrap_or(0),
-                            picked: None,
-                        })
-                        .collect();
-                    self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
-                }
-                ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
-                ui.set_form_attach(true);
-                self.show_compose_files(ui);
-                self.refresh_recipient_chips(ui);
-                if action == "Forward" {
-                    let skipped: Vec<String> = v["attachmentsSkipped"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|n| n.as_str().map(str::to_owned))
-                        .collect();
-                    if !skipped.is_empty() {
-                        ui.set_status(
-                            crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
-                        );
-                    }
-                }
+                return self.open_compose_action(action, id, v, ui);
             }
             "Delete" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
@@ -8863,6 +8468,25 @@ impl Workspace {
                     .remove_account_target
                     .clone()
                     .ok_or(crate::i18n::tr("Select an account first."))?;
+                // N4, N12 & Q1: recheck compose sessions and freeze all sessions for
+                // `account` BEFORE dispatching removal so no edits/attachments/From switches
+                // can race with the in-flight remove-account job.
+                match crate::compose_pane::check_close_safety(Some(&account)) {
+                    crate::compose_pane::CloseSafety::ActiveWork => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
+                    }
+                    crate::compose_pane::CloseSafety::UnsavedDrafts => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                    }
+                    crate::compose_pane::CloseSafety::Safe => {
+                        if !crate::compose_pane::begin_account_removal(&account) {
+                            crate::compose_pane::surface_dirty_draft(Some(&account));
+                            return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                        }
+                    }
+                }
                 return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
             }
             "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
@@ -8924,10 +8548,41 @@ impl Workspace {
                 return Ok(Some(self.draft_base.clone()));
             }
             "Exit Bareed?" => {
+                if action == "Save draft" {
+                    return Ok(Some(json!({"op":"exit-save-drafts"})));
+                }
                 if action != "Exit" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
                 }
-                return Ok(Some(json!({"op":"exit-app"})));
+                // N12: recheck compose sessions right before final exit, since a pop-out
+                // can be edited while the main window's exit prompt is open.
+                if crate::compose_pane::check_close_safety(None)
+                    == crate::compose_pane::CloseSafety::ActiveWork
+                {
+                    crate::compose_pane::surface_dirty_draft(None);
+                    return Err(crate::i18n::tr(
+                        "Wait for open drafts to finish saving or sending before closing Bareed.",
+                    )
+                    .into());
+                }
+                let current_fp = crate::compose_pane::dirty_fingerprint();
+                let expected_fp = self.exit_unsaved_snapshot.as_deref().unwrap_or(&[]);
+                if !current_fp.is_empty() && current_fp != expected_fp {
+                    self.exit_unsaved_snapshot = Some(current_fp);
+                    crate::compose_pane::surface_dirty_draft(None);
+                    self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
+                    return Err(crate::i18n::tr(
+                        "You have unsaved drafts. Save them before closing Bareed?",
+                    )
+                    .into());
+                }
+                let allow_unsaved = !current_fp.is_empty();
+                let req = if allow_unsaved {
+                    json!({"op":"exit-app","allowUnsavedDrafts":true})
+                } else {
+                    json!({"op":"exit-app"})
+                };
+                return Ok(Some(req));
             }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
@@ -9816,12 +9471,26 @@ impl Workspace {
         );
         true
     }
+    /// Bareed is closing with unsaved compose drafts: ask first and offer to
+    /// save them, matching Outlook and the shared close-safety check (N4 & N12).
+    pub fn confirm_exit_with_unsaved_drafts(&mut self, ui: &Desktop) -> bool {
+        if !ui.get_form().is_empty() {
+            return false;
+        }
+        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
+        ui.set_status(
+            crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into(),
+        );
+        true
+    }
     /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
     /// Outlook does. Returns whether the question is now showing.
     pub fn confirm_exit_with_outbox(&mut self, waiting: usize, ui: &Desktop) -> bool {
         if waiting == 0 || !ui.get_form().is_empty() {
             return false;
         }
+        self.exit_unsaved_snapshot = Some(Vec::new());
         self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
         ui.set_status(
             crate::i18n::tr_n(
@@ -9839,6 +9508,7 @@ impl Workspace {
         if saving == 0 || !ui.get_form().is_empty() {
             return false;
         }
+        self.exit_unsaved_snapshot = Some(Vec::new());
         self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
         ui.set_status(
             crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Exit now?").into(),
@@ -10248,13 +9918,14 @@ impl Workspace {
             .collect();
         let provenance = RestoredProvenance {
             prefilled: self
-                .compose_prefilled_policies
+                .compose_recipients
+                .prefilled_policies
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            junk: self.compose_junk_addresses.iter().cloned().collect(),
-            ineligible: self.compose_ineligible_addresses.iter().cloned().collect(),
-            source: self.compose_source.clone(),
+            junk: self.compose_recipients.junk_addresses.iter().cloned().collect(),
+            ineligible: self.compose_recipients.ineligible_addresses.iter().cloned().collect(),
+            source: self.compose_recipients.source.clone(),
         };
         Some(CapturedCompose {
             fields: self.fields.clone(),
@@ -10301,9 +9972,285 @@ impl Workspace {
         self.refresh_recipient_chips(ui);
     }
 
+    /// Opens a full editable draft loaded asynchronously by `Query::EditDraft` (N9).
+    pub(crate) fn open_loaded_draft_for_edit(
+        &mut self,
+        generation: u64,
+        v: Value,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.pending_edit_draft_gen != Some(generation) {
+            return Ok(());
+        }
+        self.pending_edit_draft_gen = None;
+        if v["delivery"].is_string() || v["sendAt"].is_number() {
+            return Err(crate::i18n::tr("This draft is locked by its delivery status.").into());
+        }
+        let id = val(&v, "/id");
+        let _ = self.open_compose_action("Edit", id, v, ui)?;
+        Ok(())
+    }
+
+    fn open_compose_action(
+        &mut self,
+        action: &str,
+        id: String,
+        v: Value,
+        ui: &Desktop,
+    ) -> Result<Option<Value>> {
+        self.editing = if action == "Edit" {
+            id.clone()
+        } else {
+            String::new()
+        };
+        self.draft_base = match action {
+            "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
+            "Reply all" => {
+                let (_, cc) = reply_all(&v, &self.current().email);
+                json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
+            }
+            "Edit" => {
+                let mut cloned = v.clone();
+                if let Some(fields) = cloned.as_object_mut() {
+                    for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
+                        fields.remove(key);
+                    }
+                }
+                cloned
+            }
+            "Forward" => {
+                if v["hasAttachments"] == true && v["attachmentsCached"] != true {
+                    return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
+                }
+                json!({"forwardSource":id})
+            }
+            _ => json!({}),
+        };
+        let (to, subject, body) = match action {
+            "Edit" => (
+                // C1: keep stored recipient strings verbatim (never strip bidi/format chars
+                // into a different valid address).
+                val(&v, "/to"),
+                crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
+                v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
+            ),
+            "Reply" => (
+                v.pointer("/replyTo/0/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| val(&v, "/from/emailAddress/address")),
+                format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            "Reply all" => (
+                reply_all(&v, &self.current().email).0,
+                format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            "Forward" => (
+                String::new(),
+                format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            _ => Default::default(),
+        };
+        if matches!(action, "Forward" | "Reply" | "Reply all") {
+            self.draft_base["quoteSource"] = json!(id);
+            if self.current().provider == "proton-native" && v["remote"].is_string() {
+                self.draft_base["protonParent"] = v["remote"].clone();
+                self.draft_base["protonAction"] = json!(match action {
+                    "Reply all" => 1,
+                    "Forward" => 2,
+                    _ => 0,
+                });
+            }
+        }
+        let prefilled_init = if matches!(action, "Forward" | "Reply" | "Reply all") {
+            let acct = self.current().id.clone();
+            let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
+            let src_sender = val(&v, "/from/emailAddress/address");
+            let src_own_from = self.is_own_account_address(&acct, &src_sender);
+            ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender, src_own_from)
+        } else if action == "Edit" {
+            self.restore_draft_provenance(&v)
+        } else {
+            ComposePrefilledInit::None
+        };
+        let pending_step = if action == "Reply" {
+            self.pending_after_reply.take()
+        } else {
+            None
+        };
+        if let Some((ref step, _)) = pending_step {
+            self.draft_base["afterReply"] = step.clone();
+        }
+        let body = signed_body(action, &body, self.current());
+        if action == "Edit" {
+            // Q3/R3: never silently truncate a stored draft (>10,000 paragraphs or >4 MiB);
+            // refuse with a clear message and leave the stored draft untouched.
+            crate::rich_editor::RichDocument::try_open_from_draft(&body, &self.draft_base)?;
+        }
+        if crate::compose_pane::is_installed() {
+            let cc = val(&self.draft_base, "/cc");
+            let bcc = val(&self.draft_base, "/bcc");
+            let has_quote = self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true;
+            let quote_summary = if has_quote {
+                let q = val(&v, "/subject");
+                if !q.is_empty() {
+                    crate::i18n::tr1("Quoted: {}", &crate::bidi::strip_bidi_controls(&q))
+                } else {
+                    crate::i18n::tr("Quoted original message included").to_owned()
+                }
+            } else {
+                String::new()
+            };
+            let delivery_note = if action == "Edit" {
+                val(&self.draft_base, "/deliveryNote")
+            } else {
+                String::new()
+            };
+            let mut initial_status = pending_step
+                .as_ref()
+                .map(|(_, note)| note.clone())
+                .unwrap_or_default();
+            if action == "Forward" {
+                let skipped: Vec<String> = v["attachmentsSkipped"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect();
+                if !skipped.is_empty() {
+                    let note = crate::i18n::tr1("Not included: {}", &skipped.join(" "));
+                    ui.set_status(note.as_str().into());
+                    initial_status = note;
+                }
+            }
+            let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
+            let files = if matches!(action, "Forward" | "Edit") {
+                v["attachmentList"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        let fid = val(a, "/id");
+                        let is_quoted = a["inline"] == true
+                            && !doc_pics.contains(&fid)
+                            && (action == "Forward" || self.draft_base["quoted"] == true);
+                        let kind = if is_quoted {
+                            crate::compose_pane::AttachmentKind::QuotedInline
+                        } else if a["inline"] == true || doc_pics.contains(&fid) {
+                            crate::compose_pane::AttachmentKind::InlineBody
+                        } else {
+                            crate::compose_pane::AttachmentKind::Regular
+                        };
+                        crate::compose_pane::SessionFile {
+                            id: fid,
+                            name: val(a, "/name"),
+                            size: a["size"].as_u64().unwrap_or(0),
+                            kind,
+                            picked: None,
+                            raw_bytes: None,
+                            preview: None,
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let accounts = self.compose_account_choices();
+            let can_switch = action == "Compose" && accounts.len() > 1;
+            crate::compose_pane::open_draft(
+                crate::compose_pane::DraftInit {
+                    account: self.current().id.clone(),
+                    account_label: crate::bidi::safe_address(&self.current().email),
+                    provider: self.current().provider.clone(),
+                    accounts,
+                    can_switch_account: can_switch,
+                    draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
+                    draft_base: self.draft_base.clone(),
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    has_quote,
+                    quote_summary,
+                    delivery_note,
+                    initial_status,
+                    files,
+                    default_rtl: crate::i18n::is_rtl(),
+                    prefilled_init,
+                    receiving_provider: self.receiving_provider(),
+                },
+                Some(self),
+            );
+            self.request_visible_avatars();
+            return Ok(None);
+        }
+        self.editor = crate::compose::Editor::open(&body, &self.draft_base);
+        self.dialog_with_prefilled(
+            ui,
+            "New message",
+            vec![
+                field("To", to),
+                field("Cc", val(&self.draft_base, "/cc")),
+                field("Bcc", val(&self.draft_base, "/bcc")),
+                field("Subject", subject),
+            ],
+            Some(body),
+            &["Cancel", "Save draft", "Send later", "Send"],
+            prefilled_init,
+        );
+        // Forwarded files and a draft's own files start out attached.
+        if matches!(action, "Forward" | "Edit") {
+            let pictures = self.editor.pictures();
+            self.compose_files = v["attachmentList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| ComposeFile {
+                    quoted_picture: a["inline"] == true
+                        && !pictures.contains(&val(a, "/id"))
+                        && (action == "Forward" || self.draft_base["quoted"] == true),
+                    id: val(a, "/id"),
+                    name: val(a, "/name"),
+                    size: a["size"].as_u64().unwrap_or(0),
+                    picked: None,
+                })
+                .collect();
+            self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
+        }
+        ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
+        ui.set_form_attach(true);
+        self.show_compose_files(ui);
+        self.refresh_recipient_chips(ui);
+        if action == "Forward" {
+            let skipped: Vec<String> = v["attachmentsSkipped"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect();
+            if !skipped.is_empty() {
+                ui.set_status(
+                    crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
+                );
+            }
+        }
+        Ok(None)
+    }
+
     /// Asks the user before sending when a Proton recipient's encryption keys
     /// changed since Bareed first saw them.
     pub fn confirm_proton_key_change(&mut self, result: &Value, from_outbox: bool, ui: &Desktop) {
+        let account = self.current().id.clone();
+        if !from_outbox
+            && crate::compose_pane::is_installed()
+            && crate::compose_pane::prompt_proton_key_change_for_draft(&account, result)
+        {
+            return;
+        }
         let id = val(result, "/draftId");
         let rev = result["revision"].clone();
         if !from_outbox && !id.is_empty() {
@@ -12641,6 +12588,33 @@ impl Workspace {
     }
 }
 
+impl RecipientPolicyEnv for Workspace {
+    fn is_blocked(&self, account: &str, norm_addr: &str) -> bool {
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .unwrap_or_else(|| self.current());
+        acc.junk.is_blocked(norm_addr)
+    }
+    fn folder_role_source(&self, account: &str, folder: &str) -> crate::pictures::RoleSource {
+        self.folder_role_source_in(account, folder)
+    }
+    fn receiving_provider(&self, account: &str) -> crate::pictures::ReceivingProvider {
+        let acc = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .unwrap_or_else(|| self.current());
+        if acc.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            return acc.receiving_provider;
+        }
+        crate::pictures::ReceivingProvider::from_account_config(&json!({
+            "provider": acc.provider
+        }))
+    }
+}
+
 fn compose_height(fields: usize, files: usize) -> f32 {
     let height = 150.0 + 75.0 * fields as f32 + 190.0 + 44.0 + 34.0 * files as f32;
     height.clamp(240.0, 760.0)
@@ -14389,10 +14363,11 @@ mod event_form_tests {
 }
 
 /// "Name <address>", quoting a name that would otherwise read as several recipients.
-fn mailbox(entry: &Value) -> Option<(String, String)> {
-    let raw_addr = entry.pointer("/emailAddress/address")?.as_str()?.trim();
-    let address = crate::bidi::strip_bidi_controls(raw_addr);
-    let address = address.trim();
+/// Keeps `raw_addr` verbatim (never strips bidi/format chars into another valid address, C1).
+fn mailbox(entry: &Value) -> Option<(crate::compose_recipients::RecipientIdentity, String)> {
+    let address = crate::provider::mime::trim_mailbox_edge(
+        entry.pointer("/emailAddress/address")?.as_str()?,
+    );
     if address.is_empty() {
         return None;
     }
@@ -14406,14 +14381,15 @@ fn mailbox(entry: &Value) -> Option<(String, String)> {
     } else {
         format!("{name} <{address}>")
     };
-    Some((avatar::normalize_email(address), text))
+    let key = crate::compose_recipients::recipient_identity(address);
+    Some((key, text))
 }
 
 /// The To and Cc lines of a reply to everyone: the sender (or Reply-To) and the
 /// original To recipients, then the original Cc, without the user's own
 /// address and without anyone twice.
 fn reply_all(message: &Value, me: &str) -> (String, String) {
-    let mut seen = std::collections::HashSet::from([avatar::normalize_email(me)]);
+    let mut seen = std::collections::HashSet::from([crate::compose_recipients::recipient_identity(me)]);
     let mut take = |entries: Vec<&Value>| {
         entries
             .into_iter()
@@ -14458,6 +14434,25 @@ mod reply_all_tests {
         }
         let with_reply_to = json!({"from": who("List", "list@x.test"), "replyTo": [who("Ann", "ann@x.test")], "toRecipients": [who("List", "list@x.test")]});
         assert_eq!(reply_all(&with_reply_to, "me@mine.test").0, "Ann <ann@x.test>, List <list@x.test>");
+    }
+
+    #[test]
+    fn r1_reply_all_separates_valid_and_invalid_recipient_identities() {
+        let message = json!({
+            "from": who("Alice", "alice@example.com"),
+            "toRecipients": [
+                who("", "a\u{200B}lice@example.com"),
+                who("Bob", "bob@example.com"),
+                who("Alice Dup", "ALICE@EXAMPLE.COM"),
+            ],
+            "ccRecipients": [who("", "a\u{200B}lice@example.com")]
+        });
+        let (to, cc) = reply_all(&message, "me@example.com");
+        assert!(to.contains("alice@example.com"), "valid alice kept: {to}");
+        assert!(to.contains("a\u{200B}lice@example.com"), "invalid look-alike kept verbatim in separate class: {to}");
+        assert!(to.contains("bob@example.com"), "bob kept: {to}");
+        assert!(!to.contains("ALICE@EXAMPLE.COM"), "duplicate valid alice deduped: {to}");
+        assert!(cc.is_empty(), "exact duplicate invalid look-alike in Cc deduped: {cc}");
     }
 }
 
@@ -30865,6 +30860,142 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         for action in ["Download pictures", "Always allow pictures", "Block pictures"] {
             assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
         }
+    }
+
+    #[test]
+    fn x2_always_allow_and_block_on_kelvin_sender_through_real_actions() {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let folders: Vec<Value> = ["inbox", "junk", "trash", "archive"]
+            .iter()
+            .map(|r| json!({"id": title(r), "name": title(r), "role": r}))
+            .collect();
+        store
+            .save_config(
+                "a",
+                &json!({"id": "a", "email": "me@example.test", "provider": "imap", "folders": folders}),
+            )
+            .unwrap();
+        let acct = "a".to_string();
+        store.set_ask_before_pictures(true).unwrap();
+
+        let kelvin_addr = "\u{212A}ate@example.com";
+        let html = r#"<p>Look</p><img src="https://img.example.test/p.png" width="100" height="50">"#;
+        let msg_id = "kelvin-msg-1".to_string();
+        store
+            .ingest(
+                &acct,
+                &msg_id,
+                json!({
+                    "folder": "Inbox",
+                    "from": {"emailAddress": {"name": "Kate", "address": kelvin_addr}},
+                    "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+                    "subject": "Kelvin test",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "body": {"content": "Look"},
+                    "html": html,
+                    "pictureHtml": html,
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let ui = Desktop::new().unwrap();
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let reader = crate::reader::Reader::manual_with_pictures(store.clone(), ui.as_weak());
+        let mut w = Workspace::new(reader, store.accounts().unwrap()).unwrap();
+        w.conversations = false;
+        w.refresh(&ui).unwrap();
+        let mut pj = None;
+        let (lg, lq) = w.reader.take(Lane::List).expect("list request queued");
+        let list_res = crate::reader::read(&store, lq, lg, &mut pj, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::List, lg, list_res);
+        let (dg, dq) = w.reader.take(Lane::Detail).expect("detail request queued");
+        let detail_res = crate::reader::read(&store, dq, dg, &mut pj, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg, detail_res);
+        assert_eq!(
+            crate::store::val(&w.selected, "/id"),
+            msg_id,
+            "Kelvin message must be selected"
+        );
+
+        // 1. Real action "Always allow pictures" on Kelvin-sign sender MUST NOT save permission
+        //    for kate@example.com (a different person!), must save nothing, show pictures at most
+        //    once, and explain why!
+        w.command("Always allow pictures", &ui).unwrap();
+        let (dg2, dq2) = w.reader.take(Lane::Detail).expect("detail reload queued after Always allow");
+        let mut pj_once = None;
+        let detail_once = crate::reader::read(&store, dq2, dg2, &mut pj_once, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg2, detail_once);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            !store.pictures_allowed(&acct, "kate@example.com", false).unwrap(),
+            "X2: Always allow pictures on Kelvin-sign Kate MUST NEVER save permission for kate@example.com"
+        );
+        assert!(
+            !store.pictures_allowed(&acct, kelvin_addr, false).unwrap(),
+            "X2: Always allow pictures on Kelvin-sign Kate must save nothing"
+        );
+        assert!(
+            !ui.get_status().is_empty(),
+            "X2: Always allow pictures on untrustable sender must explain why permission wasn't saved"
+        );
+
+        // 2. Real action "Block pictures" on Kelvin-sign sender MUST store something that really
+        //    blocks Kelvin-sign Kate without blocking clean kate@example.com!
+        w.command("Block pictures", &ui).unwrap();
+        let (dg3, dq3) = w.reader.take(Lane::Detail).expect("detail reload queued after Block pictures");
+        let mut pj_blk = None;
+        let detail_blk = crate::reader::read(&store, dq3, dg3, &mut pj_blk, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg3, detail_blk);
+        // Wait briefly for the real picture worker to commit the permission op.
+        for _ in 0..20 {
+            if store.is_picture_blocked(&acct, kelvin_addr).unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            store.is_picture_blocked(&acct, kelvin_addr).unwrap(),
+            "X2: Block pictures on Kelvin-sign sender must store an entry that really blocks it"
+        );
+        assert!(
+            !store.is_picture_blocked(&acct, "kate@example.com").unwrap(),
+            "X2: Block pictures on Kelvin-sign sender must NOT block clean kate@example.com"
+        );
+
+        // 3. Real action "Never block sender" on Kelvin-sign sender must refuse cleanly!
+        assert!(
+            w.command("Never block sender", &ui).is_err(),
+            "X2: Never block sender on Kelvin-sign sender must be refused"
+        );
+        assert!(!store.is_safe_sender(&acct, "kate@example.com").unwrap());
+
+        // 4. Real action "Block sender" on Kelvin-sign sender -> execute returned job ->
+        //    must store something that REALLY blocks Kelvin-sign Kate and moves her mail to Junk,
+        //    without blocking clean kate@example.com!
+        let block_job = w
+            .command("Block sender", &ui)
+            .expect("X2: Block sender on Kelvin-sign sender must be allowed")
+            .expect("Block sender must return a job");
+        let res = crate::jobs::execute(&store, &acct, block_job).unwrap();
+        assert!(res["ok"] == true, "block job failed: {res}");
+        assert!(
+            store.is_blocked_sender(&acct, kelvin_addr).unwrap(),
+            "X2: Block sender must store something that really blocks Kelvin-sign Kate"
+        );
+        assert!(
+            !store.is_blocked_sender(&acct, "kate@example.com").unwrap(),
+            "X2: Blocking Kelvin-sign Kate must NOT block innocent kate@example.com"
+        );
+        let moved = store.record(&acct, "Mail", &msg_id).unwrap();
+        assert!(
+            crate::store::val(&moved, "/folder").eq_ignore_ascii_case("junk"),
+            "X2: Block sender on Kelvin-sign Kate must move her inbox mail to Junk (got {})",
+            crate::store::val(&moved, "/folder")
+        );
     }
 
     #[test]

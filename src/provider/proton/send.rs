@@ -199,12 +199,7 @@ impl Client {
                 return Err(super::super::smtp::Permanent(msg).into());
             }
         }
-        let html = val(d, "/html");
-        let (content, ty) = if html.is_empty() {
-            (val(d, "/body"), "text/plain")
-        } else {
-            (mime::outgoing(&html), "text/html")
-        };
+        let (content, ty) = Self::body_content_and_type(d);
         let mut rng = UnwrapErr(SysRng);
         let mut draft =
             MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(&mut rng, AES);
@@ -249,6 +244,9 @@ impl Client {
             .collect::<Result<Vec<_>>>()?;
         let mut attachments = BTreeMap::new();
         for file in d["attachments"].as_array().into_iter().flatten() {
+            if send && d["plainTextOnly"] == true && crate::pictures::inline_id(file).is_some() {
+                continue;
+            }
             let (aid, key) = self.upload(&id, file, sender)?;
             attachments.insert(aid, key);
         }
@@ -331,6 +329,15 @@ impl Client {
                 "Proton did not confirm delivery. Check Sent before sending again.".into(),
             )
             .into()),
+        }
+    }
+
+    pub(crate) fn body_content_and_type(d: &Value) -> (String, &'static str) {
+        let html = val(d, "/html");
+        if d["plainTextOnly"] == true || html.is_empty() {
+            (val(d, "/body"), "text/plain")
+        } else {
+            (mime::outgoing(&html), "text/html")
         }
     }
 }

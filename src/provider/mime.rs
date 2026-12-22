@@ -22,6 +22,95 @@ pub use clean::{outgoing, picture_html, safe_html};
 /// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into
 /// (name, address) pairs, the way a mail client reads a To field. A
 /// parenthesized comment names a bare address, as Python's getaddresses
+/// One parsed segment of a comma/semicolon-separated mailbox header list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedMailbox {
+    Valid {
+        raw: String,
+        name: String,
+        address: String,
+    },
+    Invalid {
+        raw: String,
+    },
+}
+
+/// Trims ONLY ordinary ASCII spaces and line-break separators (`\r`, `\n`),
+/// preserving tabs (`\t`), control characters, and Unicode whitespace/format
+/// characters so prohibited characters are caught by validation rather than
+/// silently stripped (R7).
+pub fn trim_mailbox_edge(s: &str) -> &str {
+    s.trim_matches([' ', '\r', '\n'])
+}
+
+/// Splits a mailbox list on unquoted `,`, `;`, or line breaks (`\r`/`\n`) outside
+/// `(...)` comments and `<...>` angle brackets, preserving quoted display names
+/// containing commas such as `"Doe, Jane" <jane@example.test>` while letting
+/// pasted one-address-per-line lists split cleanly without stripping tabs (R7).
+pub fn split_mailbox_segments(text: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut current = String::new();
+    let (mut quoted, mut angle, mut depth) = (false, false, 0usize);
+    let mut escaped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if escaped {
+            escaped = false;
+            current.push('\\');
+            current.push(c);
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => {
+                escaped = true;
+                continue;
+            }
+            '"' if !angle && depth == 0 => quoted = !quoted,
+            '(' if !quoted && !angle => depth += 1,
+            ')' if !quoted && !angle && depth > 0 => depth -= 1,
+            '<' if !quoted && depth == 0 => angle = true,
+            '>' if !quoted && depth == 0 => angle = false,
+            ',' | ';' | '\r' | '\n' if !quoted && !angle && depth == 0 => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    parts.push(current);
+    parts
+}
+
+/// Parses every non-empty segment of a mailbox list using the exact RFC-5322 rules
+/// enforced by [`recipients`], returning invalid tokens instead of silently dropping them.
+pub fn parse_mailbox_list(text: &str) -> Vec<ParsedMailbox> {
+    let mut out = Vec::new();
+    for seg in split_mailbox_segments(text) {
+        let trimmed = trim_mailbox_edge(&seg);
+        if trimmed.is_empty() {
+            continue;
+        }
+        match recipients(trimmed) {
+            Ok(mut list) if list.len() == 1 => {
+                let (name, address) = list.remove(0);
+                out.push(ParsedMailbox::Valid {
+                    raw: trimmed.to_owned(),
+                    name,
+                    address,
+                });
+            }
+            _ => out.push(ParsedMailbox::Invalid {
+                raw: trimmed.to_owned(),
+            }),
+        }
+    }
+    out
+}
+
 /// did. Anything that isn't an address is refused rather than skipped, so a
 /// message never goes out to fewer people than were typed.
 pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
@@ -80,7 +169,9 @@ pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
     parts.push((current, comment));
     let mut out = vec![];
     for (part, comment) in parts {
-        let p = part.trim();
+        // R7: trim ONLY ordinary ASCII spaces here so tabs, line breaks, and
+        // control/Unicode whitespace are rejected by validation rather than stripped.
+        let p = part.trim_matches(' ');
         if p.is_empty() {
             continue;
         }
@@ -90,17 +181,22 @@ pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
         let bare = unquoted(p);
         let (name, addr) = match (bare.find('<'), bare.rfind('<'), bare.find('>')) {
             (None, None, None) => ("", p),
-            (Some(l), Some(l2), Some(r)) if l == l2 && l < r && bare[r + 1..].trim().is_empty() && bare.matches('>').count() == 1 => {
-                (p[..l].trim(), p[l + 1..r].trim())
+            (Some(l), Some(l2), Some(r))
+                if l == l2
+                    && l < r
+                    && bare[r + 1..].trim_matches(' ').is_empty()
+                    && bare.matches('>').count() == 1 =>
+            {
+                (p[..l].trim_matches(' '), p[l + 1..r].trim_matches(' '))
             }
             _ => return Err(bad()),
         };
         if !valid_address(addr) {
             return Err(bad());
         }
-        let name = unescape(name.trim());
-        let name = name.trim_matches('"').trim();
-        let name = if name.is_empty() { comment.trim() } else { name };
+        let name = unescape(name.trim_matches(' '));
+        let name = name.trim_matches('"').trim_matches(' ');
+        let name = if name.is_empty() { comment.trim_matches(' ') } else { name };
         out.push((name.to_owned(), addr.to_owned()));
     }
     Ok(out)
@@ -133,7 +229,13 @@ fn unescape(text: &str) -> String {
 }
 /// An RFC 5322 addr-spec: a dot-atom or quoted local part, then a domain of
 /// non-empty labels (internationalized names allowed) or an address literal.
+/// Rejects zero-width, bidi, control, format, full-width, and ASCII-folding
+/// confusable characters so look-alike addresses are always invalid and never
+/// silently cleaned into a different valid address (C1).
 fn valid_address(addr: &str) -> bool {
+    if addr.chars().any(crate::avatar::is_confusable_email_char) {
+        return false;
+    }
     let Some(at) = addr.rfind('@') else { return false };
     let (local, domain) = (&addr[..at], &addr[at + 1..]);
     let atom = |part: &str, ok: &dyn Fn(char) -> bool| {
@@ -609,7 +711,11 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         b = b.references(unique);
     }
     use mail_builder::mime::MimePart;
-    let html = outgoing(&field("html"));
+    let html = if draft["plainTextOnly"] == true {
+        String::new()
+    } else {
+        outgoing(&field("html"))
+    };
     use mail_builder::headers::content_type::ContentType;
     let ids=crate::pictures::references(&html);
     let mut related = vec![];
@@ -618,6 +724,9 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         related.push(MimePart::new("text/html", html));
     }
     for a in draft["attachments"].as_array().into_iter().flatten() {
+        if draft["plainTextOnly"] == true && crate::pictures::inline_id(a).is_some() {
+            continue;
+        }
         let data = B64
             .decode(a["contentBytes"].as_str().unwrap_or(""))
             .map_err(|_| "An attachment is damaged.")?;

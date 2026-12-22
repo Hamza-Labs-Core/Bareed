@@ -458,6 +458,50 @@ pub fn pattern_help(field: &str, op: &str) -> &'static str {
     }
 }
 
+/// Case-folds an address as received WITHOUT stripping hidden characters and WITHOUT
+/// folding confusable/compatibility characters (e.g. Kelvin `\u{212A}`, long s `\u{017F}`,
+/// full-width ASCII) into ASCII letters (R2).
+pub(crate) fn fold_address_raw(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if crate::avatar::is_confusable_email_char(c) {
+            out.push(c);
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// True if any action of `rule` grants trust / marks mail safe or not junk (R2).
+pub fn rule_grants_trust(rule: &Value) -> bool {
+    rule["actions"].as_array().is_some_and(|actions| {
+        actions.iter().any(|a| {
+            let t = a["type"].as_str().unwrap_or("").to_ascii_lowercase();
+            matches!(
+                t.as_str(),
+                "not junk"
+                    | "notjunk"
+                    | "mark safe"
+                    | "marksafe"
+                    | "safe"
+                    | "trust"
+                    | "never block"
+                    | "allow pictures"
+            ) || a["report"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("notJunk"))
+                || a["notJunk"] == true
+                || a["markSafe"] == true
+                || a["safe"] == true
+        })
+    })
+}
+
 /// Extracts the normalized lowercase domain part of an email address.
 pub fn sender_domain(address: &str) -> Option<String> {
     let trimmed = address.trim().trim_start_matches('@');
@@ -465,13 +509,18 @@ pub fn sender_domain(address: &str) -> Option<String> {
         Some((_, d)) => d,
         None => trimmed,
     };
-    let domain = domain.trim().to_ascii_lowercase();
+    let domain_raw = domain.trim();
+    if domain_raw.chars().any(crate::avatar::is_confusable_email_char) {
+        return None;
+    }
+    let domain = domain_raw.to_ascii_lowercase();
     (!domain.is_empty() && domain.contains('.') && !domain.contains(char::is_whitespace))
         .then_some(domain)
 }
 
-/// True if `address` belongs to `domain` (exact domain match, case-insensitive,
-/// ignoring an optional leading `@` on `domain`).
+/// True if `address` belongs to `domain` (exact raw domain match, ASCII/non-confusable
+/// case-insensitive, ignoring an optional leading `@` on `domain`, and never folding
+/// or stripping confusable/hidden characters in the domain part) (R2).
 pub fn address_matches_domain(address: &str, domain: &str) -> bool {
     let target = domain.trim().trim_start_matches('@');
     if target.is_empty() {
@@ -480,8 +529,12 @@ pub fn address_matches_domain(address: &str, domain: &str) -> bool {
     let Some((_, addr_domain)) = address.trim().rsplit_once('@') else {
         return false;
     };
-    let a: String = addr_domain.trim().case_fold().collect();
-    let d: String = target.case_fold().collect();
+    let raw_domain = addr_domain.trim();
+    if raw_domain.is_empty() || raw_domain.chars().any(crate::avatar::is_confusable_email_char) {
+        return false;
+    }
+    let a = fold_address_raw(raw_domain);
+    let d = fold_address_raw(target);
     !a.is_empty() && a == d
 }
 
@@ -489,21 +542,31 @@ pub fn address_matches_domain(address: &str, domain: &str) -> bool {
 /// once for all the mail it is checked against.
 struct Cond {
     c: Value,
+    raw_pattern: String,
     pattern: String,
+    addr_pattern: String,
     re: Option<regex::Regex>,
 }
 
 impl Cond {
     fn new(c: &Value) -> Self {
-        let pattern: String = c["value"].as_str().unwrap_or("").trim().case_fold().collect();
-        let re = (c["op"] == "regex").then(|| validate_regex(c["value"].as_str().unwrap_or("")).ok()).flatten();
-        Cond { c: c.clone(), pattern, re }
+        let raw_pattern = c["value"].as_str().unwrap_or("").trim().to_owned();
+        let pattern: String = raw_pattern.case_fold().collect();
+        let addr_pattern = fold_address_raw(&raw_pattern);
+        let re = (c["op"] == "regex").then(|| validate_regex(&raw_pattern).ok()).flatten();
+        Cond {
+            c: c.clone(),
+            raw_pattern,
+            pattern,
+            addr_pattern,
+            re,
+        }
     }
 
-    fn hit(&self, m: &Value, now_micros: i64) -> bool {
+    fn hit(&self, m: &Value, now_micros: i64, trust_granting: bool) -> bool {
         let (c, pattern) = (&self.c, &self.pattern);
         // Text left empty would match all mail.
-        let check = |s: &str| {
+        let check_text = |s: &str| {
             if pattern.is_empty() {
                 return false;
             }
@@ -516,6 +579,45 @@ impl Cond {
                 Some("contains") => s.contains(pattern.as_str()),
                 Some("domain") => address_matches_domain(&s, pattern),
                 Some("regex") => self.re.as_ref().is_some_and(|re| re.is_match(&s)),
+                _ => false,
+            }
+        };
+        // R2: Address conditions compare the address as received (never stripping hidden chars,
+        // never folding confusable characters like Kelvin U+212A into ASCII). A domain rule may
+        // match when the raw domain part is truly identical, UNLESS the rule grants trust
+        // (marks mail safe / not junk), in which case any confusable char in the address fails.
+        let check_address = |raw_addr: &str| {
+            if self.addr_pattern.is_empty() {
+                return false;
+            }
+            if trust_granting && raw_addr.chars().any(crate::avatar::is_confusable_email_char) {
+                return false;
+            }
+            let folded = fold_address_raw(raw_addr);
+            match c["op"].as_str() {
+                Some("wildcard") => glob(&self.addr_pattern, &folded),
+                Some("equals") => folded == self.addr_pattern,
+                Some("starts with") => folded.starts_with(self.addr_pattern.as_str()),
+                Some("ends with") => folded.ends_with(self.addr_pattern.as_str()),
+                Some("contains") => folded.contains(self.addr_pattern.as_str()),
+                Some("domain") => address_matches_domain(raw_addr, &self.raw_pattern),
+                Some("regex") => self.re.as_ref().is_some_and(|re| {
+                    // Prevent Rust regex Unicode case-folding from folding confusables (e.g.
+                    // U+212A Kelvin -> 'k', U+017F long s -> 's') into ASCII pattern letters.
+                    let guarded: String = raw_addr
+                        .chars()
+                        .map(|ch| {
+                            if crate::avatar::is_confusable_email_char(ch)
+                                && !self.raw_pattern.contains(ch)
+                            {
+                                '\u{E000}'
+                            } else {
+                                ch
+                            }
+                        })
+                        .collect();
+                    re.is_match(&guarded)
+                }),
                 _ => false,
             }
         };
@@ -549,25 +651,29 @@ impl Cond {
                 .into_iter()
                 .flatten()
                 .any(|x| {
-                    check(
+                    check_address(
                         x.pointer("/emailAddress/address")
                             .and_then(Value::as_str)
                             .unwrap_or(""),
                     )
                 }),
+            Some("sender") => check_address(
+                m.pointer("/from/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
             Some("category") => m["categories"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|x| check(x.as_str().unwrap_or(""))),
-            Some("attachments") => check(if m["hasAttachments"] == true {
+                .any(|x| check_text(x.as_str().unwrap_or(""))),
+            Some("attachments") => check_text(if m["hasAttachments"] == true {
                 "yes"
             } else {
                 "no"
             }),
-            Some(k) => check(
+            Some(k) => check_text(
                 m.pointer(match k {
-                    "sender" => "/from/emailAddress/address",
                     "body" => "/body/content",
                     "subject" => "/subject",
                     "importance" => "/importance",
@@ -672,13 +778,13 @@ pub fn migrate_sweep_rule(rule: &Value) -> Value {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
+        .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         .or_else(|| {
             rule["conditions"]
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|c| c["value"].as_str())
-                .map(|s| s.trim().to_lowercase())
+                .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         })
         .unwrap_or_default();
     let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
@@ -776,6 +882,8 @@ pub struct Conditions {
     others: Vec<Cond>,
     exceptions: Vec<Cond>,
     any: bool,
+    /// True when the owning rule has an action that grants trust (not junk / mark safe).
+    trust_granting: bool,
     /// No condition, or an exception that can't be read: it matches nothing.
     none: bool,
 }
@@ -789,6 +897,7 @@ impl Conditions {
         Conditions {
             none: (ages.is_empty() && others.is_empty()) || exceptions.iter().any(unreadable_exception),
             any: rule["mode"] == "any" && !others.is_empty(),
+            trust_granting: rule_grants_trust(rule),
             ages: ages.into_iter().map(Cond::new).collect(),
             others: others.into_iter().map(Cond::new).collect(),
             exceptions: exceptions.iter().map(Cond::new).collect(),
@@ -799,9 +908,22 @@ impl Conditions {
         if self.none {
             return false;
         }
-        let mut others = self.others.iter().map(|c| c.hit(msg, now_micros));
+        // T2 & X3: check sender trust eligibility ONCE per message before evaluating ANY
+        // trust-granting rule. Treat a missing/empty From separately from a forbidden
+        // (spoofed/hidden-char) sender so a subject-based not-junk rule still matches when
+        // From is missing, while any sender-based trust check still refuses empty senders.
+        if self.trust_granting
+            && matches!(
+                crate::junk::RawSender::from_message(msg).check_trust(),
+                crate::junk::SenderCheck::Forbidden
+            )
+        {
+            return false;
+        }
+        let tg = self.trust_granting;
+        let mut others = self.others.iter().map(|c| c.hit(msg, now_micros, tg));
         let pass = if self.any { others.any(|hit| hit) } else { others.all(|hit| hit) };
-        pass && self.ages.iter().all(|c| c.hit(msg, now_micros)) && !self.exceptions.iter().any(|e| e.hit(msg, now_micros))
+        pass && self.ages.iter().all(|c| c.hit(msg, now_micros, tg)) && !self.exceptions.iter().any(|e| e.hit(msg, now_micros, false))
     }
 }
 
@@ -922,8 +1044,14 @@ impl<'a> Prepared<'a> {
                 && if r.destination.as_deref() == Some(folder) { scope != folder } else { self.applies(j, folder) }
                 && self.conditions(j).meets(msg, now_micros)
         };
-        let from: String = val_str(msg, "/from/emailAddress/address").case_fold().collect();
-        let domain = from.rsplit_once('@').map(|(_, d)| d.trim().to_owned());
+        let raw_from = val_str(msg, "/from/emailAddress/address");
+        let from = fold_address_raw(raw_from);
+        let domain = raw_from
+            .trim()
+            .rsplit_once('@')
+            .map(|(_, d)| d.trim())
+            .filter(|d| !d.is_empty() && !d.chars().any(crate::avatar::is_confusable_email_char))
+            .map(fold_address_raw);
         self.stops.iter().any(holds)
             || self.stops_from.get(&from).is_some_and(|rules| rules.iter().any(holds))
             || domain.and_then(|d| self.stops_at.get(&d)).is_some_and(|rules| rules.iter().any(holds))
@@ -1012,7 +1140,7 @@ pub fn only_sender(rule: &Value) -> Option<(String, bool)> {
         return None;
     }
     others.filter(|c| c["field"] == "sender").find_map(|c| {
-        let value: String = c["value"].as_str()?.trim().case_fold().collect();
+        let value = fold_address_raw(c["value"].as_str()?.trim());
         match c["op"].as_str()? {
             "equals" if !value.is_empty() => Some((value, false)),
             "domain" => Some(value.trim_start_matches('@').to_owned()).filter(|d| !d.is_empty()).map(|d| (d, true)),
@@ -1029,14 +1157,14 @@ pub fn only_sender(rule: &Value) -> Option<(String, bool)> {
 /// returned, for the reader to decide on.
 pub fn find_existing_sweep_rule<'a>(
     rules: &'a [Value],
-    sender: &str,
+    sender: crate::junk::RawSender<'_>,
     match_domain: bool,
     folder: &str,
 ) -> Option<&'a Value> {
     let target = if match_domain {
-        sender_domain(sender)?
+        sender_domain(sender.as_raw())?
     } else {
-        sender.trim().to_lowercase()
+        fold_address_raw(sender.as_raw())
     };
     if target.is_empty() {
         return None;
@@ -1050,7 +1178,7 @@ pub fn find_existing_sweep_rule<'a>(
         }
         // Only a rule for this one sender: one that takes other mail too
         // can't be turned into a Sweep of it.
-        only_sender(&migrate_sweep_rule(raw)) == Some((target.case_fold().collect(), match_domain))
+        only_sender(&migrate_sweep_rule(raw)) == Some((fold_address_raw(&target), match_domain))
     };
     rules
         .iter()
@@ -1764,10 +1892,13 @@ pub fn check_send_safety(
     if !is_new_for_rule(rule, msg, confirmed_manual_run) {
         return Err(SkipReason::BeforeRuleActive);
     }
-    let from = crate::junk::sender(msg);
-    if !from.is_empty() && senders.is_blocked(&from) {
+    // T1: pass unmodified RawSender to every block decision so hidden-char senders
+    // never slip past check_send_safety.
+    let raw_from = crate::junk::RawSender::from_message(msg);
+    if senders.sender_is_blocked(raw_from) {
         return Err(SkipReason::BlockedSender);
     }
+    let from = crate::junk::sender(msg);
     let folder = crate::store::val(msg, "/folder");
     let provider = crate::pictures::ReceivingProvider::from_account_config(config);
     let (folder_role, _) = crate::pictures::folder_role_and_source_in_config(config, &folder);
@@ -1789,7 +1920,7 @@ pub fn check_send_safety(
         pi.trusted_auth_host =
             crate::pictures::trusted_host_name(&crate::store::val(config, "/imapHost"))
                 .unwrap_or_default();
-        pi.sender_blocked = !from.is_empty() && senders.is_blocked(&from);
+        pi.sender_blocked = senders.sender_is_blocked(raw_from);
         if crate::pictures::classify_message_policy(&pi).0 {
             return Err(SkipReason::Suspicious);
         }
@@ -2812,5 +2943,194 @@ Bcc: keep-this-body-line@example.test\r\n";
                 "huge day value {val} must not wrap negative and match recent mail"
             );
         }
+    }
+
+    #[test]
+    fn r2_local_rules_compare_addresses_raw_and_block_trust_actions_on_confusables() {
+        let now = Utc::now().timestamp_micros();
+        let msg_from = |addr: &str| {
+            json!({
+                "id": "m1",
+                "folder": "inbox",
+                "from": {"emailAddress": {"address": addr}},
+                "subject": "Hi",
+            })
+        };
+
+        // 1. Address conditions (equals, starts with, contains, wildcard, regex) must compare raw
+        //    and NEVER fold Kelvin (\u{212A}) or strip ZWSP (\u{200B}) to create a match.
+        for (op, pattern) in [
+            ("equals", "kate@example.com"),
+            ("starts with", "kate@"),
+            ("contains", "kate"),
+            ("wildcard", "kate@*"),
+            ("regex", "^kate@example\\.com$"),
+        ] {
+            let rule = json!({
+                "enabled": true,
+                "mode": "all",
+                "conditions": [{"field": "sender", "op": op, "value": pattern}],
+                "exceptions": [],
+                "actions": [{"type": "flag"}],
+            });
+            assert!(
+                Conditions::of(&rule).meets(&msg_from("Kate@Example.COM"), now),
+                "ordinary ASCII case should still match {op}"
+            );
+            assert!(
+                !Conditions::of(&rule).meets(&msg_from("\u{212A}ate@example.com"), now),
+                "Kelvin look-alike must NOT match sender {op} rule"
+            );
+            assert!(
+                !Conditions::of(&rule).meets(&msg_from("k\u{200B}ate@example.com"), now),
+                "ZWSP look-alike must NOT match sender {op} rule"
+            );
+        }
+
+        // 2. Domain rule: raw domain part must be truly identical (no confusable folding/stripping).
+        let domain_move_rule = json!({
+            "enabled": true,
+            "mode": "all",
+            "conditions": [{"field": "sender", "op": "domain", "value": "kxample.com"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "news"}],
+        });
+        assert!(
+            !Conditions::of(&domain_move_rule).meets(&msg_from("bob@\u{212A}xample.com"), now),
+            "Kelvin in domain must NOT fold to match domain rule"
+        );
+        assert!(
+            !Conditions::of(&domain_move_rule).meets(&msg_from("bob@k\u{200B}xample.com"), now),
+            "ZWSP in domain must NOT match domain rule"
+        );
+
+        // 3. Domain rule on truly identical raw domain part:
+        //    - Ordinary non-trust action (move to News): MAY still match a\u{200B}lice@example.com.
+        //    - Trust-granting action (notJunk / mark safe): MUST NOT match a\u{200B}lice@example.com!
+        let normal_domain_rule = json!({
+            "enabled": true,
+            "mode": "all",
+            "conditions": [{"field": "sender", "op": "domain", "value": "example.com"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "news"}],
+        });
+        assert!(
+            Conditions::of(&normal_domain_rule).meets(&msg_from("a\u{200B}lice@example.com"), now),
+            "non-trust domain rule may still match when raw domain part is truly identical"
+        );
+
+        for trust_action in [
+            json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+            json!({"type": "move", "value": "inbox", "notJunk": true}),
+            json!({"type": "not junk"}),
+            json!({"type": "mark safe"}),
+        ] {
+            let trust_domain_rule = json!({
+                "enabled": true,
+                "mode": "all",
+                "conditions": [{"field": "sender", "op": "domain", "value": "example.com"}],
+                "exceptions": [],
+                "actions": [trust_action.clone()],
+            });
+            assert!(
+                Conditions::of(&trust_domain_rule).meets(&msg_from("alice@example.com"), now),
+                "clean sender should match trust rule {trust_action}"
+            );
+            assert!(
+                !Conditions::of(&trust_domain_rule).meets(&msg_from("a\u{200B}lice@example.com"), now),
+                "confusable sender must NOT match trust-granting domain rule {trust_action}"
+            );
+        }
+    }
+
+    #[test]
+    fn t2_any_of_trust_rule_blocks_confusable_sender_even_when_subject_matches() {
+        let now = Utc::now().timestamp_micros();
+        let any_not_junk_rule = json!({
+            "id": "r-any-trust",
+            "enabled": true,
+            "mode": "any",
+            "conditions": [
+                {"field": "sender", "op": "equals", "value": "alice@example.com"},
+                {"field": "subject", "op": "contains", "value": "Urgent"}
+            ],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "inbox", "report": "notJunk"}],
+        });
+        let spoof_msg = json!({
+            "id": "m-spoof",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "a\u{200B}lice@example.com"}},
+            "subject": "Urgent invoice",
+        });
+        let clean_msg = json!({
+            "id": "m-clean",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "bob@example.com"}},
+            "subject": "Urgent invoice",
+        });
+
+        assert!(
+            Conditions::of(&any_not_junk_rule).meets(&clean_msg, now),
+            "clean sender should match any-of rule via subject"
+        );
+        assert!(
+            !Conditions::of(&any_not_junk_rule).meets(&spoof_msg, now),
+            "T2: any-of trust-granting rule must NOT match a confusable sender even via subject"
+        );
+        assert!(
+            matched_rules_in(&Value::Null, &[any_not_junk_rule], &spoof_msg).is_empty(),
+            "T2: matched_rules_in must never return a trust-granting rule for a confusable sender"
+        );
+    }
+
+    #[test]
+    fn x3_not_junk_subject_rule_matches_missing_from_but_refuses_forbidden_from() {
+        let now = Utc::now().timestamp_micros();
+        let subject_not_junk = json!({
+            "id": "r-subj-notjunk",
+            "enabled": true,
+            "mode": "all",
+            "conditions": [{"field": "subject", "op": "contains", "value": "Receipt"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "inbox", "report": "notJunk"}],
+        });
+
+        let missing_from_msg = json!({
+            "id": "m-nofrom",
+            "folder": "junk",
+            "subject": "Your Receipt #42",
+        });
+        let empty_from_msg = json!({
+            "id": "m-emptyfrom",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": ""}},
+            "subject": "Your Receipt #43",
+        });
+        let forbidden_from_msg = json!({
+            "id": "m-badfrom",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "a\u{200B}lice@example.com"}},
+            "subject": "Your Receipt #44",
+        });
+
+        assert!(
+            Conditions::of(&subject_not_junk).meets(&missing_from_msg, now),
+            "X3: subject-based not-junk rule must still match when From is missing"
+        );
+        assert!(
+            Conditions::of(&subject_not_junk).meets(&empty_from_msg, now),
+            "X3: subject-based not-junk rule must still match when From is empty"
+        );
+        assert!(
+            !Conditions::of(&subject_not_junk).meets(&forbidden_from_msg, now),
+            "X3: subject-based not-junk rule must STILL refuse forbidden confusable From"
+        );
+        // Anything that trusts by sender still refuses empty From!
+        let senders = crate::junk::Senders {
+            safe: vec!["@example.com".into()],
+            blocked: vec![],
+        };
+        assert!(!senders.sender_may_be_trusted(crate::junk::RawSender::new("")));
     }
 }

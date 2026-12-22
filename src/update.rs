@@ -729,12 +729,28 @@ enum BeforeRestart {
     Block,
 }
 
-fn before_restart(form: &str, busy: bool, pending: bool, saving: bool) -> BeforeRestart {
-    match (form, busy, pending, saving) {
-        (_, _, true, _) | (_, true, _, true) => BeforeRestart::Wait,
-        (_, true, _, false) => BeforeRestart::Block,
-        ("", _, _, _) => BeforeRestart::Launch,
-        ("New message", _, _, false) => BeforeRestart::SaveDraft,
+fn before_restart(
+    form: &str,
+    busy: bool,
+    pending: bool,
+    saving: bool,
+    compose: crate::compose_pane::CloseSafety,
+) -> BeforeRestart {
+    use crate::compose_pane::CloseSafety;
+    if pending || compose == CloseSafety::ActiveWork || (busy && saving) {
+        return BeforeRestart::Wait;
+    }
+    if busy {
+        return BeforeRestart::Block;
+    }
+    match form {
+        "" => match compose {
+            CloseSafety::Safe => BeforeRestart::Launch,
+            CloseSafety::UnsavedDrafts if !saving => BeforeRestart::SaveDraft,
+            CloseSafety::UnsavedDrafts => BeforeRestart::Block,
+            CloseSafety::ActiveWork => BeforeRestart::Wait,
+        },
+        "New message" if !saving => BeforeRestart::SaveDraft,
         _ => BeforeRestart::Block,
     }
 }
@@ -830,8 +846,9 @@ fn finish(ui: &Desktop, ready: Ready, store: std::sync::Arc<crate::store::Store>
 
 fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Instant) {
     let pending = crate::pending_writes();
+    let compose = crate::compose_pane::check_close_safety(None);
     // Never strand the app behind a slow network job, or close over a
-    // failed write. A retry always requires a new click.
+    // failed write or unsaved compose draft. A retry always requires a new click.
     let action = if crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
         || started.elapsed() > Duration::from_secs(30)
     {
@@ -842,6 +859,7 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
             ui.get_busy() || ui.get_cat_manage_open(),
             pending,
             saving,
+            compose,
         )
     };
     match action {
@@ -876,7 +894,11 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
         }
         BeforeRestart::Wait | BeforeRestart::SaveDraft => {
             if action == BeforeRestart::SaveDraft {
-                ui.invoke_submit("Save draft".into());
+                if ui.get_form() == "New message" {
+                    ui.invoke_submit("Save draft".into());
+                } else if compose == crate::compose_pane::CloseSafety::UnsavedDrafts {
+                    crate::compose_pane::save_all_dirty_for_close(false);
+                }
             }
             let weak = ui.as_weak();
             slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -2364,16 +2386,45 @@ mod tests {
 
     #[test]
     fn restart_waits_for_draft_and_blocks_on_save_failure() {
+        use crate::compose_pane::CloseSafety;
         use BeforeRestart::*;
         assert_eq!(
-            before_restart("New message", false, false, false),
+            before_restart("New message", false, false, false, CloseSafety::Safe),
             SaveDraft
         );
-        assert_eq!(before_restart("New message", true, true, true), Wait);
-        assert_eq!(before_restart("New message", false, false, true), Block);
-        assert_eq!(before_restart("", false, true, true), Wait);
-        assert_eq!(before_restart("", false, false, true), Launch);
-        assert_eq!(before_restart("Event", false, false, false), Block);
+        assert_eq!(
+            before_restart("New message", true, true, true, CloseSafety::Safe),
+            Wait
+        );
+        assert_eq!(
+            before_restart("New message", false, false, true, CloseSafety::Safe),
+            Block
+        );
+        assert_eq!(
+            before_restart("", false, true, true, CloseSafety::Safe),
+            Wait
+        );
+        assert_eq!(
+            before_restart("", false, false, true, CloseSafety::Safe),
+            Launch
+        );
+        assert_eq!(
+            before_restart("Event", false, false, false, CloseSafety::Safe),
+            Block
+        );
+        // N4: Compose pane / pop-out sessions use the same shared CloseSafety check.
+        assert_eq!(
+            before_restart("", false, false, false, CloseSafety::UnsavedDrafts),
+            SaveDraft
+        );
+        assert_eq!(
+            before_restart("", false, false, true, CloseSafety::UnsavedDrafts),
+            Block
+        );
+        assert_eq!(
+            before_restart("", false, false, false, CloseSafety::ActiveWork),
+            Wait
+        );
     }
 
     #[test]
@@ -2398,13 +2449,95 @@ mod tests {
         restart(&ui, false, failures, std::time::Instant::now());
         assert!(saved.get());
         assert_eq!(
-            before_restart(&ui.get_form(), ui.get_busy(), true, true),
+            before_restart(
+                &ui.get_form(),
+                ui.get_busy(),
+                true,
+                true,
+                crate::compose_pane::CloseSafety::Safe
+            ),
             BeforeRestart::Wait
         );
         ui.set_busy(false);
         restart(&ui, true, failures, std::time::Instant::now());
         assert!(ui.get_update_blocked());
         assert_eq!(ui.get_editor_body(), "Latest unsaved text");
+    }
+
+    #[test]
+    fn n4_update_restart_saves_dirty_compose_pane_drafts_instead_of_closing_over_them() {
+        let _serial = RESTART_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        use std::{cell::RefCell, rc::Rc};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let submitted = Rc::new(RefCell::new(Vec::<(u64, String, serde_json::Value)>::new()));
+        let sub_clone = submitted.clone();
+        crate::compose_pane::install(
+            &ui,
+            crate::compose_pane::ComposeHostCallbacks::simple(Rc::new(
+                move |sid, acct, req, _files, _auto| {
+                    sub_clone.borrow_mut().push((sid, acct, req));
+                },
+            )),
+        );
+        let sid = crate::compose_pane::open_draft(
+            crate::compose_pane::DraftInit {
+                account: "acc1".into(),
+                account_label: "me@example.com".into(),
+                provider: "local".into(),
+                accounts: vec![],
+                can_switch_account: false,
+                draft_id: None,
+                draft_base: json!({}),
+                to: "alice@example.com".into(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: "Unsaved before update".into(),
+                body: "Important text".into(),
+                has_quote: false,
+                quote_summary: String::new(),
+                delivery_note: String::new(),
+                initial_status: String::new(),
+                files: vec![],
+                default_rtl: false,
+                prefilled_init: crate::compose_recipients::ComposePrefilledInit::None,
+                receiving_provider: crate::pictures::ReceivingProvider::Generic,
+            },
+            None,
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let asset = Asset {
+            size: 4,
+            sha256: format!("{:x}", Sha256::digest(b"test")),
+        };
+        let path = stage(&b"test"[..], &asset, &temp.path().join("updates")).unwrap();
+        STAGED.with(|s| {
+            *s.borrow_mut() = Some(Ready {
+                version: "1.0.0".into(),
+                path,
+                asset,
+            })
+        });
+        let failures = crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
+        // Must NOT launch setup over the unsaved compose draft; must trigger draft save instead!
+        restart(&ui, false, failures, std::time::Instant::now());
+        assert_eq!(
+            submitted.borrow().len(),
+            1,
+            "update restart must save dirty compose drafts before launching setup"
+        );
+        assert_eq!(submitted.borrow()[0].0, sid);
+        assert_eq!(submitted.borrow()[0].2["op"], "draft");
+        assert!(
+            STAGED.with(|s| s.borrow().is_some()),
+            "staged update must NOT be consumed while dirty draft is saving"
+        );
+        // Simulate save failure: restart must block and preserve the draft + staged update!
+        crate::compose_pane::on_job_done(sid, "draft", false, Err("disk full".into()));
+        restart(&ui, true, failures, std::time::Instant::now());
+        assert!(ui.get_update_blocked(), "failed draft save must block update restart");
+        assert!(STAGED.with(|s| s.borrow_mut().take()).is_some());
+        crate::compose_pane::uninstall_for_test();
     }
 
     #[test]
