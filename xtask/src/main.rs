@@ -243,6 +243,16 @@ fn package(target: &str) -> Result {
     Ok(())
 }
 
+const WINDOWS_FILES: &[&str] = &[
+    "Bareed.exe",
+    ".bareed-version",
+    "README.md",
+    "OFL-NotoSansArabic.txt",
+    "OFL-Alexandria.txt",
+    "LICENSE.txt",
+    notices::FILE,
+];
+
 /// Build the setup program with the packaged app embedded as its payload.
 fn setup(target: &str, test: bool) -> Result {
     let version = version()?;
@@ -256,6 +266,13 @@ fn setup(target: &str, test: bool) -> Result {
         authenticode(&folder.join("Bareed.exe"))?;
         // The small uninstaller Settings > Apps runs ships in the app's folder.
         let mut build = cmd(&cargo, &["build"]);
+        // Embed hashes of the exact signed payload. The uninstaller proves
+        // its own identity against its running copy, avoiding a circular hash.
+        let mut files = String::new();
+        for name in WINDOWS_FILES {
+            files.push_str(&format!("{}:{};", name, sha256(&folder.join(name))?));
+        }
+        build.env("BAREED_FILES", files);
         build.args(flags).args(["--bin", "bareed-uninstall"]);
         status(build)?;
         let uninstaller = folder.join("BareedUninstall.exe");
@@ -273,16 +290,7 @@ fn setup(target: &str, test: bool) -> Result {
         tar.follow_symlinks(false);
         match target {
             "windows-x64" => {
-                for name in [
-                    "Bareed.exe",
-                    "BareedUninstall.exe",
-                    ".bareed-version",
-                    "README.md",
-                    "OFL-NotoSansArabic.txt",
-                    "OFL-Alexandria.txt",
-                    "LICENSE.txt",
-                    notices::FILE,
-                ] {
+                for name in WINDOWS_FILES.iter().copied().chain(["BareedUninstall.exe"]) {
                     tar.append_path_with_name(folder.join(name), format!("app/{name}"))?;
                 }
             }
@@ -716,8 +724,8 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
-    if base.exists() {
-        return Err(format!("Uninstall left {}", base.display()).into());
+    if base.join("current").exists() || base.join(".bareed-previous").exists() {
+        return Err(format!("Uninstall left a program folder in {}", base.display()).into());
     }
     if listed(key, "DisplayName").is_some() {
         return Err("Uninstall left Bareed in Settings > Apps".into());
@@ -725,8 +733,8 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
         return Err("Uninstall left the Start menu shortcut".into());
     }
-    if profile.join("updates/BareedSetup-test.exe").exists() {
-        return Err("Uninstall left a downloaded update".into());
+    if !profile.join("updates/BareedSetup-test.exe").exists() {
+        return Err("Uninstall removed an unsigned file".into());
     }
     if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
         return Err("Uninstall touched the mail profile".into());

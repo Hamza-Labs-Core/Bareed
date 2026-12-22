@@ -7207,8 +7207,8 @@ msgstr "يزيل بريد من هذا الكمبيوتر لحسابك."
 msgid "Also delete my mail data"
 msgstr "حذف بيانات بريدي أيضًا"
 
-msgid "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone."
-msgstr "تبقى رسائلك وحساباتك وإعداداتك في {0} ما لم تحدد هذا الخيار. لا يمكن التراجع عن حذفها."
+msgid "Tick this to permanently delete the entire folder {0} and everything in it, including messages, accounts, settings and any other files. Links will be removed without deleting their targets."
+msgstr "حدّد هذا الخيار لحذف المجلد {0} بأكمله وكل ما فيه نهائيًا، بما في ذلك الرسائل والحسابات والإعدادات وأي ملفات أخرى. ستُزال الروابط دون حذف ما تشير إليه."
 
 msgid "Uninstall"
 msgstr "إلغاء التثبيت"
@@ -7255,8 +7255,14 @@ msgstr "كان رد Windows هو {0}."
 msgid "Bareed could not be taken off the list of installed apps. {0}"
 msgstr "تعذّرت إزالة بريد من قائمة التطبيقات المثبّتة. {0}"
 
-msgid "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it."
-msgstr "الوصول إلى هذا المجلد يتم عبر رابط، وقد يحتوي المجلد على ملفات أخرى. احذفه بنفسك إذا لم تكن بحاجة إليه."
+msgid "Bareed kept these items where they were because it could not verify that they belonged to this installation. {0}"
+msgstr "أبقى بريد هذه العناصر في أماكنها لأنه لم يتمكن من التحقق من أنها تخص هذا التثبيت. {0}"
+
+msgid "Only these links were removed. Their targets were left untouched. {0}"
+msgstr "أُزيلت هذه الروابط فقط، وبقي ما تشير إليه دون تغيير. {0}"
+
+msgid "Uninstall finished."
+msgstr "اكتمل إلغاء التثبيت."
 
 msgid "Windows could not show the uninstall window ({0})."
 msgstr "تعذّر على Windows عرض نافذة إلغاء التثبيت ({0})."

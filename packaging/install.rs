@@ -38,7 +38,7 @@ fn aside(current: &Path) -> std::path::PathBuf {
 }
 
 /// Undoes a switch that stopped after setting the leftover uninstaller aside:
-/// puts it back if nothing took its place, and otherwise deletes it.
+/// puts it back if nothing took its place. Keep unverified leftovers.
 fn restore_aside(current: &Path) -> std::io::Result<()> {
     let aside = aside(current);
     if !plain(&aside, true) {
@@ -49,7 +49,7 @@ fn restore_aside(current: &Path) -> std::io::Result<()> {
             settle(current, false, &mut |_, _, _| false, || fs::rename(&aside, current))?;
         }
     } else if version(current).is_ok() {
-        let _ = fs::remove_dir_all(&aside);
+        preserve(&aside)?;
     }
     Ok(())
 }
@@ -80,6 +80,37 @@ fn unfinished_uninstall(dir: &Path) -> bool {
         let _ = dir;
         false
     }
+}
+
+// A previous version is not evidence about its contents. Never recursively
+// erase it to make room for another backup. Keep it outside all sweep names.
+fn preserve(path: &Path) -> std::io::Result<()> {
+    let saved = path.with_file_name(format!("Bareed saved files {}", uuid::Uuid::new_v4()));
+    fs::rename(path, &saved)?;
+    eprintln!("Bareed kept {}", saved.display());
+    Ok(())
+}
+
+// Stop before the swap when the old tree contains extra entries. They must
+// not silently disappear into a rollback folder. Compare paths with the
+// unpacked payload, not a list supplied by the current installation.
+fn check_contents(current: &Path, next: &Path) -> Result<()> {
+    let mut pending = vec![(current.to_owned(), next.to_owned())];
+    while let Some((old, new)) = pending.pop() {
+        #[cfg(windows)]
+        let _guard = crate::uninstall::verified_file::pin(&old)?;
+        for item in fs::read_dir(&old)? {
+            let item = item?;
+            let path = item.path();
+            let counterpart = new.join(item.file_name());
+            if plain(&path, true) && plain(&counterpart, true) {
+                pending.push((path, counterpart));
+            } else if !plain(&path, false) || !plain(&counterpart, false) {
+                return Err(format!("Bareed kept {}. Move it outside the application folder before updating.", path.display()).into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn switch(
@@ -162,8 +193,10 @@ fn replace(
         if version(current)? > *desired {
             return Err("A newer version is already installed.".into());
         }
+        check_contents(current, next)?;
         if previous.try_exists()? {
-            settle(&previous, false, hold, || fs::remove_dir_all(&previous))?;
+            check_contents(previous, next)?;
+            settle(previous, false, hold, || preserve(previous))?;
         }
         #[cfg(target_os = "macos")]
         {
@@ -228,19 +261,18 @@ pub fn run_bounded(
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Option<String>> {
     let base = dir.parent().unwrap();
-    fs::create_dir_all(base)?;
-    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
-    let cancelled = || cancel.load(Ordering::Acquire);
-    // Only the lock owner can have a live stage. Ignore other names and
-    // redirects, including directory junctions on Windows.
-    for entry in fs::read_dir(base)?.flatten() {
-        let name = entry.file_name();
-        if name.as_encoded_bytes().strip_prefix(b".bareed-stage-").is_some_and(|suffix|
-            suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
-            && plain(&entry.path(), true) {
-            let _ = fs::remove_dir_all(entry.path());
+    #[cfg(windows)]
+    for path in [dir.to_owned(), base.join(".bareed-install.lock"), quit_request(dir)] {
+        if let Some(link) = crate::uninstall::verified_file::first_link(&path)? {
+            return Err(format!("Bareed kept the link at {}. Choose a regular installation folder.", link.display()).into());
         }
     }
+    fs::create_dir_all(base)?;
+    #[cfg(windows)]
+    let _guard = crate::uninstall::verified_file::pin(base)?;
+    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
+    let cancelled = || cancel.load(Ordering::Acquire);
+    // A matching stage name does not prove ownership of its contents.
     if limit.is_some() { recover(dir)?; }
     if cancelled() {
         return Err("Installation cancelled".into());
@@ -248,9 +280,14 @@ pub fn run_bounded(
     notify("Preparing application files...", true);
     let stage = tempfile::Builder::new()
         .prefix(".bareed-stage-")
-        .tempdir_in(base)?;
-    tar::Archive::new(GzDecoder::new(payload)).unpack(stage.path())?;
-    let next = stage.path().join("app");
+        .tempdir_in(base)?.keep();
+    // Do not let TempDir recursively erase a tree on failure or cancellation.
+    let unpack = tar::Archive::new(GzDecoder::new(payload)).unpack(&stage);
+    if let Err(e) = unpack {
+        let _ = fs::remove_dir(&stage);
+        return Err(e.into());
+    }
+    let next = stage.join("app");
     if cancel.load(Ordering::Acquire) {
         return Err("Installation cancelled".into());
     }
@@ -273,6 +310,7 @@ pub fn run_bounded(
         stoppable && cancelled()
     };
     switch(dir, &next, || Ok(()), &mut hold)?;
+    let _ = fs::remove_dir(&stage);
     // Bareed is installed and runs without the menu entry or its line in
     // Settings > Apps; only report them.
     #[allow(unused_mut)]
@@ -320,74 +358,8 @@ fn register(dir: &Path) -> Result<()> {
         .map_err(|_| "Unable to create the Start menu shortcut.")?
         .map_err(|e| format!("Unable to create the Start menu shortcut. {e}").into())
 }
-/// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
-/// without a script host or PowerShell that policies may block.
 #[cfg(windows)]
-mod shortcut {
-    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
-    use windows_sys::{
-        core::{GUID, HRESULT},
-        Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_APARTMENTTHREADED,
-        },
-    };
-    const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
-    const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
-    const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
-    type Call = unsafe extern "system" fn(*mut c_void) -> u32;
-    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
-    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
-    fn wide(p: &Path) -> Vec<u16> {
-        // Windows paths for the shell: no forward slashes from joined parts.
-        let slash = u16::from(b'/');
-        p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).chain([0]).collect()
-    }
-    /// The method at `index` in a COM object's vtable.
-    unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
-        let table = *(object as *const *const usize);
-        std::mem::transmute_copy(&*table.add(index))
-    }
-    fn check(hr: HRESULT, what: &str) -> Result<(), String> {
-        if hr < 0 {
-            return Err(format!("{what} failed (0x{:08X}).", hr as u32));
-        }
-        Ok(())
-    }
-    pub fn create(target: &Path, link: &Path) -> Result<(), String> {
-        unsafe {
-            let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            check(init, "Starting the Windows shell")?;
-            let result = (|| {
-                let mut shell: *mut c_void = ptr::null_mut();
-                check(
-                    CoCreateInstance(&CLSID_SHELL_LINK, ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_SHELL_LINK_W, &mut shell),
-                    "Opening the shortcut writer",
-                )?;
-                let release = |o: *mut c_void| {
-                    method::<Call>(o, 2)(o);
-                };
-                let folder = target.parent().unwrap_or(target);
-                let steps = (|| {
-                    // IShellLinkW: SetWorkingDirectory = 9, SetPath = 20.
-                    check(method::<SetText>(shell, 20)(shell, wide(target).as_ptr()), "Setting the shortcut target")?;
-                    check(method::<SetText>(shell, 9)(shell, wide(folder).as_ptr()), "Setting the shortcut folder")?;
-                    let mut file: *mut c_void = ptr::null_mut();
-                    check(method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file), "Preparing the shortcut file")?;
-                    // IPersistFile::Save = 6.
-                    let saved = check(method::<Save>(file, 6)(file, wide(link).as_ptr(), 1), "Saving the shortcut");
-                    release(file);
-                    saved
-                })();
-                release(shell);
-                steps
-            })();
-            CoUninitialize();
-            result
-        }
-    }
-}
+use crate::uninstall::shortcut;
 #[cfg(target_os = "linux")]
 fn register(dir: &Path) -> Result<()> {
     let folder = base("XDG_DATA_HOME")
@@ -447,6 +419,23 @@ mod tests {
         assert_eq!(current.exists(), cfg!(target_os = "macos"));
         recover(&current).unwrap();
         assert_eq!(version(&current).unwrap().to_string(), if cfg!(target_os = "macos") { VERSION } else { "0.1.0" });
+    }
+
+    #[test]
+    fn maintenance_update_keeps_extra_files_in_place() {
+        for folder in ["current", ".bareed-previous"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let next = tmp.path().join("next");
+            fixture(&current, VERSION);
+            fixture(&next, VERSION);
+            fixture(&tmp.path().join(".bareed-previous"), VERSION);
+            let personal = tmp.path().join(folder).join("mine.zip");
+            fs::write(&personal, b"mine").unwrap();
+            let err = switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap_err();
+            assert!(err.to_string().contains("mine.zip"));
+            assert_eq!(fs::read(&personal).unwrap(), b"mine");
+        }
     }
 
     #[test]
@@ -667,10 +656,10 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
     };
     let uninstaller = || fs::read(dir.join("BareedUninstall.exe")).unwrap();
     let next = tmp.path().join(".bareed-stage-xY7z42/app");
-    // The next setup sweeps the old stage and fails as well.
+    // The next setup preserves the old stage and fails as well.
     stop();
     let sweep = run_bounded(&dir, &[], &AtomicBool::new(false), false, None, |_, _| {});
-    assert!(sweep.is_err() && !tmp.path().join(".bareed-stage-aB3dE9").exists());
+    assert!(sweep.is_err() && tmp.path().join(".bareed-stage-aB3dE9").exists());
     payload(&next);
     assert!(switch(&dir, &next, || Err("shortcut failed".into()), &mut |_, _, _| false).is_err());
     assert_eq!(uninstaller(), b"uninstaller");
@@ -684,7 +673,7 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
     assert_eq!(uninstaller(), b"new uninstaller");
     assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
     // A switch stopped after the new copy was in leaves only a stale copy
-    // aside, which the next start deletes.
+    // aside, which the next start preserves under a separate name.
     fs::create_dir(tmp.path().join(".bareed-unfinished-uninstall")).unwrap();
     fs::write(tmp.path().join(".bareed-unfinished-uninstall/BareedUninstall.exe"), b"old").unwrap();
     recover(&dir).unwrap();
@@ -693,7 +682,7 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
 }
 
 #[test]
-fn stale_stages_removed_only_under_lock() {
+fn maintenance_stale_stages_are_never_recursively_removed() {
     let root = tempfile::tempdir().unwrap();
     let current = root.path().join("current");
     let stale = root.path().join(".bareed-stage-xQ8a42");
@@ -706,5 +695,5 @@ fn stale_stages_removed_only_under_lock() {
     assert!(run().is_err() && stale.exists());
     drop(lock);
     assert!(run().is_err());
-    assert!(!stale.exists() && unrelated.exists());
+    assert!(stale.exists() && unrelated.exists());
 }

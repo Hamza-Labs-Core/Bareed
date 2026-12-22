@@ -344,7 +344,7 @@ fn partial_file(cache: &Path) -> PathBuf {
     cache.join(format!("BareedSetup-partial{}", std::env::consts::EXE_SUFFIX))
 }
 /// Where 0.6.55 kept the download on Windows, before the name ended as a
-/// program's. Nothing uses it now; it goes when Bareed starts.
+/// program's. An unsigned file at that path must stay.
 #[cfg(windows)]
 fn old_partial_file(cache: &Path) -> PathBuf {
     cache.join("BareedSetup-partial")
@@ -429,7 +429,7 @@ fn forget_installed(cache: &Path, running: &str) -> bool {
     }
     #[cfg(windows)]
     if crate::security::plain(&old_partial_file(cache), false).unwrap_or(false) {
-        let _ = fs::remove_file(old_partial_file(cache));
+        let _ = crate::verified_file::remove_download(&old_partial_file(cache));
     }
     let Ok(record) = open_private_existing(&partial_record(cache)) else { return true };
     let kept = serde_json::from_reader::<_, Partial>(record.take(4096)).ok();
@@ -1301,22 +1301,12 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
 
 #[cfg(windows)]
 fn clean(cache: &std::path::Path) {
-    if !matches!(crate::security::plain(&cache, true), Ok(true))
-        || crate::security::directory(&cache).is_err()
-    {
-        return;
-    }
+    use crate::verified_file::{pin, remove_download};
+    let Ok(_guard) = pin(cache) else { return };
     if let Ok(files) = fs::read_dir(cache) {
         for file in files.flatten() {
-            let name = file.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("BareedSetup-")
-                && name.ends_with(".exe")
-                && file.path() != partial_file(cache)
-                && file.file_type().is_ok_and(|t| t.is_file())
-            {
-                // In-use Windows executables remain locked until setup exits.
-                let _ = fs::remove_file(file.path());
+            if file.path() != partial_file(cache) {
+                let _ = remove_download(&file.path());
             }
         }
     }
@@ -1876,7 +1866,7 @@ mod tests {
     /// 0.6.55 kept the download under a name without ".exe".
     #[cfg(windows)]
     #[test]
-    fn the_download_0_6_55_kept_goes_at_start_up() {
+    fn unsigned_legacy_downloads_stay_at_start_up() {
         let fetch = Fetch::new();
         let folder = fetch.folder();
         crate::security::directory(&folder).unwrap();
@@ -1884,13 +1874,13 @@ mod tests {
         fs::write(partial_file(&folder), b"newer setup").unwrap();
         Partial { version: "2.0.0".into(), sha256: String::new(), tag: None, used: 0 }.save(&folder).unwrap();
         assert!(forget_installed(&folder, "1.0.0"));
-        assert!(!old_partial_file(&folder).exists());
+        assert!(old_partial_file(&folder).exists());
         assert!(partial_file(&folder).is_file() && partial_record(&folder).is_file());
         // Also with no record of its own.
         fs::write(old_partial_file(&folder), b"old setup").unwrap();
         fs::remove_file(partial_record(&folder)).unwrap();
         assert!(forget_installed(&folder, "1.0.0"));
-        assert!(!old_partial_file(&folder).exists());
+        assert!(old_partial_file(&folder).exists());
     }
 
     #[cfg(windows)]
@@ -1902,7 +1892,7 @@ mod tests {
         fs::write(partial_file(&folder), b"kept").unwrap();
         fs::write(folder.join("BareedSetup-a1b2c3.exe"), b"old copy").unwrap();
         clean(&folder);
-        assert!(partial_file(&folder).is_file() && !folder.join("BareedSetup-a1b2c3.exe").exists());
+        assert!(partial_file(&folder).is_file() && folder.join("BareedSetup-a1b2c3.exe").exists());
     }
 
     #[test]

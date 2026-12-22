@@ -56,6 +56,9 @@ mod tray;
 #[cfg(unix)]
 mod unix;
 mod update;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod verified_file;
 mod vault;
 mod spool;
 mod viewer_pane;
