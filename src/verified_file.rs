@@ -174,6 +174,12 @@ fn signer(path: &Path, file: &File) -> Option<Vec<u8>> {
     }
 }
 
+pub fn same_publisher(path: &Path, file: &File) -> io::Result<bool> {
+    let me = std::env::current_exe()?;
+    Ok(signer(path, file)
+        .is_some_and(|cert| File::open(&me).ok().and_then(|f| signer(&me, &f)) == Some(cert)))
+}
+
 pub fn remove_download(path: &Path) -> io::Result<bool> {
     if !path
         .file_name()
@@ -182,9 +188,5 @@ pub fn remove_download(path: &Path) -> io::Result<bool> {
     {
         return Ok(false);
     }
-    verified(path, |file| {
-        let me = std::env::current_exe()?;
-        Ok(signer(path, file)
-            .is_some_and(|cert| File::open(&me).ok().and_then(|f| signer(&me, &f)) == Some(cert)))
-    })
+    verified(path, |file| same_publisher(path, file))
 }

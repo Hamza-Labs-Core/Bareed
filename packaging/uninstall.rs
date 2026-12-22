@@ -641,6 +641,18 @@ pub fn run(
     notify("Removing Bareed...", false);
     let failed = |path: &Path, e: io::Error| plan.unfinished(&[plan.item(path, &e)]);
     if base_guard.is_some() {
+        #[cfg(not(test))]
+        if let Some(app) = expected("Bareed.exe")? {
+            let path = base.join(format!(".bareed-files-{app}"));
+            if plain(&path, false) {
+                let files = option_env!("BAREED_FILES").unwrap_or("");
+                let image = expected(UNINSTALLER)?.unwrap_or_default();
+                let receipt = format!("{files}{UNINSTALLER}:{image};");
+                let receipt = format!("{:x}\n{receipt}", Sha256::digest(receipt.as_bytes()));
+                let hash = format!("{:x}", Sha256::digest(receipt.as_bytes()));
+                let _ = verified(&path, |file| Ok(digest(file)? == hash));
+            }
+        }
         let folders = program_files(base);
         for item in fs::read_dir(base)? {
             let item = item?;
@@ -687,7 +699,7 @@ pub fn run(
 
 // Windows rename normally replaces a destination. A file created while
 // rolling back an uninstall must never be overwritten.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();

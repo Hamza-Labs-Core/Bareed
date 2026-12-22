@@ -179,6 +179,14 @@ pub const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90)
     .saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
 
+/// A retained earlier tree can occupy the usual backup slot. A valid
+/// rollback in the second slot is then the most recent installation.
+pub fn recovery_source(dir: &Path) -> PathBuf {
+    let alternate = dir.with_file_name(".bareed-rollback");
+    if managed_version(&alternate).is_ok() { alternate }
+    else { dir.with_file_name(".bareed-previous") }
+}
+
 /// The returned shared lock must outlive validation and process creation.
 /// Never restore a backup while another installer owns the swap.
 #[allow(dead_code)]
@@ -205,7 +213,7 @@ pub fn launch_guard(dir: &Path, limit: std::time::Duration) -> crate::Result<fs:
         match guard.try_lock() {
             Ok(()) => {
                 if !dir.try_exists()? {
-                    let previous = dir.parent().unwrap().join(".bareed-previous");
+                    let previous = recovery_source(dir);
                     managed_version(&previous)?;
                     match fs::rename(previous, dir) {
                         Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => wait(),

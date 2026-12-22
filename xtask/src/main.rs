@@ -284,6 +284,28 @@ fn setup(target: &str, test: bool) -> Result {
         }
         authenticode(&uninstaller)?;
     }
+    // Setup records just the shipped files, never a scan of a writable installation.
+    let mut receipt = String::new();
+    if target == "windows-x64" {
+        for name in WINDOWS_FILES.iter().copied().chain(["BareedUninstall.exe"]) {
+            receipt.push_str(&format!("{}:{};", name, sha256(&folder.join(name))?));
+        }
+    } else {
+        let root = if target == "macos-arm64" { folder.join("Bareed.app") } else { folder.clone() };
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                if item.file_type()?.is_dir() {
+                    dirs.push(item.path());
+                } else if item.file_type()?.is_file() {
+                    let path = item.path();
+                    let name = path.strip_prefix(&root)?.to_str().ok_or("Invalid payload path")?;
+                    receipt.push_str(&format!("{}:{};", name, sha256(&path)?));
+                }
+            }
+        }
+    }
     let payload = dist.join(format!("{target}.tgz"));
     {
         let mut tar = tar::Builder::new(GzEncoder::new(fs::File::create(&payload)?, Compression::default()));
@@ -302,7 +324,7 @@ fn setup(target: &str, test: bool) -> Result {
     let payload = fs::canonicalize(&payload)?;
     let flags = ["--release", "--locked", "--features", "installer", "--bin", "bareed-setup"];
     let mut build = cmd(&cargo, &["build"]);
-    build.args(flags).env("BAREED_PAYLOAD", &payload);
+    build.args(flags).env("BAREED_PAYLOAD", &payload).env("BAREED_RECEIPT", receipt);
     status(build)?;
     let ext = exe(target);
     let out = dist.join(format!("BareedSetup-{version}-{target}{ext}"));
@@ -559,7 +581,8 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let payload = if mac { packaged.join("Bareed.app") } else { packaged };
     if fs::read_to_string(&marker)?.trim() != version
         || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
-        || sha256(&base.join(".bareed-previous").join(relative))? != original
+        || (original != sha256(&current.join(relative))?
+            && sha256(&current.join(relative).with_file_name("Bareed (kept by Bareed)"))? != original)
     {
         return Err("Legacy setup did not replace the installation".into());
     }

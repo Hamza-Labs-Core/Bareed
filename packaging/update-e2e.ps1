@@ -108,7 +108,7 @@ switch ($Case) {
     if ($modern -and !(Wait-Event -SourceIdentifier $eventId -Timeout 10)) {
       throw "relaunched desktop did not consume the failure reason"
     }
-    if ((Test-Path "$App\old-install") -ne $failure -or
+    if ([IO.File]::ReadAllText("$App\old-install") -ne "legacy" -or
         (Get-Content "$App\.bareed-version").Trim() -ne $wanted) {throw "wrong legacy installation after update"}
     Start-Sleep 3
     if (!(Get-Bareed | Where-Object ProcessId -eq $b.ProcessId)) { throw "relaunched client exited" }

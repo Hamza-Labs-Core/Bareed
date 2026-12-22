@@ -20,8 +20,8 @@ pub fn marker(dir: &Path) -> PathBuf {
 }
 pub fn recover(dir:&Path) -> Result<()> {
     restore_aside(dir)?;
-    let previous = dir.parent().unwrap().join(".bareed-previous");
     if !dir.try_exists()? {
+        let previous = recovery_source(dir);
         version(&previous)?;
         settle(&previous,false,&mut |_,_,_| false,|| fs::rename(&previous,dir))?;
     }
@@ -91,27 +91,8 @@ fn preserve(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-// Stop before the swap when the old tree contains extra entries. They must
-// not silently disappear into a rollback folder. Compare paths with the
-// unpacked payload, not a list supplied by the current installation.
-fn check_contents(current: &Path, next: &Path) -> Result<()> {
-    let mut pending = vec![(current.to_owned(), next.to_owned())];
-    while let Some((old, new)) = pending.pop() {
-        #[cfg(windows)]
-        let _guard = crate::uninstall::verified_file::pin(&old)?;
-        for item in fs::read_dir(&old)? {
-            let item = item?;
-            let path = item.path();
-            let counterpart = new.join(item.file_name());
-            if plain(&path, true) && plain(&counterpart, true) {
-                pending.push((path, counterpart));
-            } else if !plain(&path, false) || !plain(&counterpart, false) {
-                return Err(format!("Bareed kept {}. Move it outside the application folder before updating.", path.display()).into());
-            }
-        }
-    }
-    Ok(())
-}
+#[path = "carry.rs"]
+mod carry;
 
 fn switch(
     current: &Path,
@@ -121,10 +102,11 @@ fn switch(
 ) -> Result<()> {
     restore_aside(current)?;
     let previous = current.parent().unwrap().join(".bareed-previous");
-    if previous.try_exists()? || previous.is_symlink() {
-        version(&previous)?;
-        if !current.try_exists()? {
-            settle(&previous, false, hold, || fs::rename(&previous, current))?;
+    if !current.try_exists()? {
+        let source = recovery_source(current);
+        if source.try_exists()? || source.is_symlink() {
+            version(&source)?;
+            settle(&source, false, hold, || fs::rename(&source, current))?;
         }
     }
     let desired = version(next)?;
@@ -153,7 +135,37 @@ fn switch(
             return Err(e.into());
         }
     }
-    let result = replace(current, &next, &previous, &desired, register, hold);
+    let package = carry::Package::new(&next);
+    let old = package.previous(current);
+    let upgrade = current.try_exists()?;
+    let mut earlier = None;
+    let mut backup = previous.clone();
+    if upgrade && (previous.try_exists()? || previous.is_symlink()) {
+        if !plain(&previous, true) || fs::read_dir(&previous)?.next().is_none() {
+            return Err("Unexpected backup directory".into());
+        }
+        // A locked file may prevent even the parent from being renamed.
+        // Use a second recoverable slot. Only migrate a recognizable install.
+        if version(&previous).is_ok() {
+            earlier = Some(package.previous(&previous));
+        }
+        backup = current.with_file_name(".bareed-rollback");
+        if backup.try_exists()? || backup.is_symlink() {
+            return Err("Unexpected rollback directory".into());
+        }
+    }
+    let result = replace(current, &next, &backup, &desired, register, hold);
+    if result.is_ok() {
+        if upgrade {
+            package.transfer(&backup, current, old);
+        }
+        if let Some(receipt) = earlier {
+            package.transfer(&previous, current, receipt);
+        }
+        if let Err(e) = package.record(current) {
+            eprintln!("Unable to record Bareed package hashes: {e}");
+        }
+    }
     if unfinished {
         let rollback_err = if result.is_err() && next.exists() {
             settle(&next, true, hold, || fs::rename(&next, given)).err()
@@ -193,11 +205,6 @@ fn replace(
         if version(current)? > *desired {
             return Err("A newer version is already installed.".into());
         }
-        check_contents(current, next)?;
-        if previous.try_exists()? {
-            check_contents(previous, next)?;
-            settle(previous, false, hold, || preserve(previous))?;
-        }
         #[cfg(target_os = "macos")]
         {
             // Finder launches the bundle directly. Atomically exchange the two
@@ -223,7 +230,15 @@ fn replace(
         #[cfg(not(target_os = "macos"))]
         {
         // Only this step may stop: the rename either happened or it did not.
-        settle(current, true, hold, || fs::rename(current, &previous))?;
+        #[cfg(windows)]
+        match crate::uninstall::rename_new(current, previous) {
+            Err(e) if crate::closing::busy(&e) => {
+                return carry::in_place(current, next, previous, register, hold);
+            }
+            other => other?,
+        }
+        #[cfg(not(windows))]
+        settle(current, true, hold, || fs::rename(current, previous))?;
         hold(current, false, 0);
         }
     }
@@ -422,19 +437,118 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_update_keeps_extra_files_in_place() {
-        for folder in ["current", ".bareed-previous"] {
-            let tmp = tempfile::tempdir().unwrap();
-            let current = tmp.path().join("current");
-            let next = tmp.path().join("next");
-            fixture(&current, VERSION);
+    fn maintenance_two_updates_carry_personal_files_and_retire_owned_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        let previous = tmp.path().join(".bareed-previous");
+        fixture(&next, VERSION);
+        switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+        fs::create_dir_all(current.join("photos/nested")).unwrap();
+        for name in ["mine.zip", "photos/nested/mine.pdf", "README.md", "README (kept by Bareed).md"] {
+            fs::write(current.join(name), name).unwrap();
+        }
+        fixture(&previous, VERSION);
+        fs::write(previous.join("earlier.pdf"), b"personal").unwrap();
+        for build in ["second", "third"] {
             fixture(&next, VERSION);
-            fixture(&tmp.path().join(".bareed-previous"), VERSION);
-            let personal = tmp.path().join(folder).join("mine.zip");
-            fs::write(&personal, b"mine").unwrap();
-            let err = switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap_err();
-            assert!(err.to_string().contains("mine.zip"));
-            assert_eq!(fs::read(&personal).unwrap(), b"mine");
+            fs::write(executable(&next), build).unwrap();
+            fs::write(next.join("README.md"), build).unwrap();
+            switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+            assert_eq!(fs::read_to_string(executable(&current)).unwrap(), build);
+            assert_eq!(fs::read_to_string(current.join("README.md")).unwrap(), build);
+            assert_eq!(fs::read(current.join("earlier.pdf")).unwrap(), b"personal");
+            for name in ["mine.zip", "photos/nested/mine.pdf"] {
+                assert_eq!(fs::read_to_string(current.join(name)).unwrap(), name);
+            }
+            let mut copies = ["README (kept by Bareed).md", "README (kept by Bareed 2).md"]
+                .map(|name| fs::read_to_string(current.join(name)).unwrap());
+            copies.sort();
+            assert_eq!(copies, ["README (kept by Bareed).md", "README.md"]);
+            assert!(!previous.exists());
+            assert!(!tmp.path().join(".bareed-rollback").exists());
+            let app = executable(&current);
+            assert!(!fs::read_dir(app.parent().unwrap()).unwrap().flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("Bareed (kept by Bareed")));
+        }
+    }
+
+    #[test]
+    fn maintenance_rollback_restores_personal_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.pdf"), b"personal").unwrap();
+        fs::write(next.join("mine.pdf"), b"new").unwrap();
+        assert!(switch(&current, &next, || Err("failed".into()), &mut |_,_,_| false).is_err());
+        assert_eq!(fs::read(current.join("mine.pdf")).unwrap(), b"personal");
+        assert_eq!(fs::read(next.join("mine.pdf")).unwrap(), b"new");
+        assert_eq!(version(&current).unwrap().to_string(), "0.1.0");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_locked_personal_file_does_not_block_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.zip"), b"personal").unwrap();
+        let held = fs::File::options().read(true).share_mode(0).open(current.join("mine.zip")).unwrap();
+        switch(&current, &next, || Ok(()), &mut |_,_,tries| tries > 3).unwrap();
+        drop(held);
+        assert_eq!(version(&current).unwrap().to_string(), VERSION);
+        let file = [current, tmp.path().join(".bareed-previous")].map(|d| d.join("mine.zip"))
+            .into_iter().find(|p| p.exists()).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"personal");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_failed_move_keeps_backup_and_allows_next_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        let previous = tmp.path().join(".bareed-previous");
+        fixture(&current, VERSION);
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.pdf"), b"personal").unwrap();
+        let mut held = None;
+        switch(&current, &next, || {
+            held = Some(fs::File::options().read(true).share_mode(0).open(previous.join("mine.pdf"))?);
+            Ok(())
+        }, &mut |_,_,_| false).unwrap();
+        fixture(&next, VERSION);
+        fs::write(executable(&next), "new build").unwrap();
+        switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+        drop(held);
+        assert_eq!(fs::read(executable(&current)).unwrap(), b"new build");
+        assert_eq!(fs::read(previous.join("mine.pdf")).unwrap(), b"personal");
+        assert!(!executable(&previous).exists());
+        assert!(!tmp.path().join(".bareed-rollback").exists());
+    }
+
+    #[test]
+    fn maintenance_legacy_binary_survives_once_without_accumulating_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        for build in ["new", "newer", "newest"] {
+            fixture(&next, VERSION);
+            fs::write(executable(&next), build).unwrap();
+            switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+            let app = executable(&current);
+            let kept: Vec<_> = fs::read_dir(app.parent().unwrap()).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("Bareed (kept by Bareed"))
+                .collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(fs::read(kept[0].path()).unwrap(), b"0.1.0");
         }
     }
 
