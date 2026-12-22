@@ -9181,6 +9181,9 @@ impl Store {
     }
     /// True if the user has previously sent mail to `address` from `account`.
     pub fn is_correspondent(&self, account: &str, address: &str) -> Result<bool> {
+        if !crate::avatar::address_photo_eligible(address) {
+            return Ok(false);
+        }
         let addr = address.trim().to_lowercase();
         if addr.is_empty() {
             return Ok(false);
@@ -9212,6 +9215,9 @@ impl Store {
         Ok(false)
     }
     fn is_correspondent_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<bool> {
+        if !crate::avatar::address_photo_eligible(address) {
+            return Ok(false);
+        }
         let addr = address.trim().to_lowercase();
         if addr.is_empty() {
             return Ok(false);
@@ -9605,8 +9611,15 @@ impl Store {
         Ok(out)
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
+    /// Blocking still matches hidden/look-alike variants so attackers cannot evade a block (R2).
     pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
-        self.address_list_contains("pictures-blocked", account, sender)
+        if self.address_list_contains("pictures-blocked", account, sender)? {
+            return Ok(true);
+        }
+        if let Some(denial) = crate::junk::denial_normalize_address(sender) {
+            return self.address_list_contains("pictures-blocked", account, &denial);
+        }
+        Ok(false)
     }
     /// True if `sender` is on `account`'s unified `junk-senders` safe-senders list
     /// ("Never block sender" / safe senders).
@@ -9671,6 +9684,10 @@ impl Store {
         sender: &str,
         change: Option<bool>,
     ) -> Result<bool> {
+        // R2: trust checks / allow grants must NEVER match confusable or hidden-char addresses.
+        if change != Some(false) && !crate::avatar::address_photo_eligible(sender) {
+            return Ok(false);
+        }
         let sender = sender.trim().to_lowercase();
         if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
             return Ok(false);

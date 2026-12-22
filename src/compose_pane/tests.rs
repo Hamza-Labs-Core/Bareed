@@ -3669,3 +3669,325 @@ fn c1_confusable_zero_width_bidi_fullwidth_addresses_stay_invalid_across_chips_p
         pump_reader(&mut ws, &ui, &store);
     }
 }
+
+#[test]
+fn r1_removing_invalid_chip_keeps_valid_chip_and_separates_identity_classes() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let confusable = "a\u{200B}lice@example.com";
+    let mut init = sample_init("a1", "sample");
+    init.to = format!("alice@example.com, {confusable}, bob@example.com");
+    let id = open_draft(init, None);
+
+    // Both valid alice@example.com AND invalid a\u{200B}lice@example.com plus bob@example.com must coexist!
+    let chips = ui.get_compose_to_chips();
+    assert_eq!(chips.row_count(), 3, "valid and invalid look-alike chips must not collide");
+
+    // Removing the INVALID chip must remove ONLY the invalid chip, keeping valid alice@example.com and bob@example.com!
+    handle_remove_recipient(id, 0, confusable);
+    let after = ui.get_compose_to_chips();
+    let remaining: Vec<(String, bool)> = (0..after.row_count())
+        .map(|i| {
+            let c = after.row_data(i).unwrap();
+            (c.address.to_string(), c.invalid)
+        })
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![
+            ("alice@example.com".to_owned(), false),
+            ("bob@example.com".to_owned(), false),
+        ],
+        "removing invalid chip a\\u{{200B}}lice@example.com must NOT remove valid alice@example.com"
+    );
+
+    // Conversely, adding the invalid chip back and removing the VALID chip must keep the invalid chip intact!
+    with_session(id, |s| {
+        s.apply_recipient_input(0, &format!("{confusable};"));
+    });
+    refresh_session(id);
+    assert_eq!(ui.get_compose_to_chips().row_count(), 3);
+    handle_remove_recipient(id, 0, "alice@example.com");
+    let after_valid_rm = ui.get_compose_to_chips();
+    let remaining2: Vec<(String, bool)> = (0..after_valid_rm.row_count())
+        .map(|i| {
+            let c = after_valid_rm.row_data(i).unwrap();
+            (c.address.to_string(), c.invalid)
+        })
+        .collect();
+    assert_eq!(
+        remaining2,
+        vec![
+            ("bob@example.com".to_owned(), false),
+            (confusable.to_owned(), true),
+        ],
+        "removing valid alice@example.com must NOT remove invalid a\\u{{200B}}lice@example.com"
+    );
+
+    // Same check on ComposeRecipientState::remove_recipient directly (used by legacy modal / shared helper).
+    let mut rstate = crate::compose_recipients::ComposeRecipientState::default();
+    let combined = format!("alice@example.com, {confusable}, bob@example.com");
+    let next = rstate.remove_recipient(0, &combined, confusable);
+    assert!(
+        next.contains("alice@example.com") && next.contains("bob@example.com") && !next.contains(confusable),
+        "ComposeRecipientState::remove_recipient must keep valid alice@example.com when removing invalid chip, got: {next}"
+    );
+}
+
+#[test]
+fn r3_drafts_between_2mib_and_4mib_remain_editable_and_sendable() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let acct = ws.current().id.clone();
+
+    // A 2.5 MiB legacy plain-text draft saved by the previous release (within 4 MiB limit).
+    let big_body = "A".repeat(2_600_000);
+    let stored = store
+        .store_item(
+            &acct,
+            "drafts",
+            json!({
+                "to": "bob@example.test",
+                "subject": "Large 2.5 MiB draft",
+                "body": big_body,
+            }),
+            false,
+        )
+        .unwrap();
+    let stored_id = crate::store::val(&stored, "/id");
+
+    // 1. Reader Query::EditDraft must load the full 2.5 MiB draft.
+    let mut pic_job = None;
+    let data = crate::reader::read(
+        &store,
+        crate::reader::Query::EditDraft {
+            account: acct.clone(),
+            id: stored_id.clone(),
+        },
+        1,
+        &mut pic_job,
+        || false,
+    )
+    .expect("2.5 MiB draft must load via EditDraft");
+    let record = match data {
+        crate::reader::Data::EditDraft(v) => v,
+        _ => panic!("expected EditDraft"),
+    };
+    assert_eq!(record["body"].as_str().unwrap().len(), 2_600_000);
+
+    // 2. Opening in Workspace Edit must succeed without losing or truncating a single byte!
+    ws.refresh(&ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let folders = ui.get_folders();
+    let draft_idx = (0..folders.row_count())
+        .find(|&i| folders.row_data(i).unwrap().name.as_str() == "Drafts")
+        .unwrap();
+    ws.pick_folder(draft_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let rows = ui.get_rows();
+    let row_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().title.as_str().contains("Large 2.5 MiB draft"))
+        .unwrap();
+    ws.pick(row_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+
+    ws.command("Edit", &ui)
+        .expect("Edit on a 2.5 MiB draft must succeed");
+    pump_reader(&mut ws, &ui, &store);
+
+    let sid = SESSIONS
+        .with(|s| {
+            s.borrow()
+                .iter()
+                .find(|d| d.draft_id.as_deref() == Some(stored_id.as_str()))
+                .map(|d| d.id)
+        })
+        .expect("2.5 MiB draft must open in compose pane");
+
+    // 3. Edit the draft, save through the real trigger_save + jobs::execute + on_job_done path,
+    //    reopen via EditDraft, and send through handle_action("send") + jobs::execute!
+    with_session(sid, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.try_insert_text(" TAIL").expect("appending to 2.5 MiB draft must succeed");
+        s.mark_dirty();
+    });
+    trigger_save(sid, false);
+    let (_, _, save_req, _, _) = jobs.borrow_mut().remove(0);
+    let saved = crate::jobs::execute(&store, &acct, save_req)
+        .expect("saving edited 2.5 MiB draft must succeed");
+    assert!(saved["error"].is_null(), "save error: {saved}");
+    on_job_done(sid, "draft", false, Ok(saved));
+
+    let data2 = crate::reader::read(
+        &store,
+        crate::reader::Query::EditDraft {
+            account: acct.clone(),
+            id: stored_id.clone(),
+        },
+        2,
+        &mut pic_job,
+        || false,
+    )
+    .expect("re-saved 2.5 MiB richDoc draft must reopen cleanly via EditDraft");
+    let rec2 = match data2 {
+        crate::reader::Data::EditDraft(v) => v,
+        _ => panic!("expected EditDraft"),
+    };
+    let reopened_doc = crate::rich_editor::RichDocument::try_open_from_draft(
+        rec2["editorText"].as_str().unwrap_or(""),
+        &rec2,
+    )
+    .expect("re-saved 2.5 MiB richDoc must open in RichDocument");
+    assert_eq!(reopened_doc.to_plain_text().len(), 2_600_005);
+    assert!(reopened_doc.to_plain_text().ends_with(" TAIL"));
+
+    handle_action(sid, "send", "");
+    let (_, _, send_req, _, _) = jobs.borrow_mut().remove(0);
+    let sent = crate::jobs::execute(&store, &acct, send_req)
+        .expect("sending edited 2.5 MiB draft must succeed");
+    assert!(sent["error"].is_null(), "send error: {sent}");
+    on_job_done(sid, "send", false, Ok(sent));
+}
+
+#[test]
+fn r5_removing_account_b_removes_it_from_surviving_session_a_from_choices() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let mut init_a = sample_init("acct-a", "sample");
+    init_a.account_label = "a@example.test".into();
+    init_a.accounts = vec![
+        ComposeAccountChoice {
+            id: "acct-a".into(),
+            email: "a@example.test".into(),
+            label: "a@example.test".into(),
+            provider: "sample".into(),
+            signature: crate::signature::Signature::default(),
+        },
+        ComposeAccountChoice {
+            id: "acct-b".into(),
+            email: "b@example.test".into(),
+            label: "b@example.test".into(),
+            provider: "sample".into(),
+            signature: crate::signature::Signature::default(),
+        },
+    ];
+    init_a.can_switch_account = true;
+    let id_a = open_draft(init_a, None);
+
+    // Before removing B, session A sees [A, B] in From.
+    assert_eq!(ui.get_compose_account_choices().row_count(), 2);
+    assert!(ui.get_compose_view().can_switch_account);
+
+    // Remove account B while session A stays open on A.
+    assert!(begin_account_removal("acct-b"));
+    finish_account_removal("acct-b", true);
+
+    // Session A must survive on account A, with B completely gone from its From list!
+    assert_eq!(open_draft_count(), 1, "session on A must survive removal of B");
+    let (acct, ids, can_switch) = with_session(id_a, |s| {
+        (
+            s.account.clone(),
+            s.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            s.can_switch_account,
+        )
+    })
+    .unwrap();
+    assert_eq!(acct, "acct-a", "surviving session must remain on account A");
+    assert_eq!(
+        ids,
+        vec!["acct-a".to_owned()],
+        "removed account B must be stripped from surviving session A's accounts"
+    );
+    assert!(!can_switch, "with only account A left, can_switch_account must be false");
+
+    // UI account dropdown on A must also be refreshed without B.
+    let ui_accts: Vec<String> = (0..ui.get_compose_account_choices().row_count())
+        .map(|i| ui.get_compose_account_choices().row_data(i).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ui_accts,
+        vec!["a@example.test".to_owned()],
+        "UI compose_account_choices must drop removed account B"
+    );
+    assert!(!ui.get_compose_view().can_switch_account);
+
+    // Attempting to switch From to index 1 (formerly B) must fail and keep session on A.
+    let switched = with_session(id_a, |s| s.switch_account(1)).unwrap();
+    assert!(!switched, "switching From to removed account B must be refused");
+    assert_eq!(with_session(id_a, |s| s.account.clone()).unwrap(), "acct-a");
+}
+
+#[test]
+fn r7_pasting_tab_terminated_address_stays_invalid_while_newline_list_splits() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    // 1. Pasting "alice@example.com\t;" MUST NOT silently trim '\t'; it must stay invalid and block Send!
+    let id = open_draft(sample_init("a1", "sample"), None);
+    with_session(id, |s| {
+        s.apply_recipient_input(0, "alice@example.com\t;");
+    });
+    refresh_session(id);
+    let chips = ui.get_compose_to_chips();
+    assert_eq!(chips.row_count(), 1, "tab-suffixed token must appear as a chip");
+    let chip = chips.row_data(0).unwrap();
+    assert!(
+        chip.invalid,
+        "alice@example.com\\t; must stay an INVALID chip instead of trimming the tab"
+    );
+    assert!(
+        chip.address.as_str().contains('\t'),
+        "invalid chip must preserve the tab character verbatim, got {:?}",
+        chip.address.as_str()
+    );
+    // Sending must be blocked!
+    handle_action(id, "send", "");
+    assert!(
+        jobs.borrow().is_empty(),
+        "draft with tab-suffixed invalid chip must block Send"
+    );
+    close_all();
+
+    // 2. Pasting a newline-separated list of valid addresses must still split cleanly into valid chips!
+    let id2 = open_draft(sample_init("a1", "sample"), None);
+    with_session(id2, |s| {
+        s.apply_recipient_input(0, "alice@example.com\nbob@example.com\r\ncarol@example.com\n");
+    });
+    refresh_session(id2);
+    let chips2 = ui.get_compose_to_chips();
+    let got: Vec<(String, bool)> = (0..chips2.row_count())
+        .map(|i| {
+            let c = chips2.row_data(i).unwrap();
+            (c.address.to_string(), c.invalid)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("alice@example.com".to_owned(), false),
+            ("bob@example.com".to_owned(), false),
+            ("carol@example.com".to_owned(), false),
+        ],
+        "pasting a newline-separated list must split into valid chips"
+    );
+    // And mime::recipients directly must reject trailing tab too.
+    assert!(
+        crate::provider::mime::recipients("alice@example.com\t").is_err(),
+        "mime::recipients must reject trailing tab"
+    );
+}

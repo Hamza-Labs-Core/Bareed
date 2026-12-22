@@ -77,11 +77,15 @@ fn valid_domain(domain: &str) -> bool {
 }
 /// Validates and normalizes one email address across every path: trims,
 /// strips surrounding angle brackets/quotes and `mailto:`, rejects empty
-/// labels, leading/trailing dots, multiple `@`, whitespace or control chars,
-/// and lowercases the address.
+/// labels, leading/trailing dots, multiple `@`, whitespace, control chars,
+/// and hidden/bidi/look-alike confusable characters (R2), and lowercases the address.
 pub fn normalize_address(raw: &str) -> Option<String> {
     let e = clean_raw(raw);
-    if e.is_empty() || e.len() > 320 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if e.is_empty()
+        || e.len() > 320
+        || e.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || crate::avatar::is_confusable_email_char(c))
+    {
         return None;
     }
     let (local, domain) = e.split_once('@')?;
@@ -100,11 +104,32 @@ pub fn normalize_address(raw: &str) -> Option<String> {
     }
     Some(format!("{}@{domain}", local.to_lowercase()))
 }
+/// Normalizes an address for DENIAL/BLOCK matching only (never for granting trust):
+/// strips hidden format/bidi/control characters and folds full-width ASCII and
+/// compatibility ASCII lookalikes so attackers cannot evade blocked senders or
+/// blocked domains by inserting hidden or look-alike characters (R2).
+pub(crate) fn denial_normalize_address(raw: &str) -> Option<String> {
+    let cleaned: String = clean_raw(raw)
+        .chars()
+        .filter(|&c| !crate::avatar::is_email_format_char(c) && !c.is_control())
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{212A}' => 'k',
+            '\u{017F}' => 's',
+            other => other,
+        })
+        .collect();
+    normalize_address(&cleaned)
+}
 /// One list entry as Bareed keeps it (`user@example.com` or `@example.com`),
 /// or None for text that is neither a valid address nor a valid domain.
 fn entry(raw: &str) -> Option<String> {
     let e = clean_raw(raw);
-    if e.is_empty() || e.len() > 320 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if e.is_empty()
+        || e.len() > 320
+        || e.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || crate::avatar::is_confusable_email_char(c))
+    {
         return None;
     }
     if let Some(rest) = e.strip_prefix('@') {
@@ -156,19 +181,32 @@ impl Senders {
     /// Some(true) for a blocked sender, Some(false) for a safe one: an exact
     /// address entry decides first, then the domain entries; at each level
     /// safe beats blocked.
+    ///
+    /// Security direction (R2): addresses containing hidden, bidi, control, or
+    /// look-alike characters NEVER match `safe` (exact or domain), while still
+    /// matching `blocked` (exact or domain) via `denial_normalize_address`.
     fn verdict(&self, address: &str) -> Option<bool> {
-        let a = normalize_address(address)?;
-        if self.safe.iter().any(|e| e == &a) {
-            return Some(false);
+        if let Some(a) = normalize_address(address) {
+            if self.safe.iter().any(|e| e == &a) {
+                return Some(false);
+            }
+            if self.blocked.iter().any(|e| e == &a) {
+                return Some(true);
+            }
+            let domain = |list: &[String]| list.iter().any(|e| e.starts_with('@') && covers(e, &a));
+            if domain(&self.safe) {
+                return Some(false);
+            }
+            return domain(&self.blocked).then_some(true);
         }
-        if self.blocked.iter().any(|e| e == &a) {
+        let d = denial_normalize_address(address)?;
+        if self.blocked.iter().any(|e| e == &d) {
             return Some(true);
         }
-        let domain = |list: &[String]| list.iter().any(|e| e.starts_with('@') && covers(e, &a));
-        if domain(&self.safe) {
-            return Some(false);
-        }
-        domain(&self.blocked).then_some(true)
+        self.blocked
+            .iter()
+            .any(|e| e.starts_with('@') && covers(e, &d))
+            .then_some(true)
     }
     pub fn is_safe(&self, address: &str) -> bool {
         self.verdict(address) == Some(false)
@@ -182,7 +220,7 @@ impl Senders {
         if !self.is_blocked(address) {
             return None;
         }
-        let a = normalize_address(address)?;
+        let a = normalize_address(address).or_else(|| denial_normalize_address(address))?;
         if self.blocked.iter().any(|e| e == &a) {
             return None;
         }
@@ -775,5 +813,88 @@ mod tests {
         let saved = small.into_senders();
         assert_eq!(saved.safe, ["overlap@x.test"]);
         assert_eq!(saved.blocked, ["stay@x.test"]);
+    }
+
+    #[test]
+    fn r2_confusable_addresses_never_match_safe_but_still_match_blocked() {
+        let senders = Senders {
+            blocked: vec!["bad@evil.test".into(), "@blocked.test".into()],
+            safe: vec!["alice@safe.test".into(), "kate@safe.test".into(), "@safe.test".into()],
+        };
+
+        // Trust (safe senders / safe domains): MUST NEVER match addresses with hidden or look-alike chars!
+        for confusable_safe in [
+            "a\u{200B}lice@safe.test",
+            "alice@sa\u{200B}fe.test",
+            "\u{202E}alice@safe.test",
+            "\u{212A}ate@safe.test",
+            "\u{FF41}lice@safe.test",
+            "bob@safe.test\u{200B}",
+            "a\u{00AD}lice@safe.test",
+        ] {
+            assert!(
+                !senders.is_safe(confusable_safe),
+                "safe list must NOT match confusable address {confusable_safe:?}"
+            );
+        }
+
+        // Block (blocked senders / blocked domains): MUST STILL match so attackers cannot evade blocks!
+        for confusable_blocked in [
+            "b\u{200B}ad@evil.test",
+            "bad@ev\u{200B}il.test",
+            "\u{202E}bad@evil.test",
+            "b\u{00AD}ad@evil.test",
+            "\u{FF42}ad@evil.test",
+            "anyone@blo\u{200B}cked.test",
+            "a\u{200B}nyone@blocked.test",
+            "anyone@sub.blo\u{200B}cked.test",
+        ] {
+            assert!(
+                senders.is_blocked(confusable_blocked),
+                "block list MUST STILL match confusable address {confusable_blocked:?}"
+            );
+        }
+        assert_eq!(
+            senders.blocking_domain("anyone@blo\u{200B}cked.test"),
+            Some("@blocked.test"),
+            "blocking_domain must report matching domain even with hidden chars"
+        );
+
+        // Even when an exact clean address is safe under a blocked domain, a confusable
+        // look-alike of that address must NOT inherit safe status and MUST stay blocked!
+        let mixed = Senders {
+            blocked: vec!["@evil.test".into()],
+            safe: vec!["friend@evil.test".into()],
+        };
+        assert!(mixed.is_safe("friend@evil.test"));
+        assert!(!mixed.is_safe("f\u{200B}riend@evil.test"));
+        assert!(mixed.is_blocked("f\u{200B}riend@evil.test"));
+
+        // Store load-pictures allowances (trust) vs picture blocks (denial):
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.seed().unwrap();
+        let acct = store.accounts().unwrap()[0].id.clone();
+        store.pictures_allowed(&acct, "kate@safe.test", true).unwrap();
+        store.note_correspondents(&acct, &["kate@safe.test".into()]).unwrap();
+        store.picture_permission(&acct, "bad@evil.test", Some(false)).unwrap();
+
+        assert!(store.pictures_allowed(&acct, "kate@safe.test", false).unwrap());
+        assert!(
+            !store.pictures_allowed(&acct, "\u{212A}ate@safe.test", false).unwrap(),
+            "Kelvin look-alike must NOT match load-pictures allowance"
+        );
+        assert!(
+            !store.pictures_allowed(&acct, "k\u{200B}ate@safe.test", false).unwrap(),
+            "ZWSP look-alike must NOT match load-pictures allowance"
+        );
+        assert!(
+            !store.is_correspondent(&acct, "\u{212A}ate@safe.test").unwrap(),
+            "Kelvin look-alike must NOT match correspondent trust"
+        );
+        assert!(
+            store.is_picture_blocked(&acct, "b\u{200B}ad@evil.test").unwrap(),
+            "ZWSP look-alike must STILL match picture block list"
+        );
     }
 }

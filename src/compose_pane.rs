@@ -22,8 +22,9 @@ use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
     combine_committed_and_input, is_valid_recipient_entry, parse_recipient_entries,
-    split_committed_and_input, split_display_and_email, trailing_autocomplete_query,
-    ComposePrefilledInit, ComposeRecipientState, RecipientPolicyEnv,
+    recipient_identity, split_committed_and_input, split_display_and_email,
+    trailing_autocomplete_query, ComposePrefilledInit, ComposeRecipientState, RecipientIdentity,
+    RecipientPolicyEnv,
 };
 use crate::rich_editor::clipboard::ClipboardPayload;
 use crate::rich_editor::layout::{BlockMisspelling, DecorKind, EditorLayout, SpellHitRect};
@@ -625,18 +626,15 @@ impl DraftSession {
         }
         let commit_prefilled = |raw: &str| -> (Vec<String>, String) {
             let mut committed = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: std::collections::HashSet<RecipientIdentity> =
+                std::collections::HashSet::new();
             for seg in crate::provider::mime::split_mailbox_segments(raw) {
-                let trimmed = seg.trim();
+                let trimmed = crate::provider::mime::trim_mailbox_edge(&seg);
                 if trimmed.is_empty() {
                     continue;
                 }
-                let key = if is_valid_recipient_entry(trimmed) {
-                    avatar::normalize_email(&split_display_and_email(trimmed).1)
-                } else {
-                    trimmed.to_lowercase()
-                };
-                if !key.is_empty() && seen.insert(key) {
+                let key = recipient_identity(trimmed);
+                if seen.insert(key) {
                     committed.push(trimmed.to_owned());
                 }
             }
@@ -1009,33 +1007,25 @@ impl DraftSession {
     }
 
     /// Commits any recipient text sitting in `recipient_inputs[fi]` into `committed_recipients[fi]`,
-    /// keeping invalid entries as visible invalid chips rather than dropping them.
+    /// keeping invalid entries as visible invalid chips rather than dropping them (R1 & R7).
     pub fn commit_recipient_input(&mut self, fi: usize) -> bool {
         if fi >= 3 {
             return false;
         }
-        let raw = self.recipient_inputs[fi].trim().to_owned();
+        let raw = crate::provider::mime::trim_mailbox_edge(&self.recipient_inputs[fi]).to_owned();
         if raw.is_empty() {
             return false;
         }
         let mut added = false;
         for seg in crate::provider::mime::split_mailbox_segments(&raw) {
-            let trimmed = seg.trim();
+            let trimmed = crate::provider::mime::trim_mailbox_edge(&seg);
             if trimmed.is_empty() {
                 continue;
             }
-            let key = if is_valid_recipient_entry(trimmed) {
-                avatar::normalize_email(&split_display_and_email(trimmed).1)
-            } else {
-                trimmed.to_ascii_lowercase()
-            };
-            let dup = self.committed_recipients[fi].iter().any(|e| {
-                if is_valid_recipient_entry(e) {
-                    avatar::normalize_email(&split_display_and_email(e).1) == key
-                } else {
-                    e.trim().eq_ignore_ascii_case(&key)
-                }
-            });
+            let key = recipient_identity(trimmed);
+            let dup = self.committed_recipients[fi]
+                .iter()
+                .any(|e| recipient_identity(e) == key);
             if !dup {
                 self.committed_recipients[fi].push(trimmed.to_owned());
                 added = true;
@@ -1053,9 +1043,10 @@ impl DraftSession {
         added || !raw.is_empty()
     }
 
-    /// Applies an edit to recipient input `fi`, committing any unquoted `,`/`;`-delimited
+    /// Applies an edit to recipient input `fi`, committing any unquoted `,`/`;`/newline-delimited
     /// segments using the real RFC-5322 mailbox splitter (preserving quoted commas like
-    /// `"Doe, Jane" <jane@x>` AND keeping unrecognized tokens like `bob` as visible invalid chips).
+    /// `"Doe, Jane" <jane@x>`, preserving prohibited chars like `\t` before validation (R7),
+    /// and keeping valid/invalid identity classes strictly separate (R1)).
     pub fn apply_recipient_input(&mut self, fi: usize, value: &str) -> Option<(String, String)> {
         if fi >= 3 {
             return None;
@@ -1064,27 +1055,19 @@ impl DraftSession {
         if segs.len() > 1 {
             if let Some((tail, head)) = segs.split_last() {
                 for seg in head {
-                    let trimmed = seg.trim();
+                    let trimmed = crate::provider::mime::trim_mailbox_edge(seg);
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let key = if is_valid_recipient_entry(trimmed) {
-                        avatar::normalize_email(&split_display_and_email(trimmed).1)
-                    } else {
-                        trimmed.to_ascii_lowercase()
-                    };
-                    let dup = self.committed_recipients[fi].iter().any(|e| {
-                        if is_valid_recipient_entry(e) {
-                            avatar::normalize_email(&split_display_and_email(e).1) == key
-                        } else {
-                            e.trim().eq_ignore_ascii_case(&key)
-                        }
-                    });
+                    let key = recipient_identity(trimmed);
+                    let dup = self.committed_recipients[fi]
+                        .iter()
+                        .any(|e| recipient_identity(e) == key);
                     if !dup {
                         self.committed_recipients[fi].push(trimmed.to_owned());
                     }
                 }
-                self.recipient_inputs[fi] = tail.trim_start().to_owned();
+                self.recipient_inputs[fi] = tail.trim_start_matches([' ', '\r', '\n']).to_owned();
             }
         } else {
             self.recipient_inputs[fi] = value.to_owned();
@@ -1107,7 +1090,8 @@ impl DraftSession {
     }
 
     /// Switches the `From` account on a new unsaved non-reply draft, locked during
-    /// any active save/send (N2) or account removal (Q1), and invalidating both layout
+    /// any active save/send (N2) or account removal (Q1), validating signature size
+    /// through the unified projected-size gate (R6), and invalidating both layout
     /// and accessibility caches when swapping signature (N16 & Q7).
     pub fn switch_account(&mut self, idx: usize) -> bool {
         if !self.can_switch_account
@@ -1124,6 +1108,18 @@ impl DraftSession {
             return false;
         }
         let untouched_body = self.doc.to_plain_text() == self.initial_body;
+        let next_body = if untouched_body {
+            let candidate = signature::place(signature::Compose::New, "", &next.signature);
+            let norm = candidate.replace("\r\n", "\n").replace('\r', "\n");
+            let blocks = norm.split('\n').count();
+            if let Err(msg) = RichDocument::check_projected_size(blocks, norm.len()) {
+                self.status = msg.to_owned();
+                return false;
+            }
+            Some(candidate)
+        } else {
+            None
+        };
         self.account = next.id;
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
@@ -1132,8 +1128,7 @@ impl DraftSession {
         self.pending_ac_gen = None;
         self.chips_rev = self.chips_rev.wrapping_add(1);
         self.static_models_rev = self.static_models_rev.wrapping_add(1);
-        if untouched_body {
-            let next_body = signature::place(signature::Compose::New, "", &next.signature);
+        if let Some(next_body) = next_body {
             let default_rtl = self.doc.default_rtl;
             let plain_mode = self.doc.plain_text_mode;
             self.doc = RichDocument::from_plain_text(&next_body);
@@ -1988,8 +1983,9 @@ pub fn close_all() {
     }
 }
 
-/// Closes any open drafts belonging to a removed account and drops any cached
-/// rich clipboard entry originating from that account (N5).
+/// Closes any open drafts belonging to a removed account, drops any cached
+/// rich clipboard entry originating from that account (N5), and removes the
+/// deleted account from every surviving session's `From` picker (R5).
 pub fn close_account(account: &str) {
     RICH_CLIPBOARD.with(|c| {
         let drop_it = c.borrow().as_ref().is_some_and(|e| e.account == account);
@@ -2006,6 +2002,25 @@ pub fn close_account(account: &str) {
     });
     for id in ids {
         remove_session(id);
+    }
+    let surviving: Vec<u64> = SESSIONS.with(|s| {
+        let mut list = s.borrow_mut();
+        let mut touched = Vec::new();
+        for d in list.iter_mut() {
+            let before = d.accounts.len();
+            d.accounts.retain(|a| a.id != account);
+            if d.accounts.len() != before {
+                if d.accounts.len() <= 1 {
+                    d.can_switch_account = false;
+                }
+                d.static_models_rev = d.static_models_rev.wrapping_add(1);
+                touched.push(d.id);
+            }
+        }
+        touched
+    });
+    for id in surviving {
+        refresh_session(id);
     }
 }
 
@@ -3148,17 +3163,11 @@ fn handle_remove_recipient(id: u64, field_idx: usize, address: &str) {
         if s.is_frozen() || field_idx >= 3 {
             return false;
         }
-        let target_norm = avatar::normalize_email(address);
-        let target_trimmed = address.trim();
+        // R1: match valid chips by normalized address and invalid chips verbatim as two
+        // strictly separate identity classes so removing an invalid chip never drops a valid one.
+        let target_id = recipient_identity(address);
         let before_len = s.committed_recipients[field_idx].len();
-        s.committed_recipients[field_idx].retain(|entry| {
-            if is_valid_recipient_entry(entry) {
-                let (_, addr) = split_display_and_email(entry);
-                avatar::normalize_email(&addr) != target_norm
-            } else {
-                !entry.trim().eq_ignore_ascii_case(target_trimmed)
-            }
-        });
+        s.committed_recipients[field_idx].retain(|entry| recipient_identity(entry) != target_id);
         if s.committed_recipients[field_idx].len() == before_len {
             let combined = s.combined_recipient(field_idx);
             let next = s.recipients.remove_recipient(field_idx, &combined, address);
@@ -4291,16 +4300,19 @@ fn finish_picture_insert_decoded(
                             raw_bytes: Some(raw),
                             preview: decoded,
                         };
-                        s.bytes += size;
-                        s.picture_sizes.insert(fid.clone(), (w, h));
-                        s.vault_seq += 1;
-                        s.picture_vault
-                            .insert(fid.clone(), (s.vault_seq, entry.clone()));
-                        s.files.push(entry);
-                        s.files_rev = s.files_rev.wrapping_add(1);
-                        s.doc.insert_picture(&fid, &alt, Some(w), Some(h));
-                        s.prune_picture_vault();
-                        s.mark_dirty();
+                        if let Err(msg) = s.doc.try_insert_picture(&fid, &alt, Some(w), Some(h)) {
+                            s.status = msg.to_owned();
+                        } else {
+                            s.bytes += size;
+                            s.picture_sizes.insert(fid.clone(), (w, h));
+                            s.vault_seq += 1;
+                            s.picture_vault
+                                .insert(fid.clone(), (s.vault_seq, entry.clone()));
+                            s.files.push(entry);
+                            s.files_rev = s.files_rev.wrapping_add(1);
+                            s.prune_picture_vault();
+                            s.mark_dirty();
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -4632,7 +4644,7 @@ fn build_chips_and_ac(
     let mut bcc_chips = Vec::new();
     for (fi, list) in s.committed_recipients.iter().enumerate() {
         for entry in list {
-            let trimmed = entry.trim();
+            let trimmed = crate::provider::mime::trim_mailbox_edge(entry);
             if trimmed.is_empty() {
                 continue;
             }

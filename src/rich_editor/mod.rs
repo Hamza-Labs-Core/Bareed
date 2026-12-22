@@ -33,8 +33,10 @@ pub const MAX_INDENT: u8 = 6;
 const MAX_UNDO: usize = 200;
 /// Maximum number of blocks permitted in one document.
 pub const MAX_BLOCKS: usize = 10_000;
-/// Maximum total UTF-8 bytes permitted in one document.
-pub const MAX_DOC_BYTES: usize = 2 << 20;
+/// Maximum total UTF-8 bytes permitted in one document (4 MiB, matching released draft limit, R3).
+pub const MAX_DOC_BYTES: usize = 4 << 20;
+/// Maximum serialized outgoing HTML bytes permitted for a 4 MiB rich document (R3).
+pub const MAX_HTML_BYTES: usize = 8 << 20;
 /// Object Replacement Character used to anchor an inline picture inside a block's text.
 pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
@@ -550,6 +552,19 @@ struct ImeState {
     cursor_range: Option<(usize, usize)>,
 }
 
+/// Snapshot of post-selection-delete document geometry used by the unified
+/// projected-size gate before mutating `RichDocument` (R4 & R6).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PostDeleteGeometry {
+    pub blocks_after_del: usize,
+    pub bytes_after_del: usize,
+    pub start_kind: BlockKind,
+    pub caret_is_hr: bool,
+    pub before_len: usize,
+    pub after_len: usize,
+    pub next_after_del_is_hr_or_end: bool,
+}
+
 /// Full rich-text document with selection, undo/redo, IME composition, and formatting APIs.
 #[derive(Clone, Debug)]
 pub struct RichDocument {
@@ -630,8 +645,59 @@ impl RichDocument {
         Some((ime.anchor.block, start..end, ime.cursor_range))
     }
 
+    /// Exact document byte count: sum of all block UTF-8 text lengths plus one
+    /// `\n` separator byte between adjacent blocks (R3/R4/R6).
+    pub fn blocks_total_bytes(blocks: &[Block]) -> usize {
+        let text_bytes: usize = blocks.iter().map(|b| b.text.len()).sum();
+        text_bytes.saturating_add(blocks.len().saturating_sub(1))
+    }
+
+    fn arc_blocks_total_bytes(blocks: &[Arc<Block>]) -> usize {
+        let text_bytes: usize = blocks.iter().map(|b| b.text.len()).sum();
+        text_bytes.saturating_add(blocks.len().saturating_sub(1))
+    }
+
+    /// Single unified projected-size gate enforced before every edit that can grow
+    /// the document (typing, Enter, divider, paste, picture, link, list/block ops,
+    /// drop, undo/redo, signature insertion) (R4 & R6).
+    pub fn check_projected_size(
+        resulting_blocks: usize,
+        resulting_bytes: usize,
+    ) -> std::result::Result<(), &'static str> {
+        if resulting_blocks > MAX_BLOCKS {
+            return Err("This message has reached the maximum paragraph limit.");
+        }
+        if resulting_bytes > MAX_DOC_BYTES {
+            return Err("This message is too large.");
+        }
+        Ok(())
+    }
+
     pub fn total_bytes(&self) -> usize {
-        self.blocks.iter().map(|b| b.text.len() + 1).sum()
+        Self::blocks_total_bytes(&self.blocks)
+    }
+
+    /// Computes exact post-selection-delete geometry without mutating `self` so every
+    /// growing edit can preflight its exact resulting block count and byte count (R4 & R6).
+    pub(super) fn post_delete_geometry(&self) -> PostDeleteGeometry {
+        let (start, end) = self.selection.ordered();
+        let blocks_after_del = self.blocks.len().saturating_sub(self.selected_block_span());
+        let bytes_after_del = self.total_bytes().saturating_sub(self.selected_bytes());
+        let start_kind = self.blocks[start.block].kind;
+        let caret_is_hr = start_kind == BlockKind::HorizontalRule;
+        let before_len = start.offset;
+        let after_len = self.blocks[end.block].text.len().saturating_sub(end.offset);
+        let next_after_del_is_hr_or_end = end.block + 1 >= self.blocks.len()
+            || self.blocks[end.block + 1].kind == BlockKind::HorizontalRule;
+        PostDeleteGeometry {
+            blocks_after_del,
+            bytes_after_del,
+            start_kind,
+            caret_is_hr,
+            before_len,
+            after_len,
+            next_after_del_is_hr_or_end,
+        }
     }
 
     /// UTF-8 byte length currently covered by the active selection.
@@ -789,6 +855,11 @@ impl RichDocument {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        if Self::check_projected_size(prev.blocks.len(), Self::arc_blocks_total_bytes(&prev.blocks))
+            .is_err()
+        {
+            return false;
+        }
         let cur = self.snapshot();
         self.redo_stack.push(cur);
         self.cached_block_arcs = prev.blocks.clone();
@@ -799,6 +870,7 @@ impl RichDocument {
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
         self.clamp_selection();
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         true
     }
 
@@ -809,6 +881,11 @@ impl RichDocument {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        if Self::check_projected_size(next.blocks.len(), Self::arc_blocks_total_bytes(&next.blocks))
+            .is_err()
+        {
+            return false;
+        }
         let cur = self.snapshot();
         self.undo_stack.push(cur);
         self.cached_block_arcs = next.blocks.clone();
@@ -819,6 +896,7 @@ impl RichDocument {
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
         self.clamp_selection();
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         true
     }
 
@@ -1092,19 +1170,17 @@ impl RichDocument {
         }
         let text = raw.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<&str> = text.split('\n').collect();
-        let added_blocks = lines.len().saturating_sub(1);
-        let resulting_blocks = self
-            .blocks
-            .len()
-            .saturating_sub(self.selected_block_span())
-            .saturating_add(added_blocks);
-        let resulting_bytes = self
-            .total_bytes()
-            .saturating_sub(self.selected_bytes())
-            .saturating_add(text.len());
-        if resulting_bytes > MAX_DOC_BYTES || resulting_blocks > MAX_BLOCKS {
-            return Err("Paste is too large for this message.");
-        }
+        let geom = self.post_delete_geometry();
+        let hr_extra = usize::from(geom.caret_is_hr);
+        let added_blocks = hr_extra.saturating_add(lines.len().saturating_sub(1));
+        let resulting_blocks = geom.blocks_after_del.saturating_add(added_blocks);
+        // `text.len()` already includes one `\n` byte per internal line break, plus `hr_extra`
+        // for the new paragraph separator inserted after a HorizontalRule.
+        let resulting_bytes = geom
+            .bytes_after_del
+            .saturating_add(text.len())
+            .saturating_add(hr_extra);
+        Self::check_projected_size(resulting_blocks, resulting_bytes)?;
         let is_single_non_ws =
             !text.contains('\n') && text.graphemes(true).count() == 1 && !text.chars().all(char::is_whitespace);
         let group = if is_single_non_ws && self.selection.is_collapsed() {
@@ -1157,6 +1233,7 @@ impl RichDocument {
         }
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         Ok(())
     }
 
@@ -1166,15 +1243,23 @@ impl RichDocument {
     }
 
     /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
-    /// Returns an error if adding a paragraph would exceed `MAX_BLOCKS`.
+    /// Returns an error if adding a paragraph (and its `\n` separator byte) would exceed
+    /// `MAX_BLOCKS` or `MAX_DOC_BYTES` (R6).
     pub fn try_insert_newline(&mut self) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
-        let removing_blocks = self.selected_block_span();
-        if self.blocks.len().saturating_sub(removing_blocks) >= MAX_BLOCKS {
-            return Err("This message has reached the maximum paragraph limit.");
-        }
+        let geom = self.post_delete_geometry();
+        let exiting_empty_list = matches!(
+            geom.start_kind,
+            BlockKind::BulletItem | BlockKind::NumberedItem
+        ) && geom.before_len == 0
+            && geom.after_len == 0;
+        let added = usize::from(!exiting_empty_list);
+        Self::check_projected_size(
+            geom.blocks_after_del.saturating_add(added),
+            geom.bytes_after_del.saturating_add(added),
+        )?;
         self.push_undo(EditGroup::None);
         let pos = self.delete_selection_raw();
         let cur = &self.blocks[pos.block];
@@ -1186,6 +1271,7 @@ impl RichDocument {
                 self.blocks[pos.block].kind = BlockKind::Paragraph;
             }
             self.revision = self.revision.wrapping_add(1);
+            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
             return Ok(());
         }
         if cur.kind == BlockKind::HorizontalRule {
@@ -1193,6 +1279,7 @@ impl RichDocument {
             self.blocks.insert(next_b, Block::default());
             self.selection = DocSelection::collapsed(DocPos::new(next_b, 0));
             self.revision = self.revision.wrapping_add(1);
+            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
             return Ok(());
         }
         let tail = self.blocks[pos.block].slice(pos.offset, self.blocks[pos.block].text.len());
@@ -1208,6 +1295,7 @@ impl RichDocument {
         self.selection = DocSelection::collapsed(DocPos::new(pos.block + 1, 0));
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         Ok(())
     }
 
@@ -1358,17 +1446,27 @@ impl RichDocument {
         }
     }
 
-    /// Inserts an inline picture anchored by `\u{FFFC}` at the caret.
-    pub fn insert_picture(
+    /// Inserts an inline picture anchored by `\u{FFFC}` at the caret, checking
+    /// projected block and byte limits before mutating the document (R4 & R6).
+    pub fn try_insert_picture(
         &mut self,
         id: &str,
         alt: &str,
         width: Option<u32>,
         height: Option<u32>,
-    ) {
+    ) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
+        let geom = self.post_delete_geometry();
+        let hr_extra = usize::from(geom.caret_is_hr);
+        let marker_bytes = OBJECT_REPLACEMENT.len_utf8();
+        Self::check_projected_size(
+            geom.blocks_after_del.saturating_add(hr_extra),
+            geom.bytes_after_del
+                .saturating_add(marker_bytes)
+                .saturating_add(hr_extra),
+        )?;
         self.push_undo(EditGroup::None);
         let mut pos = self.delete_selection_raw();
         if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
@@ -1390,6 +1488,19 @@ impl RichDocument {
         self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + marker.len()));
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+        Ok(())
+    }
+
+    /// Inserts an inline picture anchored by `\u{FFFC}` at the caret.
+    pub fn insert_picture(
+        &mut self,
+        id: &str,
+        alt: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        let _ = self.try_insert_picture(id, alt, width, height);
     }
 
     /// Removes the inline picture matching `id`, if present.
@@ -1457,14 +1568,26 @@ impl RichDocument {
     }
 
     /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
+    /// Computes exact projected block and separator-byte counts before mutating (R4 & R6).
     pub fn try_insert_horizontal_rule(&mut self) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
-        let removing_blocks = self.selected_block_span();
-        if self.blocks.len().saturating_sub(removing_blocks) + 2 >= MAX_BLOCKS {
-            return Err("This message has reached the maximum paragraph limit.");
-        }
+        let geom = self.post_delete_geometry();
+        let added_blocks = if geom.before_len == 0
+            && geom.after_len == 0
+            && geom.start_kind == BlockKind::Paragraph
+        {
+            usize::from(geom.next_after_del_is_hr_or_end)
+        } else if geom.after_len > 0 || geom.next_after_del_is_hr_or_end {
+            2
+        } else {
+            1
+        };
+        Self::check_projected_size(
+            geom.blocks_after_del.saturating_add(added_blocks),
+            geom.bytes_after_del.saturating_add(added_blocks),
+        )?;
         self.push_undo(EditGroup::None);
         let pos = self.delete_selection_raw();
         let insert_at = if self.blocks[pos.block].text.is_empty()
@@ -1488,6 +1611,9 @@ impl RichDocument {
                 self.blocks.insert(hr_idx + 1, tail);
                 self.selection = DocSelection::collapsed(DocPos::new(hr_idx + 1, 0));
                 self.revision = self.revision.wrapping_add(1);
+                debug_assert!(
+                    Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok()
+                );
                 return Ok(());
             }
             hr_idx
@@ -1499,6 +1625,7 @@ impl RichDocument {
         }
         self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
         self.revision = self.revision.wrapping_add(1);
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         Ok(())
     }
 
@@ -1675,15 +1802,30 @@ impl RichDocument {
             .and_then(|link| crate::provider::net::clean_link(&link).ok())
             .ok_or("Enter an https://, http:// or mailto: link.")?;
         if self.selection.is_collapsed() {
-            // Insert the link text itself with the link style, like Outlook.
+            // Insert the link text itself with the link style, like Outlook, routed
+            // through the unified projected-size gate (R4 & R6).
+            let geom = self.post_delete_geometry();
+            let hr_extra = usize::from(geom.caret_is_hr);
+            Self::check_projected_size(
+                geom.blocks_after_del.saturating_add(hr_extra),
+                geom.bytes_after_del
+                    .saturating_add(clean.len())
+                    .saturating_add(hr_extra),
+            )?;
             let mut style = self.current_typing_style();
             style.link = Some(clean.clone());
             self.push_undo(EditGroup::None);
-            let pos = self.selection.focus;
+            let mut pos = self.selection.focus;
+            if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
+                let next_b = pos.block + 1;
+                self.blocks.insert(next_b, Block::default());
+                pos = DocPos::new(next_b, 0);
+            }
             self.blocks[pos.block].insert_styled(pos.offset, &clean, style);
             self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + clean.len()));
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
+            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
             return Ok(());
         }
         self.apply_inline(|s| s.link = Some(clean.clone()));
@@ -1854,6 +1996,18 @@ impl RichDocument {
         }
         let clean: String = preedit.chars().filter(|&c| c != '\r' && c != '\n').collect();
         if self.ime.is_none() {
+            let geom = self.post_delete_geometry();
+            let hr_extra = usize::from(geom.caret_is_hr);
+            if Self::check_projected_size(
+                geom.blocks_after_del.saturating_add(hr_extra),
+                geom.bytes_after_del
+                    .saturating_add(clean.len())
+                    .saturating_add(hr_extra),
+            )
+            .is_err()
+            {
+                return;
+            }
             let pre_state = self.snapshot();
             let style = self.current_typing_style();
             let mut pos = self.delete_selection_raw();
@@ -1874,8 +2028,14 @@ impl RichDocument {
                 cursor_range: cursor,
             });
         } else if let Some(ime) = self.ime.as_mut() {
-            let anchor = ime.anchor;
             let old_len = ime.text.len();
+            let projected_bytes = Self::blocks_total_bytes(&self.blocks)
+                .saturating_sub(old_len)
+                .saturating_add(clean.len());
+            if Self::check_projected_size(self.blocks.len(), projected_bytes).is_err() {
+                return;
+            }
+            let anchor = ime.anchor;
             let style = self.blocks[anchor.block].style_at(anchor.offset);
             self.blocks[anchor.block].delete_range(anchor.offset, anchor.offset + old_len);
             self.blocks[anchor.block].insert_styled(anchor.offset, &clean, style);

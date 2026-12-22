@@ -35,15 +35,25 @@ pub enum ParsedMailbox {
     },
 }
 
-/// Splits a mailbox list on unquoted `,` or `;` outside `(...)` comments and `<...>`
-/// angle brackets, preserving quoted display names containing commas such as
-/// `"Doe, Jane" <jane@example.test>`.
+/// Trims ONLY ordinary ASCII spaces and line-break separators (`\r`, `\n`),
+/// preserving tabs (`\t`), control characters, and Unicode whitespace/format
+/// characters so prohibited characters are caught by validation rather than
+/// silently stripped (R7).
+pub fn trim_mailbox_edge(s: &str) -> &str {
+    s.trim_matches([' ', '\r', '\n'])
+}
+
+/// Splits a mailbox list on unquoted `,`, `;`, or line breaks (`\r`/`\n`) outside
+/// `(...)` comments and `<...>` angle brackets, preserving quoted display names
+/// containing commas such as `"Doe, Jane" <jane@example.test>` while letting
+/// pasted one-address-per-line lists split cleanly without stripping tabs (R7).
 pub fn split_mailbox_segments(text: &str) -> Vec<String> {
     let mut parts = vec![];
     let mut current = String::new();
     let (mut quoted, mut angle, mut depth) = (false, false, 0usize);
     let mut escaped = false;
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         if escaped {
             escaped = false;
             current.push('\\');
@@ -60,7 +70,10 @@ pub fn split_mailbox_segments(text: &str) -> Vec<String> {
             ')' if !quoted && !angle && depth > 0 => depth -= 1,
             '<' if !quoted && depth == 0 => angle = true,
             '>' if !quoted && depth == 0 => angle = false,
-            ',' | ';' if !quoted && !angle && depth == 0 => {
+            ',' | ';' | '\r' | '\n' if !quoted && !angle && depth == 0 => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
                 parts.push(std::mem::take(&mut current));
                 continue;
             }
@@ -77,7 +90,7 @@ pub fn split_mailbox_segments(text: &str) -> Vec<String> {
 pub fn parse_mailbox_list(text: &str) -> Vec<ParsedMailbox> {
     let mut out = Vec::new();
     for seg in split_mailbox_segments(text) {
-        let trimmed = seg.trim();
+        let trimmed = trim_mailbox_edge(&seg);
         if trimmed.is_empty() {
             continue;
         }
@@ -156,7 +169,9 @@ pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
     parts.push((current, comment));
     let mut out = vec![];
     for (part, comment) in parts {
-        let p = part.trim();
+        // R7: trim ONLY ordinary ASCII spaces here so tabs, line breaks, and
+        // control/Unicode whitespace are rejected by validation rather than stripped.
+        let p = part.trim_matches(' ');
         if p.is_empty() {
             continue;
         }
@@ -166,17 +181,22 @@ pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
         let bare = unquoted(p);
         let (name, addr) = match (bare.find('<'), bare.rfind('<'), bare.find('>')) {
             (None, None, None) => ("", p),
-            (Some(l), Some(l2), Some(r)) if l == l2 && l < r && bare[r + 1..].trim().is_empty() && bare.matches('>').count() == 1 => {
-                (p[..l].trim(), p[l + 1..r].trim())
+            (Some(l), Some(l2), Some(r))
+                if l == l2
+                    && l < r
+                    && bare[r + 1..].trim_matches(' ').is_empty()
+                    && bare.matches('>').count() == 1 =>
+            {
+                (p[..l].trim_matches(' '), p[l + 1..r].trim_matches(' '))
             }
             _ => return Err(bad()),
         };
         if !valid_address(addr) {
             return Err(bad());
         }
-        let name = unescape(name.trim());
-        let name = name.trim_matches('"').trim();
-        let name = if name.is_empty() { comment.trim() } else { name };
+        let name = unescape(name.trim_matches(' '));
+        let name = name.trim_matches('"').trim_matches(' ');
+        let name = if name.is_empty() { comment.trim_matches(' ') } else { name };
         out.push((name.to_owned(), addr.to_owned()));
     }
     Ok(out)

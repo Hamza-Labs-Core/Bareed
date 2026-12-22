@@ -412,7 +412,8 @@ pub(crate) fn is_confusable_email_char(c: char) -> bool {
     ) {
         return true;
     }
-    !c.is_ascii() && c.to_lowercase().any(|lc| lc.is_ascii())
+    !c.is_ascii()
+        && (c.to_lowercase().any(|lc| lc.is_ascii()) || c.to_uppercase().any(|uc| uc.is_ascii()))
 }
 
 /// Normalizes an email address for deduplication and DENIAL matching (junk, blocked,

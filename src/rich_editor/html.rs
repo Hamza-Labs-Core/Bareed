@@ -7,7 +7,7 @@
 use super::{
     sanitize_font_family, Block, BlockDir, BlockKind, DocPos, DocSelection, InlineStyle,
     PictureSpan, RichDocument, TextAlign, DEFAULT_FONT_SIZE, MAX_BLOCKS, MAX_DOC_BYTES,
-    MAX_INDENT, OBJECT_REPLACEMENT,
+    MAX_HTML_BYTES, MAX_INDENT, OBJECT_REPLACEMENT,
 };
 use crate::provider::mime;
 use crate::Result;
@@ -45,8 +45,8 @@ impl RichDocument {
             .get("richDoc")
             .and_then(|v| serde_json::from_value::<StoredRichDoc>(v.clone()).ok())
         {
-            let total_bytes: usize = stored.blocks.iter().map(|b| b.text.len() + 1).sum();
-            if stored.blocks.len() > MAX_BLOCKS || total_bytes > MAX_DOC_BYTES {
+            let total_bytes = Self::blocks_total_bytes(&stored.blocks);
+            if Self::check_projected_size(stored.blocks.len(), total_bytes).is_err() {
                 return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
             }
             let mut doc = Self::new();
@@ -59,7 +59,7 @@ impl RichDocument {
 
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let block_count = normalized.split('\n').count();
-        if block_count > MAX_BLOCKS || normalized.len() > MAX_DOC_BYTES {
+        if Self::check_projected_size(block_count, normalized.len()).is_err() {
             return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
         }
 
@@ -194,7 +194,7 @@ impl RichDocument {
                     any_rtl = true;
                 }
                 render_inline_html(block, &mut out)?;
-                if out.len() > MAX_DOC_BYTES {
+                if out.len() > MAX_HTML_BYTES {
                     return Err("Formatted message is too large.".into());
                 }
             }
@@ -277,7 +277,7 @@ impl RichDocument {
                 BlockKind::HorizontalRule => {}
             }
 
-            if out.len() > MAX_DOC_BYTES {
+            if out.len() > MAX_HTML_BYTES {
                 return Err("Formatted message is too large.".into());
             }
         }
@@ -516,7 +516,7 @@ fn render_inline_html(block: &Block, out: &mut String) -> Result<()> {
         for tag in close.into_iter().rev() {
             out.push_str(tag);
         }
-        if out.len() > MAX_DOC_BYTES {
+        if out.len() > MAX_HTML_BYTES {
             return Err("Formatted message is too large.".into());
         }
     }

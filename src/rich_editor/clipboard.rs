@@ -1,6 +1,6 @@
 //! Clipboard copy, cut, and safe rich/plain paste for `RichDocument`.
 
-use super::{html, Block, BlockKind, DocPos, DocSelection, EditGroup, RichDocument, MAX_BLOCKS, MAX_DOC_BYTES};
+use super::{html, Block, BlockKind, DocPos, DocSelection, EditGroup, RichDocument};
 
 /// A clipboard payload exported from or imported into a `RichDocument`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,20 +203,37 @@ impl RichDocument {
         if incoming.is_empty() {
             return Ok(());
         }
-        let incoming_bytes: usize = incoming.iter().map(|b| b.text.len() + 1).sum();
-        let added_blocks = incoming.len().saturating_sub(1);
-        let resulting_bytes = self
-            .total_bytes()
-            .saturating_sub(self.selected_bytes())
-            .saturating_add(incoming_bytes);
-        let resulting_blocks = self
-            .blocks
-            .len()
-            .saturating_sub(self.selected_block_span())
+        // R4 & R6: Compute the exact resulting block count and byte count (including
+        // HR-split paragraphs, trailing paragraphs after HR, and block separators)
+        // through the single unified projected-size gate BEFORE mutating doc or selection.
+        let geom = self.post_delete_geometry();
+        let hr_extra = usize::from(geom.caret_is_hr);
+        let eff_before_len = if geom.caret_is_hr { 0 } else { geom.before_len };
+        let case_added_blocks = if incoming.len() == 1 && incoming[0].kind != BlockKind::HorizontalRule
+        {
+            0usize
+        } else {
+            let first_extra = usize::from(
+                incoming[0].kind == BlockKind::HorizontalRule && eff_before_len > 0,
+            );
+            let middle_blocks = incoming.len().saturating_sub(1);
+            let trailing_extra = usize::from(
+                incoming
+                    .last()
+                    .is_some_and(|b| b.kind == BlockKind::HorizontalRule),
+            );
+            first_extra
+                .saturating_add(middle_blocks)
+                .saturating_add(trailing_extra)
+        };
+        let added_blocks = hr_extra.saturating_add(case_added_blocks);
+        let incoming_text_bytes: usize = incoming.iter().map(|b| b.text.len()).sum();
+        let resulting_blocks = geom.blocks_after_del.saturating_add(added_blocks);
+        let resulting_bytes = geom
+            .bytes_after_del
+            .saturating_add(incoming_text_bytes)
             .saturating_add(added_blocks);
-        if resulting_bytes > MAX_DOC_BYTES || resulting_blocks > MAX_BLOCKS {
-            return Err("Paste is too large for this message.");
-        }
+        Self::check_projected_size(resulting_blocks, resulting_bytes)?;
         self.push_undo(EditGroup::None);
         let mut pos = self.delete_selection_raw();
         if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
@@ -271,6 +288,7 @@ impl RichDocument {
         }
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
         Ok(())
     }
 }

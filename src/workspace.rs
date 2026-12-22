@@ -2302,12 +2302,13 @@ impl Workspace {
                         }
                     }
                     crate::provider::mime::ParsedMailbox::Invalid { raw } => {
-                        // C1: keep invalid / format-char / confusable addresses verbatim as
-                        // visible invalid chips with NO photo lookup and NO contact matching!
-                        let trimmed = raw.trim();
+                        // C1/R1/R7: keep invalid / format-char / confusable / tab addresses
+                        // verbatim as visible invalid chips with NO photo lookup and NO
+                        // contact matching, matched verbatim in their own identity class.
+                        let trimmed = crate::provider::mime::trim_mailbox_edge(&raw);
                         if trimmed.is_empty()
                             || !trimmed.contains('@')
-                            || !seen_invalid.insert(trimmed.to_lowercase())
+                            || !seen_invalid.insert(trimmed.to_owned())
                         {
                             continue;
                         }
@@ -10068,7 +10069,7 @@ impl Workspace {
         }
         let body = signed_body(action, &body, self.current());
         if action == "Edit" {
-            // Q3: never silently truncate a stored draft (>10,000 paragraphs or >2 MiB);
+            // Q3/R3: never silently truncate a stored draft (>10,000 paragraphs or >4 MiB);
             // refuse with a clear message and leave the stored draft untouched.
             crate::rich_editor::RichDocument::try_open_from_draft(&body, &self.draft_base)?;
         }
@@ -14346,8 +14347,10 @@ mod event_form_tests {
 
 /// "Name <address>", quoting a name that would otherwise read as several recipients.
 /// Keeps `raw_addr` verbatim (never strips bidi/format chars into another valid address, C1).
-fn mailbox(entry: &Value) -> Option<(String, String)> {
-    let address = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+fn mailbox(entry: &Value) -> Option<(crate::compose_recipients::RecipientIdentity, String)> {
+    let address = crate::provider::mime::trim_mailbox_edge(
+        entry.pointer("/emailAddress/address")?.as_str()?,
+    );
     if address.is_empty() {
         return None;
     }
@@ -14361,11 +14364,7 @@ fn mailbox(entry: &Value) -> Option<(String, String)> {
     } else {
         format!("{name} <{address}>")
     };
-    let key = if avatar::address_photo_eligible(address) {
-        avatar::normalize_email(address)
-    } else {
-        address.to_lowercase()
-    };
+    let key = crate::compose_recipients::recipient_identity(address);
     Some((key, text))
 }
 
@@ -14373,7 +14372,7 @@ fn mailbox(entry: &Value) -> Option<(String, String)> {
 /// original To recipients, then the original Cc, without the user's own
 /// address and without anyone twice.
 fn reply_all(message: &Value, me: &str) -> (String, String) {
-    let mut seen = std::collections::HashSet::from([avatar::normalize_email(me)]);
+    let mut seen = std::collections::HashSet::from([crate::compose_recipients::recipient_identity(me)]);
     let mut take = |entries: Vec<&Value>| {
         entries
             .into_iter()
@@ -14418,6 +14417,25 @@ mod reply_all_tests {
         }
         let with_reply_to = json!({"from": who("List", "list@x.test"), "replyTo": [who("Ann", "ann@x.test")], "toRecipients": [who("List", "list@x.test")]});
         assert_eq!(reply_all(&with_reply_to, "me@mine.test").0, "Ann <ann@x.test>, List <list@x.test>");
+    }
+
+    #[test]
+    fn r1_reply_all_separates_valid_and_invalid_recipient_identities() {
+        let message = json!({
+            "from": who("Alice", "alice@example.com"),
+            "toRecipients": [
+                who("", "a\u{200B}lice@example.com"),
+                who("Bob", "bob@example.com"),
+                who("Alice Dup", "ALICE@EXAMPLE.COM"),
+            ],
+            "ccRecipients": [who("", "a\u{200B}lice@example.com")]
+        });
+        let (to, cc) = reply_all(&message, "me@example.com");
+        assert!(to.contains("alice@example.com"), "valid alice kept: {to}");
+        assert!(to.contains("a\u{200B}lice@example.com"), "invalid look-alike kept verbatim in separate class: {to}");
+        assert!(to.contains("bob@example.com"), "bob kept: {to}");
+        assert!(!to.contains("ALICE@EXAMPLE.COM"), "duplicate valid alice deduped: {to}");
+        assert!(cc.is_empty(), "exact duplicate invalid look-alike in Cc deduped: {cc}");
     }
 }
 

@@ -350,7 +350,9 @@ fn read_selected(
 ) -> Result<Data> {
     match q {
         Query::EditDraft { account, id } => {
-            const MAX_EDITABLE_DRAFT_BYTES: usize = 4 << 20;
+            const MAX_EDITABLE_DRAFT_BYTES: usize = crate::rich_editor::MAX_DOC_BYTES;
+            // Allow JSON wrapper overhead around a <= 4 MiB richDoc (R3).
+            const MAX_EDITABLE_RICH_JSON_BYTES: usize = 16 << 20;
             let mut record = store.record(&account, "drafts", &id)?;
             let body_bytes = record["body"].as_str().map_or(0, str::len);
             let editor_bytes = record["editorText"].as_str().map_or(0, str::len);
@@ -358,7 +360,9 @@ fn read_selected(
                 .get("richDoc")
                 .and_then(|v| serde_json::to_string(v).ok())
                 .map_or(0, |s| s.len());
-            if body_bytes.max(editor_bytes).max(rich_bytes) > MAX_EDITABLE_DRAFT_BYTES {
+            if body_bytes.max(editor_bytes) > MAX_EDITABLE_DRAFT_BYTES
+                || rich_bytes > MAX_EDITABLE_RICH_JSON_BYTES
+            {
                 return Err(
                     crate::i18n::tr("This draft exceeds the native editor's current size limit.")
                         .into(),

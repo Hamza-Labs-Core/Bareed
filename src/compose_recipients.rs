@@ -76,8 +76,30 @@ pub fn avatar_policy_from_json(v: &Value) -> avatar::AvatarPolicy {
     }
 }
 
+/// Two strictly separate recipient identity classes (R1):
+/// - Valid RFC-5322 mailboxes match by normalized address (`avatar::normalize_email`).
+/// - Invalid entries match verbatim (`mime::trim_mailbox_edge`, never folding/stripping
+///   hidden or confusable characters) so removing or deduping an invalid chip like
+///   `a\u{200B}lice@example.com` never collides with valid `alice@example.com`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RecipientIdentity {
+    Valid(String),
+    Invalid(String),
+}
+
+pub fn recipient_identity(raw: &str) -> RecipientIdentity {
+    let trimmed = crate::provider::mime::trim_mailbox_edge(raw);
+    if let Ok(mut list) = crate::provider::mime::recipients(trimmed) {
+        if list.len() == 1 {
+            let (_, addr) = list.remove(0);
+            return RecipientIdentity::Valid(avatar::normalize_email(&addr));
+        }
+    }
+    RecipientIdentity::Invalid(trimmed.to_owned())
+}
+
 pub fn split_display_and_email(raw: &str) -> (String, String) {
-    let trimmed = raw.trim();
+    let trimmed = crate::provider::mime::trim_mailbox_edge(raw);
     if let Ok(mut parsed) = crate::provider::mime::recipients(trimmed) {
         if parsed.len() == 1 {
             return parsed.remove(0);
@@ -86,7 +108,7 @@ pub fn split_display_and_email(raw: &str) -> (String, String) {
     if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
         if lt < gt {
             let name = trimmed[..lt].trim().trim_matches('"').trim().to_owned();
-            let addr = trimmed[lt + 1..gt].trim().to_owned();
+            let addr = crate::provider::mime::trim_mailbox_edge(&trimmed[lt + 1..gt]).to_owned();
             return (name, addr);
         }
     }
@@ -95,7 +117,8 @@ pub fn split_display_and_email(raw: &str) -> (String, String) {
 
 /// True iff `raw` is a single valid RFC-5322 mailbox entry accepted by `mime::recipients`.
 pub fn is_valid_recipient_entry(raw: &str) -> bool {
-    crate::provider::mime::recipients(raw.trim()).is_ok_and(|list| list.len() == 1)
+    let trimmed = crate::provider::mime::trim_mailbox_edge(raw);
+    crate::provider::mime::recipients(trimmed).is_ok_and(|list| list.len() == 1)
 }
 
 pub fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
@@ -129,11 +152,11 @@ pub fn trailing_autocomplete_query(text: &str) -> Option<String> {
 pub fn split_committed_and_input(raw: &str) -> (Vec<String>, String) {
     let segs = crate::provider::mime::split_mailbox_segments(raw);
     let mut committed = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<RecipientIdentity> = HashSet::new();
     let mut leftover = Vec::new();
     let last_idx = segs.len().saturating_sub(1);
     for (idx, seg) in segs.into_iter().enumerate() {
-        let trimmed = seg.trim();
+        let trimmed = crate::provider::mime::trim_mailbox_edge(&seg);
         if trimmed.is_empty() {
             continue;
         }
@@ -141,14 +164,13 @@ pub fn split_committed_and_input(raw: &str) -> (Vec<String>, String) {
             Ok(mut list) if list.len() == 1 => {
                 let (_, addr) = list.remove(0);
                 let norm = avatar::normalize_email(&addr);
-                if !norm.is_empty() && seen.insert(norm) {
+                if !norm.is_empty() && seen.insert(RecipientIdentity::Valid(norm)) {
                     committed.push(trimmed.to_owned());
                 }
             }
             _ if idx < last_idx => {
                 // Keep non-trailing invalid tokens visibly committed as invalid chips!
-                let key = trimmed.to_ascii_lowercase();
-                if seen.insert(key) {
+                if seen.insert(RecipientIdentity::Invalid(trimmed.to_owned())) {
                     committed.push(trimmed.to_owned());
                 }
             }
@@ -163,7 +185,7 @@ pub fn split_committed_and_input(raw: &str) -> (Vec<String>, String) {
 /// Combines committed recipient entries and the current live input text into a single
 /// comma-separated header string for parsing, provenance checks, and MIME serialization.
 pub fn combine_committed_and_input(committed: &[String], input: &str) -> String {
-    let trimmed = input.trim();
+    let trimmed = crate::provider::mime::trim_mailbox_edge(input);
     if committed.is_empty() {
         return trimmed.to_owned();
     }
@@ -639,10 +661,12 @@ impl ComposeRecipientState {
         }
         let mut parts: Vec<String> = crate::provider::mime::split_mailbox_segments(current_text)
             .into_iter()
-            .map(|s| s.trim().to_owned())
+            .map(|s| crate::provider::mime::trim_mailbox_edge(&s).to_owned())
             .filter(|s| !s.is_empty())
             .collect();
-        let trailing_sep = current_text.trim_end().ends_with([',', ';']);
+        let trailing_sep = current_text
+            .trim_end_matches([' ', '\r', '\n'])
+            .ends_with([',', ';']);
         if !trailing_sep
             && (!self.autocomplete_query.is_empty()
                 || parts
@@ -652,17 +676,15 @@ impl ComposeRecipientState {
             parts.pop();
         }
         let target = avatar::normalize_email(address);
+        let target_id = recipient_identity(address);
         let picked_ineligible = self.autocomplete_candidates.iter().any(|(_, a, eligible)| {
             avatar::normalize_email(a) == target && !*eligible
         });
         if picked_ineligible && !target.is_empty() {
             self.ineligible_addresses.insert(target.clone());
         }
-        if !parts
-            .iter()
-            .any(|p| avatar::normalize_email(&split_display_and_email(p).1) == target)
-        {
-            parts.push(address.trim().to_owned());
+        if !parts.iter().any(|p| recipient_identity(p) == target_id) {
+            parts.push(crate::provider::mime::trim_mailbox_edge(address).to_owned());
         }
         let next = parts.join(", ");
         self.note_recipient_edited(field_idx, &next);
@@ -670,8 +692,9 @@ impl ComposeRecipientState {
         Some(next)
     }
 
-    /// Removes `address` from field `field_idx` (`0=To, 1=Cc, 2=Bcc`), reconciles
-    /// prefilled policies, and clears any open autocomplete suggestions.
+    /// Removes `address` from field `field_idx` (`0=To, 1=Cc, 2=Bcc`), matching valid
+    /// chips by normalized address and invalid chips verbatim as two separate identity
+    /// classes (R1), reconciles prefilled policies, and clears autocomplete suggestions.
     pub fn remove_recipient(
         &mut self,
         field_idx: usize,
@@ -681,15 +704,12 @@ impl ComposeRecipientState {
         if field_idx >= 3 {
             return current_text.to_owned();
         }
-        let target = avatar::normalize_email(address);
+        let target_id = recipient_identity(address);
         let kept: Vec<String> = crate::provider::mime::split_mailbox_segments(current_text)
             .into_iter()
-            .map(|s| s.trim().to_owned())
+            .map(|s| crate::provider::mime::trim_mailbox_edge(&s).to_owned())
             .filter(|s| !s.is_empty())
-            .filter(|entry| {
-                let (_, addr) = split_display_and_email(entry);
-                avatar::normalize_email(&addr) != target
-            })
+            .filter(|entry| recipient_identity(entry) != target_id)
             .collect();
         let next = kept.join(", ");
         self.note_recipient_edited(field_idx, &next);

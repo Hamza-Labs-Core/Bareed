@@ -6,7 +6,8 @@ use super::clipboard::ClipboardPayload;
 use super::html::parse_sanitized_html;
 use super::layout::{BlockMisspelling, DecorKind, EditorLayout};
 use super::{
-    BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign, DEFAULT_FONT_SIZE,
+    Block, BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign, DEFAULT_FONT_SIZE,
+    MAX_BLOCKS, MAX_DOC_BYTES,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -560,4 +561,138 @@ fn empty_draft_without_rich_doc_or_editor_text_stays_legacy_unmodified_until_edi
     assert!(!doc.legacy_unmodified);
     doc.save_to_draft(&mut out);
     assert!(out["richDoc"].is_object());
+}
+
+#[test]
+fn r4_pasting_hr_mid_paragraph_at_10000_blocks_rejected_atomically() {
+    let mut doc = RichDocument::new();
+    doc.blocks = (0..MAX_BLOCKS)
+        .map(|i| {
+            if i == 0 {
+                Block::paragraph("HelloWorld")
+            } else {
+                Block::paragraph("x")
+            }
+        })
+        .collect();
+    // Place caret right in the middle of paragraph 0 ("Hello|World").
+    let mid_sel = DocSelection::collapsed(DocPos::new(0, 5));
+    doc.set_selection(mid_sel);
+
+    let res = doc.try_paste_html("<hr>");
+    assert!(
+        res.is_err(),
+        "pasting <hr> mid-paragraph at MAX_BLOCKS (10,000) must be rejected before mutating doc"
+    );
+    assert_eq!(doc.blocks.len(), MAX_BLOCKS, "block count must stay at MAX_BLOCKS");
+    assert_eq!(doc.blocks[0].text, "HelloWorld", "paragraph 0 must be untouched");
+    assert_eq!(doc.selection, mid_sel, "selection must be untouched on rejected paste");
+
+    // Same for external HTML paste.
+    let res_ext = doc.try_paste_external_html("<hr>");
+    assert!(
+        res_ext.is_err(),
+        "pasting external <hr> mid-paragraph at MAX_BLOCKS must be rejected atomically"
+    );
+    assert_eq!(doc.blocks.len(), MAX_BLOCKS);
+    assert_eq!(doc.selection, mid_sel);
+
+    // Document must still be savable and reopenable!
+    let mut draft = json!({});
+    doc.save_to_draft(&mut draft);
+    RichDocument::try_open_from_draft(draft["editorText"].as_str().unwrap_or(""), &draft)
+        .expect("document after rejected <hr> paste must remain savable/openable");
+}
+
+#[test]
+fn r6_enter_at_exact_max_doc_bytes_rejected_and_property_edits_always_savable() {
+    // 1. Exact MAX_DOC_BYTES: pressing Enter must fail because the new paragraph separator (+1 byte)
+    //    would push total_bytes() over MAX_DOC_BYTES and produce an unsavable draft!
+    let mut doc = RichDocument::new();
+    let filler_len = MAX_DOC_BYTES - doc.total_bytes();
+    doc.try_insert_text(&"a".repeat(filler_len))
+        .expect("filling to exact MAX_DOC_BYTES must succeed");
+    assert_eq!(doc.total_bytes(), MAX_DOC_BYTES);
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 10)));
+
+    let enter_res = doc.try_insert_newline();
+    assert!(
+        enter_res.is_err(),
+        "Enter at exact MAX_DOC_BYTES must be rejected (separator byte exceeds limit)"
+    );
+    assert!(
+        doc.total_bytes() <= MAX_DOC_BYTES,
+        "total_bytes after rejected Enter must not exceed MAX_DOC_BYTES: {} > {}",
+        doc.total_bytes(),
+        MAX_DOC_BYTES
+    );
+
+    // Must remain savable!
+    let mut draft = json!({});
+    doc.save_to_draft(&mut draft);
+    RichDocument::try_open_from_draft(draft["editorText"].as_str().unwrap_or(""), &draft)
+        .expect("doc at MAX_DOC_BYTES after rejected Enter must still open cleanly");
+
+    // 2. Property-style test: run deterministic sequences of every growing/structural edit
+    //    near BOTH MAX_BLOCKS and MAX_DOC_BYTES, asserting that EVERY accepted edit leaves
+    //    a document accepted by Save (`try_open_from_draft` + `compose::finish`).
+    let verify_savable = |d: &RichDocument, step: &str| {
+        assert!(
+            d.blocks.len() <= MAX_BLOCKS,
+            "{step}: blocks {} > MAX_BLOCKS",
+            d.blocks.len()
+        );
+        assert!(
+            d.total_bytes() <= MAX_DOC_BYTES,
+            "{step}: bytes {} > MAX_DOC_BYTES",
+            d.total_bytes()
+        );
+        let mut rec = json!({"attachments": []});
+        for pid in d.pictures() {
+            rec["attachments"].as_array_mut().unwrap().push(json!({
+                "fileId": pid,
+                "name": "p.png",
+                "isInline": true,
+                "contentId": format!("{pid}@bareed"),
+            }));
+        }
+        d.save_to_draft(&mut rec);
+        RichDocument::try_open_from_draft(rec["editorText"].as_str().unwrap_or(""), &rec)
+            .unwrap_or_else(|e| panic!("{step}: try_open_from_draft rejected accepted doc: {e}"));
+    };
+
+    // Scenario A: near MAX_BLOCKS (start at MAX_BLOCKS - 3).
+    let mut near_blocks = RichDocument::new();
+    near_blocks.blocks = (0..MAX_BLOCKS - 3).map(|_| Block::paragraph("ab")).collect();
+    near_blocks.set_selection(DocSelection::collapsed(DocPos::new(0, 1)));
+    let ops_a: &[(&str, fn(&mut RichDocument))] = &[
+        ("type", |d| { let _ = d.try_insert_text("xy"); }),
+        ("enter", |d| { let _ = d.try_insert_newline(); }),
+        ("hr", |d| { let _ = d.try_insert_horizontal_rule(); }),
+        ("paste_hr", |d| { let _ = d.try_paste_html("<hr>"); }),
+        ("paste_multi", |d| { let _ = d.try_paste_html("<p>1</p><hr><p>2</p>"); }),
+        ("paste_plain_nl", |d| { let _ = d.try_paste_plain("a\nb\nc"); }),
+        ("pic", |d| { let _ = d.insert_picture("p1", "alt", Some(10), Some(10)); }),
+        ("link", |d| { let _ = d.set_link("https://example.test"); }),
+        ("list", |d| { d.toggle_list(BlockKind::BulletItem); }),
+        ("indent", |d| { d.indent(); }),
+        ("undo", |d| { d.undo(); }),
+        ("redo", |d| { d.redo(); }),
+        ("enter2", |d| { let _ = d.try_insert_newline(); }),
+        ("hr2", |d| { let _ = d.try_insert_horizontal_rule(); }),
+    ];
+    for (name, op) in ops_a {
+        op(&mut near_blocks);
+        verify_savable(&near_blocks, &format!("near_blocks/{name}"));
+    }
+
+    // Scenario B: near MAX_DOC_BYTES (start 10 bytes below MAX_DOC_BYTES).
+    let mut near_bytes = RichDocument::new();
+    let pad = MAX_DOC_BYTES - 10;
+    near_bytes.blocks = vec![Block::paragraph(&"z".repeat(pad))];
+    near_bytes.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
+    for (name, op) in ops_a {
+        op(&mut near_bytes);
+        verify_savable(&near_bytes, &format!("near_bytes/{name}"));
+    }
 }

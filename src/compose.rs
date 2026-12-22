@@ -316,13 +316,15 @@ impl Editor {
                 let ending = close.iter().rev().copied().collect::<String>();
                 let opening = &out[open_start..];
                 let boundary = format!("{ending}</li><li>{opening}");
-                if text.matches('\n').count().saturating_mul(boundary.len()) > 2 << 20 {
+                if text.matches('\n').count().saturating_mul(boundary.len())
+                    > crate::rich_editor::MAX_HTML_BYTES
+                {
                     return Err("Formatted list is too large.".into());
                 }
                 out.push_str(&text.replace('\n', &boundary));
             }
             out.extend(close.into_iter().rev());
-            if out.len() > 2 << 20 {
+            if out.len() > crate::rich_editor::MAX_HTML_BYTES {
                 return Err("Formatted message is too large.".into());
             }
         }
