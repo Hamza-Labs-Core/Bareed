@@ -7453,6 +7453,63 @@ msgstr "مؤشر التركيز على {}، محدد"
 msgid "Focus cursor on {}, not selected"
 msgstr "مؤشر التركيز على {}، غير محدد"
 
+msgid "Sort messages"
+msgstr "فرز الرسائل"
+
+msgid "Category"
+msgstr "الفئة"
+
+msgid "Newest on top"
+msgstr "الأحدث في الأعلى"
+
+msgid "Oldest on top"
+msgstr "الأقدم في الأعلى"
+
+msgid "Descending"
+msgstr "تنازلي"
+
+msgid "Ascending"
+msgstr "تصاعدي"
+
+msgid "Pinned"
+msgstr "مثبّت"
+
+msgid "High importance"
+msgstr "أهمية عالية"
+
+msgid "Reset zoom"
+msgstr "إعادة ضبط التكبير"
+
+msgid "Text size"
+msgstr "حجم النص"
+
+msgid "Larger"
+msgstr "أكبر"
+
+msgid "Select a single message to reply."
+msgstr "حدد رسالة واحدة للرد."
+
+msgid "Attached {} message as an .eml file."
+msgid_plural "Attached {} messages as .eml files."
+msgstr[0] "لم يتم إرفاق أي رسالة كملف .eml."
+msgstr[1] "تم إرفاق رسالة واحدة كملف .eml."
+msgstr[2] "تم إرفاق رسالتين كملفي .eml."
+msgstr[3] "تم إرفاق {} رسائل كملفات .eml."
+msgstr[4] "تم إرفاق {} رسالة كملفات .eml."
+msgstr[5] "تم إرفاق {} رسالة كملفات .eml."
+
+msgid "Select all messages in the list"
+msgstr "تحديد كل الرسائل في القائمة"
+
+msgid "Zoom reading pane in, out, or reset"
+msgstr "تكبير جزء القراءة أو تصغيره أو إعادة ضبطه"
+
+msgid "Unsupported zoom level"
+msgstr "مستوى تكبير غير مدعوم"
+
+msgid "Delete permanently"
+msgstr "حذف نهائياً"
+
 # --- Rich Compose, Formatting Toolbar, Multi-Draft, Autosave, Drop & Spellcheck ---
 
 msgid "{} words"
@@ -7808,6 +7865,15 @@ msgstr "ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
 
 msgid "Changed recipient keys"
 msgstr "مفاتيح المستلمين المتغيّرة"
+
+msgid "Low importance"
+msgstr "أهمية منخفضة"
+
+msgid "This message was refused because its encryption could not be verified and cannot be forwarded."
+msgstr "تم رفض هذه الرسالة لتعذّر التحقق من تشفيرها ولا يمكن إعادة توجيهها."
+
+msgid "{} selected, {} not on this page"
+msgstr "تم تحديد {}، منها {} ليست في هذه الصفحة"
 
 msgid "Invalid recipient: {}"
 msgstr "مستلم غير صالح: {}"

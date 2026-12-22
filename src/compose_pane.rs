@@ -2223,6 +2223,7 @@ pub fn on_job_done(
                         obj.remove("quoteSource");
                         obj.remove("forwardSource");
                         obj.remove("attachedMessage");
+                        obj.remove("attachedMessages");
                     }
                 }
                 if let Some(err) = v["error"].as_str() {
@@ -2283,6 +2284,7 @@ pub fn on_job_done(
                                 obj.remove("quoteSource");
                                 obj.remove("forwardSource");
                                 obj.remove("attachedMessage");
+                                obj.remove("attachedMessages");
                             }
                         }
                         if let Some(rev) = v["revision"].as_u64() {
@@ -5021,7 +5023,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                     .map(|f| ComposeFileRow {
                         id: f.id.as_str().into(),
                         name: f.name.as_str().into(),
-                        size: if f.id == "original-eml" && f.size == 0 {
+                        size: if (f.id == "original-eml" || f.id.starts_with("original-eml-")) && f.size == 0 {
                             SharedString::default()
                         } else {
                             attachments::size_label(f.size).into()
