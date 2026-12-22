@@ -48,7 +48,6 @@ pub fn installed_lock() -> io::Result<Option<fs::File>> {
     guard.try_lock_shared().map_err(|_| {
         io::Error::other("Bareed Setup is updating the app. Try again when it finishes.")
     })?;
-    forget_set_aside(&dest);
     Ok(Some(guard))
 }
 
@@ -56,17 +55,6 @@ pub fn installed_lock() -> io::Result<Option<fs::File>> {
 #[allow(dead_code)]
 pub fn set_aside(dir: &Path) -> PathBuf {
     dir.with_file_name(".bareed-unfinished-uninstall")
-}
-
-/// Deletes what an earlier setup set aside and could not delete. Called
-/// with the install lock shared, so no setup is running, and only once the
-/// app is in place.
-#[allow(dead_code)]
-pub fn forget_set_aside(dir: &Path) {
-    let aside = set_aside(dir);
-    if plain(&aside, true) && managed_version(dir).is_ok() {
-        let _ = fs::remove_dir_all(aside);
-    }
 }
 
 pub const UPDATE_FAILED: &str = "--update-failed";
@@ -191,6 +179,31 @@ pub const SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(2
 pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(90)
     .saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
 
+/// Old transfers may each have a locked document. A new swap gets its
+/// own destination, and later setup runs retry every unfinished transfer.
+pub fn pending_backups(dir: &Path) -> Vec<PathBuf> {
+    let mut slots = vec![dir.with_file_name(".bareed-previous"), dir.with_file_name(".bareed-rollback")];
+    if let Some(entries) = dir.parent().and_then(|base| fs::read_dir(base).ok())
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().and_then(|s| s.strip_prefix(".bareed-rollback-"))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                slots.push(entry.path());
+            }
+        }
+    }
+    slots.retain(|path| plain(path, true));
+    slots
+}
+
+pub fn recovery_source(dir: &Path) -> PathBuf {
+    pending_backups(dir).into_iter().rev()
+        .find(|path| managed_version(path).is_ok())
+        .unwrap_or_else(|| dir.with_file_name(".bareed-previous"))
+}
+
 /// The returned shared lock must outlive validation and process creation.
 /// Never restore a backup while another installer owns the swap.
 #[allow(dead_code)]
@@ -217,7 +230,7 @@ pub fn launch_guard(dir: &Path, limit: std::time::Duration) -> crate::Result<fs:
         match guard.try_lock() {
             Ok(()) => {
                 if !dir.try_exists()? {
-                    let previous = dir.parent().unwrap().join(".bareed-previous");
+                    let previous = recovery_source(dir);
                     managed_version(&previous)?;
                     match fs::rename(previous, dir) {
                         Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => wait(),
@@ -243,31 +256,6 @@ pub fn managed_version(dir: &Path) -> crate::Result<semver::Version> {
     let value = fs::read_to_string(marker)
         .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
     Ok(value.trim().parse()?)
-}
-
-#[test]
-fn bareed_deletes_what_setup_left_aside_once_it_is_installed() {
-    let temp = tempfile::tempdir().unwrap();
-    let current = temp.path().join("current");
-    let aside = set_aside(&current);
-    let leftover = || {
-        fs::create_dir_all(&aside).unwrap();
-        fs::write(aside.join("BareedUninstall.exe"), b"old").unwrap();
-    };
-    // Not while the folder isn't an install: setup puts it back from there.
-    leftover();
-    forget_set_aside(&current);
-    assert!(aside.join("BareedUninstall.exe").is_file());
-    fs::create_dir_all(executable(&current).parent().unwrap()).unwrap();
-    fs::write(executable(&current), b"app").unwrap();
-    #[cfg(target_os = "macos")]
-    let marker = current.join("Contents/Resources/.bareed-version");
-    #[cfg(not(target_os = "macos"))]
-    let marker = current.join(".bareed-version");
-    fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(marker, "1.0.0").unwrap();
-    forget_set_aside(&current);
-    assert!(!aside.exists() && executable(&current).is_file());
 }
 
 #[test]
