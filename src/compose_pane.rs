@@ -4354,6 +4354,11 @@ fn decode_rgba_off_thread(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
+#[cfg(test)]
+pub(crate) fn draft_window(id: u64) -> ComposeWindow {
+    with_session(id, |s| s.window.as_ref().unwrap().clone_strong()).unwrap()
+}
+
 pub(crate) fn pop_out_session(id: u64) {
     let already = with_session(id, |s| s.window.is_some()).unwrap_or(true);
     if already {
