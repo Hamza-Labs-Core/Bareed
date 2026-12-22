@@ -759,7 +759,12 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .find(|a| a.id == account)
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
+            let is_remove_account = work.request["op"] == "remove-account";
             if !sender.submit(work, &target_provider) {
+                if is_remove_account {
+                    // Q1: unfreeze sessions if account-removal job failed to enqueue.
+                    compose_pane::finish_account_removal(&account, false);
+                }
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
@@ -1201,10 +1206,16 @@ fn workers(
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
-                            compose_pane::close_account(&account);
+                            compose_pane::finish_account_removal(&account, true);
+                        } else if op == "remove-account" {
+                            // Q1: unfreeze compose sessions when removal failed or outbox changed.
+                            compose_pane::finish_account_removal(&account, false);
                         }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
+                    } else if op == "remove-account" {
+                        // Q1: unfreeze compose sessions when remove-account returned Err.
+                        compose_pane::finish_account_removal(&account, false);
                     }
                     // A background check that fails (offline, or a mailbox signed
                     // in before Bareed asked to manage automatic replies) stays quiet.

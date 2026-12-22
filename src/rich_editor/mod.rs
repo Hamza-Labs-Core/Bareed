@@ -1166,12 +1166,14 @@ impl RichDocument {
     }
 
     /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
-    pub fn insert_newline(&mut self) {
+    /// Returns an error if adding a paragraph would exceed `MAX_BLOCKS`.
+    pub fn try_insert_newline(&mut self) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
-        if self.blocks.len() >= MAX_BLOCKS {
-            return;
+        let removing_blocks = self.selected_block_span();
+        if self.blocks.len().saturating_sub(removing_blocks) >= MAX_BLOCKS {
+            return Err("This message has reached the maximum paragraph limit.");
         }
         self.push_undo(EditGroup::None);
         let pos = self.delete_selection_raw();
@@ -1184,14 +1186,14 @@ impl RichDocument {
                 self.blocks[pos.block].kind = BlockKind::Paragraph;
             }
             self.revision = self.revision.wrapping_add(1);
-            return;
+            return Ok(());
         }
         if cur.kind == BlockKind::HorizontalRule {
             let next_b = pos.block + 1;
             self.blocks.insert(next_b, Block::default());
             self.selection = DocSelection::collapsed(DocPos::new(next_b, 0));
             self.revision = self.revision.wrapping_add(1);
-            return;
+            return Ok(());
         }
         let tail = self.blocks[pos.block].slice(pos.offset, self.blocks[pos.block].text.len());
         let next_kind = match self.blocks[pos.block].kind {
@@ -1206,6 +1208,12 @@ impl RichDocument {
         self.selection = DocSelection::collapsed(DocPos::new(pos.block + 1, 0));
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
+    pub fn insert_newline(&mut self) {
+        let _ = self.try_insert_newline();
     }
 
     /// Backspace: deletes selection, or previous codepoint (so Arabic harakat delete
@@ -1449,12 +1457,13 @@ impl RichDocument {
     }
 
     /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
-    pub fn insert_horizontal_rule(&mut self) {
+    pub fn try_insert_horizontal_rule(&mut self) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
-        if self.blocks.len() + 2 >= MAX_BLOCKS {
-            return;
+        let removing_blocks = self.selected_block_span();
+        if self.blocks.len().saturating_sub(removing_blocks) + 2 >= MAX_BLOCKS {
+            return Err("This message has reached the maximum paragraph limit.");
         }
         self.push_undo(EditGroup::None);
         let pos = self.delete_selection_raw();
@@ -1479,7 +1488,7 @@ impl RichDocument {
                 self.blocks.insert(hr_idx + 1, tail);
                 self.selection = DocSelection::collapsed(DocPos::new(hr_idx + 1, 0));
                 self.revision = self.revision.wrapping_add(1);
-                return;
+                return Ok(());
             }
             hr_idx
         };
@@ -1490,6 +1499,12 @@ impl RichDocument {
         }
         self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
         self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
+    pub fn insert_horizontal_rule(&mut self) {
+        let _ = self.try_insert_horizontal_rule();
     }
 
     // -----------------------------------------------------------------------
@@ -1873,26 +1888,70 @@ impl RichDocument {
         }
     }
 
-    /// Commits IME text as a single undoable edit.
-    pub fn ime_commit(&mut self, committed: &str) {
-        if let Some(ime) = self.ime.take() {
+    /// Drops all undo/redo history entries at or beyond any snapshot referencing
+    /// an evicted picture ID so undo/redo stops cleanly before any missing-bytes picture (Q2).
+    pub fn drop_history_referencing_pictures(&mut self, evicted: &std::collections::HashSet<String>) {
+        if evicted.is_empty() {
+            return;
+        }
+        let state_uses_evicted = |state: &DocumentState| {
+            state.blocks.iter().any(|b| {
+                b.spans.iter().any(|s| {
+                    s.style
+                        .picture
+                        .as_ref()
+                        .is_some_and(|p| evicted.contains(&p.id))
+                })
+            })
+        };
+        if let Some(last_bad) = self.undo_stack.iter().rposition(state_uses_evicted) {
+            self.undo_stack.drain(..=last_bad);
+        }
+        if let Some(last_bad) = self.redo_stack.iter().rposition(state_uses_evicted) {
+            self.redo_stack.drain(..=last_bad);
+        }
+    }
+
+    /// Commits IME text as a single undoable edit, returning an error if it exceeds limits.
+    pub fn try_ime_commit(&mut self, committed: &str) -> std::result::Result<(), &'static str> {
+        let had_ime = if let Some(ime) = self.ime.take() {
             // Restore pre-composition state first so undo captures the exact pre-IME state.
             self.cached_block_arcs = ime.pre_state.blocks.clone();
             self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
             self.selection = ime.pre_state.selection;
-        }
+            true
+        } else {
+            false
+        };
         if !committed.is_empty() {
-            self.insert_text(committed);
+            let res = self.try_insert_text(committed);
+            if res.is_err() && had_ime {
+                // Q6: ensure layout & a11y repaint even when commit overflows after clearing preedit.
+                self.revision = self.revision.wrapping_add(1);
+            }
+            res
+        } else {
+            if had_ime {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Ok(())
         }
     }
 
-    /// Cancels an active IME composition and restores the pre-composition document.
+    /// Commits IME text as a single undoable edit.
+    pub fn ime_commit(&mut self, committed: &str) {
+        let _ = self.try_ime_commit(committed);
+    }
+
+    /// Cancels an active IME composition and restores the pre-composition document,
+    /// bumping `revision` so cached layout and accessibility text immediately repaint (Q6).
     pub fn ime_cancel(&mut self) {
         if let Some(ime) = self.ime.take() {
             self.cached_block_arcs = ime.pre_state.blocks.clone();
             self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
             self.selection = ime.pre_state.selection;
             self.clamp_selection();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1984,13 +2043,23 @@ impl RichDocument {
         self.set_selection(DocSelection { anchor, focus });
     }
 
-    pub fn accessible_set_value(&mut self, value: &str) {
+    pub fn try_accessible_set_value(&mut self, value: &str) -> std::result::Result<(), &'static str> {
+        let prev_sel = self.selection;
         self.select_all();
         if value.is_empty() {
             self.backspace();
+            Ok(())
         } else {
-            self.insert_text(value);
+            let res = self.try_insert_text(value);
+            if res.is_err() {
+                self.selection = prev_sel;
+            }
+            res
         }
+    }
+
+    pub fn accessible_set_value(&mut self, value: &str) {
+        let _ = self.try_accessible_set_value(value);
     }
 
     /// Returns the numbered-list ordinal (1-based) for `block_idx` if it is a `NumberedItem`.

@@ -7820,3 +7820,9 @@ msgstr "وضع النص العادي: سيُستبعد التنسيق عند ا�
 
 msgid "You have unsaved drafts. Save them before closing Bareed?"
 msgstr "لديك مسودات غير محفوظة. هل تريد حفظها قبل إغلاق بريد؟"
+
+msgid "This draft is too large to open in the editor."
+msgstr "هذه المسودة أكبر من أن تُفتح في المحرّر."
+
+msgid "This message has reached the maximum paragraph limit."
+msgstr "بلغت هذه الرسالة الحدّ الأقصى لعدد الفقرات."

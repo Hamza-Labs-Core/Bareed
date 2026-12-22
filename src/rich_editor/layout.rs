@@ -124,6 +124,8 @@ pub struct EditorPaintList {
     pub runs: Vec<PaintTextRun>,
     pub pictures: Vec<PaintPicture>,
     pub spell_rects: Vec<SpellHitRect>,
+    /// Number of document blocks that intersected the visible viewport in this pass (Q9).
+    pub painted_blocks: usize,
 }
 
 /// Misspelling span in a specific block (supplied by the spell checker).
@@ -237,6 +239,8 @@ pub struct EditorLayout {
     preferred_x: Option<f32>,
     /// Last visual affinity used for the focus cursor.
     affinity: Affinity,
+    /// Number of blocks actually shaped (cache misses) during the most recent `rebuild` (Q9).
+    last_rebuilt_blocks: usize,
 }
 
 impl Default for EditorLayout {
@@ -261,7 +265,12 @@ impl EditorLayout {
             content_height: 0.0,
             preferred_x: None,
             affinity: Affinity::Downstream,
+            last_rebuilt_blocks: 0,
         }
+    }
+
+    pub fn last_rebuilt_blocks(&self) -> usize {
+        self.last_rebuilt_blocks
     }
 
     pub fn viewport_width(&self) -> f32 {
@@ -291,6 +300,7 @@ impl EditorLayout {
             reusable.entry(bl.cache_key).or_default().push(bl);
         }
         let mut y = PAD_Y;
+        let mut rebuilt_count = 0usize;
 
         for (bi, block) in doc.blocks.iter().enumerate() {
             let rtl = block.resolved_rtl(doc.default_rtl);
@@ -367,6 +377,7 @@ impl EditorLayout {
                 BlockKind::CodeBlock => (13.0, false, true),
                 _ => (f32::from(DEFAULT_FONT_SIZE), false, false),
             };
+            rebuilt_count += 1;
 
             let mut builder = self.lcx.ranged_builder(&mut self.fcx, &block.text, 1.0, true);
             let base_dir = match block.dir {
@@ -494,6 +505,7 @@ impl EditorLayout {
             y += height + BLOCK_GAP;
         }
 
+        self.last_rebuilt_blocks = rebuilt_count;
         self.content_height = (y + PAD_Y).max(120.0);
     }
 
@@ -846,6 +858,7 @@ impl EditorLayout {
             let Some(block) = doc.blocks.get(bi) else {
                 continue;
             };
+            out.painted_blocks += 1;
             if bl.kind == BlockKind::HorizontalRule {
                 out.decor.push(PaintDecor {
                     kind: DecorKind::HorizontalRule,

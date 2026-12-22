@@ -209,7 +209,13 @@ fn unescape(text: &str) -> String {
 }
 /// An RFC 5322 addr-spec: a dot-atom or quoted local part, then a domain of
 /// non-empty labels (internationalized names allowed) or an address literal.
+/// Rejects zero-width, bidi, control, format, full-width, and ASCII-folding
+/// confusable characters so look-alike addresses are always invalid and never
+/// silently cleaned into a different valid address (C1).
 fn valid_address(addr: &str) -> bool {
+    if addr.chars().any(crate::avatar::is_confusable_email_char) {
+        return false;
+    }
     let Some(at) = addr.rfind('@') else { return false };
     let (local, domain) = (&addr[..at], &addr[at + 1..]);
     let atom = |part: &str, ok: &dyn Fn(char) -> bool| {

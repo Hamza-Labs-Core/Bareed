@@ -388,10 +388,10 @@ pub fn finish(draft: &mut Value) -> Result<()> {
         }
     }
     if draft["richDoc"].is_object() {
-        let doc = crate::rich_editor::RichDocument::open_from_draft(
+        let doc = crate::rich_editor::RichDocument::try_open_from_draft(
             draft["editorText"].as_str().unwrap_or(""),
             draft,
-        );
+        )?;
         let mut plain = doc.to_plain_text();
         if doc.plain_text_mode {
             if let Some(quote_text) = draft["quoteText"].as_str().filter(|s| !s.is_empty()) {

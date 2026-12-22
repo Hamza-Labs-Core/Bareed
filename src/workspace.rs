@@ -2277,20 +2277,53 @@ impl Workspace {
         let mut to_fetch = Vec::new();
         for fi in 0..3 {
             let Some(f) = self.fields.get(fi) else { continue };
-            for (name, addr) in parse_recipient_entries(f.value.as_str()) {
-                let policy = self.recipient_chip_avatar_policy(fi, &addr);
-                let av = self.resolve_ui_avatar(&acct, &name, &addr, &policy);
-                to_fetch.push((name.clone(), addr.clone()));
-                let chip = RecipientChip {
-                    field_index: fi as i32,
-                    name: name.into(),
-                    address: addr.into(),
-                    avatar_photo: av.slint_image(),
-                    has_avatar_photo: av.photo.is_some(),
-                    avatar_initials: av.initials.as_str().into(),
-                    avatar_bg: av.slint_bg(),
-                    avatar_fg: av.slint_fg(),
-                    invalid: false,
+            let mut seen_valid = std::collections::HashSet::new();
+            let mut seen_invalid = std::collections::HashSet::new();
+            for item in crate::provider::mime::parse_mailbox_list(f.value.as_str()) {
+                let chip = match item {
+                    crate::provider::mime::ParsedMailbox::Valid { name, address, .. } => {
+                        let norm = avatar::normalize_email(&address);
+                        if norm.is_empty() || !seen_valid.insert(norm) {
+                            continue;
+                        }
+                        let policy = self.recipient_chip_avatar_policy(fi, &address);
+                        let av = self.resolve_ui_avatar(&acct, &name, &address, &policy);
+                        to_fetch.push((name.clone(), address.clone()));
+                        RecipientChip {
+                            field_index: fi as i32,
+                            name: name.into(),
+                            address: address.into(),
+                            avatar_photo: av.slint_image(),
+                            has_avatar_photo: av.photo.is_some(),
+                            avatar_initials: av.initials.as_str().into(),
+                            avatar_bg: av.slint_bg(),
+                            avatar_fg: av.slint_fg(),
+                            invalid: false,
+                        }
+                    }
+                    crate::provider::mime::ParsedMailbox::Invalid { raw } => {
+                        // C1: keep invalid / format-char / confusable addresses verbatim as
+                        // visible invalid chips with NO photo lookup and NO contact matching!
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || !trimmed.contains('@')
+                            || !seen_invalid.insert(trimmed.to_lowercase())
+                        {
+                            continue;
+                        }
+                        let av = ResolvedAvatar::initials_only("", trimmed);
+                        RecipientChip {
+                            field_index: fi as i32,
+                            name: "".into(),
+                            address: trimmed.into(),
+                            avatar_photo: av.slint_image(),
+                            has_avatar_photo: false,
+                            avatar_initials: av.initials.as_str().into(),
+                            avatar_bg: av.slint_bg(),
+                            avatar_fg: av.slint_fg(),
+                            invalid: true,
+                        }
+                    }
                 };
                 match fi {
                     0 => to_chips.push(chip.clone()),
@@ -8417,7 +8450,9 @@ impl Workspace {
                     .remove_account_target
                     .clone()
                     .ok_or(crate::i18n::tr("Select an account first."))?;
-                // N4 & N12: recheck compose sessions right before final account removal.
+                // N4, N12 & Q1: recheck compose sessions and freeze all sessions for
+                // `account` BEFORE dispatching removal so no edits/attachments/From switches
+                // can race with the in-flight remove-account job.
                 match crate::compose_pane::check_close_safety(Some(&account)) {
                     crate::compose_pane::CloseSafety::ActiveWork => {
                         crate::compose_pane::surface_dirty_draft(Some(&account));
@@ -8427,7 +8462,12 @@ impl Workspace {
                         crate::compose_pane::surface_dirty_draft(Some(&account));
                         return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
                     }
-                    crate::compose_pane::CloseSafety::Safe => {}
+                    crate::compose_pane::CloseSafety::Safe => {
+                        if !crate::compose_pane::begin_account_removal(&account) {
+                            crate::compose_pane::surface_dirty_draft(Some(&account));
+                            return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                        }
+                    }
                 }
                 return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
             }
@@ -8519,7 +8559,12 @@ impl Workspace {
                     .into());
                 }
                 let allow_unsaved = !current_fp.is_empty();
-                return Ok(Some(json!({"op":"exit-app","allowUnsavedDrafts":allow_unsaved})));
+                let req = if allow_unsaved {
+                    json!({"op":"exit-app","allowUnsavedDrafts":true})
+                } else {
+                    json!({"op":"exit-app"})
+                };
+                return Ok(Some(req));
             }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
@@ -9965,21 +10010,22 @@ impl Workspace {
         };
         let (to, subject, body) = match action {
             "Edit" => (
-                crate::bidi::strip_bidi_controls(&val(&v, "/to")),
+                // C1: keep stored recipient strings verbatim (never strip bidi/format chars
+                // into a different valid address).
+                val(&v, "/to"),
                 crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
                 v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
             ),
             "Reply" => (
-                crate::bidi::strip_bidi_controls(
-                    v.pointer("/replyTo/0/emailAddress/address")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&val(&v, "/from/emailAddress/address")),
-                ),
+                v.pointer("/replyTo/0/emailAddress/address")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| val(&v, "/from/emailAddress/address")),
                 format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                 String::new(),
             ),
             "Reply all" => (
-                crate::bidi::strip_bidi_controls(&reply_all(&v, &self.current().email).0),
+                reply_all(&v, &self.current().email).0,
                 format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                 String::new(),
             ),
@@ -10021,9 +10067,14 @@ impl Workspace {
             self.draft_base["afterReply"] = step.clone();
         }
         let body = signed_body(action, &body, self.current());
+        if action == "Edit" {
+            // Q3: never silently truncate a stored draft (>10,000 paragraphs or >2 MiB);
+            // refuse with a clear message and leave the stored draft untouched.
+            crate::rich_editor::RichDocument::try_open_from_draft(&body, &self.draft_base)?;
+        }
         if crate::compose_pane::is_installed() {
-            let cc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"));
-            let bcc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"));
+            let cc = val(&self.draft_base, "/cc");
+            let bcc = val(&self.draft_base, "/bcc");
             let has_quote = self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true;
             let quote_summary = if has_quote {
                 let q = val(&v, "/subject");
@@ -10125,8 +10176,8 @@ impl Workspace {
             "New message",
             vec![
                 field("To", to),
-                field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
-                field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
+                field("Cc", val(&self.draft_base, "/cc")),
+                field("Bcc", val(&self.draft_base, "/bcc")),
                 field("Subject", subject),
             ],
             Some(body),
@@ -14294,10 +14345,9 @@ mod event_form_tests {
 }
 
 /// "Name <address>", quoting a name that would otherwise read as several recipients.
+/// Keeps `raw_addr` verbatim (never strips bidi/format chars into another valid address, C1).
 fn mailbox(entry: &Value) -> Option<(String, String)> {
-    let raw_addr = entry.pointer("/emailAddress/address")?.as_str()?.trim();
-    let address = crate::bidi::strip_bidi_controls(raw_addr);
-    let address = address.trim();
+    let address = entry.pointer("/emailAddress/address")?.as_str()?.trim();
     if address.is_empty() {
         return None;
     }
@@ -14311,7 +14361,12 @@ fn mailbox(entry: &Value) -> Option<(String, String)> {
     } else {
         format!("{name} <{address}>")
     };
-    Some((avatar::normalize_email(address), text))
+    let key = if avatar::address_photo_eligible(address) {
+        avatar::normalize_email(address)
+    } else {
+        address.to_lowercase()
+    };
+    Some((key, text))
 }
 
 /// The To and Cc lines of a reply to everyone: the sender (or Reply-To) and the

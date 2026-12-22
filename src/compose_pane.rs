@@ -558,6 +558,7 @@ pub struct DraftSession {
     pub cached_a11y_words: i32,
     pub last_a11y_anchor: i32,
     pub last_a11y_focus: i32,
+    pub last_painted_blocks: usize,
     pub files: Vec<SessionFile>,
     /// Retains removed inline pictures while undo/redo can still restore them
     /// (bounded to `MAX_PICTURE_VAULT_BYTES`, keyed with insertion sequence for LRU eviction).
@@ -622,9 +623,28 @@ impl DraftSession {
                 picture_vault.insert(f.id.clone(), (vault_seq, f.clone()));
             }
         }
-        let (to_c, to_i) = split_committed_and_input(&init.to);
-        let (cc_c, cc_i) = split_committed_and_input(&init.cc);
-        let (bcc_c, bcc_i) = split_committed_and_input(&init.bcc);
+        let commit_prefilled = |raw: &str| -> (Vec<String>, String) {
+            let mut committed = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for seg in crate::provider::mime::split_mailbox_segments(raw) {
+                let trimmed = seg.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = if is_valid_recipient_entry(trimmed) {
+                    avatar::normalize_email(&split_display_and_email(trimmed).1)
+                } else {
+                    trimmed.to_lowercase()
+                };
+                if !key.is_empty() && seen.insert(key) {
+                    committed.push(trimmed.to_owned());
+                }
+            }
+            (committed, String::new())
+        };
+        let (to_c, to_i) = commit_prefilled(&init.to);
+        let (cc_c, cc_i) = commit_prefilled(&init.cc);
+        let (bcc_c, bcc_i) = commit_prefilled(&init.bcc);
 
         let mut recipients = ComposeRecipientState::default();
         recipients.init_from_prefilled(
@@ -671,6 +691,7 @@ impl DraftSession {
             cached_a11y_words: 0,
             last_a11y_anchor: -1,
             last_a11y_focus: -1,
+            last_painted_blocks: 0,
             files: init.files,
             picture_vault,
             vault_seq,
@@ -718,6 +739,7 @@ impl DraftSession {
             || self.key_change.is_some()
             || self.pending_close_after_attach
             || self.pending_send_after_attach.is_some()
+            || is_account_removing(&self.account)
     }
 
     /// True if any To/Cc/Bcc field holds an invalid committed chip or invalid non-empty input.
@@ -753,9 +775,13 @@ impl DraftSession {
         }
     }
 
-    /// True if discarding this draft would lose user input or attachments.
+    /// True if discarding this draft would lose user input or attachments (including
+    /// files currently being read/attached off-thread, Q5).
     pub fn would_lose_content(&self) -> bool {
-        if self.lifecycle.is_dirty() || self.lifecycle.has_active_io() || self.key_change.is_some()
+        if self.lifecycle.is_dirty()
+            || self.lifecycle.has_active_io()
+            || self.attaching > 0
+            || self.key_change.is_some()
         {
             return true;
         }
@@ -939,7 +965,9 @@ impl DraftSession {
     }
 
     /// Drops picture vault entries no longer reachable from `doc` or its undo/redo
-    /// history, and caps total retained vault bytes at `MAX_PICTURE_VAULT_BYTES`.
+    /// history, caps total retained vault bytes at `MAX_PICTURE_VAULT_BYTES`, and
+    /// drops undo/redo history entries referencing any evicted picture so undo never
+    /// restores a broken picture without bytes (N17 & Q2).
     pub fn prune_picture_vault(&mut self) {
         let reachable = self.doc.all_reachable_picture_ids();
         self.picture_vault.retain(|id, _| reachable.contains(id));
@@ -961,12 +989,21 @@ impl DraftSession {
                 })
                 .collect();
             evictable.sort_by_key(|(seq, _, _)| *seq);
+            let mut evicted = std::collections::HashSet::new();
             for (_, id, sz) in evictable {
                 if total_bytes <= MAX_PICTURE_VAULT_BYTES {
                     break;
                 }
                 self.picture_vault.remove(&id);
+                evicted.insert(id);
                 total_bytes = total_bytes.saturating_sub(sz);
+            }
+            if !evicted.is_empty() {
+                // Q2: drop undo/redo entries that need the evicted bytes so undo stops
+                // cleanly instead of restoring a picture that can't be saved or sent.
+                self.doc.drop_history_referencing_pictures(&evicted);
+                let still_reachable = self.doc.all_reachable_picture_ids();
+                self.picture_vault.retain(|id, _| still_reachable.contains(id));
             }
         }
     }
@@ -1057,7 +1094,9 @@ impl DraftSession {
         self.chips_rev = self.chips_rev.wrapping_add(1);
         self.mark_dirty();
 
-        if let Some(q) = trailing_autocomplete_query(&combined) {
+        if let Some(q) = trailing_autocomplete_query(&combined)
+            .filter(|q| !q.chars().any(crate::avatar::is_confusable_email_char))
+        {
             self.recipients.mark_stale_for_query(fi, &q);
             Some((self.account.clone(), q))
         } else {
@@ -1068,7 +1107,8 @@ impl DraftSession {
     }
 
     /// Switches the `From` account on a new unsaved non-reply draft, locked during
-    /// any active save/send (N2) and invalidating layout cache when swapping signature (N16).
+    /// any active save/send (N2) or account removal (Q1), and invalidating both layout
+    /// and accessibility caches when swapping signature (N16 & Q7).
     pub fn switch_account(&mut self, idx: usize) -> bool {
         if !self.can_switch_account
             || self.draft_id.is_some()
@@ -1080,7 +1120,7 @@ impl DraftSession {
         let Some(next) = self.accounts.get(idx).cloned() else {
             return false;
         };
-        if next.id == self.account {
+        if next.id == self.account || is_account_removing(&next.id) {
             return false;
         }
         let untouched_body = self.doc.to_plain_text() == self.initial_body;
@@ -1100,8 +1140,10 @@ impl DraftSession {
             self.doc.default_rtl = default_rtl;
             self.doc.plain_text_mode = plain_mode;
             self.initial_body = next_body;
-            // Invalidate layout cache so the new document at revision 0 always re-shapes (N16).
+            // Invalidate layout & accessibility caches so the new document at revision 0
+            // always re-shapes and refreshes screen-reader text/word count (N16 & Q7).
             self.last_layout_rev = u64::MAX;
+            self.cached_a11y_rev = u64::MAX;
         }
         true
     }
@@ -1209,6 +1251,58 @@ thread_local! {
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     static RICH_CLIPBOARD: RefCell<Option<RichClipboardEntry>> = const { RefCell::new(None) };
     static CLIPBOARD_PORT: RefCell<Rc<dyn ClipboardPort>> = RefCell::new(Rc::new(OsClipboardPort));
+    static REMOVING_ACCOUNTS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// True while a `remove-account` job is currently in flight for `account` (Q1).
+pub fn is_account_removing(account: &str) -> bool {
+    REMOVING_ACCOUNTS.with(|r| r.borrow().contains(account))
+}
+
+/// Freezes all open compose sessions for `account` before dispatching `remove-account`
+/// and blocks switching `From` into `account` while removal runs (Q1).
+/// Returns `false` if any session for `account` currently has active work or unsaved edits.
+pub fn begin_account_removal(account: &str) -> bool {
+    if check_close_safety(Some(account)) != CloseSafety::Safe {
+        return false;
+    }
+    REMOVING_ACCOUNTS.with(|r| {
+        r.borrow_mut().insert(account.to_owned());
+    });
+    let affected: Vec<u64> = SESSIONS.with(|s| {
+        s.borrow()
+            .iter()
+            .filter(|d| d.account == account)
+            .map(|d| d.id)
+            .collect()
+    });
+    for id in affected {
+        refresh_session(id);
+    }
+    true
+}
+
+/// Finishes an in-flight `remove-account` operation for `account` (Q1):
+/// on success, closes all sessions and clears cached rich clipboard data for `account`;
+/// on failure or cancellation, unfreezes all sessions for `account`.
+pub fn finish_account_removal(account: &str, succeeded: bool) {
+    REMOVING_ACCOUNTS.with(|r| {
+        r.borrow_mut().remove(account);
+    });
+    if succeeded {
+        close_account(account);
+    } else {
+        let affected: Vec<u64> = SESSIONS.with(|s| {
+            s.borrow()
+                .iter()
+                .filter(|d| d.account == account)
+                .map(|d| d.id)
+                .collect()
+        });
+        for id in affected {
+            refresh_session(id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1367,9 +1461,17 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
                 if s.is_frozen() {
                     return false;
                 }
-                s.doc.accessible_set_value(v.as_str());
-                s.mark_dirty();
-                true
+                match s.doc.try_accessible_set_value(v.as_str()) {
+                    Ok(()) => {
+                        s.sync_inline_pictures();
+                        s.mark_dirty();
+                        true
+                    }
+                    Err(e) => {
+                        s.status = i18n::tr(e).to_owned();
+                        true
+                    }
+                }
             })
             .unwrap_or(false);
             if changed {
@@ -1409,6 +1511,7 @@ pub fn uninstall_for_test() {
     HOST.with(|h| *h.borrow_mut() = None);
     RICH_CLIPBOARD.with(|c| *c.borrow_mut() = None);
     CLIPBOARD_PORT.with(|c| *c.borrow_mut() = Rc::new(OsClipboardPort));
+    REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
 }
 
 /// Installs OS drag-and-drop (`DroppedFile`, `HoveredFile`) and IME (`WindowEvent::Ime`)
@@ -1547,12 +1650,22 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Commit(text) => {
-                        with_session(id, |s| {
-                            s.doc.ime_commit(text);
-                            s.mark_dirty();
-                        });
+                        let committed_ok = with_session(id, |s| match s.doc.try_ime_commit(text) {
+                            Ok(()) => {
+                                s.sync_inline_pictures();
+                                s.mark_dirty();
+                                true
+                            }
+                            Err(e) => {
+                                s.status = i18n::tr(e).to_owned();
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
                         refresh_session(id);
-                        queue_spell_debounced(id);
+                        if committed_ok {
+                            queue_spell_debounced(id);
+                        }
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Disabled => {
@@ -1847,6 +1960,7 @@ fn close_compose_window(win: ComposeWindow) {
 
 /// Closes all popped-out compose windows and clears sessions on app shutdown.
 pub fn close_all() {
+    REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
     let sessions = SESSIONS.with(|s| std::mem::take(&mut *s.borrow_mut()));
     HOST.with(|h| {
         if let Some(host) = h.borrow().as_ref() {
@@ -2266,15 +2380,17 @@ pub fn prompt_proton_key_change_for_draft(account: &str, result: &Value) -> bool
 }
 
 /// Handles a pop-out window's OS close request (`X` button or `Alt+F4`).
-/// Always keeps the window open while sending or while unsaved changes exist —
-/// a second close click NEVER silently discards unsaved work!
+/// Always keeps the window open while sending, attaching files (Q5), removing the
+/// account (Q1), or while unsaved changes exist — a second close click NEVER silently
+/// discards unsaved work!
 pub fn handle_popout_close_request(id: u64) -> slint::CloseRequestResponse {
     let keep = with_session(id, |s| {
-        if s.lifecycle.is_frozen() {
+        if s.is_frozen() {
             s.status = i18n::tr("Wait for this message to finish sending.").to_owned();
             return true;
         }
-        if s.key_change.is_some() {
+        if s.attaching > 0 {
+            s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
             return true;
         }
         if s.would_lose_content() {
@@ -2613,6 +2729,10 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                     s.status = i18n::tr("Wait for this message to finish sending.").to_owned();
                     return (true, true);
                 }
+                if s.attaching > 0 {
+                    s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
+                    return (true, true);
+                }
                 if s.would_lose_content() {
                     s.discard_confirm = true;
                     (true, true)
@@ -2634,8 +2754,20 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             return;
         }
         "discard-confirm" => {
-            let frozen = with_session(id, |s| s.is_frozen()).unwrap_or(false);
-            if !frozen {
+            let blocked = with_session(id, |s| {
+                if s.is_frozen() {
+                    return true;
+                }
+                if s.attaching > 0 {
+                    s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if blocked {
+                refresh_session(id);
+            } else {
                 remove_session(id);
             }
             return;
@@ -2810,10 +2942,10 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                 s.doc.set_block_kind(next);
                 s.mark_dirty();
             }
-            "hr" => {
-                s.doc.insert_horizontal_rule();
-                s.mark_dirty();
-            }
+            "hr" => match s.doc.try_insert_horizontal_rule() {
+                Ok(()) => s.mark_dirty(),
+                Err(e) => s.status = i18n::tr(e).to_owned(),
+            },
             "clear" => {
                 s.doc.clear_formatting();
                 s.mark_dirty();
@@ -3444,12 +3576,18 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
         }
         if is_key(Key::Return) && !ctrl && !alt {
             let had_sel = !s.doc.selection.is_collapsed();
-            s.doc.insert_newline();
-            if had_sel {
-                s.sync_inline_pictures();
+            match s.doc.try_insert_newline() {
+                Ok(()) => {
+                    if had_sel {
+                        s.sync_inline_pictures();
+                    }
+                    s.mark_dirty();
+                    edited = true;
+                }
+                Err(e) => {
+                    s.status = i18n::tr(e).to_owned();
+                }
             }
-            s.mark_dirty();
-            edited = true;
             return true;
         }
         // Printable character input
@@ -3783,21 +3921,23 @@ pub(crate) fn paste_rich_entry_into_session(id: u64, entry: &RichClipboardEntry)
         let mut staged_files = Vec::new();
         let mut projected_bytes = s.bytes;
         let mut projected_count = s.files.len();
-        let remapped = entry.payload.with_remapped_pictures(|old_id| {
+        let remapped = match entry.payload.try_with_remapped_pictures(|old_id| {
             let src = entry
                 .pictures
                 .get(old_id)
                 .or_else(|| s.files.iter().find(|f| f.id == old_id))
-                .or_else(|| s.picture_vault.get(old_id).map(|(_, f)| f))?;
+                .or_else(|| s.picture_vault.get(old_id).map(|(_, f)| f))
+                .ok_or("Paste is too large for this message.")?;
             let raw = src
                 .raw_bytes
                 .clone()
-                .or_else(|| src.picked.as_ref().map(|p| Arc::new(p.bytes.clone())))?;
+                .or_else(|| src.picked.as_ref().map(|p| Arc::new(p.bytes.clone())))
+                .ok_or("Paste is too large for this message.")?;
             let size = raw.len() as u64;
             if projected_count >= attachments::MAX_FILES
                 || projected_bytes + size > attachments::SEND_LIMIT
             {
-                return None;
+                return Err("Paste is too large for this message.");
             }
             let picked = attachments::stage(&src.name, (*raw).clone());
             let new_id = picked.id.clone();
@@ -3813,8 +3953,16 @@ pub(crate) fn paste_rich_entry_into_session(id: u64, entry: &RichClipboardEntry)
             projected_bytes += size;
             projected_count += 1;
             staged_files.push(new_file);
-            Some(new_id)
-        });
+            Ok(new_id)
+        }) {
+            Ok(r) => r,
+            Err(msg) => {
+                // Q4: All-or-nothing when any pasted picture exceeds attachment limits
+                // (leave document, selection, and files completely untouched).
+                s.status = i18n::tr(msg).to_owned();
+                return false;
+            }
+        };
         match s.doc.try_paste_rich(&remapped) {
             Ok(()) => {
                 for nf in staged_files {
@@ -4237,9 +4385,17 @@ pub(crate) fn pop_out_session(id: u64) {
             if s.is_frozen() {
                 return false;
             }
-            s.doc.accessible_set_value(v.as_str());
-            s.mark_dirty();
-            true
+            match s.doc.try_accessible_set_value(v.as_str()) {
+                Ok(()) => {
+                    s.sync_inline_pictures();
+                    s.mark_dirty();
+                    true
+                }
+                Err(e) => {
+                    s.status = i18n::tr(e).to_owned();
+                    true
+                }
+            }
         })
         .unwrap_or(false);
         if changed {
@@ -4549,6 +4705,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         let view_top = (s.scroll_y - overscan).max(0.0);
         let view_bottom = s.scroll_y + s.viewport_h.max(300.0) + overscan;
         let paint = s.layout.paint_visible(&s.doc, &s.misspellings, view_top, view_bottom);
+        s.last_painted_blocks = paint.painted_blocks;
         s.spell_rects = paint.spell_rects.clone();
         let fmt = s.doc.active_format();
 

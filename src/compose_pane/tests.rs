@@ -2508,6 +2508,33 @@ fn n14_long_draft_typing_perf_benchmark() {
     let elapsed = t0.elapsed();
     let per_key_ms = elapsed.as_secs_f64() * 1000.0 / 25.0;
 
+    // Q9: Deterministic assertions (no reliance on wall-clock time):
+    // Type one single keystroke and verify ONLY the single edited block was re-laid out,
+    // ONLY visible blocks were painted, and chips/files models were not rebuilt!
+    let (chips_before, files_before) = with_session(id, |s| (s.chips_rev, s.files_rev)).unwrap();
+    let _ = handle_key_pressed(id, "!", false, false, false);
+    let (rebuilt_blocks, painted_blocks, total_blocks, chips_after, files_after) =
+        with_session(id, |s| {
+            (
+                s.layout.last_rebuilt_blocks(),
+                s.last_painted_blocks,
+                s.doc.blocks.len(),
+                s.chips_rev,
+                s.files_rev,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        rebuilt_blocks, 1,
+        "Q9: typing one character must re-shape ONLY the single edited block, not {rebuilt_blocks}"
+    );
+    assert!(
+        painted_blocks > 0 && painted_blocks < 80 && total_blocks >= 1350,
+        "Q9: only visible blocks should be painted (painted={painted_blocks}, total={total_blocks})"
+    );
+    assert_eq!(chips_after, chips_before, "typing must not rebuild recipient chips");
+    assert_eq!(files_after, files_before, "typing must not rebuild file rows");
+
     // Verify viewport culling (only visible runs painted, not all 1350+ paragraphs!)
     let visible_runs = ui.get_compose_runs().row_count();
     assert!(
@@ -2567,6 +2594,16 @@ fn n4_shared_close_safety_covers_attaching_and_exit_save_draft_offer() {
     assert_eq!(ui.get_form().as_str(), "Exit Bareed?");
     let save_req = ws.submit("Save draft", &ui).unwrap().unwrap();
     assert_eq!(save_req["op"], "exit-save-drafts");
+
+    // C2: Explicitly choosing "Exit" on unsaved-drafts prompt sets allowUnsavedDrafts: true,
+    // while choosing "Exit" when no drafts are dirty omits the key (exact {"op":"exit-app"}).
+    let exit_unsaved = ws.submit("Exit", &ui).unwrap().unwrap();
+    assert_eq!(exit_unsaved, json!({"op":"exit-app","allowUnsavedDrafts":true}));
+    ws.close_form(&ui);
+    close_all();
+    assert!(ws.confirm_exit_with_outbox(1, &ui));
+    let exit_clean = ws.submit("Exit", &ui).unwrap().unwrap();
+    assert_eq!(exit_clean, json!({"op":"exit-app"}));
 }
 
 #[test]
@@ -2971,4 +3008,664 @@ fn n17_picture_vault_prunes_unreachable_and_caps_total_bytes() {
             "oldest non-active vault entry must be evicted first"
         );
     });
+
+    // Q2: Undo after eviction must stop cleanly without restoring evicted `big-0`,
+    // and saving + building the outgoing message must succeed!
+    while with_session(id, |s| s.doc.can_undo()).unwrap() {
+        handle_action(id, "undo", "");
+        let pics = with_session(id, |s| s.doc.pictures()).unwrap();
+        assert!(
+            !pics.iter().any(|p| p == "big-0"),
+            "N17/Q2: undo must never restore evicted big-0"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let acct = store.accounts().unwrap()[0].id.clone();
+    with_session(id, |s| {
+        s.account = acct.clone();
+        s.committed_recipients[0] = vec!["alice@example.test".into()];
+        s.subject = "After eviction undo".into();
+    });
+    let (save_req, _) = with_session(id, |s| s.build_job("draft", false, None)).unwrap();
+    let saved = crate::jobs::execute(&store, &acct, save_req).unwrap();
+    assert!(saved["error"].is_null(), "save after eviction undo failed: {saved}");
+    let (send_req, _) = with_session(id, |s| s.build_job("send", false, None)).unwrap();
+    let sent = crate::jobs::execute(&store, &acct, send_req).unwrap();
+    assert!(sent["error"].is_null(), "send after eviction undo failed: {sent}");
+}
+
+// =========================================================================
+// Third review (Q1–Q9) + Cross-account rich paste verification
+// =========================================================================
+
+#[test]
+fn q1_account_removal_freezes_sessions_refuses_from_switch_and_unfreezes_on_failure() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let acct = ws.current().id.clone();
+
+    // Open a clean saved pop-out draft belonging to `acct`.
+    let mut init = sample_init(&acct, "sample");
+    init.draft_id = Some("saved-clean".into());
+    init.body = "Original".into();
+    let pop_id = open_draft(init, Some(&ws));
+    pop_out_session(pop_id);
+
+    // Open a second draft on another account that has `acct` in its From switcher.
+    let mut other = sample_init("other-acct", "sample");
+    other.accounts = vec![
+        ComposeAccountChoice {
+            id: "other-acct".into(),
+            email: "other@example.test".into(),
+            label: "other@example.test".into(),
+            provider: "sample".into(),
+            signature: crate::signature::Signature::default(),
+        },
+        ComposeAccountChoice {
+            id: acct.clone(),
+            email: "removing@example.test".into(),
+            label: "removing@example.test".into(),
+            provider: "sample".into(),
+            signature: crate::signature::Signature::default(),
+        },
+    ];
+    other.can_switch_account = true;
+    let other_id = open_draft(other, Some(&ws));
+
+    // Start account removal via Workspace ("Remove account" -> "Remove").
+    ws.command("Accounts", &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    ws.command("Remove account", &ui).unwrap();
+    let req = ws.submit("Remove", &ui).unwrap().unwrap();
+    assert_eq!(req["op"], "remove-account");
+
+    // 1. Pop-out for `acct` MUST be frozen while removal is in flight: typing & attaching refused!
+    assert!(
+        with_session(pop_id, |s| s.is_frozen()).unwrap(),
+        "clean pop-out must be frozen while account removal is in flight"
+    );
+    let _ = handle_key_pressed(pop_id, "X", false, false, false);
+    assert_eq!(
+        with_session(pop_id, |s| s.doc.to_plain_text()).unwrap(),
+        "Original",
+        "typing into a pop-out while account removal is running must be rejected"
+    );
+
+    // 2. Switching From INTO the removing account MUST be refused!
+    handle_switch_account(other_id, 1);
+    assert_eq!(
+        with_session(other_id, |s| s.account.clone()).unwrap(),
+        "other-acct",
+        "switching From into an account being removed must be refused"
+    );
+
+    // 3. On removal failure, sessions unfreeze and switching From works again!
+    finish_account_removal(&acct, false);
+    assert!(!with_session(pop_id, |s| s.is_frozen()).unwrap());
+    let _ = handle_key_pressed(pop_id, "Y", false, false, false);
+    assert!(with_session(pop_id, |s| s.doc.to_plain_text()).unwrap().contains('Y'));
+    handle_switch_account(other_id, 1);
+    assert_eq!(with_session(other_id, |s| s.account.clone()).unwrap(), acct);
+
+    // 4. On removal success, all sessions for `acct` are closed cleanly.
+    finish_account_removal(&acct, true);
+    assert_eq!(open_draft_count(), 0);
+}
+
+#[test]
+fn q2_evicted_picture_history_dropped_so_undo_never_breaks_save_or_send() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let acct = store.accounts().unwrap()[0].id.clone();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let png = tiny_png_bytes();
+    let mut init = sample_init(&acct, "sample");
+    init.to = "alice@example.test".into();
+    init.subject = "Undo eviction safety".into();
+    init.body = "Start ".into();
+    let id = open_draft(init, None);
+
+    // Insert 4 huge pictures (10 MiB each -> 40 MiB > 32 MiB vault cap) and delete each,
+    // so `big-0` is evicted from `picture_vault`, while keeping a valid final picture `keep-pic`
+    // (small real PNG) in a later edit.
+    with_session(id, |s| {
+        for i in 0..4 {
+            let pid = format!("big-{i}");
+            let big = Arc::new(vec![0u8; 10 * 1024 * 1024]);
+            s.doc.insert_picture(&pid, "Big", Some(10), Some(10));
+            s.vault_seq += 1;
+            s.picture_vault.insert(
+                pid.clone(),
+                (
+                    s.vault_seq,
+                    SessionFile {
+                        id: pid,
+                        name: format!("big{i}.png"),
+                        size: big.len() as u64,
+                        kind: AttachmentKind::InlineBody,
+                        picked: None,
+                        raw_bytes: Some(big),
+                        preview: None,
+                    },
+                ),
+            );
+            s.doc.backspace();
+        }
+        s.prune_picture_vault();
+        assert!(!s.picture_vault.contains_key("big-0"));
+    });
+
+    // Also insert and delete a small real PNG after eviction.
+    let small = attachments::stage_with_id("small-ok", "ok.png", png.clone());
+    with_session(id, |s| s.attaching = 1);
+    finish_picture_insert(id, Ok(Some(small)));
+    handle_key_pressed(id, &char::from(Key::Backspace).to_string(), false, false, false);
+
+    // Undo all the way back as far as history allows — EVERY state must save & send cleanly!
+    while with_session(id, |s| s.doc.can_undo()).unwrap() {
+        handle_action(id, "undo", "");
+        let pics = with_session(id, |s| s.doc.pictures()).unwrap();
+        assert!(
+            !pics.iter().any(|p| p == "big-0"),
+            "undo must never restore evicted picture big-0 (pics={pics:?})"
+        );
+    }
+
+    // Save through real Store + jobs::execute, then build & send outgoing message!
+    let (save_req, _) = with_session(id, |s| s.build_job("draft", false, None)).unwrap();
+    let saved = crate::jobs::execute(&store, &acct, save_req)
+        .expect("saving after undo must succeed");
+    assert!(saved["error"].is_null(), "save error: {saved}");
+
+    let (send_req, _) = with_session(id, |s| s.build_job("send", false, None)).unwrap();
+    let sent = crate::jobs::execute(&store, &acct, send_req)
+        .expect("sending after undo must succeed");
+    assert!(sent["error"].is_null(), "send error: {sent}");
+}
+
+#[test]
+fn q3_drafts_over_10000_paragraphs_are_never_silently_truncated() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let acct = ws.current().id.clone();
+
+    // Build a stored draft with 10,050 paragraphs (> MAX_BLOCKS = 10,000) using the real
+    // RichDocument serializer so `richDoc` deserializes cleanly into `StoredRichDoc`!
+    let long_body: String = (0..10_050).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n");
+    let big_doc = RichDocument::from_plain_text(&long_body);
+    let mut draft_record = json!({
+        "to": "alice@example.test",
+        "subject": "Huge draft",
+        "body": long_body,
+    });
+    big_doc.save_to_draft(&mut draft_record);
+
+    // 1. compose::finish on a >10,000-block richDoc must REFUSE cleanly rather than silently cutting to 10,000!
+    let mut finish_copy = draft_record.clone();
+    let finish_res = crate::compose::finish(&mut finish_copy);
+    assert!(
+        finish_res.is_err(),
+        "compose::finish must refuse >10,000-block richDoc rather than silently truncating"
+    );
+
+    // 2. Trying to open via Workspace Edit must refuse with a clear message and leave the stored draft untouched!
+    let stored = store.store_item(&acct, "drafts", draft_record, false).unwrap();
+    let stored_id = crate::store::val(&stored, "/id");
+    ws.refresh(&ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let folders = ui.get_folders();
+    let draft_idx = (0..folders.row_count())
+        .find(|&i| folders.row_data(i).unwrap().name.as_str() == "Drafts")
+        .unwrap();
+    ws.pick_folder(draft_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let rows = ui.get_rows();
+    let row_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().title.as_str().contains("Huge draft"))
+        .unwrap();
+    ws.pick(row_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+
+    let edit_res = ws.command("Edit", &ui);
+    if edit_res.is_ok() {
+        pump_reader(&mut ws, &ui, &store);
+    }
+    let opened = SESSIONS.with(|s| {
+        s.borrow()
+            .iter()
+            .any(|d| d.draft_id.as_deref() == Some(stored_id.as_str()))
+    });
+    assert!(!opened, "over-limit draft must not open truncated in the rich editor");
+    assert!(
+        edit_res.is_err() || ui.get_status().as_str().contains("too large"),
+        "refusing an over-limit draft must report a clear message, got status: {}",
+        ui.get_status()
+    );
+    // Stored draft on disk must remain 100% untouched with all 10,050 lines!
+    let still_stored = store.record(&acct, "drafts", &stored_id).unwrap();
+    assert!(still_stored["body"].as_str().unwrap().contains("L10049"));
+    assert_eq!(
+        still_stored["richDoc"]["blocks"].as_array().unwrap().len(),
+        10_050
+    );
+}
+
+#[test]
+fn q4_rich_paste_near_attachment_limit_is_all_or_nothing() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let png = tiny_png_bytes();
+    let mut src_init = sample_init("a1", "sample");
+    src_init.body = "RichText ".into();
+    let src_id = open_draft(src_init, None);
+    let pic = attachments::stage_with_id("pic-q4", "photo.png", png.clone());
+    with_session(src_id, |s| s.attaching = 1);
+    finish_picture_insert(src_id, Ok(Some(pic)));
+    with_session(src_id, |s| s.doc.select_all());
+    copy_to_clipboard(src_id, false);
+    let clip = RICH_CLIPBOARD.with(|c| c.borrow().clone()).unwrap();
+
+    // Destination draft is 10 bytes below SEND_LIMIT, with "KeepMe" selected!
+    let mut dst_init = sample_init("a1", "sample");
+    dst_init.body = "KeepMe intact".into();
+    let dst_id = open_draft(dst_init, None);
+    with_session(dst_id, |s| {
+        s.bytes = attachments::SEND_LIMIT - 10;
+        s.doc.set_selection(DocSelection {
+            anchor: DocPos::new(0, 0),
+            focus: DocPos::new(0, 6),
+        });
+    });
+
+    assert!(
+        !paste_rich_entry_into_session(dst_id, &clip),
+        "rich paste exceeding attachment limit must fail atomically"
+    );
+    refresh_session(dst_id);
+    assert_eq!(
+        with_session(dst_id, |s| s.doc.to_plain_text()).unwrap(),
+        "KeepMe intact",
+        "rejected rich paste must NOT replace selection or insert text without its picture"
+    );
+    assert!(
+        with_session(dst_id, |s| s.files.is_empty()).unwrap(),
+        "no partial files should be staged on rejected rich paste"
+    );
+    assert!(
+        !ui.get_compose_view().status.is_empty(),
+        "rejected rich paste must show a clear too-large message"
+    );
+}
+
+#[test]
+fn q5_closing_clean_compose_while_attaching_waits_instead_of_dropping_file() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    // 1. Popped-out clean saved draft with attaching > 0 -> OS close request MUST keep window open!
+    let mut pop_init = sample_init("a1", "sample");
+    pop_init.draft_id = Some("saved-pop-q5".into());
+    let pop_id = open_draft(pop_init, None);
+    pop_out_session(pop_id);
+    with_session(pop_id, |s| s.attaching = 1);
+    let resp = handle_popout_close_request(pop_id);
+    assert_eq!(
+        resp,
+        slint::CloseRequestResponse::KeepWindowShown,
+        "closing a clean pop-out while a file is attaching must keep it open"
+    );
+    assert_eq!(open_draft_count(), 1, "pop-out session must NOT be removed while attaching");
+
+    // 2. Inline clean saved draft with attaching > 0 -> discard action MUST keep session open!
+    let mut inl_init = sample_init("a1", "sample");
+    inl_init.draft_id = Some("saved-inl-q5".into());
+    let inl_id = open_draft(inl_init, None);
+    with_session(inl_id, |s| s.attaching = 1);
+    handle_action(inl_id, "discard", "");
+    assert_eq!(open_draft_count(), 2, "inline session must NOT be closed while attaching");
+    assert!(
+        !with_session(inl_id, |s| s.status.clone()).unwrap().is_empty(),
+        "closing while attaching must tell the user to wait"
+    );
+}
+
+#[test]
+fn q6_cancelling_ime_composition_repaints_and_clears_preedit_text() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let mut init = sample_init("a1", "sample");
+    init.body = "Hello".into();
+    let id = open_draft(init, None);
+
+    // Start IME preedit -> must be painted in compose runs.
+    with_session(id, |s| {
+        s.doc.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
+        s.doc.ime_preedit(" مرحبا", None);
+    });
+    refresh_session(id);
+    let during_runs: String = (0..ui.get_compose_runs().row_count())
+        .map(|i| ui.get_compose_runs().row_data(i).unwrap().text.to_string())
+        .collect();
+    assert!(during_runs.contains("مرحبا"), "preedit should be painted: {during_runs}");
+
+    // Cancel IME -> painted runs MUST immediately clear the cancelled preedit!
+    with_session(id, |s| s.doc.ime_cancel());
+    refresh_session(id);
+    let after_runs: String = (0..ui.get_compose_runs().row_count())
+        .map(|i| ui.get_compose_runs().row_data(i).unwrap().text.to_string())
+        .collect();
+    assert!(
+        !after_runs.contains("مرحبا") && after_runs.contains("Hello"),
+        "cancelling IME must repaint and remove preedit text, got: {after_runs}"
+    );
+}
+
+#[test]
+fn q7_switching_from_updates_accessible_text_and_word_count() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let id = open_draft(sample_init("a1", "sample"), None);
+    assert!(
+        ui.get_compose_view().accessible_text.as_str().contains("Pat Primary"),
+        "initial accessible_text: {}",
+        ui.get_compose_view().accessible_text
+    );
+
+    handle_switch_account(id, 1);
+    let view = ui.get_compose_view();
+    assert!(
+        view.accessible_text.as_str().contains("Pat Secondary")
+            && !view.accessible_text.as_str().contains("Pat Primary"),
+        "switching From must invalidate cached_a11y_rev so accessible_text updates, got: {}",
+        view.accessible_text
+    );
+    let expected_words = view.accessible_text.as_str().split_whitespace().count() as i32;
+    assert_eq!(view.fmt.word_count, expected_words);
+}
+
+#[test]
+fn q8_external_html_paste_over_10000_blocks_returns_overflow_error_and_leaves_selection() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    struct StaticClip(String);
+    impl ClipboardPort for StaticClip {
+        fn write_html_and_text(&self, _html: &str, _plain: &str) {}
+        fn read_html(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn read_text(&self) -> Option<String> {
+            None
+        }
+    }
+
+    // Build external HTML with 10,050 tiny paragraphs (< MAX_DOC_BYTES, > MAX_BLOCKS).
+    let mut html = String::with_capacity(110_000);
+    for i in 0..10_050 {
+        html.push_str("<p>a</p>");
+        let _ = i;
+    }
+    set_clipboard_port_for_test(Rc::new(StaticClip(html)));
+
+    let mut init = sample_init("a1", "sample");
+    init.body = "Keep this intact".into();
+    let id = open_draft(init, None);
+    with_session(id, |s| {
+        s.doc.set_selection(DocSelection {
+            anchor: DocPos::new(0, 0),
+            focus: DocPos::new(0, 4),
+        });
+    });
+
+    paste_from_clipboard(id, false);
+    assert_eq!(
+        with_session(id, |s| s.doc.to_plain_text()).unwrap(),
+        "Keep this intact",
+        "overflowing >10,000-block HTML paste must leave selection and body untouched"
+    );
+    assert!(
+        ui.get_compose_view().status.as_str().contains("too large"),
+        "overflowing HTML paste must show a clear error message, got: {}",
+        ui.get_compose_view().status
+    );
+}
+
+#[test]
+fn q_cross_account_rich_picture_paste_stages_independent_attachment_and_clears_on_removal() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    struct MemClipboard(RefCell<(Option<String>, Option<String>)>);
+    impl ClipboardPort for MemClipboard {
+        fn write_html_and_text(&self, html: &str, plain: &str) {
+            *self.0.borrow_mut() = (Some(html.to_owned()), Some(plain.to_owned()));
+        }
+        fn read_html(&self) -> Option<String> {
+            self.0.borrow().0.clone()
+        }
+        fn read_text(&self) -> Option<String> {
+            self.0.borrow().1.clone()
+        }
+    }
+    set_clipboard_port_for_test(Rc::new(MemClipboard(RefCell::new((None, None)))));
+
+    let png = tiny_png_bytes();
+    let mut init_a = sample_init("acct-src-a", "sample");
+    init_a.draft_id = Some("draft-src-a".into());
+    init_a.body = "From A ".into();
+    let id_a = open_draft(init_a, None);
+    let pic_a = attachments::stage_with_id("pic-src-a", "chart.png", png.clone());
+    with_session(id_a, |s| s.attaching = 1);
+    finish_picture_insert(id_a, Ok(Some(pic_a)));
+
+    // User copies from Account A and intentionally pastes into Account B's draft!
+    with_session(id_a, |s| s.doc.select_all());
+    copy_to_clipboard(id_a, false);
+
+    let mut init_b = sample_init("acct-dst-b", "sample");
+    init_b.to = "bob@example.test".into();
+    init_b.body = String::new();
+    let id_b = open_draft(init_b, None);
+    paste_from_clipboard(id_b, false);
+
+    let (b_files, send_req) = with_session(id_b, |s| {
+        let files: Vec<(String, bool, Option<Vec<u8>>)> = s
+            .files
+            .iter()
+            .map(|f| (f.id.clone(), f.picked.is_some(), f.picked.as_ref().map(|p| p.bytes.clone())))
+            .collect();
+        let (req, _) = s.build_job("send", false, None);
+        (files, req)
+    })
+    .unwrap();
+
+    assert_eq!(b_files.len(), 1, "destination draft must stage its own inline picture");
+    assert_ne!(b_files[0].0, "pic-src-a", "destination picture must get a fresh attachment ID");
+    assert!(b_files[0].1, "destination picture must own staged Picked bytes");
+    assert_eq!(b_files[0].2.as_deref(), Some(png.as_slice()));
+
+    let serialized = serde_json::to_string(&send_req).unwrap();
+    assert!(!serialized.contains("acct-src-a"), "must not reference source account: {serialized}");
+    assert!(!serialized.contains("draft-src-a"), "must not reference source draft id: {serialized}");
+    assert!(!serialized.contains("pic-src-a"), "must not reference source attachment id: {serialized}");
+
+    // Removing Account A must drop its cached rich copy immediately!
+    close_account("acct-src-a");
+    assert!(RICH_CLIPBOARD.with(|c| c.borrow().is_none()));
+    let mut init_c = sample_init("acct-dst-c", "sample");
+    init_c.body = String::new();
+    let id_c = open_draft(init_c, None);
+    paste_from_clipboard(id_c, false);
+    assert!(
+        with_session(id_c, |s| s.files.is_empty()).unwrap(),
+        "removed account's picture bytes must not be pasted after account removal"
+    );
+}
+
+#[test]
+fn c1_confusable_zero_width_bidi_fullwidth_addresses_stay_invalid_across_chips_paste_reply_all_and_reopen() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    store.seed().unwrap();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let acct = ws.current().id.clone();
+
+    // Cache a photo for clean `alice@corp.test` to prove confusable lookalikes NEVER borrow it!
+    let png = tiny_png_bytes();
+    let decoded = crate::avatar::decode_photo(&png).unwrap();
+    ws.apply_avatar(
+        &acct,
+        "alice@corp.test",
+        crate::avatar::ResolvedAvatar::with_photo(
+            crate::avatar::AvatarSource::DirectoryPhoto,
+            decoded,
+            "Alice",
+            "alice@corp.test",
+        ),
+        &ui,
+    );
+
+    let confusables = [
+        ("zwsp", "a\u{200B}lice@corp.test"),
+        ("bidi", "a\u{202E}lice@corp.test"),
+        ("fullwidth", "\u{FF41}lice@corp.test"),
+    ];
+
+    for (label, bad) in confusables {
+        // 1. Typing / pasting into compose pane To field -> invalid chip verbatim, NO photo, Send blocked!
+        jobs.borrow_mut().clear();
+        let id = open_draft(sample_init(&acct, "sample"), Some(&ws));
+        handle_field_edited(id, "to", &format!("{bad}; "));
+        refresh_session_with(id, Some(&ws));
+        let chips = ui.get_compose_to_chips();
+        assert_eq!(chips.row_count(), 1, "{label}: expected 1 chip");
+        let chip = chips.row_data(0).unwrap();
+        assert_eq!(chip.address.as_str(), bad, "{label}: address must stay verbatim");
+        assert!(chip.invalid, "{label}: confusable address must be an invalid chip");
+        assert!(!chip.has_avatar_photo, "{label}: confusable address must NOT borrow cached photo");
+        handle_action(id, "send", "");
+        assert!(jobs.borrow().is_empty(), "{label}: Send must be blocked for confusable address");
+        close_all();
+
+        // 2. Reply all on a message containing the confusable address -> stays verbatim invalid chip!
+        let msg_id = format!("msg-c1-{label}");
+        store
+            .ingest(
+                &acct,
+                &msg_id,
+                json!({
+                    "folder": ws.current().folders[0].0,
+                    "subject": format!("C1 {label}"),
+                    "from": {"emailAddress": {"name": "Sender", "address": "sender@corp.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Lookalike", "address": bad}}],
+                    "receivedDateTime": "2026-06-01T10:00:00Z",
+                    "isRead": true,
+                    "body": {"content": "Hi"},
+                }),
+                &[],
+            )
+            .unwrap();
+        ws.refresh(&ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+        let rows = ui.get_rows();
+        let idx = (0..rows.row_count())
+            .find(|&i| rows.row_data(i).unwrap().title.as_str().contains(&format!("C1 {label}")))
+            .expect("ingested message must appear in Inbox");
+        ws.pick(idx, &ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+        ws.command("Reply all", &ui).unwrap();
+        let ra_chips = ui.get_compose_to_chips();
+        let found_bad = (0..ra_chips.row_count())
+            .map(|i| ra_chips.row_data(i).unwrap())
+            .find(|c| c.address.as_str().contains(bad));
+        let found_clean_alice = (0..ra_chips.row_count())
+            .map(|i| ra_chips.row_data(i).unwrap())
+            .any(|c| c.address.as_str() == "alice@corp.test");
+        assert!(
+            found_bad.as_ref().is_some_and(|c| c.invalid && !c.has_avatar_photo),
+            "{label}: Reply-all must preserve confusable address verbatim as invalid chip without photo"
+        );
+        assert!(
+            !found_clean_alice,
+            "{label}: Reply-all must NEVER silently clean confusable address into alice@corp.test"
+        );
+        close_all();
+
+        // 3. Reopening a stored draft containing the confusable address -> stays verbatim invalid chip!
+        let draft = store
+            .store_item(
+                &acct,
+                "drafts",
+                json!({
+                    "to": bad,
+                    "subject": format!("Draft C1 {label}"),
+                    "body": "Body",
+                }),
+                false,
+            )
+            .unwrap();
+        let _did = crate::store::val(&draft, "/id");
+        let folders = ui.get_folders();
+        let draft_folder_idx = (0..folders.row_count())
+            .find(|&i| folders.row_data(i).unwrap().name.as_str() == "Drafts")
+            .unwrap();
+        ws.pick_folder(draft_folder_idx, &ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+        let drows = ui.get_rows();
+        let d_idx = (0..drows.row_count())
+            .find(|&i| drows.row_data(i).unwrap().title.as_str().contains(&format!("Draft C1 {label}")))
+            .unwrap();
+        ws.pick(d_idx, &ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+        ws.command("Edit", &ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+        let reopen_chips = ui.get_compose_to_chips();
+        assert_eq!(reopen_chips.row_count(), 1, "{label}: reopened draft chip count");
+        let rc = reopen_chips.row_data(0).unwrap();
+        assert_eq!(rc.address.as_str(), bad, "{label}: reopened draft must keep address verbatim");
+        assert!(rc.invalid && !rc.has_avatar_photo, "{label}: reopened draft chip must be invalid without photo");
+        close_all();
+
+        // Return to Inbox for next iteration.
+        ws.pick_folder(0, &ui).unwrap();
+        pump_reader(&mut ws, &ui, &store);
+    }
 }

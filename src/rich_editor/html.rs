@@ -33,6 +33,49 @@ struct LegacySpan {
 }
 
 impl RichDocument {
+    /// Opens a stored draft for editing without silently truncating paragraphs or bytes (Q3).
+    /// Returns an error if the stored draft exceeds `MAX_BLOCKS` or `MAX_DOC_BYTES`,
+    /// leaving the stored draft untouched.
+    pub fn try_open_from_draft(text: &str, draft: &Value) -> Result<Self> {
+        let legacy_unmodified = draft["id"].is_string()
+            && !draft["editorText"].is_string()
+            && !draft["richDoc"].is_object();
+
+        if let Some(stored) = draft
+            .get("richDoc")
+            .and_then(|v| serde_json::from_value::<StoredRichDoc>(v.clone()).ok())
+        {
+            let total_bytes: usize = stored.blocks.iter().map(|b| b.text.len() + 1).sum();
+            if stored.blocks.len() > MAX_BLOCKS || total_bytes > MAX_DOC_BYTES {
+                return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
+            }
+            let mut doc = Self::new();
+            doc.plain_text_mode = stored.plain_text_mode || draft["plainTextMode"] == true;
+            doc.blocks = sanitize_loaded_blocks(stored.blocks);
+            doc.selection = DocSelection::collapsed(DocPos::new(0, 0));
+            doc.legacy_unmodified = false;
+            return Ok(doc);
+        }
+
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let block_count = normalized.split('\n').count();
+        if block_count > MAX_BLOCKS || normalized.len() > MAX_DOC_BYTES {
+            return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
+        }
+
+        // Upgrade from legacy `editorText` + `formats` spans.
+        let mut doc = Self::from_plain_text(text);
+        doc.plain_text_mode = draft["plainTextMode"] == true;
+        doc.legacy_unmodified = legacy_unmodified;
+
+        let legacy_spans: Vec<LegacySpan> =
+            serde_json::from_value(draft["formats"].clone()).unwrap_or_default();
+        if !legacy_spans.is_empty() && !text.is_empty() {
+            apply_legacy_spans(&mut doc, text, &legacy_spans);
+        }
+        Ok(doc)
+    }
+
     /// Opens a `RichDocument` from a stored draft JSON record and fallback plain text.
     /// Supports both the new `richDoc` schema and legacy `editorText` + `formats` drafts.
     pub fn open_from_draft(text: &str, draft: &Value) -> Self {
@@ -509,7 +552,8 @@ fn block_plain_content(block: &Block) -> String {
 }
 
 fn sanitize_loaded_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
-    blocks.truncate(MAX_BLOCKS);
+    // Q3: Never silently truncate stored blocks here; limit checks happen in
+    // `try_open_from_draft` which refuses cleanly and leaves stored drafts untouched.
     for b in &mut blocks {
         b.indent = b.indent.min(MAX_INDENT);
         if let BlockKind::Heading(h) = b.kind {
@@ -646,19 +690,37 @@ pub fn extract_clipboard_html_fragment(raw: &str) -> &str {
 /// Parses untrusted external HTML (from Word, Outlook, or browsers) safely into `Vec<Block>`
 /// by passing it through `crate::provider::mime::outgoing` first and stripping all `<img>` tags
 /// (no remote pictures, no unowned `cid:` references, no `file://` links).
-pub fn parse_sanitized_external_html(raw_html: &str) -> Vec<Block> {
+/// Returns an overflow error instead of silently losing paragraph breaks past `MAX_BLOCKS` (Q8).
+pub fn try_parse_sanitized_external_html(
+    raw_html: &str,
+) -> std::result::Result<Vec<Block>, &'static str> {
     parse_sanitized_html_inner(extract_clipboard_html_fragment(raw_html), false)
 }
 
 /// Parses untrusted HTML safely into `Vec<Block>` by passing it through
-/// `crate::provider::mime::outgoing` first.
-pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
+/// `crate::provider::mime::outgoing` first, returning an error on block/size overflow (Q8).
+pub fn try_parse_sanitized_html(raw_html: &str) -> std::result::Result<Vec<Block>, &'static str> {
     parse_sanitized_html_inner(extract_clipboard_html_fragment(raw_html), true)
 }
 
-fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec<Block> {
+/// Parses untrusted external HTML safely into `Vec<Block>` (convenience wrapper).
+#[allow(dead_code)]
+pub fn parse_sanitized_external_html(raw_html: &str) -> Vec<Block> {
+    try_parse_sanitized_external_html(raw_html).unwrap_or_default()
+}
+
+/// Parses untrusted HTML safely into `Vec<Block>` (convenience wrapper).
+#[allow(dead_code)]
+pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
+    try_parse_sanitized_html(raw_html).unwrap_or_default()
+}
+
+fn parse_sanitized_html_inner(
+    raw_html: &str,
+    allow_bareed_cid_img: bool,
+) -> std::result::Result<Vec<Block>, &'static str> {
     use html5ever::tokenizer::{BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     let safe = mime::outgoing(raw_html);
 
@@ -669,6 +731,8 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
         quote_depth: RefCell<u8>,
         in_pre: RefCell<bool>,
         allow_bareed_cid_img: bool,
+        total_bytes: Cell<usize>,
+        overflow: Cell<bool>,
     }
 
     impl Sink {
@@ -688,10 +752,10 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
         }
 
         fn push_new_block(&self, kind: BlockKind, align: TextAlign, dir: BlockDir, indent: u8) {
-            let mut blocks = self.blocks.borrow_mut();
-            if blocks.len() >= MAX_BLOCKS {
+            if self.overflow.get() {
                 return;
             }
+            let mut blocks = self.blocks.borrow_mut();
             if let Some(last) = blocks.last_mut() {
                 if last.text.is_empty() && last.kind == BlockKind::Paragraph && last.spans.is_empty() {
                     last.kind = kind;
@@ -700,6 +764,10 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
                     last.indent = indent.min(MAX_INDENT);
                     return;
                 }
+            }
+            if blocks.len() >= MAX_BLOCKS {
+                self.overflow.set(true);
+                return;
             }
             blocks.push(Block {
                 kind,
@@ -715,6 +783,9 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
     impl TokenSink for Sink {
         type Handle = ();
         fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if self.overflow.get() {
+                return TokenSinkResult::Continue;
+            }
             match token {
                 Token::CharacterTokens(chars) => {
                     let s = chars.as_ref();
@@ -727,11 +798,21 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
                     } else {
                         s.replace(['\r', '\n'], " ")
                     };
+                    let next_bytes = self.total_bytes.get().saturating_add(text.len());
+                    if next_bytes > MAX_DOC_BYTES {
+                        self.overflow.set(true);
+                        return TokenSinkResult::Continue;
+                    }
+                    self.total_bytes.set(next_bytes);
                     self.ensure_block();
                     let style = self.current_style();
                     let mut blocks = self.blocks.borrow_mut();
                     let block = blocks.last_mut().unwrap();
                     if block.kind == BlockKind::HorizontalRule {
+                        if blocks.len() >= MAX_BLOCKS {
+                            self.overflow.set(true);
+                            return TokenSinkResult::Continue;
+                        }
                         blocks.push(Block::default());
                     }
                     let block = blocks.last_mut().unwrap();
@@ -750,7 +831,9 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
                         match name {
                             "br" => {
                                 let mut blocks = self.blocks.borrow_mut();
-                                if blocks.len() < MAX_BLOCKS {
+                                if blocks.len() >= MAX_BLOCKS {
+                                    self.overflow.set(true);
+                                } else {
                                     let (kind, align, dir, indent) = blocks
                                         .last()
                                         .map(|b| (b.kind, b.align, b.dir, b.indent))
@@ -928,13 +1011,18 @@ fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec
         quote_depth: RefCell::new(0),
         in_pre: RefCell::new(false),
         allow_bareed_cid_img,
+        total_bytes: Cell::new(0),
+        overflow: Cell::new(false),
     };
     let input = BufferQueue::default();
     input.push_back(safe.into());
     let tokenizer = Tokenizer::new(sink, Default::default());
     let _ = tokenizer.feed(&input);
     tokenizer.end();
-    sanitize_loaded_blocks(tokenizer.sink.blocks.into_inner())
+    if tokenizer.sink.overflow.get() {
+        return Err("Paste is too large for this message.");
+    }
+    Ok(sanitize_loaded_blocks(tokenizer.sink.blocks.into_inner()))
 }
 
 fn parse_dir(raw: Option<&str>) -> BlockDir {

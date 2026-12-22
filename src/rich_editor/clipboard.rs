@@ -31,8 +31,35 @@ impl ClipboardPayload {
     }
 
     /// Clones this payload, remapping each inline picture ID via `remap`.
+    /// Aborts atomically on the first error so a rich paste near the attachment
+    /// limit never drops a picture while still inserting text (Q4).
+    pub fn try_with_remapped_pictures(
+        &self,
+        mut remap: impl FnMut(&str) -> std::result::Result<String, &'static str>,
+    ) -> std::result::Result<Self, &'static str> {
+        let mut cloned = self.clone();
+        let mut id_map = std::collections::HashMap::<String, String>::new();
+        for b in &mut cloned.blocks {
+            for s in &mut b.spans {
+                if let Some(pic) = &mut s.style.picture {
+                    let mapped = if let Some(existing) = id_map.get(&pic.id) {
+                        existing.clone()
+                    } else {
+                        let new_id = remap(&pic.id)?;
+                        id_map.insert(pic.id.clone(), new_id.clone());
+                        new_id
+                    };
+                    pic.id = mapped;
+                }
+            }
+        }
+        Ok(cloned)
+    }
+
+    /// Clones this payload, remapping each inline picture ID via `remap`.
     /// Any picture for which `remap` returns `None` is stripped cleanly so paste
     /// never inserts a dangling picture reference without bytes.
+    #[allow(dead_code)]
     pub fn with_remapped_pictures(
         &self,
         mut remap: impl FnMut(&str) -> Option<String>,
@@ -127,11 +154,12 @@ impl RichDocument {
 
     /// Safely pastes untrusted external HTML (from Word, Outlook, or browsers) atomically.
     /// Strips remote images, unowned `cid:` images, and `file://` links.
+    /// Returns an overflow error if the pasted HTML exceeds `MAX_BLOCKS` or `MAX_DOC_BYTES` (Q8).
     pub fn try_paste_external_html(
         &mut self,
         raw_html: &str,
     ) -> std::result::Result<bool, &'static str> {
-        let blocks = html::parse_sanitized_external_html(raw_html);
+        let blocks = html::try_parse_sanitized_external_html(raw_html)?;
         if blocks.is_empty()
             || (blocks.len() == 1 && blocks[0].text.is_empty() && blocks[0].kind == BlockKind::Paragraph)
         {
@@ -150,7 +178,7 @@ impl RichDocument {
 
     /// Safely pastes untrusted HTML (sanitized through `mime::outgoing` first).
     pub fn try_paste_html(&mut self, raw_html: &str) -> std::result::Result<(), &'static str> {
-        let blocks = html::parse_sanitized_html(raw_html);
+        let blocks = html::try_parse_sanitized_html(raw_html)?;
         if blocks.is_empty() {
             return Ok(());
         }
