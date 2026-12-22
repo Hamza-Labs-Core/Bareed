@@ -216,6 +216,7 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
 
 fn calendar_week(v: &mut View, rtl: bool) {
     let monday = NaiveDate::from_ymd_opt(2026, 5, 11).unwrap();
+    let first = calendar::week_start(monday);
     for (day, hour, duration, en, ar) in [
         (0, 9, 1, "Weekly plan", "خطة الأسبوع"),
         (0, 13, 2, "Print proofs", "مراجعة الطباعة"),
@@ -231,7 +232,10 @@ fn calendar_week(v: &mut View, rtl: bool) {
         (5, 11, 2, "Book fair", "معرض الكتاب"),
         (6, 9, 2, "Harbor walk", "جولة في الميناء"),
     ] {
-        let date = monday + chrono::Duration::days(day);
+        // Keep weekday appointments fixed, including Thursday's train. Sunday
+        // opens the Arabic week and closes the English one.
+        let offset = (monday + chrono::Duration::days(day) - first).num_days().rem_euclid(7);
+        let date = first + chrono::Duration::days(offset);
         let at = |h| {
             date.and_hms_opt(h, 0, 0)
                 .unwrap()
