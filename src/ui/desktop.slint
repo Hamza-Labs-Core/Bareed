@@ -12,6 +12,7 @@ export struct CategoryOption { id: string, name: string, color-code: string, swa
 export struct ColorPreset { code: string, label: string, swatch: color }
 export struct Row {
     title: string, subtitle: string, meta: string, unread: bool, preview: string,
+    flagged: bool, pinned: bool, has-attachments: bool, importance: int,
     count: int, child: bool, expanded: bool, chips: [CategoryChip],
     initials: string, avatar-hue: int, logo: image, has-logo: bool, verified: bool, verified-org: string,
     show-avatar: bool, avatar-photo: image, has-avatar-photo: bool,
@@ -539,6 +540,7 @@ component RecipientChipBar inherits FlexboxLayout {
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
     in property <bool> rtl;
+    in property <int> zoom: 100;
     callback pick;
     border-radius:6px; border-width:1px; border-color:Colors.edge;
     background: th.has-hover ? Colors.hover : Colors.list;
@@ -562,7 +564,7 @@ component ThreadCard inherits Rectangle {
                 Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
             }
             if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
-            if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
+            if item.open: Text { text:item.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:Dir.start; }
         }
         if root.rtl: Avatar {
             size: 28px;
@@ -1745,22 +1747,53 @@ export component Desktop inherits Window {
     out property <int> row-menu-index: -1;
     callback row-context(int) -> [string];
     callback row-command(int, string);
+    callback row-quick-action(int, string);
+    callback set-mail-zoom(int);
+    in property <bool> ribbon-multi;
+    in-out property <string> mail-sort-field: "date";
+    in-out property <string> mail-sort-dir: "desc";
+    in-out property <int> mail-zoom: 100;
     function show-row-menu(i: int, px: length, py: length) {
         if ((root.mode != "Mail" && root.mode != "Rules") || root.modal-open) { return; }
         shortcuts.focus();
         root.mail-menu-show(root.row-context(i), root.rtl ? px - 250px : px, py, true);
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
-    pure function row-caption(item: string) -> string {
+    public pure function row-caption(item: string) -> string {
         if (item == "Mark read") { return @tr("row" => "Mark as read"); }
         if (item == "Mark unread") { return @tr("row" => "Mark as unread"); }
         if (item == "Flag") { return @tr("row" => "Flag"); }
         if (item == "Unflag") { return @tr("Unflag"); }
         if (item == "Move") { return @tr("Move to folder"); }
+        if (item == "Copy to") { return @tr("Copy to..."); }
+        if (item == "Create rule from this message") { return @tr("Create rule"); }
+        if (item == "Unblock sender") { return @tr("Unblock sender"); }
+        if (item == "Snooze") { return @tr("Snooze"); }
+        if (item == "Unsnooze") { return @tr("Unsnooze"); }
         if (item == "Junk") { return @tr("row" => "Junk"); }
         if (item == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (item == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
         return root.caption(item);
+    }
+    public pure function row-menu-group(item: string) -> int {
+        if (item == "Reply" || item == "Reply all" || item == "Forward") { return 0; }
+        if (item == "Trash" || item == "Delete permanently" || item == "Archive" || item == "Move" || item == "Copy to") { return 1; }
+        if (item == "Mark read" || item == "Mark unread" || item == "Flag" || item == "Unflag"
+            || item == "Pin" || item == "Unpin" || item == "Categorize" || item == "Snooze" || item == "Unsnooze") { return 2; }
+        if (item == "Sweep" || item == "Create rule from this message") { return 3; }
+        if (item == "Junk" || item == "Not junk" || item == "Block sender" || item == "Unblock sender" || item == "Report phishing") { return 4; }
+        return 5;
+    }
+    pure function row-menu-icon(item: string) -> image {
+        if (item == "Flag" || item == "Unflag") { return Icons.flag; }
+        if (item == "Copy to") { return Icons.copy; }
+        if (item == "Create rule from this message") { return Icons.rules; }
+        if (item == "Block sender") { return Icons.block-sender; }
+        if (item == "Unblock sender") { return Icons.not-junk; }
+        if (item == "Report phishing") { return Icons.phishing; }
+        if (item == "View message source") { return Icons.source; }
+        if (item == "Delete permanently") { return Icons.trash; }
+        return Toolbar.lookup(item).icon;
     }
     // The item of the menu the keys are on.
     property <int> mail-menu-at;
@@ -1801,11 +1834,18 @@ export component Desktop inherits Window {
         root.mail-command(root.mail-menu-pick);
     }
     function take-row-action(i: int, item: string) {
+        let mx = root.mail-menu-x;
+        let my = root.mail-menu-y;
         root.mail-menu = [];
         shortcuts.focus();
+        if (item == "Categorize") {
+            root.anchor = mx;
+            root.menu-top = clamp(my, 80px, max(80px, root.height - 260px));
+            root.cat-from-reader = true;
+        }
         root.row-command(i, item);
     }
-    function mail-caption(id: string) -> string {
+    public pure function mail-caption(id: string) -> string {
         if (id == "Copy") { return @tr("Copy"); }
         if (id == "Copy image") { return @tr("Copy image"); }
         if (id == "Save image as...") { return @tr("Save image as..."); }
@@ -2032,6 +2072,7 @@ export component Desktop inherits Window {
     public pure function command-enabled(name: string) -> bool {
         if (name == "Compose" || name == "Rules" || name == "Undo") { return true; }
         if (nothing-picked) { return false; }
+        if (ribbon-multi && (name == "Reply" || name == "Reply all")) { return false; }
         if (name == "Snooze") { return ribbon-snooze == "Snooze"; }
         if (name == "Sweep") { return !ribbon-virtual; }
         return true;
@@ -2122,6 +2163,14 @@ export component Desktop inherits Window {
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Rules filter") { flyout = ["Rules filter:All", "Rules filter:Enabled", "Rules filter:Disabled", "Rules filter:With problems"]; }
         else if (name == "Rules sort") { flyout = ["Rules sort:Run order", "Rules sort:Name", "Rules sort:Enabled state"]; }
+        else if (name == "Mail sort") {
+            flyout = [
+                "Mail sort:date", "Mail sort:from", "Mail sort:to", "Mail sort:subject",
+                "Mail sort:size", "Mail sort:importance", "Mail sort:flagged",
+                "Mail sort:category", "Mail sort:attachments", "Mail sort:read",
+                "Mail sort:desc", "Mail sort:asc"
+            ];
+        }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else { flyout = menu-items(name); }
@@ -2189,6 +2238,9 @@ export component Desktop inherits Window {
         if (menu-name == "Rules filter" || menu-name == "Rules sort") {
             return item == "Rules filter:" + root.rule-filter || item == "Rules sort:" + root.rule-sort ? Icons.accept : root.no-image;
         }
+        if (menu-name == "Mail sort") {
+            return item == "Mail sort:" + root.mail-sort-field || item == "Mail sort:" + root.mail-sort-dir ? Icons.accept : root.no-image;
+        }
         if ((menu-name == "Move" && item != "Copy to") || item == "Move to Other"
             || item == "Always move to Other" || item == "Move to Focused" || item == "Always move to Focused") { return Icons.move; }
         if (item == "View message source") { return Icons.source; }
@@ -2222,6 +2274,7 @@ export component Desktop inherits Window {
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
         if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
+        if (menu-name == "Mail sort") { return item == "Mail sort:desc"; }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -2237,6 +2290,23 @@ export component Desktop inherits Window {
         if (name == "Rules sort:Run order") { return @tr("Run order"); }
         if (name == "Rules sort:Name") { return @tr("Name"); }
         if (name == "Rules sort:Enabled state") { return @tr("Enabled first"); }
+        if (name == "Mail sort") { return @tr("Sort messages"); }
+        if (name == "Mail sort:date") { return @tr("Date"); }
+        if (name == "Mail sort:from") { return @tr("From"); }
+        if (name == "Mail sort:to") { return @tr("To"); }
+        if (name == "Mail sort:subject") { return @tr("Subject"); }
+        if (name == "Mail sort:size") { return @tr("Size"); }
+        if (name == "Mail sort:importance") { return @tr("Importance"); }
+        if (name == "Mail sort:flagged") { return @tr("Flagged"); }
+        if (name == "Mail sort:category") { return @tr("Category"); }
+        if (name == "Mail sort:attachments") { return @tr("Attachments"); }
+        if (name == "Mail sort:read") { return @tr("Unread"); }
+        if (name == "Mail sort:desc") {
+            return root.mail-sort-field == "date" ? @tr("Newest on top") : @tr("Descending");
+        }
+        if (name == "Mail sort:asc") {
+            return root.mail-sort-field == "date" ? @tr("Oldest on top") : @tr("Ascending");
+        }
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("action" => "Archive"); }
         if (name == "Copy to") { return @tr("Copy to..."); }
@@ -2927,7 +2997,7 @@ export component Desktop inherits Window {
         // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
         // Down turn the page; Esc lets go of the rules picked together.
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
-            if e.text == "a" || e.text == "A" { root.cmd("Select all rules"); return accept; }
+            if e.text == "a" || e.text == "A" || e.text == "\u{0634}" { root.cmd("Select all rules"); return accept; }
             if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
             if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
         }
@@ -2979,6 +3049,13 @@ export component Desktop inherits Window {
                 }
                 if (e.text == Key.Escape) { root.mail-command("Leave links"); return accept; }
             }
+        }
+        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+            && !search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && root.mail-ring-doc == 0
+            && root.picked >= 0 && root.picked < root.rows.length
+            && (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10))) {
+            root.show-row-menu(root.picked, root.rtl ? root.width - 360px : 320px, 160px);
+            return accept;
         }
         // One selection covers the whole message, so its keys are here and
         // not in a text input: every other key still reaches the list.
@@ -3416,6 +3493,15 @@ export component Desktop inherits Window {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
+                            if root.mode=="Mail" && root.has-account: Action {
+                                focus-id: "Mail sort"; enabled: !Modal.open; height: 28px; width: 30px;
+                                icon: Icons.sort; selected: root.mail-sort-field != "date" || root.mail-sort-dir != "desc";
+                                hint: @tr("Sort messages");
+                                trigger => {
+                                    root.open-menu("Mail sort", root.menu-start(self.absolute-position.x, self.width));
+                                    root.menu-top = self.absolute-position.y + self.height + 4px;
+                                }
+                            }
                             if root.mode=="Mail" && root.has-account: ToolbarToggle {
                                 command: root.conversations ? "Threads" : "List";
                                 name: @tr("Conversations"); selected: root.conversations;
@@ -3573,6 +3659,13 @@ export component Desktop inherits Window {
                                 property <bool> in-multi: root.mode != "Rules" && j < root.row-multi.length && root.row-multi[j];
                                 property <bool> is-cursor: root.mode == "Mail" && root.selection-cursor >= 0 && mailrow.i == root.selection-cursor;
                                 property <bool> row-selected: mailrow.is-picked || mailrow.in-multi;
+                                property <bool> row-hovered: rh.has-hover || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
+                                property <string> status-tags: (r.unread ? @tr("Unread") + ", " : "")
+                                    + (r.flagged ? @tr("Flagged") + ", " : "")
+                                    + (r.pinned ? @tr("Pinned") + ", " : "")
+                                    + (r.importance > 0 ? @tr("High importance") + ", " : "")
+                                    + (r.has-attachments ? @tr("Has attachments") + ", " : "")
+                                    + r.meta;
                                 property <string> base-accessible-label: r.verified ? (
                                     r.count > 1 ? (
                                         r.verified-org != "" ? @tr("{}, verified brand {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
@@ -3585,7 +3678,7 @@ export component Desktop inherits Window {
                                     r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title
                                 );
                                 height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0);
-                                background: mailrow.is-picked || mailrow.in-multi ? Colors.paper : (mailrow.is-cursor || rh.has-hover) ? Colors.hover : Colors.list;
+                                background: mailrow.is-picked || mailrow.in-multi ? Colors.paper : (mailrow.is-cursor || mailrow.row-hovered) ? Colors.hover : Colors.list;
                                 border-width: mailrow.is-cursor ? 2px : 0px;
                                 border-color: mailrow.is-cursor ? Colors.accent : transparent;
                                 if mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
@@ -3691,16 +3784,80 @@ export component Desktop inherits Window {
                                             if root.mode == "Rules" && r.rule-source && r.rule-state != "": StateIcon { kind: r.rule-state; tip: r.subtitle;
                                                 clicked => { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); } }
                                             if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
-                                            Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
+                                            if root.mode == "Mail" && r.importance > 0: Text {
+                                                text: "!"; color: Colors.dark ? #ff9288 : #af2933; font-size: 12px; font-weight: 800; vertical-alignment: center;
+                                                accessible-role: none;
+                                            }
+                                            if root.mode == "Mail" && r.importance < 0: Text {
+                                                text: "↓"; color: Colors.muted; font-size: 11px; font-weight: 600; vertical-alignment: center;
+                                                accessible-role: none;
+                                            }
+                                            Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                             }
                                             if root.mode == "Mail" && root.account-names.length > 1: Rectangle {
                                                 width: 8px; height: 8px; border-radius: 4px; background: root.account-accent(root.active-account);
                                             }
-                                            Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
+                                            if root.mode == "Mail" && !mailrow.row-hovered && r.has-attachments: Image {
+                                                width: 12px; height: 12px; source: Icons.attach; colorize: Colors.muted; accessible-role: none;
+                                            }
+                                            Rectangle {
+                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.pinned;
+                                                width: self.visible ? 16px : 0px; height: self.visible ? 16px : 0px; border-radius: 3px; clip: true;
+                                                background: pin-hit.has-hover ? Colors.chip : transparent;
+                                                Image { width: 12px; height: 12px; source: Icons.pin; colorize: Colors.accent; }
+                                                accessible-role: button; accessible-label: @tr("Unpin");
+                                                accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle pin"); }
+                                                pin-hit := TouchArea { enabled: parent.visible; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle pin"); } }
+                                            }
+                                            Rectangle {
+                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.flagged;
+                                                width: self.visible ? 16px : 0px; height: self.visible ? 16px : 0px; border-radius: 3px; clip: true;
+                                                background: flag-hit.has-hover ? Colors.chip : transparent;
+                                                Image { width: 12px; height: 12px; source: Icons.flag; colorize: Colors.dark ? #ff9288 : #af2933; }
+                                                accessible-role: button; accessible-label: @tr("Unflag");
+                                                accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle star"); }
+                                                flag-hit := TouchArea { enabled: parent.visible; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle star"); } }
+                                            }
+                                            if root.mode != "Mail" || !mailrow.row-hovered: Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
+                                            Rectangle {
+                                                visible: root.mode == "Mail" && mailrow.row-hovered;
+                                                width: self.visible ? 86px : 0px; height: self.visible ? 20px : 0px; clip: true;
+                                                FlexboxLayout {
+                                                    flex-direction: Dir.row; flex-wrap: no-wrap; spacing: 2px; cross-axis-alignment: center;
+                                                    Rectangle { width: 20px; height: 20px; border-radius: 4px;
+                                                        background: hr-read.has-hover ? Colors.chip : transparent;
+                                                        Image { width: 13px; height: 13px; source: r.unread ? Icons.read : Icons.unread; colorize: Colors.ink; }
+                                                        accessible-role: button; accessible-label: r.unread ? @tr("Mark as read") : @tr("Mark as unread");
+                                                        accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle read"); }
+                                                        hr-read := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle read"); } }
+                                                    }
+                                                    Rectangle { width: 20px; height: 20px; border-radius: 4px;
+                                                        background: hr-flag.has-hover ? Colors.chip : transparent;
+                                                        Image { width: 13px; height: 13px; source: Icons.flag; colorize: r.flagged ? (Colors.dark ? #ff9288 : #af2933) : Colors.muted; }
+                                                        accessible-role: button; accessible-label: r.flagged ? @tr("Unflag") : @tr("Flag");
+                                                        accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle star"); }
+                                                        hr-flag := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle star"); } }
+                                                    }
+                                                    Rectangle { width: 20px; height: 20px; border-radius: 4px;
+                                                        background: hr-pin.has-hover ? Colors.chip : transparent;
+                                                        Image { width: 13px; height: 13px; source: Icons.pin; colorize: r.pinned ? Colors.accent : Colors.muted; }
+                                                        accessible-role: button; accessible-label: r.pinned ? @tr("Unpin") : @tr("Pin");
+                                                        accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle pin"); }
+                                                        hr-pin := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle pin"); } }
+                                                    }
+                                                    Rectangle { width: 20px; height: 20px; border-radius: 4px;
+                                                        background: hr-del.has-hover ? Colors.chip : transparent;
+                                                        Image { width: 13px; height: 13px; source: Icons.delete; colorize: Colors.dark ? #ff9288 : #af2933; }
+                                                        accessible-role: button; accessible-label: @tr("Delete");
+                                                        accessible-action-default => { root.row-quick-action(mailrow.i, "Trash"); }
+                                                        hr-del := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Trash"); } }
+                                                    }
+                                                }
+                                            }
                                         }
-                                        if !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : Colors.body;font-size:12px;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
+                                        if !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                         if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {
@@ -3768,6 +3925,7 @@ export component Desktop inherits Window {
                                 accessible-role:button;
                                 accessible-checkable: root.mode == "Mail";
                                 accessible-checked: root.mode == "Mail" && mailrow.row-selected;
+                                accessible-description: root.mode == "Mail" ? mailrow.status-tags : "";
                                 accessible-label: root.mode == "Mail" ? (
                                     mailrow.is-cursor ? (
                                         mailrow.row-selected ? @tr("{}, selected, focus cursor", mailrow.base-accessible-label)
@@ -4581,12 +4739,19 @@ export component Desktop inherits Window {
                                     Tips.dismiss-badge(1);
                                 }
                             }
+                            scroll-event(e) => {
+                                if (e.modifiers.control && (root.mode == "Mail" || root.mode == "Drafts")) {
+                                    root.set-mail-zoom(root.mail-zoom + (e.delta-y > 0px ? 10 : -10));
+                                    return accept;
+                                }
+                                return reject;
+                            }
                         }
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             // Rules and Accounts read as a page: its title, then what it is.
                             if root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts"): Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
+                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
@@ -5151,7 +5316,7 @@ export component Desktop inherits Window {
                                     if block.doc == 0 && block.has-text: StyledText {
                                         text:block.text; default-color:Colors.body;
                                         link-color:root.junk-message ? Colors.muted : Colors.accent;
-                                        default-font-size:block.font-px * 1px; selectable:true;
+                                        default-font-size:block.font-px * 1px * root.mail-zoom / 100; selectable:true;
                                         horizontal-alignment:block.rtl ? right : left;
                                         accessible-role:text; accessible-label:block.label;
                                         link-clicked(url) => { if (!root.junk-message) { root.open-link(url); } }
@@ -5207,8 +5372,8 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
-                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
+                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px * root.mail-zoom / 100;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
+                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px * root.mail-zoom / 100;selectable:true;
                                 horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
                             if root.profile-loaded && root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
@@ -5218,7 +5383,19 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } }
+                        }
+                    }
+                    if (root.mode == "Mail" || root.mode == "Drafts") && root.subject != "": Rectangle {
+                        height: 30px; background: Colors.toolbar;
+                        Rectangle { y: 0px; height: 1px; background: Colors.edge; }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: end; cross-axis-alignment: center; padding-left: 10px; padding-right: 10px; spacing: 4px;
+                            Action { text: "−"; hint: @tr("Zoom out"); height: 24px; width: 28px; min-btn-width: 28px; enabled: root.mail-zoom > 70;
+                                trigger => { root.set-mail-zoom(root.mail-zoom - 10); } }
+                            Action { text: root.mail-zoom + "%"; hint: @tr("Reset zoom"); height: 24px; min-btn-width: 48px;
+                                trigger => { root.set-mail-zoom(100); } }
+                            Action { text: "+"; hint: @tr("Zoom in"); height: 24px; width: 28px; min-btn-width: 28px; enabled: root.mail-zoom < 200;
+                                trigger => { root.set-mail-zoom(root.mail-zoom + 10); } }
                         }
                     }
                 }
@@ -5591,6 +5768,18 @@ export component Desktop inherits Window {
                                     description:@tr("Automatically mark messages as read when opened");
                                     trigger => { root.toggle-auto-read(true); } }
                             }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Text size"); color:Colors.body; }
+                                Action { text:@tr("Small"); primary:root.mail-zoom == 90; checkable:true; checked:root.mail-zoom == 90;
+                                    trigger => { root.set-mail-zoom(90); } }
+                                Action { text:@tr("Normal"); primary:root.mail-zoom == 100; checkable:true; checked:root.mail-zoom == 100;
+                                    trigger => { root.set-mail-zoom(100); } }
+                                Action { text:@tr("Large"); primary:root.mail-zoom == 120; checkable:true; checked:root.mail-zoom == 120;
+                                    trigger => { root.set-mail-zoom(120); } }
+                                Action { text:@tr("Larger"); primary:root.mail-zoom == 140; checkable:true; checked:root.mail-zoom == 140;
+                                    trigger => { root.set-mail-zoom(140); } }
+                                Label { text: root.mail-zoom + "%"; color: Colors.muted; font-size: 12px; }
+                            }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("About Bareed"); note:@tr("Bareed is free and open-source software under the Mozilla Public License 2.0. It is built with Slint and other open-source components.");
@@ -5736,15 +5925,18 @@ export component Desktop inherits Window {
         anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: 250px;
         title: root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
         current <=> root.mail-menu-at;
+        printable(text) => { return root.menu-character(text); }
+        search(text, index) => { return root.menu-search(text, index, false); }
         close => { root.mail-menu-close(); }
         activate(i) => { root.mail-menu-take(i); }
         for item[at] in root.mail-menu: MenuRow {
             item-index: at; item-count: mails.count;
             rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
             text: root.row-menu-index >= 0 ? root.row-caption(item) : root.mail-caption(item);
-            divider: root.mode == "Mail" && root.row-menu-index >= 0 && (at == 3 || at == 6);
+            divider: root.mode == "Mail" && root.row-menu-index >= 0 && at > 0
+                && root.row-menu-group(item) != root.row-menu-group(root.mail-menu[at - 1]);
             icon: root.mode == "Rules" ? Icons.rules
-                : root.row-menu-index >= 0 ? Toolbar.lookup(item == "Flag" || item == "Unflag" ? "Toggle star" : item).icon
+                : root.row-menu-index >= 0 ? root.row-menu-icon(item)
                 : item == "Select all message text" ? Icons.accept
                 : (item == "Copy image" || item == "Save image as...") ? Icons.picture
                 : Icons.copy;

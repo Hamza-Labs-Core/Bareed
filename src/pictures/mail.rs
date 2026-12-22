@@ -862,6 +862,8 @@ struct Screen {
     /// Width of the reading pane and the window's scale, as last reported.
     width: f32,
     scale: f32,
+    /// Reading-pane zoom factor (0.7..=2.0, default 1.0).
+    zoom: f32,
     /// How far the top of the open message is above the top of the pane.
     offset: f32,
     pace: Pace,
@@ -977,6 +979,7 @@ thread_local! {
         shaper: None,
         width: DEFAULT_WIDTH,
         scale: 1.,
+        zoom: 1.,
         offset: 0.,
         pace: Pace::default(),
         waiting: None,
@@ -1184,6 +1187,35 @@ pub(crate) fn test_stash_unstructured_png_only(width: u32, height: u32) {
 #[cfg(test)]
 pub(crate) fn test_unstructured_picture_count() -> usize {
     SCREEN.with(|screen| screen.borrow().unstructured_pictures.len())
+}
+
+/// Sets the reading-pane zoom factor (`70..=200` percent) and re-lays out
+/// any shown structured HTML message so text reflows and scales smoothly.
+pub(crate) fn set_zoom(ui: &crate::Desktop, percent: i32) {
+    let zoom = (percent.clamp(70, 200) as f32) / 100.0;
+    let changed = SCREEN.with(|screen| {
+        let mut s = screen.borrow_mut();
+        if (s.zoom - zoom).abs() < 0.001 {
+            return false;
+        }
+        s.zoom = zoom;
+        s.map = None;
+        s.laid = None;
+        s.chosen = None;
+        s.down = None;
+        true
+    });
+    if !changed {
+        return;
+    }
+    for rows in [ui.get_body_blocks(), ui.get_preview_blocks()] {
+        for index in 0..rows.row_count() {
+            if let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) {
+                row.page = page(row.doc);
+                rows.set_row_data(index, row);
+            }
+        }
+    }
 }
 
 /// The reading pane reports its width. Lay the shown messages out again
@@ -1644,25 +1676,27 @@ pub(crate) fn tip(link: &str) -> (String, String) {
 fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
         let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
-        if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, width, scale)) {
+        let layout_w = (width / zoom).max(240.);
+        if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, layout_w, scale)) {
             return Some((map.clone(), *fit));
         }
-        let pane = screen.width;
+        let pane = layout_w;
         let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| Shown::at(s, pane))?;
-        let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, width, scale)).map(|l| (l.3.clone(), l.4));
+        let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, layout_w, scale)).map(|l| (l.3.clone(), l.4));
         let (page, fit) = match kept {
             Some(kept) => kept,
             None => {
-                let page = engine_page(&mut screen, &shown, width, scale);
-                let fit = fit(&page, width);
+                let page = engine_page(&mut screen, &shown, layout_w, scale);
+                let fit = fit(&page, layout_w) * zoom;
                 (Rc::new(page), fit)
             }
         };
         // The kept page may be older than the shaped text: break the lines
         // of every run at its own width again, which costs no shaping.
         let map = Rc::new(select::Map::new(&page, &shown.doc.leaves, &mut shown.shaped.borrow_mut().1));
-        screen.map = Some((doc, width, scale, fit, map.clone()));
+        screen.map = Some((doc, layout_w, scale, fit, map.clone()));
         Some((map, fit))
     })
 }
@@ -2931,25 +2965,27 @@ fn shrunk(items: &mut [crate::MailItem], fit: f32) {
 fn page(id: i32) -> crate::MailPage {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
-        let pane = screen.width;
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
+        let pane = (screen.width / zoom).max(240.);
         let Some(shown) = screen.shown.iter().find(|(k, _)| *k == id).map(|(_, s)| Shown::at(s, pane)) else {
             return crate::MailPage::default();
         };
         // A pane narrower than a phone has no sensible mail layout.
-        let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
+        let (width, scale) = (pane, if screen.scale > 0. { screen.scale } else { 1. });
         let page = engine_page(&mut screen, &shown, width, scale);
         let (covered_shown, covered_target) = covered_here(&shown, &page).unwrap_or_default();
         let fit = fit(&page, width);
+        let total = fit * zoom;
         let (mut items, adapted) = {
             let screen = &mut *screen;
             let shaper = &mut screen.shaper.as_mut().unwrap().1;
-            paint(&shown, &page, shaper, fit, scale, &mut screen.scaled)
+            paint(&shown, &page, shaper, total, scale, &mut screen.scaled)
         };
-        if fit < 1. {
-            shrunk(&mut items, fit);
+        if (total - 1.).abs() > 0.001 {
+            shrunk(&mut items, total);
         }
-        let height = page.height * fit;
-        screen.laid = Some((id, width, scale, Rc::new(page), fit));
+        let height = page.height * total;
+        screen.laid = Some((id, width, scale, Rc::new(page), total));
         // Something of the message is another colour when the dark theme
         // adapts it: the reader is offered its own colours back.
         crate::MailPage {

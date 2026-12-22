@@ -5,6 +5,7 @@ mod autoreply;
 mod avatar;
 mod bidi;
 mod bimi;
+mod body_index;
 mod calendar;
 mod categories;
 mod compose;
@@ -19,6 +20,8 @@ mod install_paths;
 mod system_libraries;
 mod jobs;
 mod junk;
+mod keyboard_layout;
+mod list_sort;
 mod lookalike;
 mod pictures;
 mod print;
@@ -269,6 +272,11 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
 fn submit_server_rule_loads(w: &mut Workspace) {
     let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
     if let Some(q) = queue.as_ref() {
+        if let Some(req) = w.take_pending_deferred_job() {
+            if let Some(ui) = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade())) {
+                dispatch(q, w, &ui, Ok(Some(req)));
+            }
+        }
         for req in [
             w.take_pending_sweep_preview(),
             w.take_pending_sweep_tab_save(),
@@ -1667,6 +1675,20 @@ pub(crate) fn handle_shortcut(
     match command {
         "Help" => ui.set_help_open(true),
         "Close help" => ui.set_help_open(false),
+        "Zoom in" => {
+            let next = (ui.get_mail_zoom() + 10).clamp(70, 200);
+            ui.set_mail_zoom(next);
+            pictures::mail::set_zoom(ui, next);
+        }
+        "Zoom out" => {
+            let next = (ui.get_mail_zoom() - 10).clamp(70, 200);
+            ui.set_mail_zoom(next);
+            pictures::mail::set_zoom(ui, next);
+        }
+        "Reset zoom" => {
+            ui.set_mail_zoom(100);
+            pictures::mail::set_zoom(ui, 100);
+        }
         // The window moves the focus to the search box.
         "Search" => {}
         // A dialog busy with its last action ignores the keys, as its buttons do.
@@ -2137,7 +2159,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
-            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?);
+            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, store.mail_sort()?);
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
@@ -2203,7 +2225,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     sync,
                     conversations,
                     focused,
-                    (cal_view, ribbon_hidden),
+                    (cal_view, ribbon_hidden, mail_zoom, mail_sort),
                     show_contact_photos,
                     language,
                     hijri,
@@ -2224,6 +2246,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
                 workspace::set_ribbon_hidden(&ui, &ribbon_hidden);
+                ui.set_mail_zoom(mail_zoom);
+                pictures::mail::set_zoom(&ui, mail_zoom);
+                ui.set_mail_sort_field(mail_sort.field.as_str().into());
+                ui.set_mail_sort_dir(mail_sort.dir.as_str().into());
                 ui.set_show_contact_photos(show_contact_photos);
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
@@ -2234,7 +2260,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_picture_proxy(picture_proxy.into());
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
-                ui.set_search_indexing(!store.search_v2_ready());
+                ui.set_search_indexing(!store.search_v2_ready() || !store.search_body_ready());
                 let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
                 if resolved_lang != i18n::current_lang() {
                     apply_language_live(&ui, resolved_lang, cli_lang_for_open.as_deref());
@@ -2296,8 +2322,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         }
                         let Some(db) = indexer.upgrade() else { return };
                         let hold = db.holders.hold(holders::Holder::SearchIndex);
-                        let result = db.index_conversations().and_then(|_| db.index_search(&cancelled));
-                        let ready = db.search_v2_ready();
+                        let result = db
+                            .index_conversations()
+                            .and_then(|_| db.index_search(&cancelled))
+                            .and_then(|_| db.index_bodies(&cancelled));
+                        let ready = db.search_v2_ready() && db.search_body_ready();
                         drop((db, hold));
                         match result {
                             Ok(_) if ready => break,
@@ -2317,7 +2346,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         }
                     }
                     if cancelled() { return; }
-                    let v2_ready = indexer.upgrade().is_some_and(|db| db.search_v2_ready());
+                    let v2_ready = indexer
+                        .upgrade()
+                        .is_some_and(|db| db.search_v2_ready() && db.search_body_ready());
                     let _ = indexer_ui.upgrade_in_event_loop(move |ui| {
                         ui.set_search_indexing(false);
                         if v2_ready {
@@ -2381,6 +2412,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_calendar_view(calendar::CalendarView::parse(v))
                                 } else if let Some(v) = mode.strip_prefix("ribbon-hidden:") {
                                     settings_store.set_ribbon_hidden(v)
+                                } else if let Some(v) = mode.strip_prefix("mail-zoom:") {
+                                    v.parse::<i32>()
+                                        .map_err(|_| i18n::tr("Unsupported zoom level").into())
+                                        .and_then(|pct| settings_store.set_mail_zoom(pct))
+                                } else if let Some(v) = mode.strip_prefix("mail-sort:") {
+                                    settings_store.set_mail_sort(list_sort::MailSort::parse(v))
                                 } else if let Some(v) = mode.strip_prefix("language:") {
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
@@ -2569,6 +2606,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.conversations = conversations;
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
+                        w.mail_sort = mail_sort;
                         w.hijri_dates = hijri;
                         w.favorite_folders = favorite_folders;
                         for acct in &w.accounts {
@@ -3320,14 +3358,41 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_row_quick_action({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |i, action| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.row_quick_action(i as usize, &action, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_set_mail_zoom({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |pct| {
+            let Some(ui) = weak.upgrade() else { return };
+            let clamped = pct.clamp(70, 200);
+            ui.set_mail_zoom(clamped);
+            pictures::mail::set_zoom(&ui, clamped);
+            let _ = theme_tx.send(format!("mail-zoom:{clamped}"));
+        }
+    });
     ui.on_cmd({
         let weak = ui.as_weak();
         let send = send.clone();
+        let theme_tx = theme_tx.clone();
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     if workspace_available(&ui) {
                         let result = w.command(&s, &ui);
+                        if s.starts_with("Mail sort:") {
+                            let _ = theme_tx.send(format!("mail-sort:{}", w.mail_sort.encode()));
+                        }
                         dispatch(&send, w, &ui, result);
                     }
                 })
@@ -3831,7 +3896,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         move |text, ctrl, shift, alt, typing| {
             let Some(ui) = weak.upgrade() else { return "".into() };
-            handle_shortcut(
+            let out = handle_shortcut(
                 &ui,
                 &text,
                 ctrl,
@@ -3856,7 +3921,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         let _ = theme_tx.send(format!("cal-view:{}", ui.get_cal_view()));
                     }
                 },
-            )
+            );
+            if matches!(out.as_str(), "Zoom in" | "Zoom out" | "Reset zoom") {
+                let _ = theme_tx.send(format!("mail-zoom:{}", ui.get_mail_zoom()));
+            }
+            out
         }
     });
     ui.on_search_filter({

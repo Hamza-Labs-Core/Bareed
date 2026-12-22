@@ -3882,30 +3882,82 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     prepare_source(s, account, draft)
 }
+fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
+    let mut original = s.record(account, "Mail", source)?;
+    proton_body_locked(s, account, &mut original, None)?;
+    if original["hasAttachments"] == true && !original["attachments"].is_array() {
+        return Err(NOT_DOWNLOADED.into());
+    }
+    if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.").into());
+    }
+    let addresses = |key: &str| original[key].as_array().into_iter().flatten()
+        .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
+    let sender = required(&original, "/from/emailAddress/address")?;
+    if sender.contains(['\r', '\n']) { return Err(crate::i18n::tr("Invalid original sender.").into()); }
+    let bytes = crate::provider::mime::build(&sender, &json!({
+        "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
+        "subject":original["subject"], "body":original["body"]["content"],
+        "html":original["html"], "attachments":original["attachments"],
+        "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
+    }))?;
+    Ok((bytes, val(&original, "/subject")))
+}
+fn safe_eml_filename(subject: &str, fallback_idx: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let cleaned: String = subject
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    let base = if cleaned.is_empty() {
+        format!("Message {}", fallback_idx + 1)
+    } else {
+        cleaned
+    };
+    let mut candidate = format!("{base}.eml");
+    let mut n = 2usize;
+    while !used.insert(candidate.to_lowercase()) {
+        candidate = format!("{base} ({n}).eml");
+        n += 1;
+    }
+    candidate
+}
 fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    if let Some(Value::Array(sources)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessages")) {
+        use base64::Engine;
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut used = std::collections::HashSet::new();
+        for (idx, item) in sources.into_iter().enumerate() {
+            let Some(source) = item.as_str() else { continue };
+            let file_id = format!("original-eml-{idx}");
+            if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == file_id)) {
+                continue;
+            }
+            let (bytes, subject) = build_attached_eml(s, account, source)?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > crate::attachments::SEND_LIMIT {
+                return Err(crate::i18n::tr("Attached message exceeds the size limit.").into());
+            }
+            let name = safe_eml_filename(&subject, idx, &mut used);
+            out.push(json!({
+                "name": name,
+                "fileId": file_id,
+                "contentType": "message/rfc822",
+                "contentBytes": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }));
+        }
+        return Ok(out);
+    }
     if let Some(Value::String(source)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessage")) {
         use base64::Engine;
         if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml")) {
             return Ok(vec![]);
         }
-        let mut original = s.record(account, "Mail", &source)?;
-        proton_body_locked(s, account, &mut original, None)?;
-        if original["hasAttachments"] == true && !original["attachments"].is_array() {
-            return Err(NOT_DOWNLOADED.into());
-        }
-        if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
-            return Err(crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.").into());
-        }
-        let addresses = |key: &str| original[key].as_array().into_iter().flatten()
-            .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
-        let sender = required(&original, "/from/emailAddress/address")?;
-        if sender.contains(['\r', '\n']) { return Err(crate::i18n::tr("Invalid original sender.").into()); }
-        let bytes = crate::provider::mime::build(&sender, &json!({
-            "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
-            "subject":original["subject"], "body":original["body"]["content"],
-            "html":original["html"], "attachments":original["attachments"],
-            "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
-        }))?;
+        let (bytes, _) = build_attached_eml(s, account, &source)?;
         if bytes.len() as u64 > crate::attachments::SEND_LIMIT { return Err(crate::i18n::tr("Attached message exceeds the size limit.").into()); }
         return Ok(vec![json!({"name":"Original message.eml", "fileId":"original-eml",
             "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)})]);

@@ -72,14 +72,18 @@ pub fn normalize(text: &str) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
-    /// Free text: every word must appear in the subject, sender name or address.
+    /// Free text: every word must appear in the subject, sender, address, or body.
     pub words: Vec<String>,
     /// Each must appear in the sender's name or address.
     pub from: Vec<String>,
     /// Each must appear in a To recipient's name or address.
     pub to: Vec<String>,
+    /// Each must appear in a Cc recipient's name or address.
+    pub cc: Vec<String>,
     /// Each must appear in the subject.
     pub subject: Vec<String>,
+    /// Each must appear in the message body.
+    pub body: Vec<String>,
     /// Each category must match an assigned name, ignoring case.
     pub categories: Vec<String>,
     pub attachment: bool,
@@ -95,14 +99,22 @@ pub struct Filter {
     pub raw_indexed: Vec<String>,
 }
 impl Filter {
-    /// Text terms whose index trigrams narrow the candidates: free words,
-    /// senders and subjects are all in the search index; recipients are not.
+    /// Text terms whose index trigrams narrow the candidates in subject/sender
+    /// or body indexes.
     pub fn indexed_terms(&self) -> impl Iterator<Item = &String> {
-        self.words.iter().chain(&self.from).chain(&self.subject)
+        self.words
+            .iter()
+            .chain(&self.from)
+            .chain(&self.subject)
+            .chain(&self.body)
     }
     /// Un-normalized lowercased terms for legacy v1 `"search"` index lookups.
     pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.raw_indexed.iter()
+    }
+    /// Whether this filter searches inside message bodies (free words or `body:`).
+    pub fn searches_body(&self) -> bool {
+        !self.words.is_empty() || !self.body.is_empty()
     }
 }
 
@@ -116,7 +128,7 @@ struct Term {
     raw_value: String,
     value: String,
 }
-const KEYS: &[&str] = &["from", "to", "subject", "category", "has", "is", "before", "after"];
+const KEYS: &[&str] = &["from", "to", "cc", "subject", "body", "category", "has", "is", "before", "after"];
 
 /// Splits a query into terms. Double quotes group words, also after `key:`;
 /// an unclosed quote runs to the end, so a query being typed still parses.
@@ -189,10 +201,12 @@ pub fn parse(query: &str) -> Result<Filter, String> {
                 f.from.push(t.value);
             }
             "to" => f.to.push(t.value),
+            "cc" => f.cc.push(t.value),
             "subject" => {
                 f.raw_indexed.push(t.raw_value);
                 f.subject.push(t.value);
             }
+            "body" => f.body.push(t.value),
             "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,

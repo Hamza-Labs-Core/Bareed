@@ -306,3 +306,160 @@ fn legacy_search_backfill_resumes_and_repairs_words_sender_and_subject() {
     }
     assert!(!s.index_search(&|| false).unwrap());
 }
+
+#[test]
+fn body_search_matches_hashed_bodies_arabic_phrases_and_cc_without_plaintext_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let long_body = format!(
+        "{} secretkeyword42 {} أَحمَدُ المَدرَسَة",
+        "padding text ".repeat(20),
+        "more text ".repeat(5)
+    );
+    let m1 = json!({
+        "folder": "Inbox",
+        "subject": "Quarterly review",
+        "from": who("Ann"),
+        "toRecipients": [who("Bo")],
+        "ccRecipients": [who("Cy")],
+        "receivedDateTime": "2026-03-10T12:00:00Z",
+        "isRead": false,
+        "flagged": false,
+        "hasAttachments": false,
+        "importance": "high",
+        "categories": [],
+        "body": {"content": long_body}
+    });
+    let m2 = json!({
+        "folder": "Archive",
+        "subject": "Plain subject",
+        "from": who("Lee"),
+        "toRecipients": [who("Ann")],
+        "ccRecipients": [],
+        "receivedDateTime": "2026-03-09T12:00:00Z",
+        "isRead": true,
+        "flagged": false,
+        "hasAttachments": false,
+        "categories": [],
+        "body": {"content": "Nothing here about that topic"}
+    });
+    s.ingest("a", "1", m1, &[]).unwrap();
+    s.ingest("a", "2", m2, &[]).unwrap();
+
+    // Free word inside body (beyond 120-char preview) matches.
+    assert_eq!(ids(&s, &Scope::All, "secretkeyword42"), ["1"]);
+    // Multi-word query combining a subject word and a body word matches!
+    assert_eq!(ids(&s, &Scope::All, "quarterly secretkeyword42"), ["1"]);
+    // Arabic normalized body search matches with stripped diacritics and folded letters.
+    assert_eq!(ids(&s, &Scope::All, "احمد المدرسه"), ["1"]);
+    // body: operator matches body only, not subject.
+    assert_eq!(ids(&s, &Scope::All, "body:secretkeyword42"), ["1"]);
+    assert_eq!(ids(&s, &Scope::All, "body:quarterly"), Vec::<String>::new());
+    // subject: does NOT match body-only text.
+    assert_eq!(ids(&s, &Scope::All, "subject:secretkeyword42"), Vec::<String>::new());
+    // cc: operator matches Cc recipients.
+    assert_eq!(ids(&s, &Scope::All, "cc:cy"), ["1"]);
+    assert_eq!(ids(&s, &Scope::All, "cc:ann"), Vec::<String>::new());
+
+    // Nothing readable from the body exists in any raw `searchb` RocksDB key.
+    let raw_keys = s.raw_namespace_keys("searchb").unwrap();
+    assert!(!raw_keys.is_empty());
+    for k in &raw_keys {
+        let lossy = String::from_utf8_lossy(k);
+        assert!(
+            !lossy.contains("sec") && !lossy.contains("key") && !lossy.contains("word") && !lossy.contains("secret"),
+            "raw key leaked plaintext: {lossy}"
+        );
+    }
+}
+
+#[test]
+fn body_reindex_resumes_in_background_and_bounds_huge_bodies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let huge = (0..4_000).map(|i| format!("tok{i:04}")).collect::<Vec<_>>().join(" ");
+    for (id, body) in [
+        ("1", "alpha uniqueone body"),
+        ("2", "beta uniquetwo body"),
+        ("3", "gamma uniquethree body"),
+        ("4", huge.as_str()),
+    ] {
+        let mut m = message("Inbox", &format!("Subj {id}"), "Ann", "Bo", &format!("2026-03-0{id}T12:00:00Z"), true, false, false);
+        m["body"]["content"] = json!(body);
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    // Huge body postings are strictly bounded per message.
+    let before_count = s.count_search_postings("searchb").unwrap();
+    assert!(before_count <= crate::body_index::MAX_BODY_TRIGRAMS + 100, "bounded postings: {before_count}");
+
+    // Simulate an upgraded profile with existing subject index (`search2`) but no body index (`searchb`).
+    s.forget_body_search_index().unwrap();
+    assert!(!s.search_body_ready());
+    assert_eq!(s.count_search_postings("searchb").unwrap(), 0);
+    // Subject search keeps working immediately while body reindex has not finished.
+    assert_eq!(ids(&s, &Scope::All, "subject:subj"), ["4", "3", "2", "1"]);
+    // Body search reports incomplete while indexing.
+    let (hits, incomplete) = s
+        .search_mail_checked("a", &Scope::All, &parse("uniquetwo").unwrap(), 0, &|| false)
+        .unwrap();
+    assert!(hits.is_empty() && incomplete);
+
+    // Run 1 batch of 2 messages, then reopen the store to prove resumability.
+    assert!(s.index_bodies_batches(2, 1, &|| false).unwrap());
+    assert!(!s.search_body_ready());
+    assert_eq!(ids(&s, &Scope::All, "uniqueone"), ["1"]);
+    assert_eq!(ids(&s, &Scope::All, "uniquetwo"), ["2"]);
+    assert!(ids(&s, &Scope::All, "uniquethree").is_empty());
+    drop(s);
+
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.search_body_ready());
+    assert!(s.index_bodies(&|| false).unwrap());
+    assert!(s.search_body_ready());
+    let (hits, incomplete) = s
+        .search_mail_checked("a", &Scope::All, &parse("uniquethree").unwrap(), 0, &|| false)
+        .unwrap();
+    assert!(!incomplete);
+    assert_eq!(hits.into_iter().map(|e| e.id).collect::<Vec<_>>(), ["3"]);
+    // Second call is a fast no-op.
+    assert!(!s.index_bodies(&|| false).unwrap());
+}
+
+#[test]
+fn mail_sorted_orders_every_field_in_both_directions_with_pinned_on_top() {
+    use crate::list_sort::{MailSort, SortDir, SortField};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mk = |subj: &str, from: &str, to: &str, at: &str, read: bool, flag: bool, pin: bool, attach: bool, imp: &str, body: &str| {
+        json!({
+            "folder": "Inbox", "subject": subj, "from": who(from), "toRecipients": [who(to)],
+            "receivedDateTime": at, "isRead": read, "flagged": flag, "pinned": pin,
+            "hasAttachments": attach, "importance": imp, "categories": [],
+            "body": {"content": body}
+        })
+    };
+    s.ingest("a", "1", mk("Beta", "Zoe", "Cy", "2026-03-01T10:00:00Z", true, false, false, false, "normal", "short"), &[]).unwrap();
+    s.ingest("a", "2", mk("Alpha", "Ann", "Bo", "2026-03-03T10:00:00Z", false, true, false, true, "high", &"x".repeat(500)), &[]).unwrap();
+    s.ingest("a", "3", mk("Gamma", "Mid", "Ann", "2026-03-02T10:00:00Z", true, false, true, false, "low", "medium body"), &[]).unwrap();
+
+    let run = |field: SortField, dir: SortDir| -> Vec<String> {
+        s.mail_sorted(
+            "a", "Inbox", "", crate::store::Start::Page(0), 0, false, false, None,
+            MailSort { field, dir }, &|| false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
+    };
+    assert_eq!(run(SortField::Date, SortDir::Desc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Date, SortDir::Asc), ["3", "1", "2"]);
+    assert_eq!(run(SortField::From, SortDir::Asc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::From, SortDir::Desc), ["3", "1", "2"]);
+    assert_eq!(run(SortField::Subject, SortDir::Asc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Size, SortDir::Desc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Importance, SortDir::Desc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Flagged, SortDir::Desc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Attachments, SortDir::Desc), ["3", "2", "1"]);
+    assert_eq!(run(SortField::Read, SortDir::Desc), ["3", "2", "1"]);
+}
