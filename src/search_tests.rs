@@ -534,11 +534,28 @@ fn varied_arabic_text(seed: usize, min_chars: usize) -> String {
 fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
+    let acct = "sample";
     s.save_config(
-        "a",
-        &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]}),
+        acct,
+        &json!({
+            "id": acct,
+            "email": "me@x.test",
+            "provider": "sample",
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "Archive", "name": "Archive", "role": "archive"},
+                {"id": "Trash", "name": "Trash", "role": "trash"}
+            ]
+        }),
     )
     .unwrap();
+    let ids_in = |scope: &Scope, query: &str| -> Vec<String> {
+        s.search_mail(acct, scope, &parse(query).unwrap(), 0, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
 
     // 20,000-character realistic English body with unique word & phrase only at the very end.
     let en_body = format!(
@@ -556,9 +573,9 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
     let mut m_ar = message("Inbox", "Long Arabic", "Lee", "Bo", "2026-03-09T10:00:00Z", false, false, false);
     m_ar["remote"] = json!("rem-ar");
     m_ar["body"]["content"] = json!(ar_body);
-    s.ingest("a", "en-1", m_en, &[]).unwrap();
-    s.merge_remote("a", "rem-ar", &m_ar, &[]).unwrap();
-    let ar_id = s.remote_id("a", "rem-ar").unwrap().unwrap();
+    s.ingest(acct, "en-1", m_en, &[]).unwrap();
+    s.merge_remote(acct, "rem-ar", &m_ar, &[]).unwrap();
+    let ar_id = s.remote_id(acct, "rem-ar").unwrap().unwrap();
 
     // 1. After ingest: word & phrase at end of 20k bodies must match with incomplete = false.
     for (q, want) in [
@@ -568,7 +585,7 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
         ("الكلمهالختاميه", ar_id.as_str()),
         ("\"التقرير النهائي للمشروع\"", ar_id.as_str()),
     ] {
-        let (hits, inc) = s.search_mail_checked("a", &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
+        let (hits, inc) = s.search_mail_checked(acct, &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
         assert!(!inc, "unexpected incomplete=true for {q}");
         assert_eq!(hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [want], "ingest search failed for {q}");
     }
@@ -583,15 +600,15 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
         ("الكلمهالختاميه", ar_id.as_str()),
         ("\"التقرير النهائي للمشروع\"", ar_id.as_str()),
     ] {
-        let (hits, inc) = s.search_mail_checked("a", &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
+        let (hits, inc) = s.search_mail_checked(acct, &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
         assert!(!inc, "unexpected incomplete=true after backfill for {q}");
         assert_eq!(hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [want], "backfill search failed for {q}");
     }
 
     // 3. Move between folders: old folder leaves nothing behind, new folder matches.
-    s.mail_action("a", "en-1", json!({"type":"move","value":"Archive"})).unwrap();
-    assert!(ids(&s, &Scope::Folder("Inbox".into()), "zephyranthes").is_empty());
-    assert_eq!(ids(&s, &Scope::Folder("Archive".into()), "zephyranthes"), ["en-1"]);
+    s.mail_action(acct, "en-1", json!({"type":"move","value":"Archive"})).unwrap();
+    assert!(ids_in(&Scope::Folder("Inbox".into()), "zephyranthes").is_empty());
+    assert_eq!(ids_in(&Scope::Folder("Archive".into()), "zephyranthes"), ["en-1"]);
     let stale_inbox = s
         .raw_namespace_keys("searchb")
         .unwrap()
@@ -602,14 +619,15 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
         });
     assert!(!stale_inbox, "moving en-1 out of Inbox left stale searchb key");
 
-    // 4. Delete / purge leaves nothing behind in searchb.
+    // 4. Delete / purge from Trash leaves nothing behind in searchb.
+    s.mail_action(acct, "en-1", json!({"type":"move","value":"Trash"})).unwrap();
     crate::jobs::execute(
         &s,
-        "a",
-        json!({"op":"ribbon-delete","id":"en-1","body":{"folder":"Archive","empty":false,"purge":true}}),
+        acct,
+        json!({"op":"ribbon-delete","id":"en-1","body":{"folder":"Trash","empty":false,"purge":true}}),
     )
     .unwrap();
-    assert!(ids(&s, &Scope::All, "zephyranthes").is_empty());
+    assert!(ids_in(&Scope::All, "zephyranthes").is_empty());
     let leftover_en = s
         .raw_namespace_keys("searchb")
         .unwrap()
@@ -618,8 +636,8 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
     assert!(!leftover_en, "purged en-1 left searchb keys behind");
 
     // 5. Remote removal leaves nothing behind in searchb either.
-    s.remove_remote("a", "Inbox", "rem-ar").unwrap();
-    assert!(ids(&s, &Scope::All, "الكلمهالختاميه").is_empty());
+    s.remove_remote(acct, "Inbox", "rem-ar").unwrap();
+    assert!(ids_in(&Scope::All, "الكلمهالختاميه").is_empty());
     let leftover_ar = s
         .raw_namespace_keys("searchb")
         .unwrap()
@@ -632,12 +650,12 @@ fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() 
     proton_stub["protonBody"] = json!(true);
     proton_stub["remote"] = json!("pm-remote-1");
     proton_stub["body"]["content"] = json!("");
-    s.ingest("a", "pm-1", proton_stub, &[]).unwrap();
-    assert!(ids(&s, &Scope::All, "protondecryptedtoken").is_empty());
+    s.ingest(acct, "pm-1", proton_stub, &[]).unwrap();
+    assert!(ids_in(&Scope::All, "protondecryptedtoken").is_empty());
     let decrypted = format!("{} protondecryptedtoken", varied_english_text(33, 20_000));
-    s.cache_proton_body("a", "pm-1", "pm-remote-1", &json!({"body":{"content":decrypted}})).unwrap();
-    assert_eq!(ids(&s, &Scope::Folder("0".into()), "protondecryptedtoken"), ["pm-1"]);
-    assert_eq!(ids(&s, &Scope::Folder("5".into()), "protondecryptedtoken"), ["pm-1"]);
+    s.cache_proton_body(acct, "pm-1", "pm-remote-1", &json!({"body":{"content":decrypted}})).unwrap();
+    assert_eq!(ids_in(&Scope::Folder("0".into()), "protondecryptedtoken"), ["pm-1"]);
+    assert_eq!(ids_in(&Scope::Folder("5".into()), "protondecryptedtoken"), ["pm-1"]);
 }
 
 #[test]
