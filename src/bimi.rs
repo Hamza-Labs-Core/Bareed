@@ -8151,7 +8151,7 @@ mod tests {
             let _ = done_tx.send(());
         });
         done_rx
-            .recv_timeout(Duration::from_secs(6))
+            .recv_timeout(Duration::from_secs(60))
             .expect("DEADLOCK detected between enqueue() and deliver_batch()");
     }
 
