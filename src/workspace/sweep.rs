@@ -312,6 +312,18 @@ impl SweepState {
     }
 }
 
+/// Extracts the raw sender address for Sweep from a selected message record.
+/// Trims only ordinary ASCII spaces (`' '`) so Unicode whitespace and look-alike
+/// characters (such as ideographic space `\u{3000}`, zero-width characters, or
+/// Kelvin sign `\u{212A}`) are never stripped or folded into another person's address.
+pub(crate) fn extract_sweep_sender(v: &Value) -> Option<String> {
+    let sender = crate::junk::RawSender::from_message(v)
+        .as_raw()
+        .trim_matches(' ')
+        .to_owned();
+    (!sender.trim().is_empty()).then_some(sender)
+}
+
 impl Workspace {
     /// Opens the two-tab Sweep dialog for the currently selected message.
     pub(super) fn open_sweep_dialog(&mut self, v: &Value, ui: &Desktop) -> Result<()> {
@@ -324,10 +336,9 @@ impl Workspace {
         else {
             return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
         };
-        let sender = crate::junk::RawSender::from_message(v).as_raw().trim_matches(' ').to_owned();
-        if sender.trim().is_empty() || v["folder"] != self.folder {
+        let Some(sender) = extract_sweep_sender(v).filter(|_| v["folder"] == self.folder) else {
             return Err(crate::i18n::tr("Choose a sender in this folder.").into());
-        }
+        };
         let mut folders: Vec<(String, String, String)> = self
             .destinations("Sweep")
             .into_iter()
@@ -1083,5 +1094,41 @@ impl Workspace {
                 ui.set_status(e.into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_sweep_sender;
+    use serde_json::json;
+
+    #[test]
+    fn extract_sweep_sender_preserves_unicode_space_and_lookalikes() {
+        let msg = |addr: &str| json!({"from": {"emailAddress": {"address": addr}}});
+
+        // Ideographic space U+3000 must NOT be trimmed into clean "kate@example.com"
+        // (reverting trim_matches(' ') back to trim() breaks this assertion).
+        assert_eq!(
+            extract_sweep_sender(&msg("\u{3000}kate@example.com")).as_deref(),
+            Some("\u{3000}kate@example.com")
+        );
+        // Kelvin sign U+212A and zero-width characters must be preserved verbatim.
+        assert_eq!(
+            extract_sweep_sender(&msg("\u{212A}ate@example.com")).as_deref(),
+            Some("\u{212A}ate@example.com")
+        );
+        assert_eq!(
+            extract_sweep_sender(&msg("b\u{200B}ad@example.com")).as_deref(),
+            Some("b\u{200B}ad@example.com")
+        );
+        // Ordinary ASCII spaces on the edges are trimmed normally.
+        assert_eq!(
+            extract_sweep_sender(&msg("  kate@example.com  ")).as_deref(),
+            Some("kate@example.com")
+        );
+        // Empty or whitespace-only senders return None.
+        assert_eq!(extract_sweep_sender(&msg("")), None);
+        assert_eq!(extract_sweep_sender(&msg("   ")), None);
+        assert_eq!(extract_sweep_sender(&msg("\u{3000}")), None);
     }
 }

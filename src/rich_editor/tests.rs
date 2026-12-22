@@ -1034,10 +1034,10 @@ fn x1_deleting_selection_from_divider_keeps_text_and_property_roundtrip() {
 
 #[test]
 fn x4_undo_memory_recount_accounts_for_shared_blocks_styles_eviction_and_redo() {
-    // Part A: Shared-block eviction undercount.
-    // Block 0 is 3.5 MiB and untouched; push 215 tiny edits to block 1 (> MAX_UNDO = 200)
-    // so entry 0 (which paid block 0's delta_bytes) is evicted while block 0's Arc
-    // is STILL retained by all remaining snapshots.
+    // Part A: Compact patch undo next to an untouched 3.5 MiB block.
+    // Block 0 is 3.5 MiB and untouched; push 215 tiny edits to block 1 (> MAX_UNDO = 200).
+    // Compact patches never retain the untouched 3.5 MiB block 0 in undo history, and
+    // incremental retained bytes always match a full recount exactly.
     let mut doc = RichDocument::new();
     let big_shared = "S".repeat(3_500_000);
     doc.try_insert_text(&format!("{big_shared}\nEditHere")).unwrap();
@@ -1051,9 +1051,14 @@ fn x4_undo_memory_recount_accounts_for_shared_blocks_styles_eviction_and_redo() 
         doc.try_insert_text(&format!("v{i}")).unwrap();
     }
     let retained_a = doc.undo_retained_bytes_for_test();
+    assert_eq!(
+        retained_a,
+        doc.recount_undo_retained_bytes_for_test(),
+        "X4 Part A: incremental retained undo bytes must match full recount exactly"
+    );
     assert!(
-        retained_a >= 3_500_000,
-        "X4 Part A: after evicting entry 0, retained undo bytes ({retained_a}) must still count the shared 3.5 MiB block 0"
+        retained_a < 256 * 1024,
+        "X4 Part A: editing block 1 next to an untouched 3.5 MiB block 0 must not retain block 0 in undo history (got {retained_a} bytes)"
     );
     assert!(retained_a <= MAX_UNDO_BYTES);
 
@@ -1120,5 +1125,105 @@ fn x5_oversized_ime_commit_preserves_active_composition() {
         doc.ime_composition().map(|(_, r, _)| r.len()),
         Some("مرحبا".len()),
         "X5: preedit text must remain intact after refused commit"
+    );
+}
+
+#[test]
+fn pr_a_long_quoted_reply_typing_ime_and_eviction_do_bounded_work() {
+    // Build a 3,000-paragraph quoted reply (simulating a long thread reply where
+    // the user writes at the top above the quoted mail).
+    let mut doc = RichDocument::new();
+    let mut quoted = String::with_capacity(3_000 * 64);
+    quoted.push_str("Reply line");
+    for i in 0..3_000 {
+        quoted.push_str(&format!("\n> Quoted thread paragraph number {i} with sample text."));
+    }
+    doc.try_insert_text(&quoted).unwrap();
+    assert_eq!(doc.blocks().len(), 3_001);
+
+    // Prime at block 0, reset work counters, then press Enter (shifting all 3,000 quoted
+    // paragraphs down by 1!), type, merge back with Backspace, run Arabic IME preedit/commit/cancel,
+    // and type 230 words past MAX_UNDO eviction. Measure work done, NOT just wall time!
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 10)));
+    doc.reset_work_counters_for_test();
+    doc.break_undo_group();
+    doc.try_insert_newline().unwrap();
+    assert!(
+        doc.last_snapshot_cloned_blocks_for_test() <= 2,
+        "PR-A: pressing Enter above a 3,000-paragraph quote cloned {} blocks (must be <= 2)",
+        doc.last_snapshot_cloned_blocks_for_test()
+    );
+    assert!(
+        doc.last_undo_touched_blocks_for_test() <= 4,
+        "PR-A: Enter undo tracking touched {} blocks (must be <= 4)",
+        doc.last_undo_touched_blocks_for_test()
+    );
+    doc.break_undo_group();
+    doc.try_insert_text("Next").unwrap();
+    assert!(
+        doc.last_snapshot_cloned_blocks_for_test() <= 2,
+        "PR-A: typing after Enter above a 3,000-paragraph quote cloned {} blocks (must be <= 2)",
+        doc.last_snapshot_cloned_blocks_for_test()
+    );
+
+    // Arabic IME composition start + commit + cancel above the 3,000-paragraph quote must NOT
+    // snapshot or clone the 3,000 quoted paragraphs!
+    doc.ime_preedit("مرحبا", None);
+    assert!(
+        doc.last_snapshot_cloned_blocks_for_test() <= 2,
+        "PR-A: IME preedit above a 3,000-paragraph quote cloned {} blocks (must be <= 2)",
+        doc.last_snapshot_cloned_blocks_for_test()
+    );
+    doc.try_ime_commit("مرحبا ").unwrap();
+    assert!(
+        doc.last_snapshot_cloned_blocks_for_test() <= 2,
+        "PR-A: IME commit above a 3,000-paragraph quote cloned {} blocks (must be <= 2)",
+        doc.last_snapshot_cloned_blocks_for_test()
+    );
+    doc.ime_preedit("تجربة", None);
+    doc.ime_cancel();
+
+    // Type 230 distinct words (exceeding MAX_UNDO = 200 so eviction runs 30+ times)
+    // and assert O(1) work per edit (no O(snapshots * blocks) recount!) and exact undo/redo fidelity.
+    for i in 0..230 {
+        doc.break_undo_group();
+        doc.try_insert_text(&format!("w{i} ")).unwrap();
+        assert!(
+            doc.last_snapshot_cloned_blocks_for_test() <= 2,
+            "PR-A: word {i} cloned {} blocks (must be <= 2)",
+            doc.last_snapshot_cloned_blocks_for_test()
+        );
+        assert!(
+            doc.last_undo_touched_blocks_for_test() <= 6,
+            "PR-A: word {i} (including MAX_UNDO eviction) touched {} blocks (must be <= 6)",
+            doc.last_undo_touched_blocks_for_test()
+        );
+    }
+    assert_eq!(
+        doc.undo_retained_bytes_for_test(),
+        doc.recount_undo_retained_bytes_for_test()
+    );
+    assert!(doc.undo_retained_bytes_for_test() <= MAX_UNDO_BYTES);
+    let before_undo = doc.to_plain_text();
+    assert!(doc.undo());
+    assert!(
+        doc.last_undo_touched_blocks_for_test() <= 4,
+        "PR-A: undo touched {} blocks (must be <= 4)",
+        doc.last_undo_touched_blocks_for_test()
+    );
+    assert_ne!(doc.to_plain_text(), before_undo);
+    assert!(doc.redo());
+    assert!(
+        doc.last_undo_touched_blocks_for_test() <= 4,
+        "PR-A: redo touched {} blocks (must be <= 4)",
+        doc.last_undo_touched_blocks_for_test()
+    );
+    assert_eq!(doc.to_plain_text(), before_undo);
+    // Cumulative blocks cloned across ALL 235+ edits, IME compositions, evictions, undo, and redo
+    // must be far smaller than a single copy of the 3,000-paragraph quoted reply!
+    assert!(
+        doc.total_blocks_cloned_for_test() < 600,
+        "PR-A: cumulative blocks cloned ({}) across 235+ edits must stay far below doc size (3001)",
+        doc.total_blocks_cloned_for_test()
     );
 }
