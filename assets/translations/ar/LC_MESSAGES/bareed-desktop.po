@@ -6548,6 +6548,21 @@ msgstr "هذا المجلد ({})"
 msgid "Every folder"
 msgstr "كل المجلدات"
 
+msgid "Messages to sweep"
+msgstr "الرسائل المراد تنظيفها"
+
+msgid "All except the latest"
+msgstr "كل الرسائل باستثناء الأحدث"
+
+msgid "Only messages older than"
+msgstr "الرسائل التي يزيد عمرها عن المدة المحددة فقط"
+
+msgid "Number of latest messages to keep"
+msgstr "عدد الرسائل الأحدث التي تريد الاحتفاظ بها"
+
+msgid "Age in days"
+msgstr "عمر الرسائل بالأيام"
+
 msgid "What to keep"
 msgstr "ما يتم الاحتفاظ به"
 
