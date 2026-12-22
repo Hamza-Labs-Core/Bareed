@@ -46,6 +46,8 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    /// Local mail for a row command, without rendering or fetching pictures.
+    PeekDetail { account: String, id: String },
     /// Loads the full editable draft record (bounded to `MAX_EDITABLE_DRAFT_BYTES`)
     /// so drafts longer than the 8,192-character Detail preview page reopen intact.
     EditDraft {
@@ -71,6 +73,7 @@ pub enum Query {
 pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
+    PeekDetail(String, Value),
     EditDraft(Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
@@ -96,7 +99,7 @@ pub enum Lane {
 impl Query {
     pub fn lane(&self) -> Lane {
         match self {
-            Query::Detail { .. } | Query::EditDraft { .. } => Lane::Detail,
+            Query::Detail { .. } | Query::PeekDetail { .. } | Query::EditDraft { .. } => Lane::Detail,
             Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
@@ -312,6 +315,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
+        (_, Ok(Data::PeekDetail(id, value))) => w.peek_detail_arrived(generation, id, value, ui),
         (_, Ok(Data::EditDraft(record))) => {
             w.open_loaded_draft_for_edit(generation, record, ui)
         }
@@ -370,6 +374,10 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::PeekDetail { account, id } => {
+            let record = store.record(&account, "Mail", &id)?;
+            Ok(Data::PeekDetail(id, record))
+        }
         Query::EditDraft { account, id } => {
             let mut record = store.record(&account, "drafts", &id)?;
             // T4: judge size on the editable document ONLY using the exact same

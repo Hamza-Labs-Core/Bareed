@@ -1061,16 +1061,17 @@ impl Workspace {
             self.server.seed_folder = None;
         }
     }
-    pub(super) fn rule_from_message(&mut self, ui: &Desktop) -> Result<Option<Value>> {
-        if !self.rules_supported() || !self.selected.is_object() {
+    pub(super) fn rule_from_message(&mut self, clicked: Option<&Value>, ui: &Desktop) -> Result<Option<Value>> {
+        let record = clicked.unwrap_or(&self.selected);
+        if !self.rules_supported() || !record.is_object() {
             return Ok(None);
         }
         let id = self.current().id.clone();
-        let seed = prefill(&self.selected);
-        let source_folder = prefill_folder(&self.selected);
+        let seed = prefill(record);
+        let source_folder = prefill_folder(record);
         let seed_folder = (!source_folder.is_empty()).then_some(source_folder);
         let remote = if self.current().provider == "outlook" && seed["headerContains"].is_null() {
-            val(&self.selected, "/remote")
+            val(record, "/remote")
         } else {
             String::new()
         };

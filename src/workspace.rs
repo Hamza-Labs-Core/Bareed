@@ -550,6 +550,9 @@ struct OpenIntent {
     captured_folder: String,
     /// Conversation tag captured when the target was a multi-message parent row.
     captured_conversation: String,
+    /// When true, this deferred right-click action peeks the clicked message
+    /// without replacing the currently open message in the reading pane.
+    preserve_open: bool,
 }
 
 impl OpenIntent {
@@ -561,6 +564,7 @@ impl OpenIntent {
             captured_ids: Vec::new(),
             captured_folder: String::new(),
             captured_conversation: String::new(),
+            preserve_open: false,
         }
     }
 }
@@ -5437,33 +5441,31 @@ impl Workspace {
         let was_selected = self.is_row_selected(i);
         let multi_active = was_selected && !self.extra_rows.is_empty();
         let multi_forward = action == "Forward" && multi_active;
-        let needs_detail = !multi_forward
-            && matches!(
-                action,
-                "Reply"
-                    | "Reply all"
-                    | "Forward"
-                    | "Delete permanently"
-                    | "Copy to"
-                    | "Sweep"
-                    | "Create rule from this message"
-                    | "Block sender"
-                    | "Unblock sender"
-                    | "Report phishing"
-                    | "Print"
-                    | "View message source"
-            );
-        tracing::debug!(needs_detail, "Dispatching message menu action");
+        let preserve_open = matches!(
+            action,
+            "Block sender"
+                | "Unblock sender"
+                | "Report phishing"
+                | "Sweep"
+                | "Create rule from this message"
+                | "Print"
+                | "View message source"
+        );
+        let needs_detail = preserve_open
+            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently" | "Copy to"));
+        tracing::debug!(needs_detail, preserve_open, "Dispatching message menu action");
         self.open_intent = None;
-        self.auto_read_keep = None;
-        self.auto_read_pending = None;
-        self.retained_detail_replay = None;
-        self.focus.clear();
-        self.focus_open = true;
-        self.thread_open.clear();
         let preserve_multi = multi_active && !needs_detail;
-        if !preserve_multi {
-            self.clear_extra_rows(ui);
+        if !preserve_open {
+            self.auto_read_keep = None;
+            self.auto_read_pending = None;
+            self.retained_detail_replay = None;
+            self.focus.clear();
+            self.focus_open = true;
+            self.thread_open.clear();
+            if !preserve_multi {
+                self.clear_extra_rows(ui);
+            }
         }
         // Avoid pick(): right-click must not expand or collapse conversations.
         // Detail-dependent commands capture their exact single-row target now
@@ -5488,14 +5490,23 @@ impl Workspace {
                 String::new()
             };
             self.open_intent = Some(OpenIntent {
-                id: row.id,
+                id: row.id.clone(),
                 child: row.child,
                 action: Some(action.to_owned()),
                 captured_ids,
                 captured_folder,
                 captured_conversation,
+                preserve_open,
             });
-            self.open_row(i, ui)?;
+            if preserve_open {
+                let token = self.reader.request(crate::reader::Query::PeekDetail {
+                    account: self.current().id.clone(),
+                    id: row.id,
+                });
+                self.loading.detail_asked(token);
+            } else {
+                self.open_row(i, ui)?;
+            }
             return Ok(None);
         }
         if !preserve_multi {
@@ -5514,7 +5525,7 @@ impl Workspace {
     }
 
     /// Takes any background job queued by a deferred message-menu command that
-    /// ran in `detail_arrived`.
+    /// after its record arrived.
     pub fn take_pending_deferred_job(&mut self) -> Option<Value> {
         self.pending_deferred_job.take()
     }
@@ -5766,6 +5777,22 @@ impl Workspace {
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
     }
+    /// Run the command against the clicked record without displaying it.
+    pub fn peek_detail_arrived(&mut self, token: u64, id: String, v: Value, ui: &Desktop) -> Result<()> {
+        if !self.loading.detail_done(token) {
+            return Ok(());
+        }
+        let Some(intent) = self.open_intent.take() else { return Ok(()) };
+        if intent.preserve_open && intent.id == id && !id.is_empty() && v.is_object()
+            && self.section == "Mail" && !self.loading.rows_stale()
+        {
+            if let Some(job) = self.run_captured_intent(&intent, &v, ui)? {
+                self.pending_deferred_job = Some(job);
+            }
+        }
+        Ok(())
+    }
+
     /// A detail read answered.
     pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         if self.section == "Rules" && self.row_id.starts_with("@rules/") { return Ok(()) }
@@ -5774,7 +5801,7 @@ impl Workspace {
         }
         self.retained_detail_replay = None;
         self.pending_detail_consent = None;
-        let intent = self.open_intent.take();
+        let intent = self.open_intent.take().filter(|it| !it.preserve_open);
         self.show_detail(i, v, ui)?;
         self.edit_rule_when_shown(ui)?;
         if let Some(intent) = intent {
@@ -5785,7 +5812,7 @@ impl Workspace {
             {
                 let mark_read = matches!(
                     intent.action.as_deref(),
-                    None | Some("Reply" | "Reply all" | "Forward" | "Print")
+                    None | Some("Reply" | "Reply all" | "Forward")
                 );
                 if mark_read {
                     self.read_open_message(ui);
@@ -5799,14 +5826,7 @@ impl Workspace {
                     let saved_anchor_off = std::mem::replace(&mut self.anchor_off_page, false);
                     let saved_row_id = std::mem::replace(&mut self.row_id, intent.id.clone());
                     let saved_row_child = std::mem::replace(&mut self.row_child, intent.child);
-                    let res = self.run_captured_intent(
-                        &action,
-                        intent.child,
-                        &intent.captured_ids,
-                        &intent.captured_folder,
-                        &intent.captured_conversation,
-                        ui,
-                    );
+                    let res = self.command(&action, ui);
                     if self.section == "Mail" {
                         self.extra_rows = saved_extra;
                         self.anchor_off_page = saved_anchor_off;
@@ -5844,12 +5864,13 @@ impl Workspace {
             tracing::debug!(queued, "Queued read on open");
         }
     }
-    /// A detail read failed: nothing of the item shown before it stays,
-    /// to read or act on.
+    /// A failed menu lookup leaves the open item intact. A failed open clears it.
     pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
         if self.loading.detail_done(token) {
-            self.open_intent = None;
-            self.clear_detail(ui);
+            let preserve = self.open_intent.take().is_some_and(|it| it.preserve_open);
+            if !preserve {
+                self.clear_detail(ui);
+            }
         }
     }
     /// Empties the reading pane: no item, text, conversation, files or
@@ -7572,7 +7593,7 @@ impl Workspace {
             self.open_intent = None;
         }
         if action == "Create rule from this message" && self.section == "Mail" {
-            return self.rule_from_message(ui);
+            return self.rule_from_message(None, ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
             return done;
@@ -7862,12 +7883,7 @@ impl Workspace {
                     ui.set_cat_menu_open(true);
                 }
             }
-            "Message details" | "View message source" => {
-                if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                let op = if action == "Message details" { "message-details" } else { "message-source" };
-                self.dialog(ui, action, vec![], None, &["Cancel"]);
-                return Ok(Some(json!({"op":op, "id":id})));
-            }
+            "Message details" | "View message source" => return self.inspect_message(action, &id, ui),
             "Print" => {
                 if self.section == "Calendar" {
                     let monday = crate::print::week_start(self.day);
@@ -8086,27 +8102,7 @@ impl Workspace {
                 let change = follow_up(action, Local::now().date_naive(), None)?;
                 return Ok(Some(target.job(&source, change)));
             }
-            "Report phishing" => {
-                if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                let microsoft = self.current().provider == "outlook";
-                let job = if microsoft {
-                    json!({"op":"report-phishing","id":id})
-                } else {
-                    let junk = self.role("junk").or_else(|| self.role("spam"))
-                        .ok_or(crate::i18n::tr("Report phishing in your provider's webmail. No Junk folder is available."))?;
-                    let msg_folder = val(&v, "/folder");
-                    let source = if !msg_folder.is_empty() { msg_folder.as_str() } else { self.folder.as_str() };
-                    if source == junk { return Err(crate::i18n::tr("Report phishing in your provider's webmail.").into()); }
-                    json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
-                };
-                self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
-                self.draft_base = job;
-                ui.set_status(crate::i18n::tr(if microsoft {
-                    "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
-                } else {
-                    "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
-                }).into());
-            }
+            "Report phishing" => self.confirm_phishing(&id, &v, ui)?,
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Tomorrow 08:00" | "Monday 08:00" => {
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
@@ -12691,61 +12687,88 @@ impl Workspace {
                 .to_owned()
         }
     }
-    /// Executes a deferred single-row context-menu command against the exact
-    /// captured message target (`extra_rows` is already isolated by caller).
-    fn run_captured_intent(
-        &mut self,
-        action: &str,
-        captured_child: bool,
-        captured_ids: &[String],
-        captured_folder: &str,
-        captured_conversation: &str,
-        ui: &Desktop,
-    ) -> Result<Option<Value>> {
+    fn confirm_phishing(&mut self, id: &str, record: &Value, ui: &Desktop) -> Result<()> {
+        if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        let microsoft = self.current().provider == "outlook";
+        let job = if microsoft {
+            json!({"op":"report-phishing","id":id})
+        } else {
+            let junk = self.role("junk").or_else(|| self.role("spam"))
+                .ok_or(crate::i18n::tr("Report phishing in your provider's webmail. No Junk folder is available."))?;
+            let msg_folder = val(record, "/folder");
+            let source = if !msg_folder.is_empty() { msg_folder.as_str() } else { self.folder.as_str() };
+            if source == junk { return Err(crate::i18n::tr("Report phishing in your provider's webmail.").into()); }
+            json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
+        };
+        self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
+        self.draft_base = job;
+        ui.set_status(crate::i18n::tr(if microsoft {
+            "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
+        } else {
+            "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
+        }).into());
+        Ok(())
+    }
+
+    fn inspect_message(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        let op = if action == "Message details" { "message-details" } else { "message-source" };
+        self.dialog(ui, action, vec![], None, &["Cancel"]);
+        Ok(Some(json!({"op":op, "id":id})))
+    }
+
+    /// Only the captured target participates, even if the selection changed.
+    fn run_captured_intent(&mut self, intent: &OpenIntent, record: &Value, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(action) = intent.action.as_deref() else { return Ok(None) };
         if action == "Print" {
-            if self.selected_id.is_empty() {
-                return Err(crate::i18n::tr("Select a message to print first.").into());
-            }
-            if !captured_child && captured_ids.len() > 1 && !captured_conversation.is_empty() {
+            if !intent.child && intent.captured_ids.len() > 1 && !intent.captured_conversation.is_empty() {
                 return Ok(Some(json!({
                     "op": "print-conversation",
-                    "conversation": captured_conversation,
-                    "messages": captured_ids,
+                    "conversation": intent.captured_conversation,
+                    "messages": intent.captured_ids,
                 })));
             }
             return Ok(Some(json!({
                 "op": "print-message",
                 "kind": self.kind(),
-                "id": self.selected_id,
+                "id": intent.id,
             })));
         }
         if matches!(action, "Block sender" | "Unblock sender") {
-            let folder = if !captured_folder.is_empty() {
-                captured_folder.to_owned()
+            let folder = if !intent.captured_folder.is_empty() {
+                intent.captured_folder.to_owned()
             } else {
-                val(&self.selected, "/folder")
+                val(record, "/folder")
             };
             if action == "Block sender"
                 && (self.in_virtual_folder() || is_virtual_folder(&folder, &self.current().folders))
             {
                 return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
             }
-            let address = crate::junk::RawSender::from_message(&self.selected)
+            let address = crate::junk::RawSender::from_message(record)
                 .block_store_entry()
                 .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
             let list = if action == "Block sender" { "blocked" } else { "unblock" };
-            let messages = if captured_ids.is_empty() {
-                vec![self.selected_id.clone()]
+            let messages = if intent.captured_ids.is_empty() {
+                vec![intent.id.clone()]
             } else {
-                captured_ids.to_vec()
+                intent.captured_ids.to_vec()
             };
             return Ok(Some(json!({
                 "op": "sender",
                 "body": { "address": address, "list": list, "folder": folder, "messages": messages }
             })));
         }
-        self.command(action, ui)
+        match action {
+            "Sweep" => self.open_sweep_dialog(record, ui)?,
+            "Create rule from this message" => return self.rule_from_message(Some(record), ui),
+            "Report phishing" => self.confirm_phishing(&intent.id, record, ui)?,
+            "View message source" => return self.inspect_message(action, &intent.id, ui),
+            _ => return Ok(None),
+        }
+        Ok(None)
     }
+
     /// Opens the local Bareed `"New rule"` editor prefilled from a message's
     /// sender (or subject), account, and physical folder when server rules are
     /// unsupported on that account. Server rule editors never call this.

@@ -567,6 +567,56 @@ fn r1_keyboard_context_menu_targets_selection_cursor_not_anchor() {
 }
 
 #[test]
+fn menu_jobs_keep_the_pane_and_use_the_clicked_message() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    for action in ["Print", "View message source", "Report phishing"] {
+        let mut v = sample_view();
+        v.w.accounts[0].folders.push(("Spam".into(), "Spam".into(), "junk".into(), false));
+        let open = v.w.selected.clone();
+        let reads = Rc::new(std::cell::Cell::new(0));
+        let queued = reads.clone();
+        v.ui.set_auto_read(true);
+        v.ui.on_queue_read(move |_, _| {
+            queued.set(queued.get() + 1);
+            true
+        });
+        assert!(v.w.row_command(1, action, &v.ui).unwrap().is_none());
+        assert_eq!(v.w.selected, open);
+        assert_eq!(v.ui.get_picked(), 0);
+        assert!(v.run(Lane::Detail));
+        let job = match action {
+            "Report phishing" => v.w.submit("Move to Junk", &v.ui).unwrap().unwrap(),
+            _ => v.w.take_pending_deferred_job().unwrap(),
+        };
+        assert_eq!(job["id"], "c", "{action}");
+        assert_eq!(v.w.selected_id(), "b");
+        assert_eq!(v.w.selected, open);
+        assert_eq!(v.w.row_id, "b");
+        assert_eq!(v.ui.get_picked(), 0);
+        assert_eq!(reads.get(), 0);
+        assert!(v.picture_job.is_none());
+    }
+}
+
+#[test]
+fn failed_or_superseded_menu_read_does_not_clear_the_pane_or_run_the_job() {
+    let mut v = sample_view();
+    let open = v.w.selected.clone();
+    v.w.row_command(1, "Print", &v.ui).unwrap();
+    let (token, _) = v.w.reader.take(Lane::Detail).unwrap();
+    crate::reader::answer(&mut v.w, &v.ui, Lane::Detail, token, Err("Unavailable".into()));
+    assert_eq!(v.w.selected, open);
+    assert_eq!(v.w.selected_id(), "b");
+    assert!(v.w.take_pending_deferred_job().is_none());
+
+    v.w.row_command(1, "Print", &v.ui).unwrap();
+    v.w.pick(2, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.selected_id(), "a");
+    assert!(v.w.take_pending_deferred_job().is_none());
+}
+
+#[test]
 fn r2_pending_open_intent_captures_target_and_ignores_later_multi_select() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = sample_view();
@@ -1210,8 +1260,7 @@ fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blockin
         .unwrap();
     v.w.accounts = v.store.accounts().unwrap();
 
-    // Open "plain" so "lookalike" (row 1) is NOT the open message -> forces the deferred
-    // right-click open_intent -> finish_open_intent path.
+    // Keep the first row open while menu commands read the second row.
     assert_eq!(v.rows(), ["plain", "lookalike"]);
     v.w.pick(0, &v.ui).unwrap();
     assert!(v.run(Lane::Detail));
@@ -1226,6 +1275,10 @@ fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blockin
     // 2. Block the look-alike sender via the deferred right-click path.
     assert!(v.w.row_command(1, "Block sender", &v.ui).unwrap().is_none());
     assert!(v.run(Lane::Detail));
+    assert_eq!(
+        v.w.selected_id, "plain",
+        "blocking a right-clicked row must keep the currently open message"
+    );
     let block_job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
     assert_eq!(block_job["op"], "sender");
     assert_eq!(block_job["body"]["list"], "blocked");
@@ -1264,6 +1317,10 @@ fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blockin
     // 4. Unblock the look-alike sender from the deferred right-click menu.
     assert!(v.w.row_command(1, "Unblock sender", &v.ui).unwrap().is_none());
     assert!(v.run(Lane::Detail));
+    assert_eq!(
+        v.w.selected_id, "plain",
+        "unblocking a right-clicked row must keep the currently open message"
+    );
     let unblock_job = v.w.take_pending_deferred_job().expect("deferred Unblock sender job");
     assert_eq!(unblock_job["op"], "sender");
     assert_eq!(unblock_job["body"]["list"], "unblock");
@@ -1276,13 +1333,14 @@ fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blockin
     );
     assert!(!v.store.is_blocked_sender("a", plain_addr).unwrap());
 
-    // 5. Sweep from the deferred right-click menu on the look-alike carries the raw
-    // look-alike sender (not empty and not folded to plain kate@example.com).
+    // 5. Sweep keeps the first row open and uses the raw look-alike sender.
     v.w.accounts = v.store.accounts().unwrap();
+    assert_eq!(v.w.selected_id, "plain");
     v.w.pick(0, &v.ui).unwrap();
     assert!(v.run(Lane::Detail));
     assert!(v.w.row_command(1, "Sweep", &v.ui).unwrap().is_none());
     assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.selected_id, "plain");
     assert_eq!(v.ui.get_form(), "Sweep");
     let sweep_sender = v.w.sweep.as_ref().expect("sweep state").sender.clone();
     assert_eq!(sweep_sender, kelvin_addr, "Sweep must keep the raw look-alike sender");
