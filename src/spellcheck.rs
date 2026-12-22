@@ -232,7 +232,17 @@ impl<B: SpellBackend + Send + 'static> Default for SpellQueue<B> {
 /// and concurrent drafts never cancel each other's checks.
 pub struct SpellWorker<B: SpellBackend + Send + 'static = PlatformBackend> {
     queue: Arc<Mutex<SpellQueue<B>>>,
-    wake: std::sync::mpsc::SyncSender<()>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<B: SpellBackend + Send + 'static> Drop for SpellWorker<B> {
+    fn drop(&mut self) {
+        self.wake.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Default for SpellWorker<PlatformBackend> {
@@ -258,10 +268,11 @@ impl<B: SpellBackend + Send + 'static> SpellWorker<B> {
         let queue = Arc::new(Mutex::new(SpellQueue::<B>::default()));
         let slot = queue.clone();
         let (wake, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("bareed-spellcheck".into())
             .spawn(move || {
-                let mut engine = make_engine();
+                let mut make_engine = Some(make_engine);
+                let mut engine: Option<SpellEngine<B>> = None;
                 while rx.recv().is_ok() {
                     loop {
                         let next_job = {
@@ -280,14 +291,21 @@ impl<B: SpellBackend + Send + 'static> SpellWorker<B> {
                             }
                         };
                         let Some(job) = next_job else { break };
+                        let eng = engine.get_or_insert_with(|| {
+                            (make_engine.take().expect("engine factory called once"))()
+                        });
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            job(&mut engine);
+                            job(eng);
                         }));
                     }
                 }
             })
             .expect("spawn spellcheck worker");
-        Self { queue, wake }
+        Self {
+            queue,
+            wake: Some(wake),
+            handle: Some(handle),
+        }
     }
 
     /// Enqueues a reliable command (`Add`, `Ignore`, `Suggest`) that is never dropped.
@@ -297,7 +315,9 @@ impl<B: SpellBackend + Send + 'static> SpellWorker<B> {
             .unwrap_or_else(|e| e.into_inner())
             .commands
             .push_back(Box::new(job));
-        let _ = self.wake.try_send(());
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
     }
 
     /// Coalesces a document check for `session_id` without disturbing other sessions
@@ -313,7 +333,9 @@ impl<B: SpellBackend + Send + 'static> SpellWorker<B> {
             q.doc_order.push_back(session_id);
         }
         drop(q);
-        let _ = self.wake.try_send(());
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
     }
 
     /// Drops any pending document check for a closed session.

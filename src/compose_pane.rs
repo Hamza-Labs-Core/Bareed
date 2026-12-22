@@ -37,7 +37,7 @@ use crate::window_theme;
 use crate::{
     i18n, pictures, AutocompleteItem, ComposeDecor, ComposeFileRow, ComposeFormatState,
     ComposePicture, ComposeRect, ComposeRun, ComposeTab, ComposeView, ComposeWindow, Desktop,
-    RecipientChip,
+    KeyChangeRow, RecipientChip,
 };
 use serde_json::{json, Value};
 use slint::platform::Key;
@@ -397,6 +397,15 @@ pub struct DraftInit {
     pub receiving_provider: crate::pictures::ReceivingProvider,
 }
 
+/// Session-scoped Proton recipient key-change prompt awaiting Cancel or Trust.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingKeyChange {
+    prompt: String,
+    rows: Vec<(String, String)>,
+    accept_map: Value,
+    send_kind: PendingSend,
+}
+
 /// One open draft session (either inline in the reading pane or popped out to its own window).
 pub struct DraftSession {
     pub id: u64,
@@ -434,6 +443,10 @@ pub struct DraftSession {
     pub schedule_preset: String,
     pub schedule_custom: String,
     pub discard_confirm: bool,
+    pub key_change: Option<PendingKeyChange>,
+    pub key_change_focus_tick: i32,
+    pub last_send_kind: PendingSend,
+    pub pending_accept_key_changes: Option<Value>,
     pub drop_hover: bool,
     pub pane_rect: Rect2d,
     pub body_rect: Rect2d,
@@ -517,6 +530,10 @@ impl DraftSession {
             schedule_preset: timed::PRESETS[0].to_owned(),
             schedule_custom: String::new(),
             discard_confirm: false,
+            key_change: None,
+            key_change_focus_tick: 0,
+            last_send_kind: PendingSend::SendNow,
+            pending_accept_key_changes: None,
             drop_hover: false,
             pane_rect: Rect2d::default(),
             body_rect: Rect2d::default(),
@@ -541,7 +558,7 @@ impl DraftSession {
     }
 
     pub fn is_frozen(&self) -> bool {
-        self.lifecycle.is_frozen()
+        self.lifecycle.is_frozen() || self.key_change.is_some()
     }
 
     pub fn combined_recipient(&self, fi: usize) -> String {
@@ -562,7 +579,8 @@ impl DraftSession {
 
     /// True if discarding this draft would lose user input or attachments.
     pub fn would_lose_content(&self) -> bool {
-        if self.lifecycle.is_dirty() || self.lifecycle.has_active_io() {
+        if self.lifecycle.is_dirty() || self.lifecycle.has_active_io() || self.key_change.is_some()
+        {
             return true;
         }
         if self.draft_id.is_some() {
@@ -1461,6 +1479,7 @@ fn close_compose_window(win: ComposeWindow) {
     win.set_cc_chips(ModelRc::default());
     win.set_bcc_chips(ModelRc::default());
     win.set_autocomplete_items(ModelRc::default());
+    win.set_key_change_rows(ModelRc::default());
     let _ = win.hide();
     drop(win);
 }
@@ -1489,6 +1508,7 @@ pub fn close_all() {
         ui.set_compose_cc_chips(ModelRc::default());
         ui.set_compose_bcc_chips(ModelRc::default());
         ui.set_compose_autocomplete_items(ModelRc::default());
+        ui.set_compose_key_changes(ModelRc::default());
         ui.set_open_drafts_count(0);
     }
 }
@@ -1753,8 +1773,29 @@ pub fn on_job_done(
                             f.picked = None;
                         }
                     }
-                    s.status = err.to_owned();
-                    main_status = Some((err.to_owned(), false));
+                    if v["protonKeyChanged"] == true {
+                        let changes = crate::proton_keys::parse_changes(&v["keyChanges"]);
+                        if !changes.is_empty() {
+                            let prompt = crate::proton_keys::change_prompt(&changes);
+                            let rows = crate::proton_keys::change_rows(&changes);
+                            let accept_map = crate::proton_keys::accept_map_from_changes(&changes);
+                            s.key_change = Some(PendingKeyChange {
+                                prompt: prompt.clone(),
+                                rows,
+                                accept_map,
+                                send_kind: s.last_send_kind,
+                            });
+                            s.key_change_focus_tick = s.key_change_focus_tick.saturating_add(1);
+                            s.status.clear();
+                            main_status = Some((prompt, false));
+                        } else {
+                            s.status = err.to_owned();
+                            main_status = Some((err.to_owned(), false));
+                        }
+                    } else {
+                        s.status = err.to_owned();
+                        main_status = Some((err.to_owned(), false));
+                    }
                 }
             } else {
                 let _ = s.lifecycle.finish_send(true);
@@ -1788,13 +1829,64 @@ pub fn on_job_done(
     }
 }
 
+/// Routes a Proton key-change response from `Workspace::confirm_proton_key_change`
+/// to the matching open compose session (inline pane or pop-out window), if any.
+/// Returns `true` if a live compose session claimed the prompt.
+pub fn prompt_proton_key_change_for_draft(result: &Value) -> bool {
+    let changes = crate::proton_keys::parse_changes(&result["keyChanges"]);
+    if changes.is_empty() {
+        return false;
+    }
+    let draft_id = result["draftId"].as_str().unwrap_or("");
+    let target = SESSIONS.with(|s| {
+        let list = s.borrow();
+        if !draft_id.is_empty() {
+            if let Some(d) = list.iter().find(|d| d.draft_id.as_deref() == Some(draft_id)) {
+                return Some(d.id);
+            }
+        }
+        ACTIVE_INLINE
+            .with(Cell::get)
+            .filter(|id| list.iter().any(|d| d.id == *id))
+    });
+    let Some(session_id) = target else {
+        return false;
+    };
+    let prompt = crate::proton_keys::change_prompt(&changes);
+    let rows = crate::proton_keys::change_rows(&changes);
+    let accept_map = crate::proton_keys::accept_map_from_changes(&changes);
+    with_session(session_id, |s| {
+        if !draft_id.is_empty() {
+            s.draft_id = Some(draft_id.to_owned());
+            s.can_switch_account = false;
+            s.draft_base["retrySaved"] = json!(true);
+        }
+        if let Some(rev) = result["revision"].as_u64() {
+            s.draft_base["revision"] = json!(rev);
+        }
+        s.key_change = Some(PendingKeyChange {
+            prompt: prompt.clone(),
+            rows,
+            accept_map,
+            send_kind: s.last_send_kind,
+        });
+        s.key_change_focus_tick = s.key_change_focus_tick.saturating_add(1);
+        s.status.clear();
+    });
+    refresh_session(session_id);
+    true
+}
+
 /// Handles a pop-out window's OS close request (`X` button or `Alt+F4`).
 /// Always keeps the window open while sending or while unsaved changes exist —
 /// a second close click NEVER silently discards unsaved work!
 pub fn handle_popout_close_request(id: u64) -> slint::CloseRequestResponse {
     let keep = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.lifecycle.is_frozen() {
             s.status = i18n::tr("Wait for this message to finish sending.").to_owned();
+            return true;
+        }
+        if s.key_change.is_some() {
             return true;
         }
         if s.would_lose_content() {
@@ -1864,11 +1956,13 @@ pub(crate) fn tick_autosave() {
         let mut list = s.borrow_mut();
         let mut jobs = Vec::new();
         for session in list.iter_mut() {
-            if session.lifecycle.can_start_autosave(
-                session.attaching,
-                session.discard_confirm,
-                session.doc.is_composing(),
-            ) && session.last_edit.elapsed() >= AUTOSAVE_IDLE
+            if session.key_change.is_none()
+                && session.lifecycle.can_start_autosave(
+                    session.attaching,
+                    session.discard_confirm,
+                    session.doc.is_composing(),
+                )
+                && session.last_edit.elapsed() >= AUTOSAVE_IDLE
             {
                 let (req, new_file_ids) = session.build_job("draft", true, None);
                 if session.lifecycle.begin_save(true, new_file_ids, false) {
@@ -1940,10 +2034,14 @@ fn dispatch_queued_send_now(session_id: u64, kind: PendingSend) {
             None
         };
         s.sync_inline_pictures();
-        let (req, new_file_ids) = s.build_job("send", false, schedule_at);
+        let (mut req, new_file_ids) = s.build_job("send", false, schedule_at);
+        if let Some(accept) = s.pending_accept_key_changes.take() {
+            req["acceptKeyChanges"] = accept;
+        }
         if !s.lifecycle.begin_queued_send(kind, new_file_ids) {
             return None;
         }
+        s.last_send_kind = kind;
         s.status = i18n::tr("Sending…").to_owned();
         Some((s.account.clone(), req, s.held_files()))
     })
@@ -1982,8 +2080,77 @@ fn trigger_save(id: u64, close_after_save: bool) {
     }
 }
 
+fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Value>) {
+    let prepared = with_session(id, |s| {
+        if s.attaching > 0 {
+            s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
+            return (SendDecision::AlreadySending, None);
+        }
+        if s.doc.is_composing() {
+            s.doc.ime_cancel();
+        }
+        // Validate schedule time up front before freezing/queuing.
+        let schedule_at = if kind == PendingSend::Schedule {
+            match timed::when(
+                &s.schedule_preset,
+                &s.schedule_custom,
+                chrono::Utc::now(),
+                &crate::zones::local(),
+            ) {
+                Ok(at) => Some(at),
+                Err(e) => {
+                    s.status = e.to_string();
+                    return (SendDecision::AlreadySending, None);
+                }
+            }
+        } else {
+            None
+        };
+        s.sync_inline_pictures();
+        let (mut req, new_file_ids) = s.build_job("send", false, schedule_at);
+        let decision = s.lifecycle.request_send(kind, new_file_ids);
+        match decision {
+            SendDecision::DispatchNow => {
+                if let Some(accept) = accept_key_changes {
+                    req["acceptKeyChanges"] = accept;
+                }
+                s.last_send_kind = kind;
+                s.pending_accept_key_changes = None;
+                s.status = i18n::tr("Sending…").to_owned();
+                (decision, Some((s.account.clone(), req, s.held_files())))
+            }
+            SendDecision::WaitForSave => {
+                s.last_send_kind = kind;
+                s.pending_accept_key_changes = accept_key_changes;
+                s.status = i18n::tr("Finishing draft save before sending…").to_owned();
+                (decision, None)
+            }
+            SendDecision::AlreadySending => (decision, None),
+        }
+    });
+    refresh_session(id);
+    if let Some((SendDecision::DispatchNow, Some((account, req, files)))) = prepared {
+        run_job(id, account, req, files, false);
+    }
+}
+
 fn handle_action(id: u64, name: &str, arg: &str) {
     match name {
+        "key-change-cancel" => {
+            with_session(id, |s| {
+                s.key_change = None;
+                s.status.clear();
+            });
+            refresh_session(id);
+            return;
+        }
+        "key-change-trust" => {
+            let pending = with_session(id, |s| s.key_change.take()).flatten();
+            if let Some(pending) = pending {
+                submit_send_action(id, pending.send_kind, Some(pending.accept_map));
+            }
+            return;
+        }
         "hide-inline" => {
             hide_inline_temporarily();
             return;
@@ -2045,49 +2212,9 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             } else {
                 PendingSend::SendNow
             };
-            let prepared = with_session(id, |s| {
-                if s.attaching > 0 {
-                    s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
-                    return (SendDecision::AlreadySending, None);
-                }
-                if s.doc.is_composing() {
-                    s.doc.ime_cancel();
-                }
-                // Validate schedule time up front before freezing/queuing.
-                let schedule_at = if kind == PendingSend::Schedule {
-                    match timed::when(
-                        &s.schedule_preset,
-                        &s.schedule_custom,
-                        chrono::Utc::now(),
-                        &crate::zones::local(),
-                    ) {
-                        Ok(at) => Some(at),
-                        Err(e) => {
-                            s.status = e.to_string();
-                            return (SendDecision::AlreadySending, None);
-                        }
-                    }
-                } else {
-                    None
-                };
-                s.sync_inline_pictures();
-                let (req, new_file_ids) = s.build_job("send", false, schedule_at);
-                let decision = s.lifecycle.request_send(kind, new_file_ids);
-                match decision {
-                    SendDecision::DispatchNow => {
-                        s.status = i18n::tr("Sending…").to_owned();
-                        (decision, Some((s.account.clone(), req, s.held_files())))
-                    }
-                    SendDecision::WaitForSave => {
-                        s.status = i18n::tr("Finishing draft save before sending…").to_owned();
-                        (decision, None)
-                    }
-                    SendDecision::AlreadySending => (decision, None),
-                }
-            });
-            refresh_session(id);
-            if let Some((SendDecision::DispatchNow, Some((account, req, files)))) = prepared {
-                run_job(id, account, req, files, false);
+            let has_kc = with_session(id, |s| s.key_change.is_some()).unwrap_or(false);
+            if !has_kc {
+                submit_send_action(id, kind, None);
             }
             return;
         }
@@ -3760,6 +3887,14 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             busy: s.is_frozen(),
             dirty: s.lifecycle.is_dirty(),
             discard_confirm: s.discard_confirm,
+            key_change_open: s.key_change.is_some(),
+            key_change_prompt: s
+                .key_change
+                .as_ref()
+                .map(|kc| kc.prompt.as_str())
+                .unwrap_or("")
+                .into(),
+            key_change_focus_tick: s.key_change_focus_tick,
             drop_hover: s.drop_hover,
             link_open: s.link_open,
             link_url: s.link_url.as_str().into(),
@@ -3928,6 +4063,19 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             i18n::tr("Arabic").into(),
             i18n::tr("Spelling off").into(),
         ];
+        let kc_rows: Vec<KeyChangeRow> = s
+            .key_change
+            .as_ref()
+            .map(|kc| {
+                kc.rows
+                    .iter()
+                    .map(|(recipient, detail)| KeyChangeRow {
+                        recipient: recipient.as_str().into(),
+                        detail: detail.as_str().into(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(win) = &s.window {
             win.set_view(view.clone());
             win.set_account_choices(ModelRc::new(VecModel::from(account_choices.clone())));
@@ -3943,6 +4091,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             win.set_pictures(ModelRc::new(VecModel::from(pics.clone())));
             win.set_files(ModelRc::new(VecModel::from(files.clone())));
             win.set_spell_suggestions(ModelRc::new(VecModel::from(spell_sug.clone())));
+            win.set_key_change_rows(ModelRc::new(VecModel::from(kc_rows.clone())));
         }
         (
             is_windowed,
@@ -3960,6 +4109,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             pics,
             files,
             spell_sug,
+            kc_rows,
         )
     });
 
@@ -3979,6 +4129,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         pics,
         files,
         spell_sug,
+        kc_rows,
     )) = built
     {
         if !is_windowed && inline_visible && active_inline == Some(id) {
@@ -3997,6 +4148,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 ui.set_compose_pictures(ModelRc::new(VecModel::from(pics)));
                 ui.set_compose_files(ModelRc::new(VecModel::from(files)));
                 ui.set_compose_spell_suggestions(ModelRc::new(VecModel::from(spell_sug)));
+                ui.set_compose_key_changes(ModelRc::new(VecModel::from(kc_rows)));
             }
         }
     }

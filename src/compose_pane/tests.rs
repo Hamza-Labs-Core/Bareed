@@ -18,16 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn ensure_headless_slint() {
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    struct Headless;
-    impl slint::platform::Platform for Headless {
-        fn create_window_adapter(
-            &self,
-        ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
-        }
-    }
-    let _ = slint::platform::set_platform(Box::new(Headless));
+    i_slint_backend_testing::init_no_event_loop();
 }
 
 /// Acquires Bareed's global Slint/i18n test lock (`ScopedLang`) so headless Slint
@@ -1541,4 +1532,354 @@ fn parity_from_account_picker_signatures_outbox_edit_and_all_providers() {
         }
         remove_session(sid);
     }
+}
+
+// =========================================================================
+// PR #69 integration: Proton "Recipient key changed" in pane, pop-out,
+// multi-draft, Cancel preservation, re-change re-prompt, and held Outbox.
+// =========================================================================
+
+#[test]
+fn proton_key_change_from_inline_pane_cancel_keeps_all_edits_and_rechange_asks_again() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    let id = open_draft(sample_init("p1", "proton-native"), None);
+    handle_field_edited(id, "to", "bob@proton.me,");
+    handle_field_edited(id, "cc", "carol@proton.me,");
+    handle_field_edited(id, "subject", "Encrypted report");
+
+    // Rich formatting + two distinct undo groups so we can prove undo history survives Cancel.
+    with_session(id, |s| {
+        s.doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+        s.doc.insert_text("First ");
+        s.doc.break_undo_group();
+        s.doc.toggle_bold();
+        s.doc.insert_text("important");
+        s.doc.toggle_bold();
+        s.mark_dirty();
+    });
+    let pdf = attachments::stage("summary.pdf", b"%PDF-1.4 payload".to_vec());
+    with_session(id, |s| s.attaching = 1);
+    finish_files_attach(id, vec![pdf], vec![]);
+    refresh_session(id);
+
+    // 1. Click Send -> Proton stops before remote draft/transmission and returns keyChanges.
+    handle_action(id, "send", "");
+    assert_eq!(jobs.borrow().len(), 1);
+    let first_kc = json!({
+        "error": "Recipient encryption key changed for bob@proton.me. Review before sending.",
+        "draftId": "d-proton-1",
+        "revision": 2,
+        "permanent": true,
+        "protonKeyChanged": true,
+        "keyChanges": [{
+            "email": "bob@proton.me",
+            "previous": ["AAAA111100001111"],
+            "current": ["BBBB222200002222"]
+        }]
+    });
+    on_job_done(id, "send", false, Ok(first_kc));
+
+    // Inline ComposePane shows the session-scoped prompt (Desktop.form stays clear).
+    assert!(ui.get_compose_view().key_change_open);
+    assert!(ui.get_form().is_empty());
+    assert_eq!(ui.get_compose_key_changes().row_count(), 1);
+    let row0 = ui.get_compose_key_changes().row_data(0).unwrap();
+    assert!(row0.recipient.as_str().contains("bob@proton.me"));
+    assert!(row0.detail.as_str().contains("BBBB 2222 0000 2222"));
+    assert!(ui.get_compose_view().key_change_focus_tick > 0);
+
+    // 2. Cancel returns to the exact same compose with EVERY edit intact:
+    // recipients, subject, body, bold formatting, attachment, undo history, draft id/revision.
+    handle_action(id, "key-change-cancel", "");
+    assert!(!ui.get_compose_view().key_change_open);
+    assert_eq!(ui.get_compose_key_changes().row_count(), 0);
+    with_session(id, |s| {
+        assert_eq!(s.combined_recipient(0), "bob@proton.me");
+        assert_eq!(s.combined_recipient(1), "carol@proton.me");
+        assert_eq!(s.subject, "Encrypted report");
+        assert_eq!(s.doc.to_plain_text(), "First important\n\n-- \nPat Primary");
+        let html = s.doc.to_html().unwrap_or_default();
+        assert!(
+            html.contains("<b>important</b>") || html.contains("<strong>important</strong>"),
+            "bold formatting must survive Cancel: {html}"
+        );
+        assert_eq!(s.files.len(), 1);
+        assert_eq!(s.files[0].name, "summary.pdf");
+        assert_eq!(s.draft_id.as_deref(), Some("d-proton-1"));
+        assert_eq!(s.draft_base["revision"], 2);
+        assert_eq!(s.draft_base["retrySaved"], true);
+        // Undo history must still work after Cancel!
+        assert!(s.doc.undo(), "undo stack must survive key-change Cancel");
+        assert_eq!(s.doc.to_plain_text(), "First \n\n-- \nPat Primary");
+        assert!(s.doc.redo(), "redo stack must restore edited text");
+        assert_eq!(s.doc.to_plain_text(), "First important\n\n-- \nPat Primary");
+    });
+
+    // 3. Edit subject after Cancel, send again -> key change arrives -> Trust submits live edit.
+    handle_field_edited(id, "subject", "Encrypted report (v2)");
+    handle_action(id, "send", "");
+    assert_eq!(jobs.borrow().len(), 2);
+    on_job_done(
+        id,
+        "send",
+        false,
+        Ok(json!({
+            "error": "Recipient encryption key changed for bob@proton.me.",
+            "draftId": "d-proton-1",
+            "revision": 3,
+            "permanent": true,
+            "protonKeyChanged": true,
+            "keyChanges": [{
+                "email": "bob@proton.me",
+                "previous": ["AAAA111100001111"],
+                "current": ["BBBB222200002222"]
+            }]
+        })),
+    );
+    assert!(ui.get_compose_view().key_change_open);
+
+    handle_action(id, "key-change-trust", "");
+    assert!(!ui.get_compose_view().key_change_open);
+    assert_eq!(jobs.borrow().len(), 3);
+    let trusted_req = jobs.borrow()[2].2.clone();
+    assert_eq!(trusted_req["op"], "send");
+    assert_eq!(trusted_req["body"]["id"], "d-proton-1");
+    assert_eq!(trusted_req["body"]["revision"], 3);
+    assert_eq!(trusted_req["body"]["subject"], "Encrypted report (v2)");
+    assert_eq!(
+        trusted_req["acceptKeyChanges"],
+        json!({"bob@proton.me": ["BBBB222200002222"]})
+    );
+
+    // 4. If the recipient's key changed AGAIN before confirming, Bareed asks again with the new key!
+    on_job_done(
+        id,
+        "send",
+        false,
+        Ok(json!({
+            "error": "Recipient encryption key changed for bob@proton.me.",
+            "draftId": "d-proton-1",
+            "revision": 4,
+            "permanent": true,
+            "protonKeyChanged": true,
+            "keyChanges": [{
+                "email": "bob@proton.me",
+                "previous": ["AAAA111100001111"],
+                "current": ["CCCC333300003333"]
+            }]
+        })),
+    );
+    assert!(
+        ui.get_compose_view().key_change_open,
+        "key changing again before confirmation must prompt again"
+    );
+    let row_again = ui.get_compose_key_changes().row_data(0).unwrap();
+    assert!(row_again.detail.as_str().contains("CCCC 3333 0000 3333"));
+
+    // Trusting the new key sends the exact newly approved fingerprint and closes on success.
+    handle_action(id, "key-change-trust", "");
+    assert_eq!(jobs.borrow().len(), 4);
+    assert_eq!(
+        jobs.borrow()[3].2["acceptKeyChanges"],
+        json!({"bob@proton.me": ["CCCC333300003333"]})
+    );
+    on_job_done(
+        id,
+        "send",
+        false,
+        Ok(json!({"ok": true, "id": "d-proton-1", "revision": 4})),
+    );
+    assert_eq!(open_draft_count(), 0);
+}
+
+#[test]
+fn proton_key_change_from_popout_with_two_composes_prompts_and_sends_exact_draft_plus_outbox_review() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    // Draft A stays inline in ComposePane.
+    let id_a = open_draft(sample_init("p1", "proton-native"), None);
+    handle_field_edited(id_a, "to", "alice@proton.me,");
+    handle_field_edited(id_a, "subject", "Draft A (inline)");
+    with_session(id_a, |s| {
+        s.doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+        s.doc.insert_text("Inline body A");
+        s.mark_dirty();
+    });
+    refresh_session(id_a);
+
+    // Draft B is popped out to its own ComposeWindow.
+    let id_b = open_draft(sample_init("p1", "proton-native"), None);
+    handle_field_edited(id_b, "to", "bob@proton.me,");
+    handle_field_edited(id_b, "subject", "Draft B (pop-out)");
+    with_session(id_b, |s| {
+        s.doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+        s.doc.insert_text("Popout ");
+        s.doc.break_undo_group();
+        s.doc.toggle_italic();
+        s.doc.insert_text("body B");
+        s.doc.toggle_italic();
+        s.mark_dirty();
+    });
+    let txt = attachments::stage("notes.txt", b"attachment B".to_vec());
+    with_session(id_b, |s| s.attaching = 1);
+    finish_files_attach(id_b, vec![txt], vec![]);
+    pop_out_session(id_b);
+
+    // Make sure Draft A is active inline and Draft B is popped out.
+    focus_inline_session(id_a);
+    assert!(!ui.get_compose_view().key_change_open);
+
+    // Trigger send from Draft B (pop-out) -> Proton key change returns for Draft B.
+    handle_action(id_b, "send", "");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].0, id_b);
+    on_job_done(
+        id_b,
+        "send",
+        false,
+        Ok(json!({
+            "error": "Recipient encryption key changed for bob@proton.me.",
+            "draftId": "d-popout-b",
+            "revision": 5,
+            "permanent": true,
+            "protonKeyChanged": true,
+            "keyChanges": [{
+                "email": "bob@proton.me",
+                "previous": ["1111AAAA00001111"],
+                "current": ["2222BBBB00002222"]
+            }]
+        })),
+    );
+
+    // Prompt MUST belong to Draft B's pop-out window ONLY — Draft A inline is unaffected!
+    assert!(
+        !ui.get_compose_view().key_change_open,
+        "inline Draft A must not show Draft B's key-change prompt"
+    );
+    assert_eq!(ui.get_compose_key_changes().row_count(), 0);
+    with_session(id_b, |s| {
+        let win = s.window.as_ref().expect("Draft B must remain popped out");
+        assert!(
+            win.get_view().key_change_open,
+            "Draft B pop-out must show key-change prompt"
+        );
+        assert_eq!(win.get_key_change_rows().row_count(), 1);
+        assert!(win
+            .get_key_change_rows()
+            .row_data(0)
+            .unwrap()
+            .recipient
+            .as_str()
+            .contains("bob@proton.me"));
+    });
+
+    // Closing the pop-out window while key-change prompt is open keeps it open (no silent loss).
+    assert!(matches!(
+        handle_popout_close_request(id_b),
+        slint::CloseRequestResponse::KeepWindowShown
+    ));
+
+    // Cancel on Draft B returns to Draft B with all edits, italic formatting, attachment, and undo intact.
+    handle_action(id_b, "key-change-cancel", "");
+    with_session(id_b, |s| {
+        let win = s.window.as_ref().unwrap();
+        assert!(!win.get_view().key_change_open);
+        assert_eq!(s.combined_recipient(0), "bob@proton.me");
+        assert_eq!(s.subject, "Draft B (pop-out)");
+        assert_eq!(s.doc.to_plain_text(), "Popout body B\n\n-- \nPat Primary");
+        assert_eq!(s.files.len(), 1);
+        assert_eq!(s.files[0].name, "notes.txt");
+        assert!(s.doc.undo());
+        assert_eq!(s.doc.to_plain_text(), "Popout \n\n-- \nPat Primary");
+        assert!(s.doc.redo());
+        assert_eq!(s.doc.to_plain_text(), "Popout body B\n\n-- \nPat Primary");
+    });
+
+    // Re-trigger key change on Draft B, then Trust -> MUST send Draft B (never Draft A!).
+    handle_action(id_b, "send", "");
+    on_job_done(
+        id_b,
+        "send",
+        false,
+        Ok(json!({
+            "error": "Recipient encryption key changed for bob@proton.me.",
+            "draftId": "d-popout-b",
+            "revision": 6,
+            "permanent": true,
+            "protonKeyChanged": true,
+            "keyChanges": [{
+                "email": "bob@proton.me",
+                "previous": ["1111AAAA00001111"],
+                "current": ["2222BBBB00002222"]
+            }]
+        })),
+    );
+    handle_action(id_b, "key-change-trust", "");
+    let last = jobs.borrow().last().unwrap().clone();
+    assert_eq!(last.0, id_b, "Trust must dispatch Draft B's session id");
+    assert_eq!(last.2["op"], "send");
+    assert_eq!(last.2["body"]["to"], "bob@proton.me");
+    assert_eq!(last.2["body"]["subject"], "Draft B (pop-out)");
+    assert_eq!(last.2["body"]["id"], "d-popout-b");
+    assert_eq!(
+        last.2["acceptKeyChanges"],
+        json!({"bob@proton.me": ["2222BBBB00002222"]})
+    );
+    on_job_done(
+        id_b,
+        "send",
+        false,
+        Ok(json!({"ok": true, "id": "d-popout-b", "revision": 6})),
+    );
+
+    // Draft B closed on success, while Draft A remains open and untouched!
+    assert_eq!(open_draft_count(), 1);
+    with_session(id_a, |s| {
+        assert_eq!(s.combined_recipient(0), "alice@proton.me");
+        assert_eq!(s.subject, "Draft A (inline)");
+        assert_eq!(s.doc.to_plain_text(), "Inline body A\n\n-- \nPat Primary");
+    });
+
+    // Held Outbox / scheduled message key-change review STILL opens the Desktop review dialog
+    // even while compose_pane is installed and Draft A is open!
+    let accounts = vec![crate::store::Account {
+        id: "p1".into(),
+        email: "me@proton.me".into(),
+        provider: "proton-native".into(),
+        folders: vec![("0".into(), "Inbox".into(), "inbox".into(), false)],
+        ..Default::default()
+    }];
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    let held_outbox = json!({
+        "draftId": "d-held-outbox",
+        "revision": 9,
+        "protonKeyChanged": true,
+        "keyChanges": [{
+            "email": "sched@proton.me",
+            "previous": ["AAAA000000000001"],
+            "current": ["DDDD000000000002"]
+        }]
+    });
+    ws.confirm_proton_key_change(&held_outbox, true, &ui);
+    assert_eq!(ui.get_form().as_str(), "Recipient key changed");
+    assert_eq!(ui.get_form_key_changes().row_count(), 1);
+    let outbox_job = ws
+        .submit("Trust new key & send", &ui)
+        .unwrap()
+        .expect("Trust on held Outbox prompt must submit outbox-retry");
+    assert_eq!(outbox_job["op"], "outbox-retry");
+    assert_eq!(outbox_job["id"], "d-held-outbox");
+    assert_eq!(
+        outbox_job["acceptKeyChanges"],
+        json!({"sched@proton.me": ["DDDD000000000002"]})
+    );
+    // Draft A is still open and untouched!
+    assert_eq!(open_draft_count(), 1);
 }

@@ -1,0 +1,114 @@
+//! Optional library surface used exclusively by `fuzz/` (`cargo fuzz`,
+//! enabled via `--features fuzz-lib`). Empty under normal builds so default
+//! compilation, tests, and `--bin bareed-desktop` pay zero cost.
+#![cfg(feature = "fuzz-lib")]
+#![allow(dead_code, unused_imports)]
+
+mod attachments;
+mod autoreply;
+mod avatar;
+mod bidi;
+mod bimi;
+mod calendar;
+mod categories;
+mod compose;
+mod focused;
+mod hijri;
+mod holders;
+mod i18n;
+mod install_paths;
+mod jobs;
+mod junk;
+mod lookalike;
+mod message_view;
+mod pictures;
+mod print;
+mod privacy;
+mod proton_keys;
+mod proton_prompt;
+mod provider;
+mod reader;
+mod reminders;
+mod rich;
+mod rules;
+mod search;
+mod security;
+mod server_rules;
+mod shortcuts;
+mod signature;
+#[cfg(windows)]
+mod snap;
+mod spool;
+mod store;
+#[cfg(windows)]
+mod system_libraries;
+mod timed;
+#[cfg(windows)]
+mod tray;
+#[cfg(unix)]
+mod unix;
+mod update;
+mod vault;
+mod viewer_pane;
+mod viewers;
+mod window_theme;
+mod workspace;
+mod zones;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+slint::include_modules!();
+
+pub const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
+static SAVE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static DB: std::cell::RefCell<Option<std::sync::Arc<store::Store>>> = const { std::cell::RefCell::new(None) };
+}
+#[derive(Clone)]
+struct WorkQueues;
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn updating() -> bool {
+    false
+}
+fn pending_writes() -> bool {
+    false
+}
+fn stop_background() -> Option<std::sync::Arc<store::Store>> {
+    None
+}
+fn with_state(_f: impl FnOnce(&mut workspace::Workspace)) {}
+fn dispatch(
+    _sender: &WorkQueues,
+    _w: &mut workspace::Workspace,
+    _ui: &Desktop,
+    _req: Result<Option<serde_json::Value>>,
+) {}
+pub(crate) fn background(_account: &str, _request: serde_json::Value) -> bool {
+    false
+}
+pub(crate) fn update_sign_in_countdown(_ui: &Desktop, _seconds: u64) {}
+
+pub fn mime_read(data: &[u8]) {
+    let when = chrono::DateTime::from_timestamp(1_700_000_000, 0)
+        .unwrap()
+        .fixed_offset();
+    let _ = provider::mime::read(data, when);
+}
+
+pub fn picture_html(data: &[u8]) {
+    let html = String::from_utf8_lossy(data);
+    let _ = provider::mime::safe_html(&html);
+    let _ = provider::mime::picture_html(&html);
+}
+
+pub fn pictures_decode(data: &[u8]) {
+    let _ = pictures::decode(data);
+}
+
+pub fn bimi_svg(data: &[u8]) {
+    let _ = bimi::sanitize_svg_tiny_ps(data);
+}

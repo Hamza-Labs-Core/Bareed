@@ -402,17 +402,24 @@ fn read_selected(
                         if card["text"] == "" {
                             let mut member =
                                 store.record(&account, "Mail", &crate::store::val(card, "/id"))?;
-                            crate::jobs::proton_body(
+                            if let Ok(()) = crate::jobs::proton_body(
                                 store,
                                 &account,
                                 &mut member,
                                 epoch.map(|e| (e, generation)),
-                            )?;
-                            card["text"] =
-                                serde_json::json!(crate::store::val(&member, "/body/content")
-                                    .chars()
-                                    .take(4000)
-                                    .collect::<String>());
+                            ) {
+                                let text = member["protonRefused"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(crate::i18n::tr_str)
+                                    .unwrap_or_else(|| {
+                                        crate::store::val(&member, "/body/content")
+                                            .chars()
+                                            .take(4000)
+                                            .collect()
+                                    });
+                                card["text"] = serde_json::json!(text);
+                            }
                         }
                     }
                 }

@@ -222,6 +222,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "signature",
     "pictures",
     "pictures-blocked",
+    "proton-key-pins",
     "tablist",
     "tabstat",
     "tabthread",
@@ -11223,10 +11224,18 @@ impl Store {
                 return Err(crate::i18n::tr("Proton message changed. Refresh and try again.").into());
             }
             let mut msg = old.clone();
+            if patch
+                .get("protonRefused")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                msg.as_object_mut().unwrap().remove("protonRefused");
+            }
             for field in [
                 "body",
                 "html",
                 "pictureHtml",
+                "protonRefused",
                 "protonSignature",
                 "attachments",
                 "hasAttachments",
@@ -14415,6 +14424,7 @@ impl Store {
             "pictureHtml",
             "attachments",
             "attachmentsSkipped",
+            "protonRefused",
             "protonSignature",
             "authHeaders",
             "authResults",
@@ -15182,6 +15192,60 @@ impl Store {
         Self::mark_outbox(&tx, account, id, None)?;
         self.commit(tx)
     }
+    /// Returns the encrypted per-account map of pinned Proton recipient keys
+    /// (`normalized email -> PinEntry`), loading both current and legacy formats.
+    pub fn proton_key_pins(
+        &self,
+        account: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::proton_keys::PinEntry>> {
+        let Some(bytes) = self.db.get(key(&["proton-key-pins", account]))? else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+        let v = self.unpack(&bytes)?;
+        Ok(crate::proton_keys::parse_pin_table(&v))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_value_for_test(&self, parts: &[&str]) -> Option<Vec<u8>> {
+        self.db.get(key(parts)).ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_raw_proton_pins_for_test(&self, account: &str, v: &Value) -> Result<()> {
+        let tx = self.tx();
+        tx.put(key(&["proton-key-pins", account]), self.pack(v))?;
+        self.commit(tx)
+    }
+
+    /// Checks observed Proton recipient keys against this account's encrypted
+    /// pin table and atomically persists first-seen, narrowed, or accepted pins.
+    pub fn check_and_save_proton_key_pins(
+        &self,
+        account: &str,
+        observed: &std::collections::BTreeMap<String, Vec<String>>,
+        accepted: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<crate::proton_keys::PinDecision> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = key(&["proton-key-pins", account]);
+            let mut pinned = match tx.get_for_update(&k, true)? {
+                Some(bytes) => crate::proton_keys::parse_pin_table(&self.unpack(&bytes)?),
+                None => std::collections::BTreeMap::new(),
+            };
+            let decision = crate::proton_keys::compare_pins(&pinned, observed, accepted);
+            if let crate::proton_keys::PinDecision::Proceed { ref updates } = decision {
+                if !updates.is_empty() {
+                    for (email, entry) in updates {
+                        pinned.insert(email.clone(), entry.clone());
+                    }
+                    tx.put(&k, self.pack(&json!(pinned)))?;
+                    self.commit(tx)?;
+                }
+            }
+            Ok(decision)
+        })
+    }
+
     /// Settles a draft once its submission ends. A lock conflict is retried.
     pub fn finish_send(&self, account: &str, id: &str, result: &str, sent: Value) -> Result<()> {
         self.retrying(|| self.finish_send_once(account, id, result, sent.clone()))
@@ -15249,6 +15313,11 @@ impl Store {
                     draft["deliveryNeverSent"] = json!(true);
                 } else {
                     draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                }
+                if sent["protonKeyChanges"].is_array() {
+                    draft["protonKeyChanges"] = sent["protonKeyChanges"].clone();
+                } else {
+                    draft.as_object_mut().unwrap().remove("protonKeyChanges");
                 }
                 tx.put(k, self.pack(&draft))?;
             }

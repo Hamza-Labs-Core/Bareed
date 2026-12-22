@@ -5892,17 +5892,17 @@ pub(crate) fn run_with_clock(
                     "serverSent",
                     "sendStartedAt",
                     "sentAs",
+                    "protonKeyChanges",
                 ] {
                     fields.remove(field);
                 }
             }
             s.mail_retries.reset(account, &id);
-            return run_with_clock(
-                s,
-                account,
-                json!({"op":"send","body":draft,"due":true,"sendAgain":again,"confirmed":confirmed}),
-                clock,
-            );
+            let mut next = json!({"op":"send","body":draft,"due":true,"sendAgain":again,"confirmed":confirmed});
+            if req["acceptKeyChanges"].is_object() {
+                next["acceptKeyChanges"] = req["acceptKeyChanges"].clone();
+            }
+            return run_with_clock(s, account, next, clock);
         }
         "aliases" => {
             let aliases: Vec<String> = b["aliases"]
@@ -6200,11 +6200,19 @@ pub(crate) fn run_with_clock(
             }
         }
         "send" | "draft" => {
-            let mut draft = b.clone();
+            let mut draft = if op == "send" && req["fromSavedDraft"] == true {
+                let saved = s.record(account, "drafts", &id)?;
+                if saved["revision"] != req["revision"] {
+                    return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
+                }
+                saved
+            } else {
+                b.clone()
+            };
             if op == "send" {
-                let to = required(b, "/to")?;
+                let to = required(&draft, "/to")?;
                 for field in ["to", "cc", "bcc"] {
-                    let addresses = crate::provider::mime::recipients(b[field].as_str().unwrap_or(""))?;
+                    let addresses = crate::provider::mime::recipients(draft[field].as_str().unwrap_or(""))?;
                     if field == "to" && addresses.is_empty() {
                         return Err(crate::i18n::tr("Enter a recipient.").into());
                     }
@@ -6212,7 +6220,7 @@ pub(crate) fn run_with_clock(
                 if !to.contains('@')
                     || ["to", "cc", "bcc", "subject"]
                         .iter()
-                        .any(|k| b[*k].as_str().unwrap_or("").contains(['\r', '\n']))
+                        .any(|k| draft[*k].as_str().unwrap_or("").contains(['\r', '\n']))
                 {
                     return Err(crate::i18n::tr("Check the recipients and subject.").into());
                 }
@@ -6413,6 +6421,8 @@ pub(crate) fn run_with_clock(
             }
 
             let local = config["provider"] == "sample";
+            let accepted_proton_keys = crate::proton_keys::parse_accept_map(&req["acceptKeyChanges"]);
+            let mut proton_key_changes: Option<Vec<crate::proton_keys::KeyChange>> = None;
             let result = if local {
                 json!({"ok":true})
             } else {
@@ -6431,6 +6441,24 @@ pub(crate) fn run_with_clock(
                         let mut follow = || -> Result<Value> {
                             loop {
                                 let event = t.read()?;
+                                if let Some(observed_val) = event.get("checkProtonKeys") {
+                                    let observed = crate::proton_keys::parse_observed_map(observed_val);
+                                    match s.check_and_save_proton_key_pins(
+                                        account,
+                                        &observed,
+                                        &accepted_proton_keys,
+                                    )? {
+                                        crate::proton_keys::PinDecision::Proceed { .. } => {
+                                            t.write(&json!({"continue":true}))?;
+                                        }
+                                        crate::proton_keys::PinDecision::Changed(changes) => {
+                                            let note = crate::proton_keys::delivery_note(&changes);
+                                            proton_key_changes = Some(changes);
+                                            t.write(&json!({"continue":false,"error":note}))?;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if let Some(remote) = event["prepared"].as_str() {
                                     if config["provider"] == "proton-native" {
                                         s.checkpoint_proton(account, &id, remote)?;
@@ -6496,7 +6524,8 @@ pub(crate) fn run_with_clock(
             } else {
                 "failed"
             };
-            let in_outbox = queue || outbox_item;
+            let has_key_changes = proton_key_changes.is_some();
+            let in_outbox = queue || outbox_item || (due && has_key_changes);
             let error_text = if result["certificate"] == true {
                 let server = {
                     let smtp = val(&config, "/smtpHost");
@@ -6552,8 +6581,12 @@ pub(crate) fn run_with_clock(
                 sent
             } else {
                 // In the Outbox, a final refusal sent nothing: Retry may send it as it is.
-                json!({"now":finished_at.timestamp(),"error":error_text,"outbox":in_outbox,
-                    "neverSent":result["certificate"]==true || (in_outbox && status == "permanent")})
+                let mut entry = json!({"now":finished_at.timestamp(),"error":error_text,"outbox":in_outbox,
+                    "neverSent":result["certificate"]==true || has_key_changes || (in_outbox && status == "permanent")});
+                if let Some(changes) = &proton_key_changes {
+                    entry["protonKeyChanges"] = json!(changes);
+                }
+                entry
             };
             s.finish_send(account, &id, status, settlement)?;
             if status == "ok" && result["ownSentCopy"].is_object() {
@@ -6577,15 +6610,20 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"queued":true,"id":id,"revision":revision,"reason":error_text}));
             }
             if status != "ok" {
-                return Ok(json!({
+                let mut reply = json!({
                     "error": error_text,
                     "draftId": id,
                     "revision": revision,
                     "retry": status == "retry",
-                    "permanent": status == "permanent",
+                    "permanent": status == "permanent" || has_key_changes,
                     "certificate": result["certificate"] == true,
                     "uncertain": status == "uncertain",
-                }));
+                });
+                if let Some(changes) = &proton_key_changes {
+                    reply["protonKeyChanged"] = json!(true);
+                    reply["keyChanges"] = json!(changes);
+                }
+                return Ok(reply);
             }
             return Ok(json!({"ok":true,"id":id,"revision":revision,"notice":result["notice"]}));
         }
@@ -7389,6 +7427,10 @@ fn send_for_rules(
                 report.skipped += send_pairs.len();
                 continue;
             }
+        }
+        if msg["protonRefused"].is_string() {
+            report.skipped += send_pairs.len();
+            continue;
         }
 
         let mut paused_in_msg = HashSet::new();

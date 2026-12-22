@@ -216,6 +216,7 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "sendStartedAt",
             "serverSent",
             "sentAs",
+            "protonKeyChanges",
         ] {
             fields.remove(key);
         }
@@ -334,7 +335,13 @@ fn deliver(
             return Ok(None);
         }
     } else if let Some(error) = result["error"].as_str() {
-        if result["certificate"] == true {
+        if result["protonKeyChanged"] == true {
+            let subject = crate::bidi::safe_identity(&val(&d, "/subject"));
+            crate::i18n::tr1(
+                "Scheduled message \"{}\" is waiting in the Outbox because a recipient's Proton key changed. Open Outbox to review and send.",
+                &subject,
+            )
+        } else if result["certificate"] == true {
             error.to_owned()
         } else if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
@@ -374,7 +381,12 @@ fn outbox_send(
             None => sent,
         }));
     };
-    Ok(if result["retry"] == true {
+    Ok(if result["protonKeyChanged"] == true {
+        Some(crate::i18n::tr1(
+            "\"{}\" is waiting in the Outbox because a recipient's Proton key changed. Open Outbox to review and send.",
+            &subject,
+        ))
+    } else if result["retry"] == true {
         None
     } else if result["uncertain"] == true {
         Some(crate::i18n::tr2("\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}", &subject, &error))

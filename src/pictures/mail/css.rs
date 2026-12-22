@@ -1068,6 +1068,7 @@ pub(crate) fn classes(html: &str) -> Stylesheet {
     let mut rest = css.as_str();
     while let Some((prefix, comment)) = rest.split_once("/*") {
         clean.push_str(prefix);
+        clean.push(' ');
         rest = comment.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
     }
     clean.push_str(rest);

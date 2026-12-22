@@ -1,10 +1,11 @@
+import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
-import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
-export { Colors, Dir, Tool, Toolbar, Tips, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -485,277 +486,6 @@ component ConflictPane inherits Rectangle {
                             wrap: word-wrap;
                             horizontal-alignment: left;
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-component SearchableCombo inherits VerticalLayout {
-    in property <string> label;
-    in property <string> value;
-    in property <[string]> choices;
-    in property <[string]> choice-keys;
-    in property <bool> open: false;
-    in property <bool> locked: false;
-    in property <bool> rtl: false;
-    in property <string> error-description;
-    in property <string> placeholder: @tr("Type to filter…");
-    in-out property <string> query: "";
-    in-out property <int> active-pos: 0;
-    pure callback filter-items([string], [string], string) -> [int];
-    callback toggle();
-    callback close();
-    callback picked(int, string);
-    property <[int]> matched: root.open ? root.filter-items(root.choices, root.choice-keys, root.query) : [];
-    // How far the list is scrolled, so the choice the keys are on stays in view.
-    property <length> list-y: 0px;
-    property <length> list-height: min(160px, root.matched.length * 28px + 4px);
-    function show(pos: int) {
-        root.active-pos = max(0, min(root.matched.length - 1, pos));
-        root.list-y = min(-root.active-pos * 28px + root.list-height - 28px, max(-root.active-pos * 28px, root.list-y));
-        root.list-y = min(0px, root.list-y);
-    }
-    spacing: 4px;
-    changed open => {
-        if (root.open) {
-            root.query = "";
-            root.show(0);
-        }
-    }
-    trigger-box := Rectangle {
-        height: 32px;
-        border-radius: 5px;
-        border-width: trigger-keys.has-focus ? 2px : 1px;
-        border-color: trigger-keys.has-focus ? Colors.accent : Colors.edge;
-        background: root.locked ? Colors.list : (trigger-ta.has-hover ? Colors.hover : Colors.paper);
-        opacity: root.locked ? 0.55 : 1;
-        accessible-role: combobox;
-        accessible-label: root.label;
-        accessible-value: root.value;
-        accessible-description: root.error-description;
-        accessible-enabled: !root.locked;
-        accessible-expandable: true;
-        accessible-expanded: root.open;
-        accessible-action-default => { if (!root.locked) { root.toggle(); } }
-        forward-focus: trigger-keys;
-        trigger-keys := FocusScope {
-            enabled: !root.locked;
-            key-pressed(e) => {
-                if (e.text == " " || e.text == Key.Return || e.text == Key.DownArrow) {
-                    root.toggle();
-                    return accept;
-                }
-                if (e.text == Key.Escape && root.open) {
-                    root.close();
-                    return accept;
-                }
-                return reject;
-            }
-        }
-        Image {
-            x: root.rtl ? 8px : parent.width - 22px;
-            y: (parent.height - self.height) / 2;
-            width: 14px;
-            height: 14px;
-            source: Icons.drop;
-            colorize: Colors.muted;
-        }
-        Label {
-            x: root.rtl ? 28px : 10px;
-            width: max(0px, parent.width - 38px);
-            height: parent.height;
-            text: root.value;
-            color: root.locked ? Colors.muted : Colors.ink;
-            horizontal-alignment: root.rtl ? right : left;
-            overflow: elide;
-        }
-        trigger-ta := TouchArea {
-            mouse-cursor: root.locked ? default : pointer;
-            clicked => {
-                if (!root.locked) {
-                    root.toggle();
-                }
-            }
-        }
-    }
-    if root.open && !root.locked: Rectangle {
-        background: Colors.paper;
-        border-width: 1px;
-        border-color: Colors.accent;
-        border-radius: 6px;
-        VerticalLayout {
-            padding: 6px;
-            spacing: 4px;
-            FocusScope {
-                height: 30px;
-                forward-focus: filter-edit;
-                // Before the text field, which would keep these keys to itself.
-                capture-key-pressed(e) => {
-                    if (e.text == Key.Escape) {
-                        root.close();
-                        return accept;
-                    }
-                    if (e.text == Key.DownArrow) {
-                        root.show(root.active-pos + 1);
-                        return accept;
-                    }
-                    if (e.text == Key.UpArrow) {
-                        root.show(root.active-pos - 1);
-                        return accept;
-                    }
-                    if (e.modifiers.shift || e.modifiers.control || e.modifiers.alt || e.modifiers.meta) {
-                        return reject;
-                    }
-                    if (e.text == Key.Home) {
-                        root.show(0);
-                        return accept;
-                    }
-                    if (e.text == Key.End) {
-                        root.show(root.matched.length - 1);
-                        return accept;
-                    }
-                    if (e.text == Key.Return) {
-                        if (root.matched.length > 0) {
-                            let idx = root.matched[clamp(root.active-pos, 0, root.matched.length - 1)];
-                            let key = idx >= 0 && idx < root.choice-keys.length ? root.choice-keys[idx] : root.choices[idx];
-                            root.picked(idx, key);
-                        }
-                        return accept;
-                    }
-                    return reject;
-                }
-                filter-edit := LineEdit {
-                    width: parent.width;
-                    height: 30px;
-                    horizontal-alignment: Dir.start;
-                    placeholder-text: root.placeholder;
-                    accessible-label: root.label;
-                    init => { self.focus(); }
-                    edited(s) => {
-                        root.query = s;
-                        root.show(0);
-                    }
-                }
-            }
-            if root.matched.length == 0: Label {
-                height: 28px;
-                text: @tr("No matching options");
-                color: Colors.muted;
-                horizontal-alignment: Dir.start;
-            }
-            if root.matched.length > 0: ScrollView {
-                height: root.list-height;
-                content-width: self.width;
-                content-y <=> root.list-y;
-                VerticalLayout {
-                    spacing: 2px;
-                    alignment: start;
-                    for orig-idx[pos] in root.matched: Rectangle {
-                        height: 26px;
-                        border-radius: 4px;
-                        background: pos == root.active-pos
-                            ? Colors.chip
-                            : (item-ta.has-hover ? Colors.hover : transparent);
-                        accessible-role: list-item;
-                        accessible-label: root.choices[orig-idx];
-                        accessible-action-default => {
-                            let key = orig-idx >= 0 && orig-idx < root.choice-keys.length ? root.choice-keys[orig-idx] : root.choices[orig-idx];
-                            root.picked(orig-idx, key);
-                        }
-                        Label {
-                            x: 8px;
-                            width: max(0px, parent.width - 16px);
-                            height: parent.height;
-                            text: root.choices[orig-idx];
-                            color: Colors.ink;
-                            font-weight: root.choices[orig-idx] == root.value ? 600 : 400;
-                            horizontal-alignment: root.rtl ? right : left;
-                            overflow: elide;
-                        }
-                        item-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                let key = orig-idx >= 0 && orig-idx < root.choice-keys.length ? root.choice-keys[orig-idx] : root.choices[orig-idx];
-                                root.picked(orig-idx, key);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-component HeaderPicker inherits VerticalLayout {
-    in property <string> label;
-    in property <string> value;
-    in property <[string]> choices;
-    in property <bool> open;
-    in property <bool> locked: false;
-    in property <string> error-description;
-    forward-focus: hdr-input;
-    callback toggle();
-    callback edited(string);
-    callback picked(string);
-    spacing: 4px;
-    FlexboxLayout {
-        flex-direction: Dir.row;
-        flex-wrap: no-wrap;
-        alignment: stretch;
-        spacing: 4px;
-        height: 32px;
-        hdr-input := LineEdit {
-            horizontal-stretch: 1;
-            horizontal-alignment: Dir.start;
-            read-only: root.locked;
-            accessible-enabled: !root.locked;
-            property <string> shown-value: root.value;
-            text: self.shown-value;
-            changed shown-value => {
-                if (self.text != self.shown-value) {
-                    self.text = self.shown-value;
-                    self.select-all();
-                    self.clear-selection();
-                }
-            }
-            accessible-label: root.label;
-            accessible-description: root.error-description;
-            edited(s) => { if (!root.locked) { root.edited(s); } }
-        }
-        Action {
-            modal: true;
-            enabled: !root.locked;
-            width: 32px;
-            height: 32px;
-            icon: Icons.drop;
-            hint: @tr("Choose a header");
-            trigger => { if (!root.locked) { root.toggle(); } }
-        }
-    }
-    if root.open && !root.locked: Rectangle {
-        height: 148px;
-        background: Colors.paper;
-        border-width: 1px;
-        border-color: Colors.edge;
-        border-radius: 5px;
-        ScrollView {
-            width: parent.width;
-            height: parent.height;
-            content-width: self.width;
-            VerticalLayout {
-                padding: 4px;
-                spacing: 2px;
-                alignment: start;
-                for choice in root.choices: Action {
-                    modal: true;
-                    height: 26px;
-                    text: choice;
-                    selected: choice == hdr-input.text;
-                    trigger => {
-                        hdr-input.text = choice;
-                        hdr-input.select-all();
-                        hdr-input.clear-selection();
-                        root.picked(choice);
                     }
                 }
             }
@@ -2255,6 +1985,7 @@ export component Desktop inherits Window {
     in property <[ComposePicture]> compose-pictures;
     in property <[ComposeFileRow]> compose-files;
     in property <[string]> compose-spell-suggestions;
+    in property <[KeyChangeRow]> compose-key-changes;
     in property <int> open-drafts-count: 0;
     callback compose-action(string, string);
     callback compose-switch-tab(int);
@@ -2352,6 +2083,7 @@ export component Desktop inherits Window {
     // none when its text is empty.
     in property <string> form-check-text;
     in-out property <bool> form-check: false;
+    in property <[KeyChangeRow]> form-key-changes;
     in property <bool> form-lock-dismiss: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
@@ -2368,6 +2100,42 @@ export component Desktop inherits Window {
     in-out property <bool> rule-error-focus-pending: false;
     in-out property <int> rule-picker-open-index: -1;
     in-out property <string> open-combo-id: "";
+    property <PickerAnchor> picker-anchor;
+    property <string> picker-context: root.mode + "/" + root.form + "/" + root.dialog-generation + "/" + root.sweep-tab;
+    property <string> picker-owner;
+    function present-picker(anchor: PickerAnchor) {
+        if (root.picker-owner == "") { root.picker-owner = root.picker-context; }
+        root.picker-anchor = anchor;
+    }
+    changed picker-context => {
+        if (root.picker-owner != "" && root.picker-owner != root.picker-context) { root.close-picker(); }
+    }
+    changed picker-open => { if (!root.picker-open) { root.picker-owner = ""; } }
+    property <bool> picker-open: root.open-combo-id != "" || root.rule-picker-open-index >= 0;
+    function close-picker() {
+        root.open-combo-id = "";
+        root.rule-picker-open-index = -1;
+    }
+    function pick-choice(idx: int, key: string) {
+        let id = root.open-combo-id;
+        let field = root.picker-anchor.field;
+        root.close-picker();
+        if (field >= 0) {
+            root.change-field(field, key);
+        } else if (id == "sweep-server-dest") {
+            root.sweep-change("server-dest", "" + idx);
+        } else if (id == "sweep-local-dest") {
+            root.sweep-change("local-dest", "" + idx);
+        } else if (id == "sweep-folder") {
+            root.sweep-change("folder-scope", idx == 1 ? "all" : "this");
+        } else if (id == "sweep-keep") {
+            root.sweep-change("keep-mode", idx == 1 ? "keep-latest" : (idx == 2 ? "older-than" : "all"));
+        } else if (id == "sweep-action") {
+            root.sweep-change("local-action", idx == 1 ? "delete" : (idx == 2 ? "archive" : (idx == 3 ? "mark-read-move" : "move")));
+        } else if (id == "sweep-when") {
+            root.sweep-change("when", idx == 1 ? "future" : "now");
+        }
+    }
     pure callback filter-choices([string], [string], string) -> [int];
     in property <string> rule-editor-account;
     in property <string> rule-pattern-help;
@@ -2527,7 +2295,9 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> modal-open: root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.form != "" || root.restarting || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
+    property <bool> other-modal: root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.restarting;
+    changed other-modal => { if (root.other-modal) { root.close-picker(); } }
+    property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: Dir.rtl ? 96px : 76px;
     out property <length> row-height-child: Dir.rtl ? 70px : 58px;
@@ -2658,6 +2428,7 @@ export component Desktop inherits Window {
         if (id == "Sender name") { return @tr("Sender name"); }
         if (id == "Retry") { return @tr("Retry"); }
         if (id == "Send again") { return @tr("Send again"); }
+        if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
@@ -5539,6 +5310,7 @@ export component Desktop inherits Window {
                     pictures: root.compose-pictures;
                     files: root.compose-files;
                     spell-suggestions: root.compose-spell-suggestions;
+                    key-change-rows: root.compose-key-changes;
                     action(name, arg) => { root.compose-action(name, arg); }
                     switch-tab(id) => { root.compose-switch-tab(id); }
                     switch-account(idx) => { root.compose-switch-account(idx); }
@@ -6026,6 +5798,8 @@ export component Desktop inherits Window {
     // that uses it first.
     if root.form!="" && !root.inspecting: form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
         property <string> conflict-banner: root.rule-conflict;
+        property <int> key-changes-scroll-tick: 0;
+        property <string> key-changes-scroll-dir: "";
         property <bool> conflict-locked: root.rule-conflict-active || (root.mode == "Rules" && root.busy);
         property <string> reconcile-announcement: root.rule-reconcile-kind != ""
             ? (root.sign-in-announcement != ""
@@ -6033,6 +5807,8 @@ export component Desktop inherits Window {
                 : (root.rule-reconcile-hint != "" ? root.rule-reconcile-text + " " + root.rule-reconcile-hint : root.rule-reconcile-text))
             : "";
         init => { self.focus(); }
+        property <int> generation: root.dialog-generation;
+        changed generation => { if (root.form-focus-target == "") { self.focus(); } }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
         capture-key-pressed(e) => {
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
@@ -6075,6 +5851,14 @@ export component Desktop inherits Window {
             if (e.text == Key.Escape && root.rule-picker-open-index >= 0) {
                 root.rule-picker-open-index = -1;
                 return accept;
+            }
+            if (root.form == "Recipient key changed" && root.form-key-changes.length > 0) {
+                if (e.text == Key.PageDown) { form-modal.key-changes-scroll-dir = "page-down"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.DownArrow) { form-modal.key-changes-scroll-dir = "down"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.End) { form-modal.key-changes-scroll-dir = "end"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.PageUp) { form-modal.key-changes-scroll-dir = "page-up"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.UpArrow) { form-modal.key-changes-scroll-dir = "up"; form-modal.key-changes-scroll-tick += 1; return accept; }
+                if (e.text == Key.Home) { form-modal.key-changes-scroll-dir = "home"; form-modal.key-changes-scroll-tick += 1; return accept; }
             }
             root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
             if (root.key-result != "") { return accept; }
@@ -6395,7 +6179,9 @@ export component Desktop inherits Window {
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus-pending && !form-modal.conflict-locked) { root.rule-error-focus-pending = false; self.focus(); } }
                                 toggle => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = root.rule-picker-open-index == i ? -1 : i; } }
                                 edited(s) => { if (!form-modal.conflict-locked) { root.change-field(i, s); } }
-                                picked(s) => { if (!form-modal.conflict-locked) { root.rule-picker-open-index = -1; root.change-field(i, s); } }
+                                field-index: i;
+                                present(anchor) => { root.present-picker(anchor); }
+                                close => { root.close-picker(); }
                             }
                             if field.advanced: Rectangle {
                                 background: Colors.list;
@@ -6459,14 +6245,11 @@ export component Desktop inherits Window {
                                 rtl: root.rtl;
                                 locked: form-modal.conflict-locked;
                                 error-description: is-err ? root.rule-error : "";
+                                field-index: i;
                                 open: root.open-combo-id == ("field-" + i);
-                                filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                present(anchor) => { root.present-picker(anchor); }
                                 toggle => { root.open-combo-id = root.open-combo-id == ("field-" + i) ? "" : ("field-" + i); }
-                                close => { root.open-combo-id = ""; }
-                                picked(idx, key) => {
-                                    root.open-combo-id = "";
-                                    root.change-field(i, key);
-                                }
+                                close => { root.close-picker(); }
                             }
                             if field.choices.length>0 && !field.editable-choices && !(root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): Rectangle {
                                 preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
@@ -6716,10 +6499,9 @@ export component Desktop inherits Window {
                                         choices: root.sweep-destinations;
                                         rtl: root.rtl;
                                         open: root.open-combo-id == "sweep-server-dest";
-                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        present(anchor) => { root.present-picker(anchor); }
                                         toggle => { root.open-combo-id = root.open-combo-id == "sweep-server-dest" ? "" : "sweep-server-dest"; }
-                                        close => { root.open-combo-id = ""; }
-                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("server-dest", "" + idx); }
+                                        close => { root.close-picker(); }
                                     }
                                 }
                                 if root.sweep-server-note != "": VerticalLayout {
@@ -6831,45 +6613,40 @@ export component Desktop inherits Window {
                                         choices: root.sweep-folder-choices;
                                         rtl: root.rtl;
                                         open: root.open-combo-id == "sweep-folder";
-                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        present(anchor) => { root.present-picker(anchor); }
                                         toggle => { root.open-combo-id = root.open-combo-id == "sweep-folder" ? "" : "sweep-folder"; }
-                                        close => { root.open-combo-id = ""; }
-                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("folder-scope", idx == 1 ? "all" : "this"); }
+                                        close => { root.close-picker(); }
                                     }
                                 }
                                 VerticalLayout {
                                     spacing: 3px;
-                                    Label { text: @tr("What to keep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                    Label { text: @tr("Messages to sweep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        label: @tr("What to keep");
+                                        label: @tr("Messages to sweep");
                                         value: root.sweep-keep-value;
                                         choices: root.sweep-keep-choices;
                                         rtl: root.rtl;
                                         open: root.open-combo-id == "sweep-keep";
-                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        present(anchor) => { root.present-picker(anchor); }
                                         toggle => { root.open-combo-id = root.open-combo-id == "sweep-keep" ? "" : "sweep-keep"; }
-                                        close => { root.open-combo-id = ""; }
-                                        picked(idx, _) => {
-                                            root.open-combo-id = "";
-                                            root.sweep-change("keep-mode", idx == 1 ? "keep-latest" : (idx == 2 ? "older-than" : "all"));
-                                        }
+                                        close => { root.close-picker(); }
                                     }
                                     if root.sweep-keep-mode == "keep-latest": VerticalLayout {
                                         spacing: 3px;
-                                        Label { text: @tr("Number of messages to keep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                        Label { text: @tr("Number of latest messages to keep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                         LineEdit {
                                             horizontal-alignment: Dir.start;
-                                            accessible-label: @tr("Number of messages to keep");
+                                            accessible-label: @tr("Number of latest messages to keep");
                                             text: root.sweep-keep-n;
                                             edited(s) => { root.sweep-change("keep-n", s); }
                                         }
                                     }
                                     if root.sweep-keep-mode == "older-than": VerticalLayout {
                                         spacing: 3px;
-                                        Label { text: @tr("Older than (days)"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
+                                        Label { text: @tr("Age in days"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                         LineEdit {
                                             horizontal-alignment: Dir.start;
-                                            accessible-label: @tr("Older than (days)");
+                                            accessible-label: @tr("Age in days");
                                             text: root.sweep-older-days;
                                             edited(s) => { root.sweep-change("older-days", s); }
                                         }
@@ -6884,13 +6661,9 @@ export component Desktop inherits Window {
                                         choices: root.sweep-action-choices;
                                         rtl: root.rtl;
                                         open: root.open-combo-id == "sweep-action";
-                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        present(anchor) => { root.present-picker(anchor); }
                                         toggle => { root.open-combo-id = root.open-combo-id == "sweep-action" ? "" : "sweep-action"; }
-                                        close => { root.open-combo-id = ""; }
-                                        picked(idx, _) => {
-                                            root.open-combo-id = "";
-                                            root.sweep-change("local-action", idx == 1 ? "delete" : (idx == 2 ? "archive" : (idx == 3 ? "mark-read-move" : "move")));
-                                        }
+                                        close => { root.close-picker(); }
                                     }
                                     if root.sweep-action-needs-folder: VerticalLayout {
                                         spacing: 3px;
@@ -6901,10 +6674,9 @@ export component Desktop inherits Window {
                                             choices: root.sweep-destinations;
                                             rtl: root.rtl;
                                             open: root.open-combo-id == "sweep-local-dest";
-                                            filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                            present(anchor) => { root.present-picker(anchor); }
                                             toggle => { root.open-combo-id = root.open-combo-id == "sweep-local-dest" ? "" : "sweep-local-dest"; }
-                                            close => { root.open-combo-id = ""; }
-                                            picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("local-dest", "" + idx); }
+                                            close => { root.close-picker(); }
                                         }
                                     }
                                 }
@@ -6917,10 +6689,9 @@ export component Desktop inherits Window {
                                         choices: root.sweep-when-choices;
                                         rtl: root.rtl;
                                         open: root.open-combo-id == "sweep-when";
-                                        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+                                        present(anchor) => { root.present-picker(anchor); }
                                         toggle => { root.open-combo-id = root.open-combo-id == "sweep-when" ? "" : "sweep-when"; }
-                                        close => { root.open-combo-id = ""; }
-                                        picked(idx, _) => { root.open-combo-id = ""; root.sweep-change("when", idx == 1 ? "future" : "now"); }
+                                        close => { root.close-picker(); }
                                     }
                                 }
                                 if root.sweep-dup-notice != "": VerticalLayout {
@@ -7139,6 +6910,102 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
                                 Action{modal:true;text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
+                            }
+                        }
+                    }
+                }
+                if root.form == "Recipient key changed" && root.form-key-changes.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    background: Colors.list;
+                    border-width: key-changes-focus.has-focus ? 2px : 1px;
+                    border-color: key-changes-focus.has-focus ? Colors.accent : Colors.edge;
+                    border-radius: 6px;
+                    key-changes-focus := FocusScope {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        accessible-role: list;
+                        accessible-label: @tr("Changed recipient keys");
+                        key-pressed(e) => {
+                            if (e.text == Key.PageDown || e.text == Key.DownArrow || e.text == Key.End) {
+                                key-changes-scroll.content-y = max(
+                                    min(0px, key-changes-scroll.visible-height - key-changes-scroll.content-height),
+                                    e.text == Key.End
+                                        ? -1000000000px
+                                        : key-changes-scroll.content-y - (e.text == Key.PageDown ? max(40px, key-changes-scroll.visible-height - 40px) : 40px)
+                                );
+                                return accept;
+                            }
+                            if (e.text == Key.PageUp || e.text == Key.UpArrow || e.text == Key.Home) {
+                                key-changes-scroll.content-y = min(
+                                    0px,
+                                    e.text == Key.Home
+                                        ? 0px
+                                        : key-changes-scroll.content-y + (e.text == Key.PageUp ? max(40px, key-changes-scroll.visible-height - 40px) : 40px)
+                                );
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        key-changes-scroll := ScrollView {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            content-width: self.width;
+                            property <int> scroll-tick: form-modal.key-changes-scroll-tick;
+                            changed scroll-tick => {
+                                if (form-modal.key-changes-scroll-dir == "down" || form-modal.key-changes-scroll-dir == "page-down" || form-modal.key-changes-scroll-dir == "end") {
+                                    self.content-y = max(
+                                        min(0px, self.visible-height - self.content-height),
+                                        form-modal.key-changes-scroll-dir == "end"
+                                            ? -1000000000px
+                                            : self.content-y - (form-modal.key-changes-scroll-dir == "page-down" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                } else if (form-modal.key-changes-scroll-dir == "up" || form-modal.key-changes-scroll-dir == "page-up" || form-modal.key-changes-scroll-dir == "home") {
+                                    self.content-y = min(
+                                        0px,
+                                        form-modal.key-changes-scroll-dir == "home"
+                                            ? 0px
+                                            : self.content-y + (form-modal.key-changes-scroll-dir == "page-up" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 8px;
+                                spacing: 6px;
+                                for item in root.form-key-changes: Rectangle {
+                                    border-radius: 4px;
+                                    background: Colors.paper;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Label {
+                                            text: item.recipient;
+                                            color: Colors.ink;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.recipient;
+                                        }
+                                        Label {
+                                            text: item.detail;
+                                            color: Colors.body;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.detail;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -7568,6 +7435,13 @@ export component Desktop inherits Window {
         y:index==2||index==3 ? 7px : index==1||index==6||index==7 ? parent.height - self.height : 0px;
         mouse-cursor:index<2 ? ns-resize : index<4 ? ew-resize : index==4||index==7 ? nwse-resize : nesw-resize;
         pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
+    }
+    if root.picker-open && root.picker-owner == root.picker-context && root.form != "" && !root.other-modal: PickerOverlay {
+        anchor: root.picker-anchor;
+        rtl: root.rtl;
+        filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+        close => { root.close-picker(); }
+        picked(idx, key) => { root.pick-choice(idx, key); }
     }
     // Keep the submitted compose snapshot stable until its worker replies.
     if root.restarting: FocusScope {

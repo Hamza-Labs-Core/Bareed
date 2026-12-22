@@ -629,3 +629,6 @@ fn review_picking_another_accounts_rule_keeps_mail_consistent() {
     let folder = v.w.folder.clone();
     assert!(v.w.current().folders.iter().any(|f| f.0 == folder), "the folder shown belongs to the account shown");
 }
+
+#[path = "floating_picker.rs"]
+mod floating_picker;

@@ -3,7 +3,7 @@
 // pop-out ComposeWindow (multiple drafts open side by side).
 import { LineEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
 import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Icon, TipBubble } from "@maktab_kit/kit.slint";
-import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
+import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
 
 export struct ComposeTab {
     id: int,
@@ -122,6 +122,9 @@ export struct ComposeView {
     busy: bool,
     dirty: bool,
     discard-confirm: bool,
+    key-change-open: bool,
+    key-change-prompt: string,
+    key-change-focus-tick: int,
     drop-hover: bool,
     link-open: bool,
     link-url: string,
@@ -267,6 +270,7 @@ export component ComposePane inherits Rectangle {
     in property <[ComposePicture]> pictures;
     in property <[ComposeFileRow]> files;
     in property <[string]> spell-suggestions;
+    in property <[KeyChangeRow]> key-change-rows;
 
     callback action(string, string);
     callback switch-tab(int);
@@ -302,6 +306,8 @@ export component ComposePane inherits Rectangle {
     property <int> click-count: 0;
     property <length> last-click-x: -100px;
     property <length> last-click-y: -100px;
+    property <int> key-changes-scroll-tick: 0;
+    property <string> key-changes-scroll-dir: "";
     property <bool> dragging: false;
 
     function report-bounds() {
@@ -374,6 +380,27 @@ export component ComposePane inherits Rectangle {
         width: parent.width;
         height: parent.height;
         capture-key-pressed(e) => {
+            if (root.view.key-change-open) {
+                if (e.text == Key.Escape) {
+                    root.action("key-change-cancel", "");
+                    return accept;
+                }
+                if (root.key-change-rows.length > 0) {
+                    if (e.text == Key.PageDown) { root.key-changes-scroll-dir = "page-down"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.DownArrow) { root.key-changes-scroll-dir = "down"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.End) { root.key-changes-scroll-dir = "end"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.PageUp) { root.key-changes-scroll-dir = "page-up"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.UpArrow) { root.key-changes-scroll-dir = "up"; root.key-changes-scroll-tick += 1; return accept; }
+                    if (e.text == Key.Home) { root.key-changes-scroll-dir = "home"; root.key-changes-scroll-tick += 1; return accept; }
+                }
+                if (e.text == Key.Return && e.modifiers.control) {
+                    return accept;
+                }
+                if ((e.text == "s" || e.text == "S" || e.text == "س") && e.modifiers.control) {
+                    return accept;
+                }
+                return reject;
+            }
             if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
                 if (!root.view.busy) {
                     root.action(root.view.scheduling ? "schedule" : "send", "");
@@ -1423,6 +1450,144 @@ export component ComposePane inherits Rectangle {
             Rectangle { y: 0px; height: 1px; width: parent.width; background: Colors.edge; }
         }
     }
+
+    // Session-scoped Proton recipient key-change prompt (belongs strictly to this pane or pop-out window).
+    if root.view.key-change-open: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        background: #00000055;
+        TouchArea { width: parent.width; height: parent.height; }
+        Rectangle {
+            width: min(560px, max(320px, parent.width - 40px));
+            height: min(max(300px, parent.height - 48px), 520px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Colors.edge;
+            background: Colors.paper;
+            drop-shadow-color: #0005;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 4px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Label {
+                    text: @tr("Recipient key changed");
+                    color: Colors.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: Dir.start;
+                }
+                Label {
+                    text: root.view.key-change-prompt;
+                    color: Colors.body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.start;
+                    accessible-role: text;
+                    accessible-label: root.view.key-change-prompt;
+                }
+                if root.key-change-rows.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 110px;
+                    background: Colors.list;
+                    border-width: kc-list-focus.has-focus ? 2px : 1px;
+                    border-color: kc-list-focus.has-focus ? Colors.accent : Colors.edge;
+                    border-radius: 6px;
+                    kc-list-focus := FocusScope {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        accessible-role: list;
+                        accessible-label: @tr("Changed recipient keys");
+                        kc-scroll := ScrollView {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            content-width: self.width;
+                            property <int> scroll-tick: root.key-changes-scroll-tick;
+                            changed scroll-tick => {
+                                if (root.key-changes-scroll-dir == "down" || root.key-changes-scroll-dir == "page-down" || root.key-changes-scroll-dir == "end") {
+                                    self.content-y = max(
+                                        min(0px, self.visible-height - self.content-height),
+                                        root.key-changes-scroll-dir == "end"
+                                            ? -1000000000px
+                                            : self.content-y - (root.key-changes-scroll-dir == "page-down" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                } else if (root.key-changes-scroll-dir == "up" || root.key-changes-scroll-dir == "page-up" || root.key-changes-scroll-dir == "home") {
+                                    self.content-y = min(
+                                        0px,
+                                        root.key-changes-scroll-dir == "home"
+                                            ? 0px
+                                            : self.content-y + (root.key-changes-scroll-dir == "page-up" ? max(40px, self.visible-height - 40px) : 40px)
+                                    );
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 8px;
+                                spacing: 6px;
+                                for item in root.key-change-rows: Rectangle {
+                                    border-radius: 4px;
+                                    background: Colors.paper;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Label {
+                                            text: item.recipient;
+                                            color: Colors.ink;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.recipient;
+                                        }
+                                        Label {
+                                            text: item.detail;
+                                            color: Colors.body;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: Dir.start;
+                                            accessible-role: text;
+                                            accessible-label: item.detail;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: no-wrap;
+                    alignment: end;
+                    spacing: 8px;
+                    kc-cancel-scope := FocusScope {
+                        property <int> tick: root.view.key-change-focus-tick;
+                        init => { self.focus(); }
+                        changed tick => { self.focus(); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Return || e.text == " ") {
+                                root.action("key-change-cancel", "");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        Action {
+                            text: @tr("Cancel");
+                            height: 30px;
+                            trigger => { root.action("key-change-cancel", ""); }
+                        }
+                    }
+                    Action {
+                        text: @tr("Trust new key & send");
+                        primary: true;
+                        height: 30px;
+                        trigger => { root.action("key-change-trust", ""); }
+                    }
+                }
+            }
+        }
+    }
     }
 }
 
@@ -1443,6 +1608,7 @@ export component ComposeWindow inherits Window {
     in property <[ComposePicture]> pictures;
     in property <[ComposeFileRow]> files;
     in property <[string]> spell-suggestions;
+    in property <[KeyChangeRow]> key-change-rows;
     in-out property <bool> dark;
     in-out property <bool> rtl;
 
@@ -1502,6 +1668,7 @@ export component ComposeWindow inherits Window {
         pictures: root.pictures;
         files: root.files;
         spell-suggestions: root.spell-suggestions;
+        key-change-rows: root.key-change-rows;
 
         action(name, arg) => { root.action(name, arg); }
         switch-account(idx) => { root.switch-account(idx); }
