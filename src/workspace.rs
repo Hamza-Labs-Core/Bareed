@@ -3426,6 +3426,7 @@ impl Workspace {
         self.selection_view.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
+        ui.set_selection_summary("".into());
         ui.set_selection_cursor(-1);
         ui.set_selection_cursor_announcement("".into());
         self.open_intent = None;
@@ -4709,6 +4710,7 @@ impl Workspace {
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
+        ui.set_selection_summary(self.selection_summary_text().into());
         self.refresh(ui)
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
@@ -5634,7 +5636,7 @@ impl Workspace {
         // Group 1
         if !fstate.all_in_trash {
             items.push("Trash");
-        } else if self.purge_folder() && folder == self.folder {
+        } else if !multi && self.purge_folder() && folder == self.folder {
             items.push("Delete permanently");
         }
         items.push("Archive");
@@ -5707,9 +5709,7 @@ impl Workspace {
         let was_selected = self.is_row_selected(i);
         let multi_active = was_selected && !self.extra_rows.is_empty();
         let multi_forward = action == "Forward" && multi_active;
-        let multi_purge = action == "Delete permanently" && multi_active;
         let needs_detail = !multi_forward
-            && !multi_purge
             && matches!(
                 action,
                 "Reply"
@@ -5806,7 +5806,7 @@ impl Workspace {
 
     /// Direct one-click hover action (Delete, Flag/Unflag, Mark read/unread,
     /// Pin/Unpin) on row `i` without opening a context menu or expanding a thread.
-    pub fn row_quick_action(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+    pub fn row_quick_action(&mut self, i: usize, action: &str, _ui: &Desktop) -> Result<Option<Value>> {
         if self.section != "Mail" || self.loading.rows_stale() {
             return Ok(None);
         }
@@ -5828,16 +5828,6 @@ impl Workspace {
         } else {
             self.folder.as_str()
         };
-        if action == "Trash" && self.folder_is_trash(source) {
-            self.open_permanent_delete_dialog(
-                target.messages,
-                source.to_owned(),
-                target.message_folders,
-                Some(row.title.clone()),
-                ui,
-            )?;
-            return Ok(None);
-        }
         let change = match action {
             "Toggle read" => json!({"type": if target.unread { "mark read" } else { "mark unread" }}),
             "Toggle star" => json!({"type": if target.flagged { "unflag" } else { "flag" }}),
@@ -8013,29 +8003,23 @@ impl Workspace {
             if self.entries.is_empty() {
                 return Ok(None);
             }
+            // Clear any prior off-page selection state (including `anchor_off_page`)
+            // before establishing the new visible-page selection.
+            self.replace_selection(Vec::new(), None, ui);
             if self.picked_row().is_none() {
                 self.open_row(0, ui)?;
             }
             let anchor = self.picked_row().unwrap_or(0);
-            self.extra_rows = self
+            let extras = self
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != anchor)
                 .map(|(_, e)| (e.id.clone(), e.child))
                 .collect();
-            self.set_range_head(self.entries.len().saturating_sub(1));
-            self.reconcile_extra_rows(ui);
+            self.replace_selection(extras, Some(self.entries.len().saturating_sub(1)), ui);
             self.sync_ribbon(ui);
-            let n = self.extra_rows.len() + 1;
-            ui.set_status(
-                if n > 1 {
-                    crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64)
-                } else {
-                    String::new()
-                }
-                .into(),
-            );
+            self.show_multi_status(ui);
             return Ok(None);
         }
         if action == "Reconnect" && matches!(self.section.as_str(), "Accounts" | "Rules") {
@@ -8453,36 +8437,6 @@ impl Workspace {
                 self.reconcile_extra_rows(ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-                if action == "Trash" {
-                    let multi = !self.extra_rows.is_empty();
-                    let all_in_trash = self
-                        .picked_row()
-                        .and_then(|idx| self.entries.get(idx))
-                        .is_some_and(|row| self.selection_folder_state(row, multi).all_in_trash);
-                    if all_in_trash {
-                        let source = self.target_source(&target);
-                        let folder = if !source.is_empty() {
-                            source
-                        } else {
-                            self.folder.clone()
-                        };
-                        let subj = (target.messages.len() == 1).then(|| {
-                            self.entries
-                                .iter()
-                                .find(|e| e.id == target.messages[0])
-                                .map(|e| e.title.clone())
-                                .unwrap_or_else(|| val(&v, "/subject"))
-                        });
-                        self.open_permanent_delete_dialog(
-                            target.messages,
-                            folder,
-                            target.message_folders,
-                            subj,
-                            ui,
-                        )?;
-                        return Ok(None);
-                    }
-                }
                 let all_folders_search =
                     ui.get_search_scope() == "All folders" && !ui.get_search().trim().is_empty();
                 let source = if target.cross_folder {
@@ -8591,53 +8545,25 @@ impl Workspace {
                 self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
                 ui.set_status(crate::i18n::tr("Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules.").into());
             }
-            "Empty folder" => {
+            "Empty folder" | "Delete permanently" => {
+                let empty = action == "Empty folder";
                 let purge = self.purge_folder();
+                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into()); }
                 let native = self.current().provider == "proton-native";
                 if native && !purge { return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
                 self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
-                    "body":{"folder":self.folder,"empty":true,"purge":purge}});
-                ui.set_status(match (purge, native) {
-                    (true, true) => crate::i18n::tr("Permanently delete every message in this Proton Mail folder?"),
-                    (true, false) => crate::i18n::tr("Permanently delete all messages cached in this folder? This cannot be undone."),
-                    (false, _) => crate::i18n::tr("Move every message cached in this folder to Trash?"),
+                    "body":{"folder":self.folder,"empty":empty,"purge":purge}});
+                let prompt = crate::i18n::tr1(
+                    "Permanently delete \"{}\"? This cannot be undone.",
+                    &crate::bidi::safe_identity(&val(&v, "/subject")),
+                );
+                ui.set_status(match (empty, purge, native) {
+                    (true, true, true) => crate::i18n::tr("Permanently delete every message in this Proton Mail folder?"),
+                    (true, true, _) => crate::i18n::tr("Permanently delete all messages cached in this folder? This cannot be undone."),
+                    (true, false, _) => crate::i18n::tr("Move every message cached in this folder to Trash?"),
+                    _ => prompt.as_str(),
                 }.into());
-            }
-            "Delete permanently" => {
-                self.reconcile_extra_rows(ui);
-                if !self.extra_rows.is_empty() {
-                    let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-                    let source = self.target_source(&target);
-                    let folder = if !source.is_empty() { source } else { self.folder.clone() };
-                    self.open_permanent_delete_dialog(
-                        target.messages,
-                        folder,
-                        target.message_folders,
-                        None,
-                        ui,
-                    )?;
-                } else {
-                    if id.is_empty() {
-                        return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into());
-                    }
-                    let msg_folder = val(&v, "/folder");
-                    let folder = if !msg_folder.is_empty() {
-                        msg_folder
-                    } else {
-                        self.picked_row()
-                            .and_then(|idx| self.entries.get(idx))
-                            .map(|r| self.row_folder(r).to_owned())
-                            .unwrap_or_else(|| self.folder.clone())
-                    };
-                    self.open_permanent_delete_dialog(
-                        vec![id.clone()],
-                        folder,
-                        std::collections::BTreeMap::new(),
-                        Some(val(&v, "/subject")),
-                        ui,
-                    )?;
-                }
             }
             _ if action.starts_with("Recent ") => {
                 let id = &action["Recent ".len()..];
@@ -12846,27 +12772,6 @@ impl Workspace {
                 "id": self.selected_id,
             })));
         }
-        if action == "Delete permanently" {
-            let ids = if captured_ids.is_empty() {
-                vec![self.selected_id.clone()]
-            } else {
-                captured_ids.to_vec()
-            };
-            let folder = if !captured_folder.is_empty() {
-                captured_folder.to_owned()
-            } else {
-                val(&self.selected, "/folder")
-            };
-            let subj = (ids.len() == 1).then(|| val(&self.selected, "/subject"));
-            self.open_permanent_delete_dialog(
-                ids,
-                folder,
-                std::collections::BTreeMap::new(),
-                subj,
-                ui,
-            )?;
-            return Ok(None);
-        }
         if matches!(action, "Block sender" | "Unblock sender") {
             let folder = if !captured_folder.is_empty() {
                 captured_folder.to_owned()
@@ -12938,66 +12843,6 @@ impl Workspace {
             }
         }
         ui.set_fields(model(self.fields.clone()));
-        Ok(())
-    }
-    /// Opens the permanent-delete confirmation dialog for one or more captured
-    /// messages (never bypassing confirmation). Works in any physical folder.
-    fn open_permanent_delete_dialog(
-        &mut self,
-        ids: Vec<String>,
-        folder: String,
-        message_folders: std::collections::BTreeMap<String, String>,
-        single_subject: Option<String>,
-        ui: &Desktop,
-    ) -> Result<()> {
-        if ids.is_empty() {
-            return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into());
-        }
-        let native = self.current().provider == "proton-native";
-        if native && !self.purge_folder() {
-            return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into());
-        }
-        self.dialog(
-            ui,
-            "Delete permanently",
-            vec![],
-            None,
-            &["Cancel", "Permanently delete"],
-        );
-        let op = if native { "proton-purge" } else { "ribbon-delete" };
-        self.draft_base = if ids.len() == 1 {
-            json!({
-                "op": op,
-                "id": ids[0],
-                "body": { "folder": folder, "empty": false, "purge": true }
-            })
-        } else {
-            json!({
-                "op": op,
-                "id": ids[0],
-                "body": {
-                    "folder": folder,
-                    "empty": false,
-                    "purge": true,
-                    "messages": ids,
-                    "messageFolders": message_folders,
-                }
-            })
-        };
-        let prompt = if ids.len() == 1 {
-            let subj = single_subject.unwrap_or_default();
-            crate::i18n::tr1(
-                "Permanently delete \"{}\"? This cannot be undone.",
-                &crate::bidi::safe_identity(&subj),
-            )
-        } else {
-            crate::i18n::tr_n(
-                "Permanently delete {} message? This cannot be undone.",
-                "Permanently delete {} messages? This cannot be undone.",
-                ids.len() as i64,
-            )
-        };
-        ui.set_status(prompt.into());
         Ok(())
     }
     /// Opens a single compose form attaching every currently selected message
@@ -13192,8 +13037,38 @@ impl Workspace {
             self.extra_rows.len()
         }
     }
-    /// Displays the accurate multi-selection count in the status bar.
+    /// Count of selected rows whose identities are currently not on `self.entries`.
+    fn off_page_selected_count(&self) -> usize {
+        if self.section != "Mail" {
+            return 0;
+        }
+        self.extra_rows
+            .iter()
+            .filter(|(id, child)| !self.entries.iter().any(|e| e.id == *id && e.child == *child))
+            .count()
+    }
+    /// Persistent banner text shown above the Mail list whenever multiple rows
+    /// are selected or any selected row lives off the current page (cannot be
+    /// overwritten by transient status messages).
+    fn selection_summary_text(&self) -> String {
+        if self.section != "Mail" {
+            return String::new();
+        }
+        let total = self.selected_count();
+        let off_page = self.off_page_selected_count();
+        if off_page > 0 {
+            crate::i18n::tr_fmt("{} selected, {} not on this page", &[&total, &off_page])
+        } else if total > 1 {
+            crate::i18n::tr_n("{} item selected.", "{} items selected.", total as i64)
+        } else {
+            String::new()
+        }
+    }
+    /// Displays the accurate multi-selection count in the status bar and keeps
+    /// the persistent `selection-summary` banner in sync.
     fn show_multi_status(&self, ui: &Desktop) {
+        let text = self.selection_summary_text();
+        ui.set_selection_summary(text.as_str().into());
         let n = self.selected_count();
         ui.set_status(
             if n > 1 {
@@ -13204,18 +13079,37 @@ impl Workspace {
             .into(),
         );
     }
-    /// Clears multi-selection extras and resets keyboard range cursor.
-    fn clear_extra_rows(&mut self, ui: &Desktop) {
-        self.range_head = None;
+    /// Single entry point for replacing the active multi-selection state (used by
+    /// plain click, Ctrl+A, arrow navigation, Shift range-select, and view resets):
+    /// clears stale `extra_rows`, `selected_meta`, `anchor_off_page`, and `range_head`
+    /// before installing any new selection.
+    fn replace_selection(
+        &mut self,
+        new_extra: Vec<(String, bool)>,
+        new_range_head: Option<usize>,
+        ui: &Desktop,
+    ) {
         let had = !self.extra_rows.is_empty() || self.anchor_off_page;
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
-        if had {
+        self.range_head = None;
+        if !new_extra.is_empty() {
+            self.extra_rows = new_extra;
+            if let Some(head) = new_range_head {
+                self.set_range_head(head);
+            }
+            self.reconcile_extra_rows(ui);
+        } else if had {
             self.sync_multi(ui);
         } else {
+            ui.set_selection_summary("".into());
             self.sync_selection_cursor(ui);
         }
+    }
+    /// Clears multi-selection extras and resets keyboard range cursor.
+    fn clear_extra_rows(&mut self, ui: &Desktop) {
+        self.replace_selection(Vec::new(), None, ui);
     }
     /// Reconciles `extra_rows` and `range_head` against the current
     /// `self.entries` model, keeping off-page selected identities when the list
@@ -13381,11 +13275,11 @@ impl Workspace {
         let key = (row.id.clone(), row.child);
         let anchor = self.picked_row().unwrap_or(i);
         if shift {
-            self.extra_rows = (anchor.min(i)..=anchor.max(i))
+            let extras = (anchor.min(i)..=anchor.max(i))
                 .filter(|j| *j != anchor)
                 .map(|j| (self.entries[j].id.clone(), self.entries[j].child))
                 .collect();
-            self.set_range_head(i);
+            self.replace_selection(extras, Some(i), ui);
         } else if i != anchor {
             if let Some(at) = self.extra_rows.iter().position(|r| *r == key) {
                 self.extra_rows.remove(at);
@@ -13393,8 +13287,10 @@ impl Workspace {
                 self.extra_rows.push(key);
             }
             self.set_range_head(i);
+            self.reconcile_extra_rows(ui);
+        } else {
+            self.reconcile_extra_rows(ui);
         }
-        self.reconcile_extra_rows(ui);
         self.sync_ribbon(ui);
         self.show_multi_status(ui);
         Ok(())
@@ -13406,6 +13302,7 @@ impl Workspace {
             ui.set_row_multi(model(flags));
         }
         ui.set_ribbon_multi(self.selected_count() > 1);
+        ui.set_selection_summary(self.selection_summary_text().into());
         self.sync_selection_cursor(ui);
     }
     fn clear_thread(&mut self, ui: &Desktop) {

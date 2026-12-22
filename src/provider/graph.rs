@@ -624,53 +624,6 @@ impl Graph {
         action: &Value,
         before_move: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
-        if action["type"] == "purge" {
-            let folder = match self.req(
-                "GET",
-                &format!("/me/messages/{}", quote(remote)),
-                &[("$select", "id,parentFolderId")],
-                None,
-            ) {
-                Ok(m) => {
-                    let parent = val(&m, "/parentFolderId");
-                    if !parent.is_empty() {
-                        parent
-                    } else {
-                        val(action, "/source")
-                    }
-                }
-                Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => {
-                    return Ok(json!({"gone": true, "purged": true}));
-                }
-                Err(e) => return Err(e),
-            };
-            let me = self.req("GET", "/me", &[("$select", "id")], None)?;
-            let user_id = me["id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("Missing signed-in user")?;
-            let path = if folder.is_empty() {
-                format!(
-                    "/users/{}/messages/{}/permanentDelete",
-                    quote(user_id),
-                    quote(remote)
-                )
-            } else {
-                format!(
-                    "/users/{}/mailFolders/{}/messages/{}/permanentDelete",
-                    quote(user_id),
-                    quote(&folder),
-                    quote(remote)
-                )
-            };
-            return match self.req("POST", &path, &[], None) {
-                Ok(_) => Ok(json!({"gone": true, "purged": true})),
-                Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => {
-                    Ok(json!({"gone": true, "purged": true}))
-                }
-                Err(e) => Err(e),
-            };
-        }
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
                 match self.req(

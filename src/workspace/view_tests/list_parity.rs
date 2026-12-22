@@ -580,7 +580,7 @@ fn r2_pending_open_intent_captures_target_and_ignores_later_multi_select() {
     assert!(v.run(Lane::Detail));
     assert_eq!(v.ui.get_form(), "New message");
     // Must forward ONLY "c" (single forwardSource), NOT attach "c" + "a" as multi-forward!
-    assert_eq!(v.w.draft_base["forwardSource"], "c", "pending single Forward picked up extra selection: {:?}", v.w.draft_base);
+    assert_eq!(v.w.draft_base["forwardSource"], "c", "pending single Forward picked up extra selection");
     assert!(v.w.draft_base.get("attachedMessages").is_none(), "must not turn single Forward into multi-forward");
     v.w.close_form(&v.ui);
 
@@ -591,7 +591,7 @@ fn r2_pending_open_intent_captures_target_and_ignores_later_multi_select() {
     v.w.shortcut("Select all", &v.ui).unwrap();
     assert!(v.run(Lane::Detail));
     let job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
-    assert_eq!(job["body"]["messages"], json!(["c"]), "pending Block sender picked up Ctrl+A rows: {job}");
+    assert_eq!(job["body"]["messages"], json!(["c"]), "pending Block sender picked up Ctrl+A rows");
 }
 
 #[test]
@@ -634,66 +634,6 @@ fn r5_ctrl_z_does_not_fire_when_reading_pane_is_active() {
     let res2 = crate::handle_shortcut(&v.ui, "z", true, false, false, false, |_| {}, |c| f.borrow_mut().push(c.into()));
     assert_eq!(res2, "", "Ctrl+Z must not undo mail when reading pane is active");
     assert!(fired.borrow().is_empty());
-}
-
-#[test]
-fn r7_delete_and_shift_delete_match_outlook_with_confirmation() {
-    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
-    let mut v = sample_view();
-    assert_eq!(v.rows(), ["b", "c", "a"]);
-
-    // 1. Shift+Delete in Inbox (not Trash!) opens confirmation dialog and never bypasses it.
-    assert!(v.command("Delete permanently").unwrap().is_none());
-    assert_eq!(v.ui.get_form(), "Delete permanently");
-    assert!(v.ui.get_status().contains("Alpha notes"));
-    let req = v.w.submit("Permanently delete", &v.ui).unwrap().unwrap();
-    assert_eq!(req["id"], "b");
-    assert_eq!(req["body"]["purge"], true);
-    assert_eq!(req["body"]["folder"], "Inbox");
-    run_job(&v, req);
-    v.w.close_form(&v.ui);
-    assert!(v.store.record("a", "Mail", "b").is_err(), "confirmed Shift+Delete in Inbox must purge message");
-
-    // 2. Shift+Delete on multi-selection confirms with count and deletes the whole captured set.
-    v.w.refresh(&v.ui).unwrap();
-    assert!(v.run(Lane::List));
-    assert!(v.run(Lane::Detail));
-    assert_eq!(v.rows(), ["c", "a"]);
-    v.w.pick(0, &v.ui).unwrap();
-    assert!(v.run(Lane::Detail));
-    v.w.pick_with(1, true, false, &v.ui).unwrap();
-    assert!(v.command("Delete permanently").unwrap().is_none());
-    assert_eq!(v.ui.get_form(), "Delete permanently");
-    assert!(v.ui.get_status().contains('2'), "multi Shift+Delete confirmation must show count: {}", v.ui.get_status());
-    let req = v.w.submit("Permanently delete", &v.ui).unwrap().unwrap();
-    assert_eq!(req["body"]["messages"], json!(["c", "a"]));
-    assert_eq!(req["body"]["purge"], true);
-    run_job(&v, req);
-    assert!(v.store.record("a", "Mail", "c").is_err());
-    assert!(v.store.record("a", "Mail", "a").is_err());
-
-    // 3. Delete key AND hover Delete icon on a message already in Trash ask to delete permanently!
-    let mut t1 = message("Old trash 1", "Ann", "2026-03-01T09:00:00Z", "<t1@x>", "");
-    t1["folder"] = json!("Trash");
-    let mut t2 = message("Old trash 2", "Bob", "2026-03-02T09:00:00Z", "<t2@x>", "");
-    t2["folder"] = json!("Trash");
-    let mut vt = View::new(false, &[("t1", t1), ("t2", t2)]);
-    vt.w.folder = "Trash".into();
-    vt.w.refresh(&vt.ui).unwrap();
-    assert!(vt.run(Lane::List));
-    assert!(vt.run(Lane::Detail));
-    assert_eq!(vt.rows(), ["t2", "t1"]);
-    // Delete key ("Trash") in Trash opens permanent delete confirmation, NEVER silently moving to Trash.
-    assert!(vt.command("Trash").unwrap().is_none());
-    assert_eq!(vt.ui.get_form(), "Delete permanently");
-    vt.w.close_form(&vt.ui);
-    // Hover Delete icon on row 1 ("t1") in Trash also opens permanent delete confirmation for "t1".
-    assert!(vt.w.row_quick_action(1, "Trash", &vt.ui).unwrap().is_none());
-    assert_eq!(vt.ui.get_form(), "Delete permanently");
-    assert!(vt.ui.get_status().contains("Old trash 1"));
-    let req = vt.w.submit("Permanently delete", &vt.ui).unwrap().unwrap();
-    assert_eq!(req["id"], "t1");
-    assert_eq!(req["body"]["purge"], true);
 }
 
 #[test]
@@ -836,7 +776,7 @@ fn s2_deferred_commands_on_first_conversation_child_act_only_on_child() {
     assert!(v.w.row_command(1, "Print", &v.ui).unwrap().is_none());
     assert!(v.run(Lane::Detail));
     let print_job = v.w.take_pending_deferred_job().expect("deferred Print job");
-    assert_eq!(print_job["op"], "print-message", "Print on first child acted on whole conversation: {print_job}");
+    assert_eq!(print_job["op"], "print-message", "Print on first child acted on whole conversation");
     assert_eq!(print_job["id"], "m1");
 
     // 2. Forward on first child (row 1) -> single forward of "m1" only.
@@ -850,7 +790,7 @@ fn s2_deferred_commands_on_first_conversation_child_act_only_on_child() {
     // 3. Trash (Delete) on first child -> single mail op on "m1", NOT conversation op!
     open_m2(&mut v);
     let trash_job = v.w.row_command(1, "Trash", &v.ui).unwrap().unwrap();
-    assert_eq!(trash_job["op"], "mail", "Trash on first child acted on whole conversation: {trash_job}");
+    assert_eq!(trash_job["op"], "mail", "Trash on first child acted on whole conversation");
     assert_eq!(trash_job["id"], "m1");
 
     // 4. Move on first child -> single mail op on "m1", NOT conversation op!
@@ -858,7 +798,7 @@ fn s2_deferred_commands_on_first_conversation_child_act_only_on_child() {
     assert!(v.w.row_command(1, "Move", &v.ui).unwrap().is_none());
     assert_eq!(v.ui.get_form(), "Move");
     let move_job = v.w.submit("Apply", &v.ui).unwrap().unwrap();
-    assert_eq!(move_job["op"], "mail", "Move on first child acted on whole conversation: {move_job}");
+    assert_eq!(move_job["op"], "mail", "Move on first child acted on whole conversation");
     assert_eq!(move_job["id"], "m1");
 
     // 5. Block sender on first child -> messages contains ONLY ["m1"], NOT ["m1", "m2"]!
@@ -866,12 +806,12 @@ fn s2_deferred_commands_on_first_conversation_child_act_only_on_child() {
     assert!(v.w.row_command(1, "Block sender", &v.ui).unwrap().is_none());
     assert!(v.run(Lane::Detail));
     let block_job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
-    assert_eq!(block_job["body"]["messages"], json!(["m1"]), "Block on first child acted on whole conversation: {block_job}");
+    assert_eq!(block_job["body"]["messages"], json!(["m1"]), "Block on first child acted on whole conversation");
 
     // 6. Junk on first child -> single mail op on "m1", NOT conversation op!
     open_m2(&mut v);
     let junk_job = v.w.row_command(1, "Junk", &v.ui).unwrap().unwrap();
-    assert_eq!(junk_job["op"], "mail", "Junk on first child acted on whole conversation: {junk_job}");
+    assert_eq!(junk_job["op"], "mail", "Junk on first child acted on whole conversation");
     assert_eq!(junk_job["id"], "m1");
 
     // 7. Sweep on first child -> prefills "m1"'s sender (Bob) and Inbox.
@@ -937,6 +877,110 @@ fn s4_changing_sort_preserves_selected_messages_landing_outside_first_page() {
         .collect();
     flagged.sort();
     assert_eq!(flagged, ["m62", "m63", "m64"], "bulk action after sort must include off-page selected messages");
+}
+
+#[test]
+fn v1_ctrl_a_and_selection_replace_after_off_page_sort_sends_exact_ids() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    // 65 messages: newest 3 ("m64", "m63", "m62") have the SMALLEST sizes so sorting
+    // by Size Desc moves ALL THREE selected rows off page 0 (`anchor_off_page = true`)!
+    let owned: Vec<(String, Value)> = (0..65usize)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message(&format!("Item {i:02}"), "Ann", &at, &format!("<m{i}@x>"), "");
+            m["size"] = json!(match i {
+                64 => 10u64,
+                63 => 20u64,
+                62 => 30u64,
+                _ => 1_000 + (i as u64) * 100,
+            });
+            (format!("m{i:02}"), m)
+        })
+        .collect();
+    let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    let mut v = View::new(false, &refs);
+
+    // Select all 3 smallest messages on page 0.
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+
+    // Sort by Size Desc -> ALL 3 selected rows move off page 0 (`anchor_off_page = true`).
+    v.command("Mail sort:size").unwrap();
+    assert!(v.run(Lane::List));
+    let visible: Vec<String> = v.rows();
+    assert_eq!(visible.len(), crate::store::PAGE);
+    assert!(!visible.contains(&"m64".to_owned()) && !visible.contains(&"m63".to_owned()) && !visible.contains(&"m62".to_owned()));
+    assert_eq!(v.ui.get_selection_summary(), "3 selected, 3 not on this page");
+
+    // Now press Ctrl+A ("Select all"): MUST clear `anchor_off_page` and include the
+    // FIRST visible row (`visible[0]`) as well as every other visible row (exact IDs!).
+    v.command("Select all").unwrap();
+    let job = v.command("Toggle star").unwrap().unwrap();
+    let mut sent: Vec<String> = job["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect();
+    let mut expected = visible.clone();
+    sent.sort();
+    expected.sort();
+    assert!(sent.contains(&visible[0]), "first visible message {} was left out after Ctrl+A!", visible[0]);
+    assert_eq!(sent, expected, "Ctrl+A after off-page sort must send the exact visible page IDs");
+
+    // Plain click replaces selection cleanly and acts ONLY on the clicked row.
+    v.w.pick(0, &v.ui).unwrap();
+    let single = v.command("Toggle star").unwrap().unwrap();
+    assert_eq!(single["op"], "mail");
+    assert_eq!(single["id"], visible[0]);
+    assert_eq!(v.ui.get_selection_summary(), "");
+}
+
+#[test]
+fn v2_selection_summary_persists_across_status_updates_in_english_and_arabic() {
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let owned: Vec<(String, Value)> = (0..65usize)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message(&format!("Item {i:02}"), "Ann", &at, &format!("<m{i}@x>"), "");
+            m["size"] = json!(match i {
+                64 => 10u64,
+                63 => 20u64,
+                _ => 1_000 + (i as u64) * 100,
+            });
+            (format!("m{i:02}"), m)
+        })
+        .collect();
+    let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+
+    // English: 3 selected, 2 pushed off page 0 on Size Desc.
+    {
+        let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let mut v = View::new(false, &refs);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        v.w.pick_with(1, true, false, &v.ui).unwrap();
+        v.w.pick_with(2, true, false, &v.ui).unwrap();
+        v.command("Mail sort:size").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_selection_summary(), "3 selected, 2 not on this page");
+
+        // Overwriting shared status text MUST NOT erase the persistent selection summary!
+        v.ui.set_status("Synced just now".into());
+        assert_eq!(v.ui.get_selection_summary(), "3 selected, 2 not on this page");
+
+        // Switching language to Arabic retranslates the persistent banner cleanly.
+        crate::i18n::set_lang(crate::i18n::Lang::Ar);
+        v.w.retranslate(&v.ui).unwrap();
+        let ar_summary = v.ui.get_selection_summary().to_string();
+        assert!(
+            ar_summary.contains('3') && ar_summary.contains('2') && ar_summary != "3 selected, 2 not on this page",
+            "expected translated Arabic off-page selection summary, got: {ar_summary:?}"
+        );
+    }
 }
 
 #[test]

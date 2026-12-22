@@ -74,7 +74,6 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if is(t, Key::F3) && shiftless => Some("Search"),
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
-            _ if mail && p.shift && is(t, Key::Delete) => Some("Delete permanently"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
             // Outlook for Windows archives with Backspace.
             _ if is(t, Key::Backspace) && shiftless => only_mail("Archive"),
@@ -238,7 +237,6 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k(if mac { "Ctrl+T" } else { "Ctrl+Q" }), tr("Mark as read")),
         (k(if mac { "Ctrl+Shift+T" } else { "Ctrl+U" }), tr("Mark as unread")),
         (if mac { "Delete or ⌘⌫".into() } else { "Delete".into() }, tr("Delete (moves mail to Deleted Items)")),
-        ("Shift+Delete".into(), tr("Delete permanently")),
         (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), tr("Move to folder")),
         (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, tr("Flag or unflag")),
         (k("Ctrl+A"), tr("Select all messages in the list")),
@@ -502,8 +500,6 @@ mod tests {
         for &(text, ctrl, shift, want) in table {
             assert_eq!(command(press(text, ctrl, shift), &c), want, "{text} ctrl={ctrl} shift={shift}");
         }
-        // Shift+Delete deletes permanently in Mail.
-        assert_eq!(command(press(&key(Key::Delete), false, true), &c), Some("Delete permanently"));
         // Calendar keys work on an Arabic keyboard too.
         let cal = Context { mode: "Calendar", ..Default::default() };
         assert_eq!(command(press("ف", false, false), &cal), Some("Today"));

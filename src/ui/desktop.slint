@@ -1481,6 +1481,7 @@ export component Desktop inherits Window {
     callback row-quick-action(int, string);
     callback set-mail-zoom(int);
     in property <bool> ribbon-multi;
+    in-out property <string> selection-summary: "";
     in-out property <string> mail-sort-field: "date";
     in-out property <string> mail-sort-dir: "desc";
     in-out property <int> mail-zoom: 100;
@@ -3383,6 +3384,21 @@ export component Desktop inherits Window {
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
+                    }
+                    if root.mode == "Mail" && root.selection-summary != "": Rectangle {
+                        background: Colors.toolbar;
+                        height: 28px;
+                        VerticalLayout {
+                            padding-left: 12px; padding-right: 12px; alignment: center;
+                            selection-summary-label := Label {
+                                text: root.selection-summary;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: Colors.ink;
+                                accessible-role: text;
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Colors.edge; }
                     }
                     list-scroll := ScrollView { content-width:self.width;vertical-stretch:1;
                         // Polite live region announcing Ctrl+Up/Down selection cursor moves.

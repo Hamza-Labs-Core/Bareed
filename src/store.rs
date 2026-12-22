@@ -1239,6 +1239,10 @@ pub struct Store {
     /// locks candidate and superseding messages, for concurrency tests.
     #[cfg(test)]
     pub cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs inside `audit_body_index` right after taking its snapshot and before
+    /// deleting candidate orphans, so tests can race a concurrent ingest against it.
+    #[cfg(test)]
+    pub audit_orphan_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -1973,6 +1977,8 @@ impl Store {
             #[cfg(test)]
             cleanup_hook: Mutex::new(None),
             #[cfg(test)]
+            audit_orphan_hook: Mutex::new(None),
+            #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             #[cfg(test)]
             fail_index_id: Mutex::new(None),
@@ -2061,6 +2067,8 @@ impl Store {
                 #[cfg(test)]
                 cleanup_hook,
                 #[cfg(test)]
+                audit_orphan_hook,
+                #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
                 fail_index_id,
@@ -2139,6 +2147,8 @@ impl Store {
                 remote_hook,
                 #[cfg(test)]
                 cleanup_hook,
+                #[cfg(test)]
+                audit_orphan_hook,
                 #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
@@ -5431,13 +5441,14 @@ impl Store {
     /// - v1 Bloom records lacking `brief_tag`, and
     /// - orphaned `searchb` entries left behind after deletes/moves by an older Bareed.
     pub fn audit_body_index(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let snap = self.db.snapshot();
         let brief_prefix = key(&["brief"]);
         let mut brief_tags: std::collections::HashMap<Box<[u8]>, [u8; crate::body_index::BRIEF_TAG_LEN]> =
             std::collections::HashMap::new();
         {
             let mut opts = ReadOptions::default();
             opts.set_iterate_range(rocksdb::PrefixRange(brief_prefix.as_slice()));
-            for (n, row) in self.db.iterator_opt(IteratorMode::Start, opts).enumerate() {
+            for (n, row) in snap.iterator_opt(IteratorMode::Start, opts).enumerate() {
                 if n & 0xFF == 0 && cancelled() {
                     return Ok(false);
                 }
@@ -5456,8 +5467,8 @@ impl Store {
         list_opts.set_iterate_range(rocksdb::PrefixRange(list_prefix.as_slice()));
         let mut sb_opts = ReadOptions::default();
         sb_opts.set_iterate_range(rocksdb::PrefixRange(searchb_prefix.as_slice()));
-        let mut list_it = self.db.iterator_opt(IteratorMode::Start, list_opts);
-        let mut sb_it = self.db.iterator_opt(IteratorMode::Start, sb_opts);
+        let mut list_it = snap.iterator_opt(IteratorMode::Start, list_opts);
+        let mut sb_it = snap.iterator_opt(IteratorMode::Start, sb_opts);
 
         let next_list = |it: &mut rocksdb::DBIteratorWithThreadMode<'_, rocksdb::TransactionDB>|
             -> Result<Option<Box<[u8]>>> {
@@ -5549,19 +5560,66 @@ impl Store {
         }
         drop(list_it);
         drop(sb_it);
+        drop(snap);
 
         let mut changed = false;
         if !orphans.is_empty() {
+            #[cfg(test)]
+            if let Some(hook) = self.audit_orphan_hook.lock().unwrap().take() {
+                hook();
+            }
             for chunk in orphans.chunks(256) {
                 if cancelled() {
                     return Ok(changed);
                 }
-                let tx = self.tx();
-                for ok in chunk {
-                    tx.delete(ok)?;
+                let mut parsed: Vec<(Option<Vec<u8>>, Vec<u8>, &[u8])> = chunk
+                    .iter()
+                    .map(|ok| {
+                        let parts = split_key(ok);
+                        let mail_key = (parts.len() == 5).then(|| {
+                            Self::record_key(
+                                &String::from_utf8_lossy(parts[1]),
+                                "Mail",
+                                &String::from_utf8_lossy(parts[4]),
+                            )
+                        });
+                        let mut list_key = Vec::with_capacity(
+                            list_prefix.len() + ok.len().saturating_sub(searchb_prefix.len()),
+                        );
+                        list_key.extend_from_slice(&list_prefix);
+                        if ok.len() > searchb_prefix.len() {
+                            list_key.extend_from_slice(&ok[searchb_prefix.len()..]);
+                        }
+                        (mail_key, list_key, ok.as_ref())
+                    })
+                    .collect();
+                parsed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
+                let deleted_any = self.retrying(|| {
+                    let tx = self.tx();
+                    let mut removed = false;
+                    let mut locked_mail: Option<&[u8]> = None;
+                    for (mail_key, list_key, ok) in &parsed {
+                        if let Some(mk) = mail_key.as_deref() {
+                            if locked_mail != Some(mk) {
+                                let _ = tx.get_for_update(mk, true)?;
+                                locked_mail = Some(mk);
+                            }
+                        }
+                        if tx.get_for_update(*ok, true)?.is_none() {
+                            continue;
+                        }
+                        if tx.get(list_key)?.is_some() {
+                            continue;
+                        }
+                        tx.delete(*ok)?;
+                        removed = true;
+                    }
+                    self.commit(tx)?;
+                    Ok(removed)
+                })?;
+                if deleted_any {
+                    changed = true;
                 }
-                tx.commit()?;
-                changed = true;
             }
         }
         if !dirty.is_empty() {
@@ -13050,6 +13108,16 @@ impl Store {
         }
         Ok(out)
     }
+    /// Deletes raw RocksDB keys directly, for concurrency/race tests.
+    #[cfg(test)]
+    pub fn delete_raw_keys_for_test(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let tx = self.tx();
+        for k in keys {
+            tx.delete(k)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// Returns the decrypted summary JSON (`brief`) for a message, for tests.
     #[cfg(test)]
     pub fn brief_json_for_test(&self, account: &str, id: &str) -> Result<Option<Value>> {
@@ -13143,35 +13211,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
-    }
-    /// Injects a legacy broken `explicitPurge` queue item carrying a missing `job` UUID
-    /// (as written by 54bc4a09) so S1 tests can verify automatic recovery.
-    #[cfg(test)]
-    pub fn inject_broken_explicit_purge_for_test(&self, account: &str, id: &str) -> Result<()> {
-        let tx = self.tx();
-        let mk = Self::record_key(account, "Mail", id);
-        let raw = tx.get_for_update(&mk, true)?.ok_or("Missing message")?;
-        let old = self.unpack(&raw)?;
-        let remote = val(&old, "/remote");
-        let source = val(&old, "/folder");
-        let missing_job = uid();
-        let mut msg = old.clone();
-        msg["pendingPurge"] = json!(missing_job);
-        let mut ctx = WriteBatchCtx::default();
-        self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
-        ctx.queued.push((
-            account.to_owned(),
-            id.to_owned(),
-            json!({
-                "type": "purge",
-                "source": source,
-                "remote": remote,
-                "explicitPurge": true,
-                "job": missing_job,
-            }),
-        ));
-        self.flush_batch_ctx(&tx, &mut ctx)?;
-        self.commit(tx)
     }
     /// Simulates a profile upgraded from Bareed v1 search (before Arabic
     /// normalization and the `"search2"` namespace): removes `"search2"` and
@@ -15101,38 +15140,12 @@ impl Store {
                 return Ok(());
             };
             let job = self.unpack(&bytes)?;
-            if job["action"]["job"].is_string() && job["action"]["explicitPurge"] != true {
+            if job["action"]["job"].is_string() {
                 return Err("Incorrect queue receipt".into());
             }
             self.drop_queued(&tx, account, id, k)?;
             let left = self.queued_for(&tx, account, id)?.len();
             self.set_dirty(&tx, account, id, left)?;
-            self.commit(tx)
-        })
-    }
-    /// Settles a standalone explicit permanent-delete (`explicitPurge`) once the
-    /// server confirms deletion (or reports the message already gone): removes the
-    /// queued op, drops any obsolete pending ops for `id`, clears `dirty`, and
-    /// atomically erases the local mail record and all of its indexes.
-    pub fn settle_explicit_purge(&self, account: &str, id: &str, k: &[u8]) -> Result<()> {
-        self.retrying(|| {
-            let tx = self.tx();
-            let mk = Self::record_key(account, "Mail", id);
-            let old = tx.get_for_update(&mk, true)?;
-            if tx.get_for_update(k, true)?.is_none() {
-                return Ok(());
-            }
-            let mut ctx = WriteBatchCtx::default();
-            self.drop_queued(&tx, account, id, k)?;
-            for (other_key, _) in self.queued_for(&tx, account, id)? {
-                self.drop_queued(&tx, account, id, &other_key)?;
-            }
-            self.set_dirty(&tx, account, id, 0)?;
-            if let Some(raw) = old {
-                let msg = self.unpack(&raw)?;
-                self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
-            }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)
         })
     }
@@ -18911,10 +18924,6 @@ impl Store {
         }
         v
     }
-    /// Whether a `folder-job` checkpoint exists for `(a, id)`.
-    pub(crate) fn has_folder_job(&self, a: &str, id: &str) -> bool {
-        !id.is_empty() && self.db.get(key(&["folder-job", a, id])).ok().flatten().is_some()
-    }
     fn folder_job(&self, a: &str, id: &str) -> Result<FolderJob> {
         let j: FolderJob = self.folder_decode(
             &self
@@ -19390,62 +19399,6 @@ impl Store {
         tx.delete(key(&["focused-reindex", a, id]))?;
         tx.delete(key(&["body-reindex", a, id]))?;
         Ok(())
-    }
-    /// Permanently deletes an explicit, user-confirmed set of messages (`Shift+Delete`
-    /// or `Delete` in Trash) from any physical folder. Local/sample messages without
-    /// a server `remote` are erased immediately; synced messages are marked
-    /// `pendingPurge` and queued for server purge (`explicitPurge: true`).
-    pub(crate) fn purge_messages(&self, account: &str, ids: &[String]) -> Result<(u64, u64)> {
-        if ids.is_empty() {
-            return Ok((0, 0));
-        }
-        let job_id = uid();
-        let mut sorted_ids: Vec<String> = ids.to_vec();
-        sorted_ids.sort();
-        sorted_ids.dedup();
-        self.retrying(|| {
-            let tx = self.tx();
-            let mut ctx = WriteBatchCtx::default();
-            let (mut committed, mut skipped) = (0u64, 0u64);
-            let mut slots: Vec<(String, Vec<u8>)> = sorted_ids
-                .iter()
-                .map(|id| (id.clone(), Self::record_key(account, "Mail", id)))
-                .collect();
-            Self::sort_by_mail_key(account, &mut slots, |(id, _)| id.as_str());
-            for (id, mk) in slots {
-                let Some(raw) = tx.get_for_update(&mk, true)? else {
-                    skipped += 1;
-                    continue;
-                };
-                let old = self.unpack(&raw)?;
-                if old["pendingPurge"].is_string() {
-                    skipped += 1;
-                    continue;
-                }
-                let remote = val(&old, "/remote");
-                if account == "sample" || remote.is_empty() {
-                    self.erase_mail(&tx, account, &id, &old, &mut ctx)?;
-                } else {
-                    let source = val(&old, "/folder");
-                    let mut msg = old.clone();
-                    msg["pendingPurge"] = json!(job_id);
-                    self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
-                    // Standalone explicit purge (no `FolderJob` UUID) so `drain` delivers
-                    // and settles each message directly via `settle_explicit_purge`.
-                    let action = json!({
-                        "type": "purge",
-                        "source": source,
-                        "remote": remote,
-                        "explicitPurge": true,
-                    });
-                    ctx.queued.push((account.to_owned(), id, action));
-                }
-                committed += 1;
-            }
-            self.flush_batch_ctx(&tx, &mut ctx)?;
-            self.commit(tx)?;
-            Ok((committed, skipped))
-        })
     }
     fn apply_folder(&self, initial: &FolderJob) -> Result<Value> {
         let mut limit = 64;

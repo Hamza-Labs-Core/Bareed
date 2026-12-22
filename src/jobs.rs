@@ -1840,13 +1840,7 @@ fn drain_tracking(
             while i < batch.len() {
                 let (ref key, ref job) = batch[i];
                 let action = &job["action"];
-                // Recover any broken pre-fix `explicitPurge` item that stamped a `job`
-                // UUID without a matching `FolderJob` by letting it fall through to the
-                // standalone explicit-purge path instead of failing with "Folder job missing".
-                let is_orphan_explicit_purge = action["job"].is_string()
-                    && action["explicitPurge"] == true
-                    && !s.has_folder_job(account, &val(action, "/job"));
-                if action["job"].is_string() && !is_orphan_explicit_purge {
+                if action["job"].is_string() {
                     let action_type = val(action, "/type");
                     let start = i;
                     let mut ids = HashSet::new();
@@ -2206,9 +2200,8 @@ fn drain_tracking(
                     }
                 };
                 open(s, config, &mut transport)?;
-                let is_explicit_purge = job["action"]["type"] == "purge";
                 let mut action = for_server(&job["action"], synthetic_junk.as_deref());
-                let timed = action["source"].is_string() && !is_explicit_purge;
+                let timed = action["source"].is_string();
                 let archive = crate::provider::imap::archive_move(config, &action);
                 if timed || archive {
                     action["messageId"] = m["internetMessageId"].clone();
@@ -2254,29 +2247,6 @@ fn drain_tracking(
                     }
                 }
                 if aborted_missing {
-                    continue;
-                }
-                if is_explicit_purge {
-                    if let Some(raw) = ack["error"].as_str() {
-                        failed.insert(id);
-                        first_error.get_or_insert_with(|| raw.to_owned());
-                        if ack["throttled"] == true || ack["disconnected"] == true {
-                            if ack["disconnected"] == true {
-                                transport = None;
-                            }
-                            stop_queue = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    if ack["purged"] == true || ack["gone"] == true {
-                        s.settle_explicit_purge(account, &id, &key)?;
-                    } else {
-                        failed.insert(id);
-                        first_error.get_or_insert_with(|| {
-                            crate::i18n::tr("Server did not confirm permanent deletion.").to_owned()
-                        });
-                    }
                     continue;
                 }
                 if timed && !archive && ack["gone"] == true && ack.get("error").is_none() {
@@ -4472,39 +4442,8 @@ pub(crate) fn run_with_clock(
             )}));
         }
         "ribbon-delete" => {
-            // The prompt explicitly covers the current cached folder (or captured
-            // multi-selection). Do not pull in additional mail or change the confirmed operation.
-            if b["empty"] != true && b["purge"] == true {
-                let ids: Vec<String> = if let Some(arr) = b["messages"].as_array().filter(|a| !a.is_empty()) {
-                    arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()
-                } else {
-                    vec![required(&req, "/id")?]
-                };
-                // Keep verified Trash/Junk single-message folder-job path for synced
-                // accounts when available, falling back to `purge_messages` for
-                // Shift+Delete in any folder, multi-selection, or local/offline messages.
-                let use_folder_job = ids.len() == 1
-                    && s.record(account, "Mail", &ids[0])
-                        .ok()
-                        .is_some_and(|m| !val(&m, "/remote").is_empty())
-                    && s.folder_snapshot(account)
-                        .ok()
-                        .and_then(|snap| {
-                            let f = val(b, "/folder");
-                            snap["capabilities"]
-                                .get(format!("provider:{f}"))
-                                .and_then(|c| c["mode"].as_str())
-                                .map(|m| m == "purge")
-                        })
-                        .unwrap_or(false);
-                if !use_folder_job {
-                    let (committed, skipped) = s.purge_messages(account, &ids)?;
-                    return Ok(json!({"ok":true,"note":crate::i18n::tr_fmt(
-                        "Folder action {}. {} processed, {} skipped.",
-                        &[&"done", &committed, &skipped],
-                    )}));
-                }
-            }
+            // The prompt explicitly covers the current cached folder. Do
+            // not pull in additional mail or change the confirmed operation.
             let snapshot = s.folder_snapshot(account)?;
             let mut check = json!({"folder":format!("provider:{}", required(b,"/folder")?),
                 "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true,
@@ -4532,24 +4471,6 @@ pub(crate) fn run_with_clock(
             let config = s.config(account)?;
             if config["provider"] != "proton-native" {
                 return Err(crate::i18n::tr("Not a native Proton mailbox.").into());
-            }
-            if let Some(ids) = b["messages"].as_array().filter(|a| !a.is_empty()) {
-                let fallback_folder = val(b, "/folder");
-                for mid in ids.iter().filter_map(Value::as_str) {
-                    let rec = s.record(account, "Mail", mid)?;
-                    let remote = required(&rec, "/remote")?;
-                    let folder = b["messageFolders"]
-                        .get(mid)
-                        .and_then(Value::as_str)
-                        .filter(|f| !f.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            let f = val(&rec, "/folder");
-                            if f.is_empty() { fallback_folder.clone() } else { f }
-                        });
-                    call(s, &config, json!({"op":"purge","remote":Some(remote),"folder":folder}))?;
-                }
-                return sync(s, account, now);
             }
             let folder = required(b, "/folder")?;
             let remote = if b["empty"] == true {

@@ -1009,3 +1009,66 @@ fn s3_downgrade_write_after_body_index_complete_is_detected_and_reindexed() {
         .any(|k| String::from_utf8_lossy(&k).contains("orphan-1"));
     assert!(!has_orphan, "orphaned searchb key from downgrade delete/move must be removed");
 }
+
+#[test]
+fn v3_audit_body_index_uses_single_snapshot_and_rechecks_before_deleting_orphans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(Store::open(tmp.path()).unwrap());
+    let mut m1 = message("Inbox", "Initial", "Ann", "Bo", "2026-03-10T10:00:00Z", false, false, false);
+    m1["body"]["content"] = json!("seed body alpha");
+    s.ingest("a", "1", m1, &[]).unwrap();
+
+    // Plant an orphan `searchb` entry at the exact (account, folder, sort, id) key
+    // of a message "race-1" that does NOT exist when the snapshot is taken, then
+    // concurrently ingest "race-1" right before orphan deletion runs.
+    let stamp = "2026-03-12T12:00:00Z";
+    let mut race_msg = message("Inbox", "Concurrent arrival", "Cy", "Bo", stamp, false, false, false);
+    race_msg["body"]["content"] = json!("concurrently ingested unique9988 body");
+    s.simulate_older_bareed_write_for_test(
+        "a",
+        "unused-old",
+        message("Inbox", "Unused", "Lee", "Bo", "2026-03-09T10:00:00Z", false, false, false),
+        "1",
+        "seed body alpha",
+        "Inbox",
+        "race-orphan",
+    )
+    .unwrap();
+    // Plant a candidate orphan at the exact future `searchb` key of "race-1" (by
+    // ingesting "race-1", deleting its `list`, `record`, and `brief` keys so the
+    // snapshot sees searchb-only, and then concurrently ingesting "race-1" inside
+    // `audit_orphan_hook` right before orphan deletion!).
+    s.ingest("a", "race-1", race_msg.clone(), &[]).unwrap();
+    let mut to_remove: Vec<Vec<u8>> = Vec::new();
+    for ns in ["list", "record", "brief", "search2"] {
+        for k in s.raw_namespace_keys(ns).unwrap() {
+            if String::from_utf8_lossy(&k).contains("race-1") {
+                to_remove.push(k);
+            }
+        }
+    }
+    assert!(!to_remove.is_empty());
+    s.delete_raw_keys_for_test(&to_remove).unwrap();
+
+    let s_bg = s.clone();
+    let race_clone = race_msg.clone();
+    *s.audit_orphan_hook.lock().unwrap() = Some(Box::new(move || {
+        // Concurrent writer ingests "race-1" AFTER the snapshot saw it as an orphan!
+        s_bg.ingest("a", "race-1", race_clone, &[]).unwrap();
+    }));
+
+    assert!(s.audit_body_index(&|| false).unwrap());
+    // "race-1"'s valid searchb entry MUST NOT have been deleted by the stale orphan pass!
+    assert_eq!(
+        ids(&s, &Scope::All, "unique9988"),
+        ["race-1"],
+        "audit must recheck inside write tx and never delete a concurrently inserted valid searchb entry"
+    );
+    // Genuine orphan "race-orphan" MUST still be cleaned up.
+    let still_orphan = s
+        .raw_namespace_keys("searchb")
+        .unwrap()
+        .into_iter()
+        .any(|k| String::from_utf8_lossy(&k).contains("race-orphan"));
+    assert!(!still_orphan, "genuine orphan must still be deleted");
+}
