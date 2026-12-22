@@ -412,6 +412,66 @@ fn program_folder(path: &Path, done: &mut Done, plan: &Plan) -> io::Result<()> {
     Ok(())
 }
 
+// Accept local absolute paths only. Opening a shortcut must never cause
+// a network lookup, traverse a junction or reinterpret a device path.
+fn local_path(path: &Path, directory: bool) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && parts.all(|c| matches!(c, Component::Normal(n) if n.to_str().is_some_and(|s|
+            !s.ends_with(['.', ' ']) && !s.contains([':', '"', '\0']))))
+        && (directory || !path.as_os_str().to_string_lossy().ends_with(['/', '\\']))
+}
+
+fn file_id(file: &fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
+    let mut info = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
+    } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+fn same_path(actual: &Path, wanted: &Path, directory: bool) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    if !local_path(actual, directory) || !local_path(wanted, directory) { return false; }
+    let compare = || -> io::Result<bool> {
+        let parent = |p: &Path| pin(if directory { p } else { p.parent().ok_or(io::ErrorKind::InvalidInput)? });
+        let a = parent(actual)?;
+        let b = parent(wanted)?;
+        let same_parent = || -> io::Result<bool> {
+            Ok(file_id(a.last().ok_or(io::ErrorKind::InvalidInput)?)?
+                == file_id(b.last().ok_or(io::ErrorKind::InvalidInput)?)?)
+        };
+        if directory { return same_parent(); }
+        let open = |path: &Path| fs::File::options().access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path);
+        match (open(actual), open(wanted)) {
+            (Ok(left), Ok(right)) => {
+                for f in [&left, &right] {
+                    let meta = f.metadata()?;
+                    if !meta.is_file() || reparse(&meta) { return Ok(false); }
+                }
+                Ok(file_id(&left)? == file_id(&right)?)
+            }
+            // A retry can find both leaf names gone. Resolve every parent
+            // component, including short names. Never guess a missing alias.
+            (Err(l), Err(r)) if l.kind() == io::ErrorKind::NotFound && r.kind() == io::ErrorKind::NotFound => {
+                Ok(same_parent()? && actual.file_name().is_some_and(|name|
+                    wanted.file_name().is_some_and(|other| name.eq_ignore_ascii_case(other))))
+            }
+            _ => Ok(false),
+        }
+    };
+    compare().unwrap_or(false)
+}
+
 // Parse through the shell with a stable file, then require identical bytes
 // under the deletion handle. The icon and description are never targets.
 fn shortcut_digest(link: &Path, target: &Path) -> io::Result<Option<String>> {
@@ -430,17 +490,19 @@ fn shortcut_digest(link: &Path, target: &Path) -> io::Result<Option<String>> {
     reader.read_to_end(&mut bytes)?;
     if !shortcut::complete(&bytes) { return Ok(None); }
     reader.rewind()?;
-    if shortcut::target(link).as_deref() != Some(target) { return Ok(None); }
+    if !shortcut::target(link).is_some_and(|path| same_path(&path, target, false)) { return Ok(None); }
     digest(&f).map(Some)
 }
 
-fn shortcuts(plan: &Plan, done: &mut Done) {
+fn checked_shortcuts(plan: &Plan, done: &mut Done) -> Vec<(PathBuf, String)> {
+    let mut checked = Vec::new();
     for folder in plan.start_menu.iter().chain(plan.scope.desktop.iter()) {
         let link = folder.join("Bareed.lnk");
-        let attempt = || -> io::Result<bool> {
+        let mut attempt = || -> io::Result<bool> {
             if first_link(&link)?.is_some() { return Ok(false); }
             let Some(hash) = shortcut_digest(&link, &executable(&plan.dir))? else { return Ok(false) };
-            verified(&link, |f| Ok(digest(f)? == hash))
+            checked.push((link.clone(), hash));
+            Ok(true)
         };
         match attempt() {
             Ok(true) => {}
@@ -448,6 +510,7 @@ fn shortcuts(plan: &Plan, done: &mut Done) {
             _ => done.kept.push(link),
         }
     }
+    checked
 }
 
 // A checked box authorizes only this profile, never the target of a link.
@@ -514,10 +577,14 @@ fn clean_profile(plan: &Plan, done: &mut Done) -> io::Result<()> {
 }
 
 fn owns_entry(dir: &Path, read: impl Fn(&str) -> Option<Value>) -> bool {
-    let command = format!("\"{}\"", windows_path(&dir.join(UNINSTALLER)));
-    read("UninstallString") == Some(Value::Text(command.clone()))
-        && read("QuietUninstallString") == Some(Value::Text(format!("{command} --quiet")))
-        && read("InstallLocation") == Some(Value::Text(windows_path(dir.parent().unwrap())))
+    let command = |key, suffix| {
+        let Some(Value::Text(text)) = read(key) else { return false };
+        text.strip_prefix('"').and_then(|p| p.strip_suffix(suffix))
+            .is_some_and(|path| same_path(Path::new(path), &dir.join(UNINSTALLER), false))
+    };
+    command("UninstallString", "\"") && command("QuietUninstallString", "\" --quiet")
+        && matches!(read("InstallLocation"), Some(Value::Text(path))
+            if same_path(Path::new(&path), dir.parent().unwrap(), true))
         && read("Publisher") == Some(Value::Text("Hamza Labs".into()))
 }
 
@@ -527,6 +594,13 @@ fn owns_entry(dir: &Path, read: impl Fn(&str) -> Option<Value>) -> bool {
 fn finish(plan: &Plan, done: &mut Done) -> Result<Option<PathBuf>> {
     let dir = &plan.dir;
     let running = dir.join(UNINSTALLER);
+    // Get file IDs before parking the image and removing its directory.
+    // Require the same registration again at deletion time.
+    let registration = |parent: &str| ["UninstallString", "QuietUninstallString", "InstallLocation", "Publisher"]
+        .map(|key| (key, registry::read(parent, NAME, key)));
+    let owned = plan.scope.registry.as_deref().map(registration).filter(|values| {
+        owns_entry(dir, |key| values.iter().find(|(name, _)| *name == key).and_then(|(_, v)| v.clone()))
+    });
     let failed = |path: &Path, e: &io::Error| plan.unfinished(&[plan.item(path, e)]);
     let guard = if plain(dir, true) { Some(pin(dir)?) } else { None };
     let parked = if guard.is_some() && plain(&running, false) {
@@ -577,7 +651,7 @@ fn finish(plan: &Plan, done: &mut Done) -> Result<Option<PathBuf>> {
     }
     #[cfg(windows)]
     if let Some(parent) = &plan.scope.registry {
-        if !owns_entry(dir, |key| registry::read(parent, NAME, key)) {
+        if owned.as_ref() != Some(&registration(parent)) {
             if registry::read(parent, NAME, "UninstallString").is_some()
                 || registry::read(parent, NAME, "Publisher").is_some() {
                 done.kept.push(PathBuf::from(format!(r"HKCU\{parent}\{NAME}")));
@@ -665,13 +739,18 @@ pub fn run(
             }
         }
     }
+    let checked = checked_shortcuts(plan, &mut done);
     if let Some(link) = first_link(dir)? {
         unlink(&link)?;
         done.links.push(link);
     } else if plain(dir, true) {
         remove_app(dir, true, &mut done, plan).map_err(|e| plan.unfinished(&[e.to_string()]))?;
     }
-    shortcuts(plan, &mut done);
+    for (link, hash) in checked {
+        if !verified(&link, |f| Ok(digest(f)? == hash)).unwrap_or(false) {
+            done.kept.push(link);
+        }
+    }
     clean_profile(plan, &mut done).map_err(|e| failed(&plan.profile, e))?;
     if plan.scope.container {
         // Only remove the registered Windows container. A directory in
@@ -1139,8 +1218,61 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_short_names_case_and_trailing_separator() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("A long installation path");
+        let mut plan = isolated_plan(&root);
+        let long = fs::canonicalize(&plan.dir).unwrap();
+        let wide = plan.dir.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let mut buf = vec![0; 32768];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        assert!(n > 0 && n < buf.len());
+        // Volumes with short names disabled return the original spelling.
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+        let mixed = short.with_file_name("CuRrEnT");
+        assert!(same_path(&mixed.join("BAREED.EXE"), &executable(&long), false));
+        assert!(!same_path(Path::new("Bareed.exe"), &executable(&long), false));
+        assert!(!same_path(&short.join("absent/../Bareed.exe"), &executable(&long), false));
+        assert!(!same_path(&short.join("Bareed.exe."), &executable(&long), false));
+        assert!(!same_path(&short.join("other.exe"), &executable(&long), false));
+        let mut values = entry(&mixed, 1);
+        for (key, value) in &mut values {
+            if *key == "InstallLocation" {
+                *value = Value::Text(format!("{}\\", windows_path(mixed.parent().unwrap())));
+            }
+        }
+        plan.scope.registry = Some("fake".into());
+        registry::write("fake", NAME, &values).unwrap();
+        let menu = plan.start_menu.as_ref().unwrap();
+        fs::create_dir(menu).unwrap();
+        let link = menu.join("Bareed.lnk");
+        shortcut::create(&executable(&mixed), &link).unwrap();
+        plan.dir = long;
+        run(&plan, &AtomicBool::new(false), None, |_,_|{}).unwrap();
+        assert!(!link.exists());
+        assert!(registry::read("fake", NAME, "UninstallString").is_none());
+    }
+
+    #[test]
+    fn maintenance_missing_target_requires_a_resolved_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = isolated_plan(tmp.path());
+        let app = executable(&p.dir);
+        let long = fs::canonicalize(&app).unwrap();
+        fs::remove_file(&app).unwrap();
+        assert!(same_path(&long, &app, false));
+        assert!(!same_path(&p.dir.join("missing.exe"), &app, false));
+        let absent = tmp.path().join("unknown/Bareed.exe");
+        assert!(!same_path(&absent, &absent, false));
+    }
+
+    #[test]
     fn maintenance_requires_the_exact_registered_command() {
-        let dir = Path::new(r"C:\Programs\Bareed\current");
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = isolated_plan(tmp.path());
+        let dir = plan.dir.as_path();
         let values = entry(dir, 0);
         let read = |key: &str| values.iter().find(|(k,_)| *k == key).map(|(_,v)| v.clone());
         assert!(owns_entry(dir, read));
@@ -1148,7 +1280,7 @@ mod tests {
             Some(Value::Text(r#""C:\Programs\Bareed\current\Other.exe""#.into()))
         } else { read(key) }));
         assert!(!owns_entry(dir, |key| if key == "Publisher" { read(key) } else { None }));
-        assert!(!owns_entry(Path::new(r"D:\Bareed\current"), read));
+        assert!(!owns_entry(&tmp.path().join("Other/current"), read));
     }
 
     #[test]
