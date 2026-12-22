@@ -5884,6 +5884,52 @@ pub(crate) fn run_with_clock(
             s.mail_retries.reset(account, &id);
             return Ok(json!({"cancelled":true,"edit":true,"id":id,"revision":draft["revision"]}));
         }
+        "undo-send-cancel" => {
+            // Serialized against `Clock::mail_due` and `undo-send-commit` via the
+            // same `timed/{account}` lock so a cancelled message can never race
+            // into delivery.
+            let _guard = claim_outbox(s, account)?;
+            let Some((draft, scheduled_at)) =
+                s.cancel_undo_send(account, &id, req["revision"].as_u64())?
+            else {
+                return Ok(json!({
+                    "tooLate": true,
+                    "id": id,
+                    "error": crate::i18n::tr("Too late to undo — this message is already being sent."),
+                }));
+            };
+            s.mail_retries.reset(account, &id);
+            let revision = draft["revision"].clone();
+            let editor_record = crate::reader::prepare_draft_for_editor(draft)?;
+            return Ok(json!({
+                "undone": true,
+                "account": account,
+                "id": id,
+                "revision": revision,
+                "draft": editor_record,
+                "scheduledAt": scheduled_at,
+            }));
+        }
+        "undo-send-commit" => {
+            let _guard = claim_outbox(s, account)?;
+            let Some(d) = s.record_if_present(account, "drafts", &id)? else {
+                return Ok(json!({"alreadyHandled": true, "id": id}));
+            };
+            if d["undoSend"] != true
+                || !d["delivery"].is_null()
+                || (req["revision"].is_u64() && d["revision"] != req["revision"])
+            {
+                return Ok(json!({"alreadyHandled": true, "id": id}));
+            }
+            let until = d["undoSendUntil"]
+                .as_i64()
+                .or_else(|| d["sendAt"].as_i64())
+                .unwrap_or(0);
+            if until > clock().timestamp() {
+                return Ok(json!({"notDue": true, "id": id, "until": until}));
+            }
+            return crate::timed::deliver_undo_send(s, account, d, clock);
+        }
         "outbox-retry" => {
             let _guard = claim_outbox(s, account)?;
             let mut draft = s.record(account, "drafts", &id)?;
@@ -6282,6 +6328,9 @@ pub(crate) fn run_with_clock(
                     if saved["serverSchedule"].is_string() {
                         return Err(crate::i18n::tr("Check delivery in Scheduled before editing or resending.").into());
                     }
+                    if saved["undoSend"] == true && req["bypassUndo"] != true {
+                        return Err(crate::i18n::tr("This message is waiting to send. Choose Undo to edit it.").into());
+                    }
                     if op == "draft"
                         && req["autosave"] == true
                         && (saved["delivery"].is_string()
@@ -6398,6 +6447,41 @@ pub(crate) fn run_with_clock(
             }
             if scheduled {
                 crate::timed::future(&draft["sendAt"], now)?;
+            }
+            let undo_delay = if op == "send"
+                && !due
+                && !outbox_item
+                && req["replacement"] != true
+                && req["bypassUndo"] != true
+                && !req["acceptKeyChanges"].is_object()
+                && draft["ruleSend"] != true
+            {
+                s.undo_send_seconds()
+            } else {
+                0
+            };
+            if undo_delay > 0 {
+                let until = now.timestamp().saturating_add(i64::from(undo_delay));
+                if scheduled {
+                    draft["undoScheduledAt"] = draft["sendAt"].clone();
+                }
+                if draft["afterReply"].is_object() {
+                    draft["undoReplyOrder"] = json!(reply_order);
+                }
+                draft["undoSend"] = json!(true);
+                draft["undoSendUntil"] = json!(until);
+                draft["sendAt"] = json!(until);
+                draft = s.store_item(account, "drafts", draft, false)?;
+                return Ok(json!({
+                    "undoSend": true,
+                    "id": draft["id"],
+                    "revision": draft["revision"],
+                    "until": until,
+                    "delaySeconds": undo_delay,
+                    "account": account,
+                    "subject": val(&draft, "/subject"),
+                    "scheduledAt": draft["undoScheduledAt"],
+                }));
             }
             let local_schedule = scheduled && config["provider"] != "outlook";
             let started_at = clock();
@@ -6531,7 +6615,8 @@ pub(crate) fn run_with_clock(
             // waits there and goes when the connection returns. Rule sends
             // and server-scheduled sends keep their own retry paths.
             let transient = result["transient"] == true && result["permanent"] != true;
-            let queue = !due && !scheduled && !local && transient && draft["ruleSend"] != true;
+            let outbox_on_transient = req["outboxOnTransient"] == true;
+            let queue = (!due || outbox_on_transient) && !scheduled && !local && transient && draft["ruleSend"] != true;
             let status = if result["ok"] == true {
                 "ok"
             } else if result["uncertain"] == true {
@@ -6547,7 +6632,9 @@ pub(crate) fn run_with_clock(
                 "failed"
             };
             let has_key_changes = proton_key_changes.is_some();
-            let in_outbox = queue || outbox_item || (due && has_key_changes);
+            let in_outbox = queue
+                || outbox_item
+                || (due && (has_key_changes || (outbox_on_transient && status != "ok")));
             let error_text = if result["certificate"] == true {
                 let server = {
                     let smtp = val(&config, "/smtpHost");

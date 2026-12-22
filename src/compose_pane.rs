@@ -509,6 +509,9 @@ pub struct DraftInit {
     pub default_rtl: bool,
     pub prefilled_init: ComposePrefilledInit,
     pub receiving_provider: crate::pictures::ReceivingProvider,
+    /// When reopening a cancelled "Send later" message from Undo Send, restores
+    /// the schedule bar with this exact UTC timestamp.
+    pub restored_schedule: Option<i64>,
 }
 
 /// Session-scoped Proton recipient key-change prompt awaiting Cancel or Trust.
@@ -702,9 +705,16 @@ impl DraftSession {
             last_edit: Instant::now(),
             autosave_note: String::new(),
             status: init.initial_status,
-            scheduling: false,
-            schedule_preset: timed::PRESETS[0].to_owned(),
-            schedule_custom: String::new(),
+            scheduling: init.restored_schedule.is_some(),
+            schedule_preset: if init.restored_schedule.is_some() {
+                "Custom".to_owned()
+            } else {
+                timed::PRESETS[0].to_owned()
+            },
+            schedule_custom: init
+                .restored_schedule
+                .map(|at| timed::display(&json!(at)))
+                .unwrap_or_default(),
             discard_confirm: false,
             key_change: None,
             key_change_focus_tick: 0,
@@ -1305,6 +1315,77 @@ pub fn finish_account_removal(account: &str, succeeded: bool) {
 #[cfg(test)]
 pub(crate) fn set_clipboard_port_for_test(port: Rc<dyn ClipboardPort>) {
     CLIPBOARD_PORT.with(|c| *c.borrow_mut() = port);
+}
+
+#[cfg(test)]
+pub struct ActiveSessionSnapshot {
+    pub account: String,
+    pub draft_id: Option<String>,
+    pub draft_base: Value,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub has_quote: bool,
+    pub scheduling: bool,
+    pub schedule_custom: String,
+    pub rich_doc: Value,
+    pub regular_files: Vec<String>,
+    pub inline_files: Vec<String>,
+}
+
+#[cfg(test)]
+pub fn active_session_snapshot_for_test() -> Option<ActiveSessionSnapshot> {
+    let id = ACTIVE_INLINE.with(Cell::get).or_else(|| {
+        SESSIONS.with(|s| s.borrow().last().map(|d| d.id))
+    })?;
+    SESSIONS.with(|s| {
+        let list = s.borrow();
+        let d = list.iter().find(|d| d.id == id)?;
+        let mut rich_holder = json!({});
+        d.doc.save_to_draft(&mut rich_holder);
+        Some(ActiveSessionSnapshot {
+            account: d.account.clone(),
+            draft_id: d.draft_id.clone(),
+            draft_base: d.draft_base.clone(),
+            to: d.combined_recipient(0),
+            cc: d.combined_recipient(1),
+            bcc: d.combined_recipient(2),
+            subject: d.subject.clone(),
+            has_quote: d.has_quote,
+            scheduling: d.scheduling,
+            schedule_custom: d.schedule_custom.clone(),
+            rich_doc: rich_holder["richDoc"].clone(),
+            regular_files: d
+                .files
+                .iter()
+                .filter(|f| f.kind == AttachmentKind::Regular)
+                .map(|f| f.name.clone())
+                .collect(),
+            inline_files: d
+                .files
+                .iter()
+                .filter(|f| f.kind == AttachmentKind::InlineBody)
+                .map(|f| f.id.clone())
+                .collect(),
+        })
+    })
+}
+
+#[cfg(test)]
+pub fn pop_out_session_for_test(id: u64) {
+    pop_out_session(id);
+}
+
+#[cfg(test)]
+pub fn trigger_send_for_test(id: u64) {
+    handle_action(id, "send", "");
+}
+
+#[cfg(test)]
+pub fn uninstall() {
+    close_all();
+    HOST.with(|h| *h.borrow_mut() = None);
 }
 
 fn next_id() -> u64 {

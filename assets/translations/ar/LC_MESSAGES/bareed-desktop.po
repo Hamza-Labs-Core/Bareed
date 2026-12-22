@@ -7832,3 +7832,75 @@ msgstr "بلغت هذه الرسالة الحدّ الأقصى لعدد الفق
 
 msgid "Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters."
 msgstr "عُرضت الصور مرة واحدة. لم يُحفظ الإذن لأن عنوان هذا المرسِل يحتوي على أحرف مخفية أو متشابهة."
+
+msgid "Undo send"
+msgstr "التراجع عن الإرسال"
+
+msgid "Hold outgoing mail briefly so you can cancel sending and return it to the editor."
+msgstr "احتفظ بالبريد الصادر لفترة وجيزة لتتمكّن من إلغاء الإرسال وإعادته إلى المحرّر."
+
+msgid "{} seconds"
+msgstr "{} ثوانٍ"
+
+msgid "Cancel sending and return the message to the editor"
+msgstr "إلغاء الإرسال وإعادة الرسالة إلى المحرّر"
+
+msgid "Too late to undo — this message is already being sent."
+msgstr "فات أوان التراجع — يجري إرسال هذه الرسالة بالفعل."
+
+msgid "This message is waiting to send. Choose Undo to edit it."
+msgstr "هذه الرسالة بانتظار الإرسال. اختر «تراجع» لتحريرها."
+
+msgid "Message returned to editor."
+msgstr "أُعيدت الرسالة إلى المحرّر."
+
+msgid "Scheduling…"
+msgstr "جارٍ الجدولة…"
+
+msgid "Delivery delayed. Bareed will retry. {}"
+msgstr "تأخّر التسليم. سيعيد بريد المحاولة. {}"
+
+msgid "Sending in {} second…"
+msgid_plural "Sending in {} seconds…"
+msgstr[0] "جارٍ الإرسال خلال {} ثانية…"
+msgstr[1] "جارٍ الإرسال خلال ثانية واحدة…"
+msgstr[2] "جارٍ الإرسال خلال ثانيتين…"
+msgstr[3] "جارٍ الإرسال خلال {} ثوانٍ…"
+msgstr[4] "جارٍ الإرسال خلال {} ثانية…"
+msgstr[5] "جارٍ الإرسال خلال {} ثانية…"
+
+msgid "Scheduling in {} second…"
+msgid_plural "Scheduling in {} seconds…"
+msgstr[0] "جارٍ الجدولة خلال {} ثانية…"
+msgstr[1] "جارٍ الجدولة خلال ثانية واحدة…"
+msgstr[2] "جارٍ الجدولة خلال ثانيتين…"
+msgstr[3] "جارٍ الجدولة خلال {} ثوانٍ…"
+msgstr[4] "جارٍ الجدولة خلال {} ثانية…"
+msgstr[5] "جارٍ الجدولة خلال {} ثانية…"
+
+msgid "Sending \"{0}\" in {1} second…"
+msgid_plural "Sending \"{0}\" in {1} seconds…"
+msgstr[0] "جارٍ إرسال «{0}» خلال {1} ثانية…"
+msgstr[1] "جارٍ إرسال «{0}» خلال ثانية واحدة…"
+msgstr[2] "جارٍ إرسال «{0}» خلال ثانيتين…"
+msgstr[3] "جارٍ إرسال «{0}» خلال {1} ثوانٍ…"
+msgstr[4] "جارٍ إرسال «{0}» خلال {1} ثانية…"
+msgstr[5] "جارٍ إرسال «{0}» خلال {1} ثانية…"
+
+msgid "Scheduling \"{0}\" in {1} second…"
+msgid_plural "Scheduling \"{0}\" in {1} seconds…"
+msgstr[0] "جارٍ جدولة «{0}» خلال {1} ثانية…"
+msgstr[1] "جارٍ جدولة «{0}» خلال ثانية واحدة…"
+msgstr[2] "جارٍ جدولة «{0}» خلال ثانيتين…"
+msgstr[3] "جارٍ جدولة «{0}» خلال {1} ثوانٍ…"
+msgstr[4] "جارٍ جدولة «{0}» خلال {1} ثانية…"
+msgstr[5] "جارٍ جدولة «{0}» خلال {1} ثانية…"
+
+msgid " · {} more sending"
+msgid_plural " · {} more sending"
+msgstr[0] " · {} رسائل إضافية قيد الإرسال"
+msgstr[1] " · رسالة إضافية واحدة قيد الإرسال"
+msgstr[2] " · رسالتان إضافيتان قيد الإرسال"
+msgstr[3] " · {} رسائل إضافية قيد الإرسال"
+msgstr[4] " · {} رسالة إضافية قيد الإرسال"
+msgstr[5] " · {} رسالة إضافية قيد الإرسال"
