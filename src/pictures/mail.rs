@@ -6363,6 +6363,7 @@ mod twenty_eighth {
 
     #[test]
     fn r6_picture_at_200_percent_zoom_targets_zoomed_picture_coordinates() {
+        i_slint_backend_testing::init_no_event_loop();
         // Two stacked images: top 120x60 (red) and bottom 120x60 (blue).
         // At 200% zoom, the top image occupies y=[0..120], bottom occupies y=[120..240].
         // Clicking at y=150 must hit the bottom (blue) image, NOT miss or hit the wrong area!

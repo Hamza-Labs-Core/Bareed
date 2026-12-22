@@ -21,15 +21,32 @@
 //!   per-message keys hide which messages share words.
 use hmac::{Hmac, Mac};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 /// Current binary record format version (stored in low 4 bits of byte 0).
-pub const BLOOM_VERSION: u8 = 1;
+/// v2 embeds an 8-byte `brief_fingerprint` (SHA-256 prefix of the encrypted
+/// `brief` ciphertext) so post-startup background audits detect in-place
+/// downgrade writes by older Bareed builds without decrypting any records.
+pub const BLOOM_VERSION: u8 = 2;
+/// Byte length of the encrypted-brief fingerprint stored in every v2 Bloom record.
+pub const BRIEF_TAG_LEN: usize = 8;
 /// Header flag: body exceeded the Bloom cap; search must verify full body directly.
 pub const FLAG_TRUNCATED: u8 = 0x10;
-/// Header flag: body had no 3-character trigrams (1-byte indexed marker).
+/// Header flag: body had no 3-character trigrams (indexed empty marker).
 pub const FLAG_EMPTY: u8 = 0x20;
+
+/// Computes the 8-byte fingerprint of a raw (already-encrypted) `brief` value.
+/// Because Fernet uses a fresh random IV on every write, any older Bareed build
+/// overwriting a message/brief in place produces a different tag without leaking
+/// any plaintext or cross-message correlation.
+#[inline]
+pub fn brief_fingerprint(raw_brief: &[u8]) -> [u8; BRIEF_TAG_LEN] {
+    let digest = Sha256::digest(raw_brief);
+    let mut tag = [0u8; BRIEF_TAG_LEN];
+    tag.copy_from_slice(&digest[..BRIEF_TAG_LEN]);
+    tag
+}
 
 /// Bits per unique trigram (10 bits = 1.25 bytes/trigram, k=7 => ~0.82% per-trigram FPR,
 /// ~0.0067% for 2 trigrams / 4-char word, ~0.00005% for 3 trigrams / 5-char word).
@@ -195,40 +212,58 @@ pub fn query_trigrams(term: &str) -> Vec<String> {
     out
 }
 
-/// Builds the compact binary Bloom record for `msg` under `(account, id)`.
-pub fn build_body_bloom(base: &SearchHmac, account: &str, id: &str, msg: &Value) -> Vec<u8> {
+/// Builds the compact binary Bloom record for `msg` under `(account, id)`,
+/// tagging it with `brief_tag = brief_fingerprint(raw_brief)`.
+pub fn build_body_bloom(
+    base: &SearchHmac,
+    account: &str,
+    id: &str,
+    msg: &Value,
+    brief_tag: [u8; BRIEF_TAG_LEN],
+) -> Vec<u8> {
     if msg["pendingPurge"].is_string() {
         return Vec::new();
     }
     let text = extract_body_text(msg);
     let (trigrams, truncated) =
         collect_trigrams(&text, MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
-    encode_bloom(base, account, id, &trigrams, truncated)
+    encode_bloom(base, account, id, &trigrams, truncated, brief_tag)
 }
 
-/// Encodes a set of unique trigrams and truncation flag into a compact Bloom record.
+/// Encodes a set of unique trigrams, truncation flag, and 8-byte encrypted-brief
+/// fingerprint into a compact Bloom record.
 pub fn encode_bloom(
     base: &SearchHmac,
     account: &str,
     id: &str,
     trigrams: &[String],
     truncated: bool,
+    brief_tag: [u8; BRIEF_TAG_LEN],
 ) -> Vec<u8> {
     if trigrams.is_empty() && !truncated {
-        return vec![BLOOM_VERSION | FLAG_EMPTY];
+        let mut out = Vec::with_capacity(1 + BRIEF_TAG_LEN);
+        out.push(BLOOM_VERSION | FLAG_EMPTY);
+        out.extend_from_slice(&brief_tag);
+        return out;
     }
     let flags = BLOOM_VERSION | if truncated { FLAG_TRUNCATED } else { 0 };
     if trigrams.is_empty() {
-        return vec![flags, 0];
+        let mut out = Vec::with_capacity(2 + BRIEF_TAG_LEN);
+        out.push(flags);
+        out.push(0);
+        out.extend_from_slice(&brief_tag);
+        return out;
     }
     let m_bytes = (trigrams.len().saturating_mul(BITS_PER_TRIGRAM))
         .div_ceil(8)
         .max(MIN_BLOOM_BYTES);
     let m_bits = (m_bytes * 8) as u128;
-    let mut out = vec![0u8; 2 + m_bytes];
+    let header_len = 2 + BRIEF_TAG_LEN;
+    let mut out = vec![0u8; header_len + m_bytes];
     out[0] = flags;
     out[1] = BLOOM_K;
-    let bits = &mut out[2..];
+    out[2..header_len].copy_from_slice(&brief_tag);
+    let bits = &mut out[header_len..];
     let key = MessageBloomKey::derive(base, account, id);
     for tri in trigrams {
         let (h1, h2) = key.pair(tri.as_bytes());
@@ -242,10 +277,25 @@ pub fn encode_bloom(
     out
 }
 
-/// True if `record` is a valid current-version Bloom record (including the 1-byte empty marker).
+/// True if `record` is a valid current-version Bloom record (including the empty marker).
 #[inline]
 pub fn is_current_bloom(record: &[u8]) -> bool {
-    record.first().is_some_and(|&b| (b & 0x0F) == BLOOM_VERSION)
+    bloom_brief_tag(record).is_some()
+}
+
+/// Extracts the 8-byte encrypted-brief fingerprint from a current-version Bloom record.
+#[inline]
+pub fn bloom_brief_tag(record: &[u8]) -> Option<[u8; BRIEF_TAG_LEN]> {
+    let &header = record.first()?;
+    if (header & 0x0F) != BLOOM_VERSION {
+        return None;
+    }
+    let slice = if (header & FLAG_EMPTY) != 0 {
+        record.get(1..1 + BRIEF_TAG_LEN)?
+    } else {
+        record.get(2..2 + BRIEF_TAG_LEN)?
+    };
+    slice.try_into().ok()
 }
 
 /// Tests whether `record` may contain ALL `trigrams` (or was truncated and must be
@@ -274,14 +324,15 @@ pub fn bloom_matches(
     if trigrams.is_empty() {
         return true;
     }
-    if record.len() <= 2 {
+    let header_len = 2 + BRIEF_TAG_LEN;
+    if record.len() <= header_len {
         return false;
     }
     let k = record[1];
     if k == 0 {
         return false;
     }
-    let bits = &record[2..];
+    let bits = &record[header_len..];
     let m_bits = (bits.len() * 8) as u128;
     let key = MessageBloomKey::derive(base, account, id);
     for tri in trigrams {
@@ -399,14 +450,16 @@ mod tests {
     #[test]
     fn bloom_covers_whole_20k_bodies_hides_shared_words_and_marks_truncation() {
         let base = base_hmac(&[42u8; 32]);
+        let tag = brief_fingerprint(b"ciphertext-1");
         let long_body = format!("{} tailkeyword99", "alpha beta gamma delta ".repeat(900));
         let m = json!({"body": {"content": long_body}});
-        let b1 = build_body_bloom(&base, "acct", "msg-1", &m);
-        let b2 = build_body_bloom(&base, "acct", "msg-2", &m);
+        let b1 = build_body_bloom(&base, "acct", "msg-1", &m, tag);
+        let b2 = build_body_bloom(&base, "acct", "msg-2", &m, tag);
         assert!(is_current_bloom(&b1));
+        assert_eq!(bloom_brief_tag(&b1), Some(tag));
         assert_eq!(b1[0] & FLAG_TRUNCATED, 0, "20k body must not truncate");
         // Independent per-message keys mean identical bodies produce different bitsets.
-        assert_ne!(&b1[2..], &b2[2..], "identical bodies must not share bit patterns");
+        assert_ne!(&b1[2 + BRIEF_TAG_LEN..], &b2[2 + BRIEF_TAG_LEN..], "identical bodies must not share bit patterns");
         let q = query_trigrams("tailkeyword99");
         assert!(bloom_matches(&b1, &base, "acct", "msg-1", &q));
         assert!(bloom_matches(&b2, &base, "acct", "msg-2", &q));
@@ -414,14 +467,16 @@ mod tests {
         assert!(!bloom_matches(&b1, &base, "acct", "msg-2", &q));
         assert!(!bloom_matches(&b1, &base, "acct", "msg-1", &query_trigrams("absentword77")));
 
-        // Empty body produces a 1-byte marker.
-        let empty = build_body_bloom(&base, "acct", "empty-1", &json!({"body": {"content": ""}}));
-        assert_eq!(empty, vec![BLOOM_VERSION | FLAG_EMPTY]);
+        // Empty body produces a 9-byte tagged marker.
+        let empty = build_body_bloom(&base, "acct", "empty-1", &json!({"body": {"content": ""}}), tag);
+        assert_eq!(empty.len(), 1 + BRIEF_TAG_LEN);
+        assert_eq!(empty[0], BLOOM_VERSION | FLAG_EMPTY);
+        assert_eq!(bloom_brief_tag(&empty), Some(tag));
         assert!(is_current_bloom(&empty));
         assert!(!bloom_matches(&empty, &base, "acct", "empty-1", &q));
 
         // Truncated record always passes bloom_matches so search verifies full body directly.
-        let trunc = encode_bloom(&base, "acct", "big-1", &["abc".to_owned()], true);
+        let trunc = encode_bloom(&base, "acct", "big-1", &["abc".to_owned()], true, tag);
         assert_ne!(trunc[0] & FLAG_TRUNCATED, 0);
         assert!(bloom_matches(&trunc, &base, "acct", "big-1", &query_trigrams("anything")));
     }
@@ -430,6 +485,6 @@ mod tests {
     fn pending_purge_messages_emit_empty_bloom() {
         let base = base_hmac(&[7u8; 32]);
         let m = json!({"pendingPurge": "1", "body": {"content": "secret text"}});
-        assert!(build_body_bloom(&base, "a", "1", &m).is_empty());
+        assert!(build_body_bloom(&base, "a", "1", &m, [0u8; BRIEF_TAG_LEN]).is_empty());
     }
 }

@@ -1840,7 +1840,13 @@ fn drain_tracking(
             while i < batch.len() {
                 let (ref key, ref job) = batch[i];
                 let action = &job["action"];
-                if action["job"].is_string() {
+                // Recover any broken pre-fix `explicitPurge` item that stamped a `job`
+                // UUID without a matching `FolderJob` by letting it fall through to the
+                // standalone explicit-purge path instead of failing with "Folder job missing".
+                let is_orphan_explicit_purge = action["job"].is_string()
+                    && action["explicitPurge"] == true
+                    && !s.has_folder_job(account, &val(action, "/job"));
+                if action["job"].is_string() && !is_orphan_explicit_purge {
                     let action_type = val(action, "/type");
                     let start = i;
                     let mut ids = HashSet::new();
@@ -2200,8 +2206,9 @@ fn drain_tracking(
                     }
                 };
                 open(s, config, &mut transport)?;
+                let is_explicit_purge = job["action"]["type"] == "purge";
                 let mut action = for_server(&job["action"], synthetic_junk.as_deref());
-                let timed = action["source"].is_string();
+                let timed = action["source"].is_string() && !is_explicit_purge;
                 let archive = crate::provider::imap::archive_move(config, &action);
                 if timed || archive {
                     action["messageId"] = m["internetMessageId"].clone();
@@ -2247,6 +2254,29 @@ fn drain_tracking(
                     }
                 }
                 if aborted_missing {
+                    continue;
+                }
+                if is_explicit_purge {
+                    if let Some(raw) = ack["error"].as_str() {
+                        failed.insert(id);
+                        first_error.get_or_insert_with(|| raw.to_owned());
+                        if ack["throttled"] == true || ack["disconnected"] == true {
+                            if ack["disconnected"] == true {
+                                transport = None;
+                            }
+                            stop_queue = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if ack["purged"] == true || ack["gone"] == true {
+                        s.settle_explicit_purge(account, &id, &key)?;
+                    } else {
+                        failed.insert(id);
+                        first_error.get_or_insert_with(|| {
+                            crate::i18n::tr("Server did not confirm permanent deletion.").to_owned()
+                        });
+                    }
                     continue;
                 }
                 if timed && !archive && ack["gone"] == true && ack.get("error").is_none() {

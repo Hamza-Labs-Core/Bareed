@@ -944,4 +944,68 @@ fn fifty_thousand_realistic_bodies_bloom_measurements_and_full_sorting() {
     assert!(nomatch_elapsed < Duration::from_secs(2), "no match too slow: {nomatch_elapsed:?}");
     assert!(conv_asc_elapsed < Duration::from_secs(2), "conv Date Asc too slow: {conv_asc_elapsed:?}");
     assert!(sort_size_elapsed < Duration::from_secs(5), "mail_sorted Size Desc too slow: {sort_size_elapsed:?}");
+
+    // S3 measurement: reopen the 50,000-message profile and measure the post-startup
+    // key-only background audit (`audit_body_index` via `index_bodies`).
+    let open_t0 = Instant::now();
+    let s = Store::open(tmp.path()).unwrap();
+    let reopen_elapsed = open_t0.elapsed();
+    let audit_t0 = Instant::now();
+    let audited = s.index_bodies(&|| false).unwrap();
+    let audit_elapsed = audit_t0.elapsed();
+    eprintln!(
+        "50K S3 AUDIT: reopen={reopen_elapsed:?}, clean_audit={audit_elapsed:?}, repaired={audited}"
+    );
+    assert!(!audited, "clean 50k profile must need zero repairs");
+    assert!(audit_elapsed < Duration::from_secs(3), "50k background audit too slow: {audit_elapsed:?}");
+}
+
+#[test]
+fn s3_downgrade_write_after_body_index_complete_is_detected_and_reindexed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m1 = message("Inbox", "Original", "Ann", "Bo", "2026-03-10T10:00:00Z", false, false, false);
+    m1["body"]["content"] = json!("initial body before downgrade");
+    s.ingest("a", "1", m1, &[]).unwrap();
+    assert!(s.search_body_ready());
+    assert_eq!(ids(&s, &Scope::All, "initial"), ["1"]);
+
+    // Simulate an older Bareed version writing after the index was marked complete:
+    // - adds new message "old-new" with no searchb and missing size/importance/cc in brief,
+    // - overwrites "1"'s body in place under the SAME (folder, sort, id) with "downgradeupdated99",
+    // - leaves an orphaned searchb entry for a deleted/moved message "orphan-1".
+    let mut m_new = message("Inbox", "From older Bareed", "Lee", "Bo", "2026-03-11T10:00:00Z", false, false, false);
+    m_new["size"] = json!(12345);
+    m_new["importance"] = json!("high");
+    m_new["body"]["content"] = json!("written by older bareed downgradeword77");
+    s.simulate_older_bareed_write_for_test(
+        "a",
+        "old-new",
+        m_new,
+        "1",
+        "overwritten body with downgradeupdated99",
+        "Inbox",
+        "orphan-1",
+    )
+    .unwrap();
+    drop(s);
+
+    // Reopen: startup must NOT block, and background index_bodies must detect and repair all three!
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.index_bodies(&|| false).unwrap(), "background check must notice downgrade writes");
+    assert!(s.search_body_ready());
+    assert_eq!(ids(&s, &Scope::All, "downgradeword77"), ["old-new"]);
+    assert_eq!(ids(&s, &Scope::All, "downgradeupdated99"), ["1"]);
+    // Repaired brief must carry size, importance, and empty cc.
+    let b_new = s.brief_json_for_test("a", "old-new").unwrap().unwrap();
+    assert_eq!(b_new["size"].as_u64(), Some(12345));
+    assert_eq!(b_new["importance"].as_str(), Some("high"));
+    assert_eq!(b_new.get("cc"), Some(&json!("")));
+    // Orphaned searchb entry must be cleaned up.
+    let has_orphan = s
+        .raw_namespace_keys("searchb")
+        .unwrap()
+        .into_iter()
+        .any(|k| String::from_utf8_lossy(&k).contains("orphan-1"));
+    assert!(!has_orphan, "orphaned searchb key from downgrade delete/move must be removed");
 }

@@ -794,3 +794,211 @@ fn proton_refused_message_is_rejected_by_multi_forward_eml() {
         "expected clear refusal explanation, got: {err}"
     );
 }
+
+#[test]
+fn s2_deferred_commands_on_first_conversation_child_act_only_on_child() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut m1 = message("Thread topic", "Bob", "2026-03-03T10:00:00Z", "<m1@x>", "<m2@x>");
+    m1["folder"] = json!("Inbox");
+    let mut m2 = message("Thread topic", "Ann", "2026-03-01T10:00:00Z", "<m2@x>", "");
+    m2["folder"] = json!("Inbox");
+    let mut v = View::new(true, &[("m1", m1), ("m2", m2)]);
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Junk","name":"Junk","role":"junk"},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    v.store
+        .save_config("a", &json!({"id":"a","email":"me@x.test","provider":"outlook","folders":folders}))
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    // Expand the conversation: row 0 = parent (id "m1", child=false, count=2),
+    // row 1 = FIRST CHILD (id "m1", child=true!), row 2 = second child (id "m2", child=true).
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.entries.len(), 3);
+    assert_eq!((v.w.entries[0].id.as_str(), v.w.entries[0].child, v.w.entries[0].count), ("m1", false, 2));
+    assert_eq!((v.w.entries[1].id.as_str(), v.w.entries[1].child), ("m1", true));
+    assert_eq!((v.w.entries[2].id.as_str(), v.w.entries[2].child), ("m2", true));
+
+    // Helper: open row 2 ("m2") first so row 1 ("m1" first child) is NOT the open message.
+    let open_m2 = |v: &mut View| {
+        v.w.close_form(&v.ui);
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id(), "m2");
+    };
+
+    // 1. Print on first child (row 1) must print ONLY single message "m1", NEVER the whole conversation!
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Print", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    let print_job = v.w.take_pending_deferred_job().expect("deferred Print job");
+    assert_eq!(print_job["op"], "print-message", "Print on first child acted on whole conversation: {print_job}");
+    assert_eq!(print_job["id"], "m1");
+
+    // 2. Forward on first child (row 1) -> single forward of "m1" only.
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Forward", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.ui.get_form(), "New message");
+    assert_eq!(v.w.draft_base["forwardSource"], "m1");
+    assert!(v.w.draft_base.get("attachedMessages").is_none());
+
+    // 3. Trash (Delete) on first child -> single mail op on "m1", NOT conversation op!
+    open_m2(&mut v);
+    let trash_job = v.w.row_command(1, "Trash", &v.ui).unwrap().unwrap();
+    assert_eq!(trash_job["op"], "mail", "Trash on first child acted on whole conversation: {trash_job}");
+    assert_eq!(trash_job["id"], "m1");
+
+    // 4. Move on first child -> single mail op on "m1", NOT conversation op!
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Move", &v.ui).unwrap().is_none());
+    assert_eq!(v.ui.get_form(), "Move");
+    let move_job = v.w.submit("Apply", &v.ui).unwrap().unwrap();
+    assert_eq!(move_job["op"], "mail", "Move on first child acted on whole conversation: {move_job}");
+    assert_eq!(move_job["id"], "m1");
+
+    // 5. Block sender on first child -> messages contains ONLY ["m1"], NOT ["m1", "m2"]!
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Block sender", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    let block_job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
+    assert_eq!(block_job["body"]["messages"], json!(["m1"]), "Block on first child acted on whole conversation: {block_job}");
+
+    // 6. Junk on first child -> single mail op on "m1", NOT conversation op!
+    open_m2(&mut v);
+    let junk_job = v.w.row_command(1, "Junk", &v.ui).unwrap().unwrap();
+    assert_eq!(junk_job["op"], "mail", "Junk on first child acted on whole conversation: {junk_job}");
+    assert_eq!(junk_job["id"], "m1");
+
+    // 7. Sweep on first child -> prefills "m1"'s sender (Bob) and Inbox.
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Sweep", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.ui.get_form(), "Sweep");
+    assert_eq!(v.w.sweep.as_ref().unwrap().sender, "bob@x.test");
+
+    // 8. Create rule on first child -> prefills "m1"'s sender (Bob).
+    open_m2(&mut v);
+    assert!(v.w.row_command(1, "Create rule from this message", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.section, "Rules");
+    let (_, seed) = v.w.server.seed.as_ref().unwrap();
+    assert_eq!(seed["fromAddresses"][0]["emailAddress"]["address"], "bob@x.test");
+}
+
+#[test]
+fn s4_changing_sort_preserves_selected_messages_landing_outside_first_page() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    // 65 messages (> PAGE = 50): newest two ("m64", "m63") have the SMALLEST sizes (10, 20),
+    // so switching sort to Size Desc moves BOTH of them onto page 1 (outside page 0!).
+    let owned: Vec<(String, Value)> = (0..65usize)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message(&format!("Item {i:02}"), "Ann", &at, &format!("<m{i}@x>"), "");
+            m["size"] = json!(match i {
+                64 => 10u64,
+                63 => 20u64,
+                _ => 1_000 + (i as u64) * 100,
+            });
+            (format!("m{i:02}"), m)
+        })
+        .collect();
+    let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    let mut v = View::new(false, &refs);
+    assert_eq!(v.rows().len(), crate::store::PAGE);
+    assert_eq!(&v.rows()[..3], ["m64", "m63", "m62"]);
+
+    // Select m64 (anchor), m63, and m62 on page 0.
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    assert_eq!(v.ui.get_status(), "3 items selected.");
+
+    // Switch sort to Size Desc: m62 is first on page 0 (size 7200), while m64 and m63 land on page 1!
+    v.command("Mail sort:size").unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows()[0], "m62");
+    assert!(!v.rows().contains(&"m64".to_owned()) && !v.rows().contains(&"m63".to_owned()));
+    // True count must still report 3 items selected, and acting must include ALL 3 (even off-page m64 & m63)!
+    assert!(v.ui.get_ribbon_multi(), "off-page selection must remain active after sort change");
+    assert_eq!(v.ui.get_status(), "3 items selected.", "status must show true count including off-page items");
+    let flag_job = v.command("Toggle star").unwrap().unwrap();
+    let mut flagged: Vec<String> = flag_job["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect();
+    flagged.sort();
+    assert_eq!(flagged, ["m62", "m63", "m64"], "bulk action after sort must include off-page selected messages");
+}
+
+#[test]
+fn s5_create_rule_carries_folder_to_local_rule_editor_and_omits_from_server_rules() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut in_projects = message("Project update", "Bob", "2026-03-02T10:00:00Z", "<b@x>", "");
+    in_projects["folder"] = json!("Projects");
+    let mut v = View::new(
+        false,
+        &[
+            ("a", message("Inbox note", "Ann", "2026-03-03T10:00:00Z", "<a@x>", "")),
+            ("b", in_projects),
+        ],
+    );
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Projects","name":"Projects","role":""},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    // 1. IMAP account whose server does NOT support server rules -> falls back to local rule editor
+    // carrying the clicked message's folder ("Projects"), sender ("bob@x.test"), and account ("a").
+    v.store
+        .save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders}))
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    v.ui.set_search_scope("All folders".into());
+    v.ui.set_search("Project".into());
+    v.w.search(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.rows(), ["b"]);
+
+    assert!(v.w.row_command(0, "Create rule from this message", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.section, "Rules");
+    let _job = v.w.take_pending_deferred_job().expect("list job");
+    // Server replies unsupported -> must open local "New rule" dialog scoped to "Projects"!
+    v.w.server_result("a", Ok(json!({"unsupported": true})), &v.ui);
+    assert_eq!(v.ui.get_form(), "New rule", "unsupported server rules must open local rule editor");
+    let apply_to = v.w.fields.iter().find(|f| f.key == "Apply to").expect("Apply to field in local rule editor");
+    assert_eq!(apply_to.value_key.as_str(), "Projects", "local rule editor must carry clicked message's folder");
+    let pattern = v.w.fields.iter().find(|f| f.key == "Pattern").expect("Pattern field");
+    assert_eq!(pattern.value.as_str(), "bob@x.test");
+    v.w.close_form(&v.ui);
+
+    // 2. Outlook account where server rules ARE supported -> server rule runs on Inbox only,
+    // so server rule editor must NOT include a folder scope field or folder condition!
+    v.store
+        .save_config("a", &json!({"id":"a","email":"me@x.test","provider":"outlook","folders":folders}))
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    v.w.navigate("Mail", &v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert!(v.w.row_command(0, "Create rule from this message", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    let _job = v.w.take_pending_deferred_job().expect("outlook list job");
+    v.w.server_result("a", Ok(json!({"rules": [], "capabilities": {}})), &v.ui);
+    assert_ne!(v.ui.get_form(), "", "outlook server rule editor must open");
+    assert!(
+        v.w.fields.iter().all(|f| f.key != "Apply to" && f.key != "Folder scope"),
+        "server rule editor must not show a folder scope field that does nothing"
+    );
+}

@@ -2215,7 +2215,8 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     // Check the source message first, before creating any synthetic destination
     // folder: if it is gone or moved, the queue reconciles it instead of
     // leaving an empty folder behind.
-    let timed = action["source"].is_string();
+    let is_purge = kind == "purge";
+    let timed = action["source"].is_string() && !is_purge;
     let archive = archive_move(config, action);
     if archive && action["inbox"].is_string() && action["inbox"] != folder {
         return Ok(json!({"remote":remote}));
@@ -2232,6 +2233,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         }
     } else {
         match c.select(&folder, false) {
+            Err(e) if is_purge && has_code(e.as_ref(), "NONEXISTENT") => {
+                return Ok(json!({"gone": true, "purged": true}));
+            }
             Err(e) if archive && has_code(e.as_ref(), "NONEXISTENT") => {
                 return archived(c, &value, None, action);
             }
@@ -2260,6 +2264,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         c.fetch(&[uid], items)?
     };
     let Some(current) = fetched.get(&uid) else {
+        if is_purge {
+            return Ok(json!({"gone": true, "purged": true}));
+        }
         if archive {
             return archived(c, &value, None, action);
         }
@@ -2268,6 +2275,50 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         }
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     };
+    if is_purge {
+        let is_gmail = config["google"] == true || c.has("X-GM-EXT-1");
+        let trash = crate::timed::folder(config, "role", "trash");
+        if is_gmail {
+            if let Some(ref trash_folder) = trash {
+                if !folder.eq_ignore_ascii_case(trash_folder) {
+                    let encoded = utf7_encode(trash_folder);
+                    let moved = if c.has("MOVE") {
+                        c.command(&[Arg::Raw(&format!("UID MOVE {uid}")), Arg::Str(encoded.as_bytes())])?
+                    } else {
+                        let copied = c.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
+                        let _ = c.command(&[Arg::Raw(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))]);
+                        let _ = c.command(&[Arg::Raw(&format!("UID EXPUNGE {uid}"))]);
+                        copied
+                    };
+                    let dst_uid = std::iter::once(moved.text)
+                        .chain(moved.untagged.iter().map(|l| String::from_utf8_lossy(l).into_owned()))
+                        .filter_map(|text| code(&text, "COPYUID"))
+                        .find_map(|cu| {
+                            let parts: Vec<&str> = cu.split_whitespace().collect();
+                            parts.get(2).and_then(|s| s.parse::<u32>().ok())
+                        });
+                    let Some(trash_uid) = dst_uid else {
+                        return Err("Gmail did not return destination Trash UID for permanent delete.".into());
+                    };
+                    c.select(trash_folder, false)?;
+                    c.command(&[Arg::Raw(&format!("UID STORE {trash_uid} +FLAGS.SILENT (\\Deleted)"))])?;
+                    c.command(&[Arg::Raw(&format!("UID EXPUNGE {trash_uid}"))])?;
+                    let remaining = c.search(&[Arg::Raw(&format!("UID SEARCH UID {trash_uid}"))])?;
+                    if remaining.contains(&trash_uid) {
+                        return Err("Server did not permanently delete the message from Trash.".into());
+                    }
+                    return Ok(json!({"gone": true, "purged": true}));
+                }
+            }
+        }
+        c.command(&[Arg::Raw(&format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))])?;
+        c.command(&[Arg::Raw(&format!("UID EXPUNGE {uid}"))])?;
+        let remaining = c.search(&[Arg::Raw(&format!("UID SEARCH UID {uid}"))])?;
+        if remaining.contains(&uid) {
+            return Err("Server did not permanently delete the message.".into());
+        }
+        return Ok(json!({"gone": true, "purged": true}));
+    }
     let existing_flags = current.flags.clone().unwrap_or_default();
     if kind == "copy" {
         let encoded = utf7_encode(&value);

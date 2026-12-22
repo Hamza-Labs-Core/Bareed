@@ -1210,6 +1210,7 @@ pub struct Store {
     search_key: [u8; 32],
     search_v2_ready: AtomicBool,
     search_body_ready: AtomicBool,
+    body_audit_done: AtomicBool,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
@@ -1956,6 +1957,7 @@ impl Store {
             search_key,
             search_v2_ready: AtomicBool::new(false),
             search_body_ready: AtomicBool::new(false),
+            body_audit_done: AtomicBool::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
@@ -2043,6 +2045,7 @@ impl Store {
                 search_key,
                 search_v2_ready,
                 search_body_ready,
+                body_audit_done,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -2121,6 +2124,7 @@ impl Store {
                 search_key,
                 search_v2_ready,
                 search_body_ready,
+                body_audit_done,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -4190,7 +4194,14 @@ impl Store {
         }
         keys
     }
-    fn has_body_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
+    fn has_body_search_entry(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        expected_tag: [u8; crate::body_index::BRIEF_TAG_LEN],
+    ) -> Result<bool> {
         if msg["pendingPurge"].is_string() {
             return Ok(true);
         }
@@ -4198,7 +4209,7 @@ impl Store {
         let primary = key(&["searchb", account, &val(msg, "/folder"), &sort, id]);
         Ok(tx
             .get(primary)?
-            .is_some_and(|raw| crate::body_index::is_current_bloom(&raw)))
+            .is_some_and(|raw| crate::body_index::bloom_brief_tag(&raw) == Some(expected_tag)))
     }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
@@ -5187,13 +5198,20 @@ impl Store {
         let mut indexed = self.index_bodies_set_aside(cancelled)?;
         let done = key(&["settings", "search-body-index-v2"]);
         if self.db.get(&done)?.is_some() {
+            let mut audited = false;
+            if !self.body_audit_done.load(Ordering::Acquire) {
+                audited = self.audit_body_index(cancelled)?;
+                if !cancelled() {
+                    self.body_audit_done.store(true, Ordering::Release);
+                }
+            }
             if self.rows(key(&["body-reindex"])).next().is_none() {
                 self.search_body_ready.store(true, Ordering::Release);
             }
-            if indexed {
+            if indexed || audited {
                 self.revision.fetch_add(1, Ordering::Release);
             }
-            return Ok(indexed);
+            return Ok(indexed || audited);
         }
         // Clean up any pre-Bloom v1 `searchb` postings once before v2 backfill starts.
         let legacy_done = key(&["settings", "search-body-index"]);
@@ -5354,7 +5372,7 @@ impl Store {
         let base = crate::body_index::base_hmac(&self.search_key);
         for (account, id, msg) in &locked {
             let summary_key = key(&["brief", account, id]);
-            let Some(brief_raw) = tx.get(&summary_key)? else {
+            let Some(mut brief_raw) = tx.get(&summary_key)? else {
                 continue;
             };
             // Backfill newly introduced brief fields (`size`, `importance`, `cc`, `attach`, `to`)
@@ -5386,15 +5404,17 @@ impl Store {
                     if brief.get("to").is_none() {
                         brief["to"] = json!(recipients(msg));
                     }
-                    tx.put(&summary_key, self.pack(&brief))?;
+                    brief_raw = self.pack(&brief);
+                    tx.put(&summary_key, &brief_raw)?;
                 }
             }
-            if self.has_body_search_entry(&tx, account, id, msg)? {
+            let brief_tag = crate::body_index::brief_fingerprint(&brief_raw);
+            if self.has_body_search_entry(&tx, account, id, msg, brief_tag)? {
                 continue;
             }
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
-                let bloom = crate::body_index::build_body_bloom(&base, account, id, msg);
+                let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
                 for k in body_keys {
                     tx.put(k, &bloom)?;
                 }
@@ -5402,6 +5422,165 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    /// Low-priority, cancellable post-startup audit of `searchb`.
+    /// Runs once per session on the background indexer thread (never in `Store::open`).
+    /// Walks only raw keys and ciphertext fingerprints (zero decryption) to detect:
+    /// - messages written by an older Bareed without `searchb`,
+    /// - messages overwritten in place under the same `(folder, sort, id)` (`brief_tag` mismatch),
+    /// - v1 Bloom records lacking `brief_tag`, and
+    /// - orphaned `searchb` entries left behind after deletes/moves by an older Bareed.
+    pub fn audit_body_index(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let brief_prefix = key(&["brief"]);
+        let mut brief_tags: std::collections::HashMap<Box<[u8]>, [u8; crate::body_index::BRIEF_TAG_LEN]> =
+            std::collections::HashMap::new();
+        {
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(brief_prefix.as_slice()));
+            for (n, row) in self.db.iterator_opt(IteratorMode::Start, opts).enumerate() {
+                if n & 0xFF == 0 && cancelled() {
+                    return Ok(false);
+                }
+                let (k, v) = row?;
+                if k.len() > brief_prefix.len() {
+                    brief_tags.insert(
+                        k[brief_prefix.len()..].into(),
+                        crate::body_index::brief_fingerprint(&v),
+                    );
+                }
+            }
+        }
+        let list_prefix = key(&["list"]);
+        let searchb_prefix = key(&["searchb"]);
+        let mut list_opts = ReadOptions::default();
+        list_opts.set_iterate_range(rocksdb::PrefixRange(list_prefix.as_slice()));
+        let mut sb_opts = ReadOptions::default();
+        sb_opts.set_iterate_range(rocksdb::PrefixRange(searchb_prefix.as_slice()));
+        let mut list_it = self.db.iterator_opt(IteratorMode::Start, list_opts);
+        let mut sb_it = self.db.iterator_opt(IteratorMode::Start, sb_opts);
+
+        let next_list = |it: &mut rocksdb::DBIteratorWithThreadMode<'_, rocksdb::TransactionDB>|
+            -> Result<Option<Box<[u8]>>> {
+            while let Some(res) = it.next() {
+                let (k, _) = res?;
+                let parts = split_key(&k);
+                if parts.len() == 5 && parts[2] != b"@star" {
+                    return Ok(Some(k));
+                }
+            }
+            Ok(None)
+        };
+        let next_sb = |it: &mut rocksdb::DBIteratorWithThreadMode<'_, rocksdb::TransactionDB>|
+            -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
+            while let Some(res) = it.next() {
+                let (k, v) = res?;
+                if k.len() > searchb_prefix.len() {
+                    return Ok(Some((k, v)));
+                }
+            }
+            Ok(None)
+        };
+
+        let mut cur_l = next_list(&mut list_it)?;
+        let mut cur_s = next_sb(&mut sb_it)?;
+        let mut dirty: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut orphans: Vec<Box<[u8]>> = Vec::new();
+        let mut lookup_buf: Vec<u8> = Vec::with_capacity(128);
+        let mut steps = 0usize;
+
+        while cur_l.is_some() || cur_s.is_some() {
+            steps += 1;
+            if steps & 0xFF == 0 && cancelled() {
+                return Ok(false);
+            }
+            match (&cur_l, &cur_s) {
+                (Some(lk), Some((sk, sv))) => match lk[list_prefix.len()..].cmp(&sk[searchb_prefix.len()..]) {
+                    std::cmp::Ordering::Less => {
+                        let parts = split_key(lk);
+                        if parts.len() == 5 {
+                            dirty.insert((
+                                String::from_utf8_lossy(parts[1]).into_owned(),
+                                String::from_utf8_lossy(parts[4]).into_owned(),
+                            ));
+                        }
+                        cur_l = next_list(&mut list_it)?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        orphans.push(sk.clone());
+                        cur_s = next_sb(&mut sb_it)?;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let parts = split_key(lk);
+                        if parts.len() == 5 {
+                            lookup_buf.clear();
+                            lookup_buf.extend_from_slice(&(parts[1].len() as u32).to_be_bytes());
+                            lookup_buf.extend_from_slice(parts[1]);
+                            lookup_buf.extend_from_slice(&(parts[4].len() as u32).to_be_bytes());
+                            lookup_buf.extend_from_slice(parts[4]);
+                            let expected = brief_tags.get(lookup_buf.as_slice()).copied();
+                            let actual = crate::body_index::bloom_brief_tag(sv);
+                            if expected.is_none() || actual != expected {
+                                dirty.insert((
+                                    String::from_utf8_lossy(parts[1]).into_owned(),
+                                    String::from_utf8_lossy(parts[4]).into_owned(),
+                                ));
+                            }
+                        }
+                        cur_l = next_list(&mut list_it)?;
+                        cur_s = next_sb(&mut sb_it)?;
+                    }
+                },
+                (Some(lk), None) => {
+                    let parts = split_key(lk);
+                    if parts.len() == 5 {
+                        dirty.insert((
+                            String::from_utf8_lossy(parts[1]).into_owned(),
+                            String::from_utf8_lossy(parts[4]).into_owned(),
+                        ));
+                    }
+                    cur_l = next_list(&mut list_it)?;
+                }
+                (None, Some((sk, _))) => {
+                    orphans.push(sk.clone());
+                    cur_s = next_sb(&mut sb_it)?;
+                }
+                (None, None) => break,
+            }
+        }
+        drop(list_it);
+        drop(sb_it);
+
+        let mut changed = false;
+        if !orphans.is_empty() {
+            for chunk in orphans.chunks(256) {
+                if cancelled() {
+                    return Ok(changed);
+                }
+                let tx = self.tx();
+                for ok in chunk {
+                    tx.delete(ok)?;
+                }
+                tx.commit()?;
+                changed = true;
+            }
+        }
+        if !dirty.is_empty() {
+            let items: Vec<(String, String)> = dirty.into_iter().collect();
+            for chunk in items.chunks(256) {
+                if cancelled() {
+                    return Ok(changed);
+                }
+                let tx = self.tx();
+                for (account, id) in chunk {
+                    tx.put(key(&["body-reindex", account, id]), b"1")?;
+                }
+                tx.commit()?;
+            }
+            if self.index_bodies_set_aside(cancelled)? {
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
     /// Versions 0.6.2 and 0.6.3 already assigned conversations but wrote no search postings.
     /// Keep a separate checkpoint, sharing the locked re-list and retry path.
@@ -7154,6 +7333,7 @@ impl Store {
         brief["authorship"] = json!(authorship.as_str());
         brief["policyClassified"] = json!(true);
         let encoded = self.pack(&brief);
+        let brief_tag = crate::body_index::brief_fingerprint(&encoded);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
         tx.delete(key(&["unindexable", account, id]))?;
@@ -7163,7 +7343,7 @@ impl Store {
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let base = crate::body_index::base_hmac(&self.search_key);
-            let bloom = crate::body_index::build_body_bloom(&base, account, id, msg);
+            let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
             for k in body_keys {
                 tx.put(k, &bloom)?;
             }
@@ -12899,6 +13079,100 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Simulates an older Bareed build writing to a profile whose body index was
+    /// already marked complete: ingests `new_id` without `searchb` or `size`/`cc`/`importance`
+    /// in `brief`, updates `existing_id`'s body & `brief` in place under the same
+    /// `(folder, sort, id)` without touching `searchb`, and inserts an orphaned `searchb`
+    /// key for a message deleted/moved by the older build.
+    #[cfg(test)]
+    pub fn simulate_older_bareed_write_for_test(
+        &self,
+        account: &str,
+        new_id: &str,
+        new_msg: Value,
+        existing_id: &str,
+        updated_body: &str,
+        orphan_folder: &str,
+        orphan_id: &str,
+    ) -> Result<()> {
+        let tx = self.tx();
+        // 1. New message written by older Bareed: record + list + legacy brief (no size/cc/importance, no searchb).
+        let mut nm = new_msg;
+        nm["id"] = json!(new_id);
+        let group = self.group(&tx, account, new_id, &nm)?;
+        let (keys, mut brief) = self.listing(account, new_id, &nm, &group);
+        if let Some(obj) = brief.as_object_mut() {
+            obj.remove("size");
+            obj.remove("importance");
+            obj.remove("cc");
+        }
+        let summary_key = key(&["brief", account, new_id]);
+        tx.put(Self::record_key(account, "Mail", new_id), self.pack(&nm))?;
+        tx.put(&summary_key, self.pack(&brief))?;
+        for k in keys {
+            tx.put(k, &summary_key)?;
+        }
+        // 2. Existing message overwritten in place under the SAME (folder, sort, id) with new body & fresh brief.
+        let ek = Self::record_key(account, "Mail", existing_id);
+        if let Some(raw) = tx.get_for_update(&ek, true)? {
+            let mut em = self.unpack(&raw)?;
+            em["body"]["content"] = json!(updated_body);
+            let egroup = self.group(&tx, account, existing_id, &em)?;
+            let (_, mut ebrief) = self.listing(account, existing_id, &em, &egroup);
+            if let Some(obj) = ebrief.as_object_mut() {
+                obj.remove("size");
+                obj.remove("importance");
+                obj.remove("cc");
+            }
+            tx.put(&ek, self.pack(&em))?;
+            tx.put(key(&["brief", account, existing_id]), self.pack(&ebrief))?;
+        }
+        // 3. Orphaned searchb key left behind after older Bareed moved/deleted a message.
+        let base = crate::body_index::base_hmac(&self.search_key);
+        let orphan_bloom = crate::body_index::encode_bloom(
+            &base,
+            account,
+            orphan_id,
+            &["orp".into()],
+            false,
+            [0u8; crate::body_index::BRIEF_TAG_LEN],
+        );
+        tx.put(
+            key(&["searchb", account, orphan_folder, &sort_key(1_700_000_000_000_000), orphan_id]),
+            orphan_bloom,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Injects a legacy broken `explicitPurge` queue item carrying a missing `job` UUID
+    /// (as written by 54bc4a09) so S1 tests can verify automatic recovery.
+    #[cfg(test)]
+    pub fn inject_broken_explicit_purge_for_test(&self, account: &str, id: &str) -> Result<()> {
+        let tx = self.tx();
+        let mk = Self::record_key(account, "Mail", id);
+        let raw = tx.get_for_update(&mk, true)?.ok_or("Missing message")?;
+        let old = self.unpack(&raw)?;
+        let remote = val(&old, "/remote");
+        let source = val(&old, "/folder");
+        let missing_job = uid();
+        let mut msg = old.clone();
+        msg["pendingPurge"] = json!(missing_job);
+        let mut ctx = WriteBatchCtx::default();
+        self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+        ctx.queued.push((
+            account.to_owned(),
+            id.to_owned(),
+            json!({
+                "type": "purge",
+                "source": source,
+                "remote": remote,
+                "explicitPurge": true,
+                "job": missing_job,
+            }),
+        ));
+        self.flush_batch_ctx(&tx, &mut ctx)?;
+        self.commit(tx)
+    }
     /// Simulates a profile upgraded from Bareed v1 search (before Arabic
     /// normalization and the `"search2"` namespace): removes `"search2"` and
     /// the v2 marker, and writes real v1 `"search"` postings using `.to_lowercase()`.
@@ -14827,12 +15101,38 @@ impl Store {
                 return Ok(());
             };
             let job = self.unpack(&bytes)?;
-            if job["action"]["job"].is_string() {
+            if job["action"]["job"].is_string() && job["action"]["explicitPurge"] != true {
                 return Err("Incorrect queue receipt".into());
             }
             self.drop_queued(&tx, account, id, k)?;
             let left = self.queued_for(&tx, account, id)?.len();
             self.set_dirty(&tx, account, id, left)?;
+            self.commit(tx)
+        })
+    }
+    /// Settles a standalone explicit permanent-delete (`explicitPurge`) once the
+    /// server confirms deletion (or reports the message already gone): removes the
+    /// queued op, drops any obsolete pending ops for `id`, clears `dirty`, and
+    /// atomically erases the local mail record and all of its indexes.
+    pub fn settle_explicit_purge(&self, account: &str, id: &str, k: &[u8]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(account, "Mail", id);
+            let old = tx.get_for_update(&mk, true)?;
+            if tx.get_for_update(k, true)?.is_none() {
+                return Ok(());
+            }
+            let mut ctx = WriteBatchCtx::default();
+            self.drop_queued(&tx, account, id, k)?;
+            for (other_key, _) in self.queued_for(&tx, account, id)? {
+                self.drop_queued(&tx, account, id, &other_key)?;
+            }
+            self.set_dirty(&tx, account, id, 0)?;
+            if let Some(raw) = old {
+                let msg = self.unpack(&raw)?;
+                self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
+            }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)
         })
     }
@@ -18611,6 +18911,10 @@ impl Store {
         }
         v
     }
+    /// Whether a `folder-job` checkpoint exists for `(a, id)`.
+    pub(crate) fn has_folder_job(&self, a: &str, id: &str) -> bool {
+        !id.is_empty() && self.db.get(key(&["folder-job", a, id])).ok().flatten().is_some()
+    }
     fn folder_job(&self, a: &str, id: &str) -> Result<FolderJob> {
         let j: FolderJob = self.folder_decode(
             &self
@@ -19126,12 +19430,13 @@ impl Store {
                     let mut msg = old.clone();
                     msg["pendingPurge"] = json!(job_id);
                     self.write_mail_with(&tx, account, &id, Some(&old), &msg, &mut ctx)?;
+                    // Standalone explicit purge (no `FolderJob` UUID) so `drain` delivers
+                    // and settles each message directly via `settle_explicit_purge`.
                     let action = json!({
                         "type": "purge",
                         "source": source,
                         "remote": remote,
                         "explicitPurge": true,
-                        "job": job_id,
                     });
                     ctx.queued.push((account.to_owned(), id, action));
                 }

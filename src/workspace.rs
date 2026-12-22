@@ -612,6 +612,10 @@ impl DisplayedDetailBimi {
 struct OpenIntent {
     /// The message ID whose detail we are waiting for.
     id: String,
+    /// Whether the target row is an individual conversation child (`true`)
+    /// or a parent/top-level row (`false`), disambiguating a parent row and
+    /// its first child which share the same `id`.
+    child: bool,
     /// Optional deferred context-menu command to run once `id`'s detail arrives.
     action: Option<String>,
     /// Exact message IDs captured when the command was issued (prevents a
@@ -619,15 +623,51 @@ struct OpenIntent {
     captured_ids: Vec<String>,
     /// Folder of the clicked message captured at command time.
     captured_folder: String,
+    /// Conversation tag captured when the target was a multi-message parent row.
+    captured_conversation: String,
 }
 
 impl OpenIntent {
     fn open(id: String) -> Self {
         Self {
             id,
+            child: false,
             action: None,
             captured_ids: Vec::new(),
             captured_folder: String::new(),
+            captured_conversation: String::new(),
+        }
+    }
+}
+
+/// Snapshot of a selected Mail row retained across sort/page changes when the
+/// selected message lands outside the currently loaded page.
+#[derive(Clone, Debug)]
+struct SelectedRow {
+    id: String,
+    child: bool,
+    members: Vec<String>,
+    folder: String,
+    unread: bool,
+    flagged: bool,
+    title: String,
+}
+
+impl SelectedRow {
+    fn from_entry(e: &Entry) -> Self {
+        let members = if !e.child && e.count > 1 && !e.members.is_empty() {
+            e.members.clone()
+        } else {
+            vec![e.id.clone()]
+        };
+        Self {
+            id: e.id.clone(),
+            child: e.child,
+            members,
+            folder: e.folder.clone(),
+            unread: e.unread,
+            flagged: e.flagged,
+            title: e.title.clone(),
         }
     }
 }
@@ -900,6 +940,14 @@ pub struct Workspace {
     /// List rows picked with Ctrl or Shift besides the one shown, by ID
     /// and whether the row is a conversation's message.
     extra_rows: Vec<(String, bool)>,
+    /// Metadata for selected rows (including any that landed off the active page
+    /// after a sort or page change) so counts and bulk actions stay exact.
+    selected_meta: std::collections::HashMap<(String, bool), SelectedRow>,
+    /// True when every selected row currently lives off-page inside `extra_rows`.
+    anchor_off_page: bool,
+    /// Current Mail view identity excluding sort order and page number, so
+    /// changing sort preserves selection while changing folder/query clears it.
+    selection_view: String,
     /// Keyboard range/cursor index for Shift+Up/Down and Ctrl+Up/Down/Space
     /// multi-selection in Mail.
     range_head: Option<(String, bool)>,
@@ -1088,6 +1136,9 @@ impl Workspace {
             folder_action: String::new(),
             recover_ids: vec![],
             extra_rows: vec![],
+            selected_meta: Default::default(),
+            anchor_off_page: false,
+            selection_view: String::new(),
             range_head: None,
             row_drag: None,
             folder_tree: Default::default(),
@@ -3189,21 +3240,34 @@ impl Workspace {
     /// full active selection (or the single clicked row) so right-click menu
     /// visibility and command dispatch always agree.
     fn selection_folder_state(&self, clicked: &Entry, multi: bool) -> SelectionFolderState {
-        let mut rows: Vec<&Entry> = Vec::new();
+        let mut folders: Vec<(String, bool)> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, bool)> = Default::default();
         if multi {
-            if let Some(anchor) = self.picked_row().and_then(|idx| self.entries.get(idx)) {
-                rows.push(anchor);
+            if !self.anchor_off_page {
+                if let Some(anchor) = self.picked_row().and_then(|idx| self.entries.get(idx)) {
+                    let f = self.row_folder(anchor);
+                    if seen.insert((anchor.id.clone(), anchor.child)) {
+                        folders.push((f.to_owned(), self.row_is_junk(anchor)));
+                    }
+                }
             }
             for (eid, echild) in &self.extra_rows {
                 if let Some(r) = self.entries.iter().find(|e| e.id == *eid && e.child == *echild) {
-                    if !rows.iter().any(|seen| seen.id == r.id && seen.child == r.child) {
-                        rows.push(r);
+                    let f = self.row_folder(r);
+                    if seen.insert((r.id.clone(), r.child)) {
+                        folders.push((f.to_owned(), self.row_is_junk(r)));
+                    }
+                } else if let Some(m) = self.selected_meta.get(&(eid.clone(), *echild)) {
+                    let f = if m.folder.is_empty() { self.folder.as_str() } else { m.folder.as_str() };
+                    if seen.insert((m.id.clone(), m.child)) {
+                        folders.push((f.to_owned(), self.folder_is_junk(f)));
                     }
                 }
             }
         }
-        if rows.is_empty() {
-            rows.push(clicked);
+        if folders.is_empty() {
+            let f = self.row_folder(clicked);
+            folders.push((f.to_owned(), self.row_is_junk(clicked)));
         }
         let mut state = SelectionFolderState {
             all_in_junk: true,
@@ -3212,14 +3276,12 @@ impl Workspace {
             all_in_inbox: true,
             all_in_snoozed: true,
         };
-        for r in rows {
-            let f = self.row_folder(r);
-            let is_junk = self.row_is_junk(r);
+        for (f, is_junk) in folders {
             state.all_in_junk &= is_junk;
             state.any_in_junk |= is_junk;
-            state.all_in_trash &= self.folder_is_trash(f);
-            state.all_in_inbox &= self.folder_is_inbox(f);
-            state.all_in_snoozed &= self.folder_is_snoozed(f);
+            state.all_in_trash &= self.folder_is_trash(&f);
+            state.all_in_inbox &= self.folder_is_inbox(&f);
+            state.all_in_snoozed &= self.folder_is_snoozed(&f);
         }
         state
     }
@@ -3359,6 +3421,9 @@ impl Workspace {
     /// screen while the fresh `List` read is in flight.
     fn clear_list_view(&mut self, ui: &Desktop) {
         self.extra_rows.clear();
+        self.selected_meta.clear();
+        self.anchor_off_page = false;
+        self.selection_view.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
         ui.set_selection_cursor(-1);
@@ -4013,14 +4078,21 @@ impl Workspace {
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
         let tab = if query.trim().is_empty() { self.active_tab() } else { None };
         let sort_key = self.mail_sort.encode();
-        let base = format!(
-            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}\u{1}{sort_key}",
-            self.section, acc.id, self.folder, self.conversations
-        );
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
         let proton_view = acc.provider == "proton-native"
             && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
+        let selection_view = format!(
+            "{}\u{1}{account}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
+            self.section, self.folder, self.conversations
+        );
+        if selection_view != self.selection_view {
+            if !self.selection_view.is_empty() {
+                self.clear_extra_rows(ui);
+            }
+            self.selection_view = selection_view.clone();
+        }
+        let base = format!("{selection_view}\u{1}{sort_key}");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -5210,6 +5282,11 @@ impl Workspace {
                 }
             }
         }
+        // Snapshot metadata for currently selected rows before replacing `self.entries`
+        // so rows that move off-page on sort or page changes stay resolvable by identity.
+        if self.section == "Mail" {
+            self.snapshot_selected_meta();
+        }
         self.entries = entries;
         self.sync_rule_list(ui);
         self.prune_bimi_shown();
@@ -5217,6 +5294,32 @@ impl Workspace {
             self.enqueue_visible_bimi(ui);
         }
         self.request_visible_avatars();
+        let paged = self.page > 0 || ui.get_has_next();
+        if self.section == "Mail" && self.anchor_off_page && !self.extra_rows.is_empty() {
+            if let Some((pos, idx)) = self.extra_rows.iter().enumerate().find_map(|(pos, (eid, ec))| {
+                self.entries
+                    .iter()
+                    .position(|e| e.id == *eid && e.child == *ec)
+                    .map(|idx| (pos, idx))
+            }) {
+                let (eid, ec) = self.extra_rows.remove(pos);
+                self.row_id = eid;
+                self.row_child = ec;
+                self.anchor_off_page = false;
+                self.reconcile_extra_rows(ui);
+                let res = self.open_row(idx, ui);
+                self.show_multi_status(ui);
+                return res;
+            }
+            if paged {
+                self.reconcile_extra_rows(ui);
+                ui.set_picked(-1);
+                self.sync_rule_list(ui);
+                self.show_multi_status(ui);
+                return Ok(());
+            }
+            self.clear_extra_rows(ui);
+        }
         let found = self
             .entries
             .iter()
@@ -5230,7 +5333,48 @@ impl Workspace {
                     self.consent = consent;
                 }
             }
-            return self.open_row(idx, ui);
+            let res = self.open_row(idx, ui);
+            if !self.extra_rows.is_empty() {
+                self.show_multi_status(ui);
+            }
+            return res;
+        }
+        // In a multi-page Mail view, if the anchor moved off-page (e.g. after changing sort),
+        // preserve the full multi-selection by identity instead of dropping off-page items.
+        if self.section == "Mail"
+            && paged
+            && !self.extra_rows.is_empty()
+            && !self.row_id.is_empty()
+        {
+            let old_key = (self.row_id.clone(), self.row_child);
+            if self.selected_meta.contains_key(&old_key)
+                && !self.extra_rows.iter().any(|k| *k == old_key)
+            {
+                self.extra_rows.push(old_key);
+            }
+            if let Some((pos, idx)) = self.extra_rows.iter().enumerate().find_map(|(pos, (eid, ec))| {
+                self.entries
+                    .iter()
+                    .position(|e| e.id == *eid && e.child == *ec)
+                    .map(|idx| (pos, idx))
+            }) {
+                let (eid, ec) = self.extra_rows.remove(pos);
+                self.row_id = eid;
+                self.row_child = ec;
+                self.anchor_off_page = false;
+                self.reconcile_extra_rows(ui);
+                let res = self.open_row(idx, ui);
+                self.show_multi_status(ui);
+                return res;
+            }
+            self.anchor_off_page = true;
+            self.row_id.clear();
+            self.row_child = false;
+            self.reconcile_extra_rows(ui);
+            ui.set_picked(-1);
+            self.sync_rule_list(ui);
+            self.show_multi_status(ui);
+            return Ok(());
         }
         // Anchor disappeared from the refreshed model: clear multi-selection
         // so stale extra rows cannot attach to whatever row becomes the new anchor.
@@ -5610,11 +5754,18 @@ impl Workspace {
             .map(|t| t.messages)
             .unwrap_or_else(|| vec![row.id.clone()]);
             let captured_folder = self.row_folder(&row).to_owned();
+            let captured_conversation = if !row.child && row.count > 1 && !row.members.is_empty() {
+                row.conversation.clone()
+            } else {
+                String::new()
+            };
             self.open_intent = Some(OpenIntent {
                 id: row.id,
+                child: row.child,
                 action: Some(action.to_owned()),
                 captured_ids,
                 captured_folder,
+                captured_conversation,
             });
             self.open_row(i, ui)?;
             return Ok(None);
@@ -5923,16 +6074,24 @@ impl Workspace {
                 }
                 if let Some(action) = intent.action {
                     // Isolate deferred single-row execution from any multi-select edits
-                    // (Ctrl+click / Ctrl+A) made while waiting for detail to arrive.
+                    // (Ctrl+click / Ctrl+A) made while waiting for detail to arrive,
+                    // restoring the exact `(id, child)` pair captured at right-click time
+                    // so a first conversation child is never mistaken for its parent row.
                     let saved_extra = std::mem::take(&mut self.extra_rows);
+                    let saved_anchor_off = std::mem::replace(&mut self.anchor_off_page, false);
                     let saved_row_id = std::mem::replace(&mut self.row_id, intent.id.clone());
-                    let saved_row_child = self.row_child;
-                    if let Some(row) = self.entries.iter().find(|e| e.id == intent.id) {
-                        self.row_child = row.child;
-                    }
-                    let res = self.run_captured_intent(&action, &intent.captured_ids, &intent.captured_folder, ui);
+                    let saved_row_child = std::mem::replace(&mut self.row_child, intent.child);
+                    let res = self.run_captured_intent(
+                        &action,
+                        intent.child,
+                        &intent.captured_ids,
+                        &intent.captured_folder,
+                        &intent.captured_conversation,
+                        ui,
+                    );
                     if self.section == "Mail" {
                         self.extra_rows = saved_extra;
+                        self.anchor_off_page = saved_anchor_off;
                         self.row_id = saved_row_id;
                         self.row_child = saved_row_child;
                         self.sync_multi(ui);
@@ -12664,10 +12823,50 @@ impl Workspace {
     fn run_captured_intent(
         &mut self,
         action: &str,
+        captured_child: bool,
         captured_ids: &[String],
         captured_folder: &str,
+        captured_conversation: &str,
         ui: &Desktop,
     ) -> Result<Option<Value>> {
+        if action == "Print" {
+            if self.selected_id.is_empty() {
+                return Err(crate::i18n::tr("Select a message to print first.").into());
+            }
+            if !captured_child && captured_ids.len() > 1 && !captured_conversation.is_empty() {
+                return Ok(Some(json!({
+                    "op": "print-conversation",
+                    "conversation": captured_conversation,
+                    "messages": captured_ids,
+                })));
+            }
+            return Ok(Some(json!({
+                "op": "print-message",
+                "kind": self.kind(),
+                "id": self.selected_id,
+            })));
+        }
+        if action == "Delete permanently" {
+            let ids = if captured_ids.is_empty() {
+                vec![self.selected_id.clone()]
+            } else {
+                captured_ids.to_vec()
+            };
+            let folder = if !captured_folder.is_empty() {
+                captured_folder.to_owned()
+            } else {
+                val(&self.selected, "/folder")
+            };
+            let subj = (ids.len() == 1).then(|| val(&self.selected, "/subject"));
+            self.open_permanent_delete_dialog(
+                ids,
+                folder,
+                std::collections::BTreeMap::new(),
+                subj,
+                ui,
+            )?;
+            return Ok(None);
+        }
         if matches!(action, "Block sender" | "Unblock sender") {
             let folder = if !captured_folder.is_empty() {
                 captured_folder.to_owned()
@@ -12695,6 +12894,51 @@ impl Workspace {
             })));
         }
         self.command(action, ui)
+    }
+    /// Opens the local Bareed `"New rule"` editor prefilled from a message's
+    /// sender (or subject), account, and physical folder when server rules are
+    /// unsupported on that account. Server rule editors never call this.
+    pub(super) fn open_local_rule_from_seed(
+        &mut self,
+        account: &str,
+        seed: &Value,
+        folder: Option<&str>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if let Some(pos) = self.accounts.iter().position(|a| a.id == account) {
+            self.account = pos;
+        }
+        self.row_id = format!("@local/{account}");
+        let _ = self.command("New", ui)?;
+        let sender_addr = val(seed, "/fromAddresses/0/emailAddress/address");
+        let subject = val(seed, "/subjectContains/0");
+        let (match_field, match_type, pattern) = if !sender_addr.is_empty() {
+            ("sender", "equals", sender_addr)
+        } else {
+            ("subject", "contains", subject)
+        };
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Match field") {
+            fld.value_key = match_field.into();
+            fld.value = display_choice_for_key(fld, match_field).into();
+        }
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Match type") {
+            fld.value_key = match_type.into();
+            fld.value = display_choice_for_key(fld, match_type).into();
+        }
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Pattern") {
+            fld.value = pattern.into();
+        }
+        if let Some(target_folder) = folder.filter(|f| !f.is_empty()) {
+            let allowed = self.rule_scope_folder_pairs();
+            if allowed.iter().any(|(fid, _)| fid == target_folder) {
+                if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Apply to") {
+                    fld.value_key = target_folder.into();
+                    fld.value = display_choice_for_key(fld, target_folder).into();
+                }
+            }
+        }
+        ui.set_fields(model(self.fields.clone()));
+        Ok(())
     }
     /// Opens the permanent-delete confirmation dialog for one or more captured
     /// messages (never bypassing confirmation). Works in any physical folder.
@@ -12777,6 +13021,12 @@ impl Workspace {
                     .iter()
                     .find(|e| e.id == *mid)
                     .map(|e| crate::bidi::strip_bidi_controls(&e.title))
+                    .or_else(|| {
+                        self.selected_meta
+                            .values()
+                            .find(|m| m.id == *mid)
+                            .map(|m| crate::bidi::strip_bidi_controls(&m.title))
+                    })
                     .unwrap_or_default();
                 let cleaned: String = subj
                     .chars()
@@ -12910,36 +13160,93 @@ impl Workspace {
         let text = self.selection_cursor_announcement_text(row);
         ui.set_selection_cursor_announcement(text.into());
     }
+    /// Snapshots metadata for the current anchor and all on-page extra rows
+    /// into `selected_meta` so rows moving off-page remain resolvable.
+    fn snapshot_selected_meta(&mut self) {
+        if !self.anchor_off_page && !self.row_id.is_empty() {
+            if let Some(anchor) = self
+                .entries
+                .iter()
+                .find(|e| e.id == self.row_id && e.child == self.row_child)
+            {
+                self.selected_meta.insert(
+                    (anchor.id.clone(), anchor.child),
+                    SelectedRow::from_entry(anchor),
+                );
+            }
+        }
+        for (id, child) in &self.extra_rows {
+            if let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) {
+                self.selected_meta
+                    .insert((id.clone(), *child), SelectedRow::from_entry(row));
+            }
+        }
+    }
+    /// Total count of selected rows across on-page and off-page identities.
+    fn selected_count(&self) -> usize {
+        if self.anchor_off_page {
+            self.extra_rows.len()
+        } else if !self.row_id.is_empty() {
+            self.extra_rows.len() + 1
+        } else {
+            self.extra_rows.len()
+        }
+    }
+    /// Displays the accurate multi-selection count in the status bar.
+    fn show_multi_status(&self, ui: &Desktop) {
+        let n = self.selected_count();
+        ui.set_status(
+            if n > 1 {
+                crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64)
+            } else {
+                String::new()
+            }
+            .into(),
+        );
+    }
     /// Clears multi-selection extras and resets keyboard range cursor.
     fn clear_extra_rows(&mut self, ui: &Desktop) {
         self.range_head = None;
-        if !self.extra_rows.is_empty() {
-            self.extra_rows.clear();
+        let had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        self.extra_rows.clear();
+        self.selected_meta.clear();
+        self.anchor_off_page = false;
+        if had {
             self.sync_multi(ui);
         } else {
             self.sync_selection_cursor(ui);
         }
     }
     /// Reconciles `extra_rows` and `range_head` against the current
-    /// `self.entries` model, dropping vanished rows, anchor duplicates, and
-    /// duplicate entries.
+    /// `self.entries` model, keeping off-page selected identities when the list
+    /// spans multiple pages and dropping vanished rows on single-page lists.
     fn reconcile_extra_rows(&mut self, ui: &Desktop) {
         if self.section != "Mail" {
             self.clear_extra_rows(ui);
             return;
         }
+        self.snapshot_selected_meta();
+        let paged = self.page > 0 || ui.get_has_next();
         let mut seen = std::collections::HashSet::new();
         let entries = &self.entries;
+        let anchor_off = self.anchor_off_page;
         let anchor_id = &self.row_id;
         let anchor_child = self.row_child;
+        let meta = &self.selected_meta;
         self.extra_rows.retain(|(id, child)| {
-            if id == anchor_id && *child == anchor_child {
+            if !anchor_off && id == anchor_id && *child == anchor_child {
                 return false;
             }
-            if !entries.iter().any(|e| &e.id == id && e.child == *child) {
+            let on_page = entries.iter().any(|e| &e.id == id && e.child == *child);
+            if !on_page && !(paged && meta.contains_key(&(id.clone(), *child))) {
                 return false;
             }
             seen.insert((id.clone(), *child))
+        });
+        let keep_anchor = (!anchor_off && !self.row_id.is_empty())
+            .then(|| (self.row_id.clone(), self.row_child));
+        self.selected_meta.retain(|k, _| {
+            keep_anchor.as_ref() == Some(k) || self.extra_rows.iter().any(|e| e == k)
         });
         if self.range_head.is_some() && self.range_head_row().is_none() {
             self.range_head = None;
@@ -12947,6 +13254,50 @@ impl Workspace {
         self.sync_multi(ui);
     }
     fn list_target(&self) -> Option<ListTarget> {
+        if self.section == "Mail" && self.anchor_off_page && !self.extra_rows.is_empty() {
+            let mut messages = Vec::new();
+            let mut message_folders = std::collections::BTreeMap::new();
+            let mut distinct_folders: std::collections::HashSet<&str> = Default::default();
+            let mut unread = false;
+            let mut flagged = true;
+            for (id, child) in &self.extra_rows {
+                let Some(meta) = self.selected_meta.get(&(id.clone(), *child)) else {
+                    continue;
+                };
+                if !meta.folder.is_empty() {
+                    distinct_folders.insert(meta.folder.as_str());
+                }
+                for m in &meta.members {
+                    if !meta.folder.is_empty() {
+                        message_folders.entry(m.clone()).or_insert_with(|| meta.folder.clone());
+                    }
+                    if !messages.contains(m) {
+                        messages.push(m.clone());
+                    }
+                }
+                unread |= meta.unread;
+                flagged &= meta.flagged;
+            }
+            if messages.is_empty() {
+                return None;
+            }
+            let spans_folders = distinct_folders.len() > 1
+                || (self.in_virtual_folder() && self.folder != "@snoozed")
+                || (!self.folder.is_empty()
+                    && distinct_folders.iter().any(|f| *f != self.folder.as_str()));
+            if !spans_folders {
+                message_folders.clear();
+            }
+            return Some(ListTarget {
+                conversation: String::new(),
+                messages,
+                unread,
+                flagged,
+                selection: true,
+                cross_folder: spans_folders,
+                message_folders,
+            });
+        }
         let mut target = list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)?;
         if self.section != "Mail" {
             return Some(target);
@@ -12960,29 +13311,47 @@ impl Workspace {
                 }
             }
         }
-        // Rows picked with Ctrl or Shift go along, each with all its messages.
+        // Rows picked with Ctrl or Shift go along, each with all its messages,
+        // including rows that moved off-page after a sort or page change.
         let mut extra = false;
         for (id, child) in &self.extra_rows {
             if id == &self.row_id && *child == self.row_child {
                 continue;
             }
-            let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
-            let row_phys = (!row.folder.is_empty()).then_some(row.folder.as_str());
-            if let Some(rf) = row_phys {
-                distinct_folders.insert(rf);
-            }
-            let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
-            for m in ids {
+            if let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) {
+                let row_phys = (!row.folder.is_empty()).then_some(row.folder.as_str());
                 if let Some(rf) = row_phys {
-                    target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    distinct_folders.insert(rf);
                 }
-                if !target.messages.contains(&m) {
-                    target.messages.push(m);
-                    extra = true;
+                let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
+                for m in ids {
+                    if let Some(rf) = row_phys {
+                        target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    }
+                    if !target.messages.contains(&m) {
+                        target.messages.push(m);
+                        extra = true;
+                    }
                 }
+                target.unread |= row.unread;
+                target.flagged &= row.flagged;
+            } else if let Some(meta) = self.selected_meta.get(&(id.clone(), *child)) {
+                let row_phys = (!meta.folder.is_empty()).then_some(meta.folder.as_str());
+                if let Some(rf) = row_phys {
+                    distinct_folders.insert(rf);
+                }
+                for m in &meta.members {
+                    if let Some(rf) = row_phys {
+                        target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    }
+                    if !target.messages.contains(m) {
+                        target.messages.push(m.clone());
+                        extra = true;
+                    }
+                }
+                target.unread |= meta.unread;
+                target.flagged &= meta.flagged;
             }
-            target.unread |= row.unread;
-            target.flagged &= row.flagged;
         }
         if extra {
             target.selection = true;
@@ -13027,8 +13396,7 @@ impl Workspace {
         }
         self.reconcile_extra_rows(ui);
         self.sync_ribbon(ui);
-        let n = self.extra_rows.len() + 1;
-        ui.set_status(if n > 1 { crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64) } else { String::new() }.into());
+        self.show_multi_status(ui);
         Ok(())
     }
     /// Marks the rows picked besides the one shown.
@@ -13037,7 +13405,7 @@ impl Workspace {
         if !ui.get_row_multi().iter().eq(flags.iter().copied()) {
             ui.set_row_multi(model(flags));
         }
-        ui.set_ribbon_multi(!self.extra_rows.is_empty());
+        ui.set_ribbon_multi(self.selected_count() > 1);
         self.sync_selection_cursor(ui);
     }
     fn clear_thread(&mut self, ui: &Desktop) {

@@ -7602,3 +7602,6 @@ msgstr[5] "حذف {} رسالة نهائياً؟ لا يمكن التراجع ع
 
 msgid "This message was refused because its encryption could not be verified and cannot be forwarded."
 msgstr "تم رفض هذه الرسالة لتعذّر التحقق من تشفيرها ولا يمكن إعادة توجيهها."
+
+msgid "Server did not confirm permanent deletion."
+msgstr "لم يؤكّد الخادم الحذف النهائي."
