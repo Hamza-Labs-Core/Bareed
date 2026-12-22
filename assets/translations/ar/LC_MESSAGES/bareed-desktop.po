@@ -7826,3 +7826,6 @@ msgstr "هذه المسودة أكبر من أن تُفتح في المحرّر.
 
 msgid "This message has reached the maximum paragraph limit."
 msgstr "بلغت هذه الرسالة الحدّ الأقصى لعدد الفقرات."
+
+msgid "Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters."
+msgstr "عُرضت الصور مرة واحدة. لم يُحفظ الإذن لأن عنوان هذا المرسِل يحتوي على أحرف مخفية أو متشابهة."

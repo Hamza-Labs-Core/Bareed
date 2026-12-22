@@ -99,11 +99,12 @@ fn move_action_for(config: &Value, destination: &str) -> Value {
 fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
     let folder_scope = val(spec, "/folder").trim().to_owned();
     let match_domain = spec["matchDomain"] == true;
-    let raw_sender = val(spec, "/sender").trim().to_lowercase();
+    let raw_sender_str = val(spec, "/sender");
+    let raw_sender = crate::junk::RawSender::new(&raw_sender_str);
     let sender = if match_domain {
-        crate::rules::sender_domain(&raw_sender).unwrap_or_default()
+        crate::rules::sender_domain(raw_sender.as_raw()).unwrap_or_default()
     } else {
-        raw_sender
+        crate::rules::fold_address_raw(raw_sender.as_raw())
     };
     let action_kind = spec["action"].as_str().unwrap_or("move");
     let destination = match action_kind {
@@ -674,7 +675,7 @@ impl Store {
         let (found, _) = self.rule_picks(account, &rule, &acts, &pick, now)?;
         let mut out = json!({"count": found.len(), "ids": found.iter().map(|f| &f.id).collect::<Vec<_>>()});
         let rules = self.rules(account)?;
-        if let Some(existing) = crate::rules::find_existing_sweep_rule(&rules, &plan.sender, plan.match_domain, &plan.folder_scope) {
+        if let Some(existing) = crate::rules::find_existing_sweep_rule(&rules, crate::junk::RawSender::new(&plan.sender), plan.match_domain, &plan.folder_scope) {
             let (conditions, actions) = crate::rules::sweep_extras(existing);
             out["existingRuleId"] = existing["id"].clone();
             out["existingRuleName"] = json!(display_rule_name(existing));

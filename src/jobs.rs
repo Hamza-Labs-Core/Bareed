@@ -3405,16 +3405,19 @@ fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// conversation row carries everyone's) to the inbox. Each move goes to the
 /// server through the change queue.
 fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
-    let address = crate::junk::normalize_address(&val(b, "/address"))
-        .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
+    let raw_str = val(b, "/address");
+    let raw = crate::junk::RawSender::new(&raw_str);
     let list_name = val(b, "/list");
     if list_name == "unblock" {
+        let address = raw
+            .block_store_entry()
+            .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
         let _ = s.config(account)?;
-        s.set_blocked_sender(account, &address, false)?;
+        s.set_blocked_sender_raw(account, raw, false)?;
         let senders = s.junk_senders(account)?;
         let version = s.junk_senders_version(account)?;
         let safe_addr = crate::bidi::safe_address(&address);
-        let status = if senders.is_blocked(&address) {
+        let status = if senders.sender_is_blocked(raw) {
             if let Some(domain) = senders.blocking_domain(&address) {
                 let safe_domain = crate::bidi::isolate_ltr(&domain);
                 crate::i18n::tr_fmt(
@@ -3437,6 +3440,14 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
         "safe" => false,
         _ => return Err(crate::i18n::tr("Unknown sender list.").into()),
     };
+    let address = if block {
+        raw.block_store_entry()
+            .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
+    } else {
+        raw.trust_address()
+            .map(|tk| tk.as_str().to_owned())
+            .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
+    };
     let mut config = s.config(account)?;
     let requested_folder = val(b, "/folder");
     if block
@@ -3452,8 +3463,13 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
     {
         return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
     }
-    let (senders, version) =
-        s.change_junk_senders(account, |list| if block { list.block(&address) } else { list.trust(&address) })?;
+    let (senders, version) = s.change_junk_senders(account, |list| {
+        if block {
+            list.block_raw(raw)
+        } else {
+            list.trust_raw(raw)
+        }
+    })?;
     let junk = Store::folder_with_role(&mut config, crate::junk::ROLE).unwrap_or_default();
     let inbox = Store::folder_with_role(&mut config, "inbox").unwrap_or_default();
     let shown_addr = if crate::i18n::is_rtl() {
@@ -3466,7 +3482,7 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
         folders.push(requested_folder);
         folders.retain(|f| !f.is_empty());
         folders.dedup();
-        let moved = s.junk_sender_mail(account, &address, &folders, &junk)?;
+        let moved = s.junk_sender_mail_raw(account, raw, &folders, &junk)?;
         match moved {
             0 => crate::i18n::tr1("Blocked {}.", &shown_addr),
             n => crate::i18n::tr_n(
@@ -3478,10 +3494,10 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
         }
     } else {
         let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let mut moved = s.move_sender_mail(account, &address, &ids, &junk, &inbox)?;
+        let mut moved = s.move_sender_mail_raw(account, raw, &ids, &junk, &inbox, false)?;
         // Rescue messages still sitting under Graph's well-known "junkemail" alias.
         if config["provider"] == "outlook" && !junk.eq_ignore_ascii_case("junkemail") {
-            moved += s.move_sender_mail(account, &address, &ids, "junkemail", &inbox)?;
+            moved += s.move_sender_mail_raw(account, raw, &ids, "junkemail", &inbox, false)?;
         }
         if moved > 0 {
             crate::i18n::tr1("Bareed won't move mail from {} to Junk. Moved back to the inbox.", &shown_addr)
@@ -4660,9 +4676,10 @@ pub(crate) fn run_with_clock(
                 )?;
                 remote_id = val(&ans, "/override/id");
             }
-            s.set_sender_override(
+            let raw_sender = crate::junk::RawSender::new(&address);
+            s.set_sender_override_raw(
                 account,
-                &address,
+                raw_sender,
                 &name,
                 tab,
                 (!remote_id.is_empty()).then_some(remote_id.as_str()),
@@ -4681,7 +4698,7 @@ pub(crate) fn run_with_clock(
                         .unwrap_or_else(|| "Inbox".into())
                 }
             };
-            let moved = s.reclassify_sender_in_inbox(account, &inbox, &address, tab, is_outlook)?;
+            let moved = s.reclassify_sender_in_inbox_raw(account, &inbox, raw_sender, tab, is_outlook)?;
             return Ok(json!({"ok":true,"address":address,"classifyAs":tab,"moved":moved}));
         }
         "print-message" => {
@@ -6604,7 +6621,9 @@ pub(crate) fn run_with_clock(
                         sent_to.extend(list.into_iter().map(|(_, addr)| addr));
                     }
                 }
-                let _ = s.note_correspondents(account, &sent_to);
+                let raw_sent: Vec<crate::junk::RawSender<'_>> =
+                    sent_to.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+                let _ = s.note_correspondents_raw(account, &raw_sent);
                 if draft["afterReply"].is_object() {
                     let step = &draft["afterReply"];
                     let filed = s.run_ordered_step(account, &val(&draft, "/replySource"), step, reply_order);

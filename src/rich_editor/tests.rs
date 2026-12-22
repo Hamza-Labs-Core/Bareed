@@ -837,3 +837,288 @@ fn t10_refused_edit_or_paste_preserves_active_arabic_ime_composition() {
         "T10: refused Enter at MAX_BLOCKS must NOT cancel active Arabic IME composition"
     );
 }
+
+#[test]
+fn x1_deleting_selection_from_divider_keeps_text_and_property_roundtrip() {
+    // 1. Direct repro: selection starts on a HorizontalRule divider and ends mid-paragraph.
+    let mut doc = RichDocument::new();
+    doc.try_insert_horizontal_rule().unwrap();
+    doc.try_insert_text("Keep me").unwrap();
+    // Ensure block 0 is HorizontalRule and block 1 is Paragraph("Keep me").
+    assert_eq!(doc.blocks()[0].kind, BlockKind::HorizontalRule);
+    assert_eq!(doc.blocks()[1].text, "Keep me");
+
+    // Select from divider (0, 0) through "Keep " (1, 5), leaving "me", then Backspace!
+    doc.set_selection(DocSelection {
+        anchor: DocPos::new(0, 0),
+        focus: DocPos::new(1, 5),
+    });
+    doc.backspace();
+    assert_ne!(
+        doc.blocks()[0].kind,
+        BlockKind::HorizontalRule,
+        "X1: leftover text after deleting from divider must live in a text block, not HorizontalRule"
+    );
+    assert!(
+        doc.to_plain_text().contains("me"),
+        "X1: leftover text 'me' must appear in plain text export, got: {:?}",
+        doc.to_plain_text()
+    );
+    assert!(
+        doc.to_html().unwrap().contains("me"),
+        "X1: leftover text 'me' must appear in HTML export, got: {:?}",
+        doc.to_html().unwrap()
+    );
+
+    // Same via try_insert_text("X") replacing selection starting on divider!
+    let mut doc2 = RichDocument::new();
+    doc2.try_insert_horizontal_rule().unwrap();
+    doc2.try_insert_text("Keep me").unwrap();
+    assert_eq!(doc2.blocks()[0].kind, BlockKind::HorizontalRule);
+    assert_eq!(doc2.blocks()[1].text, "Keep me");
+    doc2.set_selection(DocSelection {
+        anchor: DocPos::new(0, 0),
+        focus: DocPos::new(1, 5),
+    });
+    doc2.try_insert_text("X").unwrap();
+    assert_eq!(doc2.to_plain_text(), "Xme");
+    assert!(doc2.to_html().unwrap().contains("Xme"));
+
+    // 2. Property-style roundtrip across dividers, lists, quotes, pictures, cross-block deletes,
+    //    checking export visibility, save/reopen identity, and exact undo/redo at every step!
+    let mut prop = RichDocument::from_plain_text("Alpha\nBeta\nGamma");
+    let check_all = |d: &mut RichDocument, label: &str| {
+        for (i, b) in d.blocks().iter().enumerate() {
+            if b.kind == BlockKind::HorizontalRule {
+                assert!(
+                    b.text.is_empty() && b.spans.is_empty(),
+                    "{label}: HR block {i} must hold no text or spans"
+                );
+            } else {
+                let plain = d.to_plain_text();
+                let html = d.to_html().unwrap();
+                let mut html_text = String::with_capacity(html.len());
+                let mut in_tag = false;
+                for ch in html.chars() {
+                    match ch {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        c if !in_tag => html_text.push(c),
+                        _ => {}
+                    }
+                }
+                for chunk in b.text.split('\u{FFFC}').filter(|c| !c.is_empty()) {
+                    assert!(
+                        plain.contains(chunk),
+                        "{label}: block {i} text chunk {chunk:?} missing from plain export {plain:?}"
+                    );
+                    assert!(
+                        html_text.contains(chunk),
+                        "{label}: block {i} text chunk {chunk:?} missing from HTML export {html:?}"
+                    );
+                }
+            }
+        }
+        // Save & reopen identity check.
+        let mut draft = json!({"attachments": []});
+        for pid in d.pictures() {
+            draft["attachments"].as_array_mut().unwrap().push(json!({
+                "fileId": pid,
+                "name": "p.png",
+                "isInline": true,
+                "contentId": format!("{pid}@bareed"),
+            }));
+        }
+        d.save_to_draft(&mut draft);
+        let reopened =
+            RichDocument::try_open_from_draft(draft["editorText"].as_str().unwrap_or(""), &draft)
+                .unwrap_or_else(|e| panic!("{label}: reopen failed: {e}"));
+        assert_eq!(reopened.blocks(), d.blocks(), "{label}: reopened blocks differ");
+        // Exact undo + redo round-trip!
+        let snapshot_blocks = d.blocks().to_vec();
+        if d.can_undo() {
+            assert!(d.undo(), "{label}: undo failed");
+            assert!(d.redo(), "{label}: redo failed");
+            assert_eq!(d.blocks(), snapshot_blocks.as_slice(), "{label}: undo+redo diverged");
+        }
+    };
+
+    // Step 1: divider at start
+    prop.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    prop.try_insert_horizontal_rule().unwrap();
+    check_all(&mut prop, "divider");
+    // Step 2: bullet list + quote
+    prop.set_selection(DocSelection::collapsed(DocPos::new(1, 0)));
+    prop.toggle_list(BlockKind::BulletItem);
+    check_all(&mut prop, "bullets");
+    prop.set_selection(DocSelection::collapsed(DocPos::new(2, 0)));
+    prop.set_block_kind(BlockKind::Quote);
+    check_all(&mut prop, "quote");
+    // Step 3: inline picture
+    prop.set_selection(DocSelection::collapsed(DocPos::new(2, 2)));
+    prop.try_insert_picture("x1-pic", "pic", Some(20), Some(20)).unwrap();
+    check_all(&mut prop, "picture");
+    // Step 4: delete selection starting on divider across into bullet item
+    prop.set_selection(DocSelection {
+        anchor: DocPos::new(0, 0),
+        focus: DocPos::new(1, 2),
+    });
+    prop.backspace();
+    check_all(&mut prop, "delete-from-divider");
+    // Step 5: insert divider mid-text, then replace across divider into quote
+    prop.set_selection(DocSelection::collapsed(DocPos::new(0, 1)));
+    prop.try_insert_horizontal_rule().unwrap();
+    check_all(&mut prop, "mid-divider");
+    prop.set_selection(DocSelection {
+        anchor: DocPos::new(1, 0),
+        focus: DocPos::new(2, 1),
+    });
+    prop.try_insert_text("Replaced").unwrap();
+    check_all(&mut prop, "replace-from-divider");
+
+    // Step 6: Deterministic random-edit property loop covering typing, Enter, dividers,
+    // bullet & numbered lists, quotes, inline pictures, cross-block selections, backspace,
+    // and delete_forward, verifying text export + save/reopen + undo/redo after EVERY step!
+    let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_u = || -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) as usize
+    };
+    let mut pic_seq = 10u32;
+    for step in 0..50 {
+        let nb = prop.blocks().len();
+        let b1 = next_u() % nb;
+        let b2 = next_u() % nb;
+        let pick_offset = |doc: &RichDocument, bi: usize, r: usize| -> usize {
+            let t = &doc.blocks()[bi].text;
+            let bounds: Vec<usize> = t.char_indices().map(|(i, _)| i).chain(std::iter::once(t.len())).collect();
+            bounds[r % bounds.len()]
+        };
+        let o1 = pick_offset(&prop, b1, next_u());
+        let o2 = pick_offset(&prop, b2, next_u());
+        if next_u() % 2 == 0 {
+            prop.set_selection(DocSelection::collapsed(DocPos::new(b1, o1)));
+        } else {
+            prop.set_selection(DocSelection {
+                anchor: DocPos::new(b1, o1),
+                focus: DocPos::new(b2, o2),
+            });
+        }
+        prop.break_undo_group();
+        match next_u() % 10 {
+            0 => { let _ = prop.try_insert_text(&format!("W{step}")); }
+            1 => { let _ = prop.try_insert_newline(); }
+            2 => { let _ = prop.try_insert_horizontal_rule(); }
+            3 => { prop.toggle_list(BlockKind::BulletItem); }
+            4 => { prop.toggle_list(BlockKind::NumberedItem); }
+            5 => { prop.toggle_list(BlockKind::Quote); }
+            6 => {
+                pic_seq += 1;
+                let _ = prop.try_insert_picture(
+                    &format!("p-{pic_seq}"),
+                    &format!("img{pic_seq}"),
+                    Some(24),
+                    Some(24),
+                );
+            }
+            7 => { prop.backspace(); }
+            8 => { prop.delete_forward(); }
+            _ => {
+                prop.toggle_bold();
+                let _ = prop.try_insert_text("B");
+            }
+        }
+        check_all(&mut prop, &format!("rand-step-{step}"));
+    }
+}
+
+#[test]
+fn x4_undo_memory_recount_accounts_for_shared_blocks_styles_eviction_and_redo() {
+    // Part A: Shared-block eviction undercount.
+    // Block 0 is 3.5 MiB and untouched; push 215 tiny edits to block 1 (> MAX_UNDO = 200)
+    // so entry 0 (which paid block 0's delta_bytes) is evicted while block 0's Arc
+    // is STILL retained by all remaining snapshots.
+    let mut doc = RichDocument::new();
+    let big_shared = "S".repeat(3_500_000);
+    doc.try_insert_text(&format!("{big_shared}\nEditHere")).unwrap();
+    for i in 0..215 {
+        doc.break_undo_group();
+        let len = doc.blocks()[1].text.len();
+        doc.set_selection(DocSelection {
+            anchor: DocPos::new(1, 0),
+            focus: DocPos::new(1, len),
+        });
+        doc.try_insert_text(&format!("v{i}")).unwrap();
+    }
+    let retained_a = doc.undo_retained_bytes_for_test();
+    assert!(
+        retained_a >= 3_500_000,
+        "X4 Part A: after evicting entry 0, retained undo bytes ({retained_a}) must still count the shared 3.5 MiB block 0"
+    );
+    assert!(retained_a <= MAX_UNDO_BYTES);
+
+    // Part B: Style-string heap allocations must count toward MAX_UNDO_BYTES so
+    // many snapshots with large link/font strings cannot exceed 64 MiB!
+    let mut styled = RichDocument::new();
+    styled.try_insert_text(&"a".repeat(250)).unwrap();
+    let long_url = format!("https://example.test/{}", "u".repeat(3900));
+    for s in 0..250 {
+        styled.set_selection(DocSelection {
+            anchor: DocPos::new(0, s),
+            focus: DocPos::new(0, s + 1),
+        });
+        styled.set_link(&format!("{long_url}/{s}")).unwrap();
+    }
+    // Now block 0 holds ~1 MiB of style link strings. Each edit clones block 0 (~1 MiB).
+    // Pushing 90 edits would retain ~90 MiB (> 64 MiB MAX_UNDO_BYTES) if style strings
+    // aren't counted!
+    for i in 0..90 {
+        styled.break_undo_group();
+        styled.set_selection(DocSelection {
+            anchor: DocPos::new(0, 0),
+            focus: DocPos::new(0, 1),
+        });
+        styled.try_insert_text(if i % 2 == 0 { "b" } else { "c" }).unwrap();
+    }
+    let actual_retained_b = styled.undo_retained_bytes_for_test();
+    assert!(
+        actual_retained_b <= MAX_UNDO_BYTES,
+        "X4 Part B: retained bytes ({actual_retained_b}) must stay <= MAX_UNDO_BYTES ({MAX_UNDO_BYTES})"
+    );
+    // With ~1 MiB per distinct block snapshot and MAX_UNDO_BYTES = 64 MiB, eviction MUST
+    // have kept fewer than 70 snapshots (well below MAX_UNDO = 128)!
+    assert!(
+        styled.undo_len_for_test() < 70,
+        "X4 Part B: style-string heap must trigger MAX_UNDO_BYTES eviction (got {} snapshots)",
+        styled.undo_len_for_test()
+    );
+
+    // Undo + redo must also preserve accurate recount and enforce MAX_UNDO_BYTES.
+    assert!(styled.undo());
+    assert!(styled.redo());
+    assert!(styled.undo_retained_bytes_for_test() <= MAX_UNDO_BYTES);
+    assert!(styled.undo_len_for_test() < 70);
+}
+
+#[test]
+fn x5_oversized_ime_commit_preserves_active_composition() {
+    let mut doc = RichDocument::new();
+    let pad = "م".repeat((MAX_DOC_BYTES - 50) / "م".len());
+    doc.try_insert_text(&pad).unwrap();
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    doc.ime_preedit("مرحبا", None);
+    assert!(doc.is_composing());
+
+    // Committing text that exceeds MAX_DOC_BYTES must fail WITHOUT losing the active IME composition!
+    let res = doc.try_ime_commit(&"ع".repeat(100));
+    assert!(res.is_err(), "oversized IME commit must return Err");
+    assert!(
+        doc.is_composing(),
+        "X5: oversized try_ime_commit must preserve active IME composition instead of dropping it"
+    );
+    assert_eq!(
+        doc.ime_composition().map(|(_, r, _)| r.len()),
+        Some("مرحبا".len()),
+        "X5: preedit text must remain intact after refused commit"
+    );
+}

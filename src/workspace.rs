@@ -2880,14 +2880,22 @@ impl Workspace {
                 if action == "Block sender" && self.in_virtual_folder() {
                     return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
                 }
-                let address = crate::junk::sender(&self.selected);
-                if address.is_empty() {
-                    return Err(crate::i18n::tr(crate::junk::NO_ADDRESS).into());
-                }
                 let list = match action {
                     "Block sender" => "blocked",
                     "Unblock sender" => "unblock",
                     _ => "safe",
+                };
+                // X2: carry the raw sender from the message; "Never block sender" requires
+                // a trust-eligible address, while Block/Unblock accepts confusable senders
+                // using their non-spoofing-folded raw form.
+                let raw = crate::junk::RawSender::from_message(&self.selected);
+                let address = if list == "safe" {
+                    raw.trust_address()
+                        .map(|tk| tk.as_str().to_owned())
+                        .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
+                } else {
+                    raw.block_store_entry()
+                        .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
                 };
                 json!({"op":"sender","body":{"address":address,"list":list,
                     "folder":self.folder,"messages":target.messages}})
@@ -7210,11 +7218,20 @@ impl Workspace {
                     return Err(crate::i18n::tr("Select an item first.").into());
                 }
                 if self.picked_row().is_some() || self.retained_open_mail() {
-                    let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
+                    // X2: keep the raw sender unmodified from the click all the way to the store
+                    // so Kelvin-sign Kate etc. never folds into a different person's address.
+                    let raw_sender = val(&v, "/from/emailAddress/address");
+                    let raw = crate::junk::RawSender::new(&raw_sender);
                     if action == "Download pictures" {
-                        self.consent = Some((id, sender));
+                        self.consent = Some((id, raw_sender));
+                    } else if action == "Always allow pictures" && raw.trust_key().is_none() {
+                        // X2: untrustable sender -> show pictures once at most, save NOTHING, and say why.
+                        self.consent = Some((id, raw_sender));
+                        ui.set_status(
+                            crate::i18n::tr("Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters.").into(),
+                        );
                     } else {
-                        self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                        self.reader.picture_permission(self.current().id.clone(), raw_sender, action == "Always allow pictures")?;
                         if action == "Block pictures" {
                             self.picture_version = None;
                             self.hide_pictures(ui);
@@ -30843,6 +30860,142 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         for action in ["Download pictures", "Always allow pictures", "Block pictures"] {
             assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
         }
+    }
+
+    #[test]
+    fn x2_always_allow_and_block_on_kelvin_sender_through_real_actions() {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let folders: Vec<Value> = ["inbox", "junk", "trash", "archive"]
+            .iter()
+            .map(|r| json!({"id": title(r), "name": title(r), "role": r}))
+            .collect();
+        store
+            .save_config(
+                "a",
+                &json!({"id": "a", "email": "me@example.test", "provider": "imap", "folders": folders}),
+            )
+            .unwrap();
+        let acct = "a".to_string();
+        store.set_ask_before_pictures(true).unwrap();
+
+        let kelvin_addr = "\u{212A}ate@example.com";
+        let html = r#"<p>Look</p><img src="https://img.example.test/p.png" width="100" height="50">"#;
+        let msg_id = "kelvin-msg-1".to_string();
+        store
+            .ingest(
+                &acct,
+                &msg_id,
+                json!({
+                    "folder": "Inbox",
+                    "from": {"emailAddress": {"name": "Kate", "address": kelvin_addr}},
+                    "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+                    "subject": "Kelvin test",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "body": {"content": "Look"},
+                    "html": html,
+                    "pictureHtml": html,
+                }),
+                &[],
+            )
+            .unwrap();
+
+        let ui = Desktop::new().unwrap();
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let reader = crate::reader::Reader::manual_with_pictures(store.clone(), ui.as_weak());
+        let mut w = Workspace::new(reader, store.accounts().unwrap()).unwrap();
+        w.conversations = false;
+        w.refresh(&ui).unwrap();
+        let mut pj = None;
+        let (lg, lq) = w.reader.take(Lane::List).expect("list request queued");
+        let list_res = crate::reader::read(&store, lq, lg, &mut pj, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::List, lg, list_res);
+        let (dg, dq) = w.reader.take(Lane::Detail).expect("detail request queued");
+        let detail_res = crate::reader::read(&store, dq, dg, &mut pj, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg, detail_res);
+        assert_eq!(
+            crate::store::val(&w.selected, "/id"),
+            msg_id,
+            "Kelvin message must be selected"
+        );
+
+        // 1. Real action "Always allow pictures" on Kelvin-sign sender MUST NOT save permission
+        //    for kate@example.com (a different person!), must save nothing, show pictures at most
+        //    once, and explain why!
+        w.command("Always allow pictures", &ui).unwrap();
+        let (dg2, dq2) = w.reader.take(Lane::Detail).expect("detail reload queued after Always allow");
+        let mut pj_once = None;
+        let detail_once = crate::reader::read(&store, dq2, dg2, &mut pj_once, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg2, detail_once);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            !store.pictures_allowed(&acct, "kate@example.com", false).unwrap(),
+            "X2: Always allow pictures on Kelvin-sign Kate MUST NEVER save permission for kate@example.com"
+        );
+        assert!(
+            !store.pictures_allowed(&acct, kelvin_addr, false).unwrap(),
+            "X2: Always allow pictures on Kelvin-sign Kate must save nothing"
+        );
+        assert!(
+            !ui.get_status().is_empty(),
+            "X2: Always allow pictures on untrustable sender must explain why permission wasn't saved"
+        );
+
+        // 2. Real action "Block pictures" on Kelvin-sign sender MUST store something that really
+        //    blocks Kelvin-sign Kate without blocking clean kate@example.com!
+        w.command("Block pictures", &ui).unwrap();
+        let (dg3, dq3) = w.reader.take(Lane::Detail).expect("detail reload queued after Block pictures");
+        let mut pj_blk = None;
+        let detail_blk = crate::reader::read(&store, dq3, dg3, &mut pj_blk, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w, &ui, Lane::Detail, dg3, detail_blk);
+        // Wait briefly for the real picture worker to commit the permission op.
+        for _ in 0..20 {
+            if store.is_picture_blocked(&acct, kelvin_addr).unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            store.is_picture_blocked(&acct, kelvin_addr).unwrap(),
+            "X2: Block pictures on Kelvin-sign sender must store an entry that really blocks it"
+        );
+        assert!(
+            !store.is_picture_blocked(&acct, "kate@example.com").unwrap(),
+            "X2: Block pictures on Kelvin-sign sender must NOT block clean kate@example.com"
+        );
+
+        // 3. Real action "Never block sender" on Kelvin-sign sender must refuse cleanly!
+        assert!(
+            w.command("Never block sender", &ui).is_err(),
+            "X2: Never block sender on Kelvin-sign sender must be refused"
+        );
+        assert!(!store.is_safe_sender(&acct, "kate@example.com").unwrap());
+
+        // 4. Real action "Block sender" on Kelvin-sign sender -> execute returned job ->
+        //    must store something that REALLY blocks Kelvin-sign Kate and moves her mail to Junk,
+        //    without blocking clean kate@example.com!
+        let block_job = w
+            .command("Block sender", &ui)
+            .expect("X2: Block sender on Kelvin-sign sender must be allowed")
+            .expect("Block sender must return a job");
+        let res = crate::jobs::execute(&store, &acct, block_job).unwrap();
+        assert!(res["ok"] == true, "block job failed: {res}");
+        assert!(
+            store.is_blocked_sender(&acct, kelvin_addr).unwrap(),
+            "X2: Block sender must store something that really blocks Kelvin-sign Kate"
+        );
+        assert!(
+            !store.is_blocked_sender(&acct, "kate@example.com").unwrap(),
+            "X2: Blocking Kelvin-sign Kate must NOT block innocent kate@example.com"
+        );
+        let moved = store.record(&acct, "Mail", &msg_id).unwrap();
+        assert!(
+            crate::store::val(&moved, "/folder").eq_ignore_ascii_case("junk"),
+            "X2: Block sender on Kelvin-sign Kate must move her inbox mail to Junk (got {})",
+            crate::store::val(&moved, "/folder")
+        );
     }
 
     #[test]

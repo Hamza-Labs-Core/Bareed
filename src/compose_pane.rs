@@ -608,7 +608,8 @@ impl DraftSession {
         doc.default_rtl = init.default_rtl;
         let doc_pics = doc.pictures();
         let bytes: u64 = init.files.iter().map(|f| f.size).sum();
-        let show_cc_bcc = !init.cc.trim().is_empty() || !init.bcc.trim().is_empty();
+        let show_cc_bcc = !crate::provider::mime::trim_mailbox_edge(&init.cc).is_empty()
+            || !crate::provider::mime::trim_mailbox_edge(&init.bcc).is_empty();
         let mut picture_sizes = HashMap::new();
         let mut picture_vault = HashMap::new();
         let mut vault_seq = 0u64;

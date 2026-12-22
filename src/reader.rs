@@ -262,6 +262,25 @@ impl Reader {
         let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
         Self { generations: Default::default(), list: slot(), detail: slot(), pictures: None, threads: vec![] }
     }
+    /// A manual reader whose picture permission/fetch worker is live against `store`.
+    #[cfg(test)]
+    pub fn manual_with_pictures(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
+        let generations = Arc::new(Generations::default());
+        let (pictures, picture_thread) = crate::pictures::Worker::new(
+            store,
+            ui,
+            generations.detail_epoch(),
+            generations.picture_epoch(),
+        );
+        let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
+        Self {
+            generations,
+            list: slot(),
+            detail: slot(),
+            pictures: Some(pictures),
+            threads: vec![picture_thread],
+        }
+    }
     /// The newest request of `lane` not yet taken, while it is current.
     #[cfg(test)]
     pub fn take(&self, lane: Lane) -> Option<(u64, Query)> {
@@ -297,7 +316,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::Detail(i, value, interim))) => {
             let blocked = value["pictureBlock"].as_str().map(str::to_owned);
             let expected = blocked.is_none();
-            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            let sender = value.pointer("/from/emailAddress/address").and_then(Value::as_str).unwrap_or("").trim().to_owned();
             let result = w.detail_arrived(generation, i, value, ui);
             if result.is_ok() {
                 // Pictures already shown were allowed: only the worker may take them back.

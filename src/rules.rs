@@ -461,7 +461,7 @@ pub fn pattern_help(field: &str, op: &str) -> &'static str {
 /// Case-folds an address as received WITHOUT stripping hidden characters and WITHOUT
 /// folding confusable/compatibility characters (e.g. Kelvin `\u{212A}`, long s `\u{017F}`,
 /// full-width ASCII) into ASCII letters (R2).
-fn fold_address_raw(s: &str) -> String {
+pub(crate) fn fold_address_raw(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_ascii() {
@@ -778,13 +778,13 @@ pub fn migrate_sweep_rule(rule: &Value) -> Value {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
+        .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         .or_else(|| {
             rule["conditions"]
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|c| c["value"].as_str())
-                .map(|s| s.trim().to_lowercase())
+                .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         })
         .unwrap_or_default();
     let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
@@ -908,9 +908,16 @@ impl Conditions {
         if self.none {
             return false;
         }
-        // T2: check sender trust eligibility ONCE per message before evaluating ANY
-        // trust-granting rule, whatever its conditions (including any-of subject rules).
-        if self.trust_granting && crate::junk::RawSender::from_message(msg).trust_key().is_none() {
+        // T2 & X3: check sender trust eligibility ONCE per message before evaluating ANY
+        // trust-granting rule. Treat a missing/empty From separately from a forbidden
+        // (spoofed/hidden-char) sender so a subject-based not-junk rule still matches when
+        // From is missing, while any sender-based trust check still refuses empty senders.
+        if self.trust_granting
+            && matches!(
+                crate::junk::RawSender::from_message(msg).check_trust(),
+                crate::junk::SenderCheck::Forbidden
+            )
+        {
             return false;
         }
         let tg = self.trust_granting;
@@ -1150,14 +1157,14 @@ pub fn only_sender(rule: &Value) -> Option<(String, bool)> {
 /// returned, for the reader to decide on.
 pub fn find_existing_sweep_rule<'a>(
     rules: &'a [Value],
-    sender: &str,
+    sender: crate::junk::RawSender<'_>,
     match_domain: bool,
     folder: &str,
 ) -> Option<&'a Value> {
     let target = if match_domain {
-        sender_domain(sender)?
+        sender_domain(sender.as_raw())?
     } else {
-        sender.trim().to_lowercase()
+        fold_address_raw(sender.as_raw())
     };
     if target.is_empty() {
         return None;
@@ -1171,7 +1178,7 @@ pub fn find_existing_sweep_rule<'a>(
         }
         // Only a rule for this one sender: one that takes other mail too
         // can't be turned into a Sweep of it.
-        only_sender(&migrate_sweep_rule(raw)) == Some((target.case_fold().collect(), match_domain))
+        only_sender(&migrate_sweep_rule(raw)) == Some((fold_address_raw(&target), match_domain))
     };
     rules
         .iter()
@@ -3075,5 +3082,55 @@ Bcc: keep-this-body-line@example.test\r\n";
             matched_rules_in(&Value::Null, &[any_not_junk_rule], &spoof_msg).is_empty(),
             "T2: matched_rules_in must never return a trust-granting rule for a confusable sender"
         );
+    }
+
+    #[test]
+    fn x3_not_junk_subject_rule_matches_missing_from_but_refuses_forbidden_from() {
+        let now = Utc::now().timestamp_micros();
+        let subject_not_junk = json!({
+            "id": "r-subj-notjunk",
+            "enabled": true,
+            "mode": "all",
+            "conditions": [{"field": "subject", "op": "contains", "value": "Receipt"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "inbox", "report": "notJunk"}],
+        });
+
+        let missing_from_msg = json!({
+            "id": "m-nofrom",
+            "folder": "junk",
+            "subject": "Your Receipt #42",
+        });
+        let empty_from_msg = json!({
+            "id": "m-emptyfrom",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": ""}},
+            "subject": "Your Receipt #43",
+        });
+        let forbidden_from_msg = json!({
+            "id": "m-badfrom",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "a\u{200B}lice@example.com"}},
+            "subject": "Your Receipt #44",
+        });
+
+        assert!(
+            Conditions::of(&subject_not_junk).meets(&missing_from_msg, now),
+            "X3: subject-based not-junk rule must still match when From is missing"
+        );
+        assert!(
+            Conditions::of(&subject_not_junk).meets(&empty_from_msg, now),
+            "X3: subject-based not-junk rule must still match when From is empty"
+        );
+        assert!(
+            !Conditions::of(&subject_not_junk).meets(&forbidden_from_msg, now),
+            "X3: subject-based not-junk rule must STILL refuse forbidden confusable From"
+        );
+        // Anything that trusts by sender still refuses empty From!
+        let senders = crate::junk::Senders {
+            safe: vec!["@example.com".into()],
+            blocked: vec![],
+        };
+        assert!(!senders.sender_may_be_trusted(crate::junk::RawSender::new("")));
     }
 }

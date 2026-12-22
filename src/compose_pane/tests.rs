@@ -4380,3 +4380,32 @@ fn t9_live_recipient_input_with_tab_blocks_send_without_trimming() {
         "T9: Send must be blocked when live recipient input contains a tab"
     );
 }
+
+#[test]
+fn x6_hidden_invalid_cc_or_bcc_expands_cc_bcc_row() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    // Draft with only a tab in Cc (invalid hidden value): show_cc_bcc MUST be true so it's visible!
+    let mut init_cc = sample_init("a1", "sample");
+    init_cc.cc = "\t".into();
+    let id1 = open_draft(init_cc, None);
+    assert!(
+        with_session(id1, |s| s.show_cc_bcc).unwrap(),
+        "X6: draft with tab-only Cc must expand Cc/Bcc row so hidden invalid value is visible"
+    );
+    assert!(ui.get_compose_view().show_cc_bcc);
+    close_all();
+
+    // Same for Bcc with spaces + tab!
+    let mut init_bcc = sample_init("a1", "sample");
+    init_bcc.bcc = " \t ".into();
+    let id2 = open_draft(init_bcc, None);
+    assert!(
+        with_session(id2, |s| s.show_cc_bcc).unwrap(),
+        "X6: draft with spaces+tab Bcc must expand Cc/Bcc row so hidden invalid value is visible"
+    );
+    assert!(ui.get_compose_view().show_cc_bcc);
+}

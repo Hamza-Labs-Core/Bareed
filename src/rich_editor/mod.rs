@@ -226,8 +226,21 @@ impl Block {
 
     #[inline]
     pub(crate) fn approx_heap_bytes(&self) -> usize {
+        let span_strings: usize = self
+            .spans
+            .iter()
+            .map(|s| {
+                s.style.font_family.as_deref().map_or(0, str::len)
+                    + s.style.link.as_deref().map_or(0, str::len)
+                    + s.style
+                        .picture
+                        .as_ref()
+                        .map_or(0, |p| p.id.len() + p.alt.len())
+            })
+            .sum();
         self.text.len()
             + self.spans.len().saturating_mul(std::mem::size_of::<TextSpan>())
+            + span_strings
             + std::mem::size_of::<Block>()
     }
 
@@ -730,11 +743,42 @@ impl RichDocument {
         self.cached_arc_versions.clear();
     }
 
+    /// Asserts structural and byte-cache invariants on `self` (X1).
+    fn assert_invariants(&self) {
+        let exact_text_bytes: usize = self.blocks.iter().map(|b| b.text.len()).sum();
+        debug_assert_eq!(
+            self.cached_text_bytes, exact_text_bytes,
+            "X1: cached_text_bytes ({}) != full recount ({exact_text_bytes})",
+            self.cached_text_bytes
+        );
+        debug_assert!(
+            Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok(),
+            "document exceeded projected size limit"
+        );
+        for b in &self.blocks {
+            if b.kind == BlockKind::HorizontalRule {
+                debug_assert!(
+                    b.text.is_empty() && b.spans.is_empty(),
+                    "X1: HorizontalRule block must hold no text or spans"
+                );
+            }
+            for s in &b.spans {
+                if s.style.picture.is_some() {
+                    debug_assert!(
+                        b.text.get(s.start..s.end) == Some("\u{FFFC}"),
+                        "X1: picture span must anchor strictly to U+FFFC"
+                    );
+                }
+            }
+        }
+    }
+
     /// Single checked commit choke-point for every edit that mutates document blocks (T5 & T10):
     /// 1. Validates `(projected_blocks, projected_bytes)` BEFORE touching IME or state (T10).
     /// 2. Only when valid, cancels any active IME (restoring pre-composition state),
     ///    pushes undo (bounded by `MAX_UNDO_BYTES`), runs `apply`, updates `cached_text_bytes`
-    ///    and `revision`, and asserts the size & byte-cache invariants.
+    ///    and `revision`, enforces divider/picture-only block invariants (X1), and asserts
+    ///    the size & byte-cache invariants.
     pub(super) fn commit_checked_edit<R>(
         &mut self,
         projected_blocks: usize,
@@ -753,13 +797,22 @@ impl RichDocument {
         } else {
             self.cached_text_bytes.saturating_sub(text_delta.unsigned_abs())
         };
+        // X1: Enforce that a divider (HorizontalRule) block never retains text or spans.
+        for b in &mut self.blocks {
+            if b.kind == BlockKind::HorizontalRule && (!b.text.is_empty() || !b.spans.is_empty()) {
+                debug_assert!(
+                    false,
+                    "X1 invariant violated: HorizontalRule block must hold no text or spans"
+                );
+                self.cached_text_bytes = self.cached_text_bytes.saturating_sub(b.text.len());
+                b.text.clear();
+                b.spans.clear();
+                b.touch();
+            }
+        }
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
-        debug_assert_eq!(
-            self.cached_text_bytes,
-            self.blocks.iter().map(|b| b.text.len()).sum::<usize>()
-        );
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+        self.assert_invariants();
         Ok(out)
     }
 
@@ -783,10 +836,29 @@ impl RichDocument {
                 mid_bytes += b.text.len();
             }
             let tail = blocks[end.block].slice(end.offset, blocks[end.block].text.len());
-            let cur_len = blocks[start.block].text.len();
-            blocks[start.block].delete_range(start.offset, cur_len);
-            blocks.drain(start.block + 1..=end.block);
-            blocks[start.block].append_block(&tail);
+            if blocks[start.block].kind == BlockKind::HorizontalRule {
+                // X1: Never append surviving paragraph text onto a divider block;
+                // replace the divider with the surviving normal text block (or keep
+                // an empty divider if the selection also ended on a divider).
+                blocks.drain(start.block + 1..=end.block);
+                if tail.kind == BlockKind::HorizontalRule {
+                    blocks[start.block] = Block {
+                        kind: BlockKind::HorizontalRule,
+                        ..Block::default()
+                    };
+                } else {
+                    let mut kept = tail;
+                    kept.touch();
+                    blocks[start.block] = kept;
+                }
+            } else {
+                let cur_len = blocks[start.block].text.len();
+                blocks[start.block].delete_range(start.offset, cur_len);
+                blocks.drain(start.block + 1..=end.block);
+                if tail.kind != BlockKind::HorizontalRule {
+                    blocks[start.block].append_block(&tail);
+                }
+            }
             start_tail + mid_bytes + end.offset
         };
         *selection = DocSelection::collapsed(start);
@@ -877,7 +949,15 @@ impl RichDocument {
                 .saturating_add(pre.blocks.len().saturating_sub(1));
             let blocks_after_del = pre.blocks.len().saturating_sub(sel_block_span);
             let bytes_after_del = pre_total_bytes.saturating_sub(sel_bytes);
-            let start_kind = pre.blocks[start.block].kind;
+            // X1: when a cross-block selection starts on a divider, deletion replaces the
+            // divider with the tail of `end.block`, so the resulting block has `end.block`'s kind.
+            let start_kind = if start.block != end.block
+                && pre.blocks[start.block].kind == BlockKind::HorizontalRule
+            {
+                pre.blocks[end.block].kind
+            } else {
+                pre.blocks[start.block].kind
+            };
             let caret_is_hr = start_kind == BlockKind::HorizontalRule;
             let before_len = start.offset;
             let after_len = pre.blocks[end.block].text.len().saturating_sub(end.offset);
@@ -896,7 +976,13 @@ impl RichDocument {
         let (start, end) = self.selection.ordered();
         let blocks_after_del = self.blocks.len().saturating_sub(self.selected_block_span());
         let bytes_after_del = self.total_bytes().saturating_sub(self.selected_bytes());
-        let start_kind = self.blocks[start.block].kind;
+        let start_kind = if start.block != end.block
+            && self.blocks[start.block].kind == BlockKind::HorizontalRule
+        {
+            self.blocks[end.block].kind
+        } else {
+            self.blocks[start.block].kind
+        };
         let caret_is_hr = start_kind == BlockKind::HorizontalRule;
         let before_len = start.offset;
         let after_len = self.blocks[end.block].text.len().saturating_sub(end.offset);
@@ -1046,6 +1132,40 @@ impl RichDocument {
         }
     }
 
+    /// Recounts exact retained heap memory across `undo_stack`, counting each unique
+    /// shared `Arc<Block>` once (including span style strings) plus per-snapshot Vec pointers (X4).
+    fn recount_undo_retained_bytes(&self) -> usize {
+        let mut seen: HashSet<*const Block> = HashSet::new();
+        let mut total = 0usize;
+        for snap in &self.undo_stack {
+            total = total.saturating_add(
+                snap.blocks
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Arc<Block>>()),
+            );
+            for b in &snap.blocks {
+                if seen.insert(Arc::as_ptr(b)) {
+                    total = total.saturating_add(b.approx_heap_bytes());
+                }
+            }
+        }
+        total
+    }
+
+    /// Evicts oldest undo snapshots until both `MAX_UNDO` and `MAX_UNDO_BYTES` hold,
+    /// recounting exact unique retained memory on every eviction (X4).
+    fn enforce_undo_budget(&mut self) {
+        if self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES {
+            self.undo_retained_bytes = self.recount_undo_retained_bytes();
+            while self.undo_stack.len() > 1
+                && (self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES)
+            {
+                self.undo_stack.remove(0);
+                self.undo_retained_bytes = self.recount_undo_retained_bytes();
+            }
+        }
+    }
+
     fn push_undo(&mut self, group: EditGroup) {
         let should_push = match (self.last_group, group) {
             (EditGroup::TypingWord, EditGroup::TypingWord) if !self.undo_stack.is_empty() => false,
@@ -1054,17 +1174,16 @@ impl RichDocument {
         };
         if should_push {
             let snap = self.snapshot();
-            self.undo_retained_bytes = self.undo_retained_bytes.saturating_add(snap.delta_bytes);
+            self.undo_retained_bytes = self
+                .undo_retained_bytes
+                .saturating_add(snap.delta_bytes)
+                .saturating_add(
+                    snap.blocks
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Arc<Block>>()),
+                );
             self.undo_stack.push(snap);
-            // T7: bound undo history by BOTH entry count and MAX_UNDO_BYTES (64 MiB),
-            // always retaining at least the latest step.
-            while self.undo_stack.len() > 1
-                && (self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES)
-            {
-                let dropped = self.undo_stack.remove(0);
-                self.undo_retained_bytes =
-                    self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
-            }
+            self.enforce_undo_budget();
         }
         self.redo_stack.clear();
         self.last_group = group;
@@ -1093,7 +1212,7 @@ impl RichDocument {
             return false;
         }
         let prev = self.undo_stack.pop().unwrap();
-        self.undo_retained_bytes = self.undo_retained_bytes.saturating_sub(prev.delta_bytes);
+        self.undo_retained_bytes = self.recount_undo_retained_bytes();
         let cur = self.snapshot();
         self.redo_stack.push(cur);
         self.cached_arc_versions = prev.blocks.iter().map(|b| b.version).collect();
@@ -1106,7 +1225,7 @@ impl RichDocument {
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
         self.clamp_selection();
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+        self.assert_invariants();
         true
     }
 
@@ -1129,15 +1248,10 @@ impl RichDocument {
         }
         let next = self.redo_stack.pop().unwrap();
         let cur = self.snapshot();
-        self.undo_retained_bytes = self.undo_retained_bytes.saturating_add(cur.delta_bytes);
         self.undo_stack.push(cur);
-        while self.undo_stack.len() > 1
-            && (self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES)
-        {
-            let dropped = self.undo_stack.remove(0);
-            self.undo_retained_bytes =
-                self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
-        }
+        // X4: recount actual unique memory kept on redo and enforce MAX_UNDO_BYTES.
+        self.undo_retained_bytes = self.recount_undo_retained_bytes();
+        self.enforce_undo_budget();
         self.cached_arc_versions = next.blocks.iter().map(|b| b.version).collect();
         self.cached_block_arcs = next.blocks.clone();
         self.blocks = next.blocks.into_iter().map(|b| (*b).clone()).collect();
@@ -1148,7 +1262,7 @@ impl RichDocument {
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
         self.clamp_selection();
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+        self.assert_invariants();
         true
     }
 
@@ -1549,6 +1663,7 @@ impl RichDocument {
             self.delete_selection_raw();
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
+            self.assert_invariants();
             return;
         }
         let pos = self.selection.focus;
@@ -1564,6 +1679,7 @@ impl RichDocument {
                 self.selection = DocSelection::collapsed(DocPos::new(prev, off));
             }
             self.revision = self.revision.wrapping_add(1);
+            self.assert_invariants();
             return;
         }
         if pos.offset > 0 {
@@ -1576,6 +1692,7 @@ impl RichDocument {
             self.selection = DocSelection::collapsed(DocPos::new(pos.block, prev));
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
+            self.assert_invariants();
             return;
         }
         // At column 0: first exit list/quote or outdent before merging into previous block.
@@ -1627,6 +1744,7 @@ impl RichDocument {
             self.delete_selection_raw();
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
+            self.assert_invariants();
             return;
         }
         let pos = self.selection.focus;
@@ -2314,10 +2432,8 @@ impl RichDocument {
             })
         };
         if let Some(last_bad) = self.undo_stack.iter().rposition(state_uses_evicted) {
-            for dropped in self.undo_stack.drain(..=last_bad) {
-                self.undo_retained_bytes =
-                    self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
-            }
+            self.undo_stack.drain(..=last_bad);
+            self.undo_retained_bytes = self.recount_undo_retained_bytes();
         }
         if let Some(last_bad) = self.redo_stack.iter().rposition(state_uses_evicted) {
             self.redo_stack.drain(..=last_bad);
@@ -2325,28 +2441,16 @@ impl RichDocument {
     }
 
     /// Commits IME text as a single undoable edit, returning an error if it exceeds limits.
+    /// X5: checks projected size BEFORE cancelling `self.ime` so an oversized commit
+    /// preserves the active composition intact instead of dropping it.
     pub fn try_ime_commit(&mut self, committed: &str) -> std::result::Result<(), &'static str> {
-        let had_ime = if let Some(ime) = self.ime.take() {
-            // Restore pre-composition state first so undo captures the exact pre-IME state.
-            self.cached_arc_versions = ime.pre_state.blocks.iter().map(|b| b.version).collect();
-            self.cached_block_arcs = ime.pre_state.blocks.clone();
-            self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
-            self.cached_text_bytes = ime.pre_state.total_text_bytes;
-            self.selection = ime.pre_state.selection;
-            true
-        } else {
-            false
-        };
         if !committed.is_empty() {
-            let res = self.try_insert_text(committed);
-            if res.is_err() && had_ime {
-                // Q6: ensure layout & a11y repaint even when commit overflows after clearing preedit.
-                self.revision = self.revision.wrapping_add(1);
-            }
-            res
+            // `try_insert_text` computes projected size against `ime.pre_state` and only
+            // cancels `self.ime` inside `commit_checked_edit` once the size check passes.
+            self.try_insert_text(committed)
         } else {
-            if had_ime {
-                self.revision = self.revision.wrapping_add(1);
+            if self.ime.is_some() {
+                self.ime_cancel();
             }
             Ok(())
         }
@@ -2600,6 +2704,11 @@ impl RichDocument {
     #[cfg(test)]
     pub fn undo_retained_bytes_for_test(&self) -> usize {
         self.undo_retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn undo_len_for_test(&self) -> usize {
+        self.undo_stack.len()
     }
 
     #[cfg(test)]

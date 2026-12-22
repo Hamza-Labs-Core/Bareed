@@ -48,6 +48,15 @@ pub struct RawSender<'a>(&'a str);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TrustKey(String);
 
+/// Result of classifying a [`RawSender`] for trust decisions (X3):
+/// distinguishes a missing/blank `From` header from a forbidden/spoofed sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SenderCheck {
+    Empty,
+    Trusted(TrustKey),
+    Forbidden,
+}
+
 impl<'a> RawSender<'a> {
     pub fn new(raw: &'a str) -> Self {
         Self(raw)
@@ -63,6 +72,20 @@ impl<'a> RawSender<'a> {
 
     pub fn as_raw(&self) -> &'a str {
         self.0
+    }
+
+    /// Classifies this sender for trust decisions (X3):
+    /// - `Empty`: missing or ASCII-space-only header (not a spoofed sender)
+    /// - `Trusted(key)`: clean sender eligible for trust decisions
+    /// - `Forbidden`: contains hidden, bidi, control, full-width, or spoofing characters
+    pub fn check_trust(&self) -> SenderCheck {
+        if self.0.is_empty() || self.0.chars().all(|c| c == ' ') {
+            return SenderCheck::Empty;
+        }
+        match self.trust_key() {
+            Some(k) => SenderCheck::Trusted(k),
+            None => SenderCheck::Forbidden,
+        }
     }
 
     /// Returns `Some(TrustKey)` ONLY if the unmodified raw sender has no hidden,
@@ -94,6 +117,26 @@ impl<'a> RawSender<'a> {
     /// attacker can never evade a block list (T1 & T2).
     pub fn block_key(&self) -> Option<String> {
         normalize_address(self.0).or_else(|| denial_normalize_address(self.0))
+    }
+
+    /// Returns the exact entry to store when the user explicitly blocks THIS sender (X2):
+    /// - For a clean address, its normalized `TrustKey` (`user@example.com`).
+    /// - For a confusable/look-alike sender (e.g. `\u{212A}ate@example.com` or `b\u{200B}ad@evil.test`),
+    ///   its non-spoofing-folded raw form (`\u{212A}ate@example.com`) so blocking it REALLY blocks
+    ///   that attacker without folding into and blocking an innocent clean user (`kate@example.com`)!
+    pub fn block_store_entry(&self) -> Option<String> {
+        if let Some(tk) = self.trust_address() {
+            return Some(tk.as_str().to_owned());
+        }
+        self.block_key()?;
+        let cleaned = clean_raw(self.0);
+        if cleaned.is_empty()
+            || cleaned.len() > 320
+            || cleaned.contains(['\0', '\r', '\n'])
+        {
+            return None;
+        }
+        Some(crate::rules::fold_address_raw(cleaned))
     }
 }
 
@@ -209,6 +252,12 @@ fn entry(raw: &str) -> Option<String> {
     let domain = e.to_lowercase();
     valid_domain(&domain).then(|| format!("@{domain}"))
 }
+/// One blocked-list entry: accepts clean addresses/domains AND preserves stored
+/// confusable blocked addresses (`\u{212A}ate@example.com`) without folding them into
+/// an innocent user's address (X2).
+fn entry_for_blocked(raw: &str) -> Option<String> {
+    entry(raw).or_else(|| RawSender::new(raw).block_store_entry())
+}
 /// Whether list entry `e` covers `address` (normalized lower case): the same
 /// address, or an address in the domain or one of its subdomains.
 fn covers(e: &str, address: &str) -> bool {
@@ -235,11 +284,27 @@ impl Senders {
         }
         out
     }
+    fn parse_blocked(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for e in text
+            .split([',', ';', '\n', '\r', ' ', '\t'])
+            .filter_map(entry_for_blocked)
+        {
+            if out.len() >= MAX_ENTRIES {
+                break;
+            }
+            if seen.insert(e.clone()) {
+                out.push(e);
+            }
+        }
+        out
+    }
     /// The lists from the settings form. An entry in both stays safe only.
     pub fn from_text(blocked: &str, safe: &str) -> Self {
         let safe = Self::parse(safe);
         let safe_set: HashSet<&str> = safe.iter().map(String::as_str).collect();
-        let blocked = Self::parse(blocked)
+        let blocked = Self::parse_blocked(blocked)
             .into_iter()
             .filter(|e| !safe_set.contains(e.as_str()))
             .collect();
@@ -249,10 +314,11 @@ impl Senders {
     /// address entry decides first, then the domain entries; at each level
     /// safe beats blocked.
     ///
-    /// Security direction (T1 & T2): takes [`RawSender`] directly. Addresses
+    /// Security direction (T1, T2, X2): takes [`RawSender`] directly. Addresses
     /// containing hidden, bidi, control, full-width, or spoofing characters
-    /// NEVER match `safe` (exact or domain), while still matching `blocked`
-    /// (exact or domain) via `RawSender::block_key`.
+    /// NEVER match `safe` (exact or domain), while matching `blocked` either by
+    /// their exact raw stored entry (e.g. `\u{212A}ate@example.com`) OR via
+    /// `RawSender::block_key` (so blocking `bad@evil.test` still blocks `b\u{200B}ad@evil.test`).
     fn verdict_raw(&self, raw: RawSender<'_>) -> Option<bool> {
         if let Some(a) = raw.trust_address() {
             let a = a.as_str();
@@ -267,6 +333,11 @@ impl Senders {
                 return Some(false);
             }
             return domain(&self.blocked).then_some(true);
+        }
+        if let Some(exact) = raw.block_store_entry() {
+            if self.blocked.iter().any(|e| e == &exact) {
+                return Some(true);
+            }
         }
         let d = raw.block_key()?;
         if self.blocked.iter().any(|e| e == &d) {
@@ -300,6 +371,11 @@ impl Senders {
         if !self.sender_is_blocked(raw) {
             return None;
         }
+        if let Some(exact) = raw.block_store_entry() {
+            if self.blocked.iter().any(|e| e == &exact) {
+                return None;
+            }
+        }
         let a = raw.block_key()?;
         if self.blocked.iter().any(|e| e == &a) {
             return None;
@@ -309,23 +385,31 @@ impl Senders {
             .find(|e| e.starts_with('@') && covers(e, &a))
             .map(String::as_str)
     }
-    /// Blocks one address: it joins the blocked senders and leaves the safe
-    /// ones. A safe domain entry stays; the address entry beats it.
-    pub fn block(&mut self, address: &str) -> Result<(), &'static str> {
-        let e = normalize_address(address).ok_or(NO_ADDRESS)?;
+    /// Blocks one [`RawSender`] (X2): stores the clean `TrustKey` for normal senders
+    /// or the non-spoofing-folded raw form for confusables so blocking a look-alike
+    /// attacker really blocks them without blocking an innocent user.
+    pub fn block_raw(&mut self, raw: RawSender<'_>) -> Result<(), &'static str> {
+        let e = raw.block_store_entry().ok_or(NO_ADDRESS)?;
         if !self.blocked.contains(&e) && self.blocked.len() >= MAX_ENTRIES {
             return Err(BLOCKED_FULL);
         }
-        self.safe.retain(|s| s != &e);
+        if raw.trust_address().is_some() {
+            self.safe.retain(|s| s != &e);
+        }
         if !self.blocked.contains(&e) {
             self.blocked.push(e);
         }
         Ok(())
     }
-    /// Trusts one address: it joins the safe senders and leaves the blocked
-    /// ones. A blocked domain entry stays; the address entry beats it.
-    pub fn trust(&mut self, address: &str) -> Result<(), &'static str> {
-        let e = normalize_address(address).ok_or(NO_ADDRESS)?;
+    /// Removes one [`RawSender`] from the blocked list (X2).
+    pub fn unblock_raw(&mut self, raw: RawSender<'_>) {
+        if let Some(e) = raw.block_store_entry() {
+            self.blocked.retain(|b| b != &e);
+        }
+    }
+    /// Trusts one [`RawSender`] (X2): refuses confusable/hidden-character senders.
+    pub fn trust_raw(&mut self, raw: RawSender<'_>) -> Result<(), &'static str> {
+        let e = raw.trust_address().ok_or(NO_ADDRESS)?.as_str().to_owned();
         if !self.safe.contains(&e) && self.safe.len() >= MAX_ENTRIES {
             return Err(SAFE_FULL);
         }
@@ -334,6 +418,16 @@ impl Senders {
             self.safe.push(e);
         }
         Ok(())
+    }
+    /// Blocks one address: it joins the blocked senders and leaves the safe
+    /// ones. A safe domain entry stays; the address entry beats it.
+    pub fn block(&mut self, address: &str) -> Result<(), &'static str> {
+        self.block_raw(RawSender::new(address))
+    }
+    /// Trusts one address: it joins the safe senders and leaves the blocked
+    /// ones. A blocked domain entry stays; the address entry beats it.
+    pub fn trust(&mut self, address: &str) -> Result<(), &'static str> {
+        self.trust_raw(RawSender::new(address))
     }
 }
 /// Paged editor state for large blocked/safe sender lists so each multi-line

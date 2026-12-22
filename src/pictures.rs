@@ -6141,16 +6141,18 @@ impl Worker {
                 for op in permissions.try_iter() {
                     match op {
                         PermissionOp::Pictures(account, sender, allow) => {
+                            let folded = crate::rules::fold_address_raw(&sender);
                             if !allow {
-                                if active_grant
-                                    .as_ref()
-                                    .is_some_and(|g| g.account == account && g.sender == sender)
-                                {
+                                if active_grant.as_ref().is_some_and(|g| {
+                                    g.account == account
+                                        && crate::rules::fold_address_raw(&g.sender) == folded
+                                }) {
                                     active_grant = None;
                                 }
                             }
-                            let result = store.picture_permission(&account, &sender, Some(allow));
-                            let key = (account, sender);
+                            let raw = crate::junk::RawSender::new(&sender);
+                            let result = store.picture_permission_raw(&account, raw, Some(allow));
+                            let key = (account, folded);
                             let error = match result {
                                 Ok(saved) if saved == allow => {
                                     denied.remove(&key);
@@ -6172,16 +6174,18 @@ impl Worker {
                         }
                         #[cfg(test)]
                         PermissionOp::BlockSender(account, sender, blocked) => {
+                            let folded = crate::rules::fold_address_raw(&sender);
                             if blocked {
-                                if active_grant
-                                    .as_ref()
-                                    .is_some_and(|g| g.account == account && g.sender == sender)
-                                {
+                                if active_grant.as_ref().is_some_and(|g| {
+                                    g.account == account
+                                        && crate::rules::fold_address_raw(&g.sender) == folded
+                                }) {
                                     active_grant = None;
                                 }
                             }
-                            let result = store.set_blocked_sender(&account, &sender, blocked);
-                            let key = (account, sender);
+                            let raw = crate::junk::RawSender::new(&sender);
+                            let result = store.set_blocked_sender_raw(&account, raw, blocked);
+                            let key = (account, folded);
                             let error = match result {
                                 Ok(saved) if saved == blocked => {
                                     denied_blocked_senders.remove(&key);
@@ -6788,7 +6792,7 @@ impl Worker {
         )
     }
     pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
-        let sender = sender.trim().to_lowercase();
+        // X2: preserve the raw sender all the way to the store (never lowercase here!).
         self.changes
             .send(PermissionOp::Pictures(account, sender, allow))
             .map_err(|_| crate::i18n::tr("Picture worker unavailable."))?;
@@ -6797,7 +6801,7 @@ impl Worker {
     }
     #[cfg(test)]
     pub fn block_sender(&self, account: String, sender: String, blocked: bool) -> Result<()> {
-        let sender = sender.trim().to_lowercase();
+        // X2: preserve the raw sender all the way to the store (never lowercase here!).
         self.changes
             .send(PermissionOp::BlockSender(account, sender, blocked))
             .map_err(|_| "Picture worker unavailable.")?;

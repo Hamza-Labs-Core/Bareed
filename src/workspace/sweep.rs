@@ -309,7 +309,7 @@ impl Workspace {
         else {
             return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
         };
-        let sender = val(v, "/from/emailAddress/address").trim().to_owned();
+        let sender = crate::junk::RawSender::from_message(v).as_raw().trim().to_owned();
         if sender.is_empty() || v["folder"] != self.folder {
             return Err(crate::i18n::tr("Choose a sender in this folder.").into());
         }
