@@ -2483,7 +2483,7 @@ fn server_sweep_refuses_a_look_alike_sender_on_every_provider() {
     use crate::workspace::sweep::build_server_sweep_change;
     let account = |provider: &str, google: bool| crate::store::Account { id: "a".into(), provider: provider.into(), google, ..Default::default() };
     for acct in [account("outlook", false), account("imap", true), account("proton-native", false), account("imap", false)] {
-        for sender in ["\u{212A}ate@example.com", "k\u{200B}ate@example.com"] {
+        for sender in ["\u{212A}ate@example.com", "k\u{200B}ate@example.com", "\u{3000}kate@example.com"] {
             assert!(build_server_sweep_change(&acct, sender, "Trash", "Trash", "trash", None).is_err(), "{} {sender:?}", acct.provider);
         }
         let (change, _) = build_server_sweep_change(&acct, " Kate@Example.com ", "Trash", "Trash", "trash", None).unwrap();

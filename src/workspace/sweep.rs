@@ -324,8 +324,8 @@ impl Workspace {
         else {
             return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
         };
-        let sender = crate::junk::RawSender::from_message(v).as_raw().trim().to_owned();
-        if sender.is_empty() || v["folder"] != self.folder {
+        let sender = crate::junk::RawSender::from_message(v).as_raw().trim_matches(' ').to_owned();
+        if sender.trim().is_empty() || v["folder"] != self.folder {
             return Err(crate::i18n::tr("Choose a sender in this folder.").into());
         }
         let mut folders: Vec<(String, String, String)> = self

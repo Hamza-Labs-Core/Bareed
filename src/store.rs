@@ -2395,7 +2395,10 @@ impl Store {
             }
             let account = String::from_utf8_lossy(parts[1]).into_owned();
             if let Ok(rec) = self.unpack(&raw) {
-                let addr = val(&rec, "/address").trim().to_lowercase();
+                // Same key as set_focused_override uses, so a look-alike never
+                // moves onto the genuine sender's choice.
+                let address = val(&rec, "/address");
+                let addr = crate::rules::fold_address_raw(address.trim_matches(' '));
                 if !addr.is_empty() {
                     let new_k = key(&["override", &account, &self.override_tag(&addr)]);
                     if old_k.as_ref() != new_k.as_slice() {
@@ -6693,10 +6696,11 @@ impl Store {
         if self.account_meta(ctx, account).is_sent(&val(msg, "/folder")) {
             for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                 for r in msg[field].as_array().into_iter().flatten() {
-                    let addr = val(r, "/emailAddress/address").trim().to_lowercase();
-                    if !addr.is_empty() {
+                    let raw = val(r, "/emailAddress/address");
+                    if let Some(trusted) = crate::junk::RawSender::new(&raw).trust_key() {
+                        let addr = trusted.as_str();
                         ctx.correspondents
-                            .insert(key(&["correspondent", account, &self.correspondent_tag(&addr)]));
+                            .insert(key(&["correspondent", account, &self.correspondent_tag(addr)]));
                         if let Some((_, dom)) = addr.rsplit_once('@') {
                             if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
                                 ctx.correspondent_domains.insert(
@@ -11985,7 +11989,7 @@ impl Store {
         override_tab: &str,
         corr_addr: &str,
     ) -> Result<()> {
-        let ov_addr = override_addr.trim().to_lowercase();
+        let ov_addr = crate::rules::fold_address_raw(override_addr.trim());
         let c_addr = corr_addr.trim().to_lowercase();
         let ov_rec = json!({"address": ov_addr, "name": "Legacy", "classifyAs": override_tab});
         self.db.put(key(&["override", account, &self.tag(&ov_addr)]), self.pack(&ov_rec))?;

@@ -8297,6 +8297,18 @@ fn legacy_imap_migration_classifies_using_sender_heuristics_headers_and_sent_cor
     assert!(s.is_correspondent(&acct, "noreply@trusted.test").unwrap(), "CC correspondents seeded from legacy Sent");
     assert!(!s.is_correspondent(&acct, "kate@example.test").unwrap(), "a look-alike never vouches for the real person");
     assert!(s.is_correspondent(&acct, "mixed@example.test").unwrap(), "case is still ignored");
+    // Mail arriving in Sent after the migration follows the same rule.
+    s.ingest(&acct, "sent-3", json!({
+        "folder": "Sent",
+        "subject": "Later",
+        "isRead": true,
+        "from": {"emailAddress": {"address": "me@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "\u{212A}im@example.test"}}, {"emailAddress": {"address": "Plain@Example.test"}}],
+        "body": {"content": "Hi"},
+        "receivedDateTime": "2026-12-08T12:00:00Z"
+    }), &[]).unwrap();
+    assert!(!s.is_correspondent(&acct, "kim@example.test").unwrap(), "new Sent mail to a look-alike never vouches for the real person");
+    assert!(s.is_correspondent(&acct, "plain@example.test").unwrap());
     let from = |a: &str| crate::focused::sender_address(&json!({"from": {"emailAddress": {"address": a}}}));
     assert_eq!(from(" Partner@Example.test "), "partner@example.test");
     assert!(!s.is_correspondent(&acct, &from("\u{212A}ate@example.test")).unwrap());
@@ -8906,6 +8918,8 @@ fn focused_hmac_domain_separation_and_legacy_key_migration() {
     // Simulate legacy pre-domain-separation keys alongside the existing new-domain override.
     s.write_legacy_focused_domain_keys(&imap, "promo@shop.test", "other", "friend1@example.test").unwrap();
     s.write_legacy_focused_domain_keys(&imap, "conflict@shop.test", "other", "friend2@example.test").unwrap();
+    // A legacy choice about a look-alike sender (Kelvin sign) stays with the look-alike.
+    s.write_legacy_focused_domain_keys(&imap, "\u{212A}ate@shop.test", "other", "friend2@example.test").unwrap();
     assert!(s.has_domain_key("override", &imap, b"conversation", "promo@shop.test").unwrap());
     assert!(s.has_domain_key("override", &imap, b"conversation", "conflict@shop.test").unwrap());
     assert!(s.has_domain_key("correspondent", &imap, b"conversation", "friend1@example.test").unwrap());
@@ -8924,6 +8938,8 @@ fn focused_hmac_domain_separation_and_legacy_key_migration() {
         Some("focused"),
         "existing new-domain override must not be overwritten by legacy key"
     );
+    assert_eq!(s.sender_override(&imap, "\u{212A}ate@shop.test").unwrap().as_deref(), Some("other"));
+    assert_eq!(s.sender_override(&imap, "kate@shop.test").unwrap(), None, "the genuine sender keeps no look-alike's choice");
     assert!(!s.has_domain_key("correspondent", &imap, b"conversation", "friend1@example.test").unwrap());
     assert!(!s.is_correspondent(&imap, "friend1@example.test").unwrap(), "seeding deferred off Store::open()");
     assert!(!s.is_correspondent(&imap, "friend2@example.test").unwrap(), "seeding deferred off Store::open()");
