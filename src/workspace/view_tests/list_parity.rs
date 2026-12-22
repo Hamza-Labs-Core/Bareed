@@ -1186,3 +1186,119 @@ fn pr68_compose_pane_coexists_with_multi_forward_context_menu_sweep_rule_body_se
     assert_eq!(cmd.as_str(), "Undo", "Ctrl+Z must work for list Undo once inline compose is hidden");
     assert_eq!(undo_hits.get(), 1);
 }
+
+#[test]
+fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blocking_plain_sender() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let kelvin_addr = "\u{212A}ate@example.com";
+    let plain_addr = "kate@example.com";
+
+    let mut plain_msg = message("Plain Kate hello", "Kate", "2026-03-03T10:00:00Z", "<p@x>", "");
+    plain_msg["from"] = json!({"emailAddress": {"name": "Kate", "address": plain_addr}});
+    let mut lookalike_msg = message("Lookalike Kate offer", "Kate", "2026-03-02T10:00:00Z", "<k@x>", "");
+    lookalike_msg["from"] = json!({"emailAddress": {"name": "Kate", "address": kelvin_addr}});
+
+    let mut v = View::new(false, &[("plain", plain_msg), ("lookalike", lookalike_msg)]);
+    let folders = json!([
+        {"id":"Inbox","name":"Inbox","role":"inbox"},
+        {"id":"Junk","name":"Junk","role":"junk"},
+        {"id":"Archive","name":"Archive","role":"archive"},
+        {"id":"Trash","name":"Trash","role":"trash"}
+    ]);
+    v.store
+        .save_config("a", &json!({"id":"a","email":"me@x.test","provider":"sample","folders":folders}))
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+
+    // Open "plain" so "lookalike" (row 1) is NOT the open message -> forces the deferred
+    // right-click open_intent -> finish_open_intent path.
+    assert_eq!(v.rows(), ["plain", "lookalike"]);
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.w.selected_id, "plain");
+
+    // 1. Right-click menu on the look-alike row offers "Block sender" (and Sweep / Create rule).
+    let before_menu = v.w.row_context(1);
+    assert!(before_menu.contains(&"Block sender"));
+    assert!(!before_menu.contains(&"Unblock sender"));
+    assert!(before_menu.contains(&"Sweep"));
+
+    // 2. Block the look-alike sender via the deferred right-click path.
+    assert!(v.w.row_command(1, "Block sender", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    let block_job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
+    assert_eq!(block_job["op"], "sender");
+    assert_eq!(block_job["body"]["list"], "blocked");
+    assert_eq!(block_job["body"]["messages"], json!(["lookalike"]));
+    crate::jobs::execute(&v.store, "a", block_job).unwrap();
+
+    // Look-alike is blocked, while plain kate@example.com stays UNBLOCKED!
+    assert!(
+        v.store.is_blocked_sender("a", kelvin_addr).unwrap(),
+        "look-alike Kelvin-sign sender must be blocked"
+    );
+    assert!(
+        !v.store.is_blocked_sender("a", plain_addr).unwrap(),
+        "plain kate@example.com must stay unblocked when look-alike is blocked"
+    );
+
+    // 3. Reload accounts and search All folders so both "plain" (Inbox) and "lookalike" (Junk)
+    // are listed; keep "plain" open so unblocking "lookalike" ALSO takes the deferred path.
+    v.w.accounts = v.store.accounts().unwrap();
+    v.ui.set_search_scope("All folders".into());
+    v.ui.set_search("Kate".into());
+    v.w.search(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.rows(), ["plain", "lookalike"]);
+    assert_eq!(v.w.selected_id, "plain");
+
+    let plain_menu = v.w.row_context(0);
+    assert!(plain_menu.contains(&"Block sender") && !plain_menu.contains(&"Unblock sender"));
+    let lookalike_menu = v.w.row_context(1);
+    assert!(
+        lookalike_menu.contains(&"Unblock sender") && !lookalike_menu.contains(&"Block sender"),
+        "blocked look-alike row must offer Unblock sender"
+    );
+
+    // 4. Unblock the look-alike sender from the deferred right-click menu.
+    assert!(v.w.row_command(1, "Unblock sender", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    let unblock_job = v.w.take_pending_deferred_job().expect("deferred Unblock sender job");
+    assert_eq!(unblock_job["op"], "sender");
+    assert_eq!(unblock_job["body"]["list"], "unblock");
+    assert_eq!(unblock_job["body"]["messages"], json!(["lookalike"]));
+    crate::jobs::execute(&v.store, "a", unblock_job).unwrap();
+
+    assert!(
+        !v.store.is_blocked_sender("a", kelvin_addr).unwrap(),
+        "look-alike Kelvin-sign sender must be unblocked"
+    );
+    assert!(!v.store.is_blocked_sender("a", plain_addr).unwrap());
+
+    // 5. Sweep from the deferred right-click menu on the look-alike carries the raw
+    // look-alike sender (not empty and not folded to plain kate@example.com).
+    v.w.accounts = v.store.accounts().unwrap();
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    assert!(v.w.row_command(1, "Sweep", &v.ui).unwrap().is_none());
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.ui.get_form(), "Sweep");
+    let sweep_sender = v.w.sweep.as_ref().expect("sweep state").sender.clone();
+    assert_eq!(sweep_sender, kelvin_addr, "Sweep must keep the raw look-alike sender");
+    let mut outlook_acct = v.w.current().clone();
+    outlook_acct.provider = "outlook".into();
+    let sweep_err = crate::workspace::sweep::build_server_sweep_change(
+        &outlook_acct,
+        &sweep_sender,
+        "Archive",
+        "Archive",
+        "archive",
+        None,
+    )
+    .expect_err("server Sweep rule must still refuse look-alike sender");
+    assert!(
+        sweep_err.to_string().contains("look-alike"),
+        "expected look-alike refusal from server Sweep, got: {sweep_err}"
+    );
+}

@@ -106,6 +106,9 @@ pub fn base_hmac(search_key: &[u8; 32]) -> SearchHmac {
 /// Collapses whitespace runs into single spaces so phrase queries match across
 /// line breaks and indentation.
 pub fn extract_body_text(msg: &Value) -> String {
+    if msg["pendingPurge"].is_string() {
+        return String::new();
+    }
     let raw = msg
         .pointer("/body/content")
         .and_then(Value::as_str)

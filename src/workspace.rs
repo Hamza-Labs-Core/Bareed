@@ -12730,10 +12730,9 @@ impl Workspace {
             {
                 return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
             }
-            let address = crate::junk::sender(&self.selected);
-            if address.is_empty() {
-                return Err(crate::i18n::tr(crate::junk::NO_ADDRESS).into());
-            }
+            let address = crate::junk::RawSender::from_message(&self.selected)
+                .block_store_entry()
+                .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
             let list = if action == "Block sender" { "blocked" } else { "unblock" };
             let messages = if captured_ids.is_empty() {
                 vec![self.selected_id.clone()]

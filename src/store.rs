@@ -9054,28 +9054,41 @@ impl Store {
                 && f.subject.iter().all(|w| title.contains(w));
         }
         if ok && (!f.words.is_empty() || !f.body.is_empty()) {
+            let pending_purge = v["pendingPurge"] == true;
             let title = if !f.words.is_empty() { norm("/title") } else { String::new() };
             let (sender, address) = if !f.words.is_empty() {
                 (norm("/sender"), norm("/address"))
             } else {
                 (String::new(), String::new())
             };
-            let preview = crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")));
+            let preview = if pending_purge {
+                String::new()
+            } else {
+                crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
+            };
             let brief_words_ok = f.words.iter().all(|w| {
                 title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
             });
             let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
             if !(brief_words_ok && brief_body_ok) {
-                if loaded_whole.is_none() {
-                    loaded_whole = Some(whole(&val(v, "/id"))?);
+                if pending_purge {
+                    ok = false;
+                } else {
+                    if loaded_whole.is_none() {
+                        loaded_whole = Some(whole(&val(v, "/id"))?);
+                    }
+                    let Some(m) = loaded_whole.as_ref().and_then(Option::as_ref) else {
+                        return Ok(false);
+                    };
+                    if m["pendingPurge"].is_string() {
+                        ok = false;
+                    } else {
+                        let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        ok = f.words.iter().all(|w| {
+                            title.contains(w) || sender.contains(w) || address.contains(w) || body.contains(w)
+                        }) && f.body.iter().all(|w| body.contains(w));
+                    }
                 }
-                let Some(m) = loaded_whole.as_ref().and_then(Option::as_ref) else {
-                    return Ok(false);
-                };
-                let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
-                ok = f.words.iter().all(|w| {
-                    title.contains(w) || sender.contains(w) || address.contains(w) || body.contains(w)
-                }) && f.body.iter().all(|w| body.contains(w));
             }
         }
         if !ok || (f.to.is_empty() && f.cc.is_empty() && !f.attachment) {

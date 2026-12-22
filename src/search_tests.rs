@@ -1090,3 +1090,105 @@ fn v3_audit_body_index_uses_single_snapshot_and_rechecks_before_deleting_orphans
         .any(|k| String::from_utf8_lossy(&k).contains("race-orphan"));
     assert!(!still_orphan, "genuine orphan must still be deleted");
 }
+
+#[test]
+fn final_review_pending_purge_excludes_retained_body_for_short_and_long_queries_until_failure_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@x.test",
+            "provider": "imap",
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "role": "inbox", "verified": true},
+                {"id": "Trash", "name": "Trash", "role": "trash", "verified": true}
+            ]
+        }),
+    )
+    .unwrap();
+    s.folder_coverage(
+        "a",
+        "Trash",
+        &json!({"read": true, "move": true, "purge": true, "verified": true, "validity": 7}),
+    )
+    .unwrap();
+
+    let mut m = message(
+        "Trash",
+        "Status update",
+        "Ann",
+        "Bo",
+        "2026-03-10T10:00:00Z",
+        true,
+        false,
+        false,
+    );
+    m["remote"] = json!("uid-1");
+    m["body"]["content"] = json!("Notes about zx and quasar token.");
+    s.ingest("a", "p1", m, &[]).unwrap();
+
+    let trash_scope = Scope::Folder("Trash".into());
+    for q in ["zx", "body:zx", "quasar", "body:quasar", "Status zx"] {
+        assert_eq!(ids(&s, &Scope::All, q), ["p1"], "before purge: All {q}");
+        assert_eq!(ids(&s, &trash_scope, q), ["p1"], "before purge: Trash {q}");
+    }
+
+    // Queue permanent deletion on the remote account without server confirmation yet.
+    let snap = s.folder_snapshot("a").unwrap();
+    let mut ev = s
+        .start_folder(
+            "a",
+            &json!({
+                "folder": "provider:Trash",
+                "incarnation": snap["incarnation"],
+                "revision": snap["revision"],
+                "offline": true,
+                "expectedMode": "purge",
+                "onlyMessage": "p1",
+            }),
+            false,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(ev["phase"], "confirm");
+    ev = s.folder_command("a", &ev, "folder-confirm").unwrap();
+    while ev["more"] == true {
+        ev = s.folder_command("a", &ev, "folder-step").unwrap();
+    }
+    assert_eq!(ev["phase"], "queued");
+
+    // The message is still on disk with its retained body while awaiting server confirmation,
+    // but search MUST exclude its body across both short-query fallback and Bloom paths.
+    let queued_rec = s.record("a", "Mail", "p1").unwrap();
+    assert!(queued_rec["pendingPurge"].is_string());
+    assert!(queued_rec["body"]["content"].as_str().unwrap().contains("zx"));
+    assert!(
+        crate::body_index::extract_body_text(&queued_rec).is_empty(),
+        "extract_body_text must return empty for pendingPurge records"
+    );
+    for q in ["zx", "body:zx", "quasar", "body:quasar", "Status zx"] {
+        assert!(
+            ids(&s, &Scope::All, q).is_empty(),
+            "pendingPurge retained body must not match All query {q}"
+        );
+        assert!(
+            ids(&s, &trash_scope, q).is_empty(),
+            "pendingPurge retained body must not match Trash query {q}"
+        );
+    }
+
+    // When the server refuses the purge and the message returns, its body becomes searchable again.
+    let pending = s.pending("a").unwrap();
+    assert_eq!(pending.len(), 1);
+    let (pk, pv) = &pending[0];
+    s.settle_folder("a", pk, pv, &json!({"refused": true, "reason": "Permission denied"}))
+        .unwrap();
+    let restored = s.record("a", "Mail", "p1").unwrap();
+    assert!(restored["pendingPurge"].is_null());
+    for q in ["zx", "body:zx", "quasar", "body:quasar", "Status zx"] {
+        assert_eq!(ids(&s, &Scope::All, q), ["p1"], "after purge failure: All {q}");
+        assert_eq!(ids(&s, &trash_scope, q), ["p1"], "after purge failure: Trash {q}");
+    }
+}
