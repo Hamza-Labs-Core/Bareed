@@ -1077,10 +1077,16 @@ impl EditorLayout {
                                 w: run_w + 2.0,
                                 h: line_h,
                                 text: display_text,
-                                font_family: if code {
-                                    "Courier New".to_owned()
-                                } else {
-                                    style.font_family.unwrap_or_default()
+                                // Slint otherwise inherits the UI font, whose wider glyphs
+                                // can be clipped inside the run measured by Parley.
+                                font_family: {
+                                    use skrifa::{string::StringId, MetadataProvider};
+                                    let font = run.font();
+                                    skrifa::FontRef::from_index(font.data.data(), font.index)
+                                        .ok()
+                                        .and_then(|face| face.localized_strings(StringId::FAMILY_NAME).english_or_first())
+                                        .map(|name| name.to_string())
+                                        .unwrap_or_else(|| style.font_family.unwrap_or_default())
                                 },
                                 font_size,
                                 bold,

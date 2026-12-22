@@ -3079,7 +3079,7 @@ export component Desktop inherits Window {
                                     checkable: true; checked: mailbox.active;
                                     trigger => { root.kb-nav = false; root.select-account(i); }
                                 }
-                                FlexboxLayout { flex-direction: Dir.row; alignment: stretch; cross-axis-alignment: center;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
                                     padding-left: 8px; padding-right: 8px; spacing: 7px;
                                     Rectangle { width: 9px; height: 9px; border-radius: 5px; background: root.account-accent(i); }
                                     Label { text: name; font-weight: mailbox.active ? 600 : 400; horizontal-stretch: 1; accessible-role: none; }
@@ -3740,9 +3740,12 @@ export component Desktop inherits Window {
                         if root.cal-view == "day" || root.cal-view == "work-week" || root.cal-view == "week": VerticalLayout { vertical-stretch:1;
                             // Day column headers
                             Rectangle { height:44px; background:Colors.paper;
-                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
+                                FlexboxLayout { x: 0px; width: parent.width; height: parent.height;
+                                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
                                     Rectangle { width:54px; }
-                                    for c[ci] in root.cal-cols: Rectangle { horizontal-stretch:1;
+                                    for c[ci] in root.cal-cols: Rectangle {
+                                        // Use the grid's equal columns regardless of weekday label length.
+                                        width: (time-scroll.width - 54px) / max(1, root.cal-cols.length);
                                         background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
                                         Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                         accessible-role: button;

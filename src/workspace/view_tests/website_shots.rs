@@ -5,11 +5,11 @@ use slint::platform::WindowEvent;
 use slint::ComponentHandle;
 use std::path::Path;
 
-const EMAIL: &str = "studio@example.com";
+const EMAIL: &str = "hi@example.com";
 
-fn size(window: &slint::Window) {
-    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
-    window.set_size(slint::PhysicalSize::new(2880, 1800));
+fn size(window: &slint::Window, scale_factor: f32) {
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+    window.set_size(slint::LogicalSize::new(1440., 900.));
 }
 
 fn save(window: &slint::Window, out: &Path, name: &str) {
@@ -18,13 +18,17 @@ fn save(window: &slint::Window, out: &Path, name: &str) {
         window.take_snapshot().unwrap();
     }
     let pixels = window.take_snapshot().unwrap();
-    assert_eq!(window.scale_factor(), 2.);
-    assert_eq!((pixels.width(), pixels.height()), (2880, 1800));
+    let (suffix, width, height) = match window.scale_factor() {
+        1. => ("", 1440, 900),
+        2. => ("@2x", 2880, 1800),
+        scale => panic!("Unexpected scale {scale}"),
+    };
+    assert_eq!((pixels.width(), pixels.height()), (width, height));
     image::save_buffer(
-        out.join(format!("{name}.png")),
+        out.join(format!("{name}{suffix}.png")),
         pixels.as_bytes(),
-        2880,
-        1800,
+        width,
+        height,
         image::ColorType::Rgba8,
     )
     .unwrap();
@@ -38,7 +42,7 @@ fn ticket(rtl: bool, dark: bool) -> String {
             "قطار السوسن",
             "تذكرتك جاهزة",
             "عمّان إلى العقبة",
-            "الخميس 14 مايو، الساعة 09:30",
+            "الخميس 14 مايو، الساعة 09:00",
             "العربة 3   •   المقعد 12",
             "ننتظرك على الرصيف قبل المغادرة بربع ساعة.",
         )
@@ -48,7 +52,7 @@ fn ticket(rtl: bool, dark: bool) -> String {
             "FERNLINE RAIL",
             "You're all set",
             "Portland to Seattle",
-            "Thursday, May 14 at 09:30",
+            "Thursday, May 14 at 09:00",
             "Coach 3   •   Seat 12",
             "Please be on the platform 15 minutes before departure.",
         )
@@ -122,22 +126,22 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
             (
                 "Fernline Rail",
                 "Your ticket to Seattle",
-                "Your reservation is confirmed. Keep this ticket handy.",
+                "Your seat is confirmed for Thursday.",
             ),
             (
                 "Mira Alderfen",
                 "First cut of the field recordings",
-                "I trimmed the intro and kept the gulls at the end.",
+                "I kept the gulls at the end.",
             ),
             (
                 "Otis Baycroft",
                 "Summer atlas cover",
-                "The blue version works beautifully in print.",
+                "The blue cover looks great in print.",
             ),
             (
                 "Birchwick Press",
                 "Proofs for issue 123",
-                "The revised spreads are ready for a final look.",
+                "The new spreads are ready to review.",
             ),
             (
                 "Tess Reedvale",
@@ -194,7 +198,14 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
         mail["isRead"] = json!(!matches!(i, 1 | 3 | 5 | 8));
         mail["flagged"] = json!(matches!(i, 2 | 4));
         mail["hasAttachments"] = json!(matches!(i, 1 | 3 | 8));
-        if matches!(i, 1 | 3 | 6) {
+        // Arabic rows are taller. Keep the last visible preview whole and
+        // file older correspondence in the project folders.
+        if i == 8 {
+            mail["folder"] = json!("Suppliers");
+        } else if i == 9 || (rtl && i == 7) {
+            mail["folder"] = json!("Exhibition");
+        }
+        if matches!(i, 1 | 3) || (!rtl && i == 6) {
             mail["categories"] = json!([if rtl { "المرسم" } else { "Studio" }]);
         }
         if i == 0 {
@@ -217,6 +228,17 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
 fn calendar_week(v: &mut View, rtl: bool) {
     let monday = NaiveDate::from_ymd_opt(2026, 5, 11).unwrap();
     let first = calendar::week_start(monday);
+    let studio = if rtl { "المرسم" } else { "Studio" };
+    let personal = if rtl { "شخصي" } else { "Personal" };
+    v.store
+        .set_calendars(
+            "a",
+            &json!([
+                {"id":"studio","name":studio,"color":"lightBlue","canEdit":true,"isDefaultCalendar":true},
+                {"id":"personal","name":personal,"color":"lightGreen","canEdit":true}
+            ]),
+        )
+        .unwrap();
     for (day, hour, duration, en, ar) in [
         (0, 9, 1, "Weekly plan", "خطة الأسبوع"),
         (0, 13, 2, "Print proofs", "مراجعة الطباعة"),
@@ -245,19 +267,28 @@ fn calendar_week(v: &mut View, rtl: bool) {
                 .to_rfc3339()
         };
         let title = if rtl { ar } else { en };
-        crate::jobs::execute(
-            &v.store,
-            "a",
-            json!({"op":"item","kind":"calendar","body":{
-                "title":title,"start":at(hour),"end":at(hour + duration)
-            }}),
-        )
-        .unwrap();
+        let source = if day >= 5 || (day, hour) == (2, 12) {
+            "personal"
+        } else {
+            "studio"
+        };
+        v.store
+            .save_item(
+                "a",
+                "calendar",
+                json!({"subject":title,"calendarId":source,
+                "start":{"dateTime":at(hour)},"end":{"dateTime":at(hour + duration)}}),
+            )
+            .unwrap();
     }
     v.command("Calendar").unwrap();
     v.w.day = monday + chrono::Duration::days(2);
     v.command("Calendar week").unwrap();
     assert!(v.run(Lane::List));
+    // Position the visible grid between hour labels once the viewport exists.
+    settled(v);
+    v.ui.set_cal_scroll_y(6.5 * 52.);
+    v.ui.set_cal_scroll_rev(v.ui.get_cal_scroll_rev() + 1);
     assert_eq!(v.ui.get_cal_cols().row_count(), 7);
     assert_eq!(v.ui.get_cal_blocks().row_count(), 13);
 }
@@ -325,6 +356,14 @@ fn rules(v: &mut View, rtl: bool) {
     v.w.pick(index, &v.ui).unwrap();
     v.run(Lane::Detail);
     assert!(v.ui.get_rule_when().row_count() > 0);
+    if rtl {
+        assert!(v
+            .ui
+            .get_rule_when()
+            .iter()
+            .any(|line| line.contains("الموضوع يحتوي على حجز")));
+        assert!(v.ui.get_rule_do().iter().any(|line| line == "إضافة علم"));
+    }
 }
 
 fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
@@ -371,7 +410,7 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
     );
     compose::pop_out_session(id);
     let win = compose::draft_window(id);
-    size(win.window());
+    size(win.window(), 2.);
     assert!(win.get_runs().row_count() > 0);
     save(win.window(), out, &format!("compose-{theme}"));
     win.hide().unwrap();
@@ -421,9 +460,11 @@ fn website_shots() {
             .unwrap();
         v.w.accounts = v.store.accounts().unwrap();
         v.ui.show().unwrap();
-        size(v.ui.window());
+        size(v.ui.window(), 1.);
         dressed(&v, dark, rtl);
         inbox(&mut v, rtl, dark);
+        save(v.ui.window(), &out, &format!("inbox-{theme}"));
+        size(v.ui.window(), 2.);
         save(v.ui.window(), &out, &format!("inbox-{theme}"));
         draft(&v, rtl, &out, theme);
         calendar_week(&mut v, rtl);
