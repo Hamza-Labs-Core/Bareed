@@ -1451,7 +1451,8 @@ export component ComposePane inherits Rectangle {
                     flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
                     for f in root.files: Rectangle {
                         height: 26px;
-                        width: min(260px, fname.preferred-width + fsize.preferred-width + 58px);
+                        // Allow for padding, three gaps, the icon and the remove button.
+                        width: min(260px, fname.preferred-width + fsize.preferred-width + 68px);
                         border-radius: 13px;
                         background: Colors.paper;
                         border-width: 1px;
@@ -1461,7 +1462,7 @@ export component ComposePane inherits Rectangle {
                             padding-left: 8px; padding-right: 4px; spacing: 5px;
                             Image { width: 13px; height: 13px; source: f.inline ? Icons.picture : Icons.attach; colorize: Colors.muted; }
                             fname := Label { text: f.name; font-size: 12px; horizontal-stretch: 1; }
-                            fsize := Label { text: f.size; font-size: 11px; color: Colors.muted; }
+                            fsize := Label { text: f.size; horizontal-stretch: 0; font-size: 11px; color: Colors.muted; }
                             Action {
                                 text: "×";
                                 height: 20px;

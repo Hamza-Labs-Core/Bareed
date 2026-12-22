@@ -70,7 +70,7 @@ fn ticket(rtl: bool, dark: bool) -> String {
         <p style="font-size:28px"><b>{route}</b></p>
         <p style="font-size:19px">{date}</p><p style="font-size:19px">{seat}</p>
         <p style="font-size:16px">{note}</p></td></tr>
-        <tr><td style="padding:16px;background-color:#07594f;color:#ffffff;font-size:18px"><b>FR 123  ·  7059</b></td></tr></table>"##
+        <tr><td style="padding:24px;background-color:#07594f;color:#ffffff;font-size:18px"><b>FR 123  ·  7059</b></td></tr></table>"##
     )
 }
 
@@ -367,13 +367,27 @@ fn rules(v: &mut View, rtl: bool) {
 }
 
 fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
+    use crate::rich_editor::{BlockKind, DocPos, DocSelection, RichDocument};
     use std::rc::Rc;
     compose::install(
         &v.ui,
         compose::ComposeHostCallbacks::simple(Rc::new(|_, _, _, _, _| unreachable!())),
     );
-    let ar = "مرحباً يا فريق،\n\nنلتقي في المرسم يوم الخميس الساعة 10 صباحاً لاختيار صور المعرض.\nأحضروا معكم نسختين من كل صورة لنجرّب ترتيبها على الجدار.\n\nإلى اللقاء،\nريم";
-    let en = "Hi team,\n\nLet’s meet at the studio on Thursday at 10 to choose the exhibition prints.\nPlease bring two copies of each photo so we can try a few layouts on the wall.\n\nSee you there,\nMira";
+    let ar = "مرحباً يا فريق،\n\nنلتقي في المرسم يوم الخميس الساعة 10 صباحاً لاختيار صور المعرض.\nأرفقت مخطط القاعة لنجرّب توزيع الصور على الجدران.";
+    let en = "Hi team,\n\nLet’s meet at the studio on Thursday at 10 to choose the exhibition prints.\nI’ve attached the floor plan so we can try a few layouts.";
+    let body = if rtl {
+        format!("{ar}\n\nأحضروا معكم:\nنسختين من كل صورة\nبطاقة بعنوان الصورة واسم المصوّر\nمقاسات الإطارات المتوفرة\n\nإلى اللقاء،\nريم\n\n{en}\nPlease bring two copies of each print, caption cards and frame sizes.\n\nSee you there,\nMira")
+    } else {
+        format!("{en}\n\nPlease bring:\nTwo copies of each print\nA card with the title and photo credit\nMeasurements for the available frames\n\nSee you there,\nMira\n\n{ar}\nأحضروا معكم نسختين من كل صورة وبطاقات العناوين ومقاسات الإطارات.\n\nإلى اللقاء،\nريم")
+    };
+    let mut doc = RichDocument::from_plain_text(&body);
+    doc.set_selection(DocSelection {
+        anchor: DocPos::new(6, 0),
+        focus: DocPos::new(8, 2),
+    });
+    doc.set_block_kind(BlockKind::BulletItem);
+    let mut draft_base = json!({});
+    doc.save_to_draft(&mut draft_base);
     let id = compose::open_draft(
         compose::DraftInit {
             account: "a".into(),
@@ -382,7 +396,7 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
             accounts: v.w.compose_account_choices(),
             can_switch_account: true,
             draft_id: None,
-            draft_base: json!({}),
+            draft_base,
             to: "team@example.com".into(),
             cc: String::new(),
             bcc: String::new(),
@@ -392,16 +406,20 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
                 "Thursday’s exhibition print review"
             }
             .into(),
-            body: if rtl {
-                format!("{ar}\n\n{en}")
-            } else {
-                format!("{en}\n\n{ar}")
-            },
+            body,
             has_quote: false,
             quote_summary: String::new(),
             delivery_note: String::new(),
             initial_status: String::new(),
-            files: vec![],
+            files: vec![compose::SessionFile {
+                id: "floor-plan".into(),
+                name: if rtl { "مخطط القاعة.pdf" } else { "Gallery floor plan.pdf" }.into(),
+                size: 248 * 1024,
+                kind: compose::AttachmentKind::Regular,
+                picked: None,
+                raw_bytes: None,
+                preview: None,
+            }],
             default_rtl: rtl,
             prefilled_init: crate::compose_recipients::ComposePrefilledInit::None,
             receiving_provider: crate::pictures::ReceivingProvider::Generic,
@@ -411,6 +429,7 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
     compose::pop_out_session(id);
     let win = compose::draft_window(id);
     size(win.window(), 2.);
+    assert_eq!(win.get_files().row_count(), 1);
     assert!(win.get_runs().row_count() > 0);
     save(win.window(), out, &format!("compose-{theme}"));
     win.hide().unwrap();
