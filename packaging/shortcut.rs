@@ -1,6 +1,7 @@
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::{
     core::{GUID, HRESULT},
+    Win32::Foundation::S_OK,
     Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
@@ -23,9 +24,34 @@ fn wide(p: &Path) -> Vec<u16> {
         .collect()
 }
 /// The method at `index` in a COM object's vtable.
-unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
+unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> Option<T> {
+    if object.is_null() {
+        return None;
+    }
     let table = *(object as *const *const usize);
-    std::mem::transmute_copy(&*table.add(index))
+    if table.is_null() {
+        return None;
+    }
+    let slot = *table.add(index);
+    if slot == 0 {
+        return None;
+    }
+    Some(std::mem::transmute_copy(&slot))
+}
+
+unsafe fn release(object: *mut c_void) {
+    if let Some(call) = method::<Call>(object, 2) {
+        call(object);
+    }
+}
+
+#[test]
+fn maintenance_null_shortcut_interface_has_no_method() {
+    let mut table: *const usize = ptr::null();
+    unsafe {
+        assert!(method::<Call>(ptr::null_mut(), 2).is_none());
+        assert!(method::<Call>(ptr::addr_of_mut!(table).cast(), 2).is_none());
+    }
 }
 fn check(hr: HRESULT, what: &str) -> Result<(), String> {
     if hr < 0 {
@@ -37,48 +63,48 @@ pub fn create(target: &Path, link: &Path) -> Result<(), String> {
     unsafe {
         let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
         check(init, "Starting the Windows shell")?;
+        let mut shell = ptr::null_mut();
+        let mut file = ptr::null_mut();
         let result = (|| {
-            let mut shell: *mut c_void = ptr::null_mut();
-            check(
-                CoCreateInstance(
-                    &CLSID_SHELL_LINK,
-                    ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_SHELL_LINK_W,
-                    &mut shell,
-                ),
-                "Opening the shortcut writer",
-            )?;
-            let release = |o: *mut c_void| {
-                method::<Call>(o, 2)(o);
-            };
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_SHELL_LINK_W,
+                &mut shell,
+            );
+            if hr != S_OK || shell.is_null() {
+                return Err(format!(
+                    "Opening the shortcut writer failed (0x{:08X}).",
+                    hr as u32
+                ));
+            }
             let folder = target.parent().unwrap_or(target);
-            let steps = (|| {
-                // IShellLinkW: SetWorkingDirectory = 9, SetPath = 20.
-                check(
-                    method::<SetText>(shell, 20)(shell, wide(target).as_ptr()),
-                    "Setting the shortcut target",
-                )?;
-                check(
-                    method::<SetText>(shell, 9)(shell, wide(folder).as_ptr()),
-                    "Setting the shortcut folder",
-                )?;
-                let mut file: *mut c_void = ptr::null_mut();
-                check(
-                    method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file),
-                    "Preparing the shortcut file",
-                )?;
-                // IPersistFile::Save = 6.
-                let saved = check(
-                    method::<Save>(file, 6)(file, wide(link).as_ptr(), 1),
-                    "Saving the shortcut",
-                );
-                release(file);
-                saved
-            })();
-            release(shell);
-            steps
+            let missing = "The Windows shortcut interface is unavailable.";
+            // IShellLinkW: SetWorkingDirectory = 9, SetPath = 20.
+            check(
+                method::<SetText>(shell, 20).ok_or(missing)?(shell, wide(target).as_ptr()),
+                "Setting the shortcut target",
+            )?;
+            check(
+                method::<SetText>(shell, 9).ok_or(missing)?(shell, wide(folder).as_ptr()),
+                "Setting the shortcut folder",
+            )?;
+            let hr = method::<Query>(shell, 0).ok_or(missing)?(shell, &IID_PERSIST_FILE, &mut file);
+            if hr != S_OK || file.is_null() {
+                return Err(format!(
+                    "Preparing the shortcut file failed (0x{:08X}).",
+                    hr as u32
+                ));
+            }
+            // IPersistFile::Save = 6.
+            check(
+                method::<Save>(file, 6).ok_or(missing)?(file, wide(link).as_ptr(), 1),
+                "Saving the shortcut",
+            )
         })();
+        release(file);
+        release(shell);
         CoUninitialize();
         result
     }
@@ -104,15 +130,17 @@ pub fn target(link: &Path) -> Option<std::path::PathBuf> {
                 CLSCTX_INPROC_SERVER,
                 &IID_SHELL_LINK_W,
                 &mut shell,
-            ) != 0
-                || method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file) != 0
-                || method::<Load>(file, 5)(file, wide(link).as_ptr(), 0) != 0
+            ) != S_OK
+                || shell.is_null()
+                || method::<Query>(shell, 0)?(shell, &IID_PERSIST_FILE, &mut file) != S_OK
+                || file.is_null()
+                || method::<Load>(file, 5)?(file, wide(link).as_ptr(), 0) != S_OK
             {
                 return None;
             }
             let mut path = vec![0u16; 32768];
             // IShellLinkW::GetPath, SLGP_RAWPATH.
-            if method::<GetPath>(shell, 3)(
+            if method::<GetPath>(shell, 3)?(
                 shell,
                 path.as_mut_ptr(),
                 path.len() as i32,
@@ -125,12 +153,8 @@ pub fn target(link: &Path) -> Option<std::path::PathBuf> {
             let end = path.iter().position(|c| *c == 0)?;
             Some(OsString::from_wide(&path[..end]).into())
         })();
-        if !file.is_null() {
-            method::<Call>(file, 2)(file);
-        }
-        if !shell.is_null() {
-            method::<Call>(shell, 2)(shell);
-        }
+        release(file);
+        release(shell);
         CoUninitialize();
         result
     }
