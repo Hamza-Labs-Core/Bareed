@@ -1,17 +1,14 @@
-#[cfg(test)]
-use std::path::PathBuf;
 use crate::{closing::{close, settle, Hold}, paths::*, Result, VERSION};
 use flate2::read::GzDecoder;
 #[cfg(any(windows, test))]
 use std::thread;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-#[cfg(test)]
 pub fn marker(dir: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     return dir.join("Contents/Resources/.bareed-version");
@@ -20,8 +17,8 @@ pub fn marker(dir: &Path) -> PathBuf {
 }
 pub fn recover(dir:&Path) -> Result<()> {
     restore_aside(dir)?;
-    let previous = dir.parent().unwrap().join(".bareed-previous");
     if !dir.try_exists()? {
+        let previous = recovery_source(dir);
         version(&previous)?;
         settle(&previous,false,&mut |_,_,_| false,|| fs::rename(&previous,dir))?;
     }
@@ -38,7 +35,7 @@ fn aside(current: &Path) -> std::path::PathBuf {
 }
 
 /// Undoes a switch that stopped after setting the leftover uninstaller aside:
-/// puts it back if nothing took its place, and otherwise deletes it.
+/// puts it back if nothing took its place. Keep unverified leftovers.
 fn restore_aside(current: &Path) -> std::io::Result<()> {
     let aside = aside(current);
     if !plain(&aside, true) {
@@ -49,7 +46,7 @@ fn restore_aside(current: &Path) -> std::io::Result<()> {
             settle(current, false, &mut |_, _, _| false, || fs::rename(&aside, current))?;
         }
     } else if version(current).is_ok() {
-        let _ = fs::remove_dir_all(&aside);
+        preserve(&aside)?;
     }
     Ok(())
 }
@@ -82,6 +79,18 @@ fn unfinished_uninstall(dir: &Path) -> bool {
     }
 }
 
+// A previous version is not evidence about its contents. Never recursively
+// erase it to make room for another backup. Keep it outside all sweep names.
+fn preserve(path: &Path) -> std::io::Result<()> {
+    let saved = path.with_file_name(format!("Bareed saved files {}", uuid::Uuid::new_v4()));
+    fs::rename(path, &saved)?;
+    eprintln!("Bareed kept {}", saved.display());
+    Ok(())
+}
+
+#[path = "carry.rs"]
+mod carry;
+
 fn switch(
     current: &Path,
     next: &Path,
@@ -89,11 +98,10 @@ fn switch(
     hold: Hold,
 ) -> Result<()> {
     restore_aside(current)?;
-    let previous = current.parent().unwrap().join(".bareed-previous");
-    if previous.try_exists()? || previous.is_symlink() {
-        version(&previous)?;
-        if !current.try_exists()? {
-            settle(&previous, false, hold, || fs::rename(&previous, current))?;
+    if !current.try_exists()? {
+        let source = recovery_source(current);
+        if version(&source).is_ok() {
+            settle(&source, false, hold, || fs::rename(&source, current))?;
         }
     }
     let desired = version(next)?;
@@ -122,7 +130,32 @@ fn switch(
             return Err(e.into());
         }
     }
-    let result = replace(current, &next, &previous, &desired, register, hold);
+    let package = carry::Package::new(&next);
+    let old = package.previous(current);
+    let upgrade = current.try_exists()?;
+    // Two backups can share a receipt. Read both before transfer retires it.
+    let earlier: Vec<_> = pending_backups(current).into_iter().map(|path| {
+        let receipt = package.previous(&path);
+        (path, receipt)
+    }).collect();
+    let backup = [".bareed-previous", ".bareed-rollback"].into_iter()
+        .map(|name| current.with_file_name(name))
+        .find(|path| matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        .unwrap_or_else(|| current.with_file_name(format!(".bareed-rollback-{}", uuid::Uuid::new_v4().simple())));
+    let result = replace(current, &next, &backup, &desired, register, hold);
+    if result.is_ok() {
+        if upgrade {
+            package.transfer(&backup, current, old);
+        }
+        // A crash may have left only documents, with no exe or marker.
+        // Retry after commit so rollback never has to undo personal moves.
+        for (path, receipt) in earlier {
+            package.transfer(&path, current, receipt);
+        }
+        if let Err(e) = package.record(current) {
+            eprintln!("Unable to record Bareed package hashes: {e}");
+        }
+    }
     if unfinished {
         let rollback_err = if result.is_err() && next.exists() {
             settle(&next, true, hold, || fs::rename(&next, given)).err()
@@ -147,6 +180,17 @@ fn switch(
     result
 }
 
+// A completed uninstall can leave only personal files. Windows can also
+// stop between the two moves of a payload entry in an in-place update.
+// Install from the verified new payload, never promote a loose backup exe.
+fn repairable(current: &Path) -> bool {
+    if !plain(current, true) { return false; }
+    let missing = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if missing(&executable(current)) { return true; }
+    plain(&executable(current), false) && missing(&marker(current))
+        && pending_backups(current).iter().any(|dir| plain(&marker(dir), false))
+}
+
 /// Moves the new copy in, keeping the current one as `previous` until it is
 /// registered.
 fn replace(
@@ -159,11 +203,10 @@ fn replace(
 ) -> Result<()> {
     let upgrade = current.try_exists()? || current.is_symlink();
     if upgrade {
-        if version(current)? > *desired {
-            return Err("A newer version is already installed.".into());
-        }
-        if previous.try_exists()? {
-            settle(&previous, false, hold, || fs::remove_dir_all(&previous))?;
+        match version(current) {
+            Ok(installed) if installed > *desired => return Err("A newer version is already installed.".into()),
+            Err(e) if !repairable(current) => return Err(e),
+            _ => {}
         }
         #[cfg(target_os = "macos")]
         {
@@ -190,7 +233,15 @@ fn replace(
         #[cfg(not(target_os = "macos"))]
         {
         // Only this step may stop: the rename either happened or it did not.
-        settle(current, true, hold, || fs::rename(current, &previous))?;
+        #[cfg(windows)]
+        match crate::uninstall::rename_new(current, previous) {
+            Err(e) if crate::closing::busy(&e) => {
+                return carry::in_place(current, next, previous, register, hold);
+            }
+            other => other?,
+        }
+        #[cfg(not(windows))]
+        settle(current, true, hold, || fs::rename(current, previous))?;
         hold(current, false, 0);
         }
     }
@@ -225,32 +276,49 @@ pub fn run_bounded(
     cancel: &AtomicBool,
     wait: bool,
     limit: Option<Duration>,
+    notify: impl FnMut(&str, bool),
+) -> Result<Option<String>> {
+    install_payload(dir, payload, cancel, wait, limit, notify, finish_install)
+}
+
+fn install_payload(
+    dir: &Path,
+    payload: &[u8],
+    cancel: &AtomicBool,
+    wait: bool,
+    limit: Option<Duration>,
     mut notify: impl FnMut(&str, bool),
+    finish: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Option<String>> {
     let base = dir.parent().unwrap();
-    fs::create_dir_all(base)?;
-    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
-    let cancelled = || cancel.load(Ordering::Acquire);
-    // Only the lock owner can have a live stage. Ignore other names and
-    // redirects, including directory junctions on Windows.
-    for entry in fs::read_dir(base)?.flatten() {
-        let name = entry.file_name();
-        if name.as_encoded_bytes().strip_prefix(b".bareed-stage-").is_some_and(|suffix|
-            suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
-            && plain(&entry.path(), true) {
-            let _ = fs::remove_dir_all(entry.path());
+    #[cfg(windows)]
+    for path in [dir.to_owned(), base.join(".bareed-install.lock"), quit_request(dir)] {
+        if let Some(link) = crate::uninstall::verified_file::first_link(&path)? {
+            return Err(format!("Bareed kept the link at {}. Choose a regular installation folder.", link.display()).into());
         }
     }
-    if limit.is_some() { recover(dir)?; }
+    fs::create_dir_all(base)?;
+    #[cfg(windows)]
+    let _guard = crate::uninstall::verified_file::pin(base)?;
+    let _lock = close(dir, cancel, wait, limit, &mut notify)?;
+    let cancelled = || cancel.load(Ordering::Acquire);
+    if limit.is_some() && !repairable(dir) {
+        recover(dir)?;
+    }
     if cancelled() {
         return Err("Installation cancelled".into());
     }
     notify("Preparing application files...", true);
     let stage = tempfile::Builder::new()
         .prefix(".bareed-stage-")
-        .tempdir_in(base)?;
-    tar::Archive::new(GzDecoder::new(payload)).unpack(stage.path())?;
-    let next = stage.path().join("app");
+        .tempdir_in(base)?.keep();
+    // Do not let TempDir recursively erase a tree on failure or cancellation.
+    let unpack = tar::Archive::new(GzDecoder::new(payload)).unpack(&stage);
+    if let Err(e) = unpack {
+        let _ = fs::remove_dir(&stage);
+        return Err(e.into());
+    }
+    let next = stage.join("app");
     if cancel.load(Ordering::Acquire) {
         return Err("Installation cancelled".into());
     }
@@ -273,6 +341,11 @@ pub fn run_bounded(
         stoppable && cancelled()
     };
     switch(dir, &next, || Ok(()), &mut hold)?;
+    let _ = fs::remove_dir(&stage);
+    Ok(finish(dir))
+}
+
+fn finish_install(dir: &Path) -> Option<String> {
     // Bareed is installed and runs without the menu entry or its line in
     // Settings > Apps; only report them.
     #[allow(unused_mut)]
@@ -284,7 +357,7 @@ pub fn run_bounded(
     }
     #[cfg(windows)]
     refresh_icons(dir);
-    Ok(notice)
+    notice
 }
 /// Windows caches icons by path, and an update keeps Bareed.exe at the same
 /// path, so the Start menu and taskbar would go on showing the old icon. Tell
@@ -312,7 +385,11 @@ fn refresh_icons(dir: &Path) {
 #[cfg(windows)]
 fn register(dir: &Path) -> Result<()> {
     let folder = base("APPDATA")?.join("Microsoft/Windows/Start Menu/Programs");
-    fs::create_dir_all(&folder)?;
+    register_shortcut(dir, &folder)
+}
+#[cfg(windows)]
+fn register_shortcut(dir: &Path, folder: &Path) -> Result<()> {
+    fs::create_dir_all(folder)?;
     let (target, link) = (executable(dir), folder.join("Bareed.lnk"));
     // COM wants a thread whose apartment it can own for the call.
     thread::spawn(move || shortcut::create(&target, &link))
@@ -320,74 +397,8 @@ fn register(dir: &Path) -> Result<()> {
         .map_err(|_| "Unable to create the Start menu shortcut.")?
         .map_err(|e| format!("Unable to create the Start menu shortcut. {e}").into())
 }
-/// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
-/// without a script host or PowerShell that policies may block.
 #[cfg(windows)]
-mod shortcut {
-    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
-    use windows_sys::{
-        core::{GUID, HRESULT},
-        Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_APARTMENTTHREADED,
-        },
-    };
-    const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
-    const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
-    const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
-    type Call = unsafe extern "system" fn(*mut c_void) -> u32;
-    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
-    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
-    fn wide(p: &Path) -> Vec<u16> {
-        // Windows paths for the shell: no forward slashes from joined parts.
-        let slash = u16::from(b'/');
-        p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).chain([0]).collect()
-    }
-    /// The method at `index` in a COM object's vtable.
-    unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
-        let table = *(object as *const *const usize);
-        std::mem::transmute_copy(&*table.add(index))
-    }
-    fn check(hr: HRESULT, what: &str) -> Result<(), String> {
-        if hr < 0 {
-            return Err(format!("{what} failed (0x{:08X}).", hr as u32));
-        }
-        Ok(())
-    }
-    pub fn create(target: &Path, link: &Path) -> Result<(), String> {
-        unsafe {
-            let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            check(init, "Starting the Windows shell")?;
-            let result = (|| {
-                let mut shell: *mut c_void = ptr::null_mut();
-                check(
-                    CoCreateInstance(&CLSID_SHELL_LINK, ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_SHELL_LINK_W, &mut shell),
-                    "Opening the shortcut writer",
-                )?;
-                let release = |o: *mut c_void| {
-                    method::<Call>(o, 2)(o);
-                };
-                let folder = target.parent().unwrap_or(target);
-                let steps = (|| {
-                    // IShellLinkW: SetWorkingDirectory = 9, SetPath = 20.
-                    check(method::<SetText>(shell, 20)(shell, wide(target).as_ptr()), "Setting the shortcut target")?;
-                    check(method::<SetText>(shell, 9)(shell, wide(folder).as_ptr()), "Setting the shortcut folder")?;
-                    let mut file: *mut c_void = ptr::null_mut();
-                    check(method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file), "Preparing the shortcut file")?;
-                    // IPersistFile::Save = 6.
-                    let saved = check(method::<Save>(file, 6)(file, wide(link).as_ptr(), 1), "Saving the shortcut");
-                    release(file);
-                    saved
-                })();
-                release(shell);
-                steps
-            })();
-            CoUninitialize();
-            result
-        }
-    }
-}
+use crate::uninstall::shortcut;
 #[cfg(target_os = "linux")]
 fn register(dir: &Path) -> Result<()> {
     let folder = base("XDG_DATA_HOME")
@@ -447,6 +458,122 @@ mod tests {
         assert_eq!(current.exists(), cfg!(target_os = "macos"));
         recover(&current).unwrap();
         assert_eq!(version(&current).unwrap().to_string(), if cfg!(target_os = "macos") { VERSION } else { "0.1.0" });
+    }
+
+    #[test]
+    fn maintenance_two_updates_carry_personal_files_and_retire_owned_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        let previous = tmp.path().join(".bareed-previous");
+        fixture(&next, VERSION);
+        switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+        fs::create_dir_all(current.join("photos/nested")).unwrap();
+        for name in ["mine.zip", "photos/nested/mine.pdf", "README.md", "README (kept by Bareed).md"] {
+            fs::write(current.join(name), name).unwrap();
+        }
+        fixture(&previous, VERSION);
+        fs::write(previous.join("earlier.pdf"), b"personal").unwrap();
+        for build in ["second", "third"] {
+            fixture(&next, VERSION);
+            fs::write(executable(&next), build).unwrap();
+            fs::write(next.join("README.md"), build).unwrap();
+            switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+            assert_eq!(fs::read_to_string(executable(&current)).unwrap(), build);
+            assert_eq!(fs::read_to_string(current.join("README.md")).unwrap(), build);
+            assert_eq!(fs::read(current.join("earlier.pdf")).unwrap(), b"personal");
+            for name in ["mine.zip", "photos/nested/mine.pdf"] {
+                assert_eq!(fs::read_to_string(current.join(name)).unwrap(), name);
+            }
+            let mut copies = ["README (kept by Bareed).md", "README (kept by Bareed 2).md"]
+                .map(|name| fs::read_to_string(current.join(name)).unwrap());
+            copies.sort();
+            assert_eq!(copies, ["README (kept by Bareed).md", "README.md"]);
+            assert!(!previous.exists());
+            assert!(!tmp.path().join(".bareed-rollback").exists());
+            let app = executable(&current);
+            assert!(!fs::read_dir(app.parent().unwrap()).unwrap().flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("Bareed (kept by Bareed")));
+        }
+    }
+
+    #[test]
+    fn maintenance_rollback_restores_personal_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.pdf"), b"personal").unwrap();
+        fs::write(next.join("mine.pdf"), b"new").unwrap();
+        assert!(switch(&current, &next, || Err("failed".into()), &mut |_,_,_| false).is_err());
+        assert_eq!(fs::read(current.join("mine.pdf")).unwrap(), b"personal");
+        assert_eq!(fs::read(next.join("mine.pdf")).unwrap(), b"new");
+        assert_eq!(version(&current).unwrap().to_string(), "0.1.0");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_locked_personal_file_does_not_block_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.zip"), b"personal").unwrap();
+        let held = fs::File::options().read(true).share_mode(0).open(current.join("mine.zip")).unwrap();
+        switch(&current, &next, || Ok(()), &mut |_,_,tries| tries > 3).unwrap();
+        drop(held);
+        assert_eq!(version(&current).unwrap().to_string(), VERSION);
+        let file = [current, tmp.path().join(".bareed-previous")].map(|d| d.join("mine.zip"))
+            .into_iter().find(|p| p.exists()).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"personal");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_failed_move_keeps_backup_and_allows_next_update() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        let previous = tmp.path().join(".bareed-previous");
+        fixture(&current, VERSION);
+        fixture(&next, VERSION);
+        fs::write(current.join("mine.pdf"), b"personal").unwrap();
+        let mut held = None;
+        switch(&current, &next, || {
+            held = Some(fs::File::options().read(true).share_mode(0).open(previous.join("mine.pdf"))?);
+            Ok(())
+        }, &mut |_,_,_| false).unwrap();
+        fixture(&next, VERSION);
+        fs::write(executable(&next), "new build").unwrap();
+        switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+        drop(held);
+        assert_eq!(fs::read(executable(&current)).unwrap(), b"new build");
+        assert_eq!(fs::read(previous.join("mine.pdf")).unwrap(), b"personal");
+        assert!(!executable(&previous).exists());
+        assert!(!tmp.path().join(".bareed-rollback").exists());
+    }
+
+    #[test]
+    fn maintenance_legacy_binary_survives_once_without_accumulating_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&current, "0.1.0");
+        for build in ["new", "newer", "newest"] {
+            fixture(&next, VERSION);
+            fs::write(executable(&next), build).unwrap();
+            switch(&current, &next, || Ok(()), &mut |_,_,_| false).unwrap();
+            let app = executable(&current);
+            let kept: Vec<_> = fs::read_dir(app.parent().unwrap()).unwrap().flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("Bareed (kept by Bareed"))
+                .collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(fs::read(kept[0].path()).unwrap(), b"0.1.0");
+        }
     }
 
     #[test]
@@ -602,15 +729,12 @@ fn installs_over_what_an_unfinished_uninstall_left() {
         assert!(!tmp.path().join(".bareed-previous").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
-    // Anything else in the folder still stops setup.
-    for other in ["notes.txt", "Bareed.exe"] {
-        leftover(false);
-        fs::write(dir.join(other), b"x").unwrap();
-        payload(&next);
-        assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err(), "{other}");
-        assert_eq!(fs::read(dir.join(other)).unwrap(), b"x");
-        fs::remove_dir_all(&dir).unwrap();
-    }
+    // A loose executable with no version or interrupted swap is ambiguous.
+    leftover(false);
+    fs::write(executable(&dir), b"x").unwrap();
+    payload(&next);
+    assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err());
+    assert_eq!(fs::read(executable(&dir)).unwrap(), b"x");
 }
 
 /// Setup stopped while it waits for the new copy keeps the uninstaller in
@@ -667,10 +791,10 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
     };
     let uninstaller = || fs::read(dir.join("BareedUninstall.exe")).unwrap();
     let next = tmp.path().join(".bareed-stage-xY7z42/app");
-    // The next setup sweeps the old stage and fails as well.
+    // The next setup preserves the old stage and fails as well.
     stop();
     let sweep = run_bounded(&dir, &[], &AtomicBool::new(false), false, None, |_, _| {});
-    assert!(sweep.is_err() && !tmp.path().join(".bareed-stage-aB3dE9").exists());
+    assert!(sweep.is_err() && tmp.path().join(".bareed-stage-aB3dE9").exists());
     payload(&next);
     assert!(switch(&dir, &next, || Err("shortcut failed".into()), &mut |_, _, _| false).is_err());
     assert_eq!(uninstaller(), b"uninstaller");
@@ -684,7 +808,7 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
     assert_eq!(uninstaller(), b"new uninstaller");
     assert!(!tmp.path().join(".bareed-unfinished-uninstall").exists());
     // A switch stopped after the new copy was in leaves only a stale copy
-    // aside, which the next start deletes.
+    // aside, which the next start preserves under a separate name.
     fs::create_dir(tmp.path().join(".bareed-unfinished-uninstall")).unwrap();
     fs::write(tmp.path().join(".bareed-unfinished-uninstall/BareedUninstall.exe"), b"old").unwrap();
     recover(&dir).unwrap();
@@ -693,7 +817,7 @@ fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
 }
 
 #[test]
-fn stale_stages_removed_only_under_lock() {
+fn maintenance_stale_stages_are_never_recursively_removed() {
     let root = tempfile::tempdir().unwrap();
     let current = root.path().join("current");
     let stale = root.path().join(".bareed-stage-xQ8a42");
@@ -706,5 +830,122 @@ fn stale_stages_removed_only_under_lock() {
     assert!(run().is_err() && stale.exists());
     drop(lock);
     assert!(run().is_err());
-    assert!(!stale.exists() && unrelated.exists());
+    assert!(stale.exists() && unrelated.exists());
+}
+
+#[cfg(all(test, windows))]
+mod recovery_tests {
+    use super::*;
+    use crate::uninstall;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Exercise setup from extraction through shortcut registration. Keep all
+    // shell paths inside the fixture and never register a real installation.
+    fn setup(root: &Path, build: &str, update: bool) -> Option<String> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for (name, bytes) in [("Bareed.exe", build), (".bareed-version", VERSION), ("BareedUninstall.exe", "uninstaller")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("app/{name}"), bytes.as_bytes()).unwrap();
+        }
+        let payload = tar.into_inner().unwrap().finish().unwrap();
+        let dir = root.join("current");
+        let notice = install_payload(&dir, &payload, &AtomicBool::new(false), false,
+            update.then_some(Duration::from_secs(2)), |_, _| {},
+            |dir| register_shortcut(dir, &root.join("menu")).err().map(|e| e.to_string())).unwrap();
+        assert_eq!(version(&dir).unwrap().to_string(), VERSION);
+        assert_eq!(fs::read_to_string(executable(&dir)).unwrap(), build);
+        notice
+    }
+
+    #[test]
+    fn maintenance_busy_backups_never_block_the_next_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("current");
+        setup(root, "first", false);
+        let previous = root.join(".bareed-previous");
+        fs::create_dir(&previous).unwrap();
+        setup(root, "second", true);
+        let mut locks = Vec::new();
+        for (backup, name) in [(".bareed-previous", "one.pdf"), (".bareed-rollback", "two.pdf")] {
+            let path = root.join(backup).join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, name).unwrap();
+            locks.push(fs::File::options().read(true).share_mode(0).open(path).unwrap());
+            setup(root, name, true);
+        }
+        setup(root, "still locked", true);
+        drop(locks);
+        setup(root, "released", true);
+        for name in ["one.pdf", "two.pdf"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), name);
+        }
+        assert!(pending_backups(&dir).is_empty());
+    }
+
+    #[test]
+    fn maintenance_setup_resumes_interrupted_moves() {
+        for gap in ["Bareed.exe", ".bareed-version", "BareedUninstall.exe", "transfer", "folder"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dir = root.join("current");
+            let backup = root.join(".bareed-previous");
+            setup(root, "old", false);
+            fs::write(dir.join("a.pdf"), "a").unwrap();
+            fs::create_dir(dir.join("docs")).unwrap();
+            fs::write(dir.join("docs/b.pdf"), "b").unwrap();
+            if gap == "folder" {
+                fs::rename(&dir, &backup).unwrap();
+            } else {
+                fs::create_dir(&backup).unwrap();
+                let name = if gap == "transfer" { "docs" } else { gap };
+                fs::rename(dir.join(name), backup.join(name)).unwrap();
+            }
+            setup(root, "new", true);
+            assert_eq!(fs::read(dir.join("a.pdf")).unwrap(), b"a");
+            assert_eq!(fs::read(dir.join("docs/b.pdf")).unwrap(), b"b");
+            assert!(!backup.exists());
+        }
+    }
+
+    #[test]
+    fn maintenance_reinstall_after_removal_keeps_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("current");
+        fs::create_dir(&dir).unwrap();
+        fs::write(executable(&dir), vec![7; 3000]).unwrap();
+        fs::write(marker(&dir), VERSION).unwrap();
+        fs::write(dir.join("notes.txt"), b"personal").unwrap();
+        let plan = uninstall::Plan {
+            dir: dir.clone(), scope: uninstall::Scope::isolated(), start_menu: None,
+            profile: root.join("profile"), packages: None, worker: root.to_owned(),
+            delete_data: false, say: uninstall::english,
+        };
+        let done = uninstall::run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.kept.contains(&dir.join("notes.txt")));
+        assert!(!executable(&dir).exists() && !marker(&dir).exists());
+        setup(root, "reinstalled", false);
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"personal");
+    }
+
+    #[test]
+    fn maintenance_setup_reports_foreign_shortcut_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let link = root.join("menu/Bareed.lnk");
+        let other = root.join("Other.exe");
+        fs::create_dir(link.parent().unwrap()).unwrap();
+        fs::write(&other, "other").unwrap();
+        shortcut::create(&other, &link).unwrap();
+        let original = fs::read(&link).unwrap();
+        for update in [false, true] {
+            let notice = setup(root, "installed", update).unwrap();
+            assert!(notice.contains("Kept") && notice.contains("Bareed.lnk"), "{notice}");
+            assert_eq!(fs::read(&link).unwrap(), original);
+        }
+    }
 }

@@ -32,7 +32,7 @@ const TEXT: &[&str] = &[
     "Uninstall Bareed",
     "Removes Bareed from this computer for your account.",
     "Also delete my mail data",
-    "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone.",
+    "Tick this to permanently delete the entire folder {0} and everything in it, including messages, accounts, settings and any other files. Links will be removed without deleting their targets.",
     "Uninstall",
     "Close Bareed and uninstall",
     "Bareed is open. Uninstall will close it, so save your work in Bareed first.",
@@ -42,7 +42,9 @@ const TEXT: &[&str] = &[
     "Bareed and your mail data were removed.",
     "Some items could not be removed: {0}",
     "Uninstall didn't finish. {0}",
-    "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it.",
+    "Bareed kept these items where they were because it could not verify that they belonged to this installation. {0}",
+    "Only these links were removed. Their targets were left untouched. {0}",
+    "Uninstall finished.",
     "Windows could not show the uninstall window ({0}).",
     "Missing {0} directory",
 ];
@@ -80,7 +82,7 @@ fn errors_are_arabic_in_the_arabic_window() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("Bareed/current");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("1.txt"), b"x").unwrap();
+    fs::write(dir.join("README.md"), b"x").unwrap();
     let plan = uninstall::Plan {
         dir: dir.clone(),
         scope: uninstall::Scope::isolated(),
@@ -96,9 +98,9 @@ fn errors_are_arabic_in_the_arabic_window() {
     };
     let limit = Some(Duration::from_millis(100));
     let english = |text: &str| text.chars().any(|c| c.is_ascii_alphabetic());
-    let held = fs::File::options().read(true).share_mode(0).open(dir.join("1.txt")).unwrap();
+    let held = fs::File::options().read(true).share_mode(0).open(dir.join("README.md")).unwrap();
     let error = run(false, limit);
-    let rest = error.replace(&uninstall::shown(&dir.join("1.txt")), "");
+    let rest = error.replace(&uninstall::shown(&dir.join("README.md")), "");
     assert!(rest != error && !english(&rest), "{error}");
     drop(held);
     let open = paths::lock(&dir).unwrap();
@@ -175,7 +177,6 @@ mod windows {
         } else {
             interactive(&dir, &mut plan)
         };
-        uninstall::leave(result.as_ref().ok().and_then(|p| p.as_deref()), plan.scope.run_once().as_deref());
         result.map(|_| ())
     }
 
@@ -191,7 +192,10 @@ mod windows {
 
     /// Whether a copy of Bareed installed here is open: it holds the install lock.
     fn running(dir: &Path) -> bool {
-        dir.parent().is_some_and(|p| p.is_dir()) && paths::lock(dir).is_ok_and(|f| f.try_lock().is_err())
+        let Some(parent) = dir.parent() else { return false };
+        let Ok(_guard) = uninstall::verified_file::pin(parent) else { return false };
+        let lock = parent.join(".bareed-install.lock");
+        paths::plain(&lock, false) && paths::lock(dir).is_ok_and(|f| f.try_lock().is_err())
     }
 
     const UNINSTALL: i32 = 100;
@@ -229,7 +233,7 @@ mod windows {
         let mut content = format!(
             "{}\n\n{}",
             say(ar, "Removes Bareed from this computer for your account.", ""),
-            say(ar, "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone.", &profile),
+            say(ar, "Tick this to permanently delete the entire folder {0} and everything in it, including messages, accounts, settings and any other files. Links will be removed without deleting their targets.", &profile),
         );
         if open {
             content = format!("{content}\n\n{}", say(ar, "Bareed is open. Uninstall will close it, so save your work in Bareed first.", ""));
@@ -277,18 +281,22 @@ mod windows {
             Err(e) if e == uninstall::CANCELLED => return Ok(None),
             Err(e) => (say(ar, "Uninstall didn't finish. {0}", &e), TD_ERROR_ICON, None),
             Ok(done) => {
-                let mut text = if !done.kept.is_empty() {
-                    let kept: Vec<_> = done.kept.iter().map(|p| uninstall::shown(p)).collect();
-                    format!(
-                        "{}\n\n{}",
-                        say(ar, "Bareed was removed. Your mail data was left in {0}.", &kept.join("; ")),
-                        say(ar, "The way to that folder is a link, and the folder may hold other files. Delete it yourself if you don't need it.", ""),
-                    )
+                let mut text = if !done.kept.is_empty() || !done.links.is_empty() {
+                    say(ar, "Uninstall finished.", "")
                 } else if delete_data {
                     say(ar, "Bareed and your mail data were removed.", "")
                 } else {
                     say(ar, "Bareed was removed. Your mail data was left in {0}.", &profile)
                 };
+                for (items, key) in [
+                    (&done.kept, "Bareed kept these items where they were because it could not verify that they belonged to this installation. {0}"),
+                    (&done.links, "Only these links were removed. Their targets were left untouched. {0}"),
+                ] {
+                    if !items.is_empty() {
+                        let paths = items.iter().map(|p| uninstall::shown(p)).collect::<Vec<_>>().join("\n");
+                        text.push_str(&format!("\n\n{}", say(ar, key, &format!("\n{paths}"))));
+                    }
+                }
                 if !done.problems.is_empty() {
                     text = format!("{text}\n\n{}", say(ar, "Some items could not be removed: {0}", &done.problems.join("; ")));
                 }
