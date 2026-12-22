@@ -80,6 +80,11 @@ pub fn prefill(m: &Value) -> Value {
     }
     p
 }
+/// Returns the message's physical folder ID for local Bareed rules (which can
+/// scope to any folder). Server rules run on Inbox only and must not use this.
+pub fn prefill_folder(m: &Value) -> String {
+    val(m, "/folder")
+}
 pub const TESTS:&str="environment valid_notify_method notify_method_capability valid_ext_list address header envelope exists size allof anyof not body date currentdate string mailboxexists spamtest virustest duplicate true false hasflag";
 pub const ACTIONS:&str="global expire unexpire fileinto redirect discard keep reject ereject vacation addflag setflag removeflag set include return addheader deleteheader notify stop";
 pub fn extension(key: &str) -> &str {

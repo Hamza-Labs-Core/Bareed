@@ -533,6 +533,83 @@ impl DisplayedDetailBimi {
     }
 }
 
+#[derive(Clone, Debug)]
+struct OpenIntent {
+    /// The message ID whose detail we are waiting for.
+    id: String,
+    /// Whether the target row is an individual conversation child (`true`)
+    /// or a parent/top-level row (`false`), disambiguating a parent row and
+    /// its first child which share the same `id`.
+    child: bool,
+    /// Optional deferred context-menu command to run once `id`'s detail arrives.
+    action: Option<String>,
+    /// Exact message IDs captured when the command was issued (prevents a
+    /// pending single-row command from picking up rows selected afterwards).
+    captured_ids: Vec<String>,
+    /// Folder of the clicked message captured at command time.
+    captured_folder: String,
+    /// Conversation tag captured when the target was a multi-message parent row.
+    captured_conversation: String,
+    /// When true, this deferred right-click action peeks the clicked message
+    /// without replacing the currently open message in the reading pane.
+    preserve_open: bool,
+}
+
+impl OpenIntent {
+    fn open(id: String) -> Self {
+        Self {
+            id,
+            child: false,
+            action: None,
+            captured_ids: Vec::new(),
+            captured_folder: String::new(),
+            captured_conversation: String::new(),
+            preserve_open: false,
+        }
+    }
+}
+
+/// Snapshot of a selected Mail row retained across sort/page changes when the
+/// selected message lands outside the currently loaded page.
+#[derive(Clone, Debug)]
+struct SelectedRow {
+    id: String,
+    child: bool,
+    members: Vec<String>,
+    folder: String,
+    unread: bool,
+    flagged: bool,
+    title: String,
+}
+
+impl SelectedRow {
+    fn from_entry(e: &Entry) -> Self {
+        let members = if !e.child && e.count > 1 && !e.members.is_empty() {
+            e.members.clone()
+        } else {
+            vec![e.id.clone()]
+        };
+        Self {
+            id: e.id.clone(),
+            child: e.child,
+            members,
+            folder: e.folder.clone(),
+            unread: e.unread,
+            flagged: e.flagged,
+            title: e.title.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SelectionFolderState {
+    all_in_junk: bool,
+    any_in_junk: bool,
+    all_in_trash: bool,
+    all_in_inbox: bool,
+    all_in_snoozed: bool,
+}
+
 pub struct Workspace {
     server: server::State,
     sweep: Option<sweep::SweepState>,
@@ -649,7 +726,7 @@ pub struct Workspace {
     /// Message to open and optional deferred command. Only deliberate opens
     /// arm a read. A refresh removing a row from the unread filter must
     /// never mark the next message as read.
-    open_intent: Option<(String, Option<String>)>,
+    open_intent: Option<OpenIntent>,
     /// Account, message id, page, and provisional flag kept open in the reading
     /// pane when automatic read removes the message from an Unread-filtered list,
     /// until explicit navigation (`provisional == true` means promoted while the
@@ -778,6 +855,14 @@ pub struct Workspace {
     /// List rows picked with Ctrl or Shift besides the one shown, by ID
     /// and whether the row is a conversation's message.
     extra_rows: Vec<(String, bool)>,
+    /// Metadata for selected rows (including any that landed off the active page
+    /// after a sort or page change) so counts and bulk actions stay exact.
+    selected_meta: std::collections::HashMap<(String, bool), SelectedRow>,
+    /// True when every selected row currently lives off-page inside `extra_rows`.
+    anchor_off_page: bool,
+    /// Current Mail view identity excluding sort order and page number, so
+    /// changing sort preserves selection while changing folder/query clears it.
+    selection_view: String,
     /// Keyboard range/cursor index for Shift+Up/Down and Ctrl+Up/Down/Space
     /// multi-selection in Mail.
     range_head: Option<(String, bool)>,
@@ -786,6 +871,10 @@ pub struct Workspace {
     row_drag: Option<(ListTarget, String, String)>,
     /// The folder tree of the account shown, and what it was built from.
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
+    /// Pending job returned by a deferred right-click action once its detail arrives.
+    pending_deferred_job: Option<Value>,
+    /// Active message list sort field and direction (default Date Desc).
+    pub mail_sort: crate::list_sort::MailSort,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -962,9 +1051,14 @@ impl Workspace {
             folder_action: String::new(),
             recover_ids: vec![],
             extra_rows: vec![],
+            selected_meta: Default::default(),
+            anchor_off_page: false,
+            selection_view: String::new(),
             range_head: None,
             row_drag: None,
             folder_tree: Default::default(),
+            pending_deferred_job: None,
+            mail_sort: crate::list_sort::MailSort::default(),
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -2830,6 +2924,22 @@ impl Workspace {
                 .iter()
                 .any(|f| f.0 == folder && f.2 == "trash")
     }
+    fn folder_is_inbox(&self, folder: &str) -> bool {
+        !folder.is_empty()
+            && self
+                .current()
+                .folders
+                .iter()
+                .any(|f| f.0 == folder && f.2 == "inbox")
+    }
+    fn folder_is_snoozed(&self, folder: &str) -> bool {
+        folder == "@snoozed"
+            || self.current().folders.iter().any(|(id, name, _, _)| {
+                id == folder
+                    && (name.eq_ignore_ascii_case("Snoozed")
+                        || name.eq_ignore_ascii_case("Folders/Snoozed"))
+            })
+    }
     fn row_folder<'a>(&'a self, row: &'a Entry) -> &'a str {
         if !row.folder.is_empty() {
             row.folder.as_str()
@@ -2850,34 +2960,94 @@ impl Workspace {
     fn in_virtual_folder(&self) -> bool {
         is_virtual_folder(&self.folder, &self.current().folders)
     }
+    /// Evaluates Junk/Trash/Inbox/Snoozed folder membership uniformly across the
+    /// full active selection (or the single clicked row) so right-click menu
+    /// visibility and command dispatch always agree.
+    fn selection_folder_state(&self, clicked: &Entry, multi: bool) -> SelectionFolderState {
+        let mut folders: Vec<(String, bool)> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, bool)> = Default::default();
+        if multi {
+            if !self.anchor_off_page {
+                if let Some(anchor) = self.picked_row().and_then(|idx| self.entries.get(idx)) {
+                    let f = self.row_folder(anchor);
+                    if seen.insert((anchor.id.clone(), anchor.child)) {
+                        folders.push((f.to_owned(), self.row_is_junk(anchor)));
+                    }
+                }
+            }
+            for (eid, echild) in &self.extra_rows {
+                if let Some(r) = self.entries.iter().find(|e| e.id == *eid && e.child == *echild) {
+                    let f = self.row_folder(r);
+                    if seen.insert((r.id.clone(), r.child)) {
+                        folders.push((f.to_owned(), self.row_is_junk(r)));
+                    }
+                } else if let Some(m) = self.selected_meta.get(&(eid.clone(), *echild)) {
+                    let f = if m.folder.is_empty() { self.folder.as_str() } else { m.folder.as_str() };
+                    if seen.insert((m.id.clone(), m.child)) {
+                        folders.push((f.to_owned(), self.folder_is_junk(f)));
+                    }
+                }
+            }
+        }
+        if folders.is_empty() {
+            let f = self.row_folder(clicked);
+            folders.push((f.to_owned(), self.row_is_junk(clicked)));
+        }
+        let mut state = SelectionFolderState {
+            all_in_junk: true,
+            any_in_junk: false,
+            all_in_trash: true,
+            all_in_inbox: true,
+            all_in_snoozed: true,
+        };
+        for (f, is_junk) in folders {
+            state.all_in_junk &= is_junk;
+            state.any_in_junk |= is_junk;
+            state.all_in_trash &= self.folder_is_trash(&f);
+            state.all_in_inbox &= self.folder_is_inbox(&f);
+            state.all_in_snoozed &= self.folder_is_snoozed(&f);
+        }
+        state
+    }
     /// Junk, Not junk, Block sender, Unblock sender and Never block sender on the picked
-    /// list row; the sender is the one of the message the reading pane shows.
+    /// list row (or full multi-selection); sender commands use the open message's sender.
     fn junk_command(&self, action: &str) -> Result<Option<Value>> {
         let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
         let picked = self.picked_row().and_then(|i| self.entries.get(i));
-        let source = picked
+        let multi = !self.extra_rows.is_empty();
+        let state = picked.map(|row| self.selection_folder_state(row, multi));
+        let source = self.target_source(&target);
+        let fallback_source = picked
             .map(|row| self.row_folder(row))
             .unwrap_or(&self.folder);
-        let source_is_junk = self.folder_is_junk(source);
-        let row_hard_junk =
-            picked.is_some_and(|row| row.id == self.selected_id) && self.selected_is_hard_junk();
+        let all_in_junk = state.map_or_else(|| self.folder_is_junk(fallback_source), |s| s.all_in_junk);
+        let any_in_junk = state.map_or_else(|| self.folder_is_junk(fallback_source), |s| s.any_in_junk);
         Ok(Some(match action {
             "Junk" => {
                 let junk = self.role(crate::junk::ROLE).ok_or(crate::i18n::tr("This mailbox has no Junk folder."))?;
-                if source_is_junk {
+                if any_in_junk {
                     return Err(crate::i18n::tr("This message is already in Junk.").into());
                 }
-                target.job(source, crate::junk::move_to(&junk, Some("junk")))
+                target.job(&source, crate::junk::move_to(&junk, Some("junk")))
             }
             "Not junk" => {
-                if !source_is_junk && !row_hard_junk {
+                if !all_in_junk {
                     return Err(crate::i18n::tr("Not junk moves mail out of the Junk folder. Open Junk first.").into());
                 }
                 let inbox = self.role("inbox").ok_or(crate::i18n::tr("This mailbox has no inbox."))?;
-                target.job(source, json!({"type":"move","value":inbox,"report":"notJunk"}))
+                target.job(&source, json!({"type":"move","value":inbox,"report":"notJunk"}))
             }
             _ => {
-                if action == "Block sender" && self.in_virtual_folder() {
+                let msg_folder = val(&self.selected, "/folder");
+                let folder = if !msg_folder.is_empty() {
+                    msg_folder.as_str()
+                } else {
+                    fallback_source
+                };
+                if action == "Block sender"
+                    && (self.in_virtual_folder()
+                        || is_virtual_folder(folder, &self.current().folders))
+                {
                     return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
                 }
                 let list = match action {
@@ -2898,7 +3068,7 @@ impl Workspace {
                         .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?
                 };
                 json!({"op":"sender","body":{"address":address,"list":list,
-                    "folder":self.folder,"messages":target.messages}})
+                    "folder":folder,"messages":target.messages}})
             }
         }))
     }
@@ -2916,6 +3086,22 @@ impl Workspace {
         folders.retain(|f| f != folder);
         folders.insert(0, folder.to_owned());
         folders.truncate(5);
+    }
+    /// Physical destination folders eligible for Sweep out of `source_folder`.
+    pub(super) fn destinations_for_sweep<'a>(
+        &'a self,
+        source_folder: &str,
+    ) -> Vec<&'a (String, String, String, bool)> {
+        let account = self.current();
+        account
+            .folders
+            .iter()
+            .filter(|f| {
+                crate::store::physical_folder(&f.2, f.3)
+                    && f.0 != source_folder
+                    && !matches!(f.2.as_str(), "sent" | "drafts" | "outbox")
+            })
+            .collect()
     }
     fn destinations<'a>(&'a self, action: &str) -> Vec<&'a (String, String, String, bool)> {
         let account = self.current();
@@ -2967,8 +3153,12 @@ impl Workspace {
     /// screen while the fresh `List` read is in flight.
     fn clear_list_view(&mut self, ui: &Desktop) {
         self.extra_rows.clear();
+        self.selected_meta.clear();
+        self.anchor_off_page = false;
+        self.selection_view.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
+        ui.set_selection_summary("".into());
         ui.set_selection_cursor(-1);
         ui.set_selection_cursor_announcement("".into());
         self.open_intent = None;
@@ -3620,14 +3810,22 @@ impl Workspace {
         // conversation).
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
         let tab = if query.trim().is_empty() { self.active_tab() } else { None };
-        let base = format!(
-            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
-            self.section, acc.id, self.folder, self.conversations
-        );
+        let sort_key = self.mail_sort.encode();
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
         let proton_view = acc.provider == "proton-native"
             && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
+        let selection_view = format!(
+            "{}\u{1}{account}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
+            self.section, self.folder, self.conversations
+        );
+        if selection_view != self.selection_view {
+            if !self.selection_view.is_empty() {
+                self.clear_extra_rows(ui);
+            }
+            self.selection_view = selection_view.clone();
+        }
+        let base = format!("{selection_view}\u{1}{sort_key}");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -3657,6 +3855,7 @@ impl Workspace {
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
             all_folders,
             after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
+            sort: self.mail_sort,
         };
         let token = self.reader.request(job);
         self.loading.list_asked(token, view);
@@ -4243,6 +4442,7 @@ impl Workspace {
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
+        ui.set_selection_summary(self.selection_summary_text().into());
         self.refresh(ui)
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
@@ -4653,11 +4853,20 @@ impl Workspace {
                         },
                         None => (slint::Image::default(), false, false, String::new()),
                     };
+                    let row_meta = if is_mail && !e.received.is_empty() {
+                        crate::list_sort::format_list_date(&e.received)
+                    } else {
+                        e.meta.clone()
+                    };
                     Row {
                         title: row_title.into(),
                         subtitle: row_subtitle.into(),
-                        meta: e.meta.clone().into(),
+                        meta: row_meta.into(),
                         unread: e.unread,
+                        flagged: e.flagged,
+                        pinned: e.pinned,
+                        has_attachments: e.attach,
+                        importance: i32::from(e.importance),
                         preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
                         count: e.count.min(i32::MAX as usize) as i32,
                         child: e.child,
@@ -4807,6 +5016,11 @@ impl Workspace {
                 }
             }
         }
+        // Snapshot metadata for currently selected rows before replacing `self.entries`
+        // so rows that move off-page on sort or page changes stay resolvable by identity.
+        if self.section == "Mail" {
+            self.snapshot_selected_meta();
+        }
         self.entries = entries;
         self.sync_rule_list(ui);
         self.prune_bimi_shown();
@@ -4814,6 +5028,32 @@ impl Workspace {
             self.enqueue_visible_bimi(ui);
         }
         self.request_visible_avatars();
+        let paged = self.page > 0 || ui.get_has_next();
+        if self.section == "Mail" && self.anchor_off_page && !self.extra_rows.is_empty() {
+            if let Some((pos, idx)) = self.extra_rows.iter().enumerate().find_map(|(pos, (eid, ec))| {
+                self.entries
+                    .iter()
+                    .position(|e| e.id == *eid && e.child == *ec)
+                    .map(|idx| (pos, idx))
+            }) {
+                let (eid, ec) = self.extra_rows.remove(pos);
+                self.row_id = eid;
+                self.row_child = ec;
+                self.anchor_off_page = false;
+                self.reconcile_extra_rows(ui);
+                let res = self.open_row(idx, ui);
+                self.show_multi_status(ui);
+                return res;
+            }
+            if paged {
+                self.reconcile_extra_rows(ui);
+                ui.set_picked(-1);
+                self.sync_rule_list(ui);
+                self.show_multi_status(ui);
+                return Ok(());
+            }
+            self.clear_extra_rows(ui);
+        }
         let found = self
             .entries
             .iter()
@@ -4827,7 +5067,48 @@ impl Workspace {
                     self.consent = consent;
                 }
             }
-            return self.open_row(idx, ui);
+            let res = self.open_row(idx, ui);
+            if !self.extra_rows.is_empty() {
+                self.show_multi_status(ui);
+            }
+            return res;
+        }
+        // In a multi-page Mail view, if the anchor moved off-page (e.g. after changing sort),
+        // preserve the full multi-selection by identity instead of dropping off-page items.
+        if self.section == "Mail"
+            && paged
+            && !self.extra_rows.is_empty()
+            && !self.row_id.is_empty()
+        {
+            let old_key = (self.row_id.clone(), self.row_child);
+            if self.selected_meta.contains_key(&old_key)
+                && !self.extra_rows.iter().any(|k| *k == old_key)
+            {
+                self.extra_rows.push(old_key);
+            }
+            if let Some((pos, idx)) = self.extra_rows.iter().enumerate().find_map(|(pos, (eid, ec))| {
+                self.entries
+                    .iter()
+                    .position(|e| e.id == *eid && e.child == *ec)
+                    .map(|idx| (pos, idx))
+            }) {
+                let (eid, ec) = self.extra_rows.remove(pos);
+                self.row_id = eid;
+                self.row_child = ec;
+                self.anchor_off_page = false;
+                self.reconcile_extra_rows(ui);
+                let res = self.open_row(idx, ui);
+                self.show_multi_status(ui);
+                return res;
+            }
+            self.anchor_off_page = true;
+            self.row_id.clear();
+            self.row_child = false;
+            self.reconcile_extra_rows(ui);
+            ui.set_picked(-1);
+            self.sync_rule_list(ui);
+            self.show_multi_status(ui);
+            return Ok(());
         }
         // Anchor disappeared from the refreshed model: clear multi-selection
         // so stale extra rows cannot attach to whatever row becomes the new anchor.
@@ -5057,29 +5338,93 @@ impl Workspace {
             "Building message menu"
         );
         let folder = self.row_folder(row);
-        let mut items = vec![
-            "Reply",
-            "Reply all",
-            "Forward",
-            if target.unread {
-                "Mark read"
-            } else {
-                "Mark unread"
-            },
-            if target.flagged { "Unflag" } else { "Flag" },
-            if row.pinned { "Unpin" } else { "Pin" },
-            "Move",
-            "Archive",
-            if self.row_is_junk(row) {
-                "Not junk"
-            } else {
-                "Junk"
-            },
-        ];
-        if !self.folder_is_trash(folder) {
+        let fstate = self.selection_folder_state(row, multi);
+        let row_virtual = self.in_virtual_folder()
+            || is_virtual_folder(folder, &self.current().folders);
+        let row_physical = !row_virtual
+            && self
+                .current()
+                .folders
+                .iter()
+                .any(|f| f.0 == folder && crate::store::physical_folder(&f.2, f.3));
+        let row_addr = row.address.trim();
+        let can_snooze = fstate.all_in_inbox;
+        let can_unsnooze = fstate.all_in_snoozed;
+
+        // Groups (dividers sit where the group changes):
+        // 0: Reply, Reply all, Forward
+        // 1: Delete/Delete permanently, Archive, Move, Copy to
+        // 2: Mark read/unread, Flag/Unflag, Pin/Unpin, Categorize, Snooze/Unsnooze
+        // 3: Sweep, Create rule
+        // 4: Junk/Not junk, Block/Unblock sender, Report phishing
+        // 5: Print, View message source
+        let mut items = Vec::with_capacity(20);
+        // Group 0
+        if !multi {
+            items.push("Reply");
+            items.push("Reply all");
+        }
+        items.push("Forward");
+        // Group 1
+        if !fstate.all_in_trash {
             items.push("Trash");
-        } else if self.purge_folder() && folder == self.folder {
+        } else if !multi && self.purge_folder() && folder == self.folder {
             items.push("Delete permanently");
+        }
+        items.push("Archive");
+        items.push("Move");
+        if !multi && !self.destinations("Copy to").is_empty() {
+            items.push("Copy to");
+        }
+        // Group 2
+        items.push(if target.unread {
+            "Mark read"
+        } else {
+            "Mark unread"
+        });
+        items.push(if target.flagged { "Unflag" } else { "Flag" });
+        items.push(if row.pinned { "Unpin" } else { "Pin" });
+        items.push("Categorize");
+        if can_snooze {
+            items.push("Snooze");
+        } else if can_unsnooze {
+            items.push("Unsnooze");
+        }
+        // Group 3
+        if !multi
+            && row_physical
+            && !row_addr.is_empty()
+            && !self.destinations_for_sweep(folder).is_empty()
+        {
+            items.push("Sweep");
+        }
+        if !multi && self.rules_supported() {
+            items.push("Create rule from this message");
+        }
+        // Group 4: Junk/Not junk offered only when every selected message agrees.
+        if fstate.all_in_junk {
+            items.push("Not junk");
+        } else if !fstate.any_in_junk {
+            items.push("Junk");
+        }
+        if !multi && !row_virtual && !row_addr.is_empty() {
+            items.push(if self.current().junk.is_blocked(row_addr) {
+                "Unblock sender"
+            } else {
+                "Block sender"
+            });
+        }
+        let can_phish = !multi
+            && (self.current().provider == "outlook"
+                || (!self.folder_is_junk(folder)
+                    && (self.role("junk").is_some() || self.role("spam").is_some())));
+        if can_phish {
+            items.push("Report phishing");
+        }
+        // Group 5
+        if !multi {
+            items.push("Print");
+            items.push("View message source");
         }
         items
     }
@@ -5092,34 +5437,83 @@ impl Workspace {
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
         }
-        let deferred = matches!(
-            action,
-            "Reply" | "Reply all" | "Forward" | "Delete permanently"
-        );
-        tracing::debug!(deferred, "Dispatching message menu action");
-        self.open_intent = None;
-        self.auto_read_keep = None;
-        self.auto_read_pending = None;
-        self.retained_detail_replay = None;
-        self.focus.clear();
-        self.focus_open = true;
-        self.thread_open.clear();
         self.reconcile_extra_rows(ui);
         let was_selected = self.is_row_selected(i);
-        let preserve_multi = was_selected && !self.extra_rows.is_empty() && !deferred;
-        if !preserve_multi {
-            self.clear_extra_rows(ui);
+        let multi_active = was_selected && !self.extra_rows.is_empty();
+        let multi_forward = action == "Forward" && multi_active;
+        let preserve_open = matches!(
+            action,
+            "Block sender"
+                | "Unblock sender"
+                | "Report phishing"
+                | "Sweep"
+                | "Create rule from this message"
+                | "Print"
+                | "View message source"
+        );
+        let needs_detail = preserve_open
+            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently" | "Copy to"));
+        tracing::debug!(needs_detail, preserve_open, "Dispatching message menu action");
+        self.open_intent = None;
+        let preserve_multi = multi_active && !needs_detail;
+        if !preserve_open {
+            self.auto_read_keep = None;
+            self.auto_read_pending = None;
+            self.retained_detail_replay = None;
+            self.focus.clear();
+            self.focus_open = true;
+            self.thread_open.clear();
+            if !preserve_multi {
+                self.clear_extra_rows(ui);
+            }
         }
         // Avoid pick(): right-click must not expand or collapse conversations.
-        // Replies and permanent delete need the clicked message's detail, even
-        // if a different message in the same conversation is in the reading pane.
-        if deferred {
-            self.open_intent = Some((self.entries[i].id.clone(), Some(action.to_owned())));
-            self.open_row(i, ui)?;
+        // Detail-dependent commands capture their exact single-row target now
+        // and wait for the clicked message's own detail so later multi-select
+        // edits (Ctrl+click / Ctrl+A) cannot alter what gets acted on.
+        if needs_detail {
+            let row = self.entries[i].clone();
+            let captured_ids = list_target(
+                "Mail",
+                &self.entries,
+                &row.id,
+                row.child,
+                &self.selected_id,
+                &self.selected,
+            )
+            .map(|t| t.messages)
+            .unwrap_or_else(|| vec![row.id.clone()]);
+            let captured_folder = self.row_folder(&row).to_owned();
+            let captured_conversation = if !row.child && row.count > 1 && !row.members.is_empty() {
+                row.conversation.clone()
+            } else {
+                String::new()
+            };
+            self.open_intent = Some(OpenIntent {
+                id: row.id.clone(),
+                child: row.child,
+                action: Some(action.to_owned()),
+                captured_ids,
+                captured_folder,
+                captured_conversation,
+                preserve_open,
+            });
+            if preserve_open {
+                let token = self.reader.request(crate::reader::Query::PeekDetail {
+                    account: self.current().id.clone(),
+                    id: row.id,
+                });
+                self.loading.detail_asked(token);
+            } else {
+                self.open_row(i, ui)?;
+            }
             return Ok(None);
         }
         if !preserve_multi {
             self.open_row(i, ui)?;
+        }
+        if action == "Categorize" {
+            return self.open_row_categorize(i, ui);
         }
         self.command(
             match action {
@@ -5130,14 +5524,96 @@ impl Workspace {
         )
     }
 
+    /// Takes any background job queued by a deferred message-menu command that
+    /// after its record arrived.
+    pub fn take_pending_deferred_job(&mut self) -> Option<Value> {
+        self.pending_deferred_job.take()
+    }
+
+    /// Opens the Categorize menu from a message row context menu (including
+    /// multi-selection or a freshly right-clicked row whose detail hasn't loaded yet).
+    fn open_row_categorize(&mut self, i: usize, ui: &Desktop) -> Result<Option<Value>> {
+        let assigned = if self.entries.get(i).is_some_and(|e| e.id == self.selected_id) && self.selected.is_object() {
+            categories::names_of(&self.selected)
+        } else {
+            self.entries.get(i).map(|e| e.categories.clone()).unwrap_or_default()
+        };
+        ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
+        ui.set_cat_menu_open(true);
+        Ok(None)
+    }
+
+    /// Direct one-click hover action (Delete, Flag/Unflag, Mark read/unread,
+    /// Pin/Unpin) on row `i` without opening a context menu or expanding a thread.
+    pub fn row_quick_action(&mut self, i: usize, action: &str, _ui: &Desktop) -> Result<Option<Value>> {
+        if self.section != "Mail" || self.loading.rows_stale() {
+            return Ok(None);
+        }
+        let Some(row) = self.entries.get(i).cloned() else {
+            return Ok(None);
+        };
+        let Some(target) = list_target(
+            "Mail",
+            &self.entries,
+            &row.id,
+            row.child,
+            &self.selected_id,
+            &self.selected,
+        ) else {
+            return Ok(None);
+        };
+        let source = if !row.folder.is_empty() {
+            row.folder.as_str()
+        } else {
+            self.folder.as_str()
+        };
+        let change = match action {
+            "Toggle read" => json!({"type": if target.unread { "mark read" } else { "mark unread" }}),
+            "Toggle star" => json!({"type": if target.flagged { "unflag" } else { "flag" }}),
+            "Toggle pin" => json!({"type": if row.pinned { "unpin" } else { "pin" }}),
+            "Trash" => {
+                let trash = self
+                    .role("trash")
+                    .ok_or(crate::i18n::tr("This mailbox has no matching destination folder"))?;
+                json!({"type": "move", "value": trash})
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(target.job(source, change)))
+    }
+
+    /// Applies a message list sort choice (e.g. `"Mail sort:from"`, `"Mail sort:asc"`),
+    /// updates UI properties, and refreshes the list.
+    pub fn set_mail_sort(&mut self, choice: &str, ui: &Desktop) -> Result<bool> {
+        let Some(next) = self.mail_sort.apply(choice) else {
+            return Ok(false);
+        };
+        self.apply_mail_sort(next, ui)?;
+        Ok(true)
+    }
+
+    /// Installs a persisted or chosen [`crate::list_sort::MailSort`] and refreshes if in Mail,
+    /// preserving any active multi-selection by message identity.
+    pub fn apply_mail_sort(&mut self, sort: crate::list_sort::MailSort, ui: &Desktop) -> Result<()> {
+        let changed = self.mail_sort != sort;
+        self.mail_sort = sort;
+        ui.set_mail_sort_field(sort.field.as_str().into());
+        ui.set_mail_sort_dir(sort.dir.as_str().into());
+        if changed && self.section == "Mail" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         let Some(row) = self.entries.get(i).cloned() else {
             return self.open_row(i, ui);
         };
-        self.open_intent = (self.section == "Mail").then(|| (row.id.clone(), None));
+        self.open_intent = (self.section == "Mail").then(|| OpenIntent::open(row.id.clone()));
         self.auto_read_keep = None;
         self.auto_read_pending = None;
         self.retained_detail_replay = None;
@@ -5301,6 +5777,22 @@ impl Workspace {
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
     }
+    /// Run the command against the clicked record without displaying it.
+    pub fn peek_detail_arrived(&mut self, token: u64, id: String, v: Value, ui: &Desktop) -> Result<()> {
+        if !self.loading.detail_done(token) {
+            return Ok(());
+        }
+        let Some(intent) = self.open_intent.take() else { return Ok(()) };
+        if intent.preserve_open && intent.id == id && !id.is_empty() && v.is_object()
+            && self.section == "Mail" && !self.loading.rows_stale()
+        {
+            if let Some(job) = self.run_captured_intent(&intent, &v, ui)? {
+                self.pending_deferred_job = Some(job);
+            }
+        }
+        Ok(())
+    }
+
     /// A detail read answered.
     pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         if self.section == "Rules" && self.row_id.starts_with("@rules/") { return Ok(()) }
@@ -5309,20 +5801,42 @@ impl Workspace {
         }
         self.retained_detail_replay = None;
         self.pending_detail_consent = None;
-        let intent = self.open_intent.take();
+        let intent = self.open_intent.take().filter(|it| !it.preserve_open);
         self.show_detail(i, v, ui)?;
         self.edit_rule_when_shown(ui)?;
-        if let Some((id, deferred)) = intent {
+        if let Some(intent) = intent {
             if self.section == "Mail"
-                && self.selected_id == id
-                && !id.is_empty()
+                && self.selected_id == intent.id
+                && !intent.id.is_empty()
                 && !self.loading.rows_stale()
             {
-                if deferred.as_deref() != Some("Delete permanently") {
+                let mark_read = matches!(
+                    intent.action.as_deref(),
+                    None | Some("Reply" | "Reply all" | "Forward")
+                );
+                if mark_read {
                     self.read_open_message(ui);
                 }
-                if let Some(action) = deferred {
-                    self.command(&action, ui)?;
+                if let Some(action) = intent.action {
+                    // Isolate deferred single-row execution from any multi-select edits
+                    // (Ctrl+click / Ctrl+A) made while waiting for detail to arrive,
+                    // restoring the exact `(id, child)` pair captured at right-click time
+                    // so a first conversation child is never mistaken for its parent row.
+                    let saved_extra = std::mem::take(&mut self.extra_rows);
+                    let saved_anchor_off = std::mem::replace(&mut self.anchor_off_page, false);
+                    let saved_row_id = std::mem::replace(&mut self.row_id, intent.id.clone());
+                    let saved_row_child = std::mem::replace(&mut self.row_child, intent.child);
+                    let res = self.command(&action, ui);
+                    if self.section == "Mail" {
+                        self.extra_rows = saved_extra;
+                        self.anchor_off_page = saved_anchor_off;
+                        self.row_id = saved_row_id;
+                        self.row_child = saved_row_child;
+                        self.sync_multi(ui);
+                    }
+                    if let Some(job) = res? {
+                        self.pending_deferred_job = Some(job);
+                    }
                 }
             }
         }
@@ -5350,12 +5864,13 @@ impl Workspace {
             tracing::debug!(queued, "Queued read on open");
         }
     }
-    /// A detail read failed: nothing of the item shown before it stays,
-    /// to read or act on.
+    /// A failed menu lookup leaves the open item intact. A failed open clears it.
     pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
         if self.loading.detail_done(token) {
-            self.open_intent = None;
-            self.clear_detail(ui);
+            let preserve = self.open_intent.take().is_some_and(|it| it.preserve_open);
+            if !preserve {
+                self.clear_detail(ui);
+            }
         }
     }
     /// Empties the reading pane: no item, text, conversation, files or
@@ -5509,6 +6024,7 @@ impl Workspace {
     fn sync_ribbon(&self, ui: &Desktop) {
         if self.section != "Mail" { return; }
         self.sync_multi(ui);
+        ui.set_ribbon_multi(!self.extra_rows.is_empty());
         ui.set_can_create_rule(self.rules_supported());
         let target = self.list_target();
         ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
@@ -7077,7 +7593,7 @@ impl Workspace {
             self.open_intent = None;
         }
         if action == "Create rule from this message" && self.section == "Mail" {
-            return self.rule_from_message(ui);
+            return self.rule_from_message(None, ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
             return done;
@@ -7152,6 +7668,34 @@ impl Workspace {
             matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
             return self.server_command(action,ui);
         }
+        if action.starts_with("Mail sort:") {
+            self.set_mail_sort(action, ui)?;
+            return Ok(None);
+        }
+        if action == "Select all" && self.section == "Mail" {
+            ui.set_mail_active(false);
+            if self.entries.is_empty() {
+                return Ok(None);
+            }
+            // Clear any prior off-page selection state (including `anchor_off_page`)
+            // before establishing the new visible-page selection.
+            self.replace_selection(Vec::new(), None, ui);
+            if self.picked_row().is_none() {
+                self.open_row(0, ui)?;
+            }
+            let anchor = self.picked_row().unwrap_or(0);
+            let extras = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != anchor)
+                .map(|(_, e)| (e.id.clone(), e.child))
+                .collect();
+            self.replace_selection(extras, Some(self.entries.len().saturating_sub(1)), ui);
+            self.sync_ribbon(ui);
+            self.show_multi_status(ui);
+            return Ok(None);
+        }
         if action == "Reconnect" && matches!(self.section.as_str(), "Accounts" | "Rules") {
             return self.reconnect_picked(ui);
         }
@@ -7185,7 +7729,16 @@ impl Workspace {
             }
             return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
         }
-        if let Some(wait) = self.loading.wait(if action.starts_with("Recent ") { "Move" } else { action }) {
+        let wait_action = if action.starts_with("Recent ") {
+            "Move"
+        } else if !self.extra_rows.is_empty()
+            && matches!(action, "Reply" | "Reply all" | "Forward" | "Forward as attachment")
+        {
+            "Toggle star"
+        } else {
+            action
+        };
+        if let Some(wait) = self.loading.wait(wait_action) {
             self.ask_again(ui)?;
             return Err(wait.into());
         }
@@ -7318,17 +7871,19 @@ impl Workspace {
                 if ui.get_cat_menu_open() {
                     ui.set_cat_menu_open(false);
                 } else {
-                    let assigned = categories::names_of(&self.selected);
+                    let assigned = if self.selected.is_object() && !self.selected_id.is_empty() {
+                        categories::names_of(&self.selected)
+                    } else {
+                        self.picked_row()
+                            .and_then(|i| self.entries.get(i))
+                            .map(|e| e.categories.clone())
+                            .unwrap_or_default()
+                    };
                     ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
                     ui.set_cat_menu_open(true);
                 }
             }
-            "Message details" | "View message source" => {
-                if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                let op = if action == "Message details" { "message-details" } else { "message-source" };
-                self.dialog(ui, action, vec![], None, &["Cancel"]);
-                return Ok(Some(json!({"op":op, "id":id})));
-            }
+            "Message details" | "View message source" => return self.inspect_message(action, &id, ui),
             "Print" => {
                 if self.section == "Calendar" {
                     let monday = crate::print::week_start(self.day);
@@ -7533,35 +8088,21 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Flag custom" => {
+                self.reconcile_extra_rows(ui);
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
+                let source = self.target_source(&target);
                 self.dialog(ui, "Flag custom", vec![field("Due date (YYYY-MM-DD)", Local::now().date_naive().to_string())],
                     None, &["Cancel", "Flag"]);
-                self.draft_base = target.job(&self.folder, Value::Null);
+                self.draft_base = target.job(&source, Value::Null);
             }
             "Flag today" | "Flag tomorrow" | "Flag this week" | "Flag next week" | "Flag no date" | "Mark complete" | "Clear flag" => {
+                self.reconcile_extra_rows(ui);
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
+                let source = self.target_source(&target);
                 let change = follow_up(action, Local::now().date_naive(), None)?;
-                return Ok(Some(target.job(&self.folder, change)));
+                return Ok(Some(target.job(&source, change)));
             }
-            "Report phishing" => {
-                if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                let microsoft = self.current().provider == "outlook";
-                let job = if microsoft {
-                    json!({"op":"report-phishing","id":id})
-                } else {
-                    let junk = self.role("junk").or_else(|| self.role("spam"))
-                        .ok_or(crate::i18n::tr("Report phishing in your provider's webmail. No Junk folder is available."))?;
-                    if self.folder == junk { return Err(crate::i18n::tr("Report phishing in your provider's webmail.").into()); }
-                    json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
-                };
-                self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
-                self.draft_base = job;
-                ui.set_status(crate::i18n::tr(if microsoft {
-                    "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
-                } else {
-                    "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
-                }).into());
-            }
+            "Report phishing" => self.confirm_phishing(&id, &v, ui)?,
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Tomorrow 08:00" | "Monday 08:00" => {
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
@@ -7613,7 +8154,16 @@ impl Workspace {
                 self.draft_base = job;
                 ui.set_status(crate::i18n::tr("Discard the waiting changes to this message? The next sync will show the server’s copy.").into());
             }
-            "Edit time" | "Snooze" => self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]),
+            "Edit time" | "Snooze" => {
+                if action == "Snooze" {
+                    self.reconcile_extra_rows(ui);
+                    let job = self.timed_job("snooze", Value::Null)?;
+                    self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]);
+                    self.draft_base = job;
+                } else {
+                    self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]);
+                }
+            }
             "Send now" | "Cancel send" | "Cancel & edit" => {
                 return Ok(Some(
                     json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action!="Send now","edit":action=="Cancel & edit"}),
@@ -7738,6 +8288,10 @@ impl Workspace {
                 ui.set_fields(model(self.fields.clone()));
             }
             "Forward as attachment" => {
+                self.reconcile_extra_rows(ui);
+                if !self.extra_rows.is_empty() {
+                    return self.forward_selected_as_attachments(ui);
+                }
                 if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                     return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
@@ -7797,6 +8351,20 @@ impl Workspace {
             }
             "Compose" | "Reply" | "Reply all" | "Forward" if !self.connected() => {
                 return Err(crate::i18n::tr("Add an email account before writing messages.").into());
+            }
+            "Reply" | "Reply all" if !self.extra_rows.is_empty() => {
+                self.reconcile_extra_rows(ui);
+                if !self.extra_rows.is_empty() {
+                    return Err(crate::i18n::tr("Select a single message to reply.").into());
+                }
+                return self.command(action, ui);
+            }
+            "Forward" if !self.extra_rows.is_empty() => {
+                self.reconcile_extra_rows(ui);
+                if !self.extra_rows.is_empty() {
+                    return self.forward_selected_as_attachments(ui);
+                }
+                return self.command(action, ui);
             }
             "Compose" | "Reply" | "Reply all" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
@@ -8227,7 +8795,11 @@ impl Workspace {
                 let due = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d").map_err(|_| crate::i18n::tr("Enter a date as YYYY-MM-DD."))?;
                 let mut job = self.draft_base.clone();
                 let change = follow_up("Flag custom", Local::now().date_naive(), Some(due))?;
-                if job["op"] == "conversation" { job["body"]["action"] = change; } else { job["body"] = change; }
+                if matches!(job["op"].as_str(), Some("conversation" | "selection")) {
+                    job["body"]["action"] = change;
+                } else {
+                    job["body"] = change;
+                }
                 return Ok(Some(job));
             }
             "Report phishing" => {
@@ -8240,6 +8812,11 @@ impl Workspace {
             "Edit time" | "Snooze" => {
                 let at = chosen_time(&f(0), &f(1))?;
                 if form == "Snooze" {
+                    if self.draft_base["op"] == "snooze" {
+                        let mut job = self.draft_base.clone();
+                        job["at"] = json!(at);
+                        return Ok(Some(job));
+                    }
                     return Ok(Some(self.timed_job("snooze", json!(at))?));
                 }
                 return Ok(Some(
@@ -9708,10 +10285,22 @@ impl Workspace {
     /// Updates visible chips and menu checkboxes optimistically and returns
     /// the background job (offline mail queue or calendar update).
     pub fn toggle_category(&mut self, name: &str, add: bool, ui: &Desktop) -> Result<Option<Value>> {
-        if let Some(reason) = self.loading.wait("Categorize") {
+        let wait_key = if self.section == "Mail" { "Toggle star" } else { "Categorize" };
+        if let Some(reason) = self.loading.wait(wait_key) {
             return Err(reason.into());
         }
-        let id = self.selected_id.clone();
+        self.reconcile_extra_rows(ui);
+        let id = if self.section == "Mail" {
+            if !self.focus.is_empty() && !self.selected_id.is_empty() {
+                self.selected_id.clone()
+            } else if !self.row_id.is_empty() {
+                self.row_id.clone()
+            } else {
+                self.selected_id.clone()
+            }
+        } else {
+            self.selected_id.clone()
+        };
         if id.is_empty() {
             return Err(crate::i18n::tr("Select an item first.").into());
         }
@@ -9719,10 +10308,19 @@ impl Workspace {
             return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
         }
         let name = categories::clean_name(name)?;
-        let previous = categories::names_of(&self.selected);
+        let previous = if self.selected_id == id && self.selected.is_object() {
+            categories::names_of(&self.selected)
+        } else {
+            self.picked_row()
+                .and_then(|i| self.entries.get(i))
+                .map(|e| e.categories.clone())
+                .unwrap_or_default()
+        };
         let assigned = apply_category_toggle(&previous, &name, add);
-        if let Some(obj) = self.selected.as_object_mut() {
-            obj.insert("categories".into(), json!(assigned));
+        if self.selected_id == id {
+            if let Some(obj) = self.selected.as_object_mut() {
+                obj.insert("categories".into(), json!(assigned));
+            }
         }
         self.last_category_toggle = Some(CategoryToggle {
             item_id: id.clone(),
@@ -9739,10 +10337,13 @@ impl Workspace {
                 "body":{"id":id,"type":if add {"categorize"} else {"uncategorize"},"value":name}
             })));
         }
-        ui.set_reading_chips(detail_chips(&assigned, &master));
+        if self.selected_id == id {
+            ui.set_reading_chips(detail_chips(&assigned, &master));
+        }
         // Several rows picked: the category goes on (or off) all of them.
         if let Some(target) = self.list_target().filter(|t| t.selection) {
-            return Ok(Some(target.job(&self.folder, json!({"type":if add {"categorize"} else {"uncategorize"},"value":name}))));
+            let source = self.target_source(&target);
+            return Ok(Some(target.job(&source, json!({"type":if add {"categorize"} else {"uncategorize"},"value":name}))));
         }
         Ok(Some(json!({
             "op":"mail",
@@ -10319,6 +10920,7 @@ impl Workspace {
             fields.remove("quoteSource");
             fields.remove("forwardSource");
             fields.remove("attachedMessage");
+            fields.remove("attachedMessages");
         }
         // The next save continues from the copy this send stored.
         if let Some(revision) = revision {
@@ -12014,7 +12616,8 @@ impl Workspace {
                 }
             }
             c if crate::shortcuts::step(Some(0), 1, c).is_some() => {
-                // Plain keyboard navigation clears multi-selection.
+                // Plain keyboard navigation clears multi-selection and returns focus to the list.
+                ui.set_mail_active(false);
                 self.clear_extra_rows(ui);
                 let picked = self.picked_row();
                 let Some(i) = crate::shortcuts::step(picked, self.entries.len(), c) else {
@@ -12023,7 +12626,7 @@ impl Workspace {
                 if Some(i) != picked {
                     // Like a click, but moving never expands a conversation.
                     self.open_intent =
-                        (self.section == "Mail").then(|| (self.entries[i].id.clone(), None));
+                        (self.section == "Mail").then(|| OpenIntent::open(self.entries[i].id.clone()));
                     self.auto_read_keep = None;
                     self.auto_read_pending = None;
                     self.retained_detail_replay = None;
@@ -12069,11 +12672,273 @@ impl Workspace {
         ui.set_reveal_height(self.entries.get(i).map_or(0.0, height));
         ui.set_reveal(ui.get_reveal().wrapping_add(1));
     }
+    /// Computes the source folder string to pass to `ListTarget::job`:
+    /// empty when the selection spans multiple physical folders (`cross_folder`),
+    /// otherwise the picked row's physical folder or `self.folder`.
+    fn target_source(&self, target: &ListTarget) -> String {
+        if target.cross_folder {
+            String::new()
+        } else {
+            self.picked_row()
+                .and_then(|i| self.entries.get(i))
+                .map(|e| e.folder.as_str())
+                .filter(|f| !f.is_empty())
+                .unwrap_or(&self.folder)
+                .to_owned()
+        }
+    }
+    fn confirm_phishing(&mut self, id: &str, record: &Value, ui: &Desktop) -> Result<()> {
+        if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        let microsoft = self.current().provider == "outlook";
+        let job = if microsoft {
+            json!({"op":"report-phishing","id":id})
+        } else {
+            let junk = self.role("junk").or_else(|| self.role("spam"))
+                .ok_or(crate::i18n::tr("Report phishing in your provider's webmail. No Junk folder is available."))?;
+            let msg_folder = val(record, "/folder");
+            let source = if !msg_folder.is_empty() { msg_folder.as_str() } else { self.folder.as_str() };
+            if source == junk { return Err(crate::i18n::tr("Report phishing in your provider's webmail.").into()); }
+            json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
+        };
+        self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
+        self.draft_base = job;
+        ui.set_status(crate::i18n::tr(if microsoft {
+            "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
+        } else {
+            "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
+        }).into());
+        Ok(())
+    }
+
+    fn inspect_message(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        let op = if action == "Message details" { "message-details" } else { "message-source" };
+        self.dialog(ui, action, vec![], None, &["Cancel"]);
+        Ok(Some(json!({"op":op, "id":id})))
+    }
+
+    /// Only the captured target participates, even if the selection changed.
+    fn run_captured_intent(&mut self, intent: &OpenIntent, record: &Value, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(action) = intent.action.as_deref() else { return Ok(None) };
+        if action == "Print" {
+            if !intent.child && intent.captured_ids.len() > 1 && !intent.captured_conversation.is_empty() {
+                return Ok(Some(json!({
+                    "op": "print-conversation",
+                    "conversation": intent.captured_conversation,
+                    "messages": intent.captured_ids,
+                })));
+            }
+            return Ok(Some(json!({
+                "op": "print-message",
+                "kind": self.kind(),
+                "id": intent.id,
+            })));
+        }
+        if matches!(action, "Block sender" | "Unblock sender") {
+            let folder = if !intent.captured_folder.is_empty() {
+                intent.captured_folder.to_owned()
+            } else {
+                val(record, "/folder")
+            };
+            if action == "Block sender"
+                && (self.in_virtual_folder() || is_virtual_folder(&folder, &self.current().folders))
+            {
+                return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
+            }
+            let address = crate::junk::RawSender::from_message(record)
+                .block_store_entry()
+                .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
+            let list = if action == "Block sender" { "blocked" } else { "unblock" };
+            let messages = if intent.captured_ids.is_empty() {
+                vec![intent.id.clone()]
+            } else {
+                intent.captured_ids.to_vec()
+            };
+            return Ok(Some(json!({
+                "op": "sender",
+                "body": { "address": address, "list": list, "folder": folder, "messages": messages }
+            })));
+        }
+        match action {
+            "Sweep" => self.open_sweep_dialog(record, ui)?,
+            "Create rule from this message" => return self.rule_from_message(Some(record), ui),
+            "Report phishing" => self.confirm_phishing(&intent.id, record, ui)?,
+            "View message source" => return self.inspect_message(action, &intent.id, ui),
+            _ => return Ok(None),
+        }
+        Ok(None)
+    }
+
+    /// Opens the local Bareed `"New rule"` editor prefilled from a message's
+    /// sender (or subject), account, and physical folder when server rules are
+    /// unsupported on that account. Server rule editors never call this.
+    pub(super) fn open_local_rule_from_seed(
+        &mut self,
+        account: &str,
+        seed: &Value,
+        folder: Option<&str>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if let Some(pos) = self.accounts.iter().position(|a| a.id == account) {
+            self.account = pos;
+        }
+        self.row_id = format!("@local/{account}");
+        let _ = self.command("New", ui)?;
+        let sender_addr = val(seed, "/fromAddresses/0/emailAddress/address");
+        let subject = val(seed, "/subjectContains/0");
+        let (match_field, match_type, pattern) = if !sender_addr.is_empty() {
+            ("sender", "equals", sender_addr)
+        } else {
+            ("subject", "contains", subject)
+        };
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Match field") {
+            fld.value_key = match_field.into();
+            fld.value = display_choice_for_key(fld, match_field).into();
+        }
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Match type") {
+            fld.value_key = match_type.into();
+            fld.value = display_choice_for_key(fld, match_type).into();
+        }
+        if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Pattern") {
+            fld.value = pattern.into();
+        }
+        if let Some(target_folder) = folder.filter(|f| !f.is_empty()) {
+            let allowed = self.rule_scope_folder_pairs();
+            if allowed.iter().any(|(fid, _)| fid == target_folder) {
+                if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Apply to") {
+                    fld.value_key = target_folder.into();
+                    fld.value = display_choice_for_key(fld, target_folder).into();
+                }
+            }
+        }
+        ui.set_fields(model(self.fields.clone()));
+        Ok(())
+    }
+    /// Opens a single compose form attaching every currently selected message
+    /// as an `.eml` file, building the draft data and attachment list BEFORE
+    /// opening compose (so compose replacements receive ready-made state).
+    fn forward_selected_as_attachments(&mut self, ui: &Desktop) -> Result<Option<Value>> {
+        if !self.connected() {
+            return Err(crate::i18n::tr("Add an email account before writing messages.").into());
+        }
+        let target = self.list_target().ok_or(crate::i18n::tr("Select a message first."))?;
+        let ids = target.messages.clone();
+        if ids.is_empty() {
+            return Err(crate::i18n::tr("Select a message first.").into());
+        }
+        let files: Vec<ComposeFile> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, mid)| {
+                let subj = self
+                    .entries
+                    .iter()
+                    .find(|e| e.id == *mid)
+                    .map(|e| crate::bidi::strip_bidi_controls(&e.title))
+                    .or_else(|| {
+                        self.selected_meta
+                            .values()
+                            .find(|m| m.id == *mid)
+                            .map(|m| crate::bidi::strip_bidi_controls(&m.title))
+                    })
+                    .unwrap_or_default();
+                let cleaned: String = subj
+                    .chars()
+                    .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(48)
+                    .collect();
+                let name = if cleaned.is_empty() {
+                    format!("Message {}.eml", idx + 1)
+                } else {
+                    format!("{cleaned}.eml")
+                };
+                ComposeFile {
+                    quoted_picture: false,
+                    id: format!("original-eml-{idx}"),
+                    name,
+                    size: 0,
+                    picked: None,
+                }
+            })
+            .collect();
+        let count = ids.len();
+        let status_note = crate::i18n::tr_n(
+            "Attached {} message as an .eml file.",
+            "Attached {} messages as .eml files.",
+            count as i64,
+        );
+        let draft_base = json!({"attachedMessages": ids, "quoted": false});
+        self.open_compose_with_prebuilt(draft_base, files, &status_note, ui)?;
+        Ok(None)
+    }
+    /// Opens compose initialized with prebuilt `draft_base` and `files`.
+    fn open_compose_with_prebuilt(
+        &mut self,
+        draft_base: Value,
+        files: Vec<ComposeFile>,
+        status_note: &str,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if crate::compose_pane::is_installed() {
+            let body = signed_body("Compose", "", self.current());
+            let accounts = self.compose_account_choices();
+            let session_files = files
+                .into_iter()
+                .map(|f| crate::compose_pane::SessionFile {
+                    id: f.id,
+                    name: f.name,
+                    size: f.size,
+                    kind: crate::compose_pane::AttachmentKind::Regular,
+                    picked: f.picked,
+                    raw_bytes: None,
+                    preview: None,
+                })
+                .collect();
+            crate::compose_pane::open_draft(
+                crate::compose_pane::DraftInit {
+                    account: self.current().id.clone(),
+                    account_label: crate::bidi::safe_address(&self.current().email),
+                    provider: self.current().provider.clone(),
+                    accounts,
+                    can_switch_account: false,
+                    draft_id: None,
+                    draft_base,
+                    to: String::new(),
+                    cc: String::new(),
+                    bcc: String::new(),
+                    subject: String::new(),
+                    body,
+                    has_quote: false,
+                    quote_summary: String::new(),
+                    delivery_note: String::new(),
+                    initial_status: status_note.to_owned(),
+                    files: session_files,
+                    default_rtl: crate::i18n::is_rtl(),
+                    prefilled_init: ComposePrefilledInit::None,
+                    receiving_provider: self.receiving_provider(),
+                },
+                Some(self),
+            );
+            self.request_visible_avatars();
+            ui.set_status(status_note.into());
+            return Ok(());
+        }
+        self.command("Compose", ui)?;
+        self.draft_base = draft_base;
+        self.compose_files = files;
+        self.show_compose_files(ui);
+        ui.set_status(status_note.into());
+        Ok(())
+    }
     /// What the toolbar's folder actions act on: the picked list row, not
     /// the message the reading pane shows.
     fn timed_job(&self, op: &str, at: Value) -> Result<Value> {
         let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-        let mut request = target.job(&self.folder, Value::Null);
+        let source = self.target_source(&target);
+        let mut request = target.job(&source, Value::Null);
         if target.selection {
             request["body"]["selection"] = json!(true);
             if op == "wake" && self.folder == "@snoozed" {
@@ -12152,36 +13017,142 @@ impl Workspace {
         let text = self.selection_cursor_announcement_text(row);
         ui.set_selection_cursor_announcement(text.into());
     }
-    /// Clears multi-selection extras and resets keyboard range cursor.
-    fn clear_extra_rows(&mut self, ui: &Desktop) {
+    /// Snapshots metadata for the current anchor and all on-page extra rows
+    /// into `selected_meta` so rows moving off-page remain resolvable.
+    fn snapshot_selected_meta(&mut self) {
+        if !self.anchor_off_page && !self.row_id.is_empty() {
+            if let Some(anchor) = self
+                .entries
+                .iter()
+                .find(|e| e.id == self.row_id && e.child == self.row_child)
+            {
+                self.selected_meta.insert(
+                    (anchor.id.clone(), anchor.child),
+                    SelectedRow::from_entry(anchor),
+                );
+            }
+        }
+        for (id, child) in &self.extra_rows {
+            if let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) {
+                self.selected_meta
+                    .insert((id.clone(), *child), SelectedRow::from_entry(row));
+            }
+        }
+    }
+    /// Total count of selected rows across on-page and off-page identities.
+    fn selected_count(&self) -> usize {
+        if self.anchor_off_page {
+            self.extra_rows.len()
+        } else if !self.row_id.is_empty() {
+            self.extra_rows.len() + 1
+        } else {
+            self.extra_rows.len()
+        }
+    }
+    /// Count of selected rows whose identities are currently not on `self.entries`.
+    fn off_page_selected_count(&self) -> usize {
+        if self.section != "Mail" {
+            return 0;
+        }
+        self.extra_rows
+            .iter()
+            .filter(|(id, child)| !self.entries.iter().any(|e| e.id == *id && e.child == *child))
+            .count()
+    }
+    /// Persistent banner text shown above the Mail list whenever multiple rows
+    /// are selected or any selected row lives off the current page (cannot be
+    /// overwritten by transient status messages).
+    fn selection_summary_text(&self) -> String {
+        if self.section != "Mail" {
+            return String::new();
+        }
+        let total = self.selected_count();
+        let off_page = self.off_page_selected_count();
+        if off_page > 0 {
+            crate::i18n::tr_fmt("{} selected, {} not on this page", &[&total, &off_page])
+        } else if total > 1 {
+            crate::i18n::tr_n("{} item selected.", "{} items selected.", total as i64)
+        } else {
+            String::new()
+        }
+    }
+    /// Displays the accurate multi-selection count in the status bar and keeps
+    /// the persistent `selection-summary` banner in sync.
+    fn show_multi_status(&self, ui: &Desktop) {
+        let text = self.selection_summary_text();
+        ui.set_selection_summary(text.as_str().into());
+        let n = self.selected_count();
+        ui.set_status(
+            if n > 1 {
+                crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64)
+            } else {
+                String::new()
+            }
+            .into(),
+        );
+    }
+    /// Single entry point for replacing the active multi-selection state (used by
+    /// plain click, Ctrl+A, arrow navigation, Shift range-select, and view resets):
+    /// clears stale `extra_rows`, `selected_meta`, `anchor_off_page`, and `range_head`
+    /// before installing any new selection.
+    fn replace_selection(
+        &mut self,
+        new_extra: Vec<(String, bool)>,
+        new_range_head: Option<usize>,
+        ui: &Desktop,
+    ) {
+        let had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        self.extra_rows.clear();
+        self.selected_meta.clear();
+        self.anchor_off_page = false;
         self.range_head = None;
-        if !self.extra_rows.is_empty() {
-            self.extra_rows.clear();
+        if !new_extra.is_empty() {
+            self.extra_rows = new_extra;
+            if let Some(head) = new_range_head {
+                self.set_range_head(head);
+            }
+            self.reconcile_extra_rows(ui);
+        } else if had {
             self.sync_multi(ui);
         } else {
+            ui.set_selection_summary("".into());
             self.sync_selection_cursor(ui);
         }
     }
+    /// Clears multi-selection extras and resets keyboard range cursor.
+    fn clear_extra_rows(&mut self, ui: &Desktop) {
+        self.replace_selection(Vec::new(), None, ui);
+    }
     /// Reconciles `extra_rows` and `range_head` against the current
-    /// `self.entries` model, dropping vanished rows, anchor duplicates, and
-    /// duplicate entries.
+    /// `self.entries` model, keeping off-page selected identities when the list
+    /// spans multiple pages and dropping vanished rows on single-page lists.
     fn reconcile_extra_rows(&mut self, ui: &Desktop) {
         if self.section != "Mail" {
             self.clear_extra_rows(ui);
             return;
         }
+        self.snapshot_selected_meta();
+        let paged = self.page > 0 || ui.get_has_next();
         let mut seen = std::collections::HashSet::new();
         let entries = &self.entries;
+        let anchor_off = self.anchor_off_page;
         let anchor_id = &self.row_id;
         let anchor_child = self.row_child;
+        let meta = &self.selected_meta;
         self.extra_rows.retain(|(id, child)| {
-            if id == anchor_id && *child == anchor_child {
+            if !anchor_off && id == anchor_id && *child == anchor_child {
                 return false;
             }
-            if !entries.iter().any(|e| &e.id == id && e.child == *child) {
+            let on_page = entries.iter().any(|e| &e.id == id && e.child == *child);
+            if !on_page && !(paged && meta.contains_key(&(id.clone(), *child))) {
                 return false;
             }
             seen.insert((id.clone(), *child))
+        });
+        let keep_anchor = (!anchor_off && !self.row_id.is_empty())
+            .then(|| (self.row_id.clone(), self.row_child));
+        self.selected_meta.retain(|k, _| {
+            keep_anchor.as_ref() == Some(k) || self.extra_rows.iter().any(|e| e == k)
         });
         if self.range_head.is_some() && self.range_head_row().is_none() {
             self.range_head = None;
@@ -12189,6 +13160,50 @@ impl Workspace {
         self.sync_multi(ui);
     }
     fn list_target(&self) -> Option<ListTarget> {
+        if self.section == "Mail" && self.anchor_off_page && !self.extra_rows.is_empty() {
+            let mut messages = Vec::new();
+            let mut message_folders = std::collections::BTreeMap::new();
+            let mut distinct_folders: std::collections::HashSet<&str> = Default::default();
+            let mut unread = false;
+            let mut flagged = true;
+            for (id, child) in &self.extra_rows {
+                let Some(meta) = self.selected_meta.get(&(id.clone(), *child)) else {
+                    continue;
+                };
+                if !meta.folder.is_empty() {
+                    distinct_folders.insert(meta.folder.as_str());
+                }
+                for m in &meta.members {
+                    if !meta.folder.is_empty() {
+                        message_folders.entry(m.clone()).or_insert_with(|| meta.folder.clone());
+                    }
+                    if !messages.contains(m) {
+                        messages.push(m.clone());
+                    }
+                }
+                unread |= meta.unread;
+                flagged &= meta.flagged;
+            }
+            if messages.is_empty() {
+                return None;
+            }
+            let spans_folders = distinct_folders.len() > 1
+                || (self.in_virtual_folder() && self.folder != "@snoozed")
+                || (!self.folder.is_empty()
+                    && distinct_folders.iter().any(|f| *f != self.folder.as_str()));
+            if !spans_folders {
+                message_folders.clear();
+            }
+            return Some(ListTarget {
+                conversation: String::new(),
+                messages,
+                unread,
+                flagged,
+                selection: true,
+                cross_folder: spans_folders,
+                message_folders,
+            });
+        }
         let mut target = list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)?;
         if self.section != "Mail" {
             return Some(target);
@@ -12202,29 +13217,47 @@ impl Workspace {
                 }
             }
         }
-        // Rows picked with Ctrl or Shift go along, each with all its messages.
+        // Rows picked with Ctrl or Shift go along, each with all its messages,
+        // including rows that moved off-page after a sort or page change.
         let mut extra = false;
         for (id, child) in &self.extra_rows {
             if id == &self.row_id && *child == self.row_child {
                 continue;
             }
-            let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) else { continue };
-            let row_phys = (!row.folder.is_empty()).then_some(row.folder.as_str());
-            if let Some(rf) = row_phys {
-                distinct_folders.insert(rf);
-            }
-            let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
-            for m in ids {
+            if let Some(row) = self.entries.iter().find(|e| &e.id == id && e.child == *child) {
+                let row_phys = (!row.folder.is_empty()).then_some(row.folder.as_str());
                 if let Some(rf) = row_phys {
-                    target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    distinct_folders.insert(rf);
                 }
-                if !target.messages.contains(&m) {
-                    target.messages.push(m);
-                    extra = true;
+                let ids = if !row.child && row.count > 1 && !row.members.is_empty() { row.members.clone() } else { vec![row.id.clone()] };
+                for m in ids {
+                    if let Some(rf) = row_phys {
+                        target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    }
+                    if !target.messages.contains(&m) {
+                        target.messages.push(m);
+                        extra = true;
+                    }
                 }
+                target.unread |= row.unread;
+                target.flagged &= row.flagged;
+            } else if let Some(meta) = self.selected_meta.get(&(id.clone(), *child)) {
+                let row_phys = (!meta.folder.is_empty()).then_some(meta.folder.as_str());
+                if let Some(rf) = row_phys {
+                    distinct_folders.insert(rf);
+                }
+                for m in &meta.members {
+                    if let Some(rf) = row_phys {
+                        target.message_folders.entry(m.clone()).or_insert_with(|| rf.to_owned());
+                    }
+                    if !target.messages.contains(m) {
+                        target.messages.push(m.clone());
+                        extra = true;
+                    }
+                }
+                target.unread |= meta.unread;
+                target.flagged &= meta.flagged;
             }
-            target.unread |= row.unread;
-            target.flagged &= row.flagged;
         }
         if extra {
             target.selection = true;
@@ -12246,6 +13279,7 @@ impl Workspace {
     /// row to the picked ones or takes it out, Shift picks every row from
     /// the one shown to it. A plain click picks one row again.
     pub fn pick_with(&mut self, i: usize, ctrl: bool, shift: bool, ui: &Desktop) -> Result<()> {
+        ui.set_mail_active(false);
         if self.section != "Mail" || (!ctrl && !shift) || self.picked_row().is_none() {
             return self.pick(i, ui);
         }
@@ -12253,11 +13287,11 @@ impl Workspace {
         let key = (row.id.clone(), row.child);
         let anchor = self.picked_row().unwrap_or(i);
         if shift {
-            self.extra_rows = (anchor.min(i)..=anchor.max(i))
+            let extras = (anchor.min(i)..=anchor.max(i))
                 .filter(|j| *j != anchor)
                 .map(|j| (self.entries[j].id.clone(), self.entries[j].child))
                 .collect();
-            self.set_range_head(i);
+            self.replace_selection(extras, Some(i), ui);
         } else if i != anchor {
             if let Some(at) = self.extra_rows.iter().position(|r| *r == key) {
                 self.extra_rows.remove(at);
@@ -12265,11 +13299,12 @@ impl Workspace {
                 self.extra_rows.push(key);
             }
             self.set_range_head(i);
+            self.reconcile_extra_rows(ui);
+        } else {
+            self.reconcile_extra_rows(ui);
         }
-        self.reconcile_extra_rows(ui);
         self.sync_ribbon(ui);
-        let n = self.extra_rows.len() + 1;
-        ui.set_status(if n > 1 { crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64) } else { String::new() }.into());
+        self.show_multi_status(ui);
         Ok(())
     }
     /// Marks the rows picked besides the one shown.
@@ -12278,6 +13313,8 @@ impl Workspace {
         if !ui.get_row_multi().iter().eq(flags.iter().copied()) {
             ui.set_row_multi(model(flags));
         }
+        ui.set_ribbon_multi(self.selected_count() > 1);
+        ui.set_selection_summary(self.selection_summary_text().into());
         self.sync_selection_cursor(ui);
     }
     fn clear_thread(&mut self, ui: &Desktop) {
@@ -12395,7 +13432,7 @@ impl Workspace {
                     Some((self.current().id.clone(), id.clone(), self.page, provisional));
             }
         }
-        self.open_intent = Some((id.clone(), None));
+        self.open_intent = Some(OpenIntent::open(id.clone()));
         self.focus = id;
         self.focus_open = true;
         let _ = self.reload_open_detail(ui)?;
@@ -12576,7 +13613,7 @@ impl Workspace {
                 .iter()
                 .map(|f| Attachment {
                     name: f.name.as_str().into(),
-                    size: if f.id == "original-eml" && f.size == 0 { "".into() } else { crate::attachments::size_label(f.size).into() },
+                    size: if f.id.starts_with("original-eml") && f.size == 0 { "".into() } else { crate::attachments::size_label(f.size).into() },
                     risky: false,
                     viewable: false,
                     menu: Default::default(),
@@ -12744,11 +13781,30 @@ pub fn install_ribbon_menus(ui: &Desktop) {
     });
     ui.on_menu_search(move |typed, current, categories| {
         let Some(ui) = search_ui.upgrade() else { return current };
-        let name = if categories { "Categorize".to_owned() } else { ui.get_menu_name().to_string() };
+        let mail_menu_open = !categories && ui.get_mail_menu().row_count() > 0;
+        let name = if categories {
+            "Categorize".to_owned()
+        } else if mail_menu_open {
+            "MailContext".to_owned()
+        } else {
+            ui.get_menu_name().to_string()
+        };
         let labels: Vec<SharedString> = if categories {
             ui.get_cat_options().iter().map(|o|o.name).chain([
                 crate::i18n::tr("New category…").into(), crate::i18n::tr("Manage categories…").into()
             ]).collect()
+        } else if mail_menu_open {
+            let row_mode = ui.get_row_menu_index() >= 0;
+            ui.get_mail_menu()
+                .iter()
+                .map(|s| {
+                    if row_mode {
+                        ui.invoke_row_caption(s)
+                    } else {
+                        ui.invoke_mail_caption(s)
+                    }
+                })
+                .collect()
         } else {
             // The More menu may end with a row that is not in the flyout.
             let extra = Some(ui.get_picture_menu_command()).filter(|c| !c.is_empty()).map(|c| ui.invoke_caption(c));
@@ -14837,6 +15893,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod folder_pane;
     mod kit_shots;
+    mod list_parity;
     mod outbox;
     mod rules_copy;
     mod rules_link;
@@ -14953,13 +16010,22 @@ mod view_tests {
                 "Reply",
                 "Reply all",
                 "Forward",
+                "Trash",
+                "Archive",
+                "Move",
+                "Copy to",
                 "Mark read",
                 "Flag",
                 "Pin",
-                "Move",
-                "Archive",
+                "Categorize",
+                "Snooze",
+                "Sweep",
+                "Create rule from this message",
                 "Junk",
-                "Trash"
+                "Block sender",
+                "Report phishing",
+                "Print",
+                "View message source"
             ]
         );
         assert_eq!(v.w.selected_id(), "a");
@@ -14985,8 +16051,10 @@ mod view_tests {
         v.w.selected["isRead"] = json!(true);
         v.w.selected["flagged"] = json!(true);
         v.w.entries[1].pinned = true;
+        let updated = v.w.row_context(1);
+        let read_pos = updated.iter().position(|s| *s == "Mark unread").unwrap();
         assert_eq!(
-            &v.w.row_context(1)[3..6],
+            &updated[read_pos..read_pos + 3],
             &["Mark unread", "Unflag", "Unpin"]
         );
         assert!(v.w.row_command(1, "Flag", &v.ui).unwrap().is_none());

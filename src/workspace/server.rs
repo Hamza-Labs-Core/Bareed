@@ -42,6 +42,10 @@ pub(super) struct State {
     unconfirmed_rules: std::collections::HashSet<(String, String)>,
     pub(super) editor: Option<Editor>,
     pub(super) seed: Option<(String, Value)>,
+    /// Physical folder of the message that launched "Create rule from this
+    /// message", carried only into the local rule editor fallback (server rules
+    /// run on Inbox only and ignore it).
+    pub(super) seed_folder: Option<String>,
     /// A Bareed rule to open in Edit once its details are shown.
     pub(super) edit_when_shown: Option<String>,
     /// A copy to Bareed rules waiting for its confirmation.
@@ -1053,27 +1057,42 @@ impl Workspace {
             .as_ref()
             .is_some_and(|(id, _)| id == account)
         {
-            self.server.seed = None
+            self.server.seed = None;
+            self.server.seed_folder = None;
         }
     }
-    pub(super) fn rule_from_message(&mut self, ui: &Desktop) -> Result<Option<Value>> {
-        if !self.rules_supported() || !self.selected.is_object() {
+    pub(super) fn rule_from_message(&mut self, clicked: Option<&Value>, ui: &Desktop) -> Result<Option<Value>> {
+        let record = clicked.unwrap_or(&self.selected);
+        if !self.rules_supported() || !record.is_object() {
             return Ok(None);
         }
         let id = self.current().id.clone();
-        let seed = prefill(&self.selected);
+        let seed = prefill(record);
+        let source_folder = prefill_folder(record);
+        let seed_folder = (!source_folder.is_empty()).then_some(source_folder);
         let remote = if self.current().provider == "outlook" && seed["headerContains"].is_null() {
-            val(&self.selected, "/remote")
+            val(record, "/remote")
         } else {
             String::new()
         };
+        let cached_unsupported = !matches!(self.current().provider.as_str(), "outlook" | "proton-native")
+            && self
+                .server
+                .cache
+                .get(&id)
+                .is_some_and(|(_, d)| d["unsupported"] == true);
         self.navigate("Rules", ui)?;
         // This account's rules come with the request below.
         self.server
             .pending_auto_loads
             .retain(|r| r["account"] != id.as_str());
+        if cached_unsupported {
+            self.open_local_rule_from_seed(&id, &seed, seed_folder.as_deref(), ui)?;
+            return Ok(None);
+        }
         self.row_id = header(&id);
         self.server.seed = Some((id.clone(), seed));
+        self.server.seed_folder = seed_folder;
         Ok(Some(self.list_job(
             &id,
             json!({"kind":"list","sourceMessage":remote}),
@@ -2922,7 +2941,19 @@ impl Workspace {
             .is_some_and(|(id, _)| id == account)
         {
             let seed = self.server.seed.take().unwrap().1;
-            if let Err(e) = self.edit_server(account, "New", Value::Null, seed, ui) {
+            let seed_folder = self.server.seed_folder.take();
+            let unsupported = self
+                .server
+                .cache
+                .get(account)
+                .is_some_and(|(_, d)| d["unsupported"] == true || !d["rules"].is_array());
+            if unsupported {
+                if let Err(e) =
+                    self.open_local_rule_from_seed(account, &seed, seed_folder.as_deref(), ui)
+                {
+                    ui.set_status(e.to_string().into())
+                }
+            } else if let Err(e) = self.edit_server(account, "New", Value::Null, seed, ui) {
                 ui.set_status(e.to_string().into())
             }
         }

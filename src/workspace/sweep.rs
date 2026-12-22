@@ -315,21 +315,30 @@ impl SweepState {
 impl Workspace {
     /// Opens the two-tab Sweep dialog for the currently selected message.
     pub(super) fn open_sweep_dialog(&mut self, v: &Value, ui: &Desktop) -> Result<()> {
+        if self.in_virtual_folder() {
+            return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
+        }
+        let msg_folder = val(v, "/folder");
+        let target_folder = if !msg_folder.is_empty() {
+            msg_folder.as_str()
+        } else {
+            self.folder.as_str()
+        };
         let Some(cur_folder) = self
             .current()
             .folders
             .iter()
-            .find(|f| f.0 == self.folder && crate::store::physical_folder(&f.2, f.3))
+            .find(|f| f.0 == target_folder && crate::store::physical_folder(&f.2, f.3))
             .cloned()
         else {
             return Err(crate::i18n::tr("Choose a physical folder to Sweep.").into());
         };
         let sender = crate::junk::RawSender::from_message(v).as_raw().trim_matches(' ').to_owned();
-        if sender.trim().is_empty() || v["folder"] != self.folder {
+        if sender.trim().is_empty() {
             return Err(crate::i18n::tr("Choose a sender in this folder.").into());
         }
         let mut folders: Vec<(String, String, String)> = self
-            .destinations("Sweep")
+            .destinations_for_sweep(&cur_folder.0)
             .into_iter()
             .map(|f| {
                 (

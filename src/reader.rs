@@ -30,6 +30,8 @@ pub enum Query {
         /// Where the page starts: after this row of the page before; None
         /// reads `page` by number.
         after: Option<crate::store::Cursor>,
+        /// Active message-list sort field and direction.
+        sort: crate::list_sort::MailSort,
     },
     Detail {
         account: String,
@@ -44,6 +46,8 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    /// Local mail for a row command, without rendering or fetching pictures.
+    PeekDetail { account: String, id: String },
     /// Loads the full editable draft record (bounded to `MAX_EDITABLE_DRAFT_BYTES`)
     /// so drafts longer than the 8,192-character Detail preview page reopen intact.
     EditDraft {
@@ -69,6 +73,7 @@ pub enum Query {
 pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
+    PeekDetail(String, Value),
     EditDraft(Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
@@ -94,7 +99,7 @@ pub enum Lane {
 impl Query {
     pub fn lane(&self) -> Lane {
         match self {
-            Query::Detail { .. } | Query::EditDraft { .. } => Lane::Detail,
+            Query::Detail { .. } | Query::PeekDetail { .. } | Query::EditDraft { .. } => Lane::Detail,
             Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
@@ -310,6 +315,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
+        (_, Ok(Data::PeekDetail(id, value))) => w.peek_detail_arrived(generation, id, value, ui),
         (_, Ok(Data::EditDraft(record))) => {
             w.open_loaded_draft_for_edit(generation, record, ui)
         }
@@ -368,6 +374,10 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::PeekDetail { account, id } => {
+            let record = store.record(&account, "Mail", &id)?;
+            Ok(Data::PeekDetail(id, record))
+        }
         Query::EditDraft { account, id } => {
             let mut record = store.record(&account, "drafts", &id)?;
             // T4: judge size on the editable document ONLY using the exact same
@@ -745,6 +755,7 @@ fn read_selected(
             inbox_folder,
             all_folders,
             after,
+            sort,
         } => {
             let start = match &after {
                 Some(cursor) => crate::store::Start::After(cursor),
@@ -772,7 +783,7 @@ fn read_selected(
                         && !label
                         && store.conversations_ready()? =>
                 {
-                    store.conversations_tab(&account, &folder, page, &expanded, tab.as_deref(), &cancelled)?
+                    store.conversations_sorted(&account, &folder, page, &expanded, tab.as_deref(), sort, &cancelled)?
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
@@ -784,7 +795,8 @@ fn read_selected(
                     } else {
                         crate::store::Scope::Folder(folder.clone())
                     };
-                    let (mut rows, incomplete) = store.search_mail_checked(&account, &scope, &filter, start, &cancelled)?;
+                    let (mut rows, incomplete) =
+                        store.search_mail_sorted(&account, &scope, &filter, start, page, sort, &cancelled)?;
                     search_incomplete = incomplete;
                     if all_folders {
                         // Name each result's folder in a search of all of them.
@@ -801,14 +813,16 @@ fn read_selected(
                     }
                     rows
                 }
-                "Mail" => store.mail_from(
+                "Mail" => store.mail_sorted(
                     &account,
                     &folder,
                     &query,
                     start,
+                    page,
                     folder == "@star",
                     label,
                     tab.as_deref(),
+                    sort,
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
@@ -898,6 +912,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     let list = Query::List {
         account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
+        sort: crate::list_sort::MailSort::default(),
     };
     let Data::List(_, _, local, _, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
     assert_eq!(local[0].name, "Work");
