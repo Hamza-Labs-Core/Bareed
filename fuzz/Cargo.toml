@@ -1,0 +1,40 @@
+[package]
+name = "bareed-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bareed-desktop = { path = "..", features = ["fuzz-lib"] }
+
+[[bin]]
+name = "mime_read"
+path = "fuzz_targets/mime_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "picture_html"
+path = "fuzz_targets/picture_html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pictures_decode"
+path = "fuzz_targets/pictures_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bimi_svg"
+path = "fuzz_targets/bimi_svg.rs"
+test = false
+doc = false
+bench = false

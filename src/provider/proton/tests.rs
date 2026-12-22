@@ -1598,3 +1598,636 @@ fn proton_native_refuses_if_empty_folder_delete_without_deleting_label() {
         .collect();
     assert!(deletes.is_empty(), "native Proton must not issue DELETE on ifEmpty: {deletes:?}");
 }
+
+#[test]
+fn recipient_key_pinning_blocks_changes_across_compose_scheduled_and_outbox() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let gen_key = |seed: u64, pass: Option<&str>| {
+        let sub = SubkeyParamsBuilder::default()
+            .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+            .can_encrypt(EncryptionCaps::All)
+            .passphrase(pass.map(Into::into))
+            .build()
+            .unwrap();
+        SecretKeyParamsBuilder::default()
+            .key_type(KeyType::Ed25519Legacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id(format!("User {seed} <user{seed}@example.test>"))
+            .passphrase(pass.map(Into::into))
+            .subkeys(vec![sub])
+            .build()
+            .unwrap()
+            .generate(&mut StdRng::seed_from_u64(seed))
+            .unwrap()
+    };
+
+    let sender = gen_key(101, Some("abc"));
+    let sender_armored = sender.to_armored_string(Default::default()).unwrap();
+    let k1 = gen_key(201, None).to_public_key();
+    let k2 = gen_key(202, None).to_public_key();
+    let k3 = gen_key(203, None).to_public_key();
+    let k4 = gen_key(204, None).to_public_key();
+    let fp1 = crate::proton_keys::fingerprints(std::slice::from_ref(&k1));
+    let fp2 = crate::proton_keys::fingerprints(std::slice::from_ref(&k2));
+    let fp3 = crate::proton_keys::fingerprints(std::slice::from_ref(&k3));
+    let fp4 = crate::proton_keys::fingerprints(std::slice::from_ref(&k4));
+    let recipient_keys = Arc::new([
+        k1.to_armored_string(Default::default()).unwrap(),
+        k2.to_armored_string(Default::default()).unwrap(),
+        k3.to_armored_string(Default::default()).unwrap(),
+        k4.to_armored_string(Default::default()).unwrap(),
+    ]);
+    let key_idx = Arc::new(AtomicUsize::new(0));
+    let offline = Arc::new(AtomicBool::new(false));
+    let sent_count = Arc::new(AtomicUsize::new(0));
+
+    let k_idx = Arc::clone(&key_idx);
+    let r_keys = Arc::clone(&recipient_keys);
+    let off = Arc::clone(&offline);
+    let sends = Arc::clone(&sent_count);
+    let (base, _log) = fixtures::http(move |r| {
+        if off.load(Ordering::SeqCst) {
+            return (503, json!({"Code":503}).to_string());
+        }
+        let reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({
+                "Code": 1000,
+                "User": {"ID": "user", "Keys": [{"ID": "uk1", "Primary": 1, "Active": 1, "PrivateKey": sender_armored}]}
+            }),
+            ("GET", "/core/v4/addresses") => json!({
+                "Code": 1000,
+                "Addresses": [{
+                    "ID": "addr1",
+                    "Email": "test@example.test",
+                    "DisplayName": "Test",
+                    "Order": 1,
+                    "Status": 1,
+                    "Send": 1,
+                    "Keys": [{"ID": "ak1", "Primary": 1, "Active": 1, "PrivateKey": sender_armored}]
+                }]
+            }),
+            ("GET", p) if p.starts_with("/core/v4/keys?Email=") => {
+                let idx = k_idx.load(Ordering::SeqCst);
+                json!({
+                    "Code": 1000,
+                    "RecipientType": 1,
+                    "Keys": [{"Flags": 3, "PublicKey": r_keys[idx]}]
+                })
+            }
+            ("POST", "/mail/v4/messages") => json!({"Code": 1000, "Message": {"ID": "draft1", "Attachments": []}}),
+            ("PUT", p) if p.starts_with("/mail/v4/messages/") => json!({"Code": 1000, "Message": {"ID": "draft1", "Attachments": []}}),
+            ("POST", "/mail/v4/messages/draft1") => {
+                sends.fetch_add(1, Ordering::SeqCst);
+                json!({"Code": 1000, "Sent": {"ID": "sent1"}})
+            }
+            _ => return (404, "{}".into()),
+        };
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // 1. First send pins K1 (encrypted at rest).
+    let r1 = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"bob@proton.me","subject":"Hello 1","body":"First"}}),
+    )
+    .unwrap();
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .proton_key_pins("a")
+            .unwrap()
+            .get("bob@proton.me")
+            .map(|e| &e.fingerprints),
+        Some(&fp1)
+    );
+    // Verify the pin record on disk is encrypted (never contains plaintext email or fingerprint).
+    let raw_pin = store
+        .raw_value_for_test(&["proton-key-pins", "a"])
+        .expect("encrypted pin record must exist");
+    assert!(!raw_pin.windows(b"bob@proton.me".len()).any(|w| w == b"bob@proton.me"));
+    assert!(!raw_pin.windows(fp1[0].len()).any(|w| w == fp1[0].as_bytes()));
+
+    // 2. Server rotates bob's key to K2 -> interactive send returns Permanent + protonKeyChanged,
+    //    sends NOTHING, preserves the draft, and keeps K1 pinned until confirmed.
+    key_idx.store(1, Ordering::SeqCst);
+    let r2 = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"bob@proton.me","subject":"Hello 2","body":"Second"}}),
+    )
+    .unwrap();
+    assert_eq!(r2["permanent"], true, "{r2}");
+    assert_eq!(r2["protonKeyChanged"], true, "{r2}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 1, "must not send silently");
+    assert_eq!(
+        store
+            .proton_key_pins("a")
+            .unwrap()
+            .get("bob@proton.me")
+            .map(|e| &e.fingerprints),
+        Some(&fp1)
+    );
+    let draft_id = r2["draftId"].as_str().unwrap().to_owned();
+    let draft_rev = r2["revision"].clone();
+    assert_eq!(store.record("a", "drafts", &draft_id).unwrap()["body"], "Second");
+
+    // Wrong accepted fingerprint (K3 instead of K2) is still refused.
+    let r2_wrong = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","fromSavedDraft":true,"id":draft_id,"revision":draft_rev,
+               "acceptKeyChanges":{"bob@proton.me":fp3}}),
+    )
+    .unwrap();
+    assert_eq!(r2_wrong["protonKeyChanged"], true, "{r2_wrong}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 1);
+
+    // Accepting exact K2 sends the preserved draft and updates the pin to K2.
+    let r2_ok = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","fromSavedDraft":true,"id":r2_wrong["draftId"],"revision":r2_wrong["revision"],
+               "acceptKeyChanges":{"bob@proton.me":fp2}}),
+    )
+    .unwrap();
+    assert_eq!(r2_ok["ok"], true, "{r2_ok}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .proton_key_pins("a")
+            .unwrap()
+            .get("bob@proton.me")
+            .map(|e| &e.fingerprints),
+        Some(&fp2)
+    );
+
+    // 3. Scheduled send: schedule while pinned to K2, then rotate to K3 before due time.
+    let t0 = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let due_at = t0.timestamp() + 300;
+    let sched = jobs::run_with_clock(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"bob@proton.me","subject":"Sched","body":"Later","sendAt":due_at}}),
+        &|| t0,
+    )
+    .unwrap();
+    assert_eq!(sched["scheduled"], true, "{sched}");
+    let sched_id = sched["id"].as_str().unwrap().to_owned();
+
+    key_idx.store(2, Ordering::SeqCst);
+    let t_due = chrono::DateTime::from_timestamp(due_at + 10, 0).unwrap();
+    let due_res = crate::reminders::Clock::mail_due(&store, "a", t_due).unwrap();
+    assert!(
+        due_res["notice"].as_str().is_some_and(|n| n.contains("Outbox")),
+        "expected Outbox key-change notice, got: {due_res}"
+    );
+    assert_eq!(sent_count.load(Ordering::SeqCst), 2, "scheduled send must not send silently");
+    assert_eq!(store.outbox_count("a"), 1, "scheduled message must wait in Outbox, never be lost");
+    let waiting = store.record("a", "drafts", &sched_id).unwrap();
+    assert_eq!(waiting["outbox"], true);
+    assert_eq!(waiting["deliveryNeverSent"], true);
+    assert_eq!(waiting["body"], "Later");
+    assert_eq!(waiting["protonKeyChanges"][0]["current"], json!(fp3));
+
+    // A later timer tick must NOT retry or send it silently.
+    let t_later = chrono::DateTime::from_timestamp(due_at + 7200, 0).unwrap();
+    crate::reminders::Clock::mail_due(&store, "a", t_later).unwrap();
+    assert_eq!(sent_count.load(Ordering::SeqCst), 2);
+    assert_eq!(store.outbox_count("a"), 1);
+
+    // Accepting K3 from Outbox via outbox-retry sends it and clears Outbox.
+    let sched_sent = jobs::run_with_clock(
+        &store,
+        "a",
+        json!({"op":"outbox-retry","id":sched_id,"revision":waiting["revision"],
+               "acceptKeyChanges":{"bob@proton.me":fp3}}),
+        &|| t_later,
+    )
+    .unwrap();
+    assert_eq!(sched_sent["ok"], true, "{sched_sent}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 3);
+    assert_eq!(store.outbox_count("a"), 0);
+    assert_eq!(
+        store
+            .proton_key_pins("a")
+            .unwrap()
+            .get("bob@proton.me")
+            .map(|e| &e.fingerprints),
+        Some(&fp3)
+    );
+
+    // 4. Outbox auto-retry: queue while offline, then rotate to K4 when back online.
+    offline.store(true, Ordering::SeqCst);
+    let queued = jobs::run_with_clock(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"bob@proton.me","subject":"Queued","body":"OfflineMsg"}}),
+        &|| t_later,
+    )
+    .unwrap();
+    assert_eq!(queued["queued"], true, "{queued}");
+    let q_id = queued["id"].as_str().unwrap().to_owned();
+    assert_eq!(store.outbox_count("a"), 1);
+
+    offline.store(false, Ordering::SeqCst);
+    key_idx.store(3, Ordering::SeqCst);
+    let t_retry = chrono::DateTime::from_timestamp(t_later.timestamp() + 600, 0).unwrap();
+    let retry_res = crate::reminders::Clock::mail_due(&store, "a", t_retry).unwrap();
+    assert!(
+        retry_res["notice"].as_str().is_some_and(|n| n.contains("Outbox")),
+        "expected Outbox notice on auto-retry key change, got: {retry_res}"
+    );
+    assert_eq!(sent_count.load(Ordering::SeqCst), 3, "Outbox auto-retry must not send silently");
+    assert_eq!(store.outbox_count("a"), 1, "Outbox message must not be lost");
+    let q_waiting = store.record("a", "drafts", &q_id).unwrap();
+    assert_eq!(q_waiting["outbox"], true);
+    assert_eq!(q_waiting["body"], "OfflineMsg");
+    assert_eq!(q_waiting["protonKeyChanges"][0]["current"], json!(fp4));
+
+    // Another tick leaves it waiting until the user answers.
+    let t_retry2 = chrono::DateTime::from_timestamp(t_retry.timestamp() + 7200, 0).unwrap();
+    crate::reminders::Clock::mail_due(&store, "a", t_retry2).unwrap();
+    assert_eq!(sent_count.load(Ordering::SeqCst), 3);
+    assert_eq!(store.outbox_count("a"), 1);
+
+    // Accepting K4 sends it cleanly.
+    let q_sent = jobs::run_with_clock(
+        &store,
+        "a",
+        json!({"op":"outbox-retry","id":q_id,"revision":q_waiting["revision"],
+               "acceptKeyChanges":{"bob@proton.me":fp4}}),
+        &|| t_retry2,
+    )
+    .unwrap();
+    assert_eq!(q_sent["ok"], true, "{q_sent}");
+    assert_eq!(sent_count.load(Ordering::SeqCst), 4);
+    assert_eq!(store.outbox_count("a"), 0);
+    assert_eq!(
+        store
+            .proton_key_pins("a")
+            .unwrap()
+            .get("bob@proton.me")
+            .map(|e| &e.fingerprints),
+        Some(&fp4)
+    );
+}
+
+#[test]
+fn store_pin_retains_last_trusted_key_after_unencrypted_acceptance_and_loads_legacy() {
+    use std::collections::BTreeMap;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+
+    // Finding 6: write a pin in the earlier legacy array format directly into
+    // the encrypted store and verify Store loads and checks it seamlessly.
+    let fp1 = vec!["AAAA111100001111".to_owned()];
+    let fp2 = vec!["BBBB222200002222".to_owned()];
+    store
+        .save_raw_proton_pins_for_test("a", &json!({"alice@proton.me": fp1}))
+        .unwrap();
+    let loaded = store.proton_key_pins("a").unwrap();
+    assert_eq!(loaded["alice@proton.me"].fingerprints, fp1);
+    assert!(!loaded["alice@proton.me"].allow_unencrypted);
+    let initial = BTreeMap::from([("alice@proton.me".to_owned(), fp1.clone())]);
+    let first = store
+        .check_and_save_proton_key_pins("a", &initial, &BTreeMap::new())
+        .unwrap();
+    assert!(matches!(first, crate::proton_keys::PinDecision::Proceed { .. }));
+
+    // Downgrade to no encryption key asks first.
+    let no_key = BTreeMap::from([("alice@proton.me".to_owned(), vec![])]);
+    let asked = store
+        .check_and_save_proton_key_pins("a", &no_key, &BTreeMap::new())
+        .unwrap();
+    assert!(matches!(asked, crate::proton_keys::PinDecision::Changed(_)));
+
+    // Accepting "no encryption key" keeps fp1 as last trusted with allow_unencrypted=true.
+    let accepted = store
+        .check_and_save_proton_key_pins("a", &no_key, &no_key)
+        .unwrap();
+    assert!(matches!(accepted, crate::proton_keys::PinDecision::Proceed { .. }));
+    let saved = store.proton_key_pins("a").unwrap();
+    let entry = saved.get("alice@proton.me").expect("pin entry must not be deleted");
+    assert_eq!(entry.fingerprints, fp1);
+    assert!(entry.allow_unencrypted);
+
+    // Still no key -> proceeds silently without re-prompting.
+    assert!(matches!(
+        store
+            .check_and_save_proton_key_pins("a", &no_key, &BTreeMap::new())
+            .unwrap(),
+        crate::proton_keys::PinDecision::Proceed { .. }
+    ));
+
+    // A different key (fp2) appearing later MUST ask, never silently trusted as first-seen.
+    let new_key = BTreeMap::from([("alice@proton.me".to_owned(), fp2.clone())]);
+    assert!(matches!(
+        store
+            .check_and_save_proton_key_pins("a", &new_key, &BTreeMap::new())
+            .unwrap(),
+        crate::proton_keys::PinDecision::Changed(_)
+    ));
+
+    // Original trusted key (fp1) returning proceeds silently and clears allow_unencrypted.
+    assert!(matches!(
+        store
+            .check_and_save_proton_key_pins("a", &initial, &BTreeMap::new())
+            .unwrap(),
+        crate::proton_keys::PinDecision::Proceed { .. }
+    ));
+    let restored = store.proton_key_pins("a").unwrap();
+    assert_eq!(restored["alice@proton.me"].fingerprints, fp1);
+    assert!(!restored["alice@proton.me"].allow_unencrypted);
+}
+
+#[test]
+fn unauthenticated_proton_message_does_not_block_sync_or_loop_and_shows_translated_reason() {
+    use pgp::{
+        composed::MessageBuilder,
+        crypto::sym::SymmetricKeyAlgorithm,
+        packet::PacketParser,
+        ser::Serialize,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let mut rng = UnwrapErr(SysRng);
+    let secret = test_key("abc");
+    let armored_secret = secret.to_armored_string(Default::default()).unwrap();
+    let mut unlocked = secret.clone();
+    unlocked
+        .primary_key
+        .remove_password(&pgp::types::Password::from("abc"))
+        .unwrap();
+    let pub_key = unlocked.to_public_key();
+
+    // Build one valid SEIPD v1 message.
+    let mut good_builder = MessageBuilder::from_bytes("", b"hello good message".to_vec())
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    good_builder
+        .encrypt_to_key(&mut rng, &pub_key.public_subkeys[0].key)
+        .unwrap();
+    let good_armored = good_builder
+        .to_armored_string(&mut rng, Default::default())
+        .unwrap();
+
+    // Build one unauthenticated legacy SED (packet tag 9) message armored as PGP MESSAGE.
+    let mut sed_builder = MessageBuilder::from_bytes("", b"legacy sed".to_vec())
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    sed_builder
+        .encrypt_to_key(&mut rng, &pub_key.public_subkeys[0].key)
+        .unwrap();
+    let good_bytes = sed_builder.to_vec(&mut rng).unwrap();
+    let pkesk = PacketParser::new(&good_bytes[..])
+        .next()
+        .unwrap()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let mut sed = pkesk;
+    sed.push(0xC9); // tag 9: SymEncryptedData
+    sed.push(32);
+    sed.extend_from_slice(&[0x42; 32]);
+    let bad_armored = format!(
+        "-----BEGIN PGP MESSAGE-----\r\n\r\n{}\r\n-----END PGP MESSAGE-----\r\n",
+        B64.encode(&sed)
+    );
+
+    let bad_fetches = Arc::new(AtomicUsize::new(0));
+    let good_fetches = Arc::new(AtomicUsize::new(0));
+    let bf = Arc::clone(&bad_fetches);
+    let gf = Arc::clone(&good_fetches);
+    let (base, _log) = fixtures::http(move |r| {
+        let reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({
+                "Code": 1000,
+                "User": {"ID": "user", "Keys": [{"ID": "uk1", "Primary": 1, "Active": 1, "PrivateKey": armored_secret}]}
+            }),
+            ("GET", "/core/v4/addresses") => json!({
+                "Code": 1000,
+                "Addresses": [{
+                    "ID": "addr1",
+                    "Email": "test@example.test",
+                    "DisplayName": "Test",
+                    "Order": 1,
+                    "Status": 1,
+                    "Send": 1,
+                    "Keys": [{"ID": "ak1", "Primary": 1, "Active": 1, "PrivateKey": armored_secret}]
+                }]
+            }),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Code": 1000, "Labels": []})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"Code": 1000, "EventID": "ev1"}),
+            ("GET", "/core/v4/events/ev1") => json!({"Code": 1000, "EventID": "ev1", "More": 0}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => json!({
+                "Code": 1000,
+                "Messages": [
+                    {"ID": "m_bad", "Subject": "Legacy SED", "Time": 1700000001, "LabelIDs": ["0", "5"],
+                     "Sender": {"Address": "sender@example.test", "Name": "Sender"}},
+                    {"ID": "m_good", "Subject": "Valid SEIPD", "Time": 1700000002, "LabelIDs": ["0", "5"],
+                     "Sender": {"Address": "sender@example.test", "Name": "Sender"}}
+                ]
+            }),
+            ("POST", "/mail/v4/messages") => json!({"Code": 1000, "Messages": []}),
+            ("GET", "/mail/v4/messages/m_bad") => {
+                bf.fetch_add(1, Ordering::SeqCst);
+                json!({
+                    "Code": 1000,
+                    "Message": {
+                        "ID": "m_bad",
+                        "Subject": "Legacy SED",
+                        "MIMEType": "text/plain",
+                        "Sender": {"Address": "sender@example.test", "Name": "Sender"},
+                        "Header": "From: sender@example.test\r\nSubject: Legacy SED\r\n",
+                        "Body": bad_armored,
+                        "Attachments": []
+                    }
+                })
+            }
+            ("GET", "/mail/v4/messages/m_good") => {
+                gf.fetch_add(1, Ordering::SeqCst);
+                json!({
+                    "Code": 1000,
+                    "Message": {
+                        "ID": "m_good",
+                        "Subject": "Valid SEIPD",
+                        "MIMEType": "text/plain",
+                        "Sender": {"Address": "sender@example.test", "Name": "Sender"},
+                        "Header": "From: sender@example.test\r\nSubject: Valid SEIPD\r\n",
+                        "Body": good_armored,
+                        "Attachments": []
+                    }
+                })
+            }
+            _ => return (404, "{}".into()),
+        };
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // 1. Sync finishes cleanly and ingests both messages.
+    jobs::execute(&store, "a", json!({"op": "sync"})).unwrap();
+    let bad_id = store.remote_id("a", "m_bad").unwrap().expect("m_bad synced");
+    let good_id = store.remote_id("a", "m_good").unwrap().expect("m_good synced");
+
+    // 2. Fetching the refused message caches the refusal once and does not loop on subsequent opens.
+    let mut bad_rec = store.record("a", "Mail", &bad_id).unwrap();
+    jobs::proton_body(&store, "a", &mut bad_rec, None).unwrap();
+    assert_eq!(bad_rec["protonRefused"], "Unauthenticated Proton message refused.");
+    assert_eq!(bad_fetches.load(Ordering::SeqCst), 1);
+
+    // Re-opening must NOT re-fetch from Proton in a loop.
+    let mut bad_again = store.record("a", "Mail", &bad_id).unwrap();
+    jobs::proton_body(&store, "a", &mut bad_again, None).unwrap();
+    assert_eq!(
+        bad_fetches.load(Ordering::SeqCst),
+        1,
+        "refused message must not be fetched again in a loop"
+    );
+
+    // 3. The other message still downloads and decrypts normally.
+    let mut good_rec = store.record("a", "Mail", &good_id).unwrap();
+    jobs::proton_body(&store, "a", &mut good_rec, None).unwrap();
+    assert_eq!(good_rec["body"]["content"], "hello good message");
+    assert_eq!(good_fetches.load(Ordering::SeqCst), 1);
+
+    // 4. The refusal reason translates in both English and Arabic.
+    crate::i18n::set_lang(crate::i18n::Lang::En);
+    assert_eq!(
+        crate::i18n::tr_str(bad_rec["protonRefused"].as_str().unwrap()),
+        "Unauthenticated Proton message refused."
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::Ar);
+    assert_eq!(
+        crate::i18n::tr_str(bad_rec["protonRefused"].as_str().unwrap()),
+        "تم رفض رسالة Proton غير موثّقة السلامة."
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::En);
+}
+
+#[test]
+fn proton_refused_clears_on_draft_refresh_and_successful_body_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config("a", &config("https://mail.proton.test"))
+        .unwrap();
+    let meta = store.sync_meta("a");
+    let no_bridge = std::collections::HashSet::new();
+
+    // Path A: A Proton draft with a cached protonRefused drops it when a fresh
+    // draft snapshot is merged (via PROTON_DRAFT_CACHED_FIELDS).
+    let draft_patch = json!({
+        "id": "draft_remote_1",
+        "remote": "draft_remote_1",
+        "folder": "8",
+        "subject": "Draft subject",
+        "isDraft": true,
+        "isRead": true,
+        "flagged": false,
+        "categories": [],
+        "protonBody": true,
+        "body": {"content": "", "contentType": "text"}
+    });
+    let draft_id = store
+        .merge_synced("a", "draft_remote_1", &draft_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    store
+        .cache_proton_body(
+            "a",
+            &draft_id,
+            "draft_remote_1",
+            &json!({
+                "body": {"content": "", "contentType": "text"},
+                "protonRefused": "Unauthenticated Proton message refused."
+            }),
+        )
+        .unwrap();
+    let cached_draft = store.record("a", "Mail", &draft_id).unwrap();
+    assert_eq!(
+        cached_draft["protonRefused"],
+        "Unauthenticated Proton message refused."
+    );
+
+    // Merging the refreshed draft metadata (without protonRefused) must clear it.
+    store
+        .merge_synced("a", "draft_remote_1", &draft_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    let refreshed_draft = store.record("a", "Mail", &draft_id).unwrap();
+    assert!(
+        refreshed_draft.get("protonRefused").is_none() || refreshed_draft["protonRefused"].is_null(),
+        "draft refresh must clear stale protonRefused: {refreshed_draft}"
+    );
+
+    // Path B: Storing a readable body via cache_proton_body clears any prior protonRefused.
+    let msg_patch = json!({
+        "id": "msg_remote_1",
+        "remote": "msg_remote_1",
+        "folder": "0",
+        "subject": "Inbox message",
+        "isDraft": false,
+        "isRead": false,
+        "flagged": false,
+        "categories": [],
+        "protonBody": true,
+        "body": {"content": "", "contentType": "text"}
+    });
+    let msg_id = store
+        .merge_synced("a", "msg_remote_1", &msg_patch, &[], &no_bridge, &meta)
+        .unwrap();
+    store
+        .cache_proton_body(
+            "a",
+            &msg_id,
+            "msg_remote_1",
+            &json!({
+                "body": {"content": "", "contentType": "text"},
+                "protonRefused": "Unauthenticated Proton message refused."
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        store.record("a", "Mail", &msg_id).unwrap()["protonRefused"],
+        "Unauthenticated Proton message refused."
+    );
+
+    let updated = store
+        .cache_proton_body(
+            "a",
+            &msg_id,
+            "msg_remote_1",
+            &json!({
+                "body": {"content": "Now readable body", "contentType": "text"},
+                "html": "<p>Now readable body</p>"
+            }),
+        )
+        .unwrap();
+    assert!(
+        updated.get("protonRefused").is_none() || updated["protonRefused"].is_null(),
+        "successful cache_proton_body must clear protonRefused: {updated}"
+    );
+    assert_eq!(updated["body"]["content"], "Now readable body");
+    let persisted = store.record("a", "Mail", &msg_id).unwrap();
+    assert!(
+        persisted.get("protonRefused").is_none() || persisted["protonRefused"].is_null(),
+        "persisted record must clear protonRefused: {persisted}"
+    );
+    assert_eq!(persisted["body"]["content"], "Now readable body");
+}

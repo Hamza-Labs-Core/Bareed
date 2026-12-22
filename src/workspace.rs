@@ -530,6 +530,24 @@ struct RestoredProvenance {
     source: Option<ComposeSource>,
 }
 
+/// Snapshot of an open compose editor paused behind the Proton recipient
+/// key-change prompt so Cancel/Escape restores every edit and "Trust new key &
+/// send" submits the exact live draft. Kept behind a small capture/restore
+/// boundary so PR #68's compose pane / pop-out can connect here cleanly.
+struct CapturedCompose {
+    fields: Vec<Field>,
+    editor_body: String,
+    editor: crate::compose::Editor,
+    has_quote: bool,
+    form_title: String,
+    form_actions: Vec<String>,
+    editing: String,
+    draft_base: Value,
+    compose_files: Vec<ComposeFile>,
+    compose_bytes: u64,
+    provenance: RestoredProvenance,
+}
+
 enum ComposePrefilledInit {
     None,
     FromSource(String, String, avatar::AvatarPolicy, String, bool),
@@ -674,6 +692,8 @@ pub struct Workspace {
     compose_files: Vec<ComposeFile>,
     /// The bytes `compose_files` adds up to, kept as files come and go.
     compose_bytes: u64,
+    /// Open compose form paused behind a Proton recipient key-change prompt.
+    proton_key_change_compose: Option<CapturedCompose>,
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
@@ -981,6 +1001,7 @@ impl Workspace {
             setup_keys: vec![],
             compose_files: vec![],
             compose_bytes: 0,
+            proton_key_change_compose: None,
             attaching: 0,
             writes_pending: 0,
             exit_warned: None,
@@ -6255,7 +6276,11 @@ impl Workspace {
                                 }
                             }
                         }
-                        body = crate::bidi::strip_bidi_controls(&val(&v, "/body/content"));
+                        if let Some(refused) = v["protonRefused"].as_str().filter(|s| !s.is_empty()) {
+                            body = crate::i18n::tr_str(refused);
+                        } else {
+                            body = crate::bidi::strip_bidi_controls(&val(&v, "/body/content"));
+                        }
                         let msg_folder = val(&v, "/folder");
                         let is_junk = crate::pictures::record_is_hard_junk(
                             &v,
@@ -6781,6 +6806,8 @@ impl Workspace {
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
+        ui.set_form_key_changes(model(vec![]));
+        self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -6969,6 +6996,8 @@ impl Workspace {
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
+        ui.set_form_key_changes(model(vec![]));
+        self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
@@ -7477,6 +7506,15 @@ impl Workspace {
         }
         change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
+        if form.as_str() == "IMAP / SMTP"
+            && self
+                .setup_keys
+                .get(i)
+                .is_some_and(|k| matches!(*k, "imapHost" | "smtpHost" | "email"))
+        {
+            self.refresh_setup_note(ui);
+            return;
+        }
         if form.as_str() == "Run rule now" {
             self.queue_run_rule_now_preview(ui);
             return;
@@ -8203,6 +8241,16 @@ impl Workspace {
             }
             "Retry" if self.section == "Drafts" && self.folder == "@outbox" => {
                 let now = chrono::Utc::now().timestamp();
+                if v["protonKeyChanges"].is_array()
+                    && !crate::proton_keys::parse_changes(&v["protonKeyChanges"]).is_empty()
+                {
+                    self.open_proton_key_change_dialog(
+                        &v["protonKeyChanges"],
+                        json!({"op":"outbox-retry","id":id,"revision":v["revision"]}),
+                        ui,
+                    );
+                    return Ok(None);
+                }
                 if crate::jobs::send_again_needs_confirmation(&v) {
                     self.dialog(ui, "Send again", vec![], None, &["Cancel", "Send again"]);
                     self.draft_base = json!({"op":"outbox-retry","id":id,"revision":v["revision"],"confirmed":true});
@@ -8798,6 +8846,12 @@ impl Workspace {
                 let _ = self.cancel_sign_in(ui);
                 return Ok(None);
             }
+            if ui.get_form().as_str() == "Recipient key changed" {
+                if let Some(saved) = self.proton_key_change_compose.take() {
+                    self.restore_compose(saved, ui);
+                    return Ok(None);
+                }
+            }
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
@@ -9168,6 +9222,24 @@ impl Workspace {
             "Send again" => {
                 if action != "Send again" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                ui.set_status(crate::i18n::tr("Sending...").into());
+                return Ok(Some(self.draft_base.clone()));
+            }
+            "Recipient key changed" => {
+                if action != "Trust new key & send" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                let accept = self.draft_base["acceptKeyChanges"].clone();
+                if let Some(saved) = self.proton_key_change_compose.take() {
+                    self.restore_compose(saved, ui);
+                    let send_action = if self.fields.len() > 4 { "Schedule" } else { "Send" };
+                    let Some(mut job) = self.submit(send_action, ui)? else {
+                        return Ok(None);
+                    };
+                    job["acceptKeyChanges"] = accept;
+                    ui.set_status(crate::i18n::tr("Sending...").into());
+                    return Ok(Some(job));
                 }
                 ui.set_status(crate::i18n::tr("Sending...").into());
                 return Ok(Some(self.draft_base.clone()));
@@ -9807,18 +9879,42 @@ impl Workspace {
         if !who.is_empty() {
             ui.set_form_title(crate::i18n::tr1("Connect {}", &crate::bidi::safe_address(&who)).into());
         }
-        ui.set_status(
-            if !note.is_empty() {
-                crate::i18n::tr_str(&note)
-            } else if proton {
-                crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
-            } else if known {
-                crate::i18n::tr("Enter your password to connect.").to_owned()
-            } else {
-                crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
-            }
-            .into(),
-        );
+        if !proton {
+            self.refresh_setup_note(ui);
+        } else {
+            ui.set_status(
+                if !note.is_empty() {
+                    crate::i18n::tr_str(&note)
+                } else {
+                    crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
+                }
+                .into(),
+            );
+        }
+    }
+    /// Recomputes the IMAP / SMTP setup note from the live values `Connect`
+    /// will actually use (`imapHost`, `smtpHost`, `email`) and places it in
+    /// `form_message` (wrapped inside the scrollable form, never clipped in
+    /// the 54 px status label).
+    fn refresh_setup_note(&self, ui: &Desktop) {
+        let values = self.setup_values();
+        let note = val(&values, "/note");
+        let imap = val(&values, "/imapHost");
+        let smtp = val(&values, "/smtpHost");
+        let message = if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
+            crate::provider::autoconfig::current_setup_note(&values, &self.setup_email)
+        } else if !imap.trim().is_empty() && !smtp.trim().is_empty() {
+            crate::provider::autoconfig::known_servers_note(&imap, &smtp)
+        } else {
+            crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
+        };
+        ui.set_form_message(message.into());
+        let fields_height: f32 = self
+            .fields
+            .iter()
+            .map(|f| if f.multiline { 155.0 } else { 75.0 })
+            .sum();
+        ui.set_form_height((220.0 + fields_height).clamp(280.0, 680.0));
     }
     /// Current setup values: the hidden settings overlaid with what the form shows.
     fn setup_values(&self) -> Value {
@@ -9834,18 +9930,38 @@ impl Workspace {
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
-                v["note"] = json!(crate::i18n::tr1(
-                    "Found settings published by {}. Enter your password.",
-                    &crate::bidi::safe_identity(&val(&v, "/source")),
-                ));
+                if val(&v, "/autoconfigEmail").is_empty() {
+                    let email = val(&v, "/email");
+                    v["autoconfigEmail"] = json!(if email.is_empty() { self.setup_email.as_str() } else { email.as_str() });
+                }
+                if val(&v, "/autoconfigImapHost").is_empty() {
+                    v["autoconfigImapHost"] = v["imapHost"].clone();
+                }
+                if val(&v, "/autoconfigSmtpHost").is_empty() {
+                    v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                }
                 v
             }
-            Ok(v) if v["imapHost"].is_string() => v,
-            _ => guess_servers(&self.setup_email),
+            Ok(v) if v["imapHost"].is_string() => {
+                let mut v = v;
+                v["autoconfigFailed"] = json!(true);
+                v["autoconfigEmail"] = json!(self.setup_email);
+                v["autoconfigImapHost"] = v["imapHost"].clone();
+                v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                v
+            }
+            _ => {
+                let mut v = guess_servers(&self.setup_email);
+                v["autoconfigFailed"] = json!(true);
+                v["autoconfigEmail"] = json!(self.setup_email);
+                v["autoconfigImapHost"] = v["imapHost"].clone();
+                v["autoconfigSmtpHost"] = v["smtpHost"].clone();
+                v
+            }
         };
-        let found = settings["note"].is_string();
+        let found = settings["found"] == true;
         if !found {
-            settings["note"] = json!(crate::i18n::tr("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."));
+            settings["autoconfigFailed"] = json!(true);
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
@@ -10461,6 +10577,139 @@ impl Workspace {
     fn stale_draft(&self, id: &str, shown: &Value) -> bool {
         self.written_drafts.get(id).is_some_and(|&r| shown["revision"].as_u64().unwrap_or(0) < r)
     }
+    /// Captures the currently open compose editor (if any) before replacing it
+    /// with the Proton recipient key-change prompt.
+    fn capture_compose(&mut self, ui: &Desktop) -> Option<CapturedCompose> {
+        use slint::Model;
+        if ui.get_form().as_str() != "New message" {
+            return None;
+        }
+        if self.attaching == 0 {
+            self.edit_body(ui.get_editor_body().as_str(), ui);
+        }
+        let actions_model = ui.get_form_actions();
+        let form_actions: Vec<String> = (0..actions_model.row_count())
+            .filter_map(|i| actions_model.row_data(i).map(|s| s.to_string()))
+            .collect();
+        let provenance = RestoredProvenance {
+            prefilled: self
+                .compose_prefilled_policies
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            junk: self.compose_junk_addresses.iter().cloned().collect(),
+            ineligible: self.compose_ineligible_addresses.iter().cloned().collect(),
+            source: self.compose_source.clone(),
+        };
+        Some(CapturedCompose {
+            fields: self.fields.clone(),
+            editor_body: ui.get_editor_body().to_string(),
+            editor: std::mem::take(&mut self.editor),
+            has_quote: ui.get_has_quote(),
+            form_title: ui.get_form_title().to_string(),
+            form_actions,
+            editing: self.editing.clone(),
+            draft_base: self.draft_base.clone(),
+            compose_files: std::mem::take(&mut self.compose_files),
+            compose_bytes: self.compose_bytes,
+            provenance,
+        })
+    }
+
+    /// Restores a previously captured compose editor without losing any text,
+    /// recipients, subject, attachments, or draft id/revision.
+    fn restore_compose(&mut self, saved: CapturedCompose, ui: &Desktop) {
+        let action_refs: Vec<&str> = if saved.form_actions.is_empty() {
+            vec!["Cancel", "Save draft", "Send later", "Send"]
+        } else {
+            saved.form_actions.iter().map(String::as_str).collect()
+        };
+        self.dialog_with_prefilled(
+            ui,
+            "New message",
+            saved.fields,
+            Some(saved.editor_body),
+            &action_refs,
+            ComposePrefilledInit::Restored(saved.provenance),
+        );
+        self.editor = saved.editor;
+        self.editing = saved.editing;
+        self.draft_base = saved.draft_base;
+        self.compose_files = saved.compose_files;
+        self.compose_bytes = saved.compose_bytes;
+        ui.set_form_attach(true);
+        ui.set_has_quote(saved.has_quote);
+        if !saved.form_title.is_empty() {
+            ui.set_form_title(saved.form_title.into());
+        }
+        self.show_compose_files(ui);
+        self.refresh_recipient_chips(ui);
+    }
+
+    /// Asks the user before sending when a Proton recipient's encryption keys
+    /// changed since Bareed first saw them.
+    pub fn confirm_proton_key_change(&mut self, result: &Value, from_outbox: bool, ui: &Desktop) {
+        let id = val(result, "/draftId");
+        let rev = result["revision"].clone();
+        if !from_outbox && !id.is_empty() {
+            self.failed_draft(&id, result["revision"].as_u64());
+        }
+        let captured = if from_outbox {
+            None
+        } else {
+            self.capture_compose(ui)
+        };
+        let job = if from_outbox {
+            json!({"op":"outbox-retry","id":id,"revision":rev})
+        } else {
+            json!({"op":"send","fromSavedDraft":true,"id":id,"revision":rev})
+        };
+        self.open_proton_key_change_dialog_with(&result["keyChanges"], job, captured, ui);
+    }
+
+    fn open_proton_key_change_dialog(&mut self, raw_changes: &Value, job: Value, ui: &Desktop) {
+        self.open_proton_key_change_dialog_with(raw_changes, job, None, ui);
+    }
+
+    fn open_proton_key_change_dialog_with(
+        &mut self,
+        raw_changes: &Value,
+        mut job: Value,
+        captured: Option<CapturedCompose>,
+        ui: &Desktop,
+    ) {
+        let changes = crate::proton_keys::parse_changes(raw_changes);
+        if changes.is_empty() {
+            if let Some(saved) = captured {
+                self.restore_compose(saved, ui);
+            }
+            return;
+        }
+        job["acceptKeyChanges"] = crate::proton_keys::accept_map_from_changes(&changes);
+        let rows: Vec<crate::KeyChangeRow> = crate::proton_keys::change_rows(&changes)
+            .into_iter()
+            .map(|(recipient, detail)| crate::KeyChangeRow {
+                recipient: recipient.into(),
+                detail: detail.into(),
+            })
+            .collect();
+        self.dialog(
+            ui,
+            "Recipient key changed",
+            vec![],
+            None,
+            &["Cancel", "Trust new key & send"],
+        );
+        self.proton_key_change_compose = captured;
+        self.draft_base = job;
+        let height = (250.0 + (rows.len().min(5) as f32) * 62.0).clamp(320.0, 560.0);
+        ui.set_form_height(height);
+        ui.set_form_key_changes(model(rows));
+        ui.set_status(crate::proton_keys::change_prompt(&changes).into());
+        ui.set_form_focus_target("Cancel".into());
+        ui.set_form_focus_tick(self.form_version as i32);
+    }
+
     pub fn failed_draft(&mut self, id: &str, revision: Option<u64>) {
         self.editing = id.into();
         self.draft_base["retrySaved"] = json!(true);

@@ -184,6 +184,21 @@ impl Client {
         if send && recipients.is_empty() {
             return Err("No recipients.".into());
         }
+        if send && self.channel.is_some() {
+            let observed: BTreeMap<String, Vec<String>> = recipients
+                .iter()
+                .map(|(email, (_, keys))| (email.clone(), crate::proton_keys::fingerprints(keys)))
+                .collect();
+            let reply = self.exchange(json!({"checkProtonKeys": observed}))?;
+            if reply["continue"] != true {
+                let msg = reply["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Recipient encryption key changed. Sending stopped.")
+                    .to_owned();
+                return Err(super::super::smtp::Permanent(msg).into());
+            }
+        }
         let html = val(d, "/html");
         let (content, ty) = if html.is_empty() {
             (val(d, "/body"), "text/plain")

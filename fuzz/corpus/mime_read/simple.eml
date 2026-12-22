@@ -1,0 +1,15 @@
+From: sender@example.test
+To: reader@example.test
+Subject: Simple MIME seed
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset=utf-8
+
+Hello from the seed corpus.
+--b1
+Content-Type: text/html; charset=utf-8
+
+<p>Hello <b>world</b></p>
+--b1--

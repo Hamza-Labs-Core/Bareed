@@ -499,8 +499,8 @@ impl Workspace {
 
         let keep_choices = vec![
             SharedString::from(crate::i18n::tr("All messages")),
-            SharedString::from(crate::i18n::tr("Keep the latest messages")),
-            SharedString::from(crate::i18n::tr("Messages older than")),
+            SharedString::from(crate::i18n::tr("All except the latest")),
+            SharedString::from(crate::i18n::tr("Only messages older than")),
         ];
         ui.set_sweep_keep_choices(model(keep_choices.clone()));
         ui.set_sweep_keep_value(match s.keep_mode.as_str() {

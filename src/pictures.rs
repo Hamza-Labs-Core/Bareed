@@ -160,7 +160,7 @@ fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> 
     Ok(image::DynamicImage::from_decoder(decoder)?)
 }
 
-fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     if bytes.len() > BYTES {
         return Err(crate::i18n::tr("Pictures must be 8 MB or smaller.").into());
     }
@@ -379,6 +379,16 @@ fn cid<'a>(files: &'a Value, src: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 struct Cache(VecDeque<(String, CachedImage)>);
+
+#[cfg(test)]
+pub(crate) fn cache_load_for_test(
+    src: &str,
+    allowed: bool,
+    download: impl FnOnce() -> Option<Vec<u8>>,
+) -> bool {
+    let mut cache = Cache::default();
+    cache.load_with(&Value::Null, src, allowed, "test", download).is_some()
+}
 
 #[derive(Clone)]
 struct CachedImage {
