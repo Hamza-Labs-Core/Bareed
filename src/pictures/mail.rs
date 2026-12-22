@@ -1985,23 +1985,21 @@ fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
     let over_text = mapped(doc).is_some_and(|(map, f)| f > 0. && map.text_at(x / f, y / f));
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
-        let pane = screen.width;
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
+        let width = (screen.width / zoom).max(240.);
         let shown = screen
             .shown
             .iter()
             .find(|(k, _)| *k == doc)
-            .map(|(_, s)| Shown::at(s, pane))?;
-        let (width, scale) = (
-            screen.width.max(240.),
-            if screen.scale > 0. { screen.scale } else { 1. },
-        );
+            .map(|(_, s)| Shown::at(s, width))?;
+        let scale = if screen.scale > 0. { screen.scale } else { 1. };
         let (page, fit) = match &screen.laid {
             Some((id, w, s, p, f)) if *id == doc && (*w - width).abs() < 0.5 && *s == scale => {
                 (Rc::clone(p), *f)
             }
             _ => {
                 let p = Rc::new(engine_page(&mut screen, &shown, width, scale));
-                let f = fit(&p, width);
+                let f = fit(&p, width) * zoom;
                 screen.laid = Some((doc, width, scale, Rc::clone(&p), f));
                 (p, f)
             }
@@ -6360,6 +6358,66 @@ mod twenty_eighth {
             s.scale = 1.;
             s.width = 0.;
             s.unstructured_pictures.clear();
+        });
+    }
+
+    #[test]
+    fn r6_picture_at_200_percent_zoom_targets_zoomed_picture_coordinates() {
+        // Two stacked images: top 120x60 (red) and bottom 120x60 (blue).
+        // At 200% zoom, the top image occupies y=[0..120], bottom occupies y=[120..240].
+        // Clicking at y=150 must hit the bottom (blue) image, NOT miss or hit the wrong area!
+        let make_solid = |w: u32, h: u32, r: u8, b: u8| {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                rgba.extend_from_slice(&[r, 40, b, 255]);
+            }
+            CachedImage {
+                pixels: slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h),
+                digest: [r; 32],
+            }
+        };
+        let html = r#"<!DOCTYPE html><html><body style="margin:0"><div><img src="https://cdn.x.io/top.png" width="120" height="60" alt="TopImg" style="display:block"></div><div><img src="https://cdn.x.io/bot.png" width="120" height="60" alt="BotImg" style="display:block"></div></body></html>"#;
+        let mut blocks = layout(&crate::provider::mime::picture_html(html)).expect("zoomed layout");
+        let top_img = make_solid(120, 60, 220, 10);
+        let bot_img = make_solid(120, 60, 10, 220);
+        for b in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            if b.src.contains("top.png") {
+                b.pixels = Some(top_img.clone());
+            } else if b.src.contains("bot.png") {
+                b.pixels = Some(bot_img.clone());
+            }
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.0;
+            s.zoom = 2.0;
+            s.laid = None;
+        });
+        let doc_rows = rows(blocks);
+        let doc = doc_rows[0].doc;
+        let imgs: Vec<_> = doc_rows[0]
+            .page
+            .items
+            .iter()
+            .filter(|i| i.kind == 3)
+            .collect();
+        assert_eq!(imgs.len(), 2, "expected 2 painted image items");
+        // Verify painted bottom image is actually at zoomed coordinates (y >= 110, width ~ 240).
+        let bot = &imgs[1];
+        assert!(bot.w > 200. && bot.y >= 100., "expected 200% zoomed geometry, got {bot:?}");
+        // Right-clicking the center of the zoomed bottom image must return BotImg (blue)!
+        let hit = picture_at(doc, bot.x + bot.w * 0.5, bot.y + bot.h * 0.5)
+            .expect("picture_at must hit zoomed bottom image");
+        assert_eq!(hit.1, "BotImg", "right-click at 200% zoom hit wrong picture: {:?}", hit.1);
+        assert_eq!(hit.0.pixels.as_bytes()[2], 220);
+        // Reset screen state.
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.zoom = 1.0;
+            s.scale = 1.0;
+            s.width = 0.0;
+            s.laid = None;
         });
     }
 }

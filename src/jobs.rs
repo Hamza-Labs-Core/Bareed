@@ -3884,7 +3884,13 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
 }
 fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
     let mut original = s.record(account, "Mail", source)?;
+    if original["protonRefused"].is_string() || original["protonRefused"] == true {
+        return Err(crate::i18n::tr("This message was refused because its encryption could not be verified and cannot be forwarded.").into());
+    }
     proton_body_locked(s, account, &mut original, None)?;
+    if original["protonRefused"].is_string() || original["protonRefused"] == true {
+        return Err(crate::i18n::tr("This message was refused because its encryption could not be verified and cannot be forwarded.").into());
+    }
     if original["hasAttachments"] == true && !original["attachments"].is_array() {
         return Err(NOT_DOWNLOADED.into());
     }
@@ -4436,8 +4442,39 @@ pub(crate) fn run_with_clock(
             )}));
         }
         "ribbon-delete" => {
-            // The prompt explicitly covers the current cached folder. Do
-            // not pull in additional mail or change the confirmed operation.
+            // The prompt explicitly covers the current cached folder (or captured
+            // multi-selection). Do not pull in additional mail or change the confirmed operation.
+            if b["empty"] != true && b["purge"] == true {
+                let ids: Vec<String> = if let Some(arr) = b["messages"].as_array().filter(|a| !a.is_empty()) {
+                    arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+                } else {
+                    vec![required(&req, "/id")?]
+                };
+                // Keep verified Trash/Junk single-message folder-job path for synced
+                // accounts when available, falling back to `purge_messages` for
+                // Shift+Delete in any folder, multi-selection, or local/offline messages.
+                let use_folder_job = ids.len() == 1
+                    && s.record(account, "Mail", &ids[0])
+                        .ok()
+                        .is_some_and(|m| !val(&m, "/remote").is_empty())
+                    && s.folder_snapshot(account)
+                        .ok()
+                        .and_then(|snap| {
+                            let f = val(b, "/folder");
+                            snap["capabilities"]
+                                .get(format!("provider:{f}"))
+                                .and_then(|c| c["mode"].as_str())
+                                .map(|m| m == "purge")
+                        })
+                        .unwrap_or(false);
+                if !use_folder_job {
+                    let (committed, skipped) = s.purge_messages(account, &ids)?;
+                    return Ok(json!({"ok":true,"note":crate::i18n::tr_fmt(
+                        "Folder action {}. {} processed, {} skipped.",
+                        &[&"done", &committed, &skipped],
+                    )}));
+                }
+            }
             let snapshot = s.folder_snapshot(account)?;
             let mut check = json!({"folder":format!("provider:{}", required(b,"/folder")?),
                 "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true,
@@ -4465,6 +4502,24 @@ pub(crate) fn run_with_clock(
             let config = s.config(account)?;
             if config["provider"] != "proton-native" {
                 return Err(crate::i18n::tr("Not a native Proton mailbox.").into());
+            }
+            if let Some(ids) = b["messages"].as_array().filter(|a| !a.is_empty()) {
+                let fallback_folder = val(b, "/folder");
+                for mid in ids.iter().filter_map(Value::as_str) {
+                    let rec = s.record(account, "Mail", mid)?;
+                    let remote = required(&rec, "/remote")?;
+                    let folder = b["messageFolders"]
+                        .get(mid)
+                        .and_then(Value::as_str)
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let f = val(&rec, "/folder");
+                            if f.is_empty() { fallback_folder.clone() } else { f }
+                        });
+                    call(s, &config, json!({"op":"purge","remote":Some(remote),"folder":folder}))?;
+                }
+                return sync(s, account, now);
             }
             let folder = required(b, "/folder")?;
             let remote = if b["empty"] == true {

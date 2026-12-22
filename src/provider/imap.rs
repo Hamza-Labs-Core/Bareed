@@ -3297,7 +3297,11 @@ pub(crate) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Res
     let permission = match kind.as_str() {
         "mark read" => "read",
         "move" => "move",
-        "purge" if f["verified"] == true && matches!(val(f, "/role").as_str(), "junk" | "trash" | "spam") => {
+        "purge"
+            if (f["verified"] == true
+                && matches!(val(f, "/role").as_str(), "junk" | "trash" | "spam"))
+                || a["explicitPurge"] == true =>
+        {
             "purge"
         }
         _ => return Err("Review unsupported operation".into()),

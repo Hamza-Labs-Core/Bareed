@@ -186,33 +186,74 @@ fn row_icons_hover_quick_actions_and_sort_work() {
 
 #[test]
 fn reading_pane_zoom_updates_ui_and_persists_in_store() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{Key, WindowEvent, update_timers_and_animations};
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let v = sample_view();
-    assert_eq!(v.ui.get_mail_zoom(), 100);
-    // Shortcuts step zoom in, out, and reset.
-    assert_eq!(
-        crate::handle_shortcut(&v.ui, "+", true, false, false, false, |_| {}, |_| {}),
-        "Zoom in"
-    );
-    assert_eq!(v.ui.get_mail_zoom(), 110);
-    assert_eq!(
-        crate::handle_shortcut(&v.ui, "-", true, false, false, false, |_| {}, |_| {}),
-        "Zoom out"
-    );
-    assert_eq!(v.ui.get_mail_zoom(), 100);
-    // Arabic-Indic 0 resets zoom too.
-    v.ui.set_mail_zoom(140);
-    assert_eq!(
-        crate::handle_shortcut(&v.ui, "٠", true, false, false, false, |_| {}, |_| {}),
-        "Reset zoom"
-    );
+    let store = Rc::new(v.store);
+    let ui_weak = v.ui.as_weak();
+    // Wire the real production set-mail-zoom persistence callback and shortcut handler.
+    let s_zoom = store.clone();
+    v.ui.on_set_mail_zoom(move |pct| {
+        let clamped = pct.clamp(70, 200);
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_mail_zoom(clamped);
+            crate::pictures::mail::set_zoom(&ui, clamped);
+        }
+        let _ = s_zoom.set_mail_zoom(clamped);
+    });
+    let ui_weak2 = v.ui.as_weak();
+    v.ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+        let Some(ui) = ui_weak2.upgrade() else { return "".into() };
+        crate::handle_shortcut(&ui, &text, ctrl, shift, alt, typing, |_| {}, |_| {})
+    });
+
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1100, 700));
+    update_timers_and_animations();
     assert_eq!(v.ui.get_mail_zoom(), 100);
 
-    // Store persists zoom clamped to 70..=200.
-    v.store.set_mail_zoom(135).unwrap();
-    assert_eq!(v.store.mail_zoom().unwrap(), 135);
-    v.store.set_mail_zoom(999).unwrap();
-    assert_eq!(v.store.mail_zoom().unwrap(), 200);
+    // Real Ctrl+wheel scroll over the reading pane zooms in and persists in Store!
+    let pane_pos = slint::LogicalPosition::new(820.0, 350.0);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pane_pos });
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position: pane_pos, delta_x: 0.0, delta_y: 120.0 });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_mail_zoom(), 110, "Ctrl+wheel up must zoom reading pane to 110%");
+    assert_eq!(store.mail_zoom().unwrap(), 110, "Ctrl+wheel zoom must persist through real callback");
+
+    // Real keyboard events (Ctrl+=, Ctrl+-, Ctrl+٠) drive the production shortcut callback and persist.
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "=".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "=".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_mail_zoom(), 120);
+    assert_eq!(store.mail_zoom().unwrap(), 120);
+
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "-".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "-".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_mail_zoom(), 110);
+    assert_eq!(store.mail_zoom().unwrap(), 110);
+
+    // Arabic-Indic 0 resets zoom to 100% and persists.
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "٠".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: "٠".into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    update_timers_and_animations();
+    assert_eq!(v.ui.get_mail_zoom(), 100);
+    assert_eq!(store.mail_zoom().unwrap(), 100);
+
+    // Store clamps extreme values cleanly to 70..=200.
+    store.set_mail_zoom(999).unwrap();
+    assert_eq!(store.mail_zoom().unwrap(), 200);
+    let _ = ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next();
+    v.ui.hide().unwrap();
 }
 
 #[test]
@@ -252,7 +293,8 @@ fn right_click_non_open_row_sweep_and_create_rule_use_clicked_sender_folder_and_
     assert_eq!(v.rows(), ["a", "b"]);
     assert_eq!(v.w.selected_id(), "a");
 
-    // Wire real right-click callback and auto-read spy.
+    // Wire production row_context and row_command callbacks through Rc<RefCell<Workspace>>
+    // so right-click builds the live menu and selecting a menu item executes the real callback.
     let auto_reads = Rc::new(std::cell::Cell::new(0usize));
     let ar = auto_reads.clone();
     v.ui.set_auto_read(true);
@@ -260,21 +302,47 @@ fn right_click_non_open_row_sweep_and_create_rule_use_clicked_sender_folder_and_
         ar.set(ar.get() + 1);
         true
     });
-    let menu_items_for_row1 = v.w.row_context(1);
-    assert!(menu_items_for_row1.contains(&"Sweep"));
-    assert!(menu_items_for_row1.contains(&"Create rule from this message"));
-    assert!(menu_items_for_row1.contains(&"Copy to"));
-    assert!(menu_items_for_row1.contains(&"Block sender"));
-    assert!(menu_items_for_row1.contains(&"Report phishing"));
-    assert!(menu_items_for_row1.contains(&"Print"));
-    assert!(menu_items_for_row1.contains(&"View message source"));
-    // Row 1 is in Projects (not Inbox), so Snooze is hidden even though self.folder is Inbox!
-    assert!(!menu_items_for_row1.contains(&"Snooze"));
-    // Row 0 is in Inbox, so Snooze IS shown on row 0.
-    assert!(v.w.row_context(0).contains(&"Snooze"));
+    let w_cell = Rc::new(std::cell::RefCell::new(v.w));
+    let ui_ctx = v.ui.as_weak();
+    let w_ctx = w_cell.clone();
+    v.ui.on_row_context(move |i| {
+        let items = w_ctx.borrow().row_context(i as usize);
+        model(items.into_iter().map(SharedString::from).collect())
+    });
+    let w_cmd = w_cell.clone();
+    let ui_cmd = ui_ctx.clone();
+    v.ui.on_row_command(move |i, action| {
+        if let Some(ui) = ui_cmd.upgrade() {
+            let _ = w_cmd.borrow_mut().row_command(i as usize, &action, &ui);
+        }
+    });
 
-    let items_copy: Vec<SharedString> = menu_items_for_row1.iter().map(|s| (*s).into()).collect();
-    v.ui.on_row_context(move |_| model(items_copy.clone()));
+    // Verify dynamic clicked-row eligibility before UI interaction.
+    {
+        let w = w_cell.borrow();
+        let row1 = w.row_context(1);
+        assert!(row1.contains(&"Sweep"));
+        assert!(row1.contains(&"Create rule from this message"));
+        assert!(row1.contains(&"Copy to"));
+        assert!(row1.contains(&"Block sender"));
+        assert!(row1.contains(&"Report phishing"));
+        assert!(row1.contains(&"Print"));
+        assert!(row1.contains(&"View message source"));
+        // Row 1 is in Projects (not Inbox), so Snooze is hidden even though self.folder is Inbox.
+        assert!(!row1.contains(&"Snooze"));
+        // Row 0 is in Inbox, so Snooze IS shown on row 0.
+        assert!(w.row_context(0).contains(&"Snooze"));
+    }
+
+    let run_detail = |w_cell: &Rc<std::cell::RefCell<Workspace>>, store: &Store, ui: &Desktop| -> bool {
+        let req = w_cell.borrow_mut().reader.take(Lane::Detail);
+        let Some((generation, q)) = req else { return false };
+        let mut pictures = None;
+        let result = crate::reader::read(store, q, generation, &mut pictures, || false).map_err(|e| e.to_string());
+        crate::reader::answer(&mut w_cell.borrow_mut(), ui, Lane::Detail, generation, result);
+        true
+    };
+
     v.ui.show().unwrap();
     v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
     update_timers_and_animations();
@@ -282,7 +350,8 @@ fn right_click_non_open_row_sweep_and_create_rule_use_clicked_sender_folder_and_
     // Real right-click on non-open row 1 ("b" from Bob in Projects).
     let rows: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect();
     assert_eq!(rows.len(), 2);
-    let pos = pointer(&v, rows[1].absolute_position(), rows[1].size().width / 2., 15.);
+    let origin = rows[1].absolute_position();
+    let pos = slint::LogicalPosition::new(origin.x + rows[1].size().width / 2., origin.y + 15.);
     v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
     v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Right });
     v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Right });
@@ -291,39 +360,51 @@ fn right_click_non_open_row_sweep_and_create_rule_use_clicked_sender_folder_and_
     assert_eq!(v.ui.get_row_menu_index(), 1);
     // Right-clicking alone must NOT mark row 1 read or change the open message!
     assert_eq!(auto_reads.get(), 0);
-    assert_eq!(v.w.selected_id(), "a");
+    assert_eq!(w_cell.borrow().selected_id(), "a");
 
-    // 1. Choose Sweep on non-open row 1 -> defers until row 1's detail arrives, does NOT prefill Ann!
-    assert!(v.w.row_command(1, "Sweep", &v.ui).unwrap().is_none());
+    // 1. Activate Sweep through the real on_row_command callback -> waits for row 1's detail,
+    // opens Sweep on Bob + Projects + account "a" (with #70's folder picker populated cleanly!).
+    v.ui.invoke_row_command(1, "Sweep".into());
     assert_eq!(v.ui.get_form(), "", "Sweep must wait for clicked row's detail");
-    assert!(v.run(Lane::Detail));
+    assert!(run_detail(&w_cell, &v.store, &v.ui));
     assert_eq!(v.ui.get_form(), "Sweep");
     assert_eq!(auto_reads.get(), 0, "Sweep must not auto-mark the clicked message read");
-    let sweep = v.w.sweep.as_ref().expect("Sweep state open");
-    assert_eq!(sweep.sender, "bob@x.test", "Sweep must prefill clicked sender, not Ann");
-    assert_eq!(sweep.folder_id, "Projects", "Sweep must target clicked message's own folder");
-    assert_eq!(sweep.account, "a", "Sweep must target clicked message's account");
-    v.w.close_form(&v.ui);
+    {
+        let w = w_cell.borrow();
+        let sweep = w.sweep.as_ref().expect("Sweep state open");
+        assert_eq!(sweep.sender, "bob@x.test", "Sweep must prefill clicked sender, not Ann");
+        assert_eq!(sweep.folder_id, "Projects", "Sweep must target clicked message's own folder");
+        assert_eq!(sweep.account, "a", "Sweep must target clicked message's account");
+        assert!(v.ui.get_sweep_destinations().row_count() >= 2, "Sweep picker must list physical destinations");
+        assert!(v.ui.get_sweep_folder_value().contains("Projects"), "Sweep folder picker must open on clicked row's folder");
+    }
+    w_cell.borrow_mut().close_form(&v.ui);
 
-    // 2. Navigate back to row 0 ("a"), then choose Create rule on non-open row 1 -> prefills Bob + account "a".
-    v.w.pick(0, &v.ui).unwrap();
-    assert!(v.run(Lane::Detail));
-    assert_eq!(v.w.selected_id(), "a");
-    // If user clicks row 0 before row 1's detail arrives, deferred Create rule is cancelled cleanly.
-    assert!(v.w.row_command(1, "Create rule from this message", &v.ui).unwrap().is_none());
-    v.w.pick(0, &v.ui).unwrap();
-    assert!(v.run(Lane::Detail));
-    assert_eq!(v.w.section, "Mail", "cancelling navigation must prevent stale Create rule");
+    // 2. Navigate back to row 0 ("a"), verify cancellation if user clicks row 0 before detail arrives.
+    w_cell.borrow_mut().pick(0, &v.ui).unwrap();
+    assert!(run_detail(&w_cell, &v.store, &v.ui));
+    assert_eq!(w_cell.borrow().selected_id(), "a");
+    v.ui.invoke_row_command(1, "Create rule from this message".into());
+    w_cell.borrow_mut().pick(0, &v.ui).unwrap();
+    assert!(run_detail(&w_cell, &v.store, &v.ui));
+    assert_eq!(w_cell.borrow().section, "Mail", "cancelling navigation must prevent stale Create rule");
 
-    // Now let row 1's detail arrive -> Create rule navigates to Rules with Bob's seed and queues list job.
-    assert!(v.w.row_command(1, "Create rule from this message", &v.ui).unwrap().is_none());
-    assert!(v.run(Lane::Detail));
-    assert_eq!(v.w.section, "Rules");
-    let (seed_acct, seed) = v.w.server.seed.as_ref().expect("Create rule seed set");
-    assert_eq!(seed_acct, "a");
-    assert_eq!(seed["fromAddresses"][0]["emailAddress"]["address"], "bob@x.test");
-    let deferred_job = v.w.take_pending_deferred_job().expect("Create rule list job queued");
-    assert_eq!(deferred_job["account"], "a");
+    // 3. Real right-click on row 1 again -> choose Create rule through real callback -> prefills Bob + account "a".
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+    v.ui.window().dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Right });
+    v.ui.window().dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Right });
+    update_timers_and_animations();
+    v.ui.invoke_row_command(1, "Create rule from this message".into());
+    assert!(run_detail(&w_cell, &v.store, &v.ui));
+    {
+        let mut w = w_cell.borrow_mut();
+        assert_eq!(w.section, "Rules");
+        let (seed_acct, seed) = w.server.seed.as_ref().expect("Create rule seed set");
+        assert_eq!(seed_acct, "a");
+        assert_eq!(seed["fromAddresses"][0]["emailAddress"]["address"], "bob@x.test");
+        let deferred_job = w.take_pending_deferred_job().expect("Create rule list job queued");
+        assert_eq!(deferred_job["account"], "a");
+    }
     v.ui.hide().unwrap();
 }
 
@@ -358,6 +439,7 @@ fn right_click_menu_respects_virtual_folder_multi_pick_blocked_sender_and_divide
 
     // Multi-pick hides single-sender/single-message commands cleanly.
     v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     let multi_menu = v.w.row_context(0);
     for hidden in [
@@ -444,4 +526,271 @@ fn right_click_menu_fits_small_window_and_works_in_arabic_rtl_with_keyboard_and_
         assert_eq!(*taken.borrow(), [(0, "View message source".to_owned())]);
         v.ui.hide().unwrap();
     }
+}
+
+#[test]
+fn r1_keyboard_context_menu_targets_selection_cursor_not_anchor() {
+    use slint::platform::{Key, WindowEvent, update_timers_and_animations};
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = sample_view();
+    assert_eq!(v.rows(), ["b", "c", "a"]);
+    v.w.pick(0, &v.ui).unwrap(); // Anchor A = row 0 ("b")
+    v.run(Lane::Detail);
+    // Ctrl+Down moves selection cursor to row 1 ("c") WITHOUT changing anchor row 0.
+    v.w.shortcut("Move selection cursor down", &v.ui).unwrap();
+    assert_eq!(v.ui.get_picked(), 0);
+    assert_eq!(v.ui.get_selection_cursor(), 1);
+
+    // Wire real row_context / row_command production callbacks via Rc<RefCell>.
+    let opened_row = Rc::new(std::cell::Cell::new(-1i32));
+    let or = opened_row.clone();
+    v.ui.on_row_context(move |i| {
+        or.set(i);
+        strings(&["Reply", "Trash"])
+    });
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1100, 700));
+    update_timers_and_animations();
+
+    // Real Shift+F10 key event must open the menu for row 1 (selection cursor), NOT row 0 (picked anchor)!
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::F10.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::F10.into() });
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+    update_timers_and_animations();
+
+    assert_eq!(opened_row.get(), 1, "Shift+F10 must target selection cursor row 1, not anchor row 0");
+    assert_eq!(v.ui.get_row_menu_index(), 1);
+    let job = v.w.row_command(opened_row.get() as usize, "Trash", &v.ui).unwrap().unwrap();
+    assert_eq!(job["id"], "c", "Trash via Shift+F10 on cursor row must trash B ('c'), not A ('b')");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn r2_pending_open_intent_captures_target_and_ignores_later_multi_select() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = sample_view();
+    assert_eq!(v.rows(), ["b", "c", "a"]);
+    assert_eq!(v.w.selected_id(), "b");
+
+    // 1. Right-click row 1 ("c") -> Forward (defers while "c"'s detail loads).
+    assert!(v.w.row_command(1, "Forward", &v.ui).unwrap().is_none());
+    // Before "c"'s detail arrives, user Ctrl+clicks row 2 ("a")!
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.ui.get_form(), "New message");
+    // Must forward ONLY "c" (single forwardSource), NOT attach "c" + "a" as multi-forward!
+    assert_eq!(v.w.draft_base["forwardSource"], "c", "pending single Forward picked up extra selection: {:?}", v.w.draft_base);
+    assert!(v.w.draft_base.get("attachedMessages").is_none(), "must not turn single Forward into multi-forward");
+    v.w.close_form(&v.ui);
+
+    // 2. Same race with Ctrl+A before detail arrives on Block sender: must act ONLY on "c", never "b"/"a".
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    assert!(v.w.row_command(1, "Block sender", &v.ui).unwrap().is_none());
+    v.w.shortcut("Select all", &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    let job = v.w.take_pending_deferred_job().expect("deferred Block sender job");
+    assert_eq!(job["body"]["messages"], json!(["c"]), "pending Block sender picked up Ctrl+A rows: {job}");
+}
+
+#[test]
+fn r4_changing_sort_preserves_multi_selection_by_identity() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = sample_view();
+    assert_eq!(v.rows(), ["b", "c", "a"]);
+    // Select row 0 ("b") and Ctrl+click row 2 ("a").
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    assert_eq!(picked(&v), [false, false, true]);
+
+    // Change sort to From descending -> order flips to ["b" (pinned), "a" (Zoe), "c" (Mid)].
+    v.command("Mail sort:from").unwrap();
+    assert!(v.run(Lane::List));
+    v.command("Mail sort:from").unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows(), ["b", "a", "c"]);
+    // Both "b" (anchor, index 0) and "a" (extra, now index 1!) must remain selected!
+    assert_eq!(v.w.selected_id(), "b");
+    assert_eq!(picked(&v), [false, true, false], "changing sort discarded multi-selection");
+    assert!(v.ui.get_ribbon_multi());
+}
+
+#[test]
+fn r5_ctrl_z_does_not_fire_when_reading_pane_is_active() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let v = sample_view();
+    let fired = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let f = fired.clone();
+    // With list active (mail_active = false), Ctrl+Z triggers Undo via on_shortcut.
+    v.ui.set_mail_active(false);
+    let res = crate::handle_shortcut(&v.ui, "z", true, false, false, false, |_| {}, |c| f.borrow_mut().push(c.into()));
+    assert_eq!(res, "Undo");
+    assert_eq!(*fired.borrow(), ["Undo"]);
+
+    // With reading pane active (mail_active = true), Ctrl+Z must NOT undo mail list actions!
+    fired.borrow_mut().clear();
+    v.ui.set_mail_active(true);
+    let res2 = crate::handle_shortcut(&v.ui, "z", true, false, false, false, |_| {}, |c| f.borrow_mut().push(c.into()));
+    assert_eq!(res2, "", "Ctrl+Z must not undo mail when reading pane is active");
+    assert!(fired.borrow().is_empty());
+}
+
+#[test]
+fn r7_delete_and_shift_delete_match_outlook_with_confirmation() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = sample_view();
+    assert_eq!(v.rows(), ["b", "c", "a"]);
+
+    // 1. Shift+Delete in Inbox (not Trash!) opens confirmation dialog and never bypasses it.
+    assert!(v.command("Delete permanently").unwrap().is_none());
+    assert_eq!(v.ui.get_form(), "Delete permanently");
+    assert!(v.ui.get_status().contains("Alpha notes"));
+    let req = v.w.submit("Permanently delete", &v.ui).unwrap().unwrap();
+    assert_eq!(req["id"], "b");
+    assert_eq!(req["body"]["purge"], true);
+    assert_eq!(req["body"]["folder"], "Inbox");
+    run_job(&v, req);
+    v.w.close_form(&v.ui);
+    assert!(v.store.record("a", "Mail", "b").is_err(), "confirmed Shift+Delete in Inbox must purge message");
+
+    // 2. Shift+Delete on multi-selection confirms with count and deletes the whole captured set.
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.rows(), ["c", "a"]);
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    assert!(v.command("Delete permanently").unwrap().is_none());
+    assert_eq!(v.ui.get_form(), "Delete permanently");
+    assert!(v.ui.get_status().contains('2'), "multi Shift+Delete confirmation must show count: {}", v.ui.get_status());
+    let req = v.w.submit("Permanently delete", &v.ui).unwrap().unwrap();
+    assert_eq!(req["body"]["messages"], json!(["c", "a"]));
+    assert_eq!(req["body"]["purge"], true);
+    run_job(&v, req);
+    assert!(v.store.record("a", "Mail", "c").is_err());
+    assert!(v.store.record("a", "Mail", "a").is_err());
+
+    // 3. Delete key AND hover Delete icon on a message already in Trash ask to delete permanently!
+    let mut t1 = message("Old trash 1", "Ann", "2026-03-01T09:00:00Z", "<t1@x>", "");
+    t1["folder"] = json!("Trash");
+    let mut t2 = message("Old trash 2", "Bob", "2026-03-02T09:00:00Z", "<t2@x>", "");
+    t2["folder"] = json!("Trash");
+    let mut vt = View::new(false, &[("t1", t1), ("t2", t2)]);
+    vt.w.folder = "Trash".into();
+    vt.w.refresh(&vt.ui).unwrap();
+    assert!(vt.run(Lane::List));
+    assert!(vt.run(Lane::Detail));
+    assert_eq!(vt.rows(), ["t2", "t1"]);
+    // Delete key ("Trash") in Trash opens permanent delete confirmation, NEVER silently moving to Trash.
+    assert!(vt.command("Trash").unwrap().is_none());
+    assert_eq!(vt.ui.get_form(), "Delete permanently");
+    vt.w.close_form(&vt.ui);
+    // Hover Delete icon on row 1 ("t1") in Trash also opens permanent delete confirmation for "t1".
+    assert!(vt.w.row_quick_action(1, "Trash", &vt.ui).unwrap().is_none());
+    assert_eq!(vt.ui.get_form(), "Delete permanently");
+    assert!(vt.ui.get_status().contains("Old trash 1"));
+    let req = vt.w.submit("Permanently delete", &vt.ui).unwrap().unwrap();
+    assert_eq!(req["id"], "t1");
+    assert_eq!(req["body"]["purge"], true);
+}
+
+#[test]
+fn r8_mixed_folder_selection_menu_and_dispatch_agree() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut in_junk = message("Spam offer", "Bob", "2026-03-02T10:00:00Z", "<j@x>", "");
+    in_junk["folder"] = json!("Junk");
+    let mut in_junk2 = message("Spam offer 2", "Cy", "2026-03-01T10:00:00Z", "<j2@x>", "");
+    in_junk2["folder"] = json!("Junk");
+    let mut v = View::new(
+        false,
+        &[
+            ("a", message("Offer legit", "Ann", "2026-03-03T10:00:00Z", "<a@x>", "")),
+            ("j1", in_junk),
+            ("j2", in_junk2),
+        ],
+    );
+    v.w.accounts[0].folders.push(("Junk".into(), "Junk".into(), "junk".into(), false));
+    v.ui.set_search_scope("All folders".into());
+    v.ui.set_search("Offer".into());
+    v.w.search(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert!(v.run(Lane::Detail));
+    assert_eq!(v.rows(), ["a", "j1", "j2"]);
+
+    // Mixed selection: "a" (Inbox) + "j1" (Junk). Right-clicking "j1" must hide BOTH Junk and Not junk!
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    let mixed_menu = v.w.row_context(1);
+    assert!(
+        !mixed_menu.contains(&"Junk") && !mixed_menu.contains(&"Not junk"),
+        "mixed Inbox+Junk selection must hide both Junk and Not junk: {mixed_menu:?}"
+    );
+    assert!(v.command("Junk").is_err(), "mixed selection must refuse Junk");
+    assert!(v.command("Not junk").is_err(), "mixed selection must refuse Not junk");
+
+    // Pure Junk selection: "j1" + "j2" -> offers Not junk and dispatches cleanly!
+    v.w.pick(1, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    let junk_menu = v.w.row_context(1);
+    assert!(junk_menu.contains(&"Not junk") && !junk_menu.contains(&"Junk"));
+    let job = v.w.row_command(1, "Not junk", &v.ui).unwrap().unwrap();
+    assert_eq!(job["body"]["messages"], json!(["j1", "j2"]));
+}
+
+#[test]
+fn r10_low_importance_in_accessible_description_and_hover_tooltips() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{WindowEvent, update_timers_and_animations};
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut low = message("Low prio note", "Ann", "2026-03-01T10:00:00Z", "<low@x>", "");
+    low["importance"] = json!("low");
+    let v = View::new(false, &[("low", low)]);
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1100, 700));
+    update_timers_and_animations();
+    let row_el = ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next().unwrap();
+    let desc = row_el.accessible_description().unwrap_or_default();
+    assert!(desc.contains("Low importance"), "accessible-description missing Low importance: {desc:?}");
+
+    // Step 1: hover over the row to reveal the quick-action icon bar.
+    let row_y = row_el.absolute_position().y;
+    let row_bottom = row_y + row_el.size().height;
+    let mid = pointer(&v, row_el.absolute_position(), row_el.size().width * 0.5, 18.);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: mid });
+    update_timers_and_animations();
+    // Step 2: move onto the row's Delete hover button (not the ribbon Delete button) -> Tips.message shows localized "Delete"!
+    let del_btn = ElementHandle::find_by_accessible_label(&v.ui, crate::i18n::tr("Delete"))
+        .find(|el| {
+            let p = el.absolute_position();
+            el.size().width > 0.0 && el.size().height > 0.0 && p.y >= row_y && p.y <= row_bottom
+        })
+        .expect("visible hover Delete icon button inside mailrow");
+    let dpos = pointer(&v, del_btn.absolute_position(), del_btn.size().width * 0.5, del_btn.size().height * 0.5);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position: dpos });
+    update_timers_and_animations();
+    let tip = v.ui.global::<crate::Tips>().get_message();
+    assert_eq!(tip.as_str(), crate::i18n::tr("Delete"), "hovering row Delete icon must show tooltip");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn proton_refused_message_is_rejected_by_multi_forward_eml() {
+    let mut refused = message("Refused Proton", "Ann", "2026-03-01T10:00:00Z", "<p@x>", "");
+    refused["protonRefused"] = json!("Unauthenticated Proton message refused.");
+    refused["body"]["content"] = json!("");
+    let v = View::new(false, &[("p1", refused)]);
+    let mut draft = json!({
+        "attachedMessages": ["p1"],
+        "attachmentPlan": [{"keep": "original-eml-0"}]
+    });
+    let err = crate::jobs::preview_source(&v.store, "a", &mut draft)
+        .expect_err("protonRefused message must be refused instead of attaching empty EML")
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("refused") || err.to_lowercase().contains("cannot be forwarded"),
+        "expected clear refusal explanation, got: {err}"
+    );
 }

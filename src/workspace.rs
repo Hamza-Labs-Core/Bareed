@@ -608,6 +608,39 @@ impl DisplayedDetailBimi {
     }
 }
 
+#[derive(Clone, Debug)]
+struct OpenIntent {
+    /// The message ID whose detail we are waiting for.
+    id: String,
+    /// Optional deferred context-menu command to run once `id`'s detail arrives.
+    action: Option<String>,
+    /// Exact message IDs captured when the command was issued (prevents a
+    /// pending single-row command from picking up rows selected afterwards).
+    captured_ids: Vec<String>,
+    /// Folder of the clicked message captured at command time.
+    captured_folder: String,
+}
+
+impl OpenIntent {
+    fn open(id: String) -> Self {
+        Self {
+            id,
+            action: None,
+            captured_ids: Vec::new(),
+            captured_folder: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SelectionFolderState {
+    all_in_junk: bool,
+    any_in_junk: bool,
+    all_in_trash: bool,
+    all_in_inbox: bool,
+    all_in_snoozed: bool,
+}
+
 pub struct Workspace {
     server: server::State,
     sweep: Option<sweep::SweepState>,
@@ -724,7 +757,7 @@ pub struct Workspace {
     /// Message to open and optional deferred command. Only deliberate opens
     /// arm a read. A refresh removing a row from the unread filter must
     /// never mark the next message as read.
-    open_intent: Option<(String, Option<String>)>,
+    open_intent: Option<OpenIntent>,
     /// Account, message id, page, and provisional flag kept open in the reading
     /// pane when automatic read removes the message from an Unread-filtered list,
     /// until explicit navigation (`provisional == true` means promoted while the
@@ -3152,38 +3185,78 @@ impl Workspace {
     fn in_virtual_folder(&self) -> bool {
         is_virtual_folder(&self.folder, &self.current().folders)
     }
+    /// Evaluates Junk/Trash/Inbox/Snoozed folder membership uniformly across the
+    /// full active selection (or the single clicked row) so right-click menu
+    /// visibility and command dispatch always agree.
+    fn selection_folder_state(&self, clicked: &Entry, multi: bool) -> SelectionFolderState {
+        let mut rows: Vec<&Entry> = Vec::new();
+        if multi {
+            if let Some(anchor) = self.picked_row().and_then(|idx| self.entries.get(idx)) {
+                rows.push(anchor);
+            }
+            for (eid, echild) in &self.extra_rows {
+                if let Some(r) = self.entries.iter().find(|e| e.id == *eid && e.child == *echild) {
+                    if !rows.iter().any(|seen| seen.id == r.id && seen.child == r.child) {
+                        rows.push(r);
+                    }
+                }
+            }
+        }
+        if rows.is_empty() {
+            rows.push(clicked);
+        }
+        let mut state = SelectionFolderState {
+            all_in_junk: true,
+            any_in_junk: false,
+            all_in_trash: true,
+            all_in_inbox: true,
+            all_in_snoozed: true,
+        };
+        for r in rows {
+            let f = self.row_folder(r);
+            let is_junk = self.row_is_junk(r);
+            state.all_in_junk &= is_junk;
+            state.any_in_junk |= is_junk;
+            state.all_in_trash &= self.folder_is_trash(f);
+            state.all_in_inbox &= self.folder_is_inbox(f);
+            state.all_in_snoozed &= self.folder_is_snoozed(f);
+        }
+        state
+    }
     /// Junk, Not junk, Block sender, Unblock sender and Never block sender on the picked
-    /// list row; the sender is the one of the message the reading pane shows.
+    /// list row (or full multi-selection); sender commands use the open message's sender.
     fn junk_command(&self, action: &str) -> Result<Option<Value>> {
         let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
         let picked = self.picked_row().and_then(|i| self.entries.get(i));
-        let source = picked
+        let multi = !self.extra_rows.is_empty();
+        let state = picked.map(|row| self.selection_folder_state(row, multi));
+        let source = self.target_source(&target);
+        let fallback_source = picked
             .map(|row| self.row_folder(row))
             .unwrap_or(&self.folder);
-        let source_is_junk = self.folder_is_junk(source);
-        let row_hard_junk =
-            picked.is_some_and(|row| row.id == self.selected_id) && self.selected_is_hard_junk();
+        let all_in_junk = state.map_or_else(|| self.folder_is_junk(fallback_source), |s| s.all_in_junk);
+        let any_in_junk = state.map_or_else(|| self.folder_is_junk(fallback_source), |s| s.any_in_junk);
         Ok(Some(match action {
             "Junk" => {
                 let junk = self.role(crate::junk::ROLE).ok_or(crate::i18n::tr("This mailbox has no Junk folder."))?;
-                if source_is_junk {
+                if any_in_junk {
                     return Err(crate::i18n::tr("This message is already in Junk.").into());
                 }
-                target.job(source, crate::junk::move_to(&junk, Some("junk")))
+                target.job(&source, crate::junk::move_to(&junk, Some("junk")))
             }
             "Not junk" => {
-                if !source_is_junk && !row_hard_junk {
+                if !all_in_junk {
                     return Err(crate::i18n::tr("Not junk moves mail out of the Junk folder. Open Junk first.").into());
                 }
                 let inbox = self.role("inbox").ok_or(crate::i18n::tr("This mailbox has no inbox."))?;
-                target.job(source, json!({"type":"move","value":inbox,"report":"notJunk"}))
+                target.job(&source, json!({"type":"move","value":inbox,"report":"notJunk"}))
             }
             _ => {
                 let msg_folder = val(&self.selected, "/folder");
                 let folder = if !msg_folder.is_empty() {
                     msg_folder.as_str()
                 } else {
-                    source
+                    fallback_source
                 };
                 if action == "Block sender"
                     && (self.in_virtual_folder()
@@ -5387,6 +5460,7 @@ impl Workspace {
             "Building message menu"
         );
         let folder = self.row_folder(row);
+        let fstate = self.selection_folder_state(row, multi);
         let row_virtual = self.in_virtual_folder()
             || is_virtual_folder(folder, &self.current().folders);
         let row_physical = !row_virtual
@@ -5396,9 +5470,8 @@ impl Workspace {
                 .iter()
                 .any(|f| f.0 == folder && crate::store::physical_folder(&f.2, f.3));
         let row_addr = row.address.trim();
-        let all_same_folder = !multi || !target.cross_folder;
-        let can_snooze = all_same_folder && self.folder_is_inbox(folder);
-        let can_unsnooze = all_same_folder && self.folder_is_snoozed(folder);
+        let can_snooze = fstate.all_in_inbox;
+        let can_unsnooze = fstate.all_in_snoozed;
 
         // Groups (dividers sit where the group changes):
         // 0: Reply, Reply all, Forward
@@ -5415,9 +5488,9 @@ impl Workspace {
         }
         items.push("Forward");
         // Group 1
-        if !self.folder_is_trash(folder) {
+        if !fstate.all_in_trash {
             items.push("Trash");
-        } else if !multi && self.purge_folder() && folder == self.folder {
+        } else if self.purge_folder() && folder == self.folder {
             items.push("Delete permanently");
         }
         items.push("Archive");
@@ -5450,12 +5523,12 @@ impl Workspace {
         if !multi && self.rules_supported() {
             items.push("Create rule from this message");
         }
-        // Group 4
-        items.push(if self.row_is_junk(row) {
-            "Not junk"
-        } else {
-            "Junk"
-        });
+        // Group 4: Junk/Not junk offered only when every selected message agrees.
+        if fstate.all_in_junk {
+            items.push("Not junk");
+        } else if !fstate.any_in_junk {
+            items.push("Junk");
+        }
         if !multi && !row_virtual && !row_addr.is_empty() {
             items.push(if self.current().junk.is_blocked(row_addr) {
                 "Unblock sender"
@@ -5488,8 +5561,11 @@ impl Workspace {
         }
         self.reconcile_extra_rows(ui);
         let was_selected = self.is_row_selected(i);
-        let multi_forward = action == "Forward" && was_selected && !self.extra_rows.is_empty();
+        let multi_active = was_selected && !self.extra_rows.is_empty();
+        let multi_forward = action == "Forward" && multi_active;
+        let multi_purge = action == "Delete permanently" && multi_active;
         let needs_detail = !multi_forward
+            && !multi_purge
             && matches!(
                 action,
                 "Reply"
@@ -5513,16 +5589,33 @@ impl Workspace {
         self.focus.clear();
         self.focus_open = true;
         self.thread_open.clear();
-        let preserve_multi = was_selected && !self.extra_rows.is_empty() && !needs_detail;
+        let preserve_multi = multi_active && !needs_detail;
         if !preserve_multi {
             self.clear_extra_rows(ui);
         }
         // Avoid pick(): right-click must not expand or collapse conversations.
-        // Detail-dependent commands must load the clicked message's own detail
-        // (never prefill or act on the previously open message) and cancel if
-        // the user clicks elsewhere before it arrives.
+        // Detail-dependent commands capture their exact single-row target now
+        // and wait for the clicked message's own detail so later multi-select
+        // edits (Ctrl+click / Ctrl+A) cannot alter what gets acted on.
         if needs_detail {
-            self.open_intent = Some((self.entries[i].id.clone(), Some(action.to_owned())));
+            let row = self.entries[i].clone();
+            let captured_ids = list_target(
+                "Mail",
+                &self.entries,
+                &row.id,
+                row.child,
+                &self.selected_id,
+                &self.selected,
+            )
+            .map(|t| t.messages)
+            .unwrap_or_else(|| vec![row.id.clone()]);
+            let captured_folder = self.row_folder(&row).to_owned();
+            self.open_intent = Some(OpenIntent {
+                id: row.id,
+                action: Some(action.to_owned()),
+                captured_ids,
+                captured_folder,
+            });
             self.open_row(i, ui)?;
             return Ok(None);
         }
@@ -5584,6 +5677,16 @@ impl Workspace {
         } else {
             self.folder.as_str()
         };
+        if action == "Trash" && self.folder_is_trash(source) {
+            self.open_permanent_delete_dialog(
+                target.messages,
+                source.to_owned(),
+                target.message_folders,
+                Some(row.title.clone()),
+                ui,
+            )?;
+            return Ok(None);
+        }
         let change = match action {
             "Toggle read" => json!({"type": if target.unread { "mark read" } else { "mark unread" }}),
             "Toggle star" => json!({"type": if target.flagged { "unflag" } else { "flag" }}),
@@ -5596,7 +5699,6 @@ impl Workspace {
             }
             _ => return Ok(None),
         };
-        let _ = ui;
         Ok(Some(target.job(source, change)))
     }
 
@@ -5610,14 +5712,14 @@ impl Workspace {
         Ok(true)
     }
 
-    /// Installs a persisted or chosen [`crate::list_sort::MailSort`] and refreshes if in Mail.
+    /// Installs a persisted or chosen [`crate::list_sort::MailSort`] and refreshes if in Mail,
+    /// preserving any active multi-selection by message identity.
     pub fn apply_mail_sort(&mut self, sort: crate::list_sort::MailSort, ui: &Desktop) -> Result<()> {
         let changed = self.mail_sort != sort;
         self.mail_sort = sort;
         ui.set_mail_sort_field(sort.field.as_str().into());
         ui.set_mail_sort_dir(sort.dir.as_str().into());
         if changed && self.section == "Mail" {
-            self.clear_extra_rows(ui);
             self.refresh(ui)?;
         }
         Ok(())
@@ -5631,7 +5733,7 @@ impl Workspace {
         let Some(row) = self.entries.get(i).cloned() else {
             return self.open_row(i, ui);
         };
-        self.open_intent = (self.section == "Mail").then(|| (row.id.clone(), None));
+        self.open_intent = (self.section == "Mail").then(|| OpenIntent::open(row.id.clone()));
         self.auto_read_keep = None;
         self.auto_read_pending = None;
         self.retained_detail_replay = None;
@@ -5806,21 +5908,36 @@ impl Workspace {
         let intent = self.open_intent.take();
         self.show_detail(i, v, ui)?;
         self.edit_rule_when_shown(ui)?;
-        if let Some((id, deferred)) = intent {
+        if let Some(intent) = intent {
             if self.section == "Mail"
-                && self.selected_id == id
-                && !id.is_empty()
+                && self.selected_id == intent.id
+                && !intent.id.is_empty()
                 && !self.loading.rows_stale()
             {
                 let mark_read = matches!(
-                    deferred.as_deref(),
+                    intent.action.as_deref(),
                     None | Some("Reply" | "Reply all" | "Forward" | "Print")
                 );
                 if mark_read {
                     self.read_open_message(ui);
                 }
-                if let Some(action) = deferred {
-                    if let Some(job) = self.command(&action, ui)? {
+                if let Some(action) = intent.action {
+                    // Isolate deferred single-row execution from any multi-select edits
+                    // (Ctrl+click / Ctrl+A) made while waiting for detail to arrive.
+                    let saved_extra = std::mem::take(&mut self.extra_rows);
+                    let saved_row_id = std::mem::replace(&mut self.row_id, intent.id.clone());
+                    let saved_row_child = self.row_child;
+                    if let Some(row) = self.entries.iter().find(|e| e.id == intent.id) {
+                        self.row_child = row.child;
+                    }
+                    let res = self.run_captured_intent(&action, &intent.captured_ids, &intent.captured_folder, ui);
+                    if self.section == "Mail" {
+                        self.extra_rows = saved_extra;
+                        self.row_id = saved_row_id;
+                        self.row_child = saved_row_child;
+                        self.sync_multi(ui);
+                    }
+                    if let Some(job) = res? {
                         self.pending_deferred_job = Some(job);
                     }
                 }
@@ -8177,6 +8294,36 @@ impl Workspace {
                 self.reconcile_extra_rows(ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
+                if action == "Trash" {
+                    let multi = !self.extra_rows.is_empty();
+                    let all_in_trash = self
+                        .picked_row()
+                        .and_then(|idx| self.entries.get(idx))
+                        .is_some_and(|row| self.selection_folder_state(row, multi).all_in_trash);
+                    if all_in_trash {
+                        let source = self.target_source(&target);
+                        let folder = if !source.is_empty() {
+                            source
+                        } else {
+                            self.folder.clone()
+                        };
+                        let subj = (target.messages.len() == 1).then(|| {
+                            self.entries
+                                .iter()
+                                .find(|e| e.id == target.messages[0])
+                                .map(|e| e.title.clone())
+                                .unwrap_or_else(|| val(&v, "/subject"))
+                        });
+                        self.open_permanent_delete_dialog(
+                            target.messages,
+                            folder,
+                            target.message_folders,
+                            subj,
+                            ui,
+                        )?;
+                        return Ok(None);
+                    }
+                }
                 let all_folders_search =
                     ui.get_search_scope() == "All folders" && !ui.get_search().trim().is_empty();
                 let source = if target.cross_folder {
@@ -8285,25 +8432,53 @@ impl Workspace {
                 self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
                 ui.set_status(crate::i18n::tr("Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules.").into());
             }
-            "Empty folder" | "Delete permanently" => {
-                let empty = action == "Empty folder";
+            "Empty folder" => {
                 let purge = self.purge_folder();
-                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into()); }
                 let native = self.current().provider == "proton-native";
                 if native && !purge { return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
                 self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
-                    "body":{"folder":self.folder,"empty":empty,"purge":purge}});
-                let prompt = crate::i18n::tr1(
-                    "Permanently delete \"{}\"? This cannot be undone.",
-                    &crate::bidi::safe_identity(&val(&v, "/subject")),
-                );
-                ui.set_status(match (empty, purge, native) {
-                    (true, true, true) => crate::i18n::tr("Permanently delete every message in this Proton Mail folder?"),
-                    (true, true, _) => crate::i18n::tr("Permanently delete all messages cached in this folder? This cannot be undone."),
-                    (true, false, _) => crate::i18n::tr("Move every message cached in this folder to Trash?"),
-                    _ => prompt.as_str(),
+                    "body":{"folder":self.folder,"empty":true,"purge":purge}});
+                ui.set_status(match (purge, native) {
+                    (true, true) => crate::i18n::tr("Permanently delete every message in this Proton Mail folder?"),
+                    (true, false) => crate::i18n::tr("Permanently delete all messages cached in this folder? This cannot be undone."),
+                    (false, _) => crate::i18n::tr("Move every message cached in this folder to Trash?"),
                 }.into());
+            }
+            "Delete permanently" => {
+                self.reconcile_extra_rows(ui);
+                if !self.extra_rows.is_empty() {
+                    let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
+                    let source = self.target_source(&target);
+                    let folder = if !source.is_empty() { source } else { self.folder.clone() };
+                    self.open_permanent_delete_dialog(
+                        target.messages,
+                        folder,
+                        target.message_folders,
+                        None,
+                        ui,
+                    )?;
+                } else {
+                    if id.is_empty() {
+                        return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into());
+                    }
+                    let msg_folder = val(&v, "/folder");
+                    let folder = if !msg_folder.is_empty() {
+                        msg_folder
+                    } else {
+                        self.picked_row()
+                            .and_then(|idx| self.entries.get(idx))
+                            .map(|r| self.row_folder(r).to_owned())
+                            .unwrap_or_else(|| self.folder.clone())
+                    };
+                    self.open_permanent_delete_dialog(
+                        vec![id.clone()],
+                        folder,
+                        std::collections::BTreeMap::new(),
+                        Some(val(&v, "/subject")),
+                        ui,
+                    )?;
+                }
             }
             _ if action.starts_with("Recent ") => {
                 let id = &action["Recent ".len()..];
@@ -12423,7 +12598,7 @@ impl Workspace {
                 if Some(i) != picked {
                     // Like a click, but moving never expands a conversation.
                     self.open_intent =
-                        (self.section == "Mail").then(|| (self.entries[i].id.clone(), None));
+                        (self.section == "Mail").then(|| OpenIntent::open(self.entries[i].id.clone()));
                     self.auto_read_keep = None;
                     self.auto_read_pending = None;
                     self.retained_detail_replay = None;
@@ -12484,8 +12659,106 @@ impl Workspace {
                 .to_owned()
         }
     }
+    /// Executes a deferred single-row context-menu command against the exact
+    /// captured message target (`extra_rows` is already isolated by caller).
+    fn run_captured_intent(
+        &mut self,
+        action: &str,
+        captured_ids: &[String],
+        captured_folder: &str,
+        ui: &Desktop,
+    ) -> Result<Option<Value>> {
+        if matches!(action, "Block sender" | "Unblock sender") {
+            let folder = if !captured_folder.is_empty() {
+                captured_folder.to_owned()
+            } else {
+                val(&self.selected, "/folder")
+            };
+            if action == "Block sender"
+                && (self.in_virtual_folder() || is_virtual_folder(&folder, &self.current().folders))
+            {
+                return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
+            }
+            let address = crate::junk::sender(&self.selected);
+            if address.is_empty() {
+                return Err(crate::i18n::tr(crate::junk::NO_ADDRESS).into());
+            }
+            let list = if action == "Block sender" { "blocked" } else { "unblock" };
+            let messages = if captured_ids.is_empty() {
+                vec![self.selected_id.clone()]
+            } else {
+                captured_ids.to_vec()
+            };
+            return Ok(Some(json!({
+                "op": "sender",
+                "body": { "address": address, "list": list, "folder": folder, "messages": messages }
+            })));
+        }
+        self.command(action, ui)
+    }
+    /// Opens the permanent-delete confirmation dialog for one or more captured
+    /// messages (never bypassing confirmation). Works in any physical folder.
+    fn open_permanent_delete_dialog(
+        &mut self,
+        ids: Vec<String>,
+        folder: String,
+        message_folders: std::collections::BTreeMap<String, String>,
+        single_subject: Option<String>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into());
+        }
+        let native = self.current().provider == "proton-native";
+        if native && !self.purge_folder() {
+            return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into());
+        }
+        self.dialog(
+            ui,
+            "Delete permanently",
+            vec![],
+            None,
+            &["Cancel", "Permanently delete"],
+        );
+        let op = if native { "proton-purge" } else { "ribbon-delete" };
+        self.draft_base = if ids.len() == 1 {
+            json!({
+                "op": op,
+                "id": ids[0],
+                "body": { "folder": folder, "empty": false, "purge": true }
+            })
+        } else {
+            json!({
+                "op": op,
+                "id": ids[0],
+                "body": {
+                    "folder": folder,
+                    "empty": false,
+                    "purge": true,
+                    "messages": ids,
+                    "messageFolders": message_folders,
+                }
+            })
+        };
+        let prompt = if ids.len() == 1 {
+            let subj = single_subject.unwrap_or_default();
+            crate::i18n::tr1(
+                "Permanently delete \"{}\"? This cannot be undone.",
+                &crate::bidi::safe_identity(&subj),
+            )
+        } else {
+            crate::i18n::tr_n(
+                "Permanently delete {} message? This cannot be undone.",
+                "Permanently delete {} messages? This cannot be undone.",
+                ids.len() as i64,
+            )
+        };
+        ui.set_status(prompt.into());
+        Ok(())
+    }
     /// Opens a single compose form attaching every currently selected message
-    /// as an `.eml` file, matching Outlook's multi-select Forward behavior.
+    /// as an `.eml` file, building the draft data and attachment list BEFORE
+    /// opening compose (so compose replacements receive ready-made state).
     fn forward_selected_as_attachments(&mut self, ui: &Desktop) -> Result<Option<Value>> {
         if !self.connected() {
             return Err(crate::i18n::tr("Add an email account before writing messages.").into());
@@ -12495,7 +12768,7 @@ impl Workspace {
         if ids.is_empty() {
             return Err(crate::i18n::tr("Select a message first.").into());
         }
-        let titles: Vec<String> = ids
+        let files: Vec<ComposeFile> = ids
             .iter()
             .enumerate()
             .map(|(idx, mid)| {
@@ -12513,34 +12786,45 @@ impl Workspace {
                     .chars()
                     .take(48)
                     .collect();
-                if cleaned.is_empty() {
+                let name = if cleaned.is_empty() {
                     format!("Message {}.eml", idx + 1)
                 } else {
                     format!("{cleaned}.eml")
+                };
+                ComposeFile {
+                    quoted_picture: false,
+                    id: format!("original-eml-{idx}"),
+                    name,
+                    size: 0,
+                    picked: None,
                 }
             })
             .collect();
-        self.command("Compose", ui)?;
-        self.draft_base["attachedMessages"] = json!(ids);
-        for (idx, name) in titles.into_iter().enumerate() {
-            self.compose_files.push(ComposeFile {
-                quoted_picture: false,
-                id: format!("original-eml-{idx}"),
-                name,
-                size: 0,
-                picked: None,
-            });
-        }
-        self.show_compose_files(ui);
+        let count = ids.len();
+        let draft_base = json!({"attachedMessages": ids});
+        self.open_compose_with_prebuilt(draft_base, files, ui)?;
         ui.set_status(
             crate::i18n::tr_n(
                 "Attached {} message as an .eml file.",
                 "Attached {} messages as .eml files.",
-                ids.len() as i64,
+                count as i64,
             )
             .into(),
         );
         Ok(None)
+    }
+    /// Opens compose initialized with prebuilt `draft_base` and `files`.
+    fn open_compose_with_prebuilt(
+        &mut self,
+        draft_base: Value,
+        files: Vec<ComposeFile>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        self.command("Compose", ui)?;
+        self.draft_base = draft_base;
+        self.compose_files = files;
+        self.show_compose_files(ui);
+        Ok(())
     }
     /// What the toolbar's folder actions act on: the picked list row, not
     /// the message the reading pane shows.
@@ -12871,7 +13155,7 @@ impl Workspace {
                     Some((self.current().id.clone(), id.clone(), self.page, provisional));
             }
         }
-        self.open_intent = Some((id.clone(), None));
+        self.open_intent = Some(OpenIntent::open(id.clone()));
         self.focus = id;
         self.focus_open = true;
         let _ = self.reload_open_detail(ui)?;

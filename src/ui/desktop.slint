@@ -2823,10 +2823,13 @@ export component Desktop inherits Window {
         }
         if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
             && !search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && root.mail-ring-doc == 0
-            && root.picked >= 0 && root.picked < root.rows.length
             && (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10))) {
-            root.show-row-menu(root.picked, root.rtl ? root.width - 360px : 320px, 160px);
-            return accept;
+            let target = root.selection-cursor >= 0 && root.selection-cursor < root.rows.length
+                ? root.selection-cursor : root.picked;
+            if (target >= 0 && target < root.rows.length) {
+                root.show-row-menu(target, root.rtl ? root.width - 360px : 320px, 160px);
+                return accept;
+            }
         }
         // One selection covers the whole message, so its keys are here and
         // not in a text input: every other key still reaches the list.
@@ -3435,6 +3438,7 @@ export component Desktop inherits Window {
                                     + (r.flagged ? @tr("Flagged") + ", " : "")
                                     + (r.pinned ? @tr("Pinned") + ", " : "")
                                     + (r.importance > 0 ? @tr("High importance") + ", " : "")
+                                    + (r.importance < 0 ? @tr("Low importance") + ", " : "")
                                     + (r.has-attachments ? @tr("Has attachments") + ", " : "")
                                     + r.meta;
                                 property <string> base-accessible-label: r.verified ? (
@@ -3580,7 +3584,19 @@ export component Desktop inherits Window {
                                                 Image { width: 12px; height: 12px; source: Icons.pin; colorize: Colors.accent; }
                                                 accessible-role: button; accessible-label: @tr("Unpin");
                                                 accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle pin"); }
-                                                pin-hit := TouchArea { enabled: parent.visible; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle pin"); } }
+                                                pin-hit := TouchArea {
+                                                    enabled: parent.visible; mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        Tips.dismiss();
+                                                        if (self.has-hover) {
+                                                            Tips.center = self.absolute-position.x + self.width / 2;
+                                                            Tips.top = self.absolute-position.y;
+                                                            Tips.bottom = Tips.top + self.height;
+                                                            Tips.message = @tr("Unpin");
+                                                        }
+                                                    }
+                                                    clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle pin"); }
+                                                }
                                             }
                                             Rectangle {
                                                 visible: root.mode == "Mail" && !mailrow.row-hovered && r.flagged;
@@ -3589,7 +3605,19 @@ export component Desktop inherits Window {
                                                 Image { width: 12px; height: 12px; source: Icons.flag; colorize: Colors.dark ? #ff9288 : #af2933; }
                                                 accessible-role: button; accessible-label: @tr("Unflag");
                                                 accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle star"); }
-                                                flag-hit := TouchArea { enabled: parent.visible; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle star"); } }
+                                                flag-hit := TouchArea {
+                                                    enabled: parent.visible; mouse-cursor: pointer;
+                                                    changed has-hover => {
+                                                        Tips.dismiss();
+                                                        if (self.has-hover) {
+                                                            Tips.center = self.absolute-position.x + self.width / 2;
+                                                            Tips.top = self.absolute-position.y;
+                                                            Tips.bottom = Tips.top + self.height;
+                                                            Tips.message = @tr("Unflag");
+                                                        }
+                                                    }
+                                                    clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle star"); }
+                                                }
                                             }
                                             if root.mode != "Mail" || !mailrow.row-hovered: Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                             Rectangle {
@@ -3602,28 +3630,76 @@ export component Desktop inherits Window {
                                                         Image { width: 13px; height: 13px; source: r.unread ? Icons.read : Icons.unread; colorize: Colors.ink; }
                                                         accessible-role: button; accessible-label: r.unread ? @tr("Mark as read") : @tr("Mark as unread");
                                                         accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle read"); }
-                                                        hr-read := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle read"); } }
+                                                        hr-read := TouchArea {
+                                                            enabled: root.mode == "Mail"; mouse-cursor: pointer;
+                                                            changed has-hover => {
+                                                                Tips.dismiss();
+                                                                if (self.has-hover) {
+                                                                    Tips.center = self.absolute-position.x + self.width / 2;
+                                                                    Tips.top = self.absolute-position.y;
+                                                                    Tips.bottom = Tips.top + self.height;
+                                                                    Tips.message = r.unread ? @tr("Mark as read") : @tr("Mark as unread");
+                                                                }
+                                                            }
+                                                            clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle read"); }
+                                                        }
                                                     }
                                                     Rectangle { width: 20px; height: 20px; border-radius: 4px;
                                                         background: hr-flag.has-hover ? Colors.chip : transparent;
                                                         Image { width: 13px; height: 13px; source: Icons.flag; colorize: r.flagged ? (Colors.dark ? #ff9288 : #af2933) : Colors.muted; }
                                                         accessible-role: button; accessible-label: r.flagged ? @tr("Unflag") : @tr("Flag");
                                                         accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle star"); }
-                                                        hr-flag := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle star"); } }
+                                                        hr-flag := TouchArea {
+                                                            enabled: root.mode == "Mail"; mouse-cursor: pointer;
+                                                            changed has-hover => {
+                                                                Tips.dismiss();
+                                                                if (self.has-hover) {
+                                                                    Tips.center = self.absolute-position.x + self.width / 2;
+                                                                    Tips.top = self.absolute-position.y;
+                                                                    Tips.bottom = Tips.top + self.height;
+                                                                    Tips.message = r.flagged ? @tr("Unflag") : @tr("Flag");
+                                                                }
+                                                            }
+                                                            clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle star"); }
+                                                        }
                                                     }
                                                     Rectangle { width: 20px; height: 20px; border-radius: 4px;
                                                         background: hr-pin.has-hover ? Colors.chip : transparent;
                                                         Image { width: 13px; height: 13px; source: Icons.pin; colorize: r.pinned ? Colors.accent : Colors.muted; }
                                                         accessible-role: button; accessible-label: r.pinned ? @tr("Unpin") : @tr("Pin");
                                                         accessible-action-default => { root.row-quick-action(mailrow.i, "Toggle pin"); }
-                                                        hr-pin := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Toggle pin"); } }
+                                                        hr-pin := TouchArea {
+                                                            enabled: root.mode == "Mail"; mouse-cursor: pointer;
+                                                            changed has-hover => {
+                                                                Tips.dismiss();
+                                                                if (self.has-hover) {
+                                                                    Tips.center = self.absolute-position.x + self.width / 2;
+                                                                    Tips.top = self.absolute-position.y;
+                                                                    Tips.bottom = Tips.top + self.height;
+                                                                    Tips.message = r.pinned ? @tr("Unpin") : @tr("Pin");
+                                                                }
+                                                            }
+                                                            clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle pin"); }
+                                                        }
                                                     }
                                                     Rectangle { width: 20px; height: 20px; border-radius: 4px;
                                                         background: hr-del.has-hover ? Colors.chip : transparent;
                                                         Image { width: 13px; height: 13px; source: Icons.delete; colorize: Colors.dark ? #ff9288 : #af2933; }
                                                         accessible-role: button; accessible-label: @tr("Delete");
                                                         accessible-action-default => { root.row-quick-action(mailrow.i, "Trash"); }
-                                                        hr-del := TouchArea { enabled: root.mode == "Mail" && mailrow.row-hovered; mouse-cursor: pointer; clicked => { root.row-quick-action(mailrow.i, "Trash"); } }
+                                                        hr-del := TouchArea {
+                                                            enabled: root.mode == "Mail"; mouse-cursor: pointer;
+                                                            changed has-hover => {
+                                                                Tips.dismiss();
+                                                                if (self.has-hover) {
+                                                                    Tips.center = self.absolute-position.x + self.width / 2;
+                                                                    Tips.top = self.absolute-position.y;
+                                                                    Tips.bottom = Tips.top + self.height;
+                                                                    Tips.message = @tr("Delete");
+                                                                }
+                                                            }
+                                                            clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Trash"); }
+                                                        }
                                                     }
                                                 }
                                             }

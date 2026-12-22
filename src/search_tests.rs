@@ -388,9 +388,11 @@ fn body_reindex_resumes_in_background_and_bounds_huge_bodies() {
         m["body"]["content"] = json!(body);
         s.ingest("a", id, m, &[]).unwrap();
     }
-    // Huge body postings are strictly bounded per message.
+    // 1. Huge body stores a SINGLE compact Bloom record per message (4 messages -> 4 searchb keys).
     let before_count = s.count_search_postings("searchb").unwrap();
-    assert!(before_count <= crate::body_index::MAX_BODY_TRIGRAMS + 100, "bounded postings: {before_count}");
+    assert_eq!(before_count, 4, "one compact Bloom record per message: {before_count}");
+    // Every word even at the tail of the huge body is searchable!
+    assert_eq!(ids(&s, &Scope::All, "tok3999"), ["4"]);
 
     // Simulate an upgraded profile with existing subject index (`search2`) but no body index (`searchb`).
     s.forget_body_search_index().unwrap();
@@ -462,4 +464,484 @@ fn mail_sorted_orders_every_field_in_both_directions_with_pinned_on_top() {
     assert_eq!(run(SortField::Flagged, SortDir::Desc), ["3", "2", "1"]);
     assert_eq!(run(SortField::Attachments, SortDir::Desc), ["3", "2", "1"]);
     assert_eq!(run(SortField::Read, SortDir::Desc), ["3", "2", "1"]);
+}
+
+/// Generates varied, realistic-vocabulary English filler of at least `min_chars`
+/// characters (never repeating a single tiny phrase) so trigram cardinality matches
+/// real emails.
+fn varied_english_text(seed: usize, min_chars: usize) -> String {
+    const WORDS: &[&str] = &[
+        "quarter", "forecast", "delivery", "schedule", "contract", "budget", "invoice", "meeting",
+        "project", "summary", "review", "approval", "vendor", "partner", "platform", "release",
+        "shipping", "logistics", "security", "network", "database", "storage", "backup", "metric",
+        "client", "service", "support", "upgrade", "account", "billing", "payment", "receipt",
+        "analysis", "document", "proposal", "timeline", "milestone", "feedback", "request", "update",
+        "engineering", "operations", "marketing", "finance", "compliance", "policy", "standard", "report",
+        "calendar", "reminder", "agenda", "minutes", "action", "decision", "outcome", "status",
+        "regional", "global", "internal", "external", "monthly", "weekly", "annual", "priority",
+    ];
+    let mut out = String::with_capacity(min_chars + 128);
+    let mut x = (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut idx = 0usize;
+    while out.len() < min_chars {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let w = WORDS[((x >> 33) as usize) % WORDS.len()];
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+        if idx % 7 == 0 {
+            out.push_str(&format!("-{}", (x >> 16) % 9973));
+        }
+        idx += 1;
+    }
+    out
+}
+
+/// Generates varied Arabic filler of at least `min_chars` Unicode scalar values.
+fn varied_arabic_text(seed: usize, min_chars: usize) -> String {
+    const WORDS: &[&str] = &[
+        "المشروع", "التقرير", "الميزانية", "الفاتورة", "الاجتماع", "المراجعة", "الجدول", "التسليم",
+        "الخطة", "الموافقة", "العقد", "العميل", "الخدمة", "الدعم", "التحديث", "الحساب",
+        "البيانات", "الأمان", "الشبكة", "النظام", "التطبيق", "الفريق", "الإدارة", "العمليات",
+        "التحليل", "المستند", "المقترح", "الملاحظات", "الطلب", "النتيجة", "الحالة", "الأولوية",
+        "الشهري", "الأسبوعي", "السنوي", "الداخلي", "الخارجي", "الإقليمي", "العالمي", "المعيار",
+    ];
+    let mut out = String::with_capacity(min_chars * 2 + 128);
+    let mut chars = 0usize;
+    let mut x = (seed as u64).wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+    let mut idx = 0usize;
+    while chars < min_chars {
+        x = x.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+        let w = WORDS[((x >> 33) as usize) % WORDS.len()];
+        if !out.is_empty() {
+            out.push(' ');
+            chars += 1;
+        }
+        out.push_str(w);
+        chars += w.chars().count();
+        if idx % 6 == 0 {
+            let num = format!(" {}", (x >> 17) % 997);
+            chars += num.len();
+            out.push_str(&num);
+        }
+        idx += 1;
+    }
+    out
+}
+
+#[test]
+fn p1_body_search_finds_end_of_20k_english_and_arabic_bodies_across_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]}),
+    )
+    .unwrap();
+
+    // 20,000-character realistic English body with unique word & phrase only at the very end.
+    let en_body = format!(
+        "{} zephyranthes final audit clause",
+        varied_english_text(11, 20_000)
+    );
+    // 20,000-character realistic Arabic body with unique word & phrase only at the very end.
+    let ar_body = format!(
+        "{} الكلمةالختامية التقرير النهائي للمشروع",
+        varied_arabic_text(22, 20_000)
+    );
+    let mut m_en = message("Inbox", "Long English", "Ann", "Bo", "2026-03-10T10:00:00Z", false, false, false);
+    m_en["remote"] = json!("rem-en");
+    m_en["body"]["content"] = json!(en_body);
+    let mut m_ar = message("Inbox", "Long Arabic", "Lee", "Bo", "2026-03-09T10:00:00Z", false, false, false);
+    m_ar["remote"] = json!("rem-ar");
+    m_ar["body"]["content"] = json!(ar_body);
+    s.ingest("a", "en-1", m_en, &[]).unwrap();
+    s.merge_remote("a", "rem-ar", &m_ar, &[]).unwrap();
+    let ar_id = s.remote_id("a", "rem-ar").unwrap().unwrap();
+
+    // 1. After ingest: word & phrase at end of 20k bodies must match with incomplete = false.
+    for (q, want) in [
+        ("zephyranthes", "en-1"),
+        ("\"final audit clause\"", "en-1"),
+        ("body:zephyranthes", "en-1"),
+        ("الكلمهالختاميه", ar_id.as_str()),
+        ("\"التقرير النهائي للمشروع\"", ar_id.as_str()),
+    ] {
+        let (hits, inc) = s.search_mail_checked("a", &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
+        assert!(!inc, "unexpected incomplete=true for {q}");
+        assert_eq!(hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [want], "ingest search failed for {q}");
+    }
+
+    // 2. After backfill of an upgraded profile: same words & phrases must still match.
+    s.forget_body_search_index().unwrap();
+    assert!(s.index_bodies(&|| false).unwrap());
+    assert!(s.search_body_ready());
+    for (q, want) in [
+        ("zephyranthes", "en-1"),
+        ("\"final audit clause\"", "en-1"),
+        ("الكلمهالختاميه", ar_id.as_str()),
+        ("\"التقرير النهائي للمشروع\"", ar_id.as_str()),
+    ] {
+        let (hits, inc) = s.search_mail_checked("a", &Scope::All, &parse(q).unwrap(), 0, &|| false).unwrap();
+        assert!(!inc, "unexpected incomplete=true after backfill for {q}");
+        assert_eq!(hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [want], "backfill search failed for {q}");
+    }
+
+    // 3. Move between folders: old folder leaves nothing behind, new folder matches.
+    s.mail_action("a", "en-1", json!({"type":"move","value":"Archive"})).unwrap();
+    assert!(ids(&s, &Scope::Folder("Inbox".into()), "zephyranthes").is_empty());
+    assert_eq!(ids(&s, &Scope::Folder("Archive".into()), "zephyranthes"), ["en-1"]);
+    let stale_inbox = s
+        .raw_namespace_keys("searchb")
+        .unwrap()
+        .into_iter()
+        .any(|k| {
+            let s_k = String::from_utf8_lossy(&k);
+            s_k.contains("Inbox") && s_k.contains("en-1")
+        });
+    assert!(!stale_inbox, "moving en-1 out of Inbox left stale searchb key");
+
+    // 4. Delete / purge leaves nothing behind in searchb.
+    crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"ribbon-delete","id":"en-1","body":{"folder":"Archive","empty":false,"purge":true}}),
+    )
+    .unwrap();
+    assert!(ids(&s, &Scope::All, "zephyranthes").is_empty());
+    let leftover_en = s
+        .raw_namespace_keys("searchb")
+        .unwrap()
+        .into_iter()
+        .any(|k| String::from_utf8_lossy(&k).contains("en-1"));
+    assert!(!leftover_en, "purged en-1 left searchb keys behind");
+
+    // 5. Remote removal leaves nothing behind in searchb either.
+    s.remove_remote("a", "Inbox", "rem-ar").unwrap();
+    assert!(ids(&s, &Scope::All, "الكلمهالختاميه").is_empty());
+    let leftover_ar = s
+        .raw_namespace_keys("searchb")
+        .unwrap()
+        .into_iter()
+        .any(|k| String::from_utf8_lossy(&k).contains(&ar_id));
+    assert!(!leftover_ar, "removed ar message left searchb keys behind");
+
+    // 6. Proton message whose body is decrypted later becomes searchable.
+    let mut proton_stub = message("0", "Encrypted mail", "Ann", "Bo", "2026-03-11T10:00:00Z", false, false, false);
+    proton_stub["protonBody"] = json!(true);
+    proton_stub["remote"] = json!("pm-remote-1");
+    proton_stub["body"]["content"] = json!("");
+    s.ingest("a", "pm-1", proton_stub, &[]).unwrap();
+    assert!(ids(&s, &Scope::All, "protondecryptedtoken").is_empty());
+    let decrypted = format!("{} protondecryptedtoken", varied_english_text(33, 20_000));
+    s.cache_proton_body("a", "pm-1", "pm-remote-1", &json!({"body":{"content":decrypted}})).unwrap();
+    assert_eq!(ids(&s, &Scope::Folder("0".into()), "protondecryptedtoken"), ["pm-1"]);
+    assert_eq!(ids(&s, &Scope::Folder("5".into()), "protondecryptedtoken"), ["pm-1"]);
+}
+
+#[test]
+fn p2_sorting_reaches_every_message_without_truncation_in_conversations_and_search() {
+    use crate::list_sort::{MailSort, SortDir, SortField};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    // 2,100 distinct conversations/messages (> old 2,000 cap). Oldest message "00000" is largest!
+    let n = 2_100usize;
+    let messages: Vec<(String, Value)> = (0..n)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message("Inbox", &format!("Topic {i}"), "Ann", "Bo", &at, true, false, false);
+            m["size"] = json!(if i == 0 { 999_999u64 } else { 100 + (i as u64) });
+            m["internetMessageId"] = json!(format!("<msg-{i}@x.test>"));
+            (format!("{i:05}"), m)
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+
+    let by_size_desc = MailSort { field: SortField::Size, dir: SortDir::Desc };
+    // conversations_sorted must find the oldest/largest message "00000" on page 0!
+    let conv_p0 = s.conversations_sorted("a", "Inbox", 0, "", None, by_size_desc, &|| false).unwrap();
+    assert_eq!(conv_p0[0].id, "00000", "conversations_sorted hid oldest largest message");
+    // R3: 2,100 conversations sorted oldest-first (Date Asc) must start at "00000", not miss older conversations.
+    let by_date_asc = MailSort { field: SortField::Date, dir: SortDir::Asc };
+    let conv_oldest = s.conversations_sorted("a", "Inbox", 0, "", None, by_date_asc, &|| false).unwrap();
+    assert_eq!(conv_oldest[0].id, "00000", "conversations_sorted oldest-first hid oldest conversation");
+    // And deep paging must reach the very last conversation (smallest: "00001").
+    let last_page = (n - 1) / PAGE;
+    let conv_last = s.conversations_sorted("a", "Inbox", last_page, "", None, by_size_desc, &|| false).unwrap();
+    assert_eq!(conv_last.last().map(|e| e.id.as_str()), Some("00001"), "conversations_sorted truncated deep pages");
+
+    // search_mail_sorted must find "00000" on page 0 and reach "00001" on the last page!
+    let filter = parse("topic").unwrap();
+    let (search_p0, _) = s
+        .search_mail_sorted("a", &Scope::Folder("Inbox".into()), &filter, 0, 0, by_size_desc, &|| false)
+        .unwrap();
+    assert_eq!(search_p0[0].id, "00000", "search_mail_sorted hid oldest largest result");
+    let (search_last, _) = s
+        .search_mail_sorted("a", &Scope::Folder("Inbox".into()), &filter, 0, last_page, by_size_desc, &|| false)
+        .unwrap();
+    assert_eq!(search_last.last().map(|e| e.id.as_str()), Some("00001"), "search_mail_sorted truncated deep pages");
+}
+
+#[test]
+fn p2_backfill_repairs_legacy_briefs_missing_size_importance_and_cc() {
+    use crate::list_sort::{MailSort, SortDir, SortField};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m1 = message("Inbox", "Small normal", "Ann", "Bo", "2026-03-01T10:00:00Z", true, false, false);
+    m1["size"] = json!(50);
+    m1["importance"] = json!("normal");
+    m1["ccRecipients"] = json!([]);
+    let mut m2 = message("Inbox", "Huge high", "Lee", "Bo", "2026-03-02T10:00:00Z", true, false, false);
+    m2["size"] = json!(500_000);
+    m2["importance"] = json!("high");
+    m2["ccRecipients"] = json!([who("Cy")]);
+    s.ingest("a", "1", m1, &[]).unwrap();
+    s.ingest("a", "2", m2, &[]).unwrap();
+
+    // P2 (cc: slow forever): newly ingested brief must explicitly store empty "cc": "".
+    let b1 = s.brief_json_for_test("a", "1").unwrap().unwrap();
+    assert_eq!(b1.get("cc"), Some(&json!("")), "brief must store empty cc so cc: never loads whole message");
+
+    // Simulate an upgraded legacy profile whose briefs lack size, importance, and cc.
+    s.strip_legacy_brief_fields_for_test("a").unwrap();
+    s.forget_body_search_index().unwrap();
+    assert!(s.index_bodies(&|| false).unwrap());
+
+    // After backfill, brief["size"], brief["importance"], and brief["cc"] are all restored.
+    let b1_after = s.brief_json_for_test("a", "1").unwrap().unwrap();
+    let b2_after = s.brief_json_for_test("a", "2").unwrap().unwrap();
+    assert_eq!(b1_after.get("cc"), Some(&json!("")), "backfill must write empty cc on legacy briefs");
+    assert_eq!(b1_after["size"].as_u64(), Some(50));
+    assert_eq!(b2_after["size"].as_u64(), Some(500_000));
+    assert_eq!(b2_after["importance"].as_str(), Some("high"));
+
+    let by_size = s
+        .mail_sorted(
+            "a", "Inbox", "", crate::store::Start::Page(0), 0, false, false, None,
+            MailSort { field: SortField::Size, dir: SortDir::Desc }, &|| false,
+        )
+        .unwrap();
+    assert_eq!(by_size.iter().map(|e| (e.id.as_str(), e.size, e.importance)).collect::<Vec<_>>(), [
+        ("2", 500_000, 1),
+        ("1", 50, 0),
+    ]);
+}
+
+#[test]
+fn p3_body_backfill_does_not_skip_body_starting_with_arabic_tatweel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m = message("Inbox", "Greeting", "Ann", "Bo", "2026-03-10T10:00:00Z", false, false, false);
+    m["body"]["content"] = json!(format!("{} الكلمةالمخفية", "ـ".repeat(30)));
+    s.ingest("a", "tat-1", m, &[]).unwrap();
+
+    // Simulate upgrade backfill: must NOT skip tat-1 just because first 12 chars normalize to "".
+    s.forget_body_search_index().unwrap();
+    assert!(s.index_bodies(&|| false).unwrap());
+    assert_eq!(ids(&s, &Scope::All, "الكلمهالمخفيه"), ["tat-1"]);
+}
+
+/// Recursively sums file sizes in a directory (for measuring RocksDB on-disk size).
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Measures realistic 50,000-message body Bloom index size (after compaction),
+/// backfill time, query times (common word, rare word, no match), and full
+/// 50,000-message sorting without truncation.
+#[test]
+fn fifty_thousand_realistic_bodies_bloom_measurements_and_full_sorting() {
+    use crate::list_sort::{MailSort, SortDir, SortField};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"a@example.test","provider":"outlook","folders":[]}),
+    )
+    .unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let n = 50_000usize;
+    let graph_prefix = "AAMkAGI2TG93AAA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+    let oldest_id = format!("{graph_prefix}{:06}", 0);
+
+    // Pre-generate a pool of 64 distinct realistic English & Arabic bodies (~1,200–2,000 chars each)
+    // and vary each message with unique tokens so trigram distributions are realistic.
+    let en_pool: Vec<String> = (0..32).map(|i| varied_english_text(100 + i, 1_400)).collect();
+    let ar_pool: Vec<String> = (0..32).map(|i| varied_arabic_text(200 + i, 900)).collect();
+
+    // Ingest in batches of 5,000 to keep peak RAM modest during setup.
+    for chunk_start in (0..n).step_by(5_000) {
+        let chunk_end = (chunk_start + 5_000).min(n);
+        let batch: Vec<(String, Value)> = (chunk_start..chunk_end)
+            .map(|i| {
+                let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+                let folder = ["Inbox", "Inbox", "Inbox", "Archive", "Sent"][i % 5];
+                let id = format!("{graph_prefix}{i:06}");
+                let mut body = if i == 0 {
+                    // Oldest message has a 20,000-char body with rare needle at the very end + largest size!
+                    format!("{} rarequantumneedle99", varied_english_text(777, 20_000))
+                } else if i % 2 == 0 {
+                    format!("{} msgref{i} {}", en_pool[i % en_pool.len()], if i % 5 == 0 { "quarterly" } else { "routine" })
+                } else {
+                    format!("{} مرجع{i} {}", ar_pool[i % ar_pool.len()], if i % 2000 == 17 { "rarequantumneedle99" } else { "عادي" })
+                };
+                if i == 25_000 {
+                    body.push_str(" rarequantumneedle99");
+                }
+                let mut m = message(
+                    folder,
+                    &format!("Note {i}"),
+                    ["Ann", "Bo", "Cy"][i % 3],
+                    "Dee",
+                    &at,
+                    i % 2 == 0,
+                    i % 500 == 0,
+                    i % 100 == 0,
+                );
+                m["body"]["content"] = json!(body);
+                m["size"] = json!(if i == 0 { 9_999_999u64 } else { 1_000 + (i as u64 % 50_000) });
+                m["internetMessageId"] = json!(format!("<g-{i}@example.test>"));
+                (id, m)
+            })
+            .collect();
+        s.ingest_many("a", batch).unwrap();
+    }
+
+    // Measure size WITH Bloom index (after compaction), and WITHOUT Bloom index (for delta).
+    // First forget body index so we can measure baseline size + exact backfill time.
+    s.forget_body_search_index().unwrap();
+    drop(s);
+    let db_dir = tmp.path().join("mail.rocks");
+    {
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(false);
+        let db = rocksdb::DB::open(&opts, &db_dir).unwrap();
+        db.compact_range::<&[u8], &[u8]>(None, None);
+    }
+    let size_without_searchb = dir_size_bytes(&db_dir);
+
+    // Reopen and time full 50,000-message background backfill.
+    let s = Store::open(tmp.path()).unwrap();
+    let t_backfill = Instant::now();
+    assert!(s.index_bodies(&|| false).unwrap());
+    let backfill_elapsed = t_backfill.elapsed();
+    assert!(s.search_body_ready());
+    let searchb_count = s.count_search_postings("searchb").unwrap();
+    assert_eq!(searchb_count, n);
+
+    // Query timings (before closing for compaction, hot cache like a running app).
+    let t_common = Instant::now();
+    let common_hits = s.search_mail("a", &Scope::All, &parse("body:quarterly").unwrap(), 0, &|| false).unwrap();
+    let common_elapsed = t_common.elapsed();
+    assert_eq!(common_hits.len(), PAGE + 1);
+
+    let t_rare = Instant::now();
+    let (rare_hits, rare_inc) = s
+        .search_mail_checked("a", &Scope::All, &parse("rarequantumneedle99").unwrap(), 0, &|| false)
+        .unwrap();
+    let rare_elapsed = t_rare.elapsed();
+    assert!(!rare_inc);
+    assert!(rare_hits.iter().any(|e| e.id == oldest_id), "must find rare word at end of oldest 20k body");
+
+    let t_nomatch = Instant::now();
+    let (none_hits, none_inc) = s
+        .search_mail_checked("a", &Scope::All, &parse("body:xyznonexistenttoken42").unwrap(), 0, &|| false)
+        .unwrap();
+    let nomatch_elapsed = t_nomatch.elapsed();
+    assert!(!none_inc && none_hits.is_empty());
+
+    // Full 50,000-message sorting without truncation:
+    // Inbox has 30,000 messages; oldest_id (index 0) is the largest -> must appear FIRST on page 0!
+    let t_sort_size = Instant::now();
+    let by_size = s
+        .mail_sorted(
+            "a",
+            "Inbox",
+            "",
+            crate::store::Start::Page(0),
+            0,
+            false,
+            false,
+            None,
+            MailSort { field: SortField::Size, dir: SortDir::Desc },
+            &|| false,
+        )
+        .unwrap();
+    let sort_size_elapsed = t_sort_size.elapsed();
+    assert_eq!(by_size[0].id, oldest_id, "mail_sorted Size Desc must reach oldest largest message beyond 20k");
+
+    // conversations_sorted oldest-first (Date Asc) across 30,000 conversations in Inbox -> zero-decrypt fast path!
+    let t_conv_asc = Instant::now();
+    let conv_asc = s
+        .conversations_sorted(
+            "a",
+            "Inbox",
+            0,
+            "",
+            None,
+            MailSort { field: SortField::Date, dir: SortDir::Asc },
+            &|| false,
+        )
+        .unwrap();
+    let conv_asc_elapsed = t_conv_asc.elapsed();
+    assert_eq!(conv_asc[0].id, oldest_id, "conversations_sorted Date Asc must start at oldest");
+
+    // Cancellation stops sorting immediately.
+    let cancelled_rows = s
+        .mail_sorted(
+            "a",
+            "Inbox",
+            "",
+            crate::store::Start::Page(0),
+            0,
+            false,
+            false,
+            None,
+            MailSort { field: SortField::Size, dir: SortDir::Desc },
+            &|| true,
+        )
+        .unwrap();
+    assert!(cancelled_rows.is_empty());
+
+    // Measure compacted on-disk size WITH searchb.
+    drop(s);
+    {
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(false);
+        let db = rocksdb::DB::open(&opts, &db_dir).unwrap();
+        db.compact_range::<&[u8], &[u8]>(None, None);
+    }
+    let size_with_searchb = dir_size_bytes(&db_dir);
+    let delta_mb = size_with_searchb.saturating_sub(size_without_searchb) as f64 / (1024.0 * 1024.0);
+    println!(
+        "50k realistic benchmark: db_without={:.1}MB db_with={:.1}MB searchb_delta={:.1}MB backfill={:?} common={:?} rare={:?} ({} hits) nomatch={:?} sort_size={:?} conv_date_asc={:?}",
+        size_without_searchb as f64 / (1024.0 * 1024.0),
+        size_with_searchb as f64 / (1024.0 * 1024.0),
+        delta_mb,
+        backfill_elapsed,
+        common_elapsed,
+        rare_elapsed,
+        rare_hits.len(),
+        nomatch_elapsed,
+        sort_size_elapsed,
+        conv_asc_elapsed,
+    );
+    assert!(common_elapsed < Duration::from_millis(250), "common word too slow: {common_elapsed:?}");
+    assert!(rare_elapsed < Duration::from_secs(2), "rare word too slow: {rare_elapsed:?}");
+    assert!(nomatch_elapsed < Duration::from_secs(2), "no match too slow: {nomatch_elapsed:?}");
+    assert!(conv_asc_elapsed < Duration::from_secs(2), "conv Date Asc too slow: {conv_asc_elapsed:?}");
+    assert!(sort_size_elapsed < Duration::from_secs(5), "mail_sorted Size Desc too slow: {sort_size_elapsed:?}");
 }

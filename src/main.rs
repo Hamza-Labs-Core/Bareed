@@ -1680,6 +1680,14 @@ pub(crate) fn handle_shortcut(
     on_shortcut: impl FnOnce(&str),
 ) -> slint::SharedString {
     let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+    use slint::Model;
+    let reading = ui.get_mail_active()
+        || ui.get_mail_chosen()
+        || ui.get_mail_ring_doc() != 0
+        || ui.get_cat_menu_open()
+        || ui.get_mail_menu().row_count() > 0
+        || ui.get_flyout().row_count() > 0
+        || ui.get_folder_menu().row_count() > 0;
     let context = shortcuts::Context {
         mode: &mode,
         form: &form,
@@ -1688,7 +1696,7 @@ pub(crate) fn handle_shortcut(
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
-    let Some(command) = shortcuts::command(shortcuts::Press { text, ctrl, shift, alt }, &context) else {
+    let Some(command) = shortcuts::command_on_surface(shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
         return "".into();
     };
     match command {
@@ -1698,15 +1706,18 @@ pub(crate) fn handle_shortcut(
             let next = (ui.get_mail_zoom() + 10).clamp(70, 200);
             ui.set_mail_zoom(next);
             pictures::mail::set_zoom(ui, next);
+            ui.invoke_set_mail_zoom(next);
         }
         "Zoom out" => {
             let next = (ui.get_mail_zoom() - 10).clamp(70, 200);
             ui.set_mail_zoom(next);
             pictures::mail::set_zoom(ui, next);
+            ui.invoke_set_mail_zoom(next);
         }
         "Reset zoom" => {
             ui.set_mail_zoom(100);
             pictures::mail::set_zoom(ui, 100);
+            ui.invoke_set_mail_zoom(100);
         }
         // The window moves the focus to the search box.
         "Search" => {}

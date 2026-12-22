@@ -183,6 +183,15 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Like [`command`], suppressing list-level `Undo` (`Ctrl+Z`) whenever the
+/// reading pane or a popup menu is active instead of the mail list.
+pub fn command_on_surface(p: Press, c: &Context, reading_or_menu: bool) -> Option<&'static str> {
+    let cmd = command(p, c)?;
+    if cmd == "Undo" && reading_or_menu {
+        return None;
+    }
+    Some(cmd)
+}
 /// Ctrl+N makes a new item of the kind shown, like Outlook.
 fn new_item(mode: &str) -> &'static str {
     match mode {

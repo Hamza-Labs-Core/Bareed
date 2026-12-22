@@ -34,9 +34,9 @@ pub fn arabic_to_latin(text: &str) -> Option<&'static str> {
         '\u{0642}' | '\u{064C}' => "r", // ق / dammatan (Shift+R)
         '\u{0641}' => "t",              // ف (T)
         '\u{063A}' | '\u{0625}' => "y", // غ / إ (Shift+Y)
-        '\u{0639}' | '\u{2018}' => "u", // ع / ‘ (Shift+U)
-        '\u{0647}' | '\u{00F7}' => "i", // ه / ÷ (Shift+I)
-        '\u{062E}' | '\u{00D7}' => "o", // خ / × (Shift+O)
+        '\u{0639}' => "u",              // ع (U)
+        '\u{0647}' => "i",              // ه (I)
+        '\u{062E}' => "o",              // خ (O)
         '\u{062D}' | '\u{061B}' => "p", // ح / ؛ (Shift+P)
         '\u{062C}' => "[",              // ج
         '\u{062F}' => "]",              // د
@@ -60,28 +60,23 @@ pub fn arabic_to_latin(text: &str) -> Option<&'static str> {
         '\u{0624}' => "c",              // ؤ (C)
         '\u{0631}' => "v",              // ر (V)
         '\u{0649}' | '\u{0622}' => "n", // ى / آ (Shift+N)
-        '\u{0629}' | '\u{2019}' => "m", // ة / ’ (Shift+M)
+        '\u{0629}' => "m",              // ة (M)
         '\u{0648}' => ",",              // و
         '\u{0632}' => ".",              // ز
         '\u{0638}' => "/",              // ظ
         '\u{061F}' => "?",              // ؟ (Arabic question mark, Shift+/)
 
-        // Arabic-Indic (٠–٩) and Extended Arabic-Indic / Persian (۰–۹) digits.
-        '\u{0660}' | '\u{06F0}' => "0",
-        '\u{0661}' | '\u{06F1}' => "1",
-        '\u{0662}' | '\u{06F2}' => "2",
-        '\u{0663}' | '\u{06F3}' => "3",
-        '\u{0664}' | '\u{06F4}' => "4",
-        '\u{0665}' | '\u{06F5}' => "5",
-        '\u{0666}' | '\u{06F6}' => "6",
-        '\u{0667}' | '\u{06F7}' => "7",
-        '\u{0668}' | '\u{06F8}' => "8",
-        '\u{0669}' | '\u{06F9}' => "9",
-
-        // Arabic 102 / Persian extra variants that map to the same physical keys.
-        '\u{06CC}' => "d", // Farsi yeh on D
-        '\u{06A9}' => ";", // Keheh on ;
-        '\u{067E}' => "m", // Peh variant
+        // Arabic-Indic digits (٠–٩) produced by Arabic layouts.
+        '\u{0660}' => "0",
+        '\u{0661}' => "1",
+        '\u{0662}' => "2",
+        '\u{0663}' => "3",
+        '\u{0664}' => "4",
+        '\u{0665}' => "5",
+        '\u{0666}' => "6",
+        '\u{0667}' => "7",
+        '\u{0668}' => "8",
+        '\u{0669}' => "9",
 
         _ => return None,
     })
@@ -113,10 +108,9 @@ mod tests {
             // Shifted Arabic forms (Ctrl+Shift on Arabic layout)
             ("ٌ", "r"), ("لأ", "g"), ("لإ", "t"), ("لآ", "b"), ("آ", "n"),
             ("ِ", "a"), ("َ", "q"), ("ُ", "e"), ("ـ", "j"), ("،", "k"),
-            // Arabic-Indic and Persian digits
+            // Arabic-Indic digits
             ("٠", "0"), ("١", "1"), ("٢", "2"), ("٣", "3"), ("٤", "4"),
             ("٥", "5"), ("٦", "6"), ("٧", "7"), ("٨", "8"), ("٩", "9"),
-            ("۰", "0"), ("۱", "1"), ("۵", "5"),
         ];
         for (arabic, latin) in cases {
             assert_eq!(arabic_to_latin(arabic), Some(latin), "mapping {arabic}");
@@ -133,5 +127,30 @@ mod tests {
         assert_eq!(normalize_shortcut_key("R"), "r");
         assert_eq!(normalize_shortcut_key("+"), "+");
         assert_eq!(normalize_shortcut_key("-"), "-");
+    }
+
+    #[test]
+    fn r9_non_arabic_layout_chars_are_not_remapped() {
+        // Curly quotes, math signs, and Persian-only digits/letters must NOT hijack non-Arabic layouts.
+        for ch in ["\u{2018}", "\u{2019}", "\u{00F7}", "\u{00D7}", "۱", "۰", "۵", "ی", "ک", "پ"] {
+            assert_eq!(arabic_to_latin(ch), None, "must not remap {ch:?}");
+        }
+        let mail = crate::shortcuts::Context { mode: "Mail", ..Default::default() };
+        assert_eq!(
+            crate::shortcuts::command(
+                crate::shortcuts::Press { text: "\u{2018}", ctrl: true, shift: false, alt: false },
+                &mail,
+            ),
+            None,
+            "Ctrl+‘ must not trigger Mark unread"
+        );
+        assert_eq!(
+            crate::shortcuts::command(
+                crate::shortcuts::Press { text: "۱", ctrl: true, shift: false, alt: false },
+                &mail,
+            ),
+            None,
+            "Ctrl+Persian-1 must not trigger Mail"
+        );
     }
 }
