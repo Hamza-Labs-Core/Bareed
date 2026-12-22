@@ -521,6 +521,16 @@ pub struct AccessibleSnapshot {
 struct DocumentState {
     blocks: Vec<Block>,
     selection: DocSelection,
+    plain_text_mode: bool,
+}
+
+/// Lightweight text-only snapshot of one block for background spell checking
+/// (avoids cloning undo/redo history or rich formatting structures).
+#[derive(Clone, Debug)]
+pub struct SpellBlockSnapshot {
+    pub block: usize,
+    pub text: String,
+    pub skip_ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,6 +616,7 @@ impl RichDocument {
     }
 
     /// Returns the active IME composition byte range `(block, start..end)` and inner cursor range, if any.
+    #[allow(clippy::type_complexity)]
     pub fn ime_composition(&self) -> Option<(usize, std::ops::Range<usize>, Option<(usize, usize)>)> {
         let ime = self.ime.as_ref()?;
         let start = ime.anchor.offset;
@@ -628,7 +639,40 @@ impl RichDocument {
         DocumentState {
             blocks: self.blocks.clone(),
             selection: self.selection,
+            plain_text_mode: self.plain_text_mode,
         }
+    }
+
+    /// Returns the committed blocks, excluding any in-progress uncommitted IME
+    /// preedit composition so autosave/save/send never persist cancelled IME text.
+    pub fn committed_blocks(&self) -> &[Block] {
+        match &self.ime {
+            Some(ime) => &ime.pre_state.blocks,
+            None => &self.blocks,
+        }
+    }
+
+    /// Extracts a lightweight text snapshot for background spell checking without
+    /// cloning undo/redo history or full rich-style metadata.
+    pub fn spell_snapshot(&self) -> Vec<SpellBlockSnapshot> {
+        self.committed_blocks()
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                !matches!(b.kind, BlockKind::CodeBlock | BlockKind::HorizontalRule)
+                    && !b.text.is_empty()
+            })
+            .map(|(bi, b)| SpellBlockSnapshot {
+                block: bi,
+                text: b.text.clone(),
+                skip_ranges: b
+                    .spans
+                    .iter()
+                    .filter(|s| s.style.code || s.style.link.is_some() || s.style.picture.is_some())
+                    .map(|s| (s.start, s.end))
+                    .collect(),
+            })
+            .collect()
     }
 
     fn push_undo(&mut self, group: EditGroup) {
@@ -663,6 +707,7 @@ impl RichDocument {
         self.redo_stack.push(self.snapshot());
         self.blocks = prev.blocks;
         self.selection = prev.selection;
+        self.plain_text_mode = prev.plain_text_mode;
         self.pending_style = None;
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
@@ -680,6 +725,7 @@ impl RichDocument {
         self.undo_stack.push(self.snapshot());
         self.blocks = next.blocks;
         self.selection = next.selection;
+        self.plain_text_mode = next.plain_text_mode;
         self.pending_style = None;
         self.last_group = EditGroup::None;
         self.revision = self.revision.wrapping_add(1);
@@ -1289,7 +1335,7 @@ impl RichDocument {
     /// Returns all inline picture IDs currently referenced in document order.
     pub fn pictures(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for block in &self.blocks {
+        for block in self.committed_blocks() {
             for span in &block.spans {
                 if let Some(pic) = &span.style.picture {
                     out.push(pic.id.clone());
@@ -1388,8 +1434,8 @@ impl RichDocument {
         }
         let (start, end) = self.selection.ordered();
         let mut saw_any = false;
-        for bi in start.block..=end.block.min(self.blocks.len() - 1) {
-            let block = &self.blocks[bi];
+        let end_block = end.block.min(self.blocks.len() - 1);
+        for (bi, block) in self.blocks.iter().enumerate().take(end_block + 1).skip(start.block) {
             let a = if bi == start.block { start.offset } else { 0 };
             let b = if bi == end.block {
                 end.offset

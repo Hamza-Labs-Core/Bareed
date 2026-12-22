@@ -230,7 +230,13 @@ const FIRST_CLEANUP: usize = 64;
 
 /// Keeps a picked file's bytes for as long as someone holds the result.
 pub fn stage(name: &str, bytes: Vec<u8>) -> Arc<Picked> {
-    let file = Arc::new(Picked { id: new_id(), name: safe_name(name), bytes });
+    stage_with_id(&new_id(), name, bytes)
+}
+
+/// Registers a picked file under a specific existing `id` (e.g. when Undo restores
+/// a previously removed inline picture in compose).
+pub fn stage_with_id(id: &str, name: &str, bytes: Vec<u8>) -> Arc<Picked> {
+    let file = Arc::new(Picked { id: id.to_owned(), name: safe_name(name), bytes });
     let mut guard = PICKED.lock().unwrap_or_else(|e| e.into_inner());
     let registry = guard.get_or_insert_with(|| Registry { files: HashMap::new(), clean_at: FIRST_CLEANUP });
     if registry.files.len() >= registry.clean_at {

@@ -7691,3 +7691,21 @@ msgstr "تغييرات غير محفوظة"
 
 msgid "YYYY-MM-DD HH:MM"
 msgstr "YYYY-MM-DD HH:MM"
+
+msgid "From account"
+msgstr "من الحساب"
+
+msgid "Save failed"
+msgstr "فشل الحفظ"
+
+msgid "Wait for this message to finish sending."
+msgstr "انتظر حتى ينتهي إرسال هذه الرسالة."
+
+msgid "Wait for open drafts to finish saving or sending before closing Bareed."
+msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إغلاق بريد."
+
+msgid "Wait for open drafts to finish saving or sending before removing this account."
+msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إزالة هذا الحساب."
+
+msgid "Save or discard open drafts for this account before removing it."
+msgstr "احفظ المسودات المفتوحة لهذا الحساب أو تجاهلها قبل إزالته."

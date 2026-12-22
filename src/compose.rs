@@ -392,8 +392,21 @@ pub fn finish(draft: &mut Value) -> Result<()> {
             draft["editorText"].as_str().unwrap_or(""),
             draft,
         );
-        let mut html = doc.to_html()?;
         let mut plain = doc.to_plain_text();
+        if doc.plain_text_mode {
+            if let Some(quote_text) = draft["quoteText"].as_str().filter(|s| !s.is_empty()) {
+                plain.push_str("\n\n");
+                plain.push_str(quote_text);
+            }
+            if let Some(files) = draft["attachments"].as_array_mut() {
+                files.retain(|f| crate::pictures::inline_id(f).is_none());
+            }
+            draft["plainTextOnly"] = json!(true);
+            draft["html"] = json!("");
+            draft["body"] = json!(plain);
+            return Ok(());
+        }
+        let mut html = doc.to_html()?;
         if let Some(quote) = draft["quoteHtml"].as_str().filter(|s| !s.is_empty()) {
             html.push_str(&format!(
                 "<br><blockquote>{}</blockquote>",
@@ -416,9 +429,7 @@ pub fn finish(draft: &mut Value) -> Result<()> {
                 crate::pictures::inline_id(f).is_none_or(|cid| ids.contains(&cid.to_ascii_lowercase()))
             });
         }
-        if doc.plain_text_mode {
-            draft["plainTextOnly"] = json!(true);
-        } else if let Some(fields) = draft.as_object_mut() {
+        if let Some(fields) = draft.as_object_mut() {
             fields.remove("plainTextOnly");
         }
         draft["html"] = json!(html);

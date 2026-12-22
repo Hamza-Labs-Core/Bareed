@@ -1327,9 +1327,9 @@ impl Graph {
         // Room for the attachments array itself.
         Ok(size + 64)
     }
-    fn message(draft: &Value) -> Result<Value> {
+    pub(crate) fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
-        if !val(draft, "/html").is_empty() {
+        if draft["plainTextOnly"] != true && !val(draft, "/html").is_empty() {
             msg["body"] = json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
         }
         for field in ["to", "cc", "bcc"] {

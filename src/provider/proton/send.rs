@@ -184,12 +184,7 @@ impl Client {
         if send && recipients.is_empty() {
             return Err("No recipients.".into());
         }
-        let html = val(d, "/html");
-        let (content, ty) = if html.is_empty() {
-            (val(d, "/body"), "text/plain")
-        } else {
-            (mime::outgoing(&html), "text/html")
-        };
+        let (content, ty) = Self::body_content_and_type(d);
         let mut rng = UnwrapErr(SysRng);
         let mut draft =
             MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(&mut rng, AES);
@@ -316,6 +311,15 @@ impl Client {
                 "Proton did not confirm delivery. Check Sent before sending again.".into(),
             )
             .into()),
+        }
+    }
+
+    pub(crate) fn body_content_and_type(d: &Value) -> (String, &'static str) {
+        let html = val(d, "/html");
+        if d["plainTextOnly"] == true || html.is_empty() {
+            (val(d, "/body"), "text/plain")
+        } else {
+            (mime::outgoing(&html), "text/html")
         }
     }
 }

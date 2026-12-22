@@ -6287,9 +6287,12 @@ pub(crate) fn run_with_clock(
                         draft["serverDraftTags"] = saved["serverDraftTags"].clone();
                     }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
-                    // Graph-only related files were fetched after the form was opened.
-                    // Restore those hidden parts on retry, even if the source is gone.
-                    if retry && draft["quoted"] == true {
+                    // Graph-only related files were fetched when the forwarded draft was
+                    // first saved or autosaved (removing `forwardSource`). Preserve those
+                    // hidden inline parts on every subsequent save or send while the quote
+                    // remains included, even if the original source message is gone.
+                    if draft["quoted"] == true {
+                        let _ = retry;
                         let ids = crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
                         if let Some(entries) = plan.as_mut().and_then(Value::as_array_mut) {
                             for file in &base {

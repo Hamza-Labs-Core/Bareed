@@ -74,7 +74,7 @@ impl RichDocument {
         let stored = StoredRichDoc {
             version: 1,
             plain_text_mode: self.plain_text_mode,
-            blocks: self.blocks.clone(),
+            blocks: self.committed_blocks().to_vec(),
         };
         draft["richDoc"] = serde_json::to_value(&stored).unwrap_or(Value::Null);
         draft["plainTextMode"] = json!(self.plain_text_mode);
@@ -84,9 +84,11 @@ impl RichDocument {
     }
 
     /// Exports plain text suitable for the `text/plain` MIME part and search previews.
+    /// Always reads committed blocks so uncommitted IME preedit text is never persisted.
     pub fn to_plain_text(&self) -> String {
+        let blocks = self.committed_blocks();
         let mut out = String::new();
-        for (bi, block) in self.blocks.iter().enumerate() {
+        for (bi, block) in blocks.iter().enumerate() {
             if bi > 0 {
                 out.push('\n');
             }
@@ -101,7 +103,7 @@ impl RichDocument {
                 match block.kind {
                     BlockKind::BulletItem => out.push_str("- "),
                     BlockKind::NumberedItem => {
-                        let n = self.list_ordinal(bi).unwrap_or(1);
+                        let n = list_ordinal_in(blocks, bi).unwrap_or(1);
                         out.push_str(&format!("{n}. "));
                     }
                     BlockKind::Quote => out.push_str("> "),
@@ -114,7 +116,9 @@ impl RichDocument {
     }
 
     /// Exports sanitized outgoing HTML via `crate::provider::mime::outgoing`.
+    /// Always reads committed blocks so uncommitted IME preedit text is never sent.
     pub fn to_html(&self) -> Result<String> {
+        let blocks = self.committed_blocks();
         if self.plain_text_mode {
             let plain = self.to_plain_text();
             let escaped = escape_html(&plain).replace('\n', "<br>");
@@ -129,7 +133,7 @@ impl RichDocument {
         // Fast compact path when the document has only simple paragraphs with no
         // block-level styling, lists, headings, or explicit directions — keeps
         // simple outgoing mail clean and compatible with existing tests.
-        let all_simple_para = self.blocks.iter().all(|b| {
+        let all_simple_para = blocks.iter().all(|b| {
             b.kind == BlockKind::Paragraph
                 && b.align == TextAlign::Start
                 && b.dir == BlockDir::Auto
@@ -138,7 +142,7 @@ impl RichDocument {
         if all_simple_para {
             let mut out = String::new();
             let mut any_rtl = false;
-            for (bi, block) in self.blocks.iter().enumerate() {
+            for (bi, block) in blocks.iter().enumerate() {
                 if bi > 0 {
                     out.push_str("<br>");
                 }
@@ -151,9 +155,9 @@ impl RichDocument {
                 }
             }
             let wrapped = if any_rtl {
-                if self.blocks.len() > 1 {
+                if blocks.len() > 1 {
                     let mut divs = String::new();
-                    for block in &self.blocks {
+                    for block in blocks {
                         let mut inner = String::new();
                         render_inline_html(block, &mut inner)?;
                         if inner.is_empty() {
@@ -175,7 +179,7 @@ impl RichDocument {
         let mut out = String::new();
         let mut open_list: Option<(&'static str, u8)> = None;
 
-        for block in &self.blocks {
+        for block in blocks {
             let want_list = match block.kind {
                 BlockKind::BulletItem => Some(("ul", block.indent)),
                 BlockKind::NumberedItem => Some(("ol", block.indent)),
@@ -243,7 +247,7 @@ impl RichDocument {
     fn to_legacy_representation(&self) -> (String, Vec<Value>) {
         let mut text = String::new();
         let mut spans: Vec<Value> = Vec::new();
-        for (bi, block) in self.blocks.iter().enumerate() {
+        for (bi, block) in self.committed_blocks().iter().enumerate() {
             if bi > 0 {
                 text.push('\n');
             }
@@ -326,6 +330,28 @@ impl RichDocument {
         }
         (text, spans)
     }
+}
+
+fn list_ordinal_in(blocks: &[Block], block_idx: usize) -> Option<usize> {
+    let b = blocks.get(block_idx)?;
+    if b.kind != BlockKind::NumberedItem {
+        return None;
+    }
+    let indent = b.indent;
+    let mut n = 1usize;
+    let mut i = block_idx;
+    while i > 0 {
+        i -= 1;
+        let prev = &blocks[i];
+        if prev.kind == BlockKind::NumberedItem && prev.indent == indent {
+            n += 1;
+        } else if prev.kind == BlockKind::NumberedItem && prev.indent > indent {
+            continue;
+        } else {
+            break;
+        }
+    }
+    Some(n)
 }
 
 fn block_dir_attr(block: &Block) -> &'static str {

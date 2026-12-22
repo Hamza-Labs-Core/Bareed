@@ -360,3 +360,236 @@ export component InfoBar inherits Rectangle {
         trigger => { root.action2(); }
     }
 }
+
+export struct RecipientChip {
+    field-index: int,
+    name: string,
+    address: string,
+    avatar-photo: image,
+    has-avatar-photo: bool,
+    avatar-initials: string,
+    avatar-bg: color,
+    avatar-fg: color,
+}
+
+export struct AutocompleteItem {
+    name: string,
+    address: string,
+    avatar-photo: image,
+    has-avatar-photo: bool,
+    avatar-initials: string,
+    avatar-bg: color,
+    avatar-fg: color,
+}
+
+export component Avatar inherits Rectangle {
+    in property <length> size: 36px;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <string> initials;
+    in property <string> label;
+    in property <color> bg: Colors.chip;
+    in property <color> fg: Colors.chip-ink;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    clip: true;
+    background: has-photo ? transparent : bg;
+    accessible-role: image;
+    accessible-label: label;
+    if !has-photo: Text {
+        text: initials;
+        color: fg;
+        font-size: size * 0.39;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if has-photo: Image {
+        width: parent.width;
+        height: parent.height;
+        source: photo;
+        image-fit: cover;
+        accessible-role: none;
+    }
+}
+
+export component ChipRemoveButton inherits FocusScope {
+    in property <string> label;
+    callback trigger;
+    width: 24px;
+    height: 24px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.trigger(); } }
+    key-pressed(e) => {
+        if (!root.enabled) { return reject; }
+        if (e.text == Key.Return || e.text == " ") {
+            root.trigger();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: root.enabled && root.has-focus ? 2px : 0px;
+        border-color: root.enabled && root.has-focus ? Colors.accent : transparent;
+        background: root.enabled && (rc-rm.has-hover || root.has-focus) ? Colors.hover : transparent;
+        Text { text: "×"; color: !root.enabled ? Colors.chip-disabled : (root.has-focus ? Colors.ink : Colors.muted); font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+    }
+    rc-rm := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.trigger(); } }
+    }
+}
+
+export component RecipientChipBar inherits FlexboxLayout {
+    in property <[RecipientChip]> chips;
+    in property <int> field-index;
+    in property <bool> enabled: true;
+    callback remove(int, string);
+    flex-direction: Dir.row;
+    flex-wrap: wrap;
+    spacing: 5px;
+    alignment: start;
+    for chip in root.chips: rc-chip := Rectangle {
+        height: 26px;
+        width: min(240px, rc-lbl.preferred-width + 60px);
+        clip: true;
+        border-radius: 13px;
+        background: Colors.chip;
+        border-width: 1px;
+        border-color: Colors.edge;
+        FlexboxLayout {
+            flex-direction: Dir.row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            alignment: start;
+            padding-left: Dir.rtl ? 2px : 3px;
+            padding-right: Dir.rtl ? 3px : 2px;
+            spacing: 4px;
+            Avatar {
+                size: 20px;
+                photo: chip.avatar-photo;
+                has-photo: chip.has-avatar-photo;
+                initials: chip.avatar-initials;
+                label: chip.has-avatar-photo
+                    ? @tr("Photo of {}", chip.name != "" ? chip.name : chip.address)
+                    : @tr("Initials for {}", chip.name != "" ? chip.name : chip.address);
+                bg: chip.avatar-bg;
+                fg: chip.avatar-fg;
+            }
+            rc-lbl := Text {
+                text: chip.name != "" ? chip.name : chip.address;
+                color: Colors.chip-ink;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+                max-width: 178px;
+                horizontal-stretch: 1;
+            }
+            ChipRemoveButton {
+                label: @tr("Remove {}", chip.address);
+                enabled: root.enabled;
+                trigger => { root.remove(root.field-index, chip.address); }
+            }
+        }
+    }
+}
+
+export component AutocompleteDropdown inherits Rectangle {
+    in property <[AutocompleteItem]> items;
+    in property <int> field-index;
+    in property <int> current-index: -1;
+    in property <bool> stale: false;
+    callback hover-index(int);
+    callback pick(int, string);
+
+    background: Colors.list;
+    border-width: 1px;
+    border-color: Colors.edge;
+    border-radius: 6px;
+    accessible-role: list;
+    accessible-item-count: root.items.length;
+
+    // Single polite live status announced once when the list enters the stale state,
+    // never repeated per suggestion row or per keystroke.
+    autocomplete-live-status := Rectangle {
+        width: 0px;
+        height: 0px;
+        clip: true;
+        accessible-role: text;
+        accessible-live-region: polite;
+        accessible-label: root.stale ? @tr("Updating suggestions") : "";
+    }
+    VerticalLayout {
+        padding: 4px;
+        spacing: 2px;
+        for sug[j] in root.items: Rectangle {
+            property <bool> highlighted: !root.stale && j == root.current-index;
+            height: 36px;
+            border-radius: 5px;
+            border-width: self.highlighted ? 1px : 0px;
+            border-color: self.highlighted ? Colors.accent : transparent;
+            background: !root.stale && (self.highlighted || sug-hit.has-hover) ? Colors.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: sug.name + " " + sug.address;
+            accessible-enabled: !root.stale;
+            accessible-item-selectable: !root.stale;
+            accessible-item-selected: self.highlighted;
+            accessible-item-index: j;
+            accessible-item-count: root.items.length;
+            accessible-action-default => { if (!root.stale) { root.pick(root.field-index, sug.address); } }
+            sug-hit := TouchArea {
+                mouse-cursor: root.stale ? default : pointer;
+                changed has-hover => { if (self.has-hover && !root.stale) { root.hover-index(j); } }
+                clicked => { if (!root.stale) { root.pick(root.field-index, sug.address); } }
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                if !Dir.rtl: VerticalLayout {
+                    alignment: center;
+                    Avatar {
+                        size: 24px;
+                        photo: sug.avatar-photo;
+                        has-photo: sug.has-avatar-photo;
+                        initials: sug.avatar-initials;
+                        label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
+                        bg: sug.avatar-bg;
+                        fg: sug.avatar-fg;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 0px;
+                    Label { text: sug.name; font-size: 12px; font-weight: 600; horizontal-alignment: Dir.rtl ? right : left; }
+                    Label { text: sug.address; font-size: 11px; color: Colors.muted; horizontal-alignment: Dir.rtl ? right : left; }
+                }
+                if Dir.rtl: VerticalLayout {
+                    alignment: center;
+                    Avatar {
+                        size: 24px;
+                        photo: sug.avatar-photo;
+                        has-photo: sug.has-avatar-photo;
+                        initials: sug.avatar-initials;
+                        label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
+                        bg: sug.avatar-bg;
+                        fg: sug.avatar-fg;
+                    }
+                }
+            }
+        }
+    }
+}

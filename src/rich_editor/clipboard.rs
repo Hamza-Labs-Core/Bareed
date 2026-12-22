@@ -14,6 +14,52 @@ impl ClipboardPayload {
     pub fn is_empty(&self) -> bool {
         self.plain.is_empty() && self.blocks.iter().all(|b| b.text.is_empty() && b.kind != BlockKind::HorizontalRule)
     }
+
+    /// Returns all inline picture IDs referenced inside this clipboard payload.
+    pub fn picture_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            for s in &b.spans {
+                if let Some(p) = &s.style.picture {
+                    if !out.contains(&p.id) {
+                        out.push(p.id.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Clones this payload, remapping each inline picture ID via `remap`.
+    /// Any picture for which `remap` returns `None` is stripped cleanly so paste
+    /// never inserts a dangling picture reference without bytes.
+    pub fn with_remapped_pictures(
+        &self,
+        mut remap: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        let mut id_map = std::collections::HashMap::<String, Option<String>>::new();
+        for b in &mut cloned.blocks {
+            let mut drop_ranges = Vec::new();
+            for s in &mut b.spans {
+                if let Some(pic) = &mut s.style.picture {
+                    let mapped = id_map
+                        .entry(pic.id.clone())
+                        .or_insert_with(|| remap(&pic.id))
+                        .clone();
+                    match mapped {
+                        Some(new_id) => pic.id = new_id,
+                        None => drop_ranges.push((s.start, s.end)),
+                    }
+                }
+            }
+            drop_ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
+            for (start, end) in drop_ranges {
+                b.delete_range(start, end);
+            }
+        }
+        cloned
+    }
 }
 
 impl RichDocument {
@@ -24,8 +70,8 @@ impl RichDocument {
         }
         let (start, end) = self.selection.ordered();
         let mut blocks = Vec::new();
-        for bi in start.block..=end.block.min(self.blocks.len() - 1) {
-            let block = &self.blocks[bi];
+        let end_block = end.block.min(self.blocks.len() - 1);
+        for (bi, block) in self.blocks.iter().enumerate().take(end_block + 1).skip(start.block) {
             let a = if bi == start.block { start.offset } else { 0 };
             let b = if bi == end.block {
                 end.offset

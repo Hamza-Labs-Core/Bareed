@@ -9,7 +9,7 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
-mod proton;
+pub(crate) mod proton;
 mod server;
 #[cfg(test)]
 pub(crate) use server::{test_create_confirmed_reload_fail, test_sieve_create_refusal};

@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use crate::rich_editor::layout::BlockMisspelling;
-use crate::rich_editor::{BlockKind, RichDocument, OBJECT_REPLACEMENT};
+use crate::rich_editor::{RichDocument, OBJECT_REPLACEMENT};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -143,23 +143,33 @@ impl<B: SpellBackend> SpellEngine<B> {
         if lang == SpellLang::Off {
             return Vec::new();
         }
+        let snap = doc.spell_snapshot();
+        self.check_snapshot(&snap, lang)
+    }
+
+    /// Checks a lightweight [`crate::rich_editor::SpellBlockSnapshot`] slice without
+    /// cloning undo/redo history or full rich-style metadata.
+    pub fn check_snapshot(
+        &mut self,
+        blocks: &[crate::rich_editor::SpellBlockSnapshot],
+        lang: SpellLang,
+    ) -> Vec<BlockMisspelling> {
+        if lang == SpellLang::Off {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for (bi, block) in doc.blocks.iter().enumerate() {
-            if matches!(block.kind, BlockKind::CodeBlock | BlockKind::HorizontalRule)
-                || block.text.is_empty()
-            {
+        for blk in blocks {
+            if blk.text.is_empty() {
                 continue;
             }
-            for miss in self.check_text(&block.text, lang) {
-                // Skip words inside inline code or hyperlink spans.
-                let skipped = block.spans.iter().any(|s| {
-                    s.start < miss.end
-                        && s.end > miss.start
-                        && (s.style.code || s.style.link.is_some() || s.style.picture.is_some())
-                });
+            for miss in self.check_text(&blk.text, lang) {
+                let skipped = blk
+                    .skip_ranges
+                    .iter()
+                    .any(|&(s, e)| s < miss.end && e > miss.start);
                 if !skipped {
                     out.push(BlockMisspelling {
-                        block: bi,
+                        block: blk.block,
                         start: miss.start,
                         end: miss.end,
                         word: miss.word,
@@ -194,30 +204,82 @@ impl<B: SpellBackend> SpellEngine<B> {
     }
 }
 
-/// Dedicated background spell-check worker thread (coalesces pending jobs like `PreviewWorker`).
-pub struct SpellWorker {
-    pending: Arc<Mutex<Option<Box<dyn FnOnce(&mut SpellEngine) + Send>>>>,
+type SpellJob<B> = Box<dyn FnOnce(&mut SpellEngine<B>) + Send>;
+
+struct SpellQueue<B: SpellBackend + Send + 'static> {
+    /// Reliable FIFO queue for Add, Ignore, and Suggest commands (never overwritten).
+    commands: std::collections::VecDeque<SpellJob<B>>,
+    /// Per-session coalesced document checks so one draft never overwrites another
+    /// draft's check and never drops a pending command.
+    doc_checks: std::collections::HashMap<u64, SpellJob<B>>,
+    doc_order: std::collections::VecDeque<u64>,
+}
+
+impl<B: SpellBackend + Send + 'static> Default for SpellQueue<B> {
+    fn default() -> Self {
+        Self {
+            commands: std::collections::VecDeque::new(),
+            doc_checks: std::collections::HashMap::new(),
+            doc_order: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// Dedicated background spell-check worker thread.
+///
+/// Reliable commands (`Add`, `Ignore`, `Suggest`) run in FIFO order before any
+/// coalesced per-session document check, ensuring mutations are never dropped
+/// and concurrent drafts never cancel each other's checks.
+pub struct SpellWorker<B: SpellBackend + Send + 'static = PlatformBackend> {
+    queue: Arc<Mutex<SpellQueue<B>>>,
     wake: std::sync::mpsc::SyncSender<()>,
 }
 
-impl Default for SpellWorker {
+impl Default for SpellWorker<PlatformBackend> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SpellWorker {
+impl SpellWorker<PlatformBackend> {
     pub fn new() -> Self {
-        let pending = Arc::new(Mutex::new(None::<Box<dyn FnOnce(&mut SpellEngine) + Send>>));
-        let slot = pending.clone();
+        Self::with_engine_factory(SpellEngine::system)
+    }
+}
+
+impl<B: SpellBackend + Send + 'static> SpellWorker<B> {
+    #[cfg(test)]
+    pub(crate) fn with_engine(engine: SpellEngine<B>) -> Self {
+        let cell = std::sync::Mutex::new(Some(engine));
+        Self::with_engine_factory(move || cell.lock().unwrap().take().unwrap())
+    }
+
+    fn with_engine_factory(make_engine: impl FnOnce() -> SpellEngine<B> + Send + 'static) -> Self {
+        let queue = Arc::new(Mutex::new(SpellQueue::<B>::default()));
+        let slot = queue.clone();
         let (wake, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("bareed-spellcheck".into())
             .spawn(move || {
-                let mut engine = SpellEngine::system();
+                let mut engine = make_engine();
                 while rx.recv().is_ok() {
-                    let job = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some(job) = job {
+                    loop {
+                        let next_job = {
+                            let mut q = slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(cmd) = q.commands.pop_front() {
+                                Some(cmd)
+                            } else {
+                                let mut found = None;
+                                while let Some(sid) = q.doc_order.pop_front() {
+                                    if let Some(job) = q.doc_checks.remove(&sid) {
+                                        found = Some(job);
+                                        break;
+                                    }
+                                }
+                                found
+                            }
+                        };
+                        let Some(job) = next_job else { break };
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             job(&mut engine);
                         }));
@@ -225,12 +287,48 @@ impl SpellWorker {
                 }
             })
             .expect("spawn spellcheck worker");
-        Self { pending, wake }
+        Self { queue, wake }
     }
 
-    pub fn request(&self, job: impl FnOnce(&mut SpellEngine) + Send + 'static) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(job));
+    /// Enqueues a reliable command (`Add`, `Ignore`, `Suggest`) that is never dropped.
+    pub fn enqueue_command(&self, job: impl FnOnce(&mut SpellEngine<B>) + Send + 'static) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commands
+            .push_back(Box::new(job));
         let _ = self.wake.try_send(());
+    }
+
+    /// Coalesces a document check for `session_id` without disturbing other sessions
+    /// or any queued commands.
+    pub fn enqueue_doc_check(
+        &self,
+        session_id: u64,
+        job: impl FnOnce(&mut SpellEngine<B>) + Send + 'static,
+    ) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let is_new = q.doc_checks.insert(session_id, Box::new(job)).is_none();
+        if is_new {
+            q.doc_order.push_back(session_id);
+        }
+        drop(q);
+        let _ = self.wake.try_send(());
+    }
+
+    /// Drops any pending document check for a closed session.
+    pub fn cancel_session(&self, session_id: u64) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .doc_checks
+            .remove(&session_id);
+    }
+
+    /// Legacy alias routing to the reliable command queue.
+    #[allow(dead_code)]
+    pub fn request(&self, job: impl FnOnce(&mut SpellEngine<B>) + Send + 'static) {
+        self.enqueue_command(job);
     }
 }
 
@@ -784,6 +882,14 @@ pub mod dict_backend {
         cond_suffix: String,
     }
 
+    /// Hard upper bounds on dictionary file size, rule count, and expansion size
+    /// so malformed or giant system dictionaries cannot exhaust memory.
+    pub const MAX_DIC_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_AFF_BYTES: usize = 2 * 1024 * 1024;
+    pub const MAX_AFFIX_RULES: usize = 8_192;
+    pub const MAX_DICT_WORDS: usize = 500_000;
+    pub const MAX_EXPANSIONS_PER_WORD: usize = 64;
+
     /// Lightweight pure-Rust dictionary loaded from standard Hunspell/MySpell `.dic`/`.aff` files.
     #[derive(Default)]
     pub struct HunspellDict {
@@ -793,15 +899,37 @@ pub mod dict_backend {
 
     impl HunspellDict {
         pub fn from_dic_aff(dic_bytes: &[u8], aff_bytes: Option<&[u8]>) -> Self {
-            let encoding = aff_bytes
+            Self::from_dic_aff_bounded(
+                dic_bytes,
+                aff_bytes,
+                MAX_DIC_BYTES,
+                MAX_AFF_BYTES,
+                MAX_AFFIX_RULES,
+                MAX_DICT_WORDS,
+                MAX_EXPANSIONS_PER_WORD,
+            )
+        }
+
+        pub fn from_dic_aff_bounded(
+            dic_bytes: &[u8],
+            aff_bytes: Option<&[u8]>,
+            max_dic_bytes: usize,
+            max_aff_bytes: usize,
+            max_rules: usize,
+            max_words: usize,
+            max_expansions_per_word: usize,
+        ) -> Self {
+            let dic_slice = &dic_bytes[..dic_bytes.len().min(max_dic_bytes)];
+            let aff_slice = aff_bytes.map(|b| &b[..b.len().min(max_aff_bytes)]);
+            let encoding = aff_slice
                 .and_then(detect_set_encoding)
                 .unwrap_or(encoding_rs::UTF_8);
-            let (dic_text, _, _) = encoding.decode(dic_bytes);
-            let aff_text = aff_bytes.map(|b| encoding.decode(b).0.into_owned());
+            let (dic_text, _, _) = encoding.decode(dic_slice);
+            let aff_text = aff_slice.map(|b| encoding.decode(b).0.into_owned());
 
             let (sfx, pfx) = aff_text
                 .as_deref()
-                .map(parse_affix_rules)
+                .map(|t| parse_affix_rules(t, max_rules))
                 .unwrap_or_default();
 
             let mut words = HashSet::new();
@@ -809,11 +937,14 @@ pub mod dict_backend {
             // First line is typically the word count.
             if let Some(first) = lines.next() {
                 if first.trim().parse::<usize>().is_err() {
-                    insert_dic_entry(first, &sfx, &pfx, &mut words);
+                    insert_dic_entry(first, &sfx, &pfx, &mut words, max_words, max_expansions_per_word);
                 }
             }
             for line in lines {
-                insert_dic_entry(line, &sfx, &pfx, &mut words);
+                if words.len() >= max_words {
+                    break;
+                }
+                insert_dic_entry(line, &sfx, &pfx, &mut words, max_words, max_expansions_per_word);
             }
 
             let mut by_len: HashMap<usize, Vec<String>> = HashMap::new();
@@ -824,10 +955,24 @@ pub mod dict_backend {
             Self { words, by_len }
         }
 
+        pub fn word_count(&self) -> usize {
+            self.words.len()
+        }
+
         pub fn load_from_path(dic_path: &Path) -> Option<Self> {
-            let dic_bytes = std::fs::read(dic_path).ok()?;
+            use std::io::Read;
+            let mut dic_bytes = Vec::new();
+            std::fs::File::open(dic_path)
+                .ok()?
+                .take(MAX_DIC_BYTES as u64)
+                .read_to_end(&mut dic_bytes)
+                .ok()?;
             let aff_path = dic_path.with_extension("aff");
-            let aff_bytes = std::fs::read(&aff_path).ok();
+            let aff_bytes = std::fs::File::open(&aff_path).ok().and_then(|f| {
+                let mut buf = Vec::new();
+                f.take(MAX_AFF_BYTES as u64).read_to_end(&mut buf).ok()?;
+                Some(buf)
+            });
             Some(Self::from_dic_aff(&dic_bytes, aff_bytes.as_deref()))
         }
 
@@ -891,10 +1036,15 @@ pub mod dict_backend {
 
     fn parse_affix_rules(
         aff: &str,
+        max_rules: usize,
     ) -> (HashMap<char, Vec<AffixRule>>, HashMap<char, Vec<AffixRule>>) {
         let mut sfx: HashMap<char, Vec<AffixRule>> = HashMap::new();
         let mut pfx: HashMap<char, Vec<AffixRule>> = HashMap::new();
+        let mut total_rules = 0usize;
         for line in aff.lines() {
+            if total_rules >= max_rules {
+                break;
+            }
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 5 {
                 continue;
@@ -940,6 +1090,7 @@ pub mod dict_backend {
             } else {
                 pfx.entry(flag).or_default().push(rule);
             }
+            total_rules += 1;
         }
         (sfx, pfx)
     }
@@ -949,7 +1100,12 @@ pub mod dict_backend {
         sfx: &HashMap<char, Vec<AffixRule>>,
         pfx: &HashMap<char, Vec<AffixRule>>,
         words: &mut HashSet<String>,
+        max_words: usize,
+        max_expansions_per_word: usize,
     ) {
+        if words.len() >= max_words {
+            return;
+        }
         let entry = line.split_whitespace().next().unwrap_or("").trim();
         if entry.is_empty() || entry.starts_with('#') {
             return;
@@ -963,28 +1119,42 @@ pub mod dict_backend {
         }
         let lower_stem = stem.to_lowercase();
         words.insert(stem.to_owned());
-        words.insert(lower_stem.clone());
+        if words.len() < max_words {
+            words.insert(lower_stem.clone());
+        }
 
+        let mut expanded = 0usize;
         for flag in flags.chars() {
+            if words.len() >= max_words || expanded >= max_expansions_per_word {
+                break;
+            }
             if let Some(rules) = sfx.get(&flag) {
                 for r in rules {
+                    if words.len() >= max_words || expanded >= max_expansions_per_word {
+                        break;
+                    }
                     if !r.cond_suffix.is_empty() && !stem.ends_with(&r.cond_suffix) {
                         continue;
                     }
                     if let Some(base) = stem.strip_suffix(&r.strip) {
                         let form = format!("{base}{}", r.add);
                         words.insert(form.to_lowercase());
+                        expanded += 1;
                     }
                 }
             }
             if let Some(rules) = pfx.get(&flag) {
                 for r in rules {
+                    if words.len() >= max_words || expanded >= max_expansions_per_word {
+                        break;
+                    }
                     if !r.cond_suffix.is_empty() && !stem.starts_with(&r.cond_suffix) {
                         continue;
                     }
                     if let Some(base) = stem.strip_prefix(&r.strip) {
                         let form = format!("{}{base}", r.add);
                         words.insert(form.to_lowercase());
+                        expanded += 1;
                     }
                 }
             }
@@ -1124,7 +1294,7 @@ impl SpellBackend for PlatformBackend {
 mod tests {
     use super::dict_backend::HunspellDict;
     use super::*;
-    use crate::rich_editor::{DocPos, DocSelection, RichDocument};
+    use crate::rich_editor::{BlockKind, DocPos, DocSelection, RichDocument};
 
     struct MemoryBackend {
         en: HunspellDict,

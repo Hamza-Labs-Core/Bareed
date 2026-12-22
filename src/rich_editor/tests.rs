@@ -400,16 +400,19 @@ fn ime_preedit_commit_and_cancel_keep_undo_clean() {
     doc.move_doc_end(false);
     doc.toggle_bold();
 
-    // Start preedit -> updates inline text transiently without adding undo entries.
+    // Start preedit -> updates inline text transiently without adding undo entries
+    // and without leaking uncommitted preedit into persisted plain text/HTML.
     let undo_before = doc.can_undo();
     doc.ime_preedit("ni", Some((0, 2)));
     assert!(doc.is_composing());
-    assert_eq!(doc.to_plain_text(), "Hello ni");
+    assert_eq!(doc.blocks[0].text, "Hello ni");
+    assert_eq!(doc.to_plain_text(), "Hello ");
     assert_eq!(doc.can_undo(), undo_before);
 
     // Update preedit text.
     doc.ime_preedit("nihao", Some((2, 5)));
-    assert_eq!(doc.to_plain_text(), "Hello nihao");
+    assert_eq!(doc.blocks[0].text, "Hello nihao");
+    assert_eq!(doc.to_plain_text(), "Hello ");
     let comp = doc.ime_composition().unwrap();
     assert_eq!(comp.0, 0);
     assert_eq!(comp.1, 6..11);
