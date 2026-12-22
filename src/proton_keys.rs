@@ -275,7 +275,8 @@ pub fn format_change_detail(change: &KeyChange) -> String {
     let diff = diff_fingerprints(&change.previous, &change.current);
     let fmt_list = |list: &[String]| {
         list.iter()
-            .map(|fp| format_fp(fp))
+            // Isolated, or Arabic text would show the groups in reverse.
+            .map(|fp| crate::bidi::isolate_ltr(&format_fp(fp)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -463,11 +464,11 @@ mod tests {
         };
         let detail = format_change_detail(&change);
         assert!(
-            detail.contains("CCCC 3333 0000 3333"),
+            detail.contains("\u{2066}CCCC 3333 0000 3333\u{2069}"),
             "must show added fingerprint C: {detail}"
         );
         assert!(
-            detail.contains("BBBB 2222 0000 2222"),
+            detail.contains("\u{2066}BBBB 2222 0000 2222\u{2069}"),
             "must show removed fingerprint B: {detail}"
         );
         assert!(
