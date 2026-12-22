@@ -9692,7 +9692,11 @@ impl Store {
                 return Ok(true);
             }
         }
-        if let Some(denial) = raw.block_key() {
+        // The same fallback `picture_permission_raw` stores for `anna@office`.
+        if let Some(denial) = raw
+            .block_key()
+            .or_else(|| raw.trust_key().map(|tk| tk.as_str().to_owned()))
+        {
             return self.address_list_contains_exact("pictures-blocked", account, &denial);
         }
         Ok(false)
@@ -9782,7 +9786,12 @@ impl Store {
             };
             tk.as_str().to_owned()
         } else {
-            let Some(be) = raw_sender.block_store_entry() else {
+            // A sender without a dot in its domain (`anna@office`) can be allowed,
+            // so taking that back must work for it too.
+            let Some(be) = raw_sender
+                .block_store_entry()
+                .or_else(|| trust_key.as_ref().map(|tk| tk.as_str().to_owned()))
+            else {
                 return Ok(false);
             };
             be
@@ -15566,6 +15575,9 @@ mod outlook_html_tests {
         drop(held);
         assert!(s.picture_permission("missing","1@test",Some(true)).is_err());
         assert!(!s.picture_permission("a"," 1@TEST ",Some(false)).unwrap());
+        assert!(!s.pictures_allowed("a","1@test",false).unwrap());
+        assert!(s.is_picture_blocked("a","1@Test").unwrap());
+        assert!(!s.is_picture_blocked("a","2@test").unwrap());
         assert!(s.pictures_allowed("a","new@test",true).unwrap());
     }
     #[test]
