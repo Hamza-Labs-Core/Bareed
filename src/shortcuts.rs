@@ -132,9 +132,10 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     let only_mail = |name| mail.then_some(name);
     if plain {
         let t = p.text;
+        let norm = crate::keyboard_layout::normalize_shortcut_key(t);
         let shiftless = !p.shift;
         return match () {
-            _ if is(t, Key::F1) || t == "?" => Some("Help"),
+            _ if is(t, Key::F1) || norm == "?" => Some("Help"),
             _ if is(t, Key::F3) && shiftless => Some("Search"),
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
@@ -151,12 +152,12 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if calendar && shiftless && is(t, Key::DownArrow) => Some("Next week"),
             _ if calendar && shiftless && is(t, Key::PageUp) => Some("Previous period"),
             _ if calendar && shiftless && is(t, Key::PageDown) => Some("Next period"),
-            _ if calendar && shiftless && (is(t, Key::Home) || t.eq_ignore_ascii_case("t")) => Some("Today"),
-            _ if calendar && shiftless && t == "1" => Some("Calendar day"),
-            _ if calendar && shiftless && t == "2" => Some("Calendar work week"),
-            _ if calendar && shiftless && t == "3" => Some("Calendar week"),
-            _ if calendar && shiftless && t == "4" => Some("Calendar month"),
-            _ if calendar && shiftless && t == "5" => Some("Calendar agenda"),
+            _ if calendar && shiftless && (is(t, Key::Home) || norm == "t") => Some("Today"),
+            _ if calendar && shiftless && norm == "1" => Some("Calendar day"),
+            _ if calendar && shiftless && norm == "2" => Some("Calendar work week"),
+            _ if calendar && shiftless && norm == "3" => Some("Calendar week"),
+            _ if calendar && shiftless && norm == "4" => Some("Calendar month"),
+            _ if calendar && shiftless && norm == "5" => Some("Calendar agenda"),
             _ if mail && p.shift && is(t, Key::UpArrow) => Some("Extend selection up"),
             _ if mail && p.shift && is(t, Key::DownArrow) => Some("Extend selection down"),
             _ if !has_list(c.mode) || !shiftless => None,
@@ -174,7 +175,8 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         return None;
     }
     // Shift may turn a letter upper case; caps lock may too, without shift.
-    let letter = p.text.to_lowercase();
+    // Arabic keyboard letters/digits map back to their physical QWERTY key.
+    let letter = crate::keyboard_layout::normalize_shortcut_key(p.text);
     let (s, a) = (p.shift, p.alt);
     if calendar && a && !s {
         // Outlook's Ctrl+Alt+1..5 calendar views (Ctrl+1..4 stays section switching).
@@ -189,12 +191,13 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     }
     if c.mac {
         // Mac Outlook: ⌘J forwards, ⌘T / ⇧⌘T mark read / unread, ⇧⌘M moves,
-        // ⌥⌘F searches, ⌘K syncs, ⌘⌫ deletes.
+        // ⇧⌘E archives, ⌥⌘F searches, ⌘K syncs, ⌘⌫ deletes.
         match (letter.as_str(), s, a) {
             ("j", false, false) => return only_mail("Forward"),
             ("t", false, false) => return only_mail("Mark read"),
             ("t", true, false) => return only_mail("Mark unread"),
             ("m", true, false) => return only_mail("Move"),
+            ("e", true, false) => return only_mail("Archive"),
             ("f", false, true) => return Some("Search"),
             ("k", false, false) => return Some("Refresh"),
             ("f", _, _) | ("q", _, _) | ("u", _, _) => return None,
@@ -216,7 +219,16 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             return Some("Toggle row selection");
         }
     }
+    if matches!(c.mode, "Mail" | "Drafts") {
+        match (letter.as_str(), s) {
+            ("+" | "=", _) => return Some("Zoom in"),
+            ("-" | "_", _) => return Some("Zoom out"),
+            ("0", false) => return Some("Reset zoom"),
+            _ => {}
+        }
+    }
     match (letter.as_str(), s) {
+        ("a", false) => only_mail("Select all"),
         ("n", false) => Some(new_item(c.mode)),
         ("r", false) => only_mail("Reply"),
         ("r", true) => only_mail("Reply all"),
@@ -234,6 +246,15 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("4", false) => Some("Tasks"),
         _ => None,
     }
+}
+/// Like [`command`], suppressing list-level `Undo` (`Ctrl+Z`) whenever the
+/// reading pane or a popup menu is active instead of the mail list.
+pub fn command_on_surface(p: Press, c: &Context, reading_or_menu: bool) -> Option<&'static str> {
+    let cmd = command(p, c)?;
+    if cmd == "Undo" && reading_or_menu {
+        return None;
+    }
+    Some(cmd)
 }
 /// Ctrl+N makes a new item of the kind shown, like Outlook.
 fn new_item(mode: &str) -> &'static str {
@@ -283,6 +304,8 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (if mac { "Delete or ⌘⌫".into() } else { "Delete".into() }, tr("Delete (moves mail to Deleted Items)")),
         (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), tr("Move to folder")),
         (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, tr("Flag or unflag")),
+        (k("Ctrl+A"), tr("Select all messages in the list")),
+        (k("Ctrl++ / Ctrl+- / Ctrl+0"), tr("Zoom reading pane in, out, or reset")),
         (k("Ctrl+Enter"), tr("Send (in a new message)")),
         (k("Ctrl+S"), tr("Save draft (in compose)")),
         (k("Ctrl+B / I / U"), tr("Bold, italic, underline (in compose)")),
@@ -307,9 +330,13 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),
         (if mac { "?".into() } else { "F1 or ?".into() }, tr("This list")),
     ];
-    // Outlook for Windows archives with Backspace; on a Mac it deletes.
-    if !mac { rows.insert(7, ("Backspace".into(), tr("Archive the message"))); }
-    rows.push((tr("Search terms").into(), "from: to: subject: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
+    // Outlook for Windows archives with Backspace; on a Mac it deletes, so ⇧⌘E archives.
+    if mac {
+        rows.insert(7, (k("Ctrl+Shift+E"), tr("Archive the message")));
+    } else {
+        rows.insert(7, ("Backspace".into(), tr("Archive the message")));
+    }
+    rows.push((tr("Search terms").into(), "from: to: cc: subject: body: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
     rows
 }
 
@@ -510,6 +537,59 @@ mod tests {
         assert_eq!(step(Some(3), 30, "Page up"), Some(0));
         assert_eq!(step(Some(9), 5, "Previous item"), Some(4), "a stale pick is brought back in");
         assert_eq!(step(Some(1), 5, "Open item"), None);
+    }
+
+    #[test]
+    fn arabic_keyboard_layout_shortcuts_and_zoom_work() {
+        let c = mail();
+        let table: &[(&str, bool, bool, Option<&str>)] = &[
+            ("ى", true, false, Some("Compose")),       // Ctrl+N
+            ("ق", true, false, Some("Reply")),         // Ctrl+R
+            ("ق", true, true, Some("Reply all")),      // Ctrl+Shift+R
+            ("ٌ", true, true, Some("Reply all")),      // Ctrl+Shift+R (shifted diacritic)
+            ("ب", true, false, Some("Forward")),       // Ctrl+F
+            ("ث", true, false, Some("Search")),        // Ctrl+E
+            ("ح", true, false, Some("Print")),         // Ctrl+P
+            ("ض", true, false, Some("Mark read")),     // Ctrl+Q
+            ("ع", true, false, Some("Mark unread")),   // Ctrl+U
+            ("ر", true, true, Some("Move")),           // Ctrl+Shift+V
+            ("ل", true, true, Some("Toggle star")),    // Ctrl+Shift+G
+            ("لأ", true, true, Some("Toggle star")),   // Ctrl+Shift+G (shifted ligature)
+            ("ئ", true, false, Some("Undo")),          // Ctrl+Z
+            ("ش", true, false, Some("Select all")),    // Ctrl+A
+            ("١", true, false, Some("Mail")),          // Ctrl+1
+            ("٢", true, false, Some("Calendar")),      // Ctrl+2
+            ("٣", true, false, Some("People")),        // Ctrl+3
+            ("٤", true, false, Some("Tasks")),         // Ctrl+4
+            ("؟", false, false, Some("Help")),         // ?
+            ("؟", false, true, Some("Help")),          // Shift+?
+            ("+", true, false, Some("Zoom in")),
+            ("=", true, false, Some("Zoom in")),
+            ("-", true, false, Some("Zoom out")),
+            ("0", true, false, Some("Reset zoom")),
+            ("٠", true, false, Some("Reset zoom")),    // Arabic-Indic 0
+        ];
+        for &(text, ctrl, shift, want) in table {
+            assert_eq!(command(press(text, ctrl, shift), &c), want, "{text} ctrl={ctrl} shift={shift}");
+        }
+        // Calendar keys work on an Arabic keyboard too.
+        let cal = Context { mode: "Calendar", ..Default::default() };
+        assert_eq!(command(press("ف", false, false), &cal), Some("Today"));
+        assert_eq!(command(press("٢", false, false), &cal), Some("Calendar work week"));
+        // Typing in a text field never steals Ctrl+Z or Ctrl+A (Latin or Arabic).
+        let typing = Context { typing: true, ..mail() };
+        for text in ["z", "ئ", "a", "ش"] {
+            assert_eq!(command(press(text, true, false), &typing), None, "typing Ctrl+{text}");
+        }
+        // Dialogs never steal Ctrl+Z or Ctrl+A.
+        let compose = Context { form: COMPOSE, typing: true, ..mail() };
+        for text in ["z", "ئ", "a", "ش"] {
+            assert_eq!(command(press(text, true, false), &compose), None, "dialog Ctrl+{text}");
+        }
+        // macOS archive shortcut works on both Latin and Arabic keyboards.
+        let mac = Context { mac: true, ..mail() };
+        assert_eq!(command(press("E", true, true), &mac), Some("Archive"));
+        assert_eq!(command(press("ث", true, true), &mac), Some("Archive"));
     }
 
     #[test]
