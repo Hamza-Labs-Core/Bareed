@@ -109,7 +109,7 @@ impl RichDocument {
         }
         let mut temp = RichDocument::new();
         temp.plain_text_mode = self.plain_text_mode;
-        temp.blocks = blocks.clone();
+        temp.set_loaded_blocks(blocks.clone());
         let plain = temp.to_plain_text();
         let html = temp.to_html().unwrap_or_default();
         ClipboardPayload { plain, html, blocks }
@@ -168,7 +168,7 @@ impl RichDocument {
         if self.plain_text_mode {
             let mut temp = RichDocument::new();
             temp.plain_text_mode = true;
-            temp.blocks = blocks;
+            temp.set_loaded_blocks(blocks);
             self.try_paste_plain(&temp.to_plain_text())?;
             return Ok(true);
         }
@@ -185,7 +185,7 @@ impl RichDocument {
         if self.plain_text_mode {
             let mut temp = RichDocument::new();
             temp.plain_text_mode = true;
-            temp.blocks = blocks;
+            temp.set_loaded_blocks(blocks);
             return self.try_paste_plain(&temp.to_plain_text());
         }
         self.try_insert_blocks(&blocks)
@@ -197,15 +197,11 @@ impl RichDocument {
     }
 
     fn try_insert_blocks(&mut self, incoming: &[Block]) -> std::result::Result<(), &'static str> {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
         if incoming.is_empty() {
             return Ok(());
         }
-        // R4 & R6: Compute the exact resulting block count and byte count (including
-        // HR-split paragraphs, trailing paragraphs after HR, and block separators)
-        // through the single unified projected-size gate BEFORE mutating doc or selection.
+        // R4, R6, T5 & T10: Compute exact resulting block count and byte count BEFORE
+        // cancelling active IME or mutating `self`, and commit through `commit_checked_edit`.
         let geom = self.post_delete_geometry();
         let hr_extra = usize::from(geom.caret_is_hr);
         let eff_before_len = if geom.caret_is_hr { 0 } else { geom.before_len };
@@ -233,62 +229,66 @@ impl RichDocument {
             .bytes_after_del
             .saturating_add(incoming_text_bytes)
             .saturating_add(added_blocks);
-        Self::check_projected_size(resulting_blocks, resulting_bytes)?;
-        self.push_undo(EditGroup::None);
-        let mut pos = self.delete_selection_raw();
-        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
-            let next_b = pos.block + 1;
-            self.blocks.insert(next_b, Block::default());
-            pos = DocPos::new(next_b, 0);
-        }
-        if incoming.len() == 1 && incoming[0].kind != BlockKind::HorizontalRule {
-            let cur_len = self.blocks[pos.block].text.len();
-            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
-            self.blocks[pos.block].delete_range(pos.offset, cur_len);
-            self.blocks[pos.block].append_block(&incoming[0]);
-            let new_off = self.blocks[pos.block].text.len();
-            self.blocks[pos.block].append_block(&tail);
-            self.selection = DocSelection::collapsed(DocPos::new(pos.block, new_off));
-        } else {
-            let cur_len = self.blocks[pos.block].text.len();
-            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
-            self.blocks[pos.block].delete_range(pos.offset, cur_len);
-            if incoming[0].kind == BlockKind::HorizontalRule {
-                if self.blocks[pos.block].text.is_empty() {
-                    self.blocks[pos.block] = incoming[0].clone();
+        self.commit_checked_edit(resulting_blocks, resulting_bytes, EditGroup::None, |blocks, selection| {
+            let (mut pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+            if blocks[pos.block].kind == BlockKind::HorizontalRule {
+                let next_b = pos.block + 1;
+                blocks.insert(next_b, Block::default());
+                pos = DocPos::new(next_b, 0);
+            }
+            if incoming.len() == 1 && incoming[0].kind != BlockKind::HorizontalRule {
+                let cur_len = blocks[pos.block].text.len();
+                let tail = blocks[pos.block].slice(pos.offset, cur_len);
+                blocks[pos.block].delete_range(pos.offset, cur_len);
+                blocks[pos.block].append_block(&incoming[0]);
+                let new_off = blocks[pos.block].text.len();
+                blocks[pos.block].append_block(&tail);
+                *selection = DocSelection::collapsed(DocPos::new(pos.block, new_off));
+            } else {
+                let cur_len = blocks[pos.block].text.len();
+                let tail = blocks[pos.block].slice(pos.offset, cur_len);
+                blocks[pos.block].delete_range(pos.offset, cur_len);
+                if incoming[0].kind == BlockKind::HorizontalRule {
+                    if blocks[pos.block].text.is_empty() {
+                        let mut nb = incoming[0].clone();
+                        nb.touch();
+                        blocks[pos.block] = nb;
+                    } else {
+                        let mut nb = incoming[0].clone();
+                        nb.touch();
+                        blocks.insert(pos.block + 1, nb);
+                        pos.block += 1;
+                    }
                 } else {
-                    self.blocks.insert(pos.block + 1, incoming[0].clone());
-                    pos.block += 1;
+                    if blocks[pos.block].text.is_empty()
+                        && blocks[pos.block].kind == BlockKind::Paragraph
+                    {
+                        blocks[pos.block].kind = incoming[0].kind;
+                        blocks[pos.block].align = incoming[0].align;
+                        blocks[pos.block].dir = incoming[0].dir;
+                        blocks[pos.block].indent = incoming[0].indent;
+                        blocks[pos.block].touch();
+                    }
+                    blocks[pos.block].append_block(&incoming[0]);
                 }
-            } else {
-                if self.blocks[pos.block].text.is_empty()
-                    && self.blocks[pos.block].kind == BlockKind::Paragraph
-                {
-                    self.blocks[pos.block].kind = incoming[0].kind;
-                    self.blocks[pos.block].align = incoming[0].align;
-                    self.blocks[pos.block].dir = incoming[0].dir;
-                    self.blocks[pos.block].indent = incoming[0].indent;
+                let mut cur = pos.block;
+                for b in &incoming[1..] {
+                    cur += 1;
+                    let mut nb = b.clone();
+                    nb.touch();
+                    blocks.insert(cur, nb);
                 }
-                self.blocks[pos.block].append_block(&incoming[0]);
+                if blocks[cur].kind == BlockKind::HorizontalRule {
+                    cur += 1;
+                    blocks.insert(cur, tail);
+                    *selection = DocSelection::collapsed(DocPos::new(cur, 0));
+                } else {
+                    let caret_off = blocks[cur].text.len();
+                    blocks[cur].append_block(&tail);
+                    *selection = DocSelection::collapsed(DocPos::new(cur, caret_off));
+                }
             }
-            let mut cur = pos.block;
-            for b in &incoming[1..] {
-                cur += 1;
-                self.blocks.insert(cur, b.clone());
-            }
-            if self.blocks[cur].kind == BlockKind::HorizontalRule {
-                cur += 1;
-                self.blocks.insert(cur, tail);
-                self.selection = DocSelection::collapsed(DocPos::new(cur, 0));
-            } else {
-                let caret_off = self.blocks[cur].text.len();
-                self.blocks[cur].append_block(&tail);
-                self.selection = DocSelection::collapsed(DocPos::new(cur, caret_off));
-            }
-        }
-        self.pending_style = None;
-        self.revision = self.revision.wrapping_add(1);
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-        Ok(())
+            ((), incoming_text_bytes as isize - removed_text as isize)
+        })
     }
 }

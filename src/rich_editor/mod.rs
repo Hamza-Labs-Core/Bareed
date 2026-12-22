@@ -31,14 +31,24 @@ pub const FONT_SIZE_STEPS: &[u16] = &[10, 12, 14, 16, 18, 20, 24, 28, 36];
 pub const MAX_INDENT: u8 = 6;
 /// Maximum number of undo history entries retained per draft.
 const MAX_UNDO: usize = 200;
+/// Maximum retained undo history heap bytes per draft (64 MiB; always keeps at least 1 step, T7).
+pub const MAX_UNDO_BYTES: usize = 64 << 20;
 /// Maximum number of blocks permitted in one document.
 pub const MAX_BLOCKS: usize = 10_000;
 /// Maximum total UTF-8 bytes permitted in one document (4 MiB, matching released draft limit, R3).
 pub const MAX_DOC_BYTES: usize = 4 << 20;
-/// Maximum serialized outgoing HTML bytes permitted for a 4 MiB rich document (R3).
-pub const MAX_HTML_BYTES: usize = 8 << 20;
+/// Maximum serialized `richDoc` JSON bytes permitted at Save & Reopen (16 MiB, T4).
+pub const MAX_RICH_JSON_BYTES: usize = 16 << 20;
+/// Maximum serialized outgoing HTML bytes permitted for a 4 MiB rich document (R3/T4).
+pub const MAX_HTML_BYTES: usize = 16 << 20;
 /// Object Replacement Character used to anchor an inline picture inside a block's text.
 pub const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+fn next_block_ver() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static VER: AtomicU64 = AtomicU64::new(1);
+    VER.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,7 +157,7 @@ pub struct TextSpan {
     pub style: InlineStyle,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Block {
     #[serde(default)]
@@ -162,7 +172,38 @@ pub struct Block {
     pub text: String,
     #[serde(default)]
     pub spans: Vec<TextSpan>,
+    /// Monotonic per-block mutation version used by O(1) layout caching and
+    /// copy-on-write undo snapshots without hashing or comparing untouched text (T7).
+    #[serde(skip, default = "next_block_ver")]
+    version: u64,
 }
+
+impl Default for Block {
+    fn default() -> Self {
+        Self {
+            kind: BlockKind::default(),
+            align: TextAlign::default(),
+            dir: BlockDir::default(),
+            indent: 0,
+            text: String::new(),
+            spans: Vec::new(),
+            version: next_block_ver(),
+        }
+    }
+}
+
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.align == other.align
+            && self.dir == other.dir
+            && self.indent == other.indent
+            && self.text == other.text
+            && self.spans == other.spans
+    }
+}
+
+impl Eq for Block {}
 
 impl Block {
     pub fn paragraph(text: impl Into<String>) -> Self {
@@ -171,6 +212,23 @@ impl Block {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[inline]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[inline]
+    pub(crate) fn touch(&mut self) {
+        self.version = next_block_ver();
+    }
+
+    #[inline]
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.text.len()
+            + self.spans.len().saturating_mul(std::mem::size_of::<TextSpan>())
+            + std::mem::size_of::<Block>()
     }
 
     pub fn resolved_rtl(&self, fallback_rtl: bool) -> bool {
@@ -244,6 +302,7 @@ impl Block {
             })
             .collect();
         if valid.is_empty() {
+            self.touch();
             return;
         }
         cuts.sort_unstable();
@@ -274,6 +333,7 @@ impl Block {
             out.push(TextSpan { start, end, style });
         }
         self.spans = out;
+        self.touch();
     }
 
     /// Applies `f` to every sub-slice of `range` within this block.
@@ -427,6 +487,7 @@ impl Block {
             indent: self.indent,
             text,
             spans,
+            version: next_block_ver(),
         };
         out.normalize_spans();
         out
@@ -526,6 +587,9 @@ struct DocumentState {
     blocks: Vec<Arc<Block>>,
     selection: DocSelection,
     plain_text_mode: bool,
+    total_text_bytes: usize,
+    /// Approximate heap bytes of newly allocated `Arc<Block>`s introduced by this snapshot (T7).
+    delta_bytes: usize,
 }
 
 /// Lightweight text-only snapshot of one block for background spell checking
@@ -538,7 +602,7 @@ pub struct SpellBlockSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditGroup {
+pub(super) enum EditGroup {
     None,
     TypingWord,
     Deleting,
@@ -553,7 +617,7 @@ struct ImeState {
 }
 
 /// Snapshot of post-selection-delete document geometry used by the unified
-/// projected-size gate before mutating `RichDocument` (R4 & R6).
+/// projected-size gate before mutating `RichDocument` (R4 & R6 & T10).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PostDeleteGeometry {
     pub blocks_after_del: usize,
@@ -566,18 +630,26 @@ pub(super) struct PostDeleteGeometry {
 }
 
 /// Full rich-text document with selection, undo/redo, IME composition, and formatting APIs.
+/// `blocks` is private so every document mutation passes through this module's single
+/// checked commit path (T5 & T7).
 #[derive(Clone, Debug)]
 pub struct RichDocument {
-    pub blocks: Vec<Block>,
+    blocks: Vec<Block>,
+    /// Cached sum of `b.text.len()` across `self.blocks` so `total_bytes()` is O(1) (T7).
+    cached_text_bytes: usize,
     pub selection: DocSelection,
     pub pending_style: Option<InlineStyle>,
     pub plain_text_mode: bool,
     pub default_rtl: bool,
     undo_stack: Vec<DocumentState>,
     redo_stack: Vec<DocumentState>,
-    /// Structural-sharing cache of the last snapshotted block `Arc`s so undo
-    /// snapshots share unchanged paragraphs with zero heap copies.
+    /// Total retained incremental heap bytes across `undo_stack` (capped at `MAX_UNDO_BYTES`, T7).
+    undo_retained_bytes: usize,
+    /// Structural-sharing cache of the last snapshotted block `Arc`s + versions so undo
+    /// snapshots share unchanged paragraphs with zero text comparisons or heap copies (T7).
     cached_block_arcs: Vec<Arc<Block>>,
+    cached_arc_versions: Vec<u64>,
+    last_snapshot_cloned_blocks: usize,
     last_group: EditGroup,
     ime: Option<ImeState>,
     revision: u64,
@@ -595,13 +667,17 @@ impl RichDocument {
     pub fn new() -> Self {
         Self {
             blocks: vec![Block::default()],
+            cached_text_bytes: 0,
             selection: DocSelection::default(),
             pending_style: None,
             plain_text_mode: false,
             default_rtl: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_retained_bytes: 0,
             cached_block_arcs: Vec::new(),
+            cached_arc_versions: Vec::new(),
+            last_snapshot_cloned_blocks: 0,
             last_group: EditGroup::None,
             ime: None,
             revision: 0,
@@ -612,12 +688,109 @@ impl RichDocument {
     pub fn from_plain_text(text: &str) -> Self {
         let mut doc = Self::new();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        doc.blocks = normalized.split('\n').map(Block::paragraph).collect();
-        if doc.blocks.is_empty() {
-            doc.blocks.push(Block::default());
-        }
+        let blocks: Vec<Block> = normalized.split('\n').map(Block::paragraph).collect();
+        doc.set_loaded_blocks(blocks);
         doc.selection = DocSelection::collapsed(DocPos::new(0, 0));
         doc
+    }
+
+    /// Read-only view of all blocks in the document (T5: external code cannot bypass commit checks).
+    #[inline]
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    /// Read-only view of a single block by index.
+    #[inline]
+    pub fn block(&self, idx: usize) -> Option<&Block> {
+        self.blocks.get(idx)
+    }
+
+    /// Installs newly loaded/deserialized blocks (used by `html.rs` on draft open)
+    /// and synchronizes `cached_text_bytes`.
+    pub(super) fn set_loaded_blocks(&mut self, mut blocks: Vec<Block>) {
+        if blocks.is_empty() {
+            blocks.push(Block::default());
+        }
+        self.cached_text_bytes = blocks.iter().map(|b| b.text.len()).sum();
+        self.blocks = blocks;
+        self.cached_block_arcs.clear();
+        self.cached_arc_versions.clear();
+    }
+
+    /// Mutable access for legacy draft span hydration inside `html.rs` immediately after open,
+    /// keeping `cached_text_bytes` synchronized when done.
+    pub(super) fn with_loaded_blocks_mut(&mut self, f: impl FnOnce(&mut Vec<Block>)) {
+        f(&mut self.blocks);
+        if self.blocks.is_empty() {
+            self.blocks.push(Block::default());
+        }
+        self.cached_text_bytes = self.blocks.iter().map(|b| b.text.len()).sum();
+        self.cached_block_arcs.clear();
+        self.cached_arc_versions.clear();
+    }
+
+    /// Single checked commit choke-point for every edit that mutates document blocks (T5 & T10):
+    /// 1. Validates `(projected_blocks, projected_bytes)` BEFORE touching IME or state (T10).
+    /// 2. Only when valid, cancels any active IME (restoring pre-composition state),
+    ///    pushes undo (bounded by `MAX_UNDO_BYTES`), runs `apply`, updates `cached_text_bytes`
+    ///    and `revision`, and asserts the size & byte-cache invariants.
+    pub(super) fn commit_checked_edit<R>(
+        &mut self,
+        projected_blocks: usize,
+        projected_bytes: usize,
+        group: EditGroup,
+        apply: impl FnOnce(&mut Vec<Block>, &mut DocSelection) -> (R, isize),
+    ) -> std::result::Result<R, &'static str> {
+        Self::check_projected_size(projected_blocks, projected_bytes)?;
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        self.push_undo(group);
+        let (out, text_delta) = apply(&mut self.blocks, &mut self.selection);
+        self.cached_text_bytes = if text_delta >= 0 {
+            self.cached_text_bytes.saturating_add(text_delta as usize)
+        } else {
+            self.cached_text_bytes.saturating_sub(text_delta.unsigned_abs())
+        };
+        self.pending_style = None;
+        self.revision = self.revision.wrapping_add(1);
+        debug_assert_eq!(
+            self.cached_text_bytes,
+            self.blocks.iter().map(|b| b.text.len()).sum::<usize>()
+        );
+        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+        Ok(out)
+    }
+
+    /// Exposes `delete_selection_raw` to `clipboard.rs` while keeping `blocks` private.
+    pub(super) fn delete_selection_in_blocks(
+        blocks: &mut Vec<Block>,
+        selection: &mut DocSelection,
+    ) -> (DocPos, usize) {
+        if selection.is_collapsed() {
+            return (selection.focus, 0);
+        }
+        let (start, end) = selection.ordered();
+        let removed_text_bytes = if start.block == end.block {
+            let del = end.offset.saturating_sub(start.offset);
+            blocks[start.block].delete_range(start.offset, end.offset);
+            del
+        } else {
+            let start_tail = blocks[start.block].text.len().saturating_sub(start.offset);
+            let mut mid_bytes = 0usize;
+            for b in &blocks[start.block + 1..end.block] {
+                mid_bytes += b.text.len();
+            }
+            let tail = blocks[end.block].slice(end.offset, blocks[end.block].text.len());
+            let cur_len = blocks[start.block].text.len();
+            blocks[start.block].delete_range(start.offset, cur_len);
+            blocks.drain(start.block + 1..=end.block);
+            blocks[start.block].append_block(&tail);
+            start_tail + mid_bytes + end.offset
+        };
+        *selection = DocSelection::collapsed(start);
+        (start, removed_text_bytes)
     }
 
     pub fn revision(&self) -> u64 {
@@ -673,13 +846,53 @@ impl RichDocument {
         Ok(())
     }
 
+    /// O(1) total document byte count (cached text bytes + inter-block `\n` separators, T7).
+    #[inline]
     pub fn total_bytes(&self) -> usize {
-        Self::blocks_total_bytes(&self.blocks)
+        self.cached_text_bytes
+            .saturating_add(self.blocks.len().saturating_sub(1))
     }
 
-    /// Computes exact post-selection-delete geometry without mutating `self` so every
-    /// growing edit can preflight its exact resulting block count and byte count (R4 & R6).
+    /// Computes exact post-selection-delete geometry WITHOUT mutating `self` and
+    /// WITHOUT cancelling active IME composition (reads `ime.pre_state` when composing)
+    /// so refused edits preserve active Arabic/CJK IME preedit text (T10).
     pub(super) fn post_delete_geometry(&self) -> PostDeleteGeometry {
+        if let Some(ime) = &self.ime {
+            let pre = &ime.pre_state;
+            let (start, end) = pre.selection.ordered();
+            let sel_block_span = end.block.saturating_sub(start.block);
+            let sel_bytes = if pre.selection.is_collapsed() {
+                0
+            } else if start.block == end.block {
+                end.offset.saturating_sub(start.offset)
+            } else {
+                let mut total = pre.blocks[start.block].text.len().saturating_sub(start.offset) + 1;
+                for b in &pre.blocks[start.block + 1..end.block] {
+                    total += b.text.len() + 1;
+                }
+                total + end.offset
+            };
+            let pre_total_bytes = pre
+                .total_text_bytes
+                .saturating_add(pre.blocks.len().saturating_sub(1));
+            let blocks_after_del = pre.blocks.len().saturating_sub(sel_block_span);
+            let bytes_after_del = pre_total_bytes.saturating_sub(sel_bytes);
+            let start_kind = pre.blocks[start.block].kind;
+            let caret_is_hr = start_kind == BlockKind::HorizontalRule;
+            let before_len = start.offset;
+            let after_len = pre.blocks[end.block].text.len().saturating_sub(end.offset);
+            let next_after_del_is_hr_or_end = end.block + 1 >= pre.blocks.len()
+                || pre.blocks[end.block + 1].kind == BlockKind::HorizontalRule;
+            return PostDeleteGeometry {
+                blocks_after_del,
+                bytes_after_del,
+                start_kind,
+                caret_is_hr,
+                before_len,
+                after_len,
+                next_after_del_is_hr_or_end,
+            };
+        }
         let (start, end) = self.selection.ordered();
         let blocks_after_del = self.blocks.len().saturating_sub(self.selected_block_span());
         let bytes_after_del = self.total_bytes().saturating_sub(self.selected_bytes());
@@ -762,23 +975,31 @@ impl RichDocument {
 
     fn snapshot(&mut self) -> DocumentState {
         let mut arcs = Vec::with_capacity(self.blocks.len());
+        let mut versions = Vec::with_capacity(self.blocks.len());
+        let mut delta_bytes = 0usize;
+        let mut cloned_count = 0usize;
         for (i, b) in self.blocks.iter().enumerate() {
-            if let Some(prev) = self.cached_block_arcs.get(i) {
-                if prev.text.len() == b.text.len()
-                    && prev.spans.len() == b.spans.len()
-                    && **prev == *b
-                {
+            if self.cached_arc_versions.get(i) == Some(&b.version) {
+                if let Some(prev) = self.cached_block_arcs.get(i) {
                     arcs.push(Arc::clone(prev));
+                    versions.push(b.version);
                     continue;
                 }
             }
+            delta_bytes = delta_bytes.saturating_add(b.approx_heap_bytes());
+            cloned_count += 1;
             arcs.push(Arc::new(b.clone()));
+            versions.push(b.version);
         }
         self.cached_block_arcs = arcs.clone();
+        self.cached_arc_versions = versions;
+        self.last_snapshot_cloned_blocks = cloned_count;
         DocumentState {
             blocks: arcs,
             selection: self.selection,
             plain_text_mode: self.plain_text_mode,
+            total_text_bytes: self.cached_text_bytes,
+            delta_bytes,
         }
     }
 
@@ -832,11 +1053,18 @@ impl RichDocument {
             _ => true,
         };
         if should_push {
-            if self.undo_stack.len() >= MAX_UNDO {
-                self.undo_stack.remove(0);
-            }
             let snap = self.snapshot();
+            self.undo_retained_bytes = self.undo_retained_bytes.saturating_add(snap.delta_bytes);
             self.undo_stack.push(snap);
+            // T7: bound undo history by BOTH entry count and MAX_UNDO_BYTES (64 MiB),
+            // always retaining at least the latest step.
+            while self.undo_stack.len() > 1
+                && (self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES)
+            {
+                let dropped = self.undo_stack.remove(0);
+                self.undo_retained_bytes =
+                    self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
+            }
         }
         self.redo_stack.clear();
         self.last_group = group;
@@ -852,18 +1080,26 @@ impl RichDocument {
             self.ime_cancel();
             return true;
         }
-        let Some(prev) = self.undo_stack.pop() else {
+        // T5: check size BEFORE popping so a refused undo never drops the entry.
+        let Some(prev) = self.undo_stack.last() else {
             return false;
         };
-        if Self::check_projected_size(prev.blocks.len(), Self::arc_blocks_total_bytes(&prev.blocks))
-            .is_err()
+        if Self::check_projected_size(
+            prev.blocks.len(),
+            Self::arc_blocks_total_bytes(&prev.blocks),
+        )
+        .is_err()
         {
             return false;
         }
+        let prev = self.undo_stack.pop().unwrap();
+        self.undo_retained_bytes = self.undo_retained_bytes.saturating_sub(prev.delta_bytes);
         let cur = self.snapshot();
         self.redo_stack.push(cur);
+        self.cached_arc_versions = prev.blocks.iter().map(|b| b.version).collect();
         self.cached_block_arcs = prev.blocks.clone();
         self.blocks = prev.blocks.into_iter().map(|b| (*b).clone()).collect();
+        self.cached_text_bytes = prev.total_text_bytes;
         self.selection = prev.selection;
         self.plain_text_mode = prev.plain_text_mode;
         self.pending_style = None;
@@ -875,21 +1111,37 @@ impl RichDocument {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
-        let Some(next) = self.redo_stack.pop() else {
+        // T5 & T10: check size BEFORE popping or cancelling IME so a refused redo never
+        // loses the redo entry or cancels active IME composition.
+        let Some(next) = self.redo_stack.last() else {
             return false;
         };
-        if Self::check_projected_size(next.blocks.len(), Self::arc_blocks_total_bytes(&next.blocks))
-            .is_err()
+        if Self::check_projected_size(
+            next.blocks.len(),
+            Self::arc_blocks_total_bytes(&next.blocks),
+        )
+        .is_err()
         {
             return false;
         }
+        if self.ime.is_some() {
+            self.ime_cancel();
+        }
+        let next = self.redo_stack.pop().unwrap();
         let cur = self.snapshot();
+        self.undo_retained_bytes = self.undo_retained_bytes.saturating_add(cur.delta_bytes);
         self.undo_stack.push(cur);
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > MAX_UNDO || self.undo_retained_bytes > MAX_UNDO_BYTES)
+        {
+            let dropped = self.undo_stack.remove(0);
+            self.undo_retained_bytes =
+                self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
+        }
+        self.cached_arc_versions = next.blocks.iter().map(|b| b.version).collect();
         self.cached_block_arcs = next.blocks.clone();
         self.blocks = next.blocks.into_iter().map(|b| (*b).clone()).collect();
+        self.cached_text_bytes = next.total_text_bytes;
         self.selection = next.selection;
         self.plain_text_mode = next.plain_text_mode;
         self.pending_style = None;
@@ -1126,25 +1378,11 @@ impl RichDocument {
 
     /// Deletes the active selection without pushing undo (internal helper).
     fn delete_selection_raw(&mut self) -> DocPos {
-        let (start, end) = self.selection.ordered();
-        if start == end {
-            return start;
-        }
-        if start.block == end.block {
-            self.blocks[start.block].delete_range(start.offset, end.offset);
-        } else {
-            let tail = self.blocks[end.block].slice(end.offset, self.blocks[end.block].text.len());
-            let start_len = self.blocks[start.block].text.len();
-            self.blocks[start.block].delete_range(start.offset, start_len);
-            if self.blocks[start.block].kind == BlockKind::HorizontalRule {
-                self.blocks[start.block].kind = tail.kind;
-            }
-            self.blocks[start.block].append_block(&tail);
-            self.blocks.drain((start.block + 1)..=end.block);
-        }
-        self.selection = DocSelection::collapsed(start);
+        let (pos, removed_text) =
+            Self::delete_selection_in_blocks(&mut self.blocks, &mut self.selection);
+        self.cached_text_bytes = self.cached_text_bytes.saturating_sub(removed_text);
         self.clamp_selection();
-        start
+        pos
     }
 
     fn current_typing_style(&self) -> InlineStyle {
@@ -1160,11 +1398,9 @@ impl RichDocument {
     }
 
     /// Inserts plain text (possibly multi-line) at the caret/selection.
-    /// Rejects oversized replacements atomically (all-or-nothing) without mutating the document.
+    /// Rejects oversized replacements atomically (all-or-nothing) BEFORE cancelling
+    /// any active IME composition or mutating the document (T5 & T10).
     pub fn try_insert_text(&mut self, raw: &str) -> std::result::Result<(), &'static str> {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
         if raw.is_empty() {
             return Ok(());
         }
@@ -1180,61 +1416,65 @@ impl RichDocument {
             .bytes_after_del
             .saturating_add(text.len())
             .saturating_add(hr_extra);
-        Self::check_projected_size(resulting_blocks, resulting_bytes)?;
-        let is_single_non_ws =
-            !text.contains('\n') && text.graphemes(true).count() == 1 && !text.chars().all(char::is_whitespace);
-        let group = if is_single_non_ws && self.selection.is_collapsed() {
+        let is_single_non_ws = !text.contains('\n')
+            && text.graphemes(true).count() == 1
+            && !text.chars().all(char::is_whitespace);
+        let collapsed_after_ime = self
+            .ime
+            .as_ref()
+            .map_or(self.selection.is_collapsed(), |i| {
+                i.pre_state.selection.is_collapsed()
+            });
+        let group = if is_single_non_ws && collapsed_after_ime {
             EditGroup::TypingWord
         } else {
             EditGroup::None
         };
         let style = self.current_typing_style();
-        self.push_undo(group);
-        let mut pos = self.delete_selection_raw();
-        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
-            // Typing on an HR inserts a new paragraph right after it.
-            let next_block = pos.block + 1;
-            self.blocks.insert(next_block, Block::default());
-            pos = DocPos::new(next_block, 0);
-        }
-        if lines.len() == 1 {
-            self.blocks[pos.block].insert_styled(pos.offset, lines[0], style);
-            let new_pos = DocPos::new(pos.block, pos.offset + lines[0].len());
-            self.selection = DocSelection::collapsed(new_pos);
-        } else {
-            let cur_len = self.blocks[pos.block].text.len();
-            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
-            self.blocks[pos.block].delete_range(pos.offset, cur_len);
-            self.blocks[pos.block].insert_styled(pos.offset, lines[0], style.clone());
-            let mut cur_block = pos.block;
-            let template_kind = self.blocks[pos.block].kind;
-            let template_align = self.blocks[pos.block].align;
-            let template_dir = self.blocks[pos.block].dir;
-            let template_indent = self.blocks[pos.block].indent;
-            for line in &lines[1..] {
-                cur_block += 1;
-                let mut nb = Block {
-                    kind: match template_kind {
-                        BlockKind::Heading(_) | BlockKind::HorizontalRule => BlockKind::Paragraph,
-                        other => other,
-                    },
-                    align: template_align,
-                    dir: template_dir,
-                    indent: template_indent,
-                    text: String::new(),
-                    spans: Vec::new(),
-                };
-                nb.insert_styled(0, line, style.clone());
-                self.blocks.insert(cur_block, nb);
+        let inserted_text_bytes: usize = lines.iter().map(|l| l.len()).sum();
+        self.commit_checked_edit(resulting_blocks, resulting_bytes, group, |blocks, selection| {
+            let (mut pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+            if blocks[pos.block].kind == BlockKind::HorizontalRule {
+                let next_block = pos.block + 1;
+                blocks.insert(next_block, Block::default());
+                pos = DocPos::new(next_block, 0);
             }
-            let caret_off = self.blocks[cur_block].text.len();
-            self.blocks[cur_block].append_block(&tail);
-            self.selection = DocSelection::collapsed(DocPos::new(cur_block, caret_off));
-        }
-        self.pending_style = None;
-        self.revision = self.revision.wrapping_add(1);
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-        Ok(())
+            if lines.len() == 1 {
+                blocks[pos.block].insert_styled(pos.offset, lines[0], style);
+                *selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + lines[0].len()));
+            } else {
+                let cur_len = blocks[pos.block].text.len();
+                let tail = blocks[pos.block].slice(pos.offset, cur_len);
+                blocks[pos.block].delete_range(pos.offset, cur_len);
+                blocks[pos.block].insert_styled(pos.offset, lines[0], style.clone());
+                let mut cur_block = pos.block;
+                let template_kind = blocks[pos.block].kind;
+                let template_align = blocks[pos.block].align;
+                let template_dir = blocks[pos.block].dir;
+                let template_indent = blocks[pos.block].indent;
+                for line in &lines[1..] {
+                    cur_block += 1;
+                    let mut nb = Block {
+                        kind: match template_kind {
+                            BlockKind::Heading(_) | BlockKind::HorizontalRule => BlockKind::Paragraph,
+                            other => other,
+                        },
+                        align: template_align,
+                        dir: template_dir,
+                        indent: template_indent,
+                        text: String::new(),
+                        spans: Vec::new(),
+                        version: next_block_ver(),
+                    };
+                    nb.insert_styled(0, line, style.clone());
+                    blocks.insert(cur_block, nb);
+                }
+                let caret_off = blocks[cur_block].text.len();
+                blocks[cur_block].append_block(&tail);
+                *selection = DocSelection::collapsed(DocPos::new(cur_block, caret_off));
+            }
+            ((), inserted_text_bytes as isize - removed_text as isize)
+        })
     }
 
     /// Inserts plain text (possibly multi-line) at the caret/selection.
@@ -1243,12 +1483,8 @@ impl RichDocument {
     }
 
     /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
-    /// Returns an error if adding a paragraph (and its `\n` separator byte) would exceed
-    /// `MAX_BLOCKS` or `MAX_DOC_BYTES` (R6).
+    /// Checks projected size BEFORE cancelling any active IME composition (R6 & T10).
     pub fn try_insert_newline(&mut self) -> std::result::Result<(), &'static str> {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
         let geom = self.post_delete_geometry();
         let exiting_empty_list = matches!(
             geom.start_kind,
@@ -1256,47 +1492,45 @@ impl RichDocument {
         ) && geom.before_len == 0
             && geom.after_len == 0;
         let added = usize::from(!exiting_empty_list);
-        Self::check_projected_size(
+        self.commit_checked_edit(
             geom.blocks_after_del.saturating_add(added),
             geom.bytes_after_del.saturating_add(added),
-        )?;
-        self.push_undo(EditGroup::None);
-        let pos = self.delete_selection_raw();
-        let cur = &self.blocks[pos.block];
-        // Pressing Enter on an empty list item exits the list (or reduces indent), like Outlook.
-        if matches!(cur.kind, BlockKind::BulletItem | BlockKind::NumberedItem) && cur.text.is_empty() {
-            if self.blocks[pos.block].indent > 0 {
-                self.blocks[pos.block].indent -= 1;
-            } else {
-                self.blocks[pos.block].kind = BlockKind::Paragraph;
-            }
-            self.revision = self.revision.wrapping_add(1);
-            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-            return Ok(());
-        }
-        if cur.kind == BlockKind::HorizontalRule {
-            let next_b = pos.block + 1;
-            self.blocks.insert(next_b, Block::default());
-            self.selection = DocSelection::collapsed(DocPos::new(next_b, 0));
-            self.revision = self.revision.wrapping_add(1);
-            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-            return Ok(());
-        }
-        let tail = self.blocks[pos.block].slice(pos.offset, self.blocks[pos.block].text.len());
-        let next_kind = match self.blocks[pos.block].kind {
-            BlockKind::Heading(_) => BlockKind::Paragraph,
-            other => other,
-        };
-        let cur_len = self.blocks[pos.block].text.len();
-        self.blocks[pos.block].delete_range(pos.offset, cur_len);
-        let mut new_block = tail;
-        new_block.kind = next_kind;
-        self.blocks.insert(pos.block + 1, new_block);
-        self.selection = DocSelection::collapsed(DocPos::new(pos.block + 1, 0));
-        self.pending_style = None;
-        self.revision = self.revision.wrapping_add(1);
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-        Ok(())
+            EditGroup::None,
+            |blocks, selection| {
+                let (pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+                let cur = &blocks[pos.block];
+                if matches!(cur.kind, BlockKind::BulletItem | BlockKind::NumberedItem)
+                    && cur.text.is_empty()
+                {
+                    if blocks[pos.block].indent > 0 {
+                        blocks[pos.block].indent -= 1;
+                    } else {
+                        blocks[pos.block].kind = BlockKind::Paragraph;
+                    }
+                    blocks[pos.block].touch();
+                    return ((), -(removed_text as isize));
+                }
+                if cur.kind == BlockKind::HorizontalRule {
+                    let next_b = pos.block + 1;
+                    blocks.insert(next_b, Block::default());
+                    *selection = DocSelection::collapsed(DocPos::new(next_b, 0));
+                    return ((), -(removed_text as isize));
+                }
+                let tail = blocks[pos.block].slice(pos.offset, blocks[pos.block].text.len());
+                let next_kind = match blocks[pos.block].kind {
+                    BlockKind::Heading(_) => BlockKind::Paragraph,
+                    other => other,
+                };
+                let cur_len = blocks[pos.block].text.len();
+                blocks[pos.block].delete_range(pos.offset, cur_len);
+                let mut new_block = tail;
+                new_block.kind = next_kind;
+                new_block.touch();
+                blocks.insert(pos.block + 1, new_block);
+                *selection = DocSelection::collapsed(DocPos::new(pos.block + 1, 0));
+                ((), -(removed_text as isize))
+            },
+        )
     }
 
     /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
@@ -1336,7 +1570,9 @@ impl RichDocument {
             self.push_undo(EditGroup::Deleting);
             let text = &self.blocks[pos.block].text;
             let prev = prev_backspace_boundary(text, pos.offset);
+            let del = pos.offset.saturating_sub(prev);
             self.blocks[pos.block].delete_range(prev, pos.offset);
+            self.cached_text_bytes = self.cached_text_bytes.saturating_sub(del);
             self.selection = DocSelection::collapsed(DocPos::new(pos.block, prev));
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
@@ -1353,12 +1589,14 @@ impl RichDocument {
             } else {
                 self.blocks[pos.block].kind = BlockKind::Paragraph;
             }
+            self.blocks[pos.block].touch();
             self.revision = self.revision.wrapping_add(1);
             return;
         }
         if self.blocks[pos.block].indent > 0 {
             self.push_undo(EditGroup::None);
             self.blocks[pos.block].indent -= 1;
+            self.blocks[pos.block].touch();
             self.revision = self.revision.wrapping_add(1);
             return;
         }
@@ -1400,7 +1638,9 @@ impl RichDocument {
         if pos.offset < len {
             self.push_undo(EditGroup::Deleting);
             let next = self.next_grapheme_pos(pos);
+            let del = next.offset.saturating_sub(pos.offset);
             self.blocks[pos.block].delete_range(pos.offset, next.offset);
+            self.cached_text_bytes = self.cached_text_bytes.saturating_sub(del);
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
         } else if pos.block + 1 < self.blocks.len() {
@@ -1447,7 +1687,7 @@ impl RichDocument {
     }
 
     /// Inserts an inline picture anchored by `\u{FFFC}` at the caret, checking
-    /// projected block and byte limits before mutating the document (R4 & R6).
+    /// projected block and byte limits BEFORE cancelling IME or mutating (R4, R6, T10).
     pub fn try_insert_picture(
         &mut self,
         id: &str,
@@ -1455,25 +1695,9 @@ impl RichDocument {
         width: Option<u32>,
         height: Option<u32>,
     ) -> std::result::Result<(), &'static str> {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
         let geom = self.post_delete_geometry();
         let hr_extra = usize::from(geom.caret_is_hr);
         let marker_bytes = OBJECT_REPLACEMENT.len_utf8();
-        Self::check_projected_size(
-            geom.blocks_after_del.saturating_add(hr_extra),
-            geom.bytes_after_del
-                .saturating_add(marker_bytes)
-                .saturating_add(hr_extra),
-        )?;
-        self.push_undo(EditGroup::None);
-        let mut pos = self.delete_selection_raw();
-        if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
-            let next_b = pos.block + 1;
-            self.blocks.insert(next_b, Block::default());
-            pos = DocPos::new(next_b, 0);
-        }
         let style = InlineStyle {
             picture: Some(PictureSpan {
                 id: id.to_owned(),
@@ -1484,12 +1708,25 @@ impl RichDocument {
             ..Default::default()
         };
         let marker = OBJECT_REPLACEMENT.to_string();
-        self.blocks[pos.block].insert_styled(pos.offset, &marker, style);
-        self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + marker.len()));
-        self.pending_style = None;
-        self.revision = self.revision.wrapping_add(1);
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-        Ok(())
+        self.commit_checked_edit(
+            geom.blocks_after_del.saturating_add(hr_extra),
+            geom.bytes_after_del
+                .saturating_add(marker_bytes)
+                .saturating_add(hr_extra),
+            EditGroup::None,
+            |blocks, selection| {
+                let (mut pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+                if blocks[pos.block].kind == BlockKind::HorizontalRule {
+                    let next_b = pos.block + 1;
+                    blocks.insert(next_b, Block::default());
+                    pos = DocPos::new(next_b, 0);
+                }
+                blocks[pos.block].insert_styled(pos.offset, &marker, style);
+                *selection =
+                    DocSelection::collapsed(DocPos::new(pos.block, pos.offset + marker.len()));
+                ((), marker_bytes as isize - removed_text as isize)
+            },
+        )
     }
 
     /// Inserts an inline picture anchored by `\u{FFFC}` at the caret.
@@ -1520,7 +1757,9 @@ impl RichDocument {
             return false;
         };
         self.push_undo(EditGroup::None);
+        let del = end.saturating_sub(start);
         self.blocks[bi].delete_range(start, end);
+        self.cached_text_bytes = self.cached_text_bytes.saturating_sub(del);
         self.selection = DocSelection::collapsed(DocPos::new(bi, start));
         self.clamp_selection();
         self.revision = self.revision.wrapping_add(1);
@@ -1545,6 +1784,7 @@ impl RichDocument {
                 if let Some(pic) = span.style.picture.as_mut() {
                     if pic.id == id {
                         pic.alt = clean;
+                        block.touch();
                         self.revision = self.revision.wrapping_add(1);
                         return true;
                     }
@@ -1568,11 +1808,8 @@ impl RichDocument {
     }
 
     /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
-    /// Computes exact projected block and separator-byte counts before mutating (R4 & R6).
+    /// Computes exact projected block and separator-byte counts BEFORE cancelling IME (R4, R6, T10).
     pub fn try_insert_horizontal_rule(&mut self) -> std::result::Result<(), &'static str> {
-        if self.ime.is_some() {
-            self.ime_cancel();
-        }
         let geom = self.post_delete_geometry();
         let added_blocks = if geom.before_len == 0
             && geom.after_len == 0
@@ -1584,49 +1821,46 @@ impl RichDocument {
         } else {
             1
         };
-        Self::check_projected_size(
+        self.commit_checked_edit(
             geom.blocks_after_del.saturating_add(added_blocks),
             geom.bytes_after_del.saturating_add(added_blocks),
-        )?;
-        self.push_undo(EditGroup::None);
-        let pos = self.delete_selection_raw();
-        let insert_at = if self.blocks[pos.block].text.is_empty()
-            && self.blocks[pos.block].kind == BlockKind::Paragraph
-        {
-            self.blocks[pos.block].kind = BlockKind::HorizontalRule;
-            pos.block
-        } else {
-            let cur_len = self.blocks[pos.block].text.len();
-            let tail = self.blocks[pos.block].slice(pos.offset, cur_len);
-            self.blocks[pos.block].delete_range(pos.offset, cur_len);
-            let hr_idx = pos.block + 1;
-            self.blocks.insert(
-                hr_idx,
-                Block {
-                    kind: BlockKind::HorizontalRule,
-                    ..Default::default()
-                },
-            );
-            if !tail.text.is_empty() {
-                self.blocks.insert(hr_idx + 1, tail);
-                self.selection = DocSelection::collapsed(DocPos::new(hr_idx + 1, 0));
-                self.revision = self.revision.wrapping_add(1);
-                debug_assert!(
-                    Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok()
-                );
-                return Ok(());
-            }
-            hr_idx
-        };
-        if insert_at + 1 >= self.blocks.len()
-            || self.blocks[insert_at + 1].kind == BlockKind::HorizontalRule
-        {
-            self.blocks.insert(insert_at + 1, Block::default());
-        }
-        self.selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
-        self.revision = self.revision.wrapping_add(1);
-        debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
-        Ok(())
+            EditGroup::None,
+            |blocks, selection| {
+                let (pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+                let insert_at = if blocks[pos.block].text.is_empty()
+                    && blocks[pos.block].kind == BlockKind::Paragraph
+                {
+                    blocks[pos.block].kind = BlockKind::HorizontalRule;
+                    blocks[pos.block].touch();
+                    pos.block
+                } else {
+                    let cur_len = blocks[pos.block].text.len();
+                    let tail = blocks[pos.block].slice(pos.offset, cur_len);
+                    blocks[pos.block].delete_range(pos.offset, cur_len);
+                    let hr_idx = pos.block + 1;
+                    blocks.insert(
+                        hr_idx,
+                        Block {
+                            kind: BlockKind::HorizontalRule,
+                            ..Default::default()
+                        },
+                    );
+                    if !tail.text.is_empty() {
+                        blocks.insert(hr_idx + 1, tail);
+                        *selection = DocSelection::collapsed(DocPos::new(hr_idx + 1, 0));
+                        return ((), -(removed_text as isize));
+                    }
+                    hr_idx
+                };
+                if insert_at + 1 >= blocks.len()
+                    || blocks[insert_at + 1].kind == BlockKind::HorizontalRule
+                {
+                    blocks.insert(insert_at + 1, Block::default());
+                }
+                *selection = DocSelection::collapsed(DocPos::new(insert_at + 1, 0));
+                ((), -(removed_text as isize))
+            },
+        )
     }
 
     /// Inserts a horizontal divider line and places the caret in a new paragraph below it.
@@ -1803,29 +2037,30 @@ impl RichDocument {
             .ok_or("Enter an https://, http:// or mailto: link.")?;
         if self.selection.is_collapsed() {
             // Insert the link text itself with the link style, like Outlook, routed
-            // through the unified projected-size gate (R4 & R6).
+            // through the unified checked commit choke-point (R4, R6, T5, T10).
             let geom = self.post_delete_geometry();
             let hr_extra = usize::from(geom.caret_is_hr);
-            Self::check_projected_size(
-                geom.blocks_after_del.saturating_add(hr_extra),
-                geom.bytes_after_del
-                    .saturating_add(clean.len())
-                    .saturating_add(hr_extra),
-            )?;
             let mut style = self.current_typing_style();
             style.link = Some(clean.clone());
-            self.push_undo(EditGroup::None);
-            let mut pos = self.selection.focus;
-            if self.blocks[pos.block].kind == BlockKind::HorizontalRule {
-                let next_b = pos.block + 1;
-                self.blocks.insert(next_b, Block::default());
-                pos = DocPos::new(next_b, 0);
-            }
-            self.blocks[pos.block].insert_styled(pos.offset, &clean, style);
-            self.selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + clean.len()));
-            self.pending_style = None;
-            self.revision = self.revision.wrapping_add(1);
-            debug_assert!(Self::check_projected_size(self.blocks.len(), self.total_bytes()).is_ok());
+            let clean_len = clean.len();
+            self.commit_checked_edit(
+                geom.blocks_after_del.saturating_add(hr_extra),
+                geom.bytes_after_del
+                    .saturating_add(clean_len)
+                    .saturating_add(hr_extra),
+                EditGroup::None,
+                |blocks, selection| {
+                    let mut pos = selection.focus;
+                    if blocks[pos.block].kind == BlockKind::HorizontalRule {
+                        let next_b = pos.block + 1;
+                        blocks.insert(next_b, Block::default());
+                        pos = DocPos::new(next_b, 0);
+                    }
+                    blocks[pos.block].insert_styled(pos.offset, &clean, style);
+                    *selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + clean_len));
+                    ((), clean_len as isize)
+                },
+            )?;
             return Ok(());
         }
         self.apply_inline(|s| s.link = Some(clean.clone()));
@@ -1849,6 +2084,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].kind = target;
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1863,6 +2099,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].kind = kind;
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1877,6 +2114,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].indent = (self.blocks[i].indent + 1).min(MAX_INDENT);
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1891,6 +2129,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].indent = self.blocks[i].indent.saturating_sub(1);
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1905,6 +2144,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].align = align;
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1916,6 +2156,7 @@ impl RichDocument {
         for i in range {
             if self.blocks[i].kind != BlockKind::HorizontalRule {
                 self.blocks[i].dir = dir;
+                self.blocks[i].touch();
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1943,6 +2184,7 @@ impl RichDocument {
             self.blocks[bi].kind = BlockKind::Paragraph;
             self.blocks[bi].align = TextAlign::Start;
             self.blocks[bi].indent = 0;
+            self.blocks[bi].touch();
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -2017,6 +2259,7 @@ impl RichDocument {
                 pos = DocPos::new(next_b, 0);
             }
             self.blocks[pos.block].insert_styled(pos.offset, &clean, style);
+            self.cached_text_bytes = self.cached_text_bytes.saturating_add(clean.len());
             let caret = cursor
                 .map(|(_, b)| clamp_char_boundary(&clean, b))
                 .unwrap_or(clean.len());
@@ -2029,7 +2272,9 @@ impl RichDocument {
             });
         } else if let Some(ime) = self.ime.as_mut() {
             let old_len = ime.text.len();
-            let projected_bytes = Self::blocks_total_bytes(&self.blocks)
+            let projected_bytes = self
+                .cached_text_bytes
+                .saturating_add(self.blocks.len().saturating_sub(1))
                 .saturating_sub(old_len)
                 .saturating_add(clean.len());
             if Self::check_projected_size(self.blocks.len(), projected_bytes).is_err() {
@@ -2039,6 +2284,10 @@ impl RichDocument {
             let style = self.blocks[anchor.block].style_at(anchor.offset);
             self.blocks[anchor.block].delete_range(anchor.offset, anchor.offset + old_len);
             self.blocks[anchor.block].insert_styled(anchor.offset, &clean, style);
+            self.cached_text_bytes = self
+                .cached_text_bytes
+                .saturating_sub(old_len)
+                .saturating_add(clean.len());
             let caret = cursor
                 .map(|(_, b)| clamp_char_boundary(&clean, b))
                 .unwrap_or(clean.len());
@@ -2065,7 +2314,10 @@ impl RichDocument {
             })
         };
         if let Some(last_bad) = self.undo_stack.iter().rposition(state_uses_evicted) {
-            self.undo_stack.drain(..=last_bad);
+            for dropped in self.undo_stack.drain(..=last_bad) {
+                self.undo_retained_bytes =
+                    self.undo_retained_bytes.saturating_sub(dropped.delta_bytes);
+            }
         }
         if let Some(last_bad) = self.redo_stack.iter().rposition(state_uses_evicted) {
             self.redo_stack.drain(..=last_bad);
@@ -2076,8 +2328,10 @@ impl RichDocument {
     pub fn try_ime_commit(&mut self, committed: &str) -> std::result::Result<(), &'static str> {
         let had_ime = if let Some(ime) = self.ime.take() {
             // Restore pre-composition state first so undo captures the exact pre-IME state.
+            self.cached_arc_versions = ime.pre_state.blocks.iter().map(|b| b.version).collect();
             self.cached_block_arcs = ime.pre_state.blocks.clone();
             self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
+            self.cached_text_bytes = ime.pre_state.total_text_bytes;
             self.selection = ime.pre_state.selection;
             true
         } else {
@@ -2107,8 +2361,10 @@ impl RichDocument {
     /// bumping `revision` so cached layout and accessibility text immediately repaint (Q6).
     pub fn ime_cancel(&mut self) {
         if let Some(ime) = self.ime.take() {
+            self.cached_arc_versions = ime.pre_state.blocks.iter().map(|b| b.version).collect();
             self.cached_block_arcs = ime.pre_state.blocks.clone();
             self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
+            self.cached_text_bytes = ime.pre_state.total_text_bytes;
             self.selection = ime.pre_state.selection;
             self.clamp_selection();
             self.revision = self.revision.wrapping_add(1);
@@ -2244,7 +2500,61 @@ impl RichDocument {
         Some(count)
     }
 
-    /// Replaces a byte range within `block_idx` (e.g. applying a spell-check suggestion).
+    /// Replaces a byte range within `block_idx` (e.g. applying a spell-check suggestion),
+    /// routed through the single checked commit choke-point (T5 & T10).
+    pub fn try_replace_range_in_block(
+        &mut self,
+        block_idx: usize,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> std::result::Result<bool, &'static str> {
+        let clean: String = replacement
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        let (base_blocks, base_total_bytes, style) = if let Some(ime) = &self.ime {
+            let Some(block) = ime.pre_state.blocks.get(block_idx) else {
+                return Ok(false);
+            };
+            if start > end
+                || end > block.text.len()
+                || !block.text.is_char_boundary(start)
+                || !block.text.is_char_boundary(end)
+            {
+                return Ok(false);
+            }
+            let total = ime
+                .pre_state
+                .total_text_bytes
+                .saturating_add(ime.pre_state.blocks.len().saturating_sub(1));
+            (ime.pre_state.blocks.len(), total, block.style_at(start))
+        } else {
+            let Some(block) = self.blocks.get(block_idx) else {
+                return Ok(false);
+            };
+            if start > end
+                || end > block.text.len()
+                || !block.text.is_char_boundary(start)
+                || !block.text.is_char_boundary(end)
+            {
+                return Ok(false);
+            }
+            (self.blocks.len(), self.total_bytes(), block.style_at(start))
+        };
+        let removed = end - start;
+        let projected_bytes = base_total_bytes
+            .saturating_sub(removed)
+            .saturating_add(clean.len());
+        self.commit_checked_edit(base_blocks, projected_bytes, EditGroup::None, |blocks, selection| {
+            blocks[block_idx].delete_range(start, end);
+            blocks[block_idx].insert_styled(start, &clean, style);
+            *selection = DocSelection::collapsed(DocPos::new(block_idx, start + clean.len()));
+            (true, clean.len() as isize - removed as isize)
+        })
+    }
+
+    /// Replaces a byte range within `block_idx` (convenience wrapper).
     pub fn replace_range_in_block(
         &mut self,
         block_idx: usize,
@@ -2252,25 +2562,8 @@ impl RichDocument {
         end: usize,
         replacement: &str,
     ) -> bool {
-        let Some(block) = self.blocks.get(block_idx) else {
-            return false;
-        };
-        if start > end
-            || end > block.text.len()
-            || !block.text.is_char_boundary(start)
-            || !block.text.is_char_boundary(end)
-        {
-            return false;
-        }
-        let style = block.style_at(start);
-        self.push_undo(EditGroup::None);
-        self.blocks[block_idx].delete_range(start, end);
-        self.blocks[block_idx].insert_styled(start, replacement, style);
-        self.selection =
-            DocSelection::collapsed(DocPos::new(block_idx, start + replacement.len()));
-        self.pending_style = None;
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.try_replace_range_in_block(block_idx, start, end, replacement)
+            .unwrap_or(false)
     }
 
     /// Returns true if replacing the current selection with `add_bytes` bytes
@@ -2297,6 +2590,35 @@ impl RichDocument {
     #[cfg(test)]
     pub fn undo_depth_for_test(&self) -> usize {
         self.undo_stack.len()
+    }
+
+    #[cfg(test)]
+    pub fn redo_depth_for_test(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    #[cfg(test)]
+    pub fn undo_retained_bytes_for_test(&self) -> usize {
+        self.undo_retained_bytes
+    }
+
+    #[cfg(test)]
+    pub fn last_snapshot_cloned_blocks_for_test(&self) -> usize {
+        self.last_snapshot_cloned_blocks
+    }
+
+    #[cfg(test)]
+    pub fn push_oversized_redo_for_test(&mut self) {
+        let b = Block::paragraph(&"z".repeat(MAX_DOC_BYTES + 10));
+        let delta = b.approx_heap_bytes();
+        let text_len = b.text.len();
+        self.redo_stack.push(DocumentState {
+            blocks: vec![Arc::new(b)],
+            selection: DocSelection::default(),
+            plain_text_mode: false,
+            total_text_bytes: text_len,
+            delta_bytes: delta,
+        });
     }
 
     /// Fraction of block slots across undo snapshots that share an `Arc<Block>`

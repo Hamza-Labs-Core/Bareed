@@ -741,6 +741,7 @@ impl DraftSession {
     }
 
     /// True if any To/Cc/Bcc field holds an invalid committed chip or invalid non-empty input.
+    /// Uses `mime::trim_mailbox_edge` so tabs and prohibited whitespace are never stripped (T9).
     pub fn has_invalid_recipients(&self) -> bool {
         for fi in 0..3 {
             if self.committed_recipients[fi]
@@ -749,7 +750,7 @@ impl DraftSession {
             {
                 return true;
             }
-            let input = self.recipient_inputs[fi].trim();
+            let input = crate::provider::mime::trim_mailbox_edge(&self.recipient_inputs[fi]);
             if !input.is_empty() && crate::provider::mime::recipients(input).is_err() {
                 return true;
             }
@@ -787,9 +788,9 @@ impl DraftSession {
             return false;
         }
         let plain = self.doc.to_plain_text();
-        !self.combined_recipient(0).trim().is_empty()
-            || !self.combined_recipient(1).trim().is_empty()
-            || !self.combined_recipient(2).trim().is_empty()
+        !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(0)).is_empty()
+            || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(1)).is_empty()
+            || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(2)).is_empty()
             || !self.subject.trim().is_empty()
             || !self.files.is_empty()
             || (plain.trim() != self.initial_body.trim() && !plain.trim().is_empty())
@@ -3683,7 +3684,7 @@ fn handle_pointer_down(id: u64, x: f32, y: f32, shift: bool, clicks: i32) {
                             }
                             let current_word = s
                                 .doc
-                                .blocks
+                                .blocks()
                                 .get(hit.block)
                                 .and_then(|b| b.text.get(hit.start..hit.end));
                             if current_word != Some(hit.word.as_str()) {
@@ -3792,35 +3793,45 @@ fn handle_remove_file(id: u64, file_id: &str) {
 }
 
 fn handle_apply_spell(id: u64, suggestion: &str) {
-    let applied = with_session(id, |s| {
+    let outcome = with_session(id, |s| {
         if s.is_frozen() {
-            return None;
+            return (false, false);
         }
-        let (hit, expected_rev, _) = s.active_spell.take()?;
+        let Some((hit, expected_rev, _)) = s.active_spell.take() else {
+            return (false, false);
+        };
         if s.doc.revision() != expected_rev {
-            return None;
+            return (false, true);
         }
         let current_word = s
             .doc
-            .blocks
+            .blocks()
             .get(hit.block)
             .and_then(|b| b.text.get(hit.start..hit.end));
         if current_word != Some(hit.word.as_str()) {
-            return None;
+            return (false, true);
         }
-        if s.doc
-            .replace_range_in_block(hit.block, hit.start, hit.end, suggestion)
+        match s
+            .doc
+            .try_replace_range_in_block(hit.block, hit.start, hit.end, suggestion)
         {
-            s.mark_dirty();
-            Some(())
-        } else {
-            None
+            Ok(true) => {
+                s.mark_dirty();
+                (true, true)
+            }
+            Ok(false) => (false, true),
+            Err(msg) => {
+                // T5: tell the user plainly when a spelling correction is refused by size limits.
+                s.status = msg.to_owned();
+                (false, true)
+            }
         }
     })
-    .flatten()
-    .is_some();
-    if applied {
+    .unwrap_or((false, false));
+    if outcome.1 {
         refresh_session(id);
+    }
+    if outcome.0 {
         queue_spell_debounced(id);
     }
 }

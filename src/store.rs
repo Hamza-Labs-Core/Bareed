@@ -7555,22 +7555,25 @@ impl Store {
     /// True when `organizer_address` belongs to someone the user knows:
     /// own address, contact, correspondent, allowed/safe sender, or same
     /// non-consumer organisation (SEC-21).
+    /// T2: evaluates raw sender eligibility via `RawSender::trust_key` BEFORE any
+    /// lowercasing so spoofing characters (e.g. Kelvin U+212A) never gain trust.
     pub fn is_known_organizer(&self, account: &str, organizer_address: &str) -> bool {
-        let norm = organizer_address.trim().to_lowercase();
-        if norm.is_empty() {
+        let raw = crate::junk::RawSender::new(organizer_address);
+        let Some(tk) = raw.trust_key() else {
             return false;
-        }
-        if self.is_own_address(account, &norm).unwrap_or(false)
-            || self.is_contact(account, &norm).unwrap_or(false)
-            || self.is_correspondent(account, &norm).unwrap_or(false)
-            || self.pictures_allowed(account, &norm, false).unwrap_or(false)
+        };
+        let norm = tk.as_str();
+        if self.is_own_address(account, norm).unwrap_or(false)
+            || self.is_contact(account, organizer_address).unwrap_or(false)
+            || self.is_correspondent(account, organizer_address).unwrap_or(false)
+            || self.pictures_allowed(account, organizer_address, false).unwrap_or(false)
             || self
                 .junk_senders(account)
-                .is_ok_and(|senders| senders.is_safe(&norm))
+                .is_ok_and(|senders| senders.sender_may_be_trusted(raw))
         {
             return true;
         }
-        if let Some(org_dom) = crate::pictures::address_domain(&norm) {
+        if let Some(org_dom) = crate::pictures::address_domain(norm) {
             if let Ok(Some(tenant)) = self.account_tenant(account) {
                 if !tenant.consumer && tenant.owns(&org_dom) {
                     return true;
@@ -9181,14 +9184,10 @@ impl Store {
     }
     /// True if the user has previously sent mail to `address` from `account`.
     pub fn is_correspondent(&self, account: &str, address: &str) -> Result<bool> {
-        if !crate::avatar::address_photo_eligible(address) {
+        let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
-        }
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() {
-            return Ok(false);
-        }
-        Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
+        };
+        Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
     }
     /// True if `address` appears in the address book (`people`) for `account`
     /// or in the local profile address book, via the O(1) keyed HMAC index.
@@ -9215,14 +9214,10 @@ impl Store {
         Ok(false)
     }
     fn is_correspondent_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<bool> {
-        if !crate::avatar::address_photo_eligible(address) {
+        let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
-        }
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() {
-            return Ok(false);
-        }
-        Ok(tx.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
+        };
+        Ok(tx.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
     }
     /// Records recipients the user sent mail to as correspondents for `account`.
     /// Keys are sorted by RocksDB key bytes and written under `retrying` so
@@ -9611,12 +9606,12 @@ impl Store {
         Ok(out)
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
-    /// Blocking still matches hidden/look-alike variants so attackers cannot evade a block (R2).
+    /// Blocking still matches hidden/look-alike variants so attackers cannot evade a block (T1 & T2).
     pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
         if self.address_list_contains("pictures-blocked", account, sender)? {
             return Ok(true);
         }
-        if let Some(denial) = crate::junk::denial_normalize_address(sender) {
+        if let Some(denial) = crate::junk::RawSender::new(sender).block_key() {
             return self.address_list_contains("pictures-blocked", account, &denial);
         }
         Ok(false)
@@ -9646,30 +9641,28 @@ impl Store {
     /// mail to, the user's contacts/address book, and the account's safe senders.
     #[allow(dead_code)]
     pub fn trusted_sender(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+        if crate::junk::RawSender::new(address).trust_key().is_none() {
             return Ok(false);
         }
-        if self.pictures_allowed(account, &addr, false)? {
+        if self.pictures_allowed(account, address, false)? {
             return Ok(true);
         }
-        self.trusted_sender_non_picture(account, &addr)
+        self.trusted_sender_non_picture(account, address)
     }
     /// Same as [`Self::trusted_sender`] without re-reading/decrypting the
     /// `"pictures"` allow-list (used when the caller already checked it).
     #[allow(dead_code)]
     pub fn trusted_sender_non_picture(&self, account: &str, address: &str) -> Result<bool> {
-        let addr = address.trim().to_lowercase();
-        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+        if crate::junk::RawSender::new(address).trust_key().is_none() {
             return Ok(false);
         }
-        if self.is_correspondent(account, &addr)? {
+        if self.is_correspondent(account, address)? {
             return Ok(true);
         }
-        if self.is_contact(account, &addr)? {
+        if self.is_contact(account, address)? {
             return Ok(true);
         }
-        if self.is_safe_sender(account, &addr)? {
+        if self.is_safe_sender(account, address)? {
             return Ok(true);
         }
         Ok(false)
@@ -9684,14 +9677,20 @@ impl Store {
         sender: &str,
         change: Option<bool>,
     ) -> Result<bool> {
-        // R2: trust checks / allow grants must NEVER match confusable or hidden-char addresses.
-        if change != Some(false) && !crate::avatar::address_photo_eligible(sender) {
-            return Ok(false);
-        }
-        let sender = sender.trim().to_lowercase();
-        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
-            return Ok(false);
-        }
+        // T2: trust checks / allow grants MUST derive a validated TrustKey from the
+        // raw sender BEFORE any lowercasing so Kelvin U+212A etc. never gain trust.
+        let sender = if change != Some(false) {
+            let Some(tk) = crate::junk::RawSender::new(sender).trust_key() else {
+                return Ok(false);
+            };
+            tk.as_str().to_owned()
+        } else {
+            let s = sender.trim().to_lowercase();
+            if s.is_empty() || s.len() > 320 || s.chars().any(char::is_control) {
+                return Ok(false);
+            }
+            s
+        };
         let k_allow = key(&["pictures", account]);
         let k_block = key(&["pictures-blocked", account]);
         let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {

@@ -139,7 +139,10 @@ pub fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
 /// respecting quoted display names with commas (e.g. `"Doe, Jane" <jane@example.test>`).
 pub fn trailing_autocomplete_query(text: &str) -> Option<String> {
     let segs = crate::provider::mime::split_mailbox_segments(text);
-    let tail = segs.last().map(String::as_str).unwrap_or("").trim();
+    let tail = segs
+        .last()
+        .map(|s| crate::provider::mime::trim_mailbox_edge(s))
+        .unwrap_or("");
     if tail.is_empty() || (tail.contains('@') && tail.contains(' ')) {
         return None;
     }

@@ -5266,3 +5266,58 @@ fn a_failed_name_lookup_is_known_to_have_sent_nothing() {
     // A busy server answered: wait, but the connection is there.
     assert!(!unreachable(&smtp::Deferred("451".into())) && !unreachable(&graph::Status(503, String::new())));
 }
+
+#[test]
+fn t8_oversized_graph_message_refused_before_network_and_draft_kept() {
+    let (url, log) = http(|_| (202, String::new()));
+    let g = graph::Graph::new("live", &test_env(&url));
+
+    // A draft whose HTML/body serializes past Microsoft Graph's 4 MB single-request JSON limit
+    // (even with zero attachments, e.g. 3.8 MiB of '<' characters escaped or 4.2 MiB HTML).
+    let huge_html = format!("<p>{}</p>", "a".repeat(4_300_000));
+    let oversized_draft = json!({
+        "to": "bob@example.test",
+        "subject": "Huge Outlook mail",
+        "body": "a".repeat(3_900_000),
+        "html": huge_html,
+    });
+
+    let err = g
+        .send(&oversized_draft)
+        .expect_err("T8: oversized Graph message (>4 MB serialized JSON) must fail before sending");
+    let msg = err.to_string();
+    assert!(
+        msg.to_lowercase().contains("shorten") || msg.to_lowercase().contains("too large"),
+        "T8: error must tell the user plainly what to shorten, got: {msg}"
+    );
+    assert!(
+        !err.is::<Uncertain>(),
+        "T8: preflight size refusal must be a definite non-sent error, not Uncertain"
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "T8: zero HTTP requests must be sent when serialized Graph payload exceeds 4 MB, got {} requests",
+        log.lock().unwrap().len()
+    );
+
+    // Also verify schedule() refuses before network too!
+    let mut scheduled = oversized_draft.clone();
+    scheduled["sendAt"] = json!(1_900_000_000i64);
+    let err_sched = g
+        .schedule(&scheduled, |_| Ok(()), &mut |_| Ok(()))
+        .expect_err("T8: oversized scheduled Graph message must also fail before network");
+    assert!(!err_sched.is::<Uncertain>());
+    assert!(log.lock().unwrap().is_empty());
+
+    // And through a real Store draft record, confirm a failed send never removes or marks the draft sent!
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let acct = store.accounts().unwrap()[0].id.clone();
+    let stored = store.store_item(&acct, "drafts", oversized_draft.clone(), false).unwrap();
+    let draft_id = val(&stored, "/id");
+    assert!(g.send(&stored).is_err());
+    let still_there = store.record(&acct, "drafts", &draft_id).unwrap();
+    assert!(still_there["serverSent"].is_null());
+    assert_eq!(val(&still_there, "/subject"), "Huge Outlook mail");
+}

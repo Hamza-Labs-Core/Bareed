@@ -7,7 +7,7 @@ use super::html::parse_sanitized_html;
 use super::layout::{BlockMisspelling, DecorKind, EditorLayout};
 use super::{
     Block, BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign, DEFAULT_FONT_SIZE,
-    MAX_BLOCKS, MAX_DOC_BYTES,
+    MAX_BLOCKS, MAX_DOC_BYTES, MAX_UNDO_BYTES,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -566,15 +566,17 @@ fn empty_draft_without_rich_doc_or_editor_text_stays_legacy_unmodified_until_edi
 #[test]
 fn r4_pasting_hr_mid_paragraph_at_10000_blocks_rejected_atomically() {
     let mut doc = RichDocument::new();
-    doc.blocks = (0..MAX_BLOCKS)
-        .map(|i| {
-            if i == 0 {
-                Block::paragraph("HelloWorld")
-            } else {
-                Block::paragraph("x")
-            }
-        })
-        .collect();
+    doc.set_loaded_blocks(
+        (0..MAX_BLOCKS)
+            .map(|i| {
+                if i == 0 {
+                    Block::paragraph("HelloWorld")
+                } else {
+                    Block::paragraph("x")
+                }
+            })
+            .collect(),
+    );
     // Place caret right in the middle of paragraph 0 ("Hello|World").
     let mid_sel = DocSelection::collapsed(DocPos::new(0, 5));
     doc.set_selection(mid_sel);
@@ -663,7 +665,7 @@ fn r6_enter_at_exact_max_doc_bytes_rejected_and_property_edits_always_savable() 
 
     // Scenario A: near MAX_BLOCKS (start at MAX_BLOCKS - 3).
     let mut near_blocks = RichDocument::new();
-    near_blocks.blocks = (0..MAX_BLOCKS - 3).map(|_| Block::paragraph("ab")).collect();
+    near_blocks.set_loaded_blocks((0..MAX_BLOCKS - 3).map(|_| Block::paragraph("ab")).collect());
     near_blocks.set_selection(DocSelection::collapsed(DocPos::new(0, 1)));
     let ops_a: &[(&str, fn(&mut RichDocument))] = &[
         ("type", |d| { let _ = d.try_insert_text("xy"); }),
@@ -689,10 +691,149 @@ fn r6_enter_at_exact_max_doc_bytes_rejected_and_property_edits_always_savable() 
     // Scenario B: near MAX_DOC_BYTES (start 10 bytes below MAX_DOC_BYTES).
     let mut near_bytes = RichDocument::new();
     let pad = MAX_DOC_BYTES - 10;
-    near_bytes.blocks = vec![Block::paragraph(&"z".repeat(pad))];
+    near_bytes.set_loaded_blocks(vec![Block::paragraph(&"z".repeat(pad))]);
     near_bytes.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
     for (name, op) in ops_a {
         op(&mut near_bytes);
         verify_savable(&near_bytes, &format!("near_bytes/{name}"));
     }
+}
+
+#[test]
+fn t5_refused_redo_does_not_lose_redo_entry() {
+    let mut doc = RichDocument::from_plain_text("hello");
+    doc.move_doc_end(false);
+    doc.try_insert_text(" world").unwrap();
+    assert!(doc.undo());
+    assert!(doc.can_redo());
+    // Artificially simulate an oversized entry on top of redo_stack to verify redo()
+    // checks BEFORE popping so a refused redo never drops the redo entry.
+    doc.push_oversized_redo_for_test();
+    let depth_before = doc.redo_depth_for_test();
+    assert!(!doc.redo(), "T5: oversized redo entry must be refused");
+    assert_eq!(
+        doc.redo_depth_for_test(),
+        depth_before,
+        "T5: refused redo must NOT pop/lose the redo entry"
+    );
+}
+
+#[test]
+fn t7_large_4mib_draft_work_is_bounded_for_many_paragraphs_and_one_huge_paragraph() {
+    // Part A: 4 MiB document with 10,000 paragraphs — 1 keystroke must rebuild ONLY 1 block,
+    // hash 0 paragraph text bytes in layout, and clone ONLY 1 block in undo snapshot!
+    let mut many = RichDocument::new();
+    let para = "a".repeat(400);
+    let mut text = String::with_capacity(4_010_000);
+    for i in 0..10_000 {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&para);
+    }
+    many.try_insert_text(&text).unwrap();
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&many, 600.0, &HashMap::new());
+
+    // Prime snapshot cache once, then measure work for one subsequent keystroke.
+    many.break_undo_group();
+    many.set_selection(DocSelection::collapsed(DocPos::new(5000, 10)));
+    many.try_insert_text("Y").unwrap();
+    many.break_undo_group();
+    many.try_insert_text("Z").unwrap();
+    assert_eq!(
+        many.last_snapshot_cloned_blocks_for_test(),
+        1,
+        "T7: snapshot on a 10,000-paragraph 4 MiB draft must clone only the 1 edited block"
+    );
+    layout.rebuild(&many, 600.0, &HashMap::new());
+    assert_eq!(
+        layout.last_rebuilt_blocks(),
+        1,
+        "T7: typing in a 10,000-paragraph 4 MiB draft must re-shape only the 1 edited block"
+    );
+    assert_eq!(
+        layout.last_hashed_text_bytes(),
+        0,
+        "T7: layout cache keys must use cached block versions without hashing paragraph text"
+    );
+
+    // Part B: 4 MiB document in ONE huge paragraph — 25 distinct undoable edits must stay
+    // within the 64 MiB undo byte cap (keeping at least the latest step, <= 16 snapshots of 4 MiB).
+    let mut huge = RichDocument::new();
+    let pad = "b".repeat(MAX_DOC_BYTES - 100);
+    huge.try_insert_text(&pad).unwrap();
+    huge.set_selection(DocSelection::collapsed(DocPos::new(0, 5)));
+    for _ in 0..25 {
+        huge.break_undo_group();
+        huge.try_insert_text("x").unwrap();
+    }
+    assert!(huge.can_undo(), "T7: undo must always keep at least the latest step");
+    assert!(
+        huge.undo_retained_bytes_for_test() <= MAX_UNDO_BYTES,
+        "T7: undo retained bytes {} must stay within MAX_UNDO_BYTES ({})",
+        huge.undo_retained_bytes_for_test(),
+        MAX_UNDO_BYTES
+    );
+    assert!(
+        huge.undo_depth_for_test() <= 17,
+        "T7: 25 edits on a 4 MiB paragraph must be bounded by the 64 MiB undo byte cap, got depth {}",
+        huge.undo_depth_for_test()
+    );
+    // Single huge paragraph layout cache also hashes 0 text bytes on unchanged rebuilds!
+    let mut huge_layout = EditorLayout::new();
+    huge_layout.rebuild(&huge, 600.0, &HashMap::new());
+    assert_eq!(huge_layout.last_hashed_text_bytes(), 0);
+}
+
+#[test]
+fn t10_refused_edit_or_paste_preserves_active_arabic_ime_composition() {
+    // 1. Oversized text/paste while composing Arabic IME near MAX_DOC_BYTES.
+    let mut doc = RichDocument::new();
+    let pad = "م".repeat((MAX_DOC_BYTES - 100) / "م".len());
+    doc.try_insert_text(&pad).unwrap();
+    doc.set_selection(DocSelection::collapsed(DocPos::new(0, 0)));
+    doc.ime_preedit("مرحبا", None);
+    assert!(doc.is_composing());
+
+    assert!(
+        doc.try_insert_text(&"x".repeat(200)).is_err(),
+        "oversized insert must be refused"
+    );
+    assert!(
+        doc.is_composing(),
+        "T10: refused try_insert_text must NOT cancel active Arabic IME composition"
+    );
+    assert_eq!(
+        doc.ime_composition().map(|(_, r, _)| r.len()),
+        Some("مرحبا".len())
+    );
+
+    assert!(
+        doc.try_paste_html(&format!("<p>{}</p>", "y".repeat(200))).is_err(),
+        "oversized HTML paste must be refused"
+    );
+    assert!(
+        doc.is_composing(),
+        "T10: refused try_paste_html must NOT cancel active Arabic IME composition"
+    );
+
+    // 2. Enter at MAX_BLOCKS while composing Arabic IME must NOT cancel IME.
+    let mut max_blocks_doc = RichDocument::new();
+    let mut lines = String::with_capacity(MAX_BLOCKS * 2);
+    for i in 0..MAX_BLOCKS {
+        if i > 0 {
+            lines.push('\n');
+        }
+        lines.push('a');
+    }
+    max_blocks_doc.try_insert_text(&lines).unwrap();
+    max_blocks_doc.set_selection(DocSelection::collapsed(DocPos::new(0, 1)));
+    max_blocks_doc.ime_preedit("سلام", None);
+    assert!(max_blocks_doc.is_composing());
+    assert!(max_blocks_doc.try_insert_newline().is_err());
+    assert!(
+        max_blocks_doc.is_composing(),
+        "T10: refused Enter at MAX_BLOCKS must NOT cancel active Arabic IME composition"
+    );
 }

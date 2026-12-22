@@ -398,22 +398,27 @@ pub(crate) fn is_email_format_char(c: char) -> bool {
         )
 }
 
-/// True for invisible format/bidi/control characters, full-width ASCII lookalikes,
-/// and non-ASCII compatibility/case-folding singletons (`U+212A` Kelvin, `U+212B`
-/// Angstrom, `U+2126` Ohm, etc.) that must never be accepted as valid email characters
-/// or silently cleaned into another address.
+/// Explicit list of prohibited / spoofing email characters (T3):
+/// - invisible format & bidi control characters (`is_email_format_char`)
+/// - ASCII / Unicode control characters (`c.is_control()`)
+/// - full-width ASCII forms (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
+/// - compatibility / spoofing single-letter symbols whose case mapping collides
+///   with an ASCII letter (`U+212A` Kelvin -> k, `U+017F` long s -> s,
+///   `U+2126` Ohm, `U+212B` Angstrom).
+/// Ordinary international letters of any script (including German `ß`, Turkish `ı`/`İ`,
+/// accented Latin, Arabic, Cyrillic, etc.) stay valid as themselves.
 pub(crate) fn is_confusable_email_char(c: char) -> bool {
-    if is_email_format_char(c) || c.is_control() {
-        return true;
-    }
-    if matches!(
-        c,
-        '\u{FF01}'..='\u{FF5E}' | '\u{3000}' | '\u{2126}' | '\u{212A}' | '\u{212B}'
-    ) {
-        return true;
-    }
-    !c.is_ascii()
-        && (c.to_lowercase().any(|lc| lc.is_ascii()) || c.to_uppercase().any(|uc| uc.is_ascii()))
+    is_email_format_char(c)
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{FF01}'..='\u{FF5E}'
+                | '\u{3000}'
+                | '\u{2126}'
+                | '\u{212A}'
+                | '\u{212B}'
+                | '\u{017F}'
+        )
 }
 
 /// Normalizes an email address for deduplication and DENIAL matching (junk, blocked,

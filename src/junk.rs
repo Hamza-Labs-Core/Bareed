@@ -36,6 +36,73 @@ pub const NOTE: &str = "Bareed moves mail from blocked senders to Junk after eac
 /// How long Bareed remembers a message it moved to Junk on sync.
 pub const FILTERED_DAYS: i64 = 90;
 
+/// Unmodified raw sender address straight from a message header or UI input (T1 & T2).
+/// Distinct type from [`TrustKey`] so callers cannot accidentally pass a pre-lowercased
+/// or pre-cleaned string into a trust or block check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawSender<'a>(&'a str);
+
+/// Validated, trust-eligible normalized sender key (T2).
+/// Can ONLY be constructed from a [`RawSender`] containing zero hidden, bidi,
+/// control, full-width, or spoofing characters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TrustKey(String);
+
+impl<'a> RawSender<'a> {
+    pub fn new(raw: &'a str) -> Self {
+        Self(raw)
+    }
+
+    pub fn from_message(msg: &'a Value) -> Self {
+        Self(
+            msg.pointer("/from/emailAddress/address")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    }
+
+    pub fn as_raw(&self) -> &'a str {
+        self.0
+    }
+
+    /// Returns `Some(TrustKey)` ONLY if the unmodified raw sender has no hidden,
+    /// bidi, control, full-width, or spoofing characters (T2). Used by every
+    /// trust check (safe senders, load-pictures, contacts, correspondents,
+    /// trust-granting rules).
+    pub fn trust_key(&self) -> Option<TrustKey> {
+        if self.0.chars().any(crate::avatar::is_confusable_email_char) {
+            return None;
+        }
+        let cleaned = clean_raw(self.0);
+        if cleaned.is_empty()
+            || cleaned.len() > 320
+            || cleaned.chars().any(crate::avatar::is_confusable_email_char)
+        {
+            return None;
+        }
+        Some(TrustKey(cleaned.to_lowercase()))
+    }
+
+    /// Returns `Some(TrustKey)` ONLY if the unmodified raw sender is a clean,
+    /// structurally valid email address eligible for trust matching.
+    pub fn trust_address(&self) -> Option<TrustKey> {
+        normalize_address(self.0).map(TrustKey)
+    }
+
+    /// Returns the denial/block comparison address: accepts clean addresses AND
+    /// strips hidden/bidi/control chars and folds spoofing look-alikes so an
+    /// attacker can never evade a block list (T1 & T2).
+    pub fn block_key(&self) -> Option<String> {
+        normalize_address(self.0).or_else(|| denial_normalize_address(self.0))
+    }
+}
+
+impl TrustKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// An account's blocked and safe senders: addresses, or domains written
 /// `@example.com`, lower case.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -182,24 +249,26 @@ impl Senders {
     /// address entry decides first, then the domain entries; at each level
     /// safe beats blocked.
     ///
-    /// Security direction (R2): addresses containing hidden, bidi, control, or
-    /// look-alike characters NEVER match `safe` (exact or domain), while still
-    /// matching `blocked` (exact or domain) via `denial_normalize_address`.
-    fn verdict(&self, address: &str) -> Option<bool> {
-        if let Some(a) = normalize_address(address) {
-            if self.safe.iter().any(|e| e == &a) {
+    /// Security direction (T1 & T2): takes [`RawSender`] directly. Addresses
+    /// containing hidden, bidi, control, full-width, or spoofing characters
+    /// NEVER match `safe` (exact or domain), while still matching `blocked`
+    /// (exact or domain) via `RawSender::block_key`.
+    fn verdict_raw(&self, raw: RawSender<'_>) -> Option<bool> {
+        if let Some(a) = raw.trust_address() {
+            let a = a.as_str();
+            if self.safe.iter().any(|e| e == a) {
                 return Some(false);
             }
-            if self.blocked.iter().any(|e| e == &a) {
+            if self.blocked.iter().any(|e| e == a) {
                 return Some(true);
             }
-            let domain = |list: &[String]| list.iter().any(|e| e.starts_with('@') && covers(e, &a));
+            let domain = |list: &[String]| list.iter().any(|e| e.starts_with('@') && covers(e, a));
             if domain(&self.safe) {
                 return Some(false);
             }
             return domain(&self.blocked).then_some(true);
         }
-        let d = denial_normalize_address(address)?;
+        let d = raw.block_key()?;
         if self.blocked.iter().any(|e| e == &d) {
             return Some(true);
         }
@@ -208,19 +277,30 @@ impl Senders {
             .any(|e| e.starts_with('@') && covers(e, &d))
             .then_some(true)
     }
+    /// The single trust decision on `Senders`: true iff `raw` is trust-eligible
+    /// and covered by `safe` (with exact-over-domain precedence).
+    pub fn sender_may_be_trusted(&self, raw: RawSender<'_>) -> bool {
+        self.verdict_raw(raw) == Some(false)
+    }
+    /// The single block decision on `Senders`: true iff `raw` (including hidden
+    /// or spoofing look-alike variants) is covered by `blocked`.
+    pub fn sender_is_blocked(&self, raw: RawSender<'_>) -> bool {
+        self.verdict_raw(raw) == Some(true)
+    }
     pub fn is_safe(&self, address: &str) -> bool {
-        self.verdict(address) == Some(false)
+        self.sender_may_be_trusted(RawSender::new(address))
     }
     pub fn is_blocked(&self, address: &str) -> bool {
-        self.verdict(address) == Some(true)
+        self.sender_is_blocked(RawSender::new(address))
     }
     /// If `address` is blocked by a domain entry (e.g. `@example.com`) rather than
     /// an exact address entry, returns that matching domain entry.
     pub fn blocking_domain(&self, address: &str) -> Option<&str> {
-        if !self.is_blocked(address) {
+        let raw = RawSender::new(address);
+        if !self.sender_is_blocked(raw) {
             return None;
         }
-        let a = normalize_address(address).or_else(|| denial_normalize_address(address))?;
+        let a = raw.block_key()?;
         if self.blocked.iter().any(|e| e == &a) {
             return None;
         }
@@ -391,7 +471,10 @@ pub fn filter(mut actions: Vec<Value>, msg: &Value, senders: &Senders, junk: Opt
     let Some(junk) = junk.filter(|j| !j.is_empty()) else {
         return (actions, false);
     };
-    let block = !spare_safe(&mut actions, msg, senders, junk) && !before && senders.is_blocked(&sender(msg));
+    // T1: pass the unmodified RawSender straight to block & trust checks so hidden-char
+    // blocked senders never become "" via sender(msg) and slip past into Inbox.
+    let raw = RawSender::from_message(msg);
+    let block = !spare_safe(&mut actions, msg, senders, junk) && !before && senders.sender_is_blocked(raw);
     if block {
         actions.push(move_to(junk, None));
     }
@@ -403,7 +486,13 @@ pub fn filter(mut actions: Vec<Value>, msg: &Value, senders: &Senders, junk: Opt
 pub fn identity_basis(msg: &Value) -> String {
     let id = val(msg, "/internetMessageId").trim().to_lowercase();
     if id.is_empty() {
-        format!("from:{}\n{}\n{}", sender(msg), val(msg, "/receivedDateTime"), val(msg, "/subject"))
+        let from = sender(msg);
+        let from = if from.is_empty() {
+            RawSender::from_message(msg).as_raw().trim().to_owned()
+        } else {
+            from
+        };
+        format!("from:{from}\n{}\n{}", val(msg, "/receivedDateTime"), val(msg, "/subject"))
     } else {
         format!("id:{id}")
     }
@@ -434,7 +523,7 @@ pub fn is_junk_destination(target: &str, junk: &str) -> bool {
 /// Drops the moves to Junk folder `junk` from a safe sender's actions;
 /// returns whether the sender is safe.
 pub fn spare_safe(actions: &mut Vec<Value>, msg: &Value, senders: &Senders, junk: &str) -> bool {
-    let safe = senders.is_safe(&sender(msg));
+    let safe = senders.sender_may_be_trusted(RawSender::from_message(msg));
     if safe {
         actions.retain(|a| {
             !(a["type"] == "move" && a["value"].as_str().is_some_and(|v| is_junk_destination(v, junk)))
@@ -896,5 +985,127 @@ mod tests {
             store.is_picture_blocked(&acct, "b\u{200B}ad@evil.test").unwrap(),
             "ZWSP look-alike must STILL match picture block list"
         );
+    }
+
+    #[test]
+    fn t1_incoming_filter_lands_hidden_char_blocked_sender_in_junk_and_blocks_rule_send() {
+        // 1. Real incoming sync path: block bad@evil.test, receive b\u{200B}ad@evil.test via
+        //    Store::merge_incoming_synced -> must land in Junk!
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.seed().unwrap();
+        let acct = store.accounts().unwrap()[0].id.clone();
+        assert!(store.set_blocked_sender(&acct, "bad@evil.test", true).unwrap());
+
+        let meta = store.sync_meta(&acct);
+        let empty_bridge = std::collections::HashSet::new();
+        let incoming_msg = json!({
+            "folder": "inbox",
+            "from": {"emailAddress": {"name": "Bad", "address": "b\u{200B}ad@evil.test"}},
+            "subject": "Hidden char spam",
+            "receivedDateTime": "2026-12-20T10:00:00Z",
+            "internetMessageId": "<t1-hidden-1@evil.test>",
+            "body": {"content": "Buy now"},
+        });
+        let id = store
+            .merge_incoming_synced(
+                &acct,
+                "remote-t1-1",
+                &incoming_msg,
+                &[],
+                Some("junk"),
+                &empty_bridge,
+                &meta,
+            )
+            .unwrap();
+        let stored = store.record(&acct, "Mail", &id).unwrap();
+        assert_eq!(
+            stored["folder"].as_str(),
+            Some("junk"),
+            "T1: blocked sender with hidden ZWSP arriving via incoming sync MUST land in Junk"
+        );
+
+        // 2. Direct junk::filter check with hidden-char blocked sender.
+        let senders = Senders {
+            blocked: vec!["bad@evil.test".into()],
+            safe: vec![],
+        };
+        let (acts, moved) = filter(vec![], &incoming_msg, &senders, Some("junk"), false);
+        assert!(moved, "T1: junk::filter must move b\\u{{200B}}ad@evil.test to Junk");
+        assert!(acts.iter().any(|a| a["type"] == "move" && a["value"] == "junk"));
+
+        // 3. Rule send-safety check must also refuse forwarding/replying to b\u{200B}ad@evil.test.
+        let rule = json!({"activeSince": 0});
+        let fwd = json!({"type": "forward", "value": "other@example.test"});
+        let cfg = json!({"id": acct, "email": "me@example.test", "provider": "sample"});
+        let mut msg_for_rule = incoming_msg.clone();
+        msg_for_rule["loopHeaders"] = json!(crate::rules::LOOP_HEADERS_VERSION);
+        assert_eq!(
+            crate::rules::check_send_safety(
+                &fwd,
+                &rule,
+                &msg_for_rule,
+                &cfg,
+                &senders,
+                &["me@example.test".into()],
+                true,
+            ),
+            Err(crate::rules::SkipReason::BlockedSender),
+            "T1: check_send_safety must refuse blocked sender with hidden character"
+        );
+    }
+
+    #[test]
+    fn t3_german_eszett_and_turkish_dotless_i_stay_valid_and_match_saved_entries() {
+        // German ß and Turkish ı must stay valid, never refused, and never equal ASCII ss / i.
+        for intl in ["straße@example.de", "ışık@example.tr"] {
+            assert!(
+                crate::avatar::address_photo_eligible(intl),
+                "T3: international address {intl} must remain photo-eligible"
+            );
+            assert!(
+                crate::provider::mime::recipients(intl).is_ok(),
+                "T3: international address {intl} must be accepted by mime::recipients"
+            );
+            assert_eq!(
+                normalize_address(intl).as_deref(),
+                Some(intl),
+                "T3: normalize_address must accept {intl}"
+            );
+        }
+
+        // Existing saved safe & blocked entries with ß and ı must keep matching after round-trip!
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.seed().unwrap();
+        let acct = store.accounts().unwrap()[0].id.clone();
+        let saved = Senders {
+            safe: vec!["straße@example.de".into()],
+            blocked: vec!["ışık@example.tr".into()],
+        };
+        store.set_junk_senders(&acct, &saved).unwrap();
+        let loaded = store.junk_senders(&acct).unwrap();
+
+        assert!(loaded.is_safe("straße@example.de"), "T3: saved ß safe sender must match");
+        assert!(!loaded.is_safe("strasse@example.de"), "T3: ß must never equal ASCII ss");
+        assert!(loaded.is_blocked("ışık@example.tr"), "T3: saved ı blocked sender must match");
+        assert!(!loaded.is_blocked("isik@example.tr"), "T3: ı must never equal ASCII i");
+
+        // Spoofing chars (Kelvin, long s, ZWSP, full-width) must STILL be refused for trust!
+        for spoof in [
+            "\u{212A}ate@example.com",
+            "\u{017F}am@example.com",
+            "a\u{200B}lice@example.com",
+            "\u{FF41}lice@example.com",
+        ] {
+            assert!(
+                !crate::avatar::address_photo_eligible(spoof),
+                "T3: spoof address {spoof:?} must stay refused"
+            );
+            assert!(
+                normalize_address(spoof).is_none(),
+                "T3: normalize_address must refuse spoof {spoof:?}"
+            );
+        }
     }
 }

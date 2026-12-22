@@ -350,24 +350,11 @@ fn read_selected(
 ) -> Result<Data> {
     match q {
         Query::EditDraft { account, id } => {
-            const MAX_EDITABLE_DRAFT_BYTES: usize = crate::rich_editor::MAX_DOC_BYTES;
-            // Allow JSON wrapper overhead around a <= 4 MiB richDoc (R3).
-            const MAX_EDITABLE_RICH_JSON_BYTES: usize = 16 << 20;
             let mut record = store.record(&account, "drafts", &id)?;
-            let body_bytes = record["body"].as_str().map_or(0, str::len);
-            let editor_bytes = record["editorText"].as_str().map_or(0, str::len);
-            let rich_bytes = record
-                .get("richDoc")
-                .and_then(|v| serde_json::to_string(v).ok())
-                .map_or(0, |s| s.len());
-            if body_bytes.max(editor_bytes) > MAX_EDITABLE_DRAFT_BYTES
-                || rich_bytes > MAX_EDITABLE_RICH_JSON_BYTES
-            {
-                return Err(
-                    crate::i18n::tr("This draft exceeds the native editor's current size limit.")
-                        .into(),
-                );
-            }
+            // T4: judge size on the editable document ONLY using the exact same
+            // validation function used at Save (`compose::finish`), so derived text
+            // (list markers, quotes, `[Picture]` expansions) never causes a refusal.
+            crate::rich_editor::RichDocument::validate_draft_for_editor(&record)?;
             if let Some(fields) = record.as_object_mut() {
                 fields.remove("quoteHtml");
                 fields.remove("quoteText");
@@ -604,11 +591,23 @@ fn read_selected(
                                     .flatten()
                                     .unwrap_or_default();
                             }
-                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
-                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                            // T2: keep raw sender unmodified (never lowercase before trust/block
+                            // decisions so Kelvin U+212A etc. can never fold into an allowed sender).
+                            let sender = fields
+                                .get("from")
+                                .and_then(|v| v.pointer("/emailAddress/address"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
                             let html = pictures.clone();
                             use sha2::{Digest, Sha256};
-                            let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
+                            let permission = consent.is_some_and(|(message, from)| {
+                                message == id
+                                    && (from.trim() == sender
+                                        || (crate::junk::RawSender::new(&sender).trust_key().is_some()
+                                            && from.trim().eq_ignore_ascii_case(&sender)))
+                            });
                             // Install the text in the same event-loop turn as the
                             // detail. Never wait for permission I/O or a decoder.
                             // Only mark `pictureJobPending = true` when `layout(&html)` actually

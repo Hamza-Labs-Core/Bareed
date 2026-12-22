@@ -158,6 +158,8 @@ fn fnv_u64(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// O(1) per-block layout cache key using the block's monotonic mutation version
+/// instead of hashing paragraph text on every keystroke (T7).
 fn block_layout_cache_key(
     block: &super::Block,
     plain_text_mode: bool,
@@ -167,60 +169,17 @@ fn block_layout_cache_key(
     picture_sizes: &HashMap<String, (u32, u32)>,
 ) -> u64 {
     let mut h = 14695981039346656037u64;
-    fnv_u64(&mut h, &[u8::from(plain_text_mode), u8::from(rtl), block.indent]);
-    let kind_tag: u8 = match block.kind {
-        BlockKind::Paragraph => 1,
-        BlockKind::Heading(n) => 10 + n,
-        BlockKind::BulletItem => 2,
-        BlockKind::NumberedItem => 3,
-        BlockKind::Quote => 4,
-        BlockKind::CodeBlock => 5,
-        BlockKind::HorizontalRule => 6,
-    };
-    let align_tag: u8 = match block.align {
-        TextAlign::Start => 0,
-        TextAlign::Left => 1,
-        TextAlign::Center => 2,
-        TextAlign::Right => 3,
-        TextAlign::Justify => 4,
-    };
-    fnv_u64(&mut h, &[kind_tag, align_tag]);
+    fnv_u64(&mut h, &block.version().to_le_bytes());
+    fnv_u64(&mut h, &[u8::from(plain_text_mode), u8::from(rtl)]);
     fnv_u64(&mut h, &content_w.to_bits().to_le_bytes());
     fnv_u64(&mut h, marker.as_bytes());
-    fnv_u64(&mut h, &[0xFF]);
-    fnv_u64(&mut h, block.text.as_bytes());
-    if !plain_text_mode {
+    // Include live decoded picture dimensions only when this block actually contains pictures.
+    if !plain_text_mode && !picture_sizes.is_empty() && block.text.contains(super::OBJECT_REPLACEMENT) {
         for s in &block.spans {
-            fnv_u64(&mut h, &s.start.to_le_bytes());
-            fnv_u64(&mut h, &s.end.to_le_bytes());
-            let flags = (u8::from(s.style.bold))
-                | (u8::from(s.style.italic) << 1)
-                | (u8::from(s.style.underline) << 2)
-                | (u8::from(s.style.strikethrough) << 3)
-                | (u8::from(s.style.code) << 4);
-            fnv_u64(&mut h, &[flags]);
-            fnv_u64(&mut h, &s.style.font_size.unwrap_or(0).to_le_bytes());
-            if let Some(fam) = &s.style.font_family {
-                fnv_u64(&mut h, fam.as_bytes());
-            }
-            if let Some(c) = s.style.color {
-                fnv_u64(&mut h, &c.to_le_bytes());
-            }
-            if let Some(bg) = s.style.highlight {
-                fnv_u64(&mut h, &bg.to_le_bytes());
-            }
-            if let Some(link) = &s.style.link {
-                fnv_u64(&mut h, link.as_bytes());
-            }
             if let Some(p) = &s.style.picture {
-                fnv_u64(&mut h, p.id.as_bytes());
-                fnv_u64(&mut h, p.alt.as_bytes());
                 if let Some((w, ht)) = picture_sizes.get(&p.id) {
                     fnv_u64(&mut h, &w.to_le_bytes());
                     fnv_u64(&mut h, &ht.to_le_bytes());
-                } else {
-                    fnv_u64(&mut h, &p.width.unwrap_or(0).to_le_bytes());
-                    fnv_u64(&mut h, &p.height.unwrap_or(0).to_le_bytes());
                 }
             }
         }
@@ -241,6 +200,8 @@ pub struct EditorLayout {
     affinity: Affinity,
     /// Number of blocks actually shaped (cache misses) during the most recent `rebuild` (Q9).
     last_rebuilt_blocks: usize,
+    /// Number of paragraph text bytes hashed during the most recent `rebuild` (0 with version keys, T7).
+    last_hashed_text_bytes: usize,
 }
 
 impl Default for EditorLayout {
@@ -266,11 +227,16 @@ impl EditorLayout {
             preferred_x: None,
             affinity: Affinity::Downstream,
             last_rebuilt_blocks: 0,
+            last_hashed_text_bytes: 0,
         }
     }
 
     pub fn last_rebuilt_blocks(&self) -> usize {
         self.last_rebuilt_blocks
+    }
+
+    pub fn last_hashed_text_bytes(&self) -> usize {
+        self.last_hashed_text_bytes
     }
 
     pub fn viewport_width(&self) -> f32 {
@@ -302,7 +268,7 @@ impl EditorLayout {
         let mut y = PAD_Y;
         let mut rebuilt_count = 0usize;
 
-        for (bi, block) in doc.blocks.iter().enumerate() {
+        for (bi, block) in doc.blocks().iter().enumerate() {
             let rtl = block.resolved_rtl(doc.default_rtl);
             if block.kind == BlockKind::HorizontalRule {
                 let hr_h = 18.0;
@@ -606,7 +572,7 @@ impl EditorLayout {
     /// Triple-click paragraph selection at `(x, y)`.
     pub fn block_selection_at(&self, doc: &RichDocument, x: f32, y: f32) -> DocSelection {
         let pos = self.hit_test(x, y);
-        let end = doc.blocks.get(pos.block).map_or(0, |b| b.text.len());
+        let end = doc.blocks().get(pos.block).map_or(0, |b| b.text.len());
         DocSelection {
             anchor: DocPos::new(pos.block, 0),
             focus: DocPos::new(pos.block, end),
@@ -679,14 +645,14 @@ impl EditorLayout {
         // next paragraph and moving visually right retreats to the previous paragraph.
         let forward_block = right ^ bl.rtl;
         let target = if forward_block {
-            if pos.block + 1 < doc.blocks.len() {
+            if pos.block + 1 < doc.blocks().len() {
                 DocPos::new(pos.block + 1, 0)
             } else {
                 pos
             }
         } else if pos.block > 0 {
             let prev = pos.block - 1;
-            DocPos::new(prev, doc.blocks[prev].text.len())
+            DocPos::new(prev, doc.blocks()[prev].text.len())
         } else {
             pos
         };
@@ -744,8 +710,8 @@ impl EditorLayout {
                 pos.block + 1
             } else {
                 // Already on the last block: jump to document end.
-                let last = doc.blocks.len() - 1;
-                let target = DocPos::new(last, doc.blocks[last].text.len());
+                let last = doc.blocks().len() - 1;
+                let target = DocPos::new(last, doc.blocks()[last].text.len());
                 let anchor = if extend { doc.selection.anchor } else { target };
                 doc.set_selection(DocSelection {
                     anchor,
@@ -855,7 +821,7 @@ impl EditorLayout {
             if bl.y > view_bottom {
                 break;
             }
-            let Some(block) = doc.blocks.get(bi) else {
+            let Some(block) = doc.blocks().get(bi) else {
                 continue;
             };
             out.painted_blocks += 1;

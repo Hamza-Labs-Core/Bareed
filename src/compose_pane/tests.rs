@@ -1313,9 +1313,9 @@ fn p2_18_tab_exits_ordinary_paragraphs_and_ctrl_enter_works_form_wide() {
     // Inside a bullet list, Tab indents and Shift+Tab outdents.
     handle_action(id, "bullets", "");
     assert!(handle_key_pressed(id, &char::from(Key::Tab).to_string(), false, false, false));
-    assert_eq!(with_session(id, |s| s.doc.blocks[0].indent).unwrap(), 1);
+    assert_eq!(with_session(id, |s| s.doc.blocks()[0].indent).unwrap(), 1);
     assert!(handle_key_pressed(id, &char::from(Key::Tab).to_string(), false, true, false));
-    assert_eq!(with_session(id, |s| s.doc.blocks[0].indent).unwrap(), 0);
+    assert_eq!(with_session(id, |s| s.doc.blocks()[0].indent).unwrap(), 0);
 
     // N19: Ctrl+Enter works form-wide through the REAL Slint key binding
     // (`capture-key-pressed` on `ComposePane`), so removing the binding makes this test fail!
@@ -2518,7 +2518,7 @@ fn n14_long_draft_typing_perf_benchmark() {
             (
                 s.layout.last_rebuilt_blocks(),
                 s.last_painted_blocks,
-                s.doc.blocks.len(),
+                s.doc.blocks().len(),
                 s.chips_rev,
                 s.files_rev,
             )
@@ -3989,5 +3989,394 @@ fn r7_pasting_tab_terminated_address_stays_invalid_while_newline_list_splits() {
     assert!(
         crate::provider::mime::recipients("alice@example.com\t").is_err(),
         "mime::recipients must reject trailing tab"
+    );
+}
+
+#[test]
+fn t4_every_saved_draft_near_limit_with_lists_quotes_pictures_and_formatting_reopens_identical() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let acct = store.accounts().unwrap()[0].id.clone();
+    let mut pic_job = None;
+
+    // Case 1: Near-4 MiB document with numbered lists + quoteText whose derived `body`
+    //         exceeds 4 MiB even though the editable richDoc is within 4 MiB!
+    let mut list_doc = RichDocument::new();
+    let line = "x".repeat(400);
+    // 10,000 blocks * 400 bytes + 9,999 separators = 4,009,999 bytes (< 4,194,304 = 4 MiB),
+    // while numbered list prefixes ("1. " .. "10000. ") + 250 KiB quoteText push derived `body` > 4.3 MiB!
+    let mut raw_text = String::with_capacity(4_010_000);
+    for i in 0..10_000 {
+        if i > 0 {
+            raw_text.push('\n');
+        }
+        raw_text.push_str(&line);
+    }
+    list_doc.try_insert_text(&raw_text).unwrap();
+    list_doc.select_all();
+    list_doc.toggle_list(crate::rich_editor::BlockKind::NumberedItem);
+    assert!(list_doc.total_bytes() <= crate::rich_editor::MAX_DOC_BYTES);
+
+    let mut draft1 = json!({
+        "to": "bob@example.test",
+        "subject": "T4 list + quote near limit",
+        "quoteText": "Q".repeat(250_000),
+        "quoteHtml": format!("<p>{}</p>", "Q".repeat(250_000)),
+        "quoted": true,
+    });
+    list_doc.save_to_draft(&mut draft1);
+    crate::compose::finish(&mut draft1).expect("T4: saving near-limit list+quote draft must succeed");
+    assert!(
+        draft1["body"].as_str().unwrap().len() > crate::rich_editor::MAX_DOC_BYTES,
+        "test setup: derived body must exceed 4 MiB so we actually test the derived-text bug"
+    );
+    let stored1 = store.store_item(&acct, "drafts", draft1, false).unwrap();
+    let id1 = crate::store::val(&stored1, "/id");
+
+    // Reopen through the REAL reader::Query::EditDraft entry point -> MUST succeed and match identically!
+    let reopened1 = crate::reader::read(
+        &store,
+        crate::reader::Query::EditDraft {
+            account: acct.clone(),
+            id: id1,
+        },
+        1,
+        &mut pic_job,
+        || false,
+    )
+    .expect("T4: any draft Save accepts must reopen cleanly through reader::Query::EditDraft");
+    let rec1 = match reopened1 {
+        crate::reader::Data::EditDraft(v) => v,
+        _ => panic!("expected EditDraft"),
+    };
+    let doc1_back = RichDocument::try_open_from_draft(
+        rec1["editorText"].as_str().unwrap_or(""),
+        &rec1,
+    )
+    .expect("T4: reopened near-limit list+quote draft must open in RichDocument");
+    assert_eq!(doc1_back.to_plain_text(), list_doc.to_plain_text());
+
+    // Case 2: Near-4 MiB document with inline pictures (\u{FFFC} -> "[Picture]" expands editorText > 4 MiB).
+    let mut pic_doc = RichDocument::new();
+    let base_pad = "p".repeat(crate::rich_editor::MAX_DOC_BYTES - 120);
+    pic_doc.try_insert_text(&base_pad).unwrap();
+    let mut atts = Vec::new();
+    for i in 0..30 {
+        let pid = format!("t4-pic-{i}");
+        pic_doc.try_insert_picture(&pid, "img", Some(10), Some(10)).unwrap();
+        atts.push(json!({
+            "fileId": pid,
+            "name": format!("p{i}.png"),
+            "isInline": true,
+            "contentId": format!("{pid}@bareed"),
+            "contentBytes": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, tiny_png_bytes()),
+        }));
+    }
+    let mut draft2 = json!({
+        "to": "bob@example.test",
+        "subject": "T4 pictures near limit",
+        "attachments": atts,
+    });
+    pic_doc.save_to_draft(&mut draft2);
+    crate::compose::finish(&mut draft2).expect("T4: saving near-limit inline pictures draft must succeed");
+    assert!(
+        draft2["editorText"].as_str().unwrap().len() > crate::rich_editor::MAX_DOC_BYTES,
+        "test setup: derived editorText with [Picture] markers must exceed 4 MiB"
+    );
+    let stored2 = store.store_item(&acct, "drafts", draft2, false).unwrap();
+    let id2 = crate::store::val(&stored2, "/id");
+    let reopened2 = crate::reader::read(
+        &store,
+        crate::reader::Query::EditDraft {
+            account: acct.clone(),
+            id: id2,
+        },
+        2,
+        &mut pic_job,
+        || false,
+    )
+    .expect("T4: near-limit draft with inline pictures must reopen cleanly");
+    let rec2 = match reopened2 {
+        crate::reader::Data::EditDraft(v) => v,
+        _ => panic!("expected EditDraft"),
+    };
+    let doc2_back = RichDocument::try_open_from_draft(
+        rec2["editorText"].as_str().unwrap_or(""),
+        &rec2,
+    )
+    .expect("T4: reopened inline pictures draft must open identically");
+    assert_eq!(doc2_back.pictures(), pic_doc.pictures());
+    assert_eq!(doc2_back.to_plain_text(), pic_doc.to_plain_text());
+
+    // Case 3: A richDoc whose JSON exceeds 16 MiB must be refused at SAVE time (compose::finish),
+    //         so Save never accepts a draft that EditDraft cannot reopen!
+    let huge_spans: Vec<Value> = (0..180_000)
+        .map(|i| {
+            json!({
+                "start": i,
+                "end": i + 1,
+                "style": {
+                    "bold": true,
+                    "fontFamily": "Times New Roman",
+                    "link": "https://example.test/very-long-link-path-for-json-cap-check"
+                }
+            })
+        })
+        .collect();
+    let mut draft3 = json!({
+        "to": "bob@example.test",
+        "subject": "T4 huge richDoc JSON",
+        "richDoc": {
+            "version": 1,
+            "plainTextMode": false,
+            "blocks": [{"text": "a".repeat(180_000), "spans": huge_spans}]
+        }
+    });
+    assert!(
+        serde_json::to_string(&draft3["richDoc"]).unwrap().len() > (16 << 20),
+        "test setup: richDoc JSON must exceed 16 MiB"
+    );
+    assert!(
+        crate::compose::finish(&mut draft3).is_err(),
+        "T4: Save (compose::finish) must refuse richDoc JSON exceeding the 16 MiB cap"
+    );
+}
+
+#[test]
+fn t5_spelling_replacement_respects_size_limit_and_reports_refusal() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+
+    let id = open_draft(sample_init("a1", "sample"), None);
+    with_session(id, |s| {
+        s.doc.select_all();
+        s.doc.backspace();
+        let pad = crate::rich_editor::MAX_DOC_BYTES - 4;
+        s.doc.try_insert_text(&format!("wrng{}", "a".repeat(pad))).unwrap();
+        assert_eq!(s.doc.total_bytes(), crate::rich_editor::MAX_DOC_BYTES);
+        let rev = s.doc.revision();
+        s.active_spell = Some((
+            crate::rich_editor::layout::SpellHitRect {
+                block: 0,
+                start: 0,
+                end: 4,
+                word: "wrng".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 30.0,
+                h: 16.0,
+            },
+            rev,
+            vec!["muchlongerword".into()],
+        ));
+    });
+
+    handle_apply_spell(id, "muchlongerword");
+
+    let (bytes, starts_wrng, status) = with_session(id, |s| {
+        (
+            s.doc.total_bytes(),
+            s.doc.to_plain_text().starts_with("wrng"),
+            s.status.clone(),
+        )
+    })
+    .unwrap();
+    assert!(
+        bytes <= crate::rich_editor::MAX_DOC_BYTES,
+        "T5: spelling replacement must never push document past MAX_DOC_BYTES ({bytes})"
+    );
+    assert!(starts_wrng, "T5: refused spelling replacement must leave original word untouched");
+    assert!(
+        !status.is_empty(),
+        "T5: refused spelling replacement must tell the user in session status"
+    );
+}
+
+#[test]
+fn t6_legacy_crlf_draft_preserves_formatting_and_inline_pictures_through_edit_save_reopen_send() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let acct = ws.current().id.clone();
+
+    // Legacy draft with Windows CRLF line endings, Bold span, and inline Picture span.
+    let editor_text = "Intro\r\n[Picture]\r\nImportant";
+    let pic_start = editor_text.find("[Picture]").unwrap();
+    let pic_end = pic_start + "[Picture]".len();
+    let bold_start = editor_text.find("Important").unwrap();
+    let bold_end = bold_start + "Important".len();
+    let pic_id = "legacy-crlf-pic";
+    let png_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        tiny_png_bytes(),
+    );
+
+    let stored = store
+        .store_item(
+            &acct,
+            "drafts",
+            json!({
+                "to": "bob@example.test",
+                "subject": "T6 CRLF legacy draft",
+                "body": editor_text,
+                "editorText": editor_text,
+                "formats": [
+                    {"start": pic_start, "end": pic_end, "style": "Picture", "value": pic_id},
+                    {"start": bold_start, "end": bold_end, "style": "Bold", "value": ""}
+                ],
+                "attachments": [{
+                    "fileId": pic_id,
+                    "name": "photo.png",
+                    "contentType": "image/png",
+                    "size": tiny_png_bytes().len(),
+                    "isInline": true,
+                    "contentId": format!("{pic_id}@bareed"),
+                    "contentBytes": png_b64,
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+    let stored_id = crate::store::val(&stored, "/id");
+
+    // 1. Open via real Workspace Edit -> Query::EditDraft.
+    ws.refresh(&ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let folders = ui.get_folders();
+    let draft_idx = (0..folders.row_count())
+        .find(|&i| folders.row_data(i).unwrap().name.as_str() == "Drafts")
+        .unwrap();
+    ws.pick_folder(draft_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let rows = ui.get_rows();
+    let row_idx = (0..rows.row_count())
+        .find(|&i| rows.row_data(i).unwrap().title.as_str().contains("T6 CRLF legacy draft"))
+        .unwrap();
+    ws.pick(row_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+
+    ws.command("Edit", &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let sid = SESSIONS
+        .with(|s| {
+            s.borrow()
+                .iter()
+                .find(|d| d.draft_id.as_deref() == Some(stored_id.as_str()))
+                .map(|d| d.id)
+        })
+        .expect("T6 draft must open");
+
+    let (pics_on_open, html_on_open) = with_session(sid, |s| {
+        (s.doc.pictures(), s.doc.to_html().unwrap())
+    })
+    .unwrap();
+    assert_eq!(
+        pics_on_open,
+        vec![pic_id.to_owned()],
+        "T6: CRLF legacy draft must preserve inline picture on open"
+    );
+    assert!(
+        html_on_open.contains("<b>Important</b>"),
+        "T6: CRLF legacy draft must preserve Bold formatting on open, got: {html_on_open}"
+    );
+
+    // 2. Edit, save via real jobs::execute, close, reopen, and send!
+    with_session(sid, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.try_insert_text(" edited").unwrap();
+        s.mark_dirty();
+    });
+    trigger_save(sid, false);
+    let (_, _, save_req, _, _) = jobs.borrow_mut().remove(0);
+    let saved = crate::jobs::execute(&store, &acct, save_req).unwrap();
+    assert!(saved["error"].is_null(), "save error: {saved}");
+    on_job_done(sid, "draft", false, Ok(saved));
+    close_all();
+
+    // 3. Reopen saved draft and verify picture + bold formatting survived.
+    ws.pick(row_idx, &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    ws.command("Edit", &ui).unwrap();
+    pump_reader(&mut ws, &ui, &store);
+    let sid2 = SESSIONS
+        .with(|s| {
+            s.borrow()
+                .iter()
+                .find(|d| d.draft_id.as_deref() == Some(stored_id.as_str()))
+                .map(|d| d.id)
+        })
+        .expect("T6 draft must reopen after save");
+    let (pics_reopen, html_reopen) = with_session(sid2, |s| {
+        (s.doc.pictures(), s.doc.to_html().unwrap())
+    })
+    .unwrap();
+    assert_eq!(pics_reopen, vec![pic_id.to_owned()]);
+    assert!(html_reopen.contains("<b>Important edited</b>"), "{html_reopen}");
+    assert!(html_reopen.contains(&format!("cid:{pic_id}@bareed")), "{html_reopen}");
+
+    // 4. Send through real jobs::execute and confirm picture + formatting survived into Sent!
+    handle_action(sid2, "send", "");
+    let (_, _, send_req, _, _) = jobs.borrow_mut().remove(0);
+    let sent = crate::jobs::execute(&store, &acct, send_req).unwrap();
+    assert!(sent["error"].is_null(), "send error: {sent}");
+    let mut cfg = store.config(&acct).unwrap();
+    let sent_folder = Store::folder_with_role(&mut cfg, "sent").unwrap_or_else(|| "Sent".into());
+    let sent_ids = store.folder_message_ids(&acct, &sent_folder).unwrap();
+    let sent_msg = sent_ids
+        .iter()
+        .filter_map(|mid| store.record(&acct, "Mail", mid).ok())
+        .find(|m| crate::store::val(m, "/subject") == "T6 CRLF legacy draft")
+        .expect("sent message must appear in Sent folder");
+    let sent_html = sent_msg["pictureHtml"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| sent_msg["html"].as_str())
+        .unwrap_or("");
+    assert!(
+        sent_html.contains(&format!("cid:{pic_id}@bareed")),
+        "T6: sent message must keep inline picture cid, got html={sent_html:?}"
+    );
+    assert!(
+        sent_html.contains("<b>Important edited</b>"),
+        "T6: sent message must keep bold formatting, got html={sent_html:?}"
+    );
+    let sent_atts = sent_msg["attachments"].as_array().expect("sent attachments");
+    assert!(
+        sent_atts.iter().any(|a| a["contentId"] == format!("{pic_id}@bareed")),
+        "T6: sent message must carry the inline picture attachment bytes"
+    );
+}
+
+#[test]
+fn t9_live_recipient_input_with_tab_blocks_send_without_trimming() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, jobs, _statuses) = install_controlled_host(&ui);
+
+    let id = open_draft(sample_init("a1", "sample"), None);
+    // Live recipient text (no trailing ';' or ',') with a tab must STILL be flagged invalid!
+    with_session(id, |s| {
+        s.apply_recipient_input(0, "alice@example.com\t");
+    });
+    assert!(
+        with_session(id, |s| s.has_invalid_recipients()).unwrap(),
+        "T9: live recipient input ending in \\t must report has_invalid_recipients() == true"
+    );
+    handle_action(id, "send", "");
+    assert!(
+        jobs.borrow().is_empty(),
+        "T9: Send must be blocked when live recipient input contains a tab"
     );
 }

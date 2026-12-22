@@ -908,6 +908,11 @@ impl Conditions {
         if self.none {
             return false;
         }
+        // T2: check sender trust eligibility ONCE per message before evaluating ANY
+        // trust-granting rule, whatever its conditions (including any-of subject rules).
+        if self.trust_granting && crate::junk::RawSender::from_message(msg).trust_key().is_none() {
+            return false;
+        }
         let tg = self.trust_granting;
         let mut others = self.others.iter().map(|c| c.hit(msg, now_micros, tg));
         let pass = if self.any { others.any(|hit| hit) } else { others.all(|hit| hit) };
@@ -1880,10 +1885,13 @@ pub fn check_send_safety(
     if !is_new_for_rule(rule, msg, confirmed_manual_run) {
         return Err(SkipReason::BeforeRuleActive);
     }
-    let from = crate::junk::sender(msg);
-    if !from.is_empty() && senders.is_blocked(&from) {
+    // T1: pass unmodified RawSender to every block decision so hidden-char senders
+    // never slip past check_send_safety.
+    let raw_from = crate::junk::RawSender::from_message(msg);
+    if senders.sender_is_blocked(raw_from) {
         return Err(SkipReason::BlockedSender);
     }
+    let from = crate::junk::sender(msg);
     let folder = crate::store::val(msg, "/folder");
     let provider = crate::pictures::ReceivingProvider::from_account_config(config);
     let (folder_role, _) = crate::pictures::folder_role_and_source_in_config(config, &folder);
@@ -1905,7 +1913,7 @@ pub fn check_send_safety(
         pi.trusted_auth_host =
             crate::pictures::trusted_host_name(&crate::store::val(config, "/imapHost"))
                 .unwrap_or_default();
-        pi.sender_blocked = !from.is_empty() && senders.is_blocked(&from);
+        pi.sender_blocked = senders.sender_is_blocked(raw_from);
         if crate::pictures::classify_message_policy(&pi).0 {
             return Err(SkipReason::Suspicious);
         }
@@ -3026,5 +3034,46 @@ Bcc: keep-this-body-line@example.test\r\n";
                 "confusable sender must NOT match trust-granting domain rule {trust_action}"
             );
         }
+    }
+
+    #[test]
+    fn t2_any_of_trust_rule_blocks_confusable_sender_even_when_subject_matches() {
+        let now = Utc::now().timestamp_micros();
+        let any_not_junk_rule = json!({
+            "id": "r-any-trust",
+            "enabled": true,
+            "mode": "any",
+            "conditions": [
+                {"field": "sender", "op": "equals", "value": "alice@example.com"},
+                {"field": "subject", "op": "contains", "value": "Urgent"}
+            ],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "inbox", "report": "notJunk"}],
+        });
+        let spoof_msg = json!({
+            "id": "m-spoof",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "a\u{200B}lice@example.com"}},
+            "subject": "Urgent invoice",
+        });
+        let clean_msg = json!({
+            "id": "m-clean",
+            "folder": "junk",
+            "from": {"emailAddress": {"address": "bob@example.com"}},
+            "subject": "Urgent invoice",
+        });
+
+        assert!(
+            Conditions::of(&any_not_junk_rule).meets(&clean_msg, now),
+            "clean sender should match any-of rule via subject"
+        );
+        assert!(
+            !Conditions::of(&any_not_junk_rule).meets(&spoof_msg, now),
+            "T2: any-of trust-granting rule must NOT match a confusable sender even via subject"
+        );
+        assert!(
+            matched_rules_in(&Value::Null, &[any_not_junk_rule], &spoof_msg).is_empty(),
+            "T2: matched_rules_in must never return a trust-granting rule for a confusable sender"
+        );
     }
 }

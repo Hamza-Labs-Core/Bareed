@@ -7,7 +7,7 @@
 use super::{
     sanitize_font_family, Block, BlockDir, BlockKind, DocPos, DocSelection, InlineStyle,
     PictureSpan, RichDocument, TextAlign, DEFAULT_FONT_SIZE, MAX_BLOCKS, MAX_DOC_BYTES,
-    MAX_HTML_BYTES, MAX_INDENT, OBJECT_REPLACEMENT,
+    MAX_HTML_BYTES, MAX_INDENT, MAX_RICH_JSON_BYTES, OBJECT_REPLACEMENT,
 };
 use crate::provider::mime;
 use crate::Result;
@@ -33,25 +33,60 @@ struct LegacySpan {
 }
 
 impl RichDocument {
-    /// Opens a stored draft for editing without silently truncating paragraphs or bytes (Q3).
-    /// Returns an error if the stored draft exceeds `MAX_BLOCKS` or `MAX_DOC_BYTES`,
-    /// leaving the stored draft untouched.
+    /// Single canonical draft-size validation used identically on Save (`compose::finish`)
+    /// and Reopen (`reader::Query::EditDraft`) (T4).
+    ///
+    /// Judges size ONLY on the editable document (never on derived `body` / `editorText`
+    /// that include list markers, `[Picture]` expansions, or appended `quoteText`), and
+    /// enforces the `MAX_RICH_JSON_BYTES` (16 MiB) JSON cap on both Save and Reopen.
+    pub fn validate_draft_for_editor(draft: &Value) -> Result<()> {
+        if let Some(rich_val) = draft.get("richDoc").filter(|v| v.is_object()) {
+            let rich_json_bytes = serde_json::to_string(rich_val)
+                .map_err(|_| crate::i18n::tr("This draft exceeds the native editor's current size limit."))?
+                .len();
+            if rich_json_bytes > MAX_RICH_JSON_BYTES {
+                return Err(
+                    crate::i18n::tr("This draft exceeds the native editor's current size limit.")
+                        .into(),
+                );
+            }
+            let stored: StoredRichDoc = serde_json::from_value(rich_val.clone()).map_err(|_| {
+                crate::i18n::tr("This draft exceeds the native editor's current size limit.")
+            })?;
+            let total_bytes = Self::blocks_total_bytes(&stored.blocks);
+            if Self::check_projected_size(stored.blocks.len(), total_bytes).is_err() {
+                return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
+            }
+            return Ok(());
+        }
+        // Legacy draft without `richDoc`: measure the editable source text only.
+        let source = draft["editorText"]
+            .as_str()
+            .or_else(|| draft["body"].as_str())
+            .unwrap_or("");
+        let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+        let block_count = normalized.split('\n').count();
+        if Self::check_projected_size(block_count, normalized.len()).is_err() {
+            return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
+        }
+        Ok(())
+    }
+
+    /// Opens a stored draft for editing without silently truncating paragraphs or bytes (Q3/T4).
+    /// Returns an error if the stored draft exceeds `MAX_BLOCKS`, `MAX_DOC_BYTES`, or
+    /// `MAX_RICH_JSON_BYTES`, leaving the stored draft untouched.
     pub fn try_open_from_draft(text: &str, draft: &Value) -> Result<Self> {
         let legacy_unmodified = draft["id"].is_string()
             && !draft["editorText"].is_string()
             && !draft["richDoc"].is_object();
 
-        if let Some(stored) = draft
-            .get("richDoc")
-            .and_then(|v| serde_json::from_value::<StoredRichDoc>(v.clone()).ok())
-        {
-            let total_bytes = Self::blocks_total_bytes(&stored.blocks);
-            if Self::check_projected_size(stored.blocks.len(), total_bytes).is_err() {
-                return Err(crate::i18n::tr("This draft is too large to open in the editor.").into());
-            }
+        if let Some(rich_val) = draft.get("richDoc").filter(|v| v.is_object()) {
+            Self::validate_draft_for_editor(draft)?;
+            let stored: StoredRichDoc = serde_json::from_value(rich_val.clone())
+                .map_err(|_| crate::i18n::tr("This draft is too large to open in the editor."))?;
             let mut doc = Self::new();
             doc.plain_text_mode = stored.plain_text_mode || draft["plainTextMode"] == true;
-            doc.blocks = sanitize_loaded_blocks(stored.blocks);
+            doc.set_loaded_blocks(sanitize_loaded_blocks(stored.blocks));
             doc.selection = DocSelection::collapsed(DocPos::new(0, 0));
             doc.legacy_unmodified = false;
             return Ok(doc);
@@ -89,7 +124,7 @@ impl RichDocument {
         {
             let mut doc = Self::new();
             doc.plain_text_mode = stored.plain_text_mode || draft["plainTextMode"] == true;
-            doc.blocks = sanitize_loaded_blocks(stored.blocks);
+            doc.set_loaded_blocks(sanitize_loaded_blocks(stored.blocks));
             doc.selection = DocSelection::collapsed(DocPos::new(0, 0));
             doc.legacy_unmodified = false;
             return doc;
@@ -580,95 +615,135 @@ fn sanitize_loaded_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
     blocks
 }
 
-/// Converts legacy `compose::Editor` byte-offset spans onto a `RichDocument`.
-fn apply_legacy_spans(doc: &mut RichDocument, raw_text: &str, legacy: &[LegacySpan]) {
-    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized != raw_text {
-        // Legacy offsets were computed against `raw_text`; only map when exact.
-        return;
-    }
-    // Compute each block's byte range in `raw_text`.
-    let mut block_ranges: Vec<(usize, usize)> = Vec::with_capacity(doc.blocks.len());
-    let mut pos = 0usize;
-    for b in &doc.blocks {
-        let end = pos + b.text.len();
-        block_ranges.push((pos, end));
-        pos = end + 1;
-    }
-
-    // First apply inline and block styles (excluding pictures, handled second because replacement shrinks "[Picture]").
-    for span in legacy {
-        if span.start >= span.end
-            || span.end > raw_text.len()
-            || !raw_text.is_char_boundary(span.start)
-            || !raw_text.is_char_boundary(span.end)
-            || span.style == "Picture"
-        {
-            continue;
+/// Builds a byte-offset translation table from `raw_text` to newline-normalized text
+/// (`\r\n` -> `\n`, `\r` -> `\n`) so legacy Windows CRLF drafts keep every formatting
+/// span and inline picture at its exact offset (T6).
+fn build_crlf_offset_map(raw_text: &str) -> Vec<usize> {
+    let bytes = raw_text.as_bytes();
+    let mut map = vec![0usize; bytes.len() + 1];
+    let mut i = 0usize;
+    let mut norm_pos = 0usize;
+    while i < bytes.len() {
+        map[i] = norm_pos;
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            map[i + 1] = norm_pos;
+            i += 2;
+            norm_pos += 1;
+        } else {
+            i += 1;
+            norm_pos += 1;
         }
-        for (bi, &(bstart, bend)) in block_ranges.iter().enumerate() {
-            if span.end <= bstart || span.start >= bend {
+    }
+    map[bytes.len()] = norm_pos;
+    map
+}
+
+/// Converts legacy `compose::Editor` byte-offset spans onto a `RichDocument`,
+/// translating offsets across `\r\n` / `\r` line-ending normalization (T6).
+fn apply_legacy_spans(doc: &mut RichDocument, raw_text: &str, legacy: &[LegacySpan]) {
+    let offset_map = build_crlf_offset_map(raw_text);
+    doc.with_loaded_blocks_mut(|blocks| {
+        // Compute each block's byte range in normalized text.
+        let mut block_ranges: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+        let mut pos = 0usize;
+        for b in blocks.iter() {
+            let end = pos + b.text.len();
+            block_ranges.push((pos, end));
+            pos = end + 1;
+        }
+
+        // First apply inline and block styles (excluding pictures, handled second because replacement shrinks "[Picture]").
+        for span in legacy {
+            if span.start >= span.end
+                || span.end > raw_text.len()
+                || !raw_text.is_char_boundary(span.start)
+                || !raw_text.is_char_boundary(span.end)
+                || span.style == "Picture"
+            {
                 continue;
             }
-            let local_a = span.start.saturating_sub(bstart);
-            let local_b = span.end.min(bend) - bstart;
-            match span.style.as_str() {
-                "Bullets" => doc.blocks[bi].kind = BlockKind::BulletItem,
-                "Numbers" => doc.blocks[bi].kind = BlockKind::NumberedItem,
-                "Bold" => doc.blocks[bi].map_style(local_a..local_b, |s| s.bold = true),
-                "Italic" => doc.blocks[bi].map_style(local_a..local_b, |s| s.italic = true),
-                "Underline" => doc.blocks[bi].map_style(local_a..local_b, |s| s.underline = true),
-                "Small" => doc.blocks[bi].map_style(local_a..local_b, |s| s.font_size = Some(11)),
-                "Large" => doc.blocks[bi].map_style(local_a..local_b, |s| s.font_size = Some(20)),
-                "Link" => {
-                    if let Ok(clean) = crate::provider::net::clean_link(&span.value) {
-                        doc.blocks[bi]
-                            .map_style(local_a..local_b, |s| s.link = Some(clean.clone()));
+            let n_start = offset_map[span.start];
+            let n_end = offset_map[span.end];
+            if n_start >= n_end {
+                continue;
+            }
+            for (bi, &(bstart, bend)) in block_ranges.iter().enumerate() {
+                if n_end <= bstart || n_start >= bend {
+                    continue;
+                }
+                let local_a = n_start.saturating_sub(bstart);
+                let local_b = n_end.min(bend) - bstart;
+                match span.style.as_str() {
+                    "Bullets" => {
+                        blocks[bi].kind = BlockKind::BulletItem;
+                        blocks[bi].touch();
                     }
+                    "Numbers" => {
+                        blocks[bi].kind = BlockKind::NumberedItem;
+                        blocks[bi].touch();
+                    }
+                    "Bold" => blocks[bi].map_style(local_a..local_b, |s| s.bold = true),
+                    "Italic" => blocks[bi].map_style(local_a..local_b, |s| s.italic = true),
+                    "Underline" => blocks[bi].map_style(local_a..local_b, |s| s.underline = true),
+                    "Small" => blocks[bi].map_style(local_a..local_b, |s| s.font_size = Some(11)),
+                    "Large" => blocks[bi].map_style(local_a..local_b, |s| s.font_size = Some(20)),
+                    "Link" => {
+                        if let Ok(clean) = crate::provider::net::clean_link(&span.value) {
+                            blocks[bi]
+                                .map_style(local_a..local_b, |s| s.link = Some(clean.clone()));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
 
-    // Now replace legacy "[Picture]" markers from back to front so earlier offsets stay valid.
-    let mut pics: Vec<&LegacySpan> = legacy
-        .iter()
-        .filter(|s| {
-            s.style == "Picture"
-                && s.start < s.end
-                && s.end <= raw_text.len()
-                && raw_text.is_char_boundary(s.start)
-                && raw_text.is_char_boundary(s.end)
-        })
-        .collect();
-    pics.sort_by_key(|s| std::cmp::Reverse(s.start));
-    for pic in pics {
-        for (bi, &(bstart, bend)) in block_ranges.iter().enumerate() {
-            if pic.start >= bstart && pic.end <= bend {
-                let la = pic.start - bstart;
-                let lb = pic.end - bstart;
-                if lb <= doc.blocks[bi].text.len() {
-                    doc.blocks[bi].delete_range(la, lb);
-                    let marker = OBJECT_REPLACEMENT.to_string();
-                    doc.blocks[bi].insert_styled(
-                        la,
-                        &marker,
-                        InlineStyle {
-                            picture: Some(PictureSpan {
-                                id: pic.value.clone(),
-                                alt: String::new(),
-                                width: None,
-                                height: None,
-                            }),
-                            ..Default::default()
-                        },
-                    );
+        // Now replace legacy "[Picture]" markers from back to front so earlier offsets stay valid.
+        let mut pics: Vec<(usize, usize, &str)> = legacy
+            .iter()
+            .filter_map(|s| {
+                if s.style == "Picture"
+                    && s.start < s.end
+                    && s.end <= raw_text.len()
+                    && raw_text.is_char_boundary(s.start)
+                    && raw_text.is_char_boundary(s.end)
+                {
+                    let na = offset_map[s.start];
+                    let nb = offset_map[s.end];
+                    (na < nb).then_some((na, nb, s.value.as_str()))
+                } else {
+                    None
                 }
-                break;
+            })
+            .collect();
+        pics.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (na, nb, pic_id) in pics {
+            for (bi, &(bstart, bend)) in block_ranges.iter().enumerate() {
+                if na >= bstart && nb <= bend {
+                    let la = na - bstart;
+                    let lb = nb - bstart;
+                    if lb <= blocks[bi].text.len() {
+                        blocks[bi].delete_range(la, lb);
+                        let marker = OBJECT_REPLACEMENT.to_string();
+                        blocks[bi].insert_styled(
+                            la,
+                            &marker,
+                            InlineStyle {
+                                picture: Some(PictureSpan {
+                                    id: pic_id.to_owned(),
+                                    alt: String::new(),
+                                    width: None,
+                                    height: None,
+                                }),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    break;
+                }
             }
         }
-    }
+    });
 }
 
 /// Extracts the HTML fragment from Windows `CF_HTML` clipboard format if present.
@@ -774,8 +849,7 @@ fn parse_sanitized_html_inner(
                 align,
                 dir,
                 indent: indent.min(MAX_INDENT),
-                text: String::new(),
-                spans: Vec::new(),
+                ..Default::default()
             });
         }
     }
@@ -848,8 +922,7 @@ fn parse_sanitized_html_inner(
                                         align,
                                         dir,
                                         indent,
-                                        text: String::new(),
-                                        spans: Vec::new(),
+                                        ..Default::default()
                                     });
                                 }
                             }

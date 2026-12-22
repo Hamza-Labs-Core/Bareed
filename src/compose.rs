@@ -390,6 +390,9 @@ pub fn finish(draft: &mut Value) -> Result<()> {
         }
     }
     if draft["richDoc"].is_object() {
+        // T4: enforce the exact same size + 16 MiB richDoc JSON validation at Save
+        // as on Reopen (`reader::Query::EditDraft`).
+        crate::rich_editor::RichDocument::validate_draft_for_editor(draft)?;
         let doc = crate::rich_editor::RichDocument::try_open_from_draft(
             draft["editorText"].as_str().unwrap_or(""),
             draft,
