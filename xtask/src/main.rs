@@ -243,23 +243,119 @@ fn package(target: &str) -> Result {
     Ok(())
 }
 
-/// Build the setup program with the packaged app embedded as its payload.
+/// Extracts the full git revision hash from a `cargo metadata` package `source`
+/// string (e.g. `git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=...#<40-hex>`).
+fn extract_git_rev(source: &str) -> Result<String> {
+    let (_, rev) = source
+        .rsplit_once('#')
+        .ok_or_else(|| format!("maktab-kit source has no #<rev>: {source}"))?;
+    if rev.len() < 7 || rev.len() > 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid maktab-kit git revision: {rev}").into());
+    }
+    Ok(rev.to_ascii_lowercase())
+}
+
+/// Locates the pinned `maktab-kit` git checkout and its full commit revision
+/// from `cargo metadata`.
+fn maktab_kit_checkout() -> Result<(std::path::PathBuf, String)> {
+    let meta = notices::metadata()?;
+    let pkg = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == "maktab-kit")
+        .ok_or("maktab-kit is not in cargo metadata")?;
+    let manifest = pkg["manifest_path"]
+        .as_str()
+        .ok_or("maktab-kit manifest_path missing")?;
+    let root = Path::new(manifest)
+        .parent()
+        .ok_or("invalid maktab-kit manifest_path")?
+        .to_owned();
+    let rev = match pkg["source"].as_str() {
+        Some(source) => extract_git_rev(source)?,
+        None => "local".to_owned(),
+    };
+    Ok((root, rev))
+}
+
+/// Returns the revision-isolated target directory `target/maktab-kit-setup/<rev>`
+/// and prunes any sibling folders/files from older kit revisions (including
+/// legacy un-scoped `release/`/`debug/` directories) so Cargo never links stale
+/// `maktab-kit` artifacts across revisions and CI caches stay bounded.
+fn kit_target_dir(base_target: &Path, rev: &str) -> Result<std::path::PathBuf> {
+    if rev.is_empty()
+        || !rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid kit target revision segment: {rev}").into());
+    }
+    let container = base_target.join("maktab-kit-setup");
+    fs::create_dir_all(&container)?;
+    for entry in fs::read_dir(&container)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(rev) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(container.join(rev))
+}
+
+/// Build the setup program with the packaged app embedded as its payload,
+/// using the pinned `maktab-kit` workspace (`maktab-setup` and `maktab-uninstall`).
 fn setup(target: &str, test: bool) -> Result {
+    if env::var_os("MAKTAB_SETUP_TEST_UI").is_some() {
+        return Err(
+            "MAKTAB_SETUP_TEST_UI must not be set in the environment when running `xtask setup` (shipped binaries must omit Slint debug info)."
+                .into(),
+        );
+    }
     let version = version()?;
     let dist = Path::new("dist");
     let folder = dist.join(format!("Bareed-{version}-{target}"));
-    let flags = ["--release", "--locked", "--features", "installer"];
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let (kit_root, kit_rev) = maktab_kit_checkout()?;
+    let kit_manifest = kit_root.join("Cargo.toml");
+    let base_target = fs::canonicalize("target")
+        .unwrap_or_else(|_| env::current_dir().unwrap().join("target"));
+    let kit_target = kit_target_dir(&base_target, &kit_rev)?;
+    let icon = fs::canonicalize("website/bareed.ico")?;
+    let uninstall_env = [
+        ("MAKTAB_UNINSTALL_APP", "Bareed"),
+        ("MAKTAB_UNINSTALL_APP_AR", "بريد"),
+        ("MAKTAB_UNINSTALL_VERSION", version.as_str()),
+        ("MAKTAB_UNINSTALL_URL", "https://bareed.hamzalabs.dev/"),
+        ("MAKTAB_UNINSTALL_LAYOUT", "versioned"),
+        ("MAKTAB_UNINSTALL_REGISTRY_KEY", "Bareed"),
+        ("MAKTAB_UNINSTALL_NAME", "BareedUninstall.exe"),
+        ("MAKTAB_UNINSTALL_PROFILE_SUBPATH", r"Bareed\Desktop"),
+        ("MAKTAB_UNINSTALL_APP_CONTAINER", "hamzalabs.bareed.attachmentviewer"),
+    ];
     if target == "windows-x64" {
         package(target)?;
         // Sign the app before the setup embeds it, so the installed copy is signed too.
         authenticode(&folder.join("Bareed.exe"))?;
         // The small uninstaller Settings > Apps runs ships in the app's folder.
-        let mut build = cmd(&cargo, &["build"]);
-        build.args(flags).args(["--bin", "bareed-uninstall"]);
+        let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-uninstall"]);
+        build
+            .arg("--manifest-path")
+            .arg(&kit_manifest)
+            .arg("--target-dir")
+            .arg(&kit_target)
+            .env_remove("MAKTAB_SETUP_TEST_UI")
+            .envs(uninstall_env)
+            .env("MAKTAB_UNINSTALL_ICON", &icon);
         status(build)?;
         let uninstaller = folder.join("BareedUninstall.exe");
-        copy("target/release/bareed-uninstall.exe", &uninstaller)?;
+        copy(kit_target.join("release/maktab-uninstall.exe"), &uninstaller)?;
         let size = fs::metadata(&uninstaller)?.len();
         println!("BareedUninstall.exe: {size} bytes, limit {MAX_UNINSTALLER}");
         if size > MAX_UNINSTALLER {
@@ -292,13 +388,21 @@ fn setup(target: &str, test: bool) -> Result {
         tar.into_inner()?.finish()?;
     }
     let payload = fs::canonicalize(&payload)?;
-    let flags = ["--release", "--locked", "--features", "installer", "--bin", "bareed-setup"];
-    let mut build = cmd(&cargo, &["build"]);
-    build.args(flags).env("BAREED_PAYLOAD", &payload);
+    let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-setup"]);
+    build
+        .arg("--manifest-path")
+        .arg(&kit_manifest)
+        .arg("--target-dir")
+        .arg(&kit_target)
+        .env_remove("MAKTAB_SETUP_TEST_UI")
+        .env("MAKTAB_SETUP_BRAND", "bareed")
+        .env("MAKTAB_SETUP_VERSION", &version)
+        .env("MAKTAB_SETUP_ICON", &icon)
+        .env("MAKTAB_SETUP_PAYLOAD", &payload);
     status(build)?;
     let ext = exe(target);
     let out = dist.join(format!("BareedSetup-{version}-{target}{ext}"));
-    copy(format!("target/release/bareed-setup{ext}"), &out)?;
+    copy(kit_target.join(format!("release/maktab-setup{ext}")), &out)?;
     if target == "macos-arm64" {
         codesign(&out)?;
     }
@@ -327,12 +431,27 @@ fn setup(target: &str, test: bool) -> Result {
         tar.into_inner()?.finish()?;
     }
     if test {
-        let mut t = cmd(&cargo, &["test"]);
-        t.args(flags).env("BAREED_PAYLOAD", &payload);
+        // Run tests AFTER the shipped setup binary is copied to `dist/`,
+        // enabling Slint debug info ONLY for test-time ElementHandle checks.
+        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup"]);
+        t.arg("--manifest-path")
+            .arg(&kit_manifest)
+            .arg("--target-dir")
+            .arg(&kit_target)
+            .env("MAKTAB_SETUP_TEST_UI", "1")
+            .env("MAKTAB_SETUP_BRAND", "bareed")
+            .env("MAKTAB_SETUP_VERSION", &version)
+            .env("MAKTAB_SETUP_ICON", &icon)
+            .env("MAKTAB_SETUP_PAYLOAD", &payload);
         status(t)?;
         if target == "windows-x64" {
-            let mut t = cmd(&cargo, &["test"]);
-            t.args(["--release", "--locked", "--features", "installer", "--bin", "bareed-uninstall"]);
+            let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-uninstall"]);
+            t.arg("--manifest-path")
+                .arg(&kit_manifest)
+                .arg("--target-dir")
+                .arg(&kit_target)
+                .envs(uninstall_env)
+                .env("MAKTAB_UNINSTALL_ICON", &icon);
             status(t)?;
         }
     }
@@ -487,17 +606,48 @@ fi
                 return Err("Automatic setup did not reach the version check".into());
             }
         }
-        legacy_upgrade(&setup, target, &version, "0.6.33", "BAREED_LEGACY_SETUP")?;
-        if env::var_os("BAREED_LEGACY_SETUP_34").is_some() {
-            legacy_upgrade(&setup, target, &version, "0.6.34", "BAREED_LEGACY_SETUP_34")?;
+        let require_all_legacy = env::var_os("CI").is_some();
+        for (old, var) in [
+            ("0.6.33", "BAREED_LEGACY_SETUP"),
+            ("0.6.34", "BAREED_LEGACY_SETUP_34"),
+            ("0.6.10", "BAREED_LEGACY_SETUP_10"),
+            ("0.6.57", "BAREED_LEGACY_SETUP_57"),
+        ] {
+            if require_all_legacy || env::var_os(var).is_some() || old == "0.6.33" {
+                legacy_upgrade(&setup, target, &version, old, var)?;
+            }
         }
     }
     println!("setup installed {version} twice");
     Ok(())
 }
 
-/// origin/main (c2f6a2a) src/update.rs:184 drops the staged setup immediately after
-/// spawn. CI supplies the official release installer for the initial install.
+/// Exact `--update` arguments each released Bareed version passes to the new
+/// setup executable: 0.6.10..0.6.34 pass bare `--update` (and unlink the staged
+/// copy after spawn), while 0.6.35+ (including 0.6.57) pass
+/// `--update <lang> <theme> <sha256:size>`.
+#[allow(dead_code)]
+fn legacy_update_args(old: &str, expected_digest: &str) -> (Vec<String>, bool) {
+    let parts: Vec<u32> = old.split('.').filter_map(|p| p.parse().ok()).collect();
+    let modern = parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (0, 6, 35);
+    if modern {
+        (
+            vec![
+                "--update".into(),
+                "en".into(),
+                "Dark".into(),
+                expected_digest.into(),
+            ],
+            false,
+        )
+    } else {
+        (vec!["--update".into()], true)
+    }
+}
+
+/// Tests upgrading from a pinned released Bareed installer (`old`) using the
+/// exact `--update` invocation that released client sends. In CI, missing
+/// fixture env vars fail immediately instead of substituting the current build.
 #[cfg(unix)]
 fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture: &str) -> Result {
     let home = tempfile::tempdir()?;
@@ -518,6 +668,9 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     }
     fs::create_dir_all(&profile)?;
     let legacy = env::var_os(fixture);
+    if legacy.is_none() && env::var_os("CI").is_some() {
+        return Err(format!("CI requires released {old} installer in {fixture}; refusing to substitute current setup").into());
+    }
     let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
     install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
     status(install)?;
@@ -531,9 +684,17 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let original = sha256(&current.join(relative))?;
     let staged = h.join("BareedSetup");
     fs::copy(setup, &staged)?;
-    let mut update = Command::new(&staged).arg("--update")
-        .env("HOME", h).env("XDG_DATA_HOME", &data).spawn()?;
-    fs::remove_file(staged)?;
+    let expected = format!("{}:{}", sha256(&staged)?, fs::metadata(&staged)?.len());
+    let (args, unlink_after_spawn) = legacy_update_args(old, &expected);
+    let mut update = Command::new(&staged)
+        .args(&args)
+        .env("HOME", h)
+        .env("XDG_DATA_HOME", &data)
+        .spawn()?;
+    if unlink_after_spawn {
+        // 0.6.10..0.6.34 drop the staged TempPath immediately after spawn.
+        fs::remove_file(&staged)?;
+    }
     let start = Instant::now();
     loop {
         if let Some(status) = update.try_wait()? {
@@ -1178,5 +1339,51 @@ mod tests {
         assert_eq!(check_feed(f, p).unwrap(), v);
         fs::write(&feed, serde_json::json!({"body": body.replace("9.8.7", "9.8.8"), "signature": sig}).to_string()).unwrap();
         assert!(check_feed(f, p).is_err());
+    }
+
+    #[test]
+    fn legacy_update_args_match_each_released_bareed_version() {
+        for old in ["0.6.10", "0.6.33", "0.6.34"] {
+            let (args, unlink) = legacy_update_args(old, "deadbeef:123");
+            assert_eq!(args, vec!["--update"], "{old}");
+            assert!(unlink, "{old} drops staged TempPath after spawn");
+        }
+        for modern in ["0.6.35", "0.6.57", "0.6.58"] {
+            let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
+            assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
+            assert!(!unlink, "{modern} keeps staged setup for digest verification");
+        }
+    }
+
+    #[test]
+    fn kit_target_dir_changes_with_rev_and_prunes_stale_revisions() {
+        let rev1 = "74d33123bd44aac437fbe91607906e801f359511";
+        let rev2 = "18d07a65f9cc189e4e45a84f27bcc378ef289981";
+        assert_eq!(
+            extract_git_rev(&format!(
+                "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev={rev1}#{rev1}"
+            ))
+            .unwrap(),
+            rev1
+        );
+        assert!(extract_git_rev("git+https://example.com/no-hash").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("target");
+        // Seed a legacy un-scoped `release/` folder and an older rev1 folder.
+        let legacy_release = base.join("maktab-kit-setup/release");
+        fs::create_dir_all(&legacy_release).unwrap();
+        fs::write(legacy_release.join("stale.rlib"), b"old").unwrap();
+
+        let dir1 = kit_target_dir(&base, rev1).unwrap();
+        assert_eq!(dir1, base.join("maktab-kit-setup").join(rev1));
+        assert!(!legacy_release.exists(), "legacy un-scoped cache dir pruned");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::write(dir1.join("marker"), b"v1").unwrap();
+
+        let dir2 = kit_target_dir(&base, rev2).unwrap();
+        assert_ne!(dir1, dir2, "target dir must change when kit rev changes");
+        assert_eq!(dir2, base.join("maktab-kit-setup").join(rev2));
+        assert!(!dir1.exists(), "previous kit rev folder must be pruned");
     }
 }

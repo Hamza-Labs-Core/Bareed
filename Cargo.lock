@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.59"
+version = "0.6.60"
 dependencies = [
  "ammonia",
  "arboard",
@@ -694,7 +694,6 @@ dependencies = [
  "slint-build",
  "subtle",
  "tao",
- "tar",
  "tempfile",
  "tracing",
  "tray-icon",
@@ -4723,10 +4722,23 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.5.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.5.0#579a64db0e09cc187afad6777a0120cce651f42d"
+version = "0.9.6"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=d145e55626830190fbacf32b09b0788d0fd8606e#d145e55626830190fbacf32b09b0788d0fd8606e"
 dependencies = [
- "slint",
+ "ed25519-dalek",
+ "flate2",
+ "getrandom 0.3.4",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tracing",
+ "ureq",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5831,7 +5843,7 @@ dependencies = [
  "aes-gcm",
  "aes-kw",
  "argon2",
- "base64 0.23.1",
+ "base64 0.22.1",
  "bitfields",
  "block-padding 0.4.2",
  "blowfish 0.10.0",
@@ -9086,7 +9098,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
