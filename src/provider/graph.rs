@@ -1309,7 +1309,19 @@ impl Graph {
         Ok(())
     }
     fn send_once(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
-        let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let files_owned: Vec<Value>;
+        let files: &[Value] = if draft["plainTextOnly"] == true {
+            files_owned = draft["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| crate::pictures::inline_id(f).is_none())
+                .cloned()
+                .collect();
+            &files_owned
+        } else {
+            draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[])
+        };
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
             return self.send_large(draft, files, |_| Ok(()), step).map(drop);
@@ -1657,6 +1669,7 @@ impl Graph {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|a| draft["plainTextOnly"] != true || crate::pictures::inline_id(a).is_none())
             .map(|a| {
                 let mut file = Self::file_shell(a, Some(ids));
                 file["contentBytes"] = a["contentBytes"].clone();

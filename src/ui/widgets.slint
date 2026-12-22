@@ -367,6 +367,7 @@ export struct RecipientChip {
     field-index: int,
     name: string,
     address: string,
+    invalid: bool,
     avatar-photo: image,
     has-avatar-photo: bool,
     avatar-initials: string,
@@ -468,9 +469,9 @@ export component RecipientChipBar inherits FlexboxLayout {
         width: min(240px, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
-        background: Colors.chip;
+        background: chip.invalid ? #d1343822 : Colors.chip;
         border-width: 1px;
-        border-color: Colors.edge;
+        border-color: chip.invalid ? #d13438 : Colors.edge;
         FlexboxLayout {
             flex-direction: Dir.row;
             flex-wrap: no-wrap;
@@ -483,16 +484,18 @@ export component RecipientChipBar inherits FlexboxLayout {
                 size: 20px;
                 photo: chip.avatar-photo;
                 has-photo: chip.has-avatar-photo;
-                initials: chip.avatar-initials;
-                label: chip.has-avatar-photo
+                initials: chip.invalid ? "!" : chip.avatar-initials;
+                label: chip.invalid
+                    ? @tr("Invalid recipient: {}", chip.address)
+                    : chip.has-avatar-photo
                     ? @tr("Photo of {}", chip.name != "" ? chip.name : chip.address)
                     : @tr("Initials for {}", chip.name != "" ? chip.name : chip.address);
-                bg: chip.avatar-bg;
-                fg: chip.avatar-fg;
+                bg: chip.invalid ? #d13438 : chip.avatar-bg;
+                fg: chip.invalid ? #ffffff : chip.avatar-fg;
             }
             rc-lbl := Text {
                 text: chip.name != "" ? chip.name : chip.address;
-                color: Colors.chip-ink;
+                color: chip.invalid ? #d13438 : Colors.chip-ink;
                 font-size: 11.5px;
                 vertical-alignment: center;
                 overflow: elide;

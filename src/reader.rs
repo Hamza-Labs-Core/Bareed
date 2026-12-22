@@ -44,6 +44,12 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    /// Loads the full editable draft record (bounded to `MAX_EDITABLE_DRAFT_BYTES`)
+    /// so drafts longer than the 8,192-character Detail preview page reopen intact.
+    EditDraft {
+        account: String,
+        id: String,
+    },
     #[cfg_attr(not(test), allow(dead_code))]
     Month {
         account: String,
@@ -63,6 +69,7 @@ pub enum Query {
 pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
+    EditDraft(Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
         String,
@@ -87,7 +94,7 @@ pub enum Lane {
 impl Query {
     pub fn lane(&self) -> Lane {
         match self {
-            Query::Detail { .. } => Lane::Detail,
+            Query::Detail { .. } | Query::EditDraft { .. } => Lane::Detail,
             Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
@@ -284,6 +291,9 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
+        (_, Ok(Data::EditDraft(record))) => {
+            w.open_loaded_draft_for_edit(generation, record, ui)
+        }
         (_, Ok(Data::Detail(i, value, interim))) => {
             let blocked = value["pictureBlock"].as_str().map(str::to_owned);
             let expected = blocked.is_none();
@@ -339,6 +349,35 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::EditDraft { account, id } => {
+            const MAX_EDITABLE_DRAFT_BYTES: usize = 4 << 20;
+            let mut record = store.record(&account, "drafts", &id)?;
+            let body_bytes = record["body"].as_str().map_or(0, str::len);
+            let editor_bytes = record["editorText"].as_str().map_or(0, str::len);
+            let rich_bytes = record
+                .get("richDoc")
+                .and_then(|v| serde_json::to_string(v).ok())
+                .map_or(0, |s| s.len());
+            if body_bytes.max(editor_bytes).max(rich_bytes) > MAX_EDITABLE_DRAFT_BYTES {
+                return Err(
+                    crate::i18n::tr("This draft exceeds the native editor's current size limit.")
+                        .into(),
+                );
+            }
+            if let Some(fields) = record.as_object_mut() {
+                fields.remove("quoteHtml");
+                fields.remove("quoteText");
+                let files = fields.remove("attachments");
+                let loaded = files.as_ref().is_some_and(Value::is_array);
+                fields.insert("attachmentsCached".into(), Value::Bool(loaded));
+                let list = files
+                    .as_ref()
+                    .map(crate::attachments::summary)
+                    .unwrap_or_else(|| Value::Array(vec![]));
+                fields.insert("attachmentList".into(), list);
+            }
+            Ok(Data::EditDraft(record))
+        }
         Query::Month {
             account,
             anchor,
@@ -437,10 +476,11 @@ fn read_selected(
                     // The UI thread gets names and sizes; the files stay in the store.
                     fields.remove("quoteHtml");
                     fields.remove("quoteText");
-                    // Only small, editable drafts cross the event-loop boundary.
+                    // Only small, editable drafts cross the event-loop boundary in Detail previews.
                     if fields.get("editorText").and_then(Value::as_str).is_some_and(|s| s.chars().take(8193).count() > 8192) {
                         fields.remove("editorText");
                         fields.remove("formats");
+                        fields.insert("editorTextTruncated".into(), Value::Bool(true));
                     }
                     let files = fields.remove("attachments");
                     let loaded = files.as_ref().is_some_and(Value::is_array);

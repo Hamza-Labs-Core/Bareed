@@ -398,8 +398,17 @@ pub fn finish(draft: &mut Value) -> Result<()> {
                 plain.push_str("\n\n");
                 plain.push_str(quote_text);
             }
-            if let Some(files) = draft["attachments"].as_array_mut() {
-                files.retain(|f| crate::pictures::inline_id(f).is_none());
+            // Keep inline pictures intact on the editable draft so saving in plain-text
+            // mode or switching back to Rich mode never loses them; outgoing plain-text
+            // sends omit inline pictures in jobs/providers.
+            for pic_id in doc.pictures() {
+                if let Some(file) = draft["attachments"]
+                    .as_array_mut()
+                    .and_then(|files| files.iter_mut().find(|f| f["fileId"] == pic_id))
+                {
+                    file["isInline"] = json!(true);
+                    file["contentId"] = json!(format!("{pic_id}@bareed"));
+                }
             }
             draft["plainTextOnly"] = json!(true);
             draft["html"] = json!("");

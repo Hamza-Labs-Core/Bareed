@@ -7805,3 +7805,18 @@ msgstr "ستُرسل كلمة المرور إلى {} (IMAP) و{} (SMTP)."
 
 msgid "Changed recipient keys"
 msgstr "مفاتيح المستلمين المتغيّرة"
+
+msgid "Invalid recipient: {}"
+msgstr "مستلم غير صالح: {}"
+
+msgid "Paste is too large for this message."
+msgstr "المحتوى الملصق كبير جداً لهذه الرسالة."
+
+msgid "Plain text mode: formatting and inline pictures will be left out when sending."
+msgstr "وضع النص العادي: سيُستبعد التنسيق والصور المضمّنة عند الإرسال."
+
+msgid "Plain text mode: formatting will be left out when sending."
+msgstr "وضع النص العادي: سيُستبعد التنسيق عند الإرسال."
+
+msgid "You have unsaved drafts. Save them before closing Bareed?"
+msgstr "لديك مسودات غير محفوظة. هل تريد حفظها قبل إغلاق بريد؟"

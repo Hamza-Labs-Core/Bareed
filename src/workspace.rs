@@ -754,6 +754,11 @@ pub struct Workspace {
     contact_photo_picking: bool,
     /// Shared compose recipient autocomplete & avatar-provenance state for the legacy modal.
     compose_recipients: ComposeRecipientState,
+    /// Snapshot of dirty compose sessions `(session_id, edit_gen)` captured when
+    /// the "Exit Bareed?" dialog opened so edits in a pop-out are caught before exit (N12).
+    exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
+    /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
+    pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
     pending_after_reply: Option<(Value, String)>,
     /// Last reported scroll viewport of the message/people list.
@@ -972,6 +977,8 @@ impl Workspace {
             contact_photo_gen: 0,
             contact_photo_picking: false,
             compose_recipients: ComposeRecipientState::default(),
+            exit_unsaved_snapshot: None,
+            pending_edit_draft_gen: None,
             pending_after_reply: None,
             viewport_top: 0.0,
             viewport_height: 0.0,
@@ -2283,6 +2290,7 @@ impl Workspace {
                     avatar_initials: av.initials.as_str().into(),
                     avatar_bg: av.slint_bg(),
                     avatar_fg: av.slint_fg(),
+                    invalid: false,
                 };
                 match fi {
                     0 => to_chips.push(chip.clone()),
@@ -7437,13 +7445,16 @@ impl Workspace {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
-                if crate::compose_pane::has_active_io_for_account(&acc.id) {
-                    crate::compose_pane::surface_dirty_draft(Some(&acc.id));
-                    return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
-                }
-                if crate::compose_pane::has_unsaved_drafts_for_account(&acc.id) {
-                    crate::compose_pane::surface_dirty_draft(Some(&acc.id));
-                    return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                match crate::compose_pane::check_close_safety(Some(&acc.id)) {
+                    crate::compose_pane::CloseSafety::ActiveWork => {
+                        crate::compose_pane::surface_dirty_draft(Some(&acc.id));
+                        return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
+                    }
+                    crate::compose_pane::CloseSafety::UnsavedDrafts => {
+                        crate::compose_pane::surface_dirty_draft(Some(&acc.id));
+                        return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                    }
+                    crate::compose_pane::CloseSafety::Safe => {}
                 }
                 let (account, email, unsent) = (acc.id.clone(), acc.email.clone(), acc.outbox_count);
                 self.ask_remove_account(&account, &email, unsent, ui);
@@ -7708,7 +7719,7 @@ impl Workspace {
                                 id: "original-eml".into(),
                                 name: "Original message.eml".into(),
                                 size: 0,
-                                quoted_picture: false,
+                                kind: crate::compose_pane::AttachmentKind::Regular,
                                 picked: None,
                                 raw_bytes: None,
                                 preview: None,
@@ -7742,232 +7753,20 @@ impl Workspace {
                 if action == "Edit" && (v["delivery"].is_string() || v["sendAt"].is_number()) {
                     return Err(crate::i18n::tr("This draft is locked by its delivery status.").into());
                 }
-                let long = v["moreText"] == true || v["textPart"].as_u64().unwrap_or(0) > 0;
+                let long = v["moreText"] == true
+                    || v["textPart"].as_u64().unwrap_or(0) > 0
+                    || v["editorTextTruncated"] == true;
                 if action == "Edit" && long && !v["editorText"].is_string() {
-                    return Err(crate::i18n::tr("This draft exceeds the native editor's current size limit.").into());
-                }
-                self.editing = if action == "Edit" {
-                    id.clone()
-                } else {
-                    String::new()
-                };
-                self.draft_base = match action {
-                    "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
-                    "Reply all" => {
-                        let (_, cc) = reply_all(&v, &self.current().email);
-                        json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
-                    }
-                    "Edit" => {
-                        let mut cloned = v.clone();
-                        if let Some(fields) = cloned.as_object_mut() {
-                            for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
-                                fields.remove(key);
-                            }
-                        }
-                        cloned
-                    }
-                    "Forward" => {
-                        if v["hasAttachments"] == true && v["attachmentsCached"] != true {
-                            return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
-                        }
-                        json!({"forwardSource":id})
-                    }
-                    _ => json!({}),
-                };
-                let (to, subject, body) = match action {
-                    "Edit" => (
-                        crate::bidi::strip_bidi_controls(&val(&v, "/to")),
-                        crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
-                        v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
-                    ),
-                    "Reply" => (
-                        crate::bidi::strip_bidi_controls(
-                            v.pointer("/replyTo/0/emailAddress/address")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&val(&v, "/from/emailAddress/address")),
-                        ),
-                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    "Reply all" => (
-                        crate::bidi::strip_bidi_controls(&reply_all(&v, &self.current().email).0),
-                        format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    "Forward" => (
-                        String::new(),
-                        format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                        String::new(),
-                    ),
-                    _ => Default::default(),
-                };
-                if matches!(action, "Forward" | "Reply" | "Reply all") {
-                    self.draft_base["quoteSource"] = json!(id);
-                    if self.current().provider == "proton-native" && v["remote"].is_string() {
-                        self.draft_base["protonParent"] = v["remote"].clone();
-                        self.draft_base["protonAction"] = json!(match action {
-                            "Reply all" => 1,
-                            "Forward" => 2,
-                            _ => 0,
-                        });
-                    }
-                }
-                let prefilled_init = if matches!(action, "Forward" | "Reply" | "Reply all") {
-                    let acct = self.current().id.clone();
-                    let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
-                    let src_sender = val(&v, "/from/emailAddress/address");
-                    let src_own_from = self.is_own_account_address(&acct, &src_sender);
-                    ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender, src_own_from)
-                } else if action == "Edit" {
-                    self.restore_draft_provenance(&v)
-                } else {
-                    ComposePrefilledInit::None
-                };
-                let pending_step = if action == "Reply" {
-                    self.pending_after_reply.take()
-                } else {
-                    None
-                };
-                if let Some((ref step, _)) = pending_step {
-                    self.draft_base["afterReply"] = step.clone();
-                }
-                let body = signed_body(action, &body, self.current());
-                if crate::compose_pane::is_installed() {
-                    let cc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"));
-                    let bcc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"));
-                    let has_quote = self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true;
-                    let quote_summary = if has_quote {
-                        let q = val(&v, "/subject");
-                        if !q.is_empty() {
-                            crate::i18n::tr1("Quoted: {}", &crate::bidi::strip_bidi_controls(&q))
-                        } else {
-                            crate::i18n::tr("Quoted original message included").to_owned()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let delivery_note = if action == "Edit" {
-                        val(&self.draft_base, "/deliveryNote")
-                    } else {
-                        String::new()
-                    };
-                    let mut initial_status = pending_step
-                        .as_ref()
-                        .map(|(_, note)| note.clone())
-                        .unwrap_or_default();
-                    if action == "Forward" {
-                        let skipped: Vec<String> = v["attachmentsSkipped"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|n| n.as_str().map(str::to_owned))
-                            .collect();
-                        if !skipped.is_empty() {
-                            let note = crate::i18n::tr1("Not included: {}", &skipped.join(" "));
-                            ui.set_status(note.as_str().into());
-                            initial_status = note;
-                        }
-                    }
-                    let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
-                    let files = if matches!(action, "Forward" | "Edit") {
-                        v["attachmentList"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|a| crate::compose_pane::SessionFile {
-                                id: val(a, "/id"),
-                                name: val(a, "/name"),
-                                size: a["size"].as_u64().unwrap_or(0),
-                                quoted_picture: a["inline"] == true
-                                    && !doc_pics.contains(&val(a, "/id"))
-                                    && (action == "Forward" || self.draft_base["quoted"] == true),
-                                picked: None,
-                                raw_bytes: None,
-                                preview: None,
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
-                    let accounts = self.compose_account_choices();
-                    let can_switch = action == "Compose" && accounts.len() > 1;
-                    crate::compose_pane::open_draft(
-                        crate::compose_pane::DraftInit {
-                            account: self.current().id.clone(),
-                            account_label: crate::bidi::safe_address(&self.current().email),
-                            provider: self.current().provider.clone(),
-                            accounts,
-                            can_switch_account: can_switch,
-                            draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
-                            draft_base: self.draft_base.clone(),
-                            to,
-                            cc,
-                            bcc,
-                            subject,
-                            body,
-                            has_quote,
-                            quote_summary,
-                            delivery_note,
-                            initial_status,
-                            files,
-                            default_rtl: crate::i18n::is_rtl(),
-                            prefilled_init,
-                            receiving_provider: self.receiving_provider(),
-                        },
-                        Some(self),
-                    );
-                    self.request_visible_avatars();
+                    // N9: load the full editable draft via its own bounded request
+                    // instead of refusing drafts over 8,192 characters.
+                    let gen = self.reader.request(crate::reader::Query::EditDraft {
+                        account: self.current().id.clone(),
+                        id: id.clone(),
+                    });
+                    self.pending_edit_draft_gen = Some(gen);
                     return Ok(None);
                 }
-                self.editor = crate::compose::Editor::open(&body, &self.draft_base);
-                self.dialog_with_prefilled(
-                    ui,
-                    "New message",
-                    vec![
-                        field("To", to),
-                        field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
-                        field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
-                        field("Subject", subject),
-                    ],
-                    Some(body),
-                    &["Cancel", "Save draft", "Send later", "Send"],
-                    prefilled_init,
-                );
-                // Forwarded files and a draft's own files start out attached.
-                if matches!(action, "Forward" | "Edit") {
-                    let pictures=self.editor.pictures();
-                    self.compose_files = v["attachmentList"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|a| ComposeFile {
-                            quoted_picture: a["inline"]==true && !pictures.contains(&val(a,"/id"))
-                                && (action=="Forward" || self.draft_base["quoted"]==true),
-                            id: val(a, "/id"),
-                            name: val(a, "/name"),
-                            size: a["size"].as_u64().unwrap_or(0),
-                            picked: None,
-                        })
-                        .collect();
-                    self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
-                }
-                ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
-                ui.set_form_attach(true);
-                self.show_compose_files(ui);
-                self.refresh_recipient_chips(ui);
-                if action == "Forward" {
-                    let skipped: Vec<String> = v["attachmentsSkipped"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|n| n.as_str().map(str::to_owned))
-                        .collect();
-                    if !skipped.is_empty() {
-                        ui.set_status(
-                            crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
-                        );
-                    }
-                }
+                return self.open_compose_action(action, id, v, ui);
             }
             "Delete" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
@@ -8618,13 +8417,17 @@ impl Workspace {
                     .remove_account_target
                     .clone()
                     .ok_or(crate::i18n::tr("Select an account first."))?;
-                if crate::compose_pane::has_active_io_for_account(&account) {
-                    crate::compose_pane::surface_dirty_draft(Some(&account));
-                    return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
-                }
-                if crate::compose_pane::has_unsaved_drafts_for_account(&account) {
-                    crate::compose_pane::surface_dirty_draft(Some(&account));
-                    return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                // N4 & N12: recheck compose sessions right before final account removal.
+                match crate::compose_pane::check_close_safety(Some(&account)) {
+                    crate::compose_pane::CloseSafety::ActiveWork => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
+                    }
+                    crate::compose_pane::CloseSafety::UnsavedDrafts => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                    }
+                    crate::compose_pane::CloseSafety::Safe => {}
                 }
                 return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
             }
@@ -8687,10 +8490,36 @@ impl Workspace {
                 return Ok(Some(self.draft_base.clone()));
             }
             "Exit Bareed?" => {
+                if action == "Save draft" {
+                    return Ok(Some(json!({"op":"exit-save-drafts"})));
+                }
                 if action != "Exit" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
                 }
-                return Ok(Some(json!({"op":"exit-app"})));
+                // N12: recheck compose sessions right before final exit, since a pop-out
+                // can be edited while the main window's exit prompt is open.
+                if crate::compose_pane::check_close_safety(None)
+                    == crate::compose_pane::CloseSafety::ActiveWork
+                {
+                    crate::compose_pane::surface_dirty_draft(None);
+                    return Err(crate::i18n::tr(
+                        "Wait for open drafts to finish saving or sending before closing Bareed.",
+                    )
+                    .into());
+                }
+                let current_fp = crate::compose_pane::dirty_fingerprint();
+                let expected_fp = self.exit_unsaved_snapshot.as_deref().unwrap_or(&[]);
+                if !current_fp.is_empty() && current_fp != expected_fp {
+                    self.exit_unsaved_snapshot = Some(current_fp);
+                    crate::compose_pane::surface_dirty_draft(None);
+                    self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
+                    return Err(crate::i18n::tr(
+                        "You have unsaved drafts. Save them before closing Bareed?",
+                    )
+                    .into());
+                }
+                let allow_unsaved = !current_fp.is_empty();
+                return Ok(Some(json!({"op":"exit-app","allowUnsavedDrafts":allow_unsaved})));
             }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
@@ -9579,12 +9408,26 @@ impl Workspace {
         );
         true
     }
+    /// Bareed is closing with unsaved compose drafts: ask first and offer to
+    /// save them, matching Outlook and the shared close-safety check (N4 & N12).
+    pub fn confirm_exit_with_unsaved_drafts(&mut self, ui: &Desktop) -> bool {
+        if !ui.get_form().is_empty() {
+            return false;
+        }
+        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
+        ui.set_status(
+            crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into(),
+        );
+        true
+    }
     /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
     /// Outlook does. Returns whether the question is now showing.
     pub fn confirm_exit_with_outbox(&mut self, waiting: usize, ui: &Desktop) -> bool {
         if waiting == 0 || !ui.get_form().is_empty() {
             return false;
         }
+        self.exit_unsaved_snapshot = Some(Vec::new());
         self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
         ui.set_status(
             crate::i18n::tr_n(
@@ -9602,6 +9445,7 @@ impl Workspace {
         if saving == 0 || !ui.get_form().is_empty() {
             return false;
         }
+        self.exit_unsaved_snapshot = Some(Vec::new());
         self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
         ui.set_status(
             crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Exit now?").into(),
@@ -10065,12 +9909,276 @@ impl Workspace {
         self.refresh_recipient_chips(ui);
     }
 
+    /// Opens a full editable draft loaded asynchronously by `Query::EditDraft` (N9).
+    pub(crate) fn open_loaded_draft_for_edit(
+        &mut self,
+        generation: u64,
+        v: Value,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.pending_edit_draft_gen != Some(generation) {
+            return Ok(());
+        }
+        self.pending_edit_draft_gen = None;
+        if v["delivery"].is_string() || v["sendAt"].is_number() {
+            return Err(crate::i18n::tr("This draft is locked by its delivery status.").into());
+        }
+        let id = val(&v, "/id");
+        let _ = self.open_compose_action("Edit", id, v, ui)?;
+        Ok(())
+    }
+
+    fn open_compose_action(
+        &mut self,
+        action: &str,
+        id: String,
+        v: Value,
+        ui: &Desktop,
+    ) -> Result<Option<Value>> {
+        self.editing = if action == "Edit" {
+            id.clone()
+        } else {
+            String::new()
+        };
+        self.draft_base = match action {
+            "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
+            "Reply all" => {
+                let (_, cc) = reply_all(&v, &self.current().email);
+                json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
+            }
+            "Edit" => {
+                let mut cloned = v.clone();
+                if let Some(fields) = cloned.as_object_mut() {
+                    for key in ["uncertainAt", "matchUntil", "sendStartedAt", "serverSent", "sentAs"] {
+                        fields.remove(key);
+                    }
+                }
+                cloned
+            }
+            "Forward" => {
+                if v["hasAttachments"] == true && v["attachmentsCached"] != true {
+                    return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
+                }
+                json!({"forwardSource":id})
+            }
+            _ => json!({}),
+        };
+        let (to, subject, body) = match action {
+            "Edit" => (
+                crate::bidi::strip_bidi_controls(&val(&v, "/to")),
+                crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
+                v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
+            ),
+            "Reply" => (
+                crate::bidi::strip_bidi_controls(
+                    v.pointer("/replyTo/0/emailAddress/address")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&val(&v, "/from/emailAddress/address")),
+                ),
+                format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            "Reply all" => (
+                crate::bidi::strip_bidi_controls(&reply_all(&v, &self.current().email).0),
+                format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            "Forward" => (
+                String::new(),
+                format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                String::new(),
+            ),
+            _ => Default::default(),
+        };
+        if matches!(action, "Forward" | "Reply" | "Reply all") {
+            self.draft_base["quoteSource"] = json!(id);
+            if self.current().provider == "proton-native" && v["remote"].is_string() {
+                self.draft_base["protonParent"] = v["remote"].clone();
+                self.draft_base["protonAction"] = json!(match action {
+                    "Reply all" => 1,
+                    "Forward" => 2,
+                    _ => 0,
+                });
+            }
+        }
+        let prefilled_init = if matches!(action, "Forward" | "Reply" | "Reply all") {
+            let acct = self.current().id.clone();
+            let src_pol = self.source_record_avatar_policy(&acct, &id, &v);
+            let src_sender = val(&v, "/from/emailAddress/address");
+            let src_own_from = self.is_own_account_address(&acct, &src_sender);
+            ComposePrefilledInit::FromSource(acct, id.clone(), src_pol, src_sender, src_own_from)
+        } else if action == "Edit" {
+            self.restore_draft_provenance(&v)
+        } else {
+            ComposePrefilledInit::None
+        };
+        let pending_step = if action == "Reply" {
+            self.pending_after_reply.take()
+        } else {
+            None
+        };
+        if let Some((ref step, _)) = pending_step {
+            self.draft_base["afterReply"] = step.clone();
+        }
+        let body = signed_body(action, &body, self.current());
+        if crate::compose_pane::is_installed() {
+            let cc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"));
+            let bcc = crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"));
+            let has_quote = self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true;
+            let quote_summary = if has_quote {
+                let q = val(&v, "/subject");
+                if !q.is_empty() {
+                    crate::i18n::tr1("Quoted: {}", &crate::bidi::strip_bidi_controls(&q))
+                } else {
+                    crate::i18n::tr("Quoted original message included").to_owned()
+                }
+            } else {
+                String::new()
+            };
+            let delivery_note = if action == "Edit" {
+                val(&self.draft_base, "/deliveryNote")
+            } else {
+                String::new()
+            };
+            let mut initial_status = pending_step
+                .as_ref()
+                .map(|(_, note)| note.clone())
+                .unwrap_or_default();
+            if action == "Forward" {
+                let skipped: Vec<String> = v["attachmentsSkipped"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect();
+                if !skipped.is_empty() {
+                    let note = crate::i18n::tr1("Not included: {}", &skipped.join(" "));
+                    ui.set_status(note.as_str().into());
+                    initial_status = note;
+                }
+            }
+            let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
+            let files = if matches!(action, "Forward" | "Edit") {
+                v["attachmentList"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        let fid = val(a, "/id");
+                        let is_quoted = a["inline"] == true
+                            && !doc_pics.contains(&fid)
+                            && (action == "Forward" || self.draft_base["quoted"] == true);
+                        let kind = if is_quoted {
+                            crate::compose_pane::AttachmentKind::QuotedInline
+                        } else if a["inline"] == true || doc_pics.contains(&fid) {
+                            crate::compose_pane::AttachmentKind::InlineBody
+                        } else {
+                            crate::compose_pane::AttachmentKind::Regular
+                        };
+                        crate::compose_pane::SessionFile {
+                            id: fid,
+                            name: val(a, "/name"),
+                            size: a["size"].as_u64().unwrap_or(0),
+                            kind,
+                            picked: None,
+                            raw_bytes: None,
+                            preview: None,
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let accounts = self.compose_account_choices();
+            let can_switch = action == "Compose" && accounts.len() > 1;
+            crate::compose_pane::open_draft(
+                crate::compose_pane::DraftInit {
+                    account: self.current().id.clone(),
+                    account_label: crate::bidi::safe_address(&self.current().email),
+                    provider: self.current().provider.clone(),
+                    accounts,
+                    can_switch_account: can_switch,
+                    draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
+                    draft_base: self.draft_base.clone(),
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    has_quote,
+                    quote_summary,
+                    delivery_note,
+                    initial_status,
+                    files,
+                    default_rtl: crate::i18n::is_rtl(),
+                    prefilled_init,
+                    receiving_provider: self.receiving_provider(),
+                },
+                Some(self),
+            );
+            self.request_visible_avatars();
+            return Ok(None);
+        }
+        self.editor = crate::compose::Editor::open(&body, &self.draft_base);
+        self.dialog_with_prefilled(
+            ui,
+            "New message",
+            vec![
+                field("To", to),
+                field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
+                field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
+                field("Subject", subject),
+            ],
+            Some(body),
+            &["Cancel", "Save draft", "Send later", "Send"],
+            prefilled_init,
+        );
+        // Forwarded files and a draft's own files start out attached.
+        if matches!(action, "Forward" | "Edit") {
+            let pictures = self.editor.pictures();
+            self.compose_files = v["attachmentList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| ComposeFile {
+                    quoted_picture: a["inline"] == true
+                        && !pictures.contains(&val(a, "/id"))
+                        && (action == "Forward" || self.draft_base["quoted"] == true),
+                    id: val(a, "/id"),
+                    name: val(a, "/name"),
+                    size: a["size"].as_u64().unwrap_or(0),
+                    picked: None,
+                })
+                .collect();
+            self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
+        }
+        ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
+        ui.set_form_attach(true);
+        self.show_compose_files(ui);
+        self.refresh_recipient_chips(ui);
+        if action == "Forward" {
+            let skipped: Vec<String> = v["attachmentsSkipped"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect();
+            if !skipped.is_empty() {
+                ui.set_status(
+                    crate::i18n::tr1("Not included: {}", &skipped.join(" ")).into(),
+                );
+            }
+        }
+        Ok(None)
+    }
+
     /// Asks the user before sending when a Proton recipient's encryption keys
     /// changed since Bareed first saw them.
     pub fn confirm_proton_key_change(&mut self, result: &Value, from_outbox: bool, ui: &Desktop) {
+        let account = self.current().id.clone();
         if !from_outbox
             && crate::compose_pane::is_installed()
-            && crate::compose_pane::prompt_proton_key_change_for_draft(result)
+            && crate::compose_pane::prompt_proton_key_change_for_draft(&account, result)
         {
             return;
         }

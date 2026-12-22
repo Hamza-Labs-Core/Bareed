@@ -71,10 +71,11 @@ impl RichDocument {
         if self.legacy_unmodified {
             return;
         }
+        let blocks = self.committed_blocks();
         let stored = StoredRichDoc {
             version: 1,
             plain_text_mode: self.plain_text_mode,
-            blocks: self.committed_blocks().to_vec(),
+            blocks,
         };
         draft["richDoc"] = serde_json::to_value(&stored).unwrap_or(Value::Null);
         draft["plainTextMode"] = json!(self.plain_text_mode);
@@ -103,7 +104,7 @@ impl RichDocument {
                 match block.kind {
                     BlockKind::BulletItem => out.push_str("- "),
                     BlockKind::NumberedItem => {
-                        let n = list_ordinal_in(blocks, bi).unwrap_or(1);
+                        let n = list_ordinal_in(&blocks, bi).unwrap_or(1);
                         out.push_str(&format!("{n}. "));
                     }
                     BlockKind::Quote => out.push_str("> "),
@@ -157,7 +158,7 @@ impl RichDocument {
             let wrapped = if any_rtl {
                 if blocks.len() > 1 {
                     let mut divs = String::new();
-                    for block in blocks {
+                    for block in &blocks {
                         let mut inner = String::new();
                         render_inline_html(block, &mut inner)?;
                         if inner.is_empty() {
@@ -179,7 +180,7 @@ impl RichDocument {
         let mut out = String::new();
         let mut open_list: Option<(&'static str, u8)> = None;
 
-        for block in blocks {
+        for block in &blocks {
             let want_list = match block.kind {
                 BlockKind::BulletItem => Some(("ul", block.indent)),
                 BlockKind::NumberedItem => Some(("ol", block.indent)),
@@ -626,9 +627,36 @@ fn apply_legacy_spans(doc: &mut RichDocument, raw_text: &str, legacy: &[LegacySp
     }
 }
 
+/// Extracts the HTML fragment from Windows `CF_HTML` clipboard format if present.
+pub fn extract_clipboard_html_fragment(raw: &str) -> &str {
+    if let (Some(s), Some(e)) = (raw.find("<!--StartFragment-->"), raw.find("<!--EndFragment-->")) {
+        let start = s + "<!--StartFragment-->".len();
+        if start <= e {
+            return &raw[start..e];
+        }
+    }
+    if raw.starts_with("Version:") {
+        if let Some(at) = raw.find('<') {
+            return &raw[at..];
+        }
+    }
+    raw
+}
+
+/// Parses untrusted external HTML (from Word, Outlook, or browsers) safely into `Vec<Block>`
+/// by passing it through `crate::provider::mime::outgoing` first and stripping all `<img>` tags
+/// (no remote pictures, no unowned `cid:` references, no `file://` links).
+pub fn parse_sanitized_external_html(raw_html: &str) -> Vec<Block> {
+    parse_sanitized_html_inner(extract_clipboard_html_fragment(raw_html), false)
+}
+
 /// Parses untrusted HTML safely into `Vec<Block>` by passing it through
 /// `crate::provider::mime::outgoing` first.
 pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
+    parse_sanitized_html_inner(extract_clipboard_html_fragment(raw_html), true)
+}
+
+fn parse_sanitized_html_inner(raw_html: &str, allow_bareed_cid_img: bool) -> Vec<Block> {
     use html5ever::tokenizer::{BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
     use std::cell::RefCell;
 
@@ -640,6 +668,7 @@ pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
         list_stack: RefCell<Vec<BlockKind>>,
         quote_depth: RefCell<u8>,
         in_pre: RefCell<bool>,
+        allow_bareed_cid_img: bool,
     }
 
     impl Sink {
@@ -791,7 +820,7 @@ pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
                                 };
                                 self.push_new_block(kind, align, dir, indent);
                             }
-                            "img" => {
+                            "img" if self.allow_bareed_cid_img => {
                                 if let Some(src) = attr("src") {
                                     if let Some(cid) = src
                                         .strip_prefix("cid:")
@@ -898,6 +927,7 @@ pub fn parse_sanitized_html(raw_html: &str) -> Vec<Block> {
         list_stack: RefCell::new(Vec::new()),
         quote_depth: RefCell::new(0),
         in_pre: RefCell::new(false),
+        allow_bareed_cid_img,
     };
     let input = BufferQueue::default();
     input.push_back(safe.into());

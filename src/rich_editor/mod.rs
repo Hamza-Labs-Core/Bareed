@@ -19,6 +19,8 @@ mod tests;
 use crate::bidi::{first_strong_dir, TextDir};
 use crate::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Default body font size in CSS pixels.
@@ -519,7 +521,7 @@ pub struct AccessibleSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentState {
-    blocks: Vec<Block>,
+    blocks: Vec<Arc<Block>>,
     selection: DocSelection,
     plain_text_mode: bool,
 }
@@ -558,6 +560,9 @@ pub struct RichDocument {
     pub default_rtl: bool,
     undo_stack: Vec<DocumentState>,
     redo_stack: Vec<DocumentState>,
+    /// Structural-sharing cache of the last snapshotted block `Arc`s so undo
+    /// snapshots share unchanged paragraphs with zero heap copies.
+    cached_block_arcs: Vec<Arc<Block>>,
     last_group: EditGroup,
     ime: Option<ImeState>,
     revision: u64,
@@ -581,6 +586,7 @@ impl RichDocument {
             default_rtl: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            cached_block_arcs: Vec::new(),
             last_group: EditGroup::None,
             ime: None,
             revision: 0,
@@ -628,6 +634,59 @@ impl RichDocument {
         self.blocks.iter().map(|b| b.text.len() + 1).sum()
     }
 
+    /// UTF-8 byte length currently covered by the active selection.
+    pub fn selected_bytes(&self) -> usize {
+        if self.selection.is_collapsed() {
+            return 0;
+        }
+        let (start, end) = self.selection.ordered();
+        if start.block == end.block {
+            return end.offset.saturating_sub(start.offset);
+        }
+        let mut total = self.blocks[start.block].text.len().saturating_sub(start.offset) + 1;
+        for b in &self.blocks[start.block + 1..end.block] {
+            total += b.text.len() + 1;
+        }
+        total + end.offset
+    }
+
+    /// Number of whole blocks that would be collapsed when deleting the active selection.
+    pub fn selected_block_span(&self) -> usize {
+        let (start, end) = self.selection.ordered();
+        end.block.saturating_sub(start.block)
+    }
+
+    /// All picture IDs currently referenced by the document OR any undo/redo/IME snapshot.
+    pub fn all_reachable_picture_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for b in &self.blocks {
+            for s in &b.spans {
+                if let Some(p) = &s.style.picture {
+                    ids.insert(p.id.clone());
+                }
+            }
+        }
+        for st in self.undo_stack.iter().chain(self.redo_stack.iter()) {
+            for b in &st.blocks {
+                for s in &b.spans {
+                    if let Some(p) = &s.style.picture {
+                        ids.insert(p.id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ime) = &self.ime {
+            for b in &ime.pre_state.blocks {
+                for s in &b.spans {
+                    if let Some(p) = &s.style.picture {
+                        ids.insert(p.id.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     pub fn is_empty(&self) -> bool {
         self.blocks.len() == 1
             && self.blocks[0].kind == BlockKind::Paragraph
@@ -635,9 +694,23 @@ impl RichDocument {
             && self.blocks[0].spans.is_empty()
     }
 
-    fn snapshot(&self) -> DocumentState {
+    fn snapshot(&mut self) -> DocumentState {
+        let mut arcs = Vec::with_capacity(self.blocks.len());
+        for (i, b) in self.blocks.iter().enumerate() {
+            if let Some(prev) = self.cached_block_arcs.get(i) {
+                if prev.text.len() == b.text.len()
+                    && prev.spans.len() == b.spans.len()
+                    && **prev == *b
+                {
+                    arcs.push(Arc::clone(prev));
+                    continue;
+                }
+            }
+            arcs.push(Arc::new(b.clone()));
+        }
+        self.cached_block_arcs = arcs.clone();
         DocumentState {
-            blocks: self.blocks.clone(),
+            blocks: arcs,
             selection: self.selection,
             plain_text_mode: self.plain_text_mode,
         }
@@ -645,24 +718,20 @@ impl RichDocument {
 
     /// Returns the committed blocks, excluding any in-progress uncommitted IME
     /// preedit composition so autosave/save/send never persist cancelled IME text.
-    pub fn committed_blocks(&self) -> &[Block] {
+    pub fn committed_blocks(&self) -> Vec<Block> {
         match &self.ime {
-            Some(ime) => &ime.pre_state.blocks,
-            None => &self.blocks,
+            Some(ime) => ime.pre_state.blocks.iter().map(|b| (**b).clone()).collect(),
+            None => self.blocks.clone(),
         }
     }
 
     /// Extracts a lightweight text snapshot for background spell checking without
     /// cloning undo/redo history or full rich-style metadata.
     pub fn spell_snapshot(&self) -> Vec<SpellBlockSnapshot> {
-        self.committed_blocks()
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                !matches!(b.kind, BlockKind::CodeBlock | BlockKind::HorizontalRule)
-                    && !b.text.is_empty()
-            })
-            .map(|(bi, b)| SpellBlockSnapshot {
+        let map_block = |(bi, b): (usize, &Block)| {
+            (!matches!(b.kind, BlockKind::CodeBlock | BlockKind::HorizontalRule)
+                && !b.text.is_empty())
+            .then(|| SpellBlockSnapshot {
                 block: bi,
                 text: b.text.clone(),
                 skip_ranges: b
@@ -672,7 +741,22 @@ impl RichDocument {
                     .map(|s| (s.start, s.end))
                     .collect(),
             })
-            .collect()
+        };
+        match &self.ime {
+            Some(ime) => ime
+                .pre_state
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| map_block((i, b.as_ref())))
+                .collect(),
+            None => self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(map_block)
+                .collect(),
+        }
     }
 
     fn push_undo(&mut self, group: EditGroup) {
@@ -685,7 +769,8 @@ impl RichDocument {
             if self.undo_stack.len() >= MAX_UNDO {
                 self.undo_stack.remove(0);
             }
-            self.undo_stack.push(self.snapshot());
+            let snap = self.snapshot();
+            self.undo_stack.push(snap);
         }
         self.redo_stack.clear();
         self.last_group = group;
@@ -704,8 +789,10 @@ impl RichDocument {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(self.snapshot());
-        self.blocks = prev.blocks;
+        let cur = self.snapshot();
+        self.redo_stack.push(cur);
+        self.cached_block_arcs = prev.blocks.clone();
+        self.blocks = prev.blocks.into_iter().map(|b| (*b).clone()).collect();
         self.selection = prev.selection;
         self.plain_text_mode = prev.plain_text_mode;
         self.pending_style = None;
@@ -722,8 +809,10 @@ impl RichDocument {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
-        self.blocks = next.blocks;
+        let cur = self.snapshot();
+        self.undo_stack.push(cur);
+        self.cached_block_arcs = next.blocks.clone();
+        self.blocks = next.blocks.into_iter().map(|b| (*b).clone()).collect();
         self.selection = next.selection;
         self.plain_text_mode = next.plain_text_mode;
         self.pending_style = None;
@@ -993,17 +1082,29 @@ impl RichDocument {
     }
 
     /// Inserts plain text (possibly multi-line) at the caret/selection.
-    pub fn insert_text(&mut self, raw: &str) {
+    /// Rejects oversized replacements atomically (all-or-nothing) without mutating the document.
+    pub fn try_insert_text(&mut self, raw: &str) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
         if raw.is_empty() {
-            return;
-        }
-        if self.total_bytes().saturating_add(raw.len()) > MAX_DOC_BYTES {
-            return;
+            return Ok(());
         }
         let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = text.split('\n').collect();
+        let added_blocks = lines.len().saturating_sub(1);
+        let resulting_blocks = self
+            .blocks
+            .len()
+            .saturating_sub(self.selected_block_span())
+            .saturating_add(added_blocks);
+        let resulting_bytes = self
+            .total_bytes()
+            .saturating_sub(self.selected_bytes())
+            .saturating_add(text.len());
+        if resulting_bytes > MAX_DOC_BYTES || resulting_blocks > MAX_BLOCKS {
+            return Err("Paste is too large for this message.");
+        }
         let is_single_non_ws =
             !text.contains('\n') && text.graphemes(true).count() == 1 && !text.chars().all(char::is_whitespace);
         let group = if is_single_non_ws && self.selection.is_collapsed() {
@@ -1020,7 +1121,6 @@ impl RichDocument {
             self.blocks.insert(next_block, Block::default());
             pos = DocPos::new(next_block, 0);
         }
-        let lines: Vec<&str> = text.split('\n').collect();
         if lines.len() == 1 {
             self.blocks[pos.block].insert_styled(pos.offset, lines[0], style);
             let new_pos = DocPos::new(pos.block, pos.offset + lines[0].len());
@@ -1036,9 +1136,6 @@ impl RichDocument {
             let template_dir = self.blocks[pos.block].dir;
             let template_indent = self.blocks[pos.block].indent;
             for line in &lines[1..] {
-                if self.blocks.len() >= MAX_BLOCKS {
-                    break;
-                }
                 cur_block += 1;
                 let mut nb = Block {
                     kind: match template_kind {
@@ -1060,6 +1157,12 @@ impl RichDocument {
         }
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Inserts plain text (possibly multi-line) at the caret/selection.
+    pub fn insert_text(&mut self, raw: &str) {
+        let _ = self.try_insert_text(raw);
     }
 
     /// Inserts a paragraph break (Enter). In an empty list item, exits the list (or outdents).
@@ -1774,7 +1877,8 @@ impl RichDocument {
     pub fn ime_commit(&mut self, committed: &str) {
         if let Some(ime) = self.ime.take() {
             // Restore pre-composition state first so undo captures the exact pre-IME state.
-            self.blocks = ime.pre_state.blocks;
+            self.cached_block_arcs = ime.pre_state.blocks.clone();
+            self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
             self.selection = ime.pre_state.selection;
         }
         if !committed.is_empty() {
@@ -1785,7 +1889,8 @@ impl RichDocument {
     /// Cancels an active IME composition and restores the pre-composition document.
     pub fn ime_cancel(&mut self) {
         if let Some(ime) = self.ime.take() {
-            self.blocks = ime.pre_state.blocks;
+            self.cached_block_arcs = ime.pre_state.blocks.clone();
+            self.blocks = ime.pre_state.blocks.into_iter().map(|b| (*b).clone()).collect();
             self.selection = ime.pre_state.selection;
             self.clamp_selection();
         }
@@ -1938,25 +2043,105 @@ impl RichDocument {
         self.revision = self.revision.wrapping_add(1);
         true
     }
+
+    /// Returns true if replacing the current selection with `add_bytes` bytes
+    /// and `add_blocks` blocks stays within `MAX_DOC_BYTES` and `MAX_BLOCKS`.
+    pub fn can_replace_selection_with(&self, add_bytes: usize, add_blocks: usize) -> bool {
+        let removed_bytes = self.selected_bytes();
+        let projected_bytes = self
+            .total_bytes()
+            .saturating_sub(removed_bytes)
+            .saturating_add(add_bytes);
+        if projected_bytes > MAX_DOC_BYTES {
+            return false;
+        }
+        let extra_blocks = add_blocks.saturating_sub(1);
+        let removed_blocks = self.selected_block_span();
+        let projected_blocks = self
+            .blocks
+            .len()
+            .saturating_sub(removed_blocks)
+            .saturating_add(extra_blocks);
+        projected_blocks <= MAX_BLOCKS
+    }
+
+    #[cfg(test)]
+    pub fn undo_depth_for_test(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Fraction of block slots across undo snapshots that share an `Arc<Block>`
+    /// allocation (`strong_count > 1`) with `cached_block_arcs` or other snapshots.
+    #[cfg(test)]
+    pub fn shared_undo_block_ratio_for_test(&self) -> f64 {
+        let mut total = 0usize;
+        let mut shared = 0usize;
+        for snap in &self.undo_stack {
+            for b in &snap.blocks {
+                total += 1;
+                if Arc::strong_count(b) > 1 {
+                    shared += 1;
+                }
+            }
+        }
+        if total == 0 {
+            1.0
+        } else {
+            shared as f64 / total as f64
+        }
+    }
 }
 
-/// Validates an authored CSS font-family string: ASCII letters, digits, spaces, commas, hyphens only.
+/// Known-safe compose font families allowed in outgoing HTML styles and `<font face>`.
+pub const SAFE_FONT_FAMILIES: &[&str] = &[
+    "Segoe UI",
+    "Arial",
+    "Calibri",
+    "Georgia",
+    "Times New Roman",
+    "Verdana",
+    "Tahoma",
+    "Trebuchet MS",
+    "Courier New",
+    "Consolas",
+    "Amiri",
+    "Cairo",
+    "Noto Naskh Arabic",
+    "Noto Sans Arabic",
+    "IBM Plex Sans Arabic",
+    "Geeza Pro",
+    "SF Pro",
+    "Helvetica Neue",
+    "Helvetica",
+    "Roboto",
+    "system-ui",
+    "sans-serif",
+    "serif",
+    "monospace",
+];
+
+/// Validates an authored CSS font-family against the closed allowlist of known-safe
+/// compose font families, returning the canonical spelling.
 pub fn sanitize_font_family(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("url(") || lower.contains("expression(") {
-        return None;
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ',' | '-'))
+    let trimmed = raw.trim().trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || crate::bidi::is_bidi_control(c))
     {
         return None;
     }
-    Some(trimmed.to_owned())
+    for candidate in trimmed.split(',') {
+        let name = candidate.trim().trim_matches(['"', '\'']).trim();
+        if let Some(&canonical) = SAFE_FONT_FAMILIES
+            .iter()
+            .find(|&&allowed| allowed.eq_ignore_ascii_case(name))
+        {
+            return Some(canonical.to_owned());
+        }
+    }
+    None
 }
 
 fn clamp_char_boundary(text: &str, offset: usize) -> usize {

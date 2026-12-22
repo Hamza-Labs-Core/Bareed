@@ -628,10 +628,68 @@ fn dispatch_held_invite_rsvp(
     }
 }
 
+fn finish_exit_after_save(ui: &Desktop, failures: usize, started: std::time::Instant) {
+    if SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
+        || started.elapsed() > Duration::from_secs(30)
+    {
+        compose_pane::surface_dirty_draft(None);
+        ui.set_status(i18n::tr("Save failed").into());
+        return;
+    }
+    match compose_pane::check_close_safety(None) {
+        compose_pane::CloseSafety::ActiveWork => {
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(60), move || {
+                if let Some(ui) = weak.upgrade() {
+                    finish_exit_after_save(&ui, failures, started);
+                }
+            });
+        }
+        compose_pane::CloseSafety::Safe => {
+            EXIT_CONFIRMED.with(|c| c.set(true));
+            viewer_pane::close_all();
+            compose_pane::close_all();
+            let _ = ui.hide();
+            let _ = slint::quit_event_loop();
+        }
+        compose_pane::CloseSafety::UnsavedDrafts => {
+            compose_pane::surface_dirty_draft(None);
+            ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
+        }
+    }
+}
+
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
     match req {
+        Ok(Some(request)) if request["op"] == "exit-save-drafts" => {
+            w.close_form(ui);
+            let failures = SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
+            compose_pane::save_all_dirty_for_close(true);
+            finish_exit_after_save(ui, failures, std::time::Instant::now());
+        }
         Ok(Some(request)) if request["op"] == "exit-app" => {
+            // N12: recheck compose sessions right before final exit.
+            let safety = compose_pane::check_close_safety(None);
+            if safety == compose_pane::CloseSafety::ActiveWork {
+                w.close_form(ui);
+                compose_pane::surface_dirty_draft(None);
+                ui.set_status(
+                    i18n::tr(
+                        "Wait for open drafts to finish saving or sending before closing Bareed.",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if safety == compose_pane::CloseSafety::UnsavedDrafts
+                && request["allowUnsavedDrafts"] != true
+            {
+                w.close_form(ui);
+                compose_pane::surface_dirty_draft(None);
+                w.confirm_exit_with_unsaved_drafts(ui);
+                return;
+            }
             EXIT_CONFIRMED.with(|c| c.set(true));
             w.close_form(ui);
             viewer_pane::close_all();
@@ -4185,17 +4243,26 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
-                if !confirmed && compose_pane::has_active_io() {
-                    compose_pane::surface_dirty_draft(None);
-                    ui.set_status(i18n::tr("Wait for open drafts to finish saving or sending before closing Bareed.").into());
-                    ui.window().set_minimized(false);
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                if !confirmed && compose_pane::has_unsaved_drafts() {
-                    compose_pane::surface_dirty_draft(None);
-                    ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
-                    ui.window().set_minimized(false);
-                    return slint::CloseRequestResponse::KeepWindowShown;
+                if !confirmed {
+                    match compose_pane::check_close_safety(None) {
+                        compose_pane::CloseSafety::ActiveWork => {
+                            compose_pane::surface_dirty_draft(None);
+                            ui.set_status(
+                                i18n::tr("Wait for open drafts to finish saving or sending before closing Bareed.").into(),
+                            );
+                            ui.window().set_minimized(false);
+                            return slint::CloseRequestResponse::KeepWindowShown;
+                        }
+                        compose_pane::CloseSafety::UnsavedDrafts => {
+                            compose_pane::surface_dirty_draft(None);
+                            with_state(|w| {
+                                w.confirm_exit_with_unsaved_drafts(&ui);
+                            });
+                            ui.window().set_minimized(false);
+                            return slint::CloseRequestResponse::KeepWindowShown;
+                        }
+                        compose_pane::CloseSafety::Safe => {}
+                    }
                 }
                 // Like Outlook: closing with mail still waiting in the Outbox asks first.
                 if !confirmed {
@@ -4281,13 +4348,12 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
             told = true;
             let request = request.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown.
+                // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
                 let idle = app_idle_for_setup(
                     workspace_available(&ui),
                     ui.get_busy(),
                     pending_writes(),
-                    compose_pane::has_unsaved_drafts(),
-                    compose_pane::has_active_io(),
+                    compose_pane::check_close_safety(None),
                 );
                 if can_close_for_setup(idle, updating()) && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
@@ -4321,10 +4387,9 @@ pub(crate) fn app_idle_for_setup(
     workspace_avail: bool,
     busy: bool,
     pending: bool,
-    unsaved_compose: bool,
-    compose_io: bool,
+    compose_safety: compose_pane::CloseSafety,
 ) -> bool {
-    workspace_avail && !busy && !pending && !unsaved_compose && !compose_io
+    workspace_avail && !busy && !pending && compose_safety == compose_pane::CloseSafety::Safe
 }
 
 pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> String {

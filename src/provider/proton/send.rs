@@ -244,6 +244,9 @@ impl Client {
             .collect::<Result<Vec<_>>>()?;
         let mut attachments = BTreeMap::new();
         for file in d["attachments"].as_array().into_iter().flatten() {
+            if send && d["plainTextOnly"] == true && crate::pictures::inline_id(file).is_some() {
+                continue;
+            }
             let (aid, key) = self.upload(&id, file, sender)?;
             attachments.insert(aid, key);
         }

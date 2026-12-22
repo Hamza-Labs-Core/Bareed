@@ -142,6 +142,7 @@ export struct ComposeView {
     accessible-text: string,
     accessible-anchor: int,
     accessible-focus: int,
+    accessible-tick: int,
     accessible-format: string,
     fmt: ComposeFormatState,
 }
@@ -288,6 +289,7 @@ export component ComposePane inherits Rectangle {
     callback editor-pointer-up();
     callback editor-hover-body(bool);
     callback editor-resized(length);
+    callback viewport-scrolled(length, length);
     callback bounds-changed(length, length, length, length, length, length, length, length);
     callback editor-focus-changed(bool);
     callback editor-set-value(string);
@@ -1170,8 +1172,15 @@ export component ComposePane inherits Rectangle {
                 content-height: max(self.visible-height, root.view.content-height);
 
                 property <length> tracked-w: self.visible-width;
+                property <length> tracked-h: self.visible-height;
+                property <length> tracked-sy: -self.content-y;
                 changed tracked-w => { root.editor-resized(self.tracked-w); }
-                init => { root.editor-resized(self.visible-width); }
+                changed tracked-h => { root.viewport-scrolled(self.tracked-sy, self.tracked-h); }
+                changed tracked-sy => { root.viewport-scrolled(self.tracked-sy, self.tracked-h); }
+                init => {
+                    root.editor-resized(self.visible-width);
+                    root.viewport-scrolled(0px, self.visible-height);
+                }
 
                 property <length> caret-y-track: root.view.caret-y;
                 changed caret-y-track => {
@@ -1198,6 +1207,37 @@ export component ComposePane inherits Rectangle {
                         accessible-enabled: !root.view.busy;
                         accessible-action-set-value(v) => { if (!root.view.busy) { root.editor-set-value(v); } }
                         accessible-action-set-selection-offsets(a, f) => { root.editor-set-selection(a, f); }
+
+                        // Visually transparent multiline TextInput exposed to Slint's AccessKit
+                        // adapter (`find_exposed_text_input`), publishing Role::MultilineTextInput,
+                        // TextRuns, and exact UTF-8 selection/caret offsets for mixed Arabic & English.
+                        a11y-mirror := TextInput {
+                            accessible-role: none;
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            single-line: false;
+                            read-only: true;
+                            enabled: false;
+                            color: transparent;
+                            selection-background-color: transparent;
+                            selection-foreground-color: transparent;
+                            text: root.view.accessible-text;
+                        }
+                        property <int> a11y-sync: root.view.accessible-tick;
+                        changed a11y-sync => {
+                            a11y-mirror.set-selection-offsets(
+                                root.view.accessible-anchor,
+                                root.view.accessible-focus,
+                            );
+                        }
+                        init => {
+                            a11y-mirror.set-selection-offsets(
+                                root.view.accessible-anchor,
+                                root.view.accessible-focus,
+                            );
+                        }
 
                         changed has-focus => {
                             root.editor-focused = self.has-focus;
@@ -1627,6 +1667,7 @@ export component ComposeWindow inherits Window {
     callback editor-pointer-up();
     callback editor-hover-body(bool);
     callback editor-resized(length);
+    callback viewport-scrolled(length, length);
     callback bounds-changed(length, length, length, length, length, length, length, length);
     callback editor-focus-changed(bool);
     callback editor-set-value(string);
@@ -1685,6 +1726,7 @@ export component ComposeWindow inherits Window {
         editor-pointer-up() => { root.editor-pointer-up(); }
         editor-hover-body(h) => { root.editor-hover-body(h); }
         editor-resized(w) => { root.editor-resized(w); }
+        viewport-scrolled(sy, vh) => { root.viewport-scrolled(sy, vh); }
         bounds-changed(px, py, pw, ph, bx, by, bw, bh) => { root.bounds-changed(px, py, pw, ph, bx, by, bw, bh); }
         editor-focus-changed(f) => { root.editor-focus-changed(f); }
         editor-set-value(v) => { root.editor-set-value(v); }

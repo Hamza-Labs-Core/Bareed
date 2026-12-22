@@ -99,46 +99,95 @@ impl RichDocument {
     }
 
     /// Pastes plain text using the current typing style at the caret.
+    /// Rejects oversized pastes atomically without modifying the document.
+    pub fn try_paste_plain(&mut self, text: &str) -> std::result::Result<(), &'static str> {
+        self.try_insert_text(text)
+    }
+
+    /// Pastes plain text using the current typing style at the caret.
     pub fn paste_plain(&mut self, text: &str) {
-        self.insert_text(text);
+        let _ = self.try_paste_plain(text);
+    }
+
+    /// Pastes a rich clipboard payload atomically (preserving formatting unless in plain-text mode).
+    pub fn try_paste_rich(
+        &mut self,
+        payload: &ClipboardPayload,
+    ) -> std::result::Result<(), &'static str> {
+        if self.plain_text_mode || payload.blocks.is_empty() {
+            return self.try_paste_plain(&payload.plain);
+        }
+        self.try_insert_blocks(&payload.blocks)
     }
 
     /// Pastes a rich clipboard payload (preserving formatting unless in plain-text mode).
     pub fn paste_rich(&mut self, payload: &ClipboardPayload) {
-        if self.plain_text_mode || payload.blocks.is_empty() {
-            self.paste_plain(&payload.plain);
-            return;
-        }
-        self.insert_blocks(&payload.blocks);
+        let _ = self.try_paste_rich(payload);
     }
 
-    /// Safely pastes untrusted external HTML (sanitized through `mime::outgoing` first).
-    pub fn paste_html(&mut self, raw_html: &str) {
+    /// Safely pastes untrusted external HTML (from Word, Outlook, or browsers) atomically.
+    /// Strips remote images, unowned `cid:` images, and `file://` links.
+    pub fn try_paste_external_html(
+        &mut self,
+        raw_html: &str,
+    ) -> std::result::Result<bool, &'static str> {
+        let blocks = html::parse_sanitized_external_html(raw_html);
+        if blocks.is_empty()
+            || (blocks.len() == 1 && blocks[0].text.is_empty() && blocks[0].kind == BlockKind::Paragraph)
+        {
+            return Ok(false);
+        }
         if self.plain_text_mode {
-            let blocks = html::parse_sanitized_html(raw_html);
             let mut temp = RichDocument::new();
             temp.plain_text_mode = true;
             temp.blocks = blocks;
-            self.paste_plain(&temp.to_plain_text());
-            return;
+            self.try_paste_plain(&temp.to_plain_text())?;
+            return Ok(true);
         }
-        let blocks = html::parse_sanitized_html(raw_html);
-        if blocks.is_empty() {
-            return;
-        }
-        self.insert_blocks(&blocks);
+        self.try_insert_blocks(&blocks)?;
+        Ok(true)
     }
 
-    fn insert_blocks(&mut self, incoming: &[Block]) {
+    /// Safely pastes untrusted HTML (sanitized through `mime::outgoing` first).
+    pub fn try_paste_html(&mut self, raw_html: &str) -> std::result::Result<(), &'static str> {
+        let blocks = html::parse_sanitized_html(raw_html);
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        if self.plain_text_mode {
+            let mut temp = RichDocument::new();
+            temp.plain_text_mode = true;
+            temp.blocks = blocks;
+            return self.try_paste_plain(&temp.to_plain_text());
+        }
+        self.try_insert_blocks(&blocks)
+    }
+
+    /// Safely pastes untrusted HTML (sanitized through `mime::outgoing` first).
+    pub fn paste_html(&mut self, raw_html: &str) {
+        let _ = self.try_paste_html(raw_html);
+    }
+
+    fn try_insert_blocks(&mut self, incoming: &[Block]) -> std::result::Result<(), &'static str> {
         if self.ime.is_some() {
             self.ime_cancel();
         }
         if incoming.is_empty() {
-            return;
+            return Ok(());
         }
         let incoming_bytes: usize = incoming.iter().map(|b| b.text.len() + 1).sum();
-        if self.total_bytes().saturating_add(incoming_bytes) > MAX_DOC_BYTES {
-            return;
+        let added_blocks = incoming.len().saturating_sub(1);
+        let resulting_bytes = self
+            .total_bytes()
+            .saturating_sub(self.selected_bytes())
+            .saturating_add(incoming_bytes);
+        let resulting_blocks = self
+            .blocks
+            .len()
+            .saturating_sub(self.selected_block_span())
+            .saturating_add(added_blocks);
+        if resulting_bytes > MAX_DOC_BYTES || resulting_blocks > MAX_BLOCKS {
+            return Err("Paste is too large for this message.");
         }
         self.push_undo(EditGroup::None);
         let mut pos = self.delete_selection_raw();
@@ -179,9 +228,6 @@ impl RichDocument {
             }
             let mut cur = pos.block;
             for b in &incoming[1..] {
-                if self.blocks.len() >= MAX_BLOCKS {
-                    break;
-                }
                 cur += 1;
                 self.blocks.insert(cur, b.clone());
             }
@@ -197,5 +243,6 @@ impl RichDocument {
         }
         self.pending_style = None;
         self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 }

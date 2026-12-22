@@ -136,6 +136,7 @@ pub struct BlockMisspelling {
 }
 
 struct BlockLayout {
+    cache_key: u64,
     y: f32,
     height: f32,
     content_x: f32,
@@ -146,6 +147,83 @@ struct BlockLayout {
     layout: Layout<RunBrush>,
     /// Picture spans indexed by `InlineBox.id` -> `(offset, id, alt)`.
     inline_pics: Vec<(usize, String, String)>,
+}
+
+fn fnv_u64(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(1099511628211);
+    }
+}
+
+fn block_layout_cache_key(
+    block: &super::Block,
+    plain_text_mode: bool,
+    rtl: bool,
+    marker: &str,
+    content_w: f32,
+    picture_sizes: &HashMap<String, (u32, u32)>,
+) -> u64 {
+    let mut h = 14695981039346656037u64;
+    fnv_u64(&mut h, &[u8::from(plain_text_mode), u8::from(rtl), block.indent]);
+    let kind_tag: u8 = match block.kind {
+        BlockKind::Paragraph => 1,
+        BlockKind::Heading(n) => 10 + n,
+        BlockKind::BulletItem => 2,
+        BlockKind::NumberedItem => 3,
+        BlockKind::Quote => 4,
+        BlockKind::CodeBlock => 5,
+        BlockKind::HorizontalRule => 6,
+    };
+    let align_tag: u8 = match block.align {
+        TextAlign::Start => 0,
+        TextAlign::Left => 1,
+        TextAlign::Center => 2,
+        TextAlign::Right => 3,
+        TextAlign::Justify => 4,
+    };
+    fnv_u64(&mut h, &[kind_tag, align_tag]);
+    fnv_u64(&mut h, &content_w.to_bits().to_le_bytes());
+    fnv_u64(&mut h, marker.as_bytes());
+    fnv_u64(&mut h, &[0xFF]);
+    fnv_u64(&mut h, block.text.as_bytes());
+    if !plain_text_mode {
+        for s in &block.spans {
+            fnv_u64(&mut h, &s.start.to_le_bytes());
+            fnv_u64(&mut h, &s.end.to_le_bytes());
+            let flags = (u8::from(s.style.bold))
+                | (u8::from(s.style.italic) << 1)
+                | (u8::from(s.style.underline) << 2)
+                | (u8::from(s.style.strikethrough) << 3)
+                | (u8::from(s.style.code) << 4);
+            fnv_u64(&mut h, &[flags]);
+            fnv_u64(&mut h, &s.style.font_size.unwrap_or(0).to_le_bytes());
+            if let Some(fam) = &s.style.font_family {
+                fnv_u64(&mut h, fam.as_bytes());
+            }
+            if let Some(c) = s.style.color {
+                fnv_u64(&mut h, &c.to_le_bytes());
+            }
+            if let Some(bg) = s.style.highlight {
+                fnv_u64(&mut h, &bg.to_le_bytes());
+            }
+            if let Some(link) = &s.style.link {
+                fnv_u64(&mut h, link.as_bytes());
+            }
+            if let Some(p) = &s.style.picture {
+                fnv_u64(&mut h, p.id.as_bytes());
+                fnv_u64(&mut h, p.alt.as_bytes());
+                if let Some((w, ht)) = picture_sizes.get(&p.id) {
+                    fnv_u64(&mut h, &w.to_le_bytes());
+                    fnv_u64(&mut h, &ht.to_le_bytes());
+                } else {
+                    fnv_u64(&mut h, &p.width.unwrap_or(0).to_le_bytes());
+                    fnv_u64(&mut h, &p.height.unwrap_or(0).to_le_bytes());
+                }
+            }
+        }
+    }
+    h
 }
 
 /// Stateful Parley layout cache for a `RichDocument`.
@@ -198,7 +276,9 @@ impl EditorLayout {
         self.preferred_x = None;
     }
 
-    /// Rebuilds the Parley layouts for all blocks in `doc` at `viewport_width`.
+    /// Rebuilds the Parley layouts for all blocks in `doc` at `viewport_width`,
+    /// reusing cached per-block Parley layouts for every unchanged paragraph so
+    /// typing in a long draft shapes only the modified paragraph.
     pub fn rebuild(
         &mut self,
         doc: &RichDocument,
@@ -206,7 +286,10 @@ impl EditorLayout {
         picture_sizes: &HashMap<String, (u32, u32)>,
     ) {
         self.viewport_width = viewport_width.max(120.0);
-        self.blocks.clear();
+        let mut reusable: HashMap<u64, Vec<BlockLayout>> = HashMap::with_capacity(self.blocks.len());
+        for bl in self.blocks.drain(..) {
+            reusable.entry(bl.cache_key).or_default().push(bl);
+        }
         let mut y = PAD_Y;
 
         for (bi, block) in doc.blocks.iter().enumerate() {
@@ -214,6 +297,7 @@ impl EditorLayout {
             if block.kind == BlockKind::HorizontalRule {
                 let hr_h = 18.0;
                 self.blocks.push(BlockLayout {
+                    cache_key: 0,
                     y,
                     height: hr_h,
                     content_x: PAD_X,
@@ -256,6 +340,25 @@ impl EditorLayout {
                 }
                 _ => String::new(),
             };
+
+            let cache_key = block_layout_cache_key(
+                block,
+                doc.plain_text_mode,
+                rtl,
+                &marker,
+                content_w,
+                picture_sizes,
+            );
+            if let Some(bucket) = reusable.get_mut(&cache_key) {
+                if let Some(mut cached) = bucket.pop() {
+                    cached.y = y;
+                    cached.content_x = content_x;
+                    cached.content_w = content_w;
+                    y += cached.height + BLOCK_GAP;
+                    self.blocks.push(cached);
+                    continue;
+                }
+            }
 
             let (base_size, base_bold, base_mono) = match block.kind {
                 BlockKind::Heading(1) => (22.0, true, false),
@@ -377,6 +480,7 @@ impl EditorLayout {
             let height = raw_h.max(min_line_h) + code_pad;
 
             self.blocks.push(BlockLayout {
+                cache_key,
                 y,
                 height,
                 content_x,
@@ -711,6 +815,17 @@ impl EditorLayout {
         doc: &RichDocument,
         misspellings: &[BlockMisspelling],
     ) -> EditorPaintList {
+        self.paint_visible(doc, misspellings, f32::NEG_INFINITY, f32::INFINITY)
+    }
+
+    /// Builds the positioned paint list culled to blocks intersecting `[view_top, view_bottom]`.
+    pub fn paint_visible(
+        &self,
+        doc: &RichDocument,
+        misspellings: &[BlockMisspelling],
+        view_top: f32,
+        view_bottom: f32,
+    ) -> EditorPaintList {
         let mut out = EditorPaintList {
             content_height: self.content_height,
             caret: self.caret_rect(doc.selection.focus),
@@ -722,6 +837,12 @@ impl EditorLayout {
         let ime_comp = doc.ime_composition();
 
         for (bi, bl) in self.blocks.iter().enumerate() {
+            if bl.y + bl.height < view_top {
+                continue;
+            }
+            if bl.y > view_bottom {
+                break;
+            }
             let Some(block) = doc.blocks.get(bi) else {
                 continue;
             };

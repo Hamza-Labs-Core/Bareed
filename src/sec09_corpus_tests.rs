@@ -64,6 +64,143 @@ fn collect_tags(html: &str) -> Vec<TagInfo> {
     tokenizer.sink.tags.into_inner()
 }
 
+fn check_outgoing_style_independently(payload: &str, out: &str, style: &str) {
+    assert!(
+        style.len() <= 512,
+        "[outgoing] oversized style ({} bytes) in {out:?} for {payload:?}",
+        style.len()
+    );
+    assert!(
+        !style.chars().any(|c| c.is_control() || crate::bidi::is_bidi_control(c)),
+        "[outgoing] control or bidi char in style={style:?} for {payload:?}"
+    );
+    let lower_all = style.to_ascii_lowercase();
+    for forbidden in [
+        "url(",
+        "expression(",
+        "@import",
+        "/*",
+        "*/",
+        "\\",
+        "!important",
+        "data-reader",
+        "\"",
+        "'",
+        "<",
+        ">",
+    ] {
+        assert!(
+            !lower_all.contains(forbidden),
+            "[outgoing] forbidden CSS token {forbidden:?} in style={style:?} for {payload:?}"
+        );
+    }
+    const ALLOWED_FONTS: &[&str] = &[
+        "segoe ui",
+        "arial",
+        "calibri",
+        "georgia",
+        "times new roman",
+        "verdana",
+        "tahoma",
+        "trebuchet ms",
+        "courier new",
+        "consolas",
+        "amiri",
+        "cairo",
+        "noto naskh arabic",
+        "noto sans arabic",
+        "ibm plex sans arabic",
+        "geeza pro",
+        "sf pro",
+        "helvetica neue",
+        "helvetica",
+        "roboto",
+        "system-ui",
+        "sans-serif",
+        "serif",
+        "monospace",
+    ];
+    let mut seen = BTreeSet::new();
+    for decl in style.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (prop, val) = trimmed.split_once(':').unwrap_or_else(|| {
+            panic!("[outgoing] malformed CSS decl {trimmed:?} in {style:?} for {payload:?}")
+        });
+        let prop_l = prop.trim().to_ascii_lowercase();
+        let val_t = val.trim();
+        let val_l = val_t.to_ascii_lowercase();
+        assert!(
+            seen.insert(prop_l.clone()),
+            "[outgoing] duplicate CSS property {prop_l:?} in {style:?} for {payload:?}"
+        );
+        match prop_l.as_str() {
+            "color" | "background-color" => {
+                let hex = val_t.strip_prefix('#').unwrap_or("");
+                assert!(
+                    hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "[outgoing] invalid hex color {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "font-family" => {
+                assert!(
+                    ALLOWED_FONTS.contains(&val_l.as_str()),
+                    "[outgoing] disallowed font-family {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "font-size" => {
+                let ok_px = val_l
+                    .strip_suffix("px")
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .is_some_and(|n| (8..=72).contains(&n));
+                let ok_pt = val_l
+                    .strip_suffix("pt")
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .is_some_and(|n| (6..=54).contains(&n));
+                assert!(
+                    ok_px || ok_pt,
+                    "[outgoing] out-of-bounds font-size {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "text-align" => {
+                assert!(
+                    matches!(
+                        val_l.as_str(),
+                        "left" | "center" | "right" | "justify" | "start" | "end"
+                    ),
+                    "[outgoing] disallowed text-align {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "margin-left" | "margin-right" | "padding-left" | "padding-right" => {
+                let ok = val_l
+                    .strip_suffix("px")
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .is_some_and(|n| n <= 320);
+                assert!(
+                    ok,
+                    "[outgoing] out-of-bounds spacing {prop_l}:{val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "text-decoration" => {
+                assert!(
+                    matches!(
+                        val_l.as_str(),
+                        "underline" | "line-through" | "underline line-through"
+                    ),
+                    "[outgoing] disallowed text-decoration {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            other => {
+                panic!(
+                    "[outgoing] disallowed CSS property {other:?} in {style:?} for {payload:?}"
+                );
+            }
+        }
+    }
+}
+
 fn check_sanitized_fragment(profile: &str, payload: &str, out: &str, allowed_tags: &[&str], allow_style: bool, allow_remote_src: bool, literal_text_only: bool) {
     let tags = collect_tags(out);
     for t in &tags {
@@ -83,7 +220,15 @@ fn check_sanitized_fragment(profile: &str, payload: &str, out: &str, allowed_tag
                 !matches!(lower_attr.as_str(), "srcset" | "formaction" | "srcdoc" | "xlink:href"),
                 "[{profile}] disallowed attribute {attr:?} survived in {out:?} for {payload:?}"
             );
-            if !allow_style {
+            if profile == "outgoing" {
+                assert!(
+                    !matches!(lower_attr.as_str(), "background" | "data-reader"),
+                    "[{profile}] disallowed attr {attr:?} in {out:?} for {payload:?}"
+                );
+                if lower_attr == "style" {
+                    check_outgoing_style_independently(payload, out, val);
+                }
+            } else if !allow_style {
                 assert!(
                     !matches!(lower_attr.as_str(), "style" | "background" | "data-reader"),
                     "[{profile}] disallowed attr {attr:?} in {out:?} for {payload:?}"
@@ -199,9 +344,24 @@ fn hostile_mail_corpus_holds_across_every_sanitizing_path_and_printing() {
         ("&lt;script&gt;alert(1)&lt;/script&gt;", true),
         (r#"<span data-reader="color:#fff;x:y"></span>"#, false),
         ("<p style=\"font-family:x\" dir=\"rtl\">\u{202E}ok</p>", false),
+        // N20 hostile style corpus: CSS escapes, comments inside words, entity-encoded
+        // & mixed-case names, control/bidi chars in font names, !important, @import,
+        // hiding/positioning props, duplicate declarations, and valid editor formatting.
+        (r#"<p style="background:\75rl(https://evil.test/x);color:#112233">x</p>"#, false),
+        (r#"<p style="background-color:u/*c*/rl(https://evil.test/x);co/*c*/lor:#112233">x</p>"#, false),
+        (r#"<p style="&#x62;ackground:&#x75;rl(https://evil.test);FoNt-FaMiLy:Arial;COLOR:#112233">x</p>"#, false),
+        ("<p style=\"font-family:Arial\u{202E};color:#112233\">x</p>", false),
+        ("<p style=\"font-family:Arial\x07;color:#112233\">x</p>", false),
+        (r#"<p style="color:#112233 !important;position:fixed;display:none;visibility:hidden;opacity:0">x</p>"#, false),
+        (r#"<p style="@import url(https://evil.test/a.css);color:#112233">x</p>"#, false),
+        (r#"<p style="color:#111111;color:#222222;font-size:14px;font-size:999px">x</p>"#, false),
+        (r#"<p style="color:#c4314b;font-family:Georgia;font-size:16px;text-align:center;margin-left:32px;text-decoration:underline">editor ok</p>"#, false),
     ];
+    let long_style_payload = format!("<p style=\"color:#112233;font-family:{}\">x</p>", "a".repeat(2000));
+    let mut all_payloads: Vec<(&str, bool)> = payloads.to_vec();
+    all_payloads.push((long_style_payload.as_str(), false));
 
-    for &(payload, literal_text_only) in payloads {
+    for &(payload, literal_text_only) in &all_payloads {
         // 1. safe_html
         let safe = mime::safe_html(payload);
         check_sanitized_fragment("safe_html", payload, &safe, SAFE_TAGS, false, false, literal_text_only);
@@ -403,4 +563,65 @@ fn hostile_attachment_filename_corpus_and_charsets() {
         let safe = attachments::safe_name(name);
         assert!(!safe.is_empty() && !safe.contains(['/', '\\', ':']), "charset={charset} -> {safe}");
     }
+}
+
+#[test]
+fn received_mail_keeps_main_font_and_img_alt_restrictions_while_outgoing_allows_editor_attrs() {
+    // N21: compare received-mail modes (safe_html, picture_html) vs outgoing.
+    let hostile_font = r##"<font size="99" color="red" face="evilfont">hi</font><font size="3" color="#c4314b" face="Georgia">ok</font>"##;
+    let safe_font = mime::safe_html(hostile_font);
+    assert!(!safe_font.contains("<font"), "safe_html strips <font>: {safe_font}");
+
+    // Received mail with pictures on (`picture_html`) must NEVER pass unchecked font size/color/face.
+    let pic_font = mime::picture_html(hostile_font);
+    assert!(
+        !pic_font.contains("size=\"99\"") && !pic_font.contains("face=\"evilfont\""),
+        "picture_html must validate/strip unchecked font attrs: {pic_font}"
+    );
+
+    // Outgoing allows only validated font size (1-7), hex color, and allowlisted face.
+    let out_font = mime::outgoing(hostile_font);
+    assert!(
+        !out_font.contains("size=\"99\"")
+            && !out_font.contains("color=\"red\"")
+            && !out_font.contains("evilfont"),
+        "outgoing must reject invalid font attrs: {out_font}"
+    );
+    assert!(
+        out_font.contains("size=\"3\"")
+            && out_font.contains("color=\"#c4314b\"")
+            && out_font.contains("face=\"Georgia\""),
+        "outgoing must keep validated compose font attrs: {out_font}"
+    );
+
+    // img alt & style: allowed (sanitized) for outgoing cid images, stripped by safe_html,
+    // and routed strictly through origin/main's pictures::mail::attribute in received picture_html.
+    let img_html = "<img src=\"cid:p1@bareed\" alt=\"Quarterly\u{202e} chart\"><img src=\"https://evil.test/x.png\" alt=\"tracker\">";
+    let safe_img = mime::safe_html(img_html);
+    assert!(!safe_img.contains("<img"), "safe_html strips img: {safe_img}");
+    let out_img = mime::outgoing(img_html);
+    assert!(
+        out_img.contains(r#"src="cid:p1@bareed""#) && out_img.contains(r#"alt="Quarterly chart""#),
+        "outgoing keeps sanitized cid img alt (without bidi control): {out_img}"
+    );
+    assert!(!out_img.contains('\u{202e}'), "outgoing strips bidi from alt: {out_img}");
+    assert!(!out_img.contains("evil.test"), "outgoing strips remote img: {out_img}");
+
+    // Received picture_html with a hostile <font> + remote <img> must enforce main's exact
+    // pictures::mail::attribute filtering and never leak outgoing-only attributes.
+    let pic_check = mime::picture_html(
+        r##"<img src="cid:p1@bareed" alt="Quarterly chart"><font size="99" color="javascript:1" face="url(http://evil)">hi</font>"##,
+    );
+    assert!(
+        !pic_check.contains("size=\"99\"")
+            && !pic_check.contains("javascript:")
+            && !pic_check.contains("url("),
+        "received picture_html must reject unchecked font attrs: {pic_check}"
+    );
+    // Outgoing-only style allowlist must NOT loosen safe_html (received mail without pictures).
+    let styled_received = mime::safe_html(r##"<p style="color:#c4314b;font-family:Georgia">hi</p>"##);
+    assert!(
+        !styled_received.contains("style="),
+        "received safe_html must continue stripping all style attributes: {styled_received}"
+    );
 }

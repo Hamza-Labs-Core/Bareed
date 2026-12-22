@@ -2003,6 +2003,7 @@ export component Desktop inherits Window {
     callback compose-pointer-up();
     callback compose-hover-body(bool);
     callback compose-resized(length);
+    callback compose-viewport-scrolled(length, length);
     callback compose-bounds(length, length, length, length, length, length, length, length);
     callback compose-focus-changed(bool);
     callback compose-set-value(string);
@@ -5327,6 +5328,7 @@ export component Desktop inherits Window {
                     editor-pointer-up() => { root.compose-pointer-up(); }
                     editor-hover-body(h) => { root.compose-hover-body(h); }
                     editor-resized(w) => { root.compose-resized(w); }
+                    viewport-scrolled(sy, vh) => { root.compose-viewport-scrolled(sy, vh); }
                     bounds-changed(px, py, pw, ph, bx, by, bw, bh) => { root.compose-bounds(px, py, pw, ph, bx, by, bw, bh); }
                     editor-focus-changed(f) => { root.compose-focus-changed(f); }
                     editor-set-value(v) => { root.compose-set-value(v); }

@@ -78,6 +78,11 @@ pub fn avatar_policy_from_json(v: &Value) -> avatar::AvatarPolicy {
 
 pub fn split_display_and_email(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
+    if let Ok(mut parsed) = crate::provider::mime::recipients(trimmed) {
+        if parsed.len() == 1 {
+            return parsed.remove(0);
+        }
+    }
     if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
         if lt < gt {
             let name = trimmed[..lt].trim().trim_matches('"').trim().to_owned();
@@ -88,51 +93,68 @@ pub fn split_display_and_email(raw: &str) -> (String, String) {
     (String::new(), trimmed.to_owned())
 }
 
+/// True iff `raw` is a single valid RFC-5322 mailbox entry accepted by `mime::recipients`.
+pub fn is_valid_recipient_entry(raw: &str) -> bool {
+    crate::provider::mime::recipients(raw.trim()).is_ok_and(|list| list.len() == 1)
+}
+
 pub fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for part in raw.split([',', ';']) {
-        let (name, addr) = split_display_and_email(part);
-        let norm = avatar::normalize_email(&addr);
-        if norm.contains('@')
-            && !norm.starts_with('@')
-            && !norm.ends_with('@')
-            && seen.insert(norm)
-        {
-            out.push((name, addr));
+    for item in crate::provider::mime::parse_mailbox_list(raw) {
+        if let crate::provider::mime::ParsedMailbox::Valid { name, address, .. } = item {
+            let norm = avatar::normalize_email(&address);
+            if !norm.is_empty() && seen.insert(norm) {
+                out.push((name, address));
+            }
         }
     }
     out
 }
 
-/// Extracts the trailing partial query token from a comma/semicolon-separated recipient field.
+/// Extracts the trailing partial query token from a comma/semicolon-separated recipient field,
+/// respecting quoted display names with commas (e.g. `"Doe, Jane" <jane@example.test>`).
 pub fn trailing_autocomplete_query(text: &str) -> Option<String> {
-    let tail = text.rsplit([',', ';']).next().unwrap_or("").trim();
+    let segs = crate::provider::mime::split_mailbox_segments(text);
+    let tail = segs.last().map(String::as_str).unwrap_or("").trim();
     if tail.is_empty() || (tail.contains('@') && tail.contains(' ')) {
         return None;
     }
     Some(tail.to_owned())
 }
 
-/// Splits a raw recipient header string into committed valid recipient entries and any
-/// trailing incomplete text still being typed.
+/// Splits a raw recipient header string into committed entries (preserving both valid
+/// mailboxes and invalid tokens in non-trailing segments so nothing is silently dropped)
+/// and any trailing incomplete text still being typed.
 pub fn split_committed_and_input(raw: &str) -> (Vec<String>, String) {
+    let segs = crate::provider::mime::split_mailbox_segments(raw);
     let mut committed = Vec::new();
     let mut seen = HashSet::new();
     let mut leftover = Vec::new();
-    for part in raw.split([',', ';']) {
-        let trimmed = part.trim();
+    let last_idx = segs.len().saturating_sub(1);
+    for (idx, seg) in segs.into_iter().enumerate() {
+        let trimmed = seg.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let (_, addr) = split_display_and_email(trimmed);
-        let norm = avatar::normalize_email(&addr);
-        if norm.contains('@') && !norm.starts_with('@') && !norm.ends_with('@') {
-            if seen.insert(norm) {
-                committed.push(trimmed.to_owned());
+        match crate::provider::mime::recipients(trimmed) {
+            Ok(mut list) if list.len() == 1 => {
+                let (_, addr) = list.remove(0);
+                let norm = avatar::normalize_email(&addr);
+                if !norm.is_empty() && seen.insert(norm) {
+                    committed.push(trimmed.to_owned());
+                }
             }
-        } else {
-            leftover.push(trimmed.to_owned());
+            _ if idx < last_idx => {
+                // Keep non-trailing invalid tokens visibly committed as invalid chips!
+                let key = trimmed.to_ascii_lowercase();
+                if seen.insert(key) {
+                    committed.push(trimmed.to_owned());
+                }
+            }
+            _ => {
+                leftover.push(trimmed.to_owned());
+            }
         }
     }
     (committed, leftover.join(", "))
@@ -615,18 +637,17 @@ impl ComposeRecipientState {
                 return None;
             }
         }
-        let mut parts: Vec<String> = current_text
-            .split([',', ';'])
-            .map(str::trim)
+        let mut parts: Vec<String> = crate::provider::mime::split_mailbox_segments(current_text)
+            .into_iter()
+            .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
             .collect();
         let trailing_sep = current_text.trim_end().ends_with([',', ';']);
         if !trailing_sep
             && (!self.autocomplete_query.is_empty()
                 || parts
                     .last()
-                    .is_some_and(|last| parse_recipient_entries(last).is_empty()))
+                    .is_some_and(|last| !is_valid_recipient_entry(last)))
         {
             parts.pop();
         }
@@ -661,15 +682,14 @@ impl ComposeRecipientState {
             return current_text.to_owned();
         }
         let target = avatar::normalize_email(address);
-        let kept: Vec<String> = current_text
-            .split([',', ';'])
-            .map(str::trim)
+        let kept: Vec<String> = crate::provider::mime::split_mailbox_segments(current_text)
+            .into_iter()
+            .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .filter(|entry| {
                 let (_, addr) = split_display_and_email(entry);
                 avatar::normalize_email(&addr) != target
             })
-            .map(str::to_owned)
             .collect();
         let next = kept.join(", ");
         self.note_recipient_edited(field_idx, &next);
@@ -681,6 +701,7 @@ impl ComposeRecipientState {
 
     /// Removes the last parsed recipient in `field_idx` (used when pressing Backspace on
     /// an empty recipient input box).
+    #[allow(dead_code)]
     pub fn remove_last_recipient(
         &mut self,
         field_idx: usize,

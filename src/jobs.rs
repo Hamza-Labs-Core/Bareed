@@ -6430,6 +6430,11 @@ pub(crate) fn run_with_clock(
                 if let Some(obj) = outbound.as_object_mut() {
                     obj.remove("avatarProvenance");
                 }
+                if outbound["plainTextOnly"] == true {
+                    if let Some(files) = outbound["attachments"].as_array_mut() {
+                        files.retain(|f| crate::pictures::inline_id(f).is_none());
+                    }
+                }
                 match Transport::open(
                     s,
                     &config,

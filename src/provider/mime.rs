@@ -22,6 +22,82 @@ pub use clean::{outgoing, picture_html, safe_html};
 /// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into
 /// (name, address) pairs, the way a mail client reads a To field. A
 /// parenthesized comment names a bare address, as Python's getaddresses
+/// One parsed segment of a comma/semicolon-separated mailbox header list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedMailbox {
+    Valid {
+        raw: String,
+        name: String,
+        address: String,
+    },
+    Invalid {
+        raw: String,
+    },
+}
+
+/// Splits a mailbox list on unquoted `,` or `;` outside `(...)` comments and `<...>`
+/// angle brackets, preserving quoted display names containing commas such as
+/// `"Doe, Jane" <jane@example.test>`.
+pub fn split_mailbox_segments(text: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut current = String::new();
+    let (mut quoted, mut angle, mut depth) = (false, false, 0usize);
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            current.push('\\');
+            current.push(c);
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => {
+                escaped = true;
+                continue;
+            }
+            '"' if !angle && depth == 0 => quoted = !quoted,
+            '(' if !quoted && !angle => depth += 1,
+            ')' if !quoted && !angle && depth > 0 => depth -= 1,
+            '<' if !quoted && depth == 0 => angle = true,
+            '>' if !quoted && depth == 0 => angle = false,
+            ',' | ';' if !quoted && !angle && depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    parts.push(current);
+    parts
+}
+
+/// Parses every non-empty segment of a mailbox list using the exact RFC-5322 rules
+/// enforced by [`recipients`], returning invalid tokens instead of silently dropping them.
+pub fn parse_mailbox_list(text: &str) -> Vec<ParsedMailbox> {
+    let mut out = Vec::new();
+    for seg in split_mailbox_segments(text) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match recipients(trimmed) {
+            Ok(mut list) if list.len() == 1 => {
+                let (name, address) = list.remove(0);
+                out.push(ParsedMailbox::Valid {
+                    raw: trimmed.to_owned(),
+                    name,
+                    address,
+                });
+            }
+            _ => out.push(ParsedMailbox::Invalid {
+                raw: trimmed.to_owned(),
+            }),
+        }
+    }
+    out
+}
+
 /// did. Anything that isn't an address is refused rather than skipped, so a
 /// message never goes out to fewer people than were typed.
 pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
@@ -622,6 +698,9 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         related.push(MimePart::new("text/html", html));
     }
     for a in draft["attachments"].as_array().into_iter().flatten() {
+        if draft["plainTextOnly"] == true && crate::pictures::inline_id(a).is_some() {
+            continue;
+        }
         let data = B64
             .decode(a["contentBytes"].as_str().unwrap_or(""))
             .map_err(|_| "An attachment is damaged.")?;
