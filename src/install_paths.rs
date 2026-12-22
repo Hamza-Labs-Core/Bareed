@@ -117,6 +117,9 @@ fn bareed_deletes_what_setup_left_aside_once_it_is_installed() {
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
     fs::write(marker, "1.0.0").unwrap();
     forget_set_aside(&current);
+    assert_eq!(fs::read(aside.join("BareedUninstall.exe")).unwrap(), b"old");
+    maktab_kit::update::owned_tree::write_manifest(&aside, 1 << 20).unwrap();
+    forget_set_aside(&current);
     assert!(!aside.exists() && executable(&current).is_file());
 }
 

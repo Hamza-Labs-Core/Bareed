@@ -345,6 +345,9 @@ fn setup(target: &str, test: bool) -> Result {
         authenticode(&folder.join("Bareed.exe"))?;
         // The small uninstaller Settings > Apps runs ships in the app's folder.
         let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-uninstall"]);
+        if test && target.starts_with("windows-") {
+            build.args(["--features", "test-registry"]);
+        }
         build
             .arg("--manifest-path")
             .arg(&kit_manifest)
@@ -389,6 +392,9 @@ fn setup(target: &str, test: bool) -> Result {
     }
     let payload = fs::canonicalize(&payload)?;
     let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-setup"]);
+    if test && target.starts_with("windows-") {
+        build.args(["--features", "test-registry"]);
+    }
     build
         .arg("--manifest-path")
         .arg(&kit_manifest)
