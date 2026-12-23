@@ -85,6 +85,15 @@ jobs:
             . -> target
             fuzz -> fuzz/target
           cache-on-failure: true
+      # Compiling the app crate with the sanitizer can pass the machine's memory.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 16G /mnt/fuzz-swap
+          sudo chmod 600 /mnt/fuzz-swap
+          sudo mkswap /mnt/fuzz-swap
+          sudo swapon /mnt/fuzz-swap
+          free -h
+          df -h / /mnt
       - name: Run nightly libFuzzer targets
         run: |
           set -euo pipefail
