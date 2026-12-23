@@ -42,7 +42,7 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
 fn press(v: &View, name: &str) {
     settled(v);
     let name = crate::i18n::tr_str(name);
-    i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, name)
+    i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &name)
         .next()
         .unwrap_or_else(|| panic!("no button {name}"))
         .invoke_accessible_default_action();
