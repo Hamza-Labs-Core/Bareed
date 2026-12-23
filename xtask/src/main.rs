@@ -632,6 +632,8 @@ fi
             ("0.6.34", "BAREED_LEGACY_SETUP_34"),
             ("0.6.10", "BAREED_LEGACY_SETUP_10"),
             ("0.6.57", "BAREED_LEGACY_SETUP_57"),
+            ("0.6.60", "BAREED_LEGACY_SETUP_60"),
+            ("0.6.61", "BAREED_LEGACY_SETUP_61"),
         ] {
             if require_all_legacy || env::var_os(var).is_some() || old == "0.6.33" {
                 legacy_upgrade(&setup, target, &version, old, var)?;
@@ -702,7 +704,13 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     }
     let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
     let original = sha256(&current.join(relative))?;
-    // Pre-manifest Linux executables cannot be authenticated as kit-owned.
+    let receipt = base.join(format!(".bareed-files-{original}"));
+    let receipted = !mac && old == "0.6.61" && legacy.is_some();
+    if receipted && !receipt.is_file() {
+        return Err("Missing released Bareed receipt".into());
+    }
+    if !mac { fs::write(current.join("personal-note.txt"), b"keep this note")?; }
+    // Pre-receipt Linux executables cannot be authenticated as kit-owned.
     // The kit preserves them next to the replacement on a name collision.
     let old_image = if !mac && !current.join(".maktab-manifest").exists() {
         current.join("Bareed (kept)")
@@ -739,7 +747,9 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let payload = if mac { packaged.join("Bareed.app") } else { packaged };
     if fs::read_to_string(&marker)?.trim() != version
         || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
-        || sha256(&old_image)? != original
+        || (!mac && fs::read(current.join("personal-note.txt"))? != b"keep this note")
+        || (receipted && (receipt.exists() || old_image.exists() || base.join(".bareed-previous").join(relative).exists()))
+        || (!receipted && sha256(&old_image)? != original)
     {
         return Err("Legacy setup did not replace the installation".into());
     }
@@ -1378,7 +1388,7 @@ mod tests {
             assert_eq!(args, vec!["--update"], "{old}");
             assert!(unlink, "{old} drops staged TempPath after spawn");
         }
-        for modern in ["0.6.35", "0.6.57", "0.6.58"] {
+        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61"] {
             let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
             assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
             assert!(!unlink, "{modern} keeps staged setup for digest verification");

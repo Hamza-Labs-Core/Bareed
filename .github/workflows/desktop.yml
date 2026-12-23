@@ -151,7 +151,7 @@ jobs:
         if: always() && env.SIGN == 'true'
         shell: pwsh
         run: ./packaging/simplysign.ps1 disconnect
-      - name: Fetch pinned Bareed 0.6.10, 0.6.33, 0.6.34 and 0.6.57 installers
+      - name: Fetch pinned Bareed 0.6.10, 0.6.33, 0.6.34, 0.6.57, 0.6.60 and 0.6.61 installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -190,8 +190,24 @@ jobs:
                 'linux-x64'   = 'd3a2e29dc307d9bebf32021006f37cbc9ec340b438993cff69314f43c907c719'
               }
             }
+            '0.6.60' = @{
+              var = 'BAREED_LEGACY_SETUP_60'
+              digests = @{
+                'windows-x64' = 'c7537eafb2456627ea56b1eee34b77b82456595512c1cf267e599e3e94ee0ccc'
+                'macos-arm64' = 'e6feaee63da9030fef8207860ff963fdc28c49de7bf44a02947b1c4f55157c0f'
+                'linux-x64'   = '6a58e47662fa2e0638a913e12be6ef7fd80c783677a1d8326380b7d7a2d35184'
+              }
+            }
+            '0.6.61' = @{
+              var = 'BAREED_LEGACY_SETUP_61'
+              digests = @{
+                'windows-x64' = 'ce5a0f7a79ac03d7837e72a344b191ec4539700283c9ba9ed18dafbb5c7be314'
+                'macos-arm64' = '5a2e3073cd2d0411e5e5aeb15c6fe7e26742bafdb18d2b2592ad31826afa8189'
+                'linux-x64'   = 'e506149b804aabad334900dbcbab756794ed49649ab645a9612f9d7abcccbc25'
+              }
+            }
           }
-          foreach ($version in '0.6.10','0.6.33','0.6.34','0.6.57') {
+          foreach ($version in '0.6.10','0.6.33','0.6.34','0.6.57','0.6.60','0.6.61') {
             $entry = $releases[$version]
             $asset = "BareedSetup-$version-$env:PLATFORM"
             if ($IsWindows) { $asset += '.exe' }
@@ -228,7 +244,7 @@ jobs:
           security create-keychain -p "$password" "$keychain"
           trap cleanup EXIT
           security unlock-keychain -p "$password" "$keychain"
-          for version in 0.6.10 0.6.33 0.6.34 0.6.57; do
+          for version in 0.6.10 0.6.33 0.6.34 0.6.57 0.6.60 0.6.61; do
             (
               export HOME="$BAREED_TEST_MAC_HOME/$version"
               mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"
@@ -257,7 +273,7 @@ jobs:
           # Keep every test install's Settings > Apps entry under a throwaway key.
           $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
           $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$testKey"
-          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-failure','upgrade','downgrade','fast','locked') {
+          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','legacy-failure','upgrade','downgrade','fast','locked') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
           $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"
