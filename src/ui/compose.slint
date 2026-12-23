@@ -161,7 +161,11 @@ component RecipientField inherits Rectangle {
     callback edited(string);
     callback remove(int, string);
     callback focused(bool);
+    // The keys that work the list of suggestions, only while this field has the focus.
+    callback suggestion-key(string, bool, bool, bool) -> bool;
     property <int> selected: -1;
+    // A held Backspace or Delete that removed an address does nothing more until it is let go.
+    property <bool> removed-by-key;
     property <string> selected-address;
     property <string> announcement;
     property <bool> menu-open;
@@ -190,6 +194,8 @@ component RecipientField inherits Rectangle {
         if (!input.has-focus) { input.focus(); }
         root.menu-open = true;
         menu.show({ x: x, y: y + scroll.content-y });
+        // The system's own menu leaves the focus here, and says nothing when it closes.
+        if (input.has-focus) { root.menu-open = false; }
     }
     function reveal(top: length, tall: length) {
         if (top + tall + 3px > scroll.visible-height - scroll.content-y) {
@@ -219,10 +225,11 @@ component RecipientField inherits Rectangle {
     min-height: root.tall;
     preferred-height: root.tall;
     max-height: root.tall;
-    background: Colors.paper;
+    // The look of the Subject field below it.
+    background: Palette.control-background;
     border-radius: 4px;
     border-width: input.has-focus ? 2px : 1px;
-    border-color: input.has-focus ? Colors.accent : Colors.edge;
+    border-color: input.has-focus ? Colors.accent : Palette.border;
 
     Rectangle {
         width: 0px;
@@ -248,11 +255,25 @@ component RecipientField inherits Rectangle {
             return reject;
         }
         capture-key-pressed(e) => {
-            if (!input.has-focus || root.busy || e.modifiers.control || e.modifiers.shift || e.modifiers.alt) {
+            if (!input.has-focus || root.busy) {
                 return reject;
             }
-            let previous = e.text == (Dir.rtl ? Key.RightArrow : Key.LeftArrow);
-            let next = e.text == (Dir.rtl ? Key.LeftArrow : Key.RightArrow);
+            if ((e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == Key.Tab || e.text == Key.Escape)
+                && root.suggestion-key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
+                return accept;
+            }
+            if (e.modifiers.control || e.modifiers.shift || e.modifiers.alt) {
+                return reject;
+            }
+            if (!e.repeat) {
+                root.removed-by-key = false;
+            } else if (root.removed-by-key && (e.text == Key.Backspace || e.text == Key.Delete)) {
+                return accept;
+            }
+            // Among the addresses the arrows go the way they point. In text Left always goes back.
+            let mirrored = Dir.rtl && input.text == "";
+            let previous = e.text == (mirrored ? Key.RightArrow : Key.LeftArrow);
+            let next = e.text == (mirrored ? Key.LeftArrow : Key.RightArrow);
             if (root.selected >= 0 && root.selected < root.chips.length) {
                 if (previous || next) {
                     root.select(previous ? max(0, root.selected - 1)
@@ -262,6 +283,7 @@ component RecipientField inherits Rectangle {
                 if (e.text == Key.Backspace || e.text == Key.Delete) {
                     // A held key never deletes: each address takes a press of its own.
                     if (!e.repeat) {
+                        root.removed-by-key = true;
                         let address = root.chips[root.selected].address;
                         root.select(-1);
                         root.remove(root.field-index, address);
@@ -296,6 +318,8 @@ component RecipientField inherits Rectangle {
                 content-width: self.width;
                 content-height: max(self.height, bar.preferred-height);
                 horizontal-scrollbar-policy: always-off;
+                // Its own is all but invisible on dark; see `track`.
+                vertical-scrollbar-policy: always-off;
                 changed visible-height => { root.reveal(slot.y, slot.height); }
                 TouchArea {
                     width: scroll.width;
@@ -314,9 +338,10 @@ component RecipientField inherits Rectangle {
                     width: scroll.width;
                     height: scroll.content-height;
                     // A long list in a narrow window keeps two to a row, a short one its whole addresses.
-                    max-chip-width: root.chips.length > 6 ? clamp((self.width - 23px) / 2, 160px, 240px) : 240px;
+                    max-chip-width: root.chips.length > 6 ? clamp((self.width - 33px) / 2, 160px, 240px) : 240px;
                     // The scroll bar lies over the end of the row.
-                    padding-left: 6px; padding-right: 12px; padding-top: 3px; padding-bottom: 3px;
+                    padding-left: Dir.rtl ? 12px : 6px; padding-right: Dir.rtl ? 6px : 12px;
+                    padding-top: 3px; padding-bottom: 3px;
                     chips: root.chips;
                     selected-index: root.selected;
                     field-index: root.field-index;
@@ -327,10 +352,12 @@ component RecipientField inherits Rectangle {
                     reveal(top, tall) => { root.reveal(top, tall); }
                     remove(fi, addr) => { root.remove(fi, addr); }
                     // The place of the text in the row; a row of its own once the text needs one.
+                    // With nothing typed only the caret needs room, so that it adds no empty row.
                     slot := Rectangle {
                         property <length> at: self.y;
-                        min-width: 60px;
-                        preferred-width: max(140px, input.preferred-width + 24px);
+                        property <bool> bare: root.chips.length > 0 && input.text == "" && input.preedit-text == "";
+                        min-width: self.bare ? 4px : 60px;
+                        preferred-width: self.bare ? 4px : max(140px, input.preferred-width + 24px);
                         height: 26px;
                         changed at => { root.reveal(self.y, self.height); }
                         // What the text gets: all of the row up to its end.
@@ -429,6 +456,37 @@ component RecipientField inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        track := Rectangle {
+            property <length> over: scroll.content-height - scroll.visible-height;
+            property <length> travel: self.height - thumb.height;
+            visible: self.over > 0px;
+            x: Dir.rtl ? 0px : parent.width - self.width;
+            y: 3px;
+            width: 10px;
+            height: parent.height - 6px;
+            thumb := Rectangle {
+                width: track-hit.has-hover || track-hit.pressed ? 6px : 4px;
+                height: max(16px, track.height * scroll.visible-height / max(1px, scroll.content-height));
+                y: track.over > 0px ? track.travel * clamp(-scroll.content-y / track.over, 0, 1) : 0px;
+                border-radius: self.width / 2;
+                background: Colors.muted;
+            }
+            track-hit := TouchArea {
+                property <length> from-y;
+                property <length> from-content;
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down) {
+                        self.from-y = self.mouse-y;
+                        self.from-content = scroll.content-y;
+                    }
+                }
+                moved => {
+                    if (self.pressed && track.travel > 0px) {
+                        scroll.content-y = clamp(self.from-content - (self.mouse-y - self.from-y) * (track.over / track.travel), -track.over, 0px);
                     }
                 }
             }
@@ -593,7 +651,13 @@ export component ComposePane inherits Rectangle {
     property <bool> highlight-picker-open: false;
     property <bool> caret-blink: true;
     property <bool> editor-focused: false;
-    property <int> local-focused-recipient: -1;
+    property <int> focused-recipient: -1;
+    // Another draft in the same pane: typing doesn't go on in its recipients.
+    property <int> shown-draft: root.view.session-id;
+    changed shown-draft => { if (root.focused-recipient >= 0) { root.focus-body(); } }
+    // A field that is gone can't say that it lost the focus.
+    property <bool> cc-bcc-shown: root.view.show-cc-bcc;
+    changed cc-bcc-shown => { if (!root.cc-bcc-shown && root.focused-recipient > 0) { root.focused-recipient = -1; } }
     property <int> to-focus-seq: 0;
     property <int> cc-focus-seq: 0;
     property <int> bcc-focus-seq: 0;
@@ -674,8 +738,8 @@ export component ComposePane inherits Rectangle {
         body-keys.focus();
     }
 
-    // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule), Ctrl+S (Save draft),
-    // and autocomplete keys (Down/Up/Enter/Tab/Escape) across both pane and pop-out.
+    // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule) and Ctrl+S (Save draft)
+    // across both pane and pop-out.
     pane-keys := FocusScope {
         width: parent.width;
         height: parent.height;
@@ -712,13 +776,6 @@ export component ComposePane inherits Rectangle {
                     root.action("save", "");
                 }
                 return accept;
-            }
-            if (root.local-focused-recipient >= 0 && !root.view.busy) {
-                if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == Key.Tab || e.text == Key.Escape) {
-                    if (root.recipient-key(root.local-focused-recipient, e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
-                        return accept;
-                    }
-                }
             }
             return reject;
         }
@@ -982,14 +1039,11 @@ export component ComposePane inherits Rectangle {
                         max-field-height: root.max-recipients-height;
                         placeholder: @tr("Recipients");
                         focused(active) => {
-                            if (active) {
-                                root.local-focused-recipient = 0;
-                                root.recipient-focus(0, true);
-                            } else if (root.local-focused-recipient == 0) {
-                                root.local-focused-recipient = -1;
-                                root.recipient-focus(0, false);
-                            }
+                            if (active) { root.focused-recipient = 0; }
+                            else if (root.focused-recipient == 0) { root.focused-recipient = -1; }
+                            root.recipient-focus(0, active);
                         }
+                        suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(0, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.to-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("to", s); } }
                     }
@@ -1021,14 +1075,11 @@ export component ComposePane inherits Rectangle {
                         value: root.view.cc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) {
-                                root.local-focused-recipient = 1;
-                                root.recipient-focus(1, true);
-                            } else if (root.local-focused-recipient == 1) {
-                                root.local-focused-recipient = -1;
-                                root.recipient-focus(1, false);
-                            }
+                            if (active) { root.focused-recipient = 1; }
+                            else if (root.focused-recipient == 1) { root.focused-recipient = -1; }
+                            root.recipient-focus(1, active);
                         }
+                        suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(1, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.cc-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("cc", s); } }
                     }
@@ -1054,14 +1105,11 @@ export component ComposePane inherits Rectangle {
                         value: root.view.bcc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) {
-                                root.local-focused-recipient = 2;
-                                root.recipient-focus(2, true);
-                            } else if (root.local-focused-recipient == 2) {
-                                root.local-focused-recipient = -1;
-                                root.recipient-focus(2, false);
-                            }
+                            if (active) { root.focused-recipient = 2; }
+                            else if (root.focused-recipient == 2) { root.focused-recipient = -1; }
+                            root.recipient-focus(2, active);
                         }
+                        suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(2, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.bcc-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("bcc", s); } }
                     }

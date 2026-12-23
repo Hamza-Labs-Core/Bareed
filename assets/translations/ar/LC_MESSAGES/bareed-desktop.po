@@ -7922,3 +7922,6 @@ msgstr "مسح النص"
 
 msgid "Recipient {} selected. Press Backspace to remove."
 msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
+
+msgid "Remove the Cc and Bcc recipients to hide these fields."
+msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."

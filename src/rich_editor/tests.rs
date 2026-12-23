@@ -1236,3 +1236,47 @@ fn x5_oversized_ime_commit_preserves_active_composition() {
         "X5: preedit text must remain intact after refused commit"
     );
 }
+
+#[test]
+fn random_styles_keep_all_text_and_the_caret_in_place() {
+    let samples = [
+        "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ لا إله",
+        "Order 10 إلى الأردن 👨\u{200d}👩\u{200d}👧 🇯🇴 (٣٫٥) لا، ffi office",
+        "كتابـــة لأ لآ e\u{301}\u{323} नमस्ते हिन्दी שלום 😀😀 مُحَمَّدٌ",
+        "a لا b لا c ffi لا",
+    ];
+    let mut seed = 4242u64;
+    let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+    let norm = |t: &str| { let mut v: Vec<char> = t.chars().filter(|c| !c.is_whitespace() && !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{feff}' | '\u{fe0f}')).collect(); v.sort_unstable(); v };
+    let mut fail = 0;
+    for text in samples {
+        let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        for case in 0..400 {
+            let mut doc = RichDocument::from_plain_text(text);
+            for _ in 0..1 + case % 6 {
+                let (a, b) = (cuts[rnd(cuts.len())], cuts[rnd(cuts.len())]);
+                if a == b { continue; }
+                doc.set_selection(DocSelection { anchor: DocPos::new(0, a.min(b)), focus: DocPos::new(0, a.max(b)) });
+                match rnd(8) { 0 => doc.set_color(Some(0xff0000)), 1 => doc.toggle_bold(), 2 => doc.toggle_italic(), 3 => doc.toggle_underline(), 4 => doc.toggle_strikethrough(), 5 => doc.set_font_size(Some(24)), 6 => doc.set_highlight(Some(0xffff00)), _ => doc.toggle_code() }
+            }
+            assert_eq!(doc.to_plain_text(), text);
+            let width = [70.0, 140.0, 300.0, 900.0][rnd(4)];
+            let mut layout = EditorLayout::new();
+            layout.rebuild(&doc, width, &HashMap::new());
+            let runs = layout.paint(&doc, &[]).runs;
+            let painted: String = runs.iter().map(|r| r.text.as_str()).collect();
+            if norm(&painted) != norm(text) { fail += 1; if fail < 6 { eprintln!("PAINT {text:?} w{width}: {:?}", runs.iter().map(|r| &r.text).collect::<Vec<_>>()); } }
+            let mut pos = DocPos::new(0, 0);
+            loop {
+                let c = layout.caret_rect(pos);
+                assert!(c.x.is_finite() && c.height > 0.0 && c.x >= -2.0 && c.x <= runs.iter().map(|r| r.x + r.w).fold(width, f32::max) + 40.0, "caret {c:?} at {pos:?} width {width}");
+                let near = runs.iter().any(|r| c.y < r.y + r.h && r.y < c.y + c.height);
+                assert!(near, "caret off every line");
+                let next = doc.next_grapheme_pos(pos);
+                if next == pos { break; }
+                pos = next;
+            }
+        }
+    }
+    assert_eq!(fail, 0);
+}
