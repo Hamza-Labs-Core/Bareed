@@ -2,12 +2,18 @@
 //! `subject:`, `category:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
 //! `is:important`, `folder:`, `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
 //! double quotes: `subject:"quarterly report"`, `"exact phrase"`.
+//! Also `cc:`, `bcc:`, `participants:`, `filename:`, `size:>5mb` and
+//! `received:` (see `search/grammar.rs`). Every term must match; `OR` between
+//! two terms asks for either of them and binds tighter than the space between
+//! others; `NOT` or `-` before a term leaves out what it matches.
 //!
 //! Parsing is cheap and pure; the store runs the parsed filter on the reader
 //! thread (see `Store::search_mail`). The filter row in the list pane edits
 //! the query text with `apply`, so typed and clicked filters are one query.
 use crate::i18n;
 use chrono::{Datelike, NaiveDate};
+
+mod grammar;
 
 /// Normalizes a category name for search matching: applies Unicode case folding
 /// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization
@@ -101,6 +107,22 @@ pub struct Filter {
     /// Un-normalized lowercased indexed terms (free words, `from:`, `subject:`),
     /// preserved for legacy v1 `"search"` posting lookup while v2 backfill runs.
     pub raw_indexed: Vec<String>,
+    /// Each must appear in a Bcc recipient's name or address.
+    pub bcc: Vec<String>,
+    /// Each must appear in the sender or a recipient.
+    pub participants: Vec<String>,
+    /// Each must appear in the name of one attachment.
+    pub filename: Vec<String>,
+    /// More than this many bytes.
+    pub larger: Option<u64>,
+    /// Fewer than this many bytes.
+    pub smaller: Option<u64>,
+    /// Of each group, at least one must match.
+    pub any: Vec<Vec<Filter>>,
+    /// None of these may match.
+    pub not: Vec<Filter>,
+    /// The mailbox's own addresses, when known: only its own mail has Bcc.
+    pub own: Vec<String>,
 }
 impl Filter {
     /// Text terms whose index trigrams narrow the candidates in subject/sender
@@ -118,7 +140,7 @@ impl Filter {
     }
     /// Whether this filter searches inside message bodies (free words or `body:`).
     pub fn searches_body(&self) -> bool {
-        !self.words.is_empty() || !self.body.is_empty()
+        !self.words.is_empty() || !self.body.is_empty() || self.nested().any(Filter::searches_body)
     }
 }
 
@@ -136,21 +158,36 @@ impl Term {
     /// The value as typed, with its case, without `key:` and quotes.
     fn typed(&self) -> String {
         let text = self.raw.replace('"', "");
-        if self.key.is_empty() { text } else { text.split_once(':').map_or("", |(_, v)| v).trim().to_owned() }
+        let text = match text.strip_prefix("NOT ").filter(|_| self.key.starts_with('-')) {
+            Some(rest) => rest.to_owned(),
+            None => text,
+        };
+        let text = if self.key.starts_with('-') { text.trim_start_matches('-').to_owned() } else { text };
+        if matches!(self.key.as_str(), "" | "-" | OPERATOR) { text } else { text.split_once(':').map_or("", |(_, v)| v).trim().to_owned() }
     }
 }
-pub const KEYS: &[&str] = &["from", "to", "cc", "subject", "body", "category", "folder", "has", "is", "before", "after"];
+pub const KEYS: &[&str] = &[
+    "from", "to", "cc", "bcc", "participants", "subject", "body", "filename", "category", "folder", "has", "is", "size",
+    "received", "before", "after",
+];
+/// The key of `OR`, `AND` and an unfinished `NOT`.
+const OPERATOR: &str = "#";
 
 /// Splits a query into terms. Double quotes group words, also after `key:`;
 /// an unclosed quote runs to the end, so a query being typed still parses.
 fn terms(query: &str) -> Vec<Term> {
-    let mut out = vec![];
+    let mut out: Vec<Term> = vec![];
     let mut chars = query.chars().peekable();
+    // `NOT` as typed, waiting for its term.
+    let mut negated: Option<String> = None;
     loop {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
         if chars.peek().is_none() {
+            if let Some(raw) = negated {
+                out.push(Term { raw, key: OPERATOR.into(), raw_value: String::new(), value: String::new() });
+            }
             return out;
         }
         let (mut raw, mut text, mut quoted) = (String::new(), String::new(), false);
@@ -166,13 +203,36 @@ fn terms(query: &str) -> Vec<Term> {
                 text.push(c);
             }
         }
-        let (key, value) = match raw.split_once(':') {
+        match raw.as_str() {
+            "OR" | "AND" if negated.is_none() => {
+                let value = raw.to_lowercase();
+                out.push(Term { raw, key: OPERATOR.into(), raw_value: value.clone(), value });
+                continue;
+            }
+            "NOT" if negated.is_none() => {
+                negated = Some(raw);
+                continue;
+            }
+            _ => {}
+        }
+        // `-word` and `-key:value`, but not a lone dash or a dashed line.
+        let dash = raw.starts_with('-') && raw[1..].starts_with(|c: char| c.is_alphanumeric() || c == '"');
+        if dash {
+            text.remove(0);
+        }
+        let not = dash || negated.is_some();
+        let (key, value) = match raw.trim_start_matches(|c| dash && c == '-').split_once(':') {
             Some((k, _)) if KEYS.contains(&k.to_lowercase().as_str()) => {
                 (k.to_lowercase(), text.split_once(':').map_or("", |(_, v)| v).to_owned())
             }
             _ => (String::new(), text),
         };
         let raw_value = value.trim().to_lowercase();
+        // A term left out has a key of its own, so nothing takes it for one asked for.
+        let key = if not { format!("-{key}") } else { key };
+        if let Some(word) = negated.take() {
+            raw = format!("{word} {raw}");
+        }
         out.push(Term { raw, key, value: normalize(&raw_value), raw_value });
     }
 }
@@ -198,10 +258,19 @@ fn date(key: &str, value: &str) -> Result<NaiveDate, String> {
 /// cannot take is an error that says what it accepts.
 pub fn parse(query: &str) -> Result<Filter, String> {
     let mut f = Filter::default();
-    for t in terms(query) {
-        if t.value.is_empty() {
-            continue;
+    grammar::read(terms(query), &mut f)?;
+    if let (Some(after), Some(before)) = (f.after, f.before) {
+        if after >= before {
+            return Err(i18n::tr2("No day is both on or after {} and before {}.", &after, &before));
         }
+    }
+    Ok(f)
+}
+
+impl Filter {
+    /// Adds one term to what must match.
+    fn add(&mut self, t: Term) -> Result<(), String> {
+        let f = self;
         match t.key.as_str() {
             "" => {
                 f.raw_indexed.push(t.raw_value);
@@ -218,6 +287,11 @@ pub fn parse(query: &str) -> Result<Filter, String> {
                 f.subject.push(t.value);
             }
             "body" => f.body.push(t.value),
+            "bcc" => f.bcc.push(t.value),
+            "participants" => f.participants.push(t.value),
+            "filename" => f.filename.push(t.value),
+            "size" => grammar::size(&t.value, f)?,
+            "received" => grammar::received(&t.value, chrono::Local::now().date_naive(), f)?,
             "folder" => f.folder = Some(t.value),
             "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
@@ -233,15 +307,10 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             },
             "before" => f.before = Some(date("before", &t.value)?),
             "after" => f.after = Some(date("after", &t.value)?),
-            _ => unreachable!(),
+            _ => {}
         }
+        Ok(())
     }
-    if let (Some(after), Some(before)) = (f.after, f.before) {
-        if after >= before {
-            return Err(i18n::tr2("No day is both on or after {} and before {}.", &after, &before));
-        }
-    }
-    Ok(f)
 }
 
 /// The filter row's state for a query: which toggles are on and the date
@@ -386,7 +455,14 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
         .filter(|(_, t)| !t.value.is_empty())
         .map(|(at, t)| {
             let typed = t.typed();
-            let text = match (t.key.as_str(), t.value.as_str()) {
+            let text = match (t.key.trim_start_matches('-'), t.value.as_str()) {
+                (OPERATOR, "or") => i18n::tr("or").to_owned(),
+                (OPERATOR, _) => i18n::tr("and").to_owned(),
+                ("bcc", _) => i18n::tr1("Bcc: {}", &typed),
+                ("participants", _) => i18n::tr1("From or to: {}", &typed),
+                ("filename", _) => i18n::tr1("File name: {}", &typed),
+                ("size", _) => i18n::tr1("Size: {}", &typed),
+                ("received", _) => i18n::tr1("Received: {}", &typed),
                 ("from", _) => i18n::tr1("From: {}", &typed),
                 ("to", _) => i18n::tr1("To: {}", &typed),
                 ("cc", _) => i18n::tr1("Cc: {}", &typed),
@@ -406,6 +482,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
                 ("is", "important") => i18n::tr("Important").to_owned(),
                 _ => typed.clone(),
             };
+            let text = if t.key.starts_with('-') { i18n::tr1("Not {}", &text) } else { text };
             (at, text)
         })
         .collect()
@@ -474,7 +551,12 @@ pub fn crosses_folders(scope: &str, query: &str) -> bool {
 /// The terms as query text, with a quote left open while typing closed, so a
 /// term the filter row adds after it stays a term of its own.
 fn joined(ts: &[Term]) -> String {
+    // An `OR` whose other term was taken away goes with it.
+    let or = |i: usize| ts.get(i).is_some_and(|t| t.key == OPERATOR && t.value == "or");
     ts.iter()
+        .enumerate()
+        .filter(|(i, _)| !or(*i) || *i > 0 && !or(i - 1) && i + 1 < ts.len())
+        .map(|(_, t)| t)
         .map(|t| if t.raw.matches('"').count() % 2 == 1 { format!("{}\"", t.raw) } else { t.raw.clone() })
         .collect::<Vec<_>>()
         .join(" ")
@@ -576,7 +658,7 @@ mod tests {
         }
         assert!(parse("after:2026-03-01 before:2026-03-01").unwrap_err().contains("No day"));
         assert!(parse("has:pictures").unwrap_err().contains("has:attachment"));
-        assert!(parse("is:important").unwrap_err().contains("is:unread"));
+        assert!(parse("is:urgent").unwrap_err().contains("is:unread"));
     }
 
     #[test]

@@ -7988,3 +7988,33 @@ msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
 
 msgid "Remove the Cc and Bcc recipients to hide these fields."
 msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
+
+msgid "or"
+msgstr "أو"
+
+msgid "and"
+msgstr "و"
+
+msgid "Bcc: {}"
+msgstr "نسخة مخفية: {}"
+
+msgid "From or to: {}"
+msgstr "من أو إلى: {}"
+
+msgid "File name: {}"
+msgstr "اسم الملف: {}"
+
+msgid "Size: {}"
+msgstr "الحجم: {}"
+
+msgid "Received: {}"
+msgstr "تاريخ الاستلام: {}"
+
+msgid "Not {}"
+msgstr "ليس {}"
+
+msgid "folder: can't be combined with OR or NOT."
+msgstr "لا يمكن الجمع بين folder: و OR أو NOT."
+
+msgid "size: takes a size like size:>5mb, size:<100kb or size:1mb..5mb, not \"{}\"."
+msgstr "يأخذ size: حجمًا مثل size:>5mb أو size:<100kb أو size:1mb..5mb، وليس \"{}\"."

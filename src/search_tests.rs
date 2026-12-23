@@ -1192,3 +1192,50 @@ fn final_review_pending_purge_excludes_retained_body_for_short_and_long_queries_
         assert_eq!(ids(&s, &trash_scope, q), ["p1"], "after purge failure: Trash {q}");
     }
 }
+
+#[test]
+fn or_not_sizes_files_and_hidden_recipients() {
+    let (_tmp, s) = mailbox();
+    let mut m = message("Sent", "Plans", "Me", "Lee", "2026-03-20T12:00:00Z", true, false, true);
+    m["bccRecipients"] = json!([who("Zed")]);
+    m["attachments"] = json!([{"id":"f1","name":"Floor plan.pdf"}]);
+    m["size"] = json!(6_000_000);
+    m["categories"] = json!(["Home"]);
+    s.ingest("a", "6", m, &[]).unwrap();
+    let all = Scope::All;
+    let cases: &[(&str, &[&str])] = &[
+        ("lunch OR budget", &["4", "2", "5"]),
+        ("lunch OR budget to:ann", &["2", "5"]),
+        ("lunch OR budget -from:lee", &["4", "5"]),
+        ("from:ann OR from:bo is:unread", &["1", "5"]),
+        ("quarterly NOT draft", &["1"]),
+        ("-quarterly -lunch", &["6", "5"]),
+        ("has:attachment -has:attachment", &[]),
+        ("category:home OR budget", &["6", "5"]),
+        ("-category:home from:me", &["4"]),
+        ("size:>5mb", &["6"]),
+        ("bcc:zed", &["6"]),
+        ("participants:zed OR participants:cy", &["6", "3"]),
+        ("participants:lee", &["6", "4", "2"]),
+        ("filename:\"floor plan\"", &["6"]),
+        ("filename:roof", &[]),
+        ("received:2026-03-10 OR received:2026-01-05", &["1", "5"]),
+    ];
+    for (q, want) in cases {
+        assert_eq!(ids(&s, &all, q), *want, "{q}");
+    }
+    // Pages of an OR neither repeat nor lose a message.
+    for i in 0..120 {
+        let subject = if i % 2 == 0 { "Apple pear" } else { "Pear" };
+        s.ingest("a", &format!("p{i:03}"), message("Inbox", subject, "Ann", "Bo", &format!("2025-01-01T{:02}:{:02}:00Z", i / 60, i % 60), true, false, false), &[]).unwrap();
+    }
+    let f = parse("apple OR pear").unwrap();
+    let mut seen = vec![];
+    for page in 0..3 {
+        seen.extend(s.search_mail("a", &all, &f, page, &|| false).unwrap().into_iter().take(PAGE).map(|e| e.id));
+    }
+    assert_eq!(seen.len(), 120);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 120);
+}

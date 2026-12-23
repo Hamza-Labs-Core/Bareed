@@ -787,7 +787,10 @@ fn read_selected(
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
-                    let filter = crate::search::parse(&query)?;
+                    let mut filter = crate::search::parse(&query)?;
+                    if let Some(a) = accounts.iter().find(|a| a.id == account) {
+                        filter.sent_from(&std::iter::once(&a.email).chain(&a.aliases).map(|e| e.to_lowercase()).collect::<Vec<_>>());
+                    }
                     // A folder named in the query is searched whatever is shown.
                     let named = match &filter.folder {
                         Some(name) => Some(

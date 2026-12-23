@@ -64,6 +64,7 @@ fn query_needs_unmigrated_scan(filter: &crate::search::Filter) -> bool {
                     )
             }) || crate::search::normalize(term) != term.to_lowercase()
         })
+        || filter.nested().any(query_needs_unmigrated_scan)
 }
 
 /// Outcome of acknowledging one queued mail change in [`Store::ack_with_folder_outcome`].
@@ -1188,6 +1189,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 }
 mod folders;
 mod recents;
+mod search_more;
 mod ribbon;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
@@ -8395,6 +8397,15 @@ impl Store {
         if out.is_empty() {
             if let Some((p, _)) = best_header {
                 out.push(CandidateSource::Prefix(p));
+            } else if let Some(group) = filter.any.first() {
+                // Either of several: what each of them could be.
+                for one in group {
+                    let mut tokens = BTreeSet::new();
+                    for term in one.legacy_indexed_terms() {
+                        tokens.extend(self.legacy_tokens(term));
+                    }
+                    out.extend(self.candidates_for_filter(account, folder, one, &tokens, cancelled)?);
+                }
             } else {
                 out.push(CandidateSource::Prefix(key(&["list", account, folder])));
             }
@@ -9045,6 +9056,18 @@ impl Store {
     /// `whole` reads a message by ID (None when it is gone): such a summary
     /// does not match.
     fn matches(
+        &self,
+        f: &crate::search::Filter,
+        v: &Value,
+        from: Option<i64>,
+        until: Option<i64>,
+        whole: &dyn Fn(&str) -> Result<Option<Value>>,
+    ) -> Result<bool> {
+        Ok(self.matches_terms(f, v, from, until, whole)?
+            && search_more::sizes_and_names(f, v, whole)?
+            && self.matches_groups(f, v, whole)?)
+    }
+    fn matches_terms(
         &self,
         f: &crate::search::Filter,
         v: &Value,
