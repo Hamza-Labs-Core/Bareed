@@ -1874,19 +1874,36 @@ impl Store {
     }
 
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
-        Self::open_profile_with_pool(root, custom, &FD_POOL, effective_nofile_limit())
+        Self::open_profile_with_pool(
+            root,
+            custom,
+            &FD_POOL,
+            effective_nofile_limit(),
+            #[cfg(test)]
+            vault::open_memory,
+        )
+    }
+
+    // The ignored native window fixture shares its profile with a release executable.
+    #[cfg(all(test, windows))]
+    pub(crate) fn open_for_native_window(root: &Path) -> Result<Self> {
+        Self::open_profile_with_pool(root, true, &FD_POOL, effective_nofile_limit(), vault::open)
     }
     fn open_profile_with_pool(
         root: &Path,
         custom: bool,
         pool: &'static FdPool,
         limit: NofileLimit,
+        #[cfg(test)] open_vault: fn(&Path) -> Result<Fernet>,
     ) -> Result<Self> {
         let (fd_lease, max_open_files) = pool.acquire(limit);
         #[cfg(windows)]
         let _ = crate::security::windows::prefer_user_owner();
         crate::security::profile(root, custom)?;
+        #[cfg(not(test))]
         let cipher = vault::open(root)?;
+        #[cfg(test)]
+        let cipher = open_vault(root)?;
         crate::security::database(&root.join("mail.rocks"))?;
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -20569,6 +20586,7 @@ mod folder_checks {
             true,
             &TEST_POOL,
             NofileLimit::Finite(256),
+            crate::vault::open_memory,
         )
         .unwrap();
         assert_eq!(TEST_POOL.snapshot(), (128, 0));
@@ -20588,6 +20606,7 @@ mod folder_checks {
             true,
             &TEST_POOL,
             NofileLimit::Finite(256),
+            crate::vault::open_memory,
         )
         .unwrap();
         assert_eq!(TEST_POOL.snapshot(), (128, 0));
@@ -20603,6 +20622,7 @@ mod folder_checks {
                 true,
                 &TEST_POOL,
                 NofileLimit::Finite(256),
+                crate::vault::open_memory,
             )
             .is_err()
         );

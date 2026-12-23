@@ -199,6 +199,56 @@ pub fn open(root: &Path) -> Result<Fernet> {
     Fernet::new(&secret).ok_or_else(|| "Invalid mailbox key".into())
 }
 
+// Test profiles can be reopened on another thread. Persist only an opaque
+// identifier, and never fall back to the system store for an unknown one.
+#[cfg(test)]
+pub(crate) fn open_memory(root: &Path) -> Result<Fernet> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use uuid::Uuid;
+
+    static KEYS: LazyLock<Mutex<HashMap<Uuid, Zeroizing<String>>>> =
+        LazyLock::new(Default::default);
+    let _lock = lock(root)?;
+    let path = root.join("vault");
+    let id = if fresh(root)? {
+        let id = Uuid::new_v4();
+        let mut file = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(root)?;
+        crate::security::private_file(file.as_file())?;
+        std::io::Write::write_all(&mut file, id.as_bytes())?;
+        file.persist_noclobber(path)?;
+        KEYS.lock()
+            .unwrap()
+            .insert(id, Zeroizing::new(Fernet::generate_key()));
+        id
+    } else {
+        Uuid::from_slice(&fs::read(path)?)?
+    };
+    let keys = KEYS.lock().unwrap();
+    let key = keys.get(&id).ok_or("Unknown test mailbox key")?;
+    Fernet::new(key).ok_or_else(|| "Invalid test mailbox key".into())
+}
+
+#[test]
+fn memory_keys_follow_the_profile_across_threads() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    crate::security::profile(a.path(), true).unwrap();
+    crate::security::profile(b.path(), true).unwrap();
+    let message = open_memory(a.path()).unwrap().encrypt(b"fixture");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let key = open_memory(a.path()).unwrap();
+            assert_eq!(key.decrypt(&message).unwrap(), b"fixture");
+        });
+    });
+    assert!(open_memory(b.path()).unwrap().decrypt(&message).is_err());
+    fs::write(a.path().join("vault"), uuid::Uuid::new_v4().as_bytes()).unwrap();
+    assert!(open_memory(a.path()).is_err());
+}
+
 #[test]
 fn missing_vault_never_rekeys_existing_mail() {
     let dir = tempfile::tempdir().unwrap();
@@ -261,5 +311,13 @@ fn interrupted_creation_and_concurrent_open_share_a_key() {
     let key = open(dir.path()).unwrap();
     for message in messages {
         assert_eq!(key.decrypt(&message).unwrap(), b"same key");
+    }
+    #[cfg(unix)]
+    {
+        let id = fs::read_to_string(dir.path().join("vault")).unwrap();
+        keyring::Entry::new("dev.hamzalabs.bareed", &id)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
     }
 }
