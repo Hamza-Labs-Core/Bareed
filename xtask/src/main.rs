@@ -120,8 +120,21 @@ fn is_version(v: &str) -> bool {
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn helper(program: impl AsRef<OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        let mut command = command;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    command
+}
+
 fn cmd(program: impl AsRef<OsStr>, args: &[&str]) -> Command {
-    let mut c = Command::new(program);
+    let mut c = crate::helper(program);
     c.args(args);
     c
 }
@@ -157,7 +170,7 @@ fn authenticode(path: &Path) -> Result {
     };
     let signtool = env::var_os("BAREED_SIGNTOOL").unwrap_or_else(|| "signtool".into());
     let sign = || {
-        let mut c = Command::new(&signtool);
+        let mut c = crate::helper(&signtool);
         c.args(["sign", "/sha1", &thumbprint, "/fd", "sha256", "/tr", TIMESTAMP_URL, "/td", "sha256", "/d", "Bareed", "/du", "https://bareed.hamzalabs.dev"])
             .arg(path);
         status(c)
@@ -172,14 +185,14 @@ fn authenticode(path: &Path) -> Result {
         thread::sleep(Duration::from_secs(10 * attempt));
         attempt += 1;
     }
-    let mut verify = Command::new(&signtool);
+    let mut verify = crate::helper(&signtool);
     verify.args(["verify", "/pa", "/tw"]).arg(path);
     status(verify)
 }
 
 /// Run a system tool with a mix of text and path arguments.
 fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
-    let mut c = Command::new(program);
+    let mut c = crate::helper(program);
     c.args(args.iter().map(|a| a.as_ref()));
     status(c)
 }
@@ -243,40 +256,122 @@ fn package(target: &str) -> Result {
     Ok(())
 }
 
-const WINDOWS_FILES: &[&str] = &[
-    "Bareed.exe",
-    ".bareed-version",
-    "README.md",
-    "OFL-NotoSansArabic.txt",
-    "OFL-Alexandria.txt",
-    "LICENSE.txt",
-    notices::FILE,
-];
+/// Extracts the full git revision hash from a `cargo metadata` package `source`
+/// string (e.g. `git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=...#<40-hex>`).
+fn extract_git_rev(source: &str) -> Result<String> {
+    let (_, rev) = source
+        .rsplit_once('#')
+        .ok_or_else(|| format!("maktab-kit source has no #<rev>: {source}"))?;
+    if rev.len() < 7 || rev.len() > 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid maktab-kit git revision: {rev}").into());
+    }
+    Ok(rev.to_ascii_lowercase())
+}
 
-/// Build the setup program with the packaged app embedded as its payload.
+/// Locates the pinned `maktab-kit` git checkout and its full commit revision
+/// from `cargo metadata`.
+fn maktab_kit_checkout() -> Result<(std::path::PathBuf, String)> {
+    let meta = notices::metadata()?;
+    let pkg = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == "maktab-kit")
+        .ok_or("maktab-kit is not in cargo metadata")?;
+    let manifest = pkg["manifest_path"]
+        .as_str()
+        .ok_or("maktab-kit manifest_path missing")?;
+    let root = Path::new(manifest)
+        .parent()
+        .ok_or("invalid maktab-kit manifest_path")?
+        .to_owned();
+    let rev = match pkg["source"].as_str() {
+        Some(source) => extract_git_rev(source)?,
+        None => "local".to_owned(),
+    };
+    Ok((root, rev))
+}
+
+/// Returns the revision-isolated target directory `target/maktab-kit-setup/<rev>`
+/// and prunes any sibling folders/files from older kit revisions (including
+/// legacy un-scoped `release/`/`debug/` directories) so Cargo never links stale
+/// `maktab-kit` artifacts across revisions and CI caches stay bounded.
+fn kit_target_dir(base_target: &Path, rev: &str) -> Result<std::path::PathBuf> {
+    if rev.is_empty()
+        || !rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid kit target revision segment: {rev}").into());
+    }
+    let container = base_target.join("maktab-kit-setup");
+    fs::create_dir_all(&container)?;
+    for entry in fs::read_dir(&container)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(rev) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(container.join(rev))
+}
+
+/// Build the setup program with the packaged app embedded as its payload,
+/// using the pinned `maktab-kit` workspace (`maktab-setup` and `maktab-uninstall`).
 fn setup(target: &str, test: bool) -> Result {
+    if env::var_os("MAKTAB_SETUP_TEST_UI").is_some() {
+        return Err(
+            "MAKTAB_SETUP_TEST_UI must not be set in the environment when running `xtask setup` (shipped binaries must omit Slint debug info)."
+                .into(),
+        );
+    }
     let version = version()?;
     let dist = Path::new("dist");
     let folder = dist.join(format!("Bareed-{version}-{target}"));
-    let flags = ["--release", "--locked", "--features", "installer"];
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let (kit_root, kit_rev) = maktab_kit_checkout()?;
+    let kit_manifest = kit_root.join("Cargo.toml");
+    let base_target = fs::canonicalize("target")
+        .unwrap_or_else(|_| env::current_dir().unwrap().join("target"));
+    let kit_target = kit_target_dir(&base_target, &kit_rev)?;
+    let icon = fs::canonicalize("website/bareed.ico")?;
+    let uninstall_env = [
+        ("MAKTAB_UNINSTALL_APP", "Bareed"),
+        ("MAKTAB_UNINSTALL_APP_AR", "بريد"),
+        ("MAKTAB_UNINSTALL_VERSION", version.as_str()),
+        ("MAKTAB_UNINSTALL_URL", "https://bareed.hamzalabs.dev/"),
+        ("MAKTAB_UNINSTALL_LAYOUT", "versioned"),
+        ("MAKTAB_UNINSTALL_REGISTRY_KEY", "Bareed"),
+        ("MAKTAB_UNINSTALL_NAME", "BareedUninstall.exe"),
+        ("MAKTAB_UNINSTALL_PROFILE_SUBPATH", r"Bareed\Desktop"),
+        ("MAKTAB_UNINSTALL_APP_CONTAINER", "hamzalabs.bareed.attachmentviewer"),
+    ];
     if target == "windows-x64" {
         package(target)?;
         // Sign the app before the setup embeds it, so the installed copy is signed too.
         authenticode(&folder.join("Bareed.exe"))?;
         // The small uninstaller Settings > Apps runs ships in the app's folder.
-        let mut build = cmd(&cargo, &["build"]);
-        // Embed hashes of the exact signed payload. The uninstaller proves
-        // its own identity against its running copy, avoiding a circular hash.
-        let mut files = String::new();
-        for name in WINDOWS_FILES {
-            files.push_str(&format!("{}:{};", name, sha256(&folder.join(name))?));
+        let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-uninstall"]);
+        if test && target.starts_with("windows-") {
+            build.args(["--features", "test-registry"]);
         }
-        build.env("BAREED_FILES", files);
-        build.args(flags).args(["--bin", "bareed-uninstall"]);
+        build
+            .arg("--manifest-path")
+            .arg(&kit_manifest)
+            .arg("--target-dir")
+            .arg(&kit_target)
+            .env_remove("MAKTAB_SETUP_TEST_UI")
+            .envs(uninstall_env)
+            .env("MAKTAB_UNINSTALL_ICON", &icon);
         status(build)?;
         let uninstaller = folder.join("BareedUninstall.exe");
-        copy("target/release/bareed-uninstall.exe", &uninstaller)?;
+        copy(kit_target.join("release/maktab-uninstall.exe"), &uninstaller)?;
         let size = fs::metadata(&uninstaller)?.len();
         println!("BareedUninstall.exe: {size} bytes, limit {MAX_UNINSTALLER}");
         if size > MAX_UNINSTALLER {
@@ -284,35 +379,22 @@ fn setup(target: &str, test: bool) -> Result {
         }
         authenticode(&uninstaller)?;
     }
-    // Setup records just the shipped files, never a scan of a writable installation.
-    let mut receipt = String::new();
-    if target == "windows-x64" {
-        for name in WINDOWS_FILES.iter().copied().chain(["BareedUninstall.exe"]) {
-            receipt.push_str(&format!("{}:{};", name, sha256(&folder.join(name))?));
-        }
-    } else {
-        let root = if target == "macos-arm64" { folder.join("Bareed.app") } else { folder.clone() };
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for item in fs::read_dir(dir)? {
-                let item = item?;
-                if item.file_type()?.is_dir() {
-                    dirs.push(item.path());
-                } else if item.file_type()?.is_file() {
-                    let path = item.path();
-                    let name = path.strip_prefix(&root)?.to_str().ok_or("Invalid payload path")?;
-                    receipt.push_str(&format!("{}:{};", name, sha256(&path)?));
-                }
-            }
-        }
-    }
     let payload = dist.join(format!("{target}.tgz"));
     {
         let mut tar = tar::Builder::new(GzEncoder::new(fs::File::create(&payload)?, Compression::default()));
         tar.follow_symlinks(false);
         match target {
             "windows-x64" => {
-                for name in WINDOWS_FILES.iter().copied().chain(["BareedUninstall.exe"]) {
+                for name in [
+                    "Bareed.exe",
+                    "BareedUninstall.exe",
+                    ".bareed-version",
+                    "README.md",
+                    "OFL-NotoSansArabic.txt",
+                    "OFL-Alexandria.txt",
+                    "LICENSE.txt",
+                    notices::FILE,
+                ] {
                     tar.append_path_with_name(folder.join(name), format!("app/{name}"))?;
                 }
             }
@@ -322,13 +404,24 @@ fn setup(target: &str, test: bool) -> Result {
         tar.into_inner()?.finish()?;
     }
     let payload = fs::canonicalize(&payload)?;
-    let flags = ["--release", "--locked", "--features", "installer", "--bin", "bareed-setup"];
-    let mut build = cmd(&cargo, &["build"]);
-    build.args(flags).env("BAREED_PAYLOAD", &payload).env("BAREED_RECEIPT", receipt);
+    let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-setup"]);
+    if test && target.starts_with("windows-") {
+        build.args(["--features", "test-registry"]);
+    }
+    build
+        .arg("--manifest-path")
+        .arg(&kit_manifest)
+        .arg("--target-dir")
+        .arg(&kit_target)
+        .env_remove("MAKTAB_SETUP_TEST_UI")
+        .env("MAKTAB_SETUP_BRAND", "bareed")
+        .env("MAKTAB_SETUP_VERSION", &version)
+        .env("MAKTAB_SETUP_ICON", &icon)
+        .env("MAKTAB_SETUP_PAYLOAD", &payload);
     status(build)?;
     let ext = exe(target);
     let out = dist.join(format!("BareedSetup-{version}-{target}{ext}"));
-    copy(format!("target/release/bareed-setup{ext}"), &out)?;
+    copy(kit_target.join(format!("release/maktab-setup{ext}")), &out)?;
     if target == "macos-arm64" {
         codesign(&out)?;
     }
@@ -357,12 +450,27 @@ fn setup(target: &str, test: bool) -> Result {
         tar.into_inner()?.finish()?;
     }
     if test {
-        let mut t = cmd(&cargo, &["test"]);
-        t.args(flags).env("BAREED_PAYLOAD", &payload);
+        // Run tests AFTER the shipped setup binary is copied to `dist/`,
+        // enabling Slint debug info ONLY for test-time ElementHandle checks.
+        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup"]);
+        t.arg("--manifest-path")
+            .arg(&kit_manifest)
+            .arg("--target-dir")
+            .arg(&kit_target)
+            .env("MAKTAB_SETUP_TEST_UI", "1")
+            .env("MAKTAB_SETUP_BRAND", "bareed")
+            .env("MAKTAB_SETUP_VERSION", &version)
+            .env("MAKTAB_SETUP_ICON", &icon)
+            .env("MAKTAB_SETUP_PAYLOAD", &payload);
         status(t)?;
         if target == "windows-x64" {
-            let mut t = cmd(&cargo, &["test"]);
-            t.args(["--release", "--locked", "--features", "installer", "--bin", "bareed-uninstall"]);
+            let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-uninstall"]);
+            t.arg("--manifest-path")
+                .arg(&kit_manifest)
+                .arg("--target-dir")
+                .arg(&kit_target)
+                .envs(uninstall_env)
+                .env("MAKTAB_UNINSTALL_ICON", &icon);
             status(t)?;
         }
     }
@@ -383,7 +491,7 @@ fn test_setup(target: &str) -> Result {
         env::set_var("BAREED_TEST_REGISTRY_ROOT", format!(r"HKCU\{}", key.0));
     }
     for _ in 0..2 {
-        let mut c = Command::new(&setup);
+        let mut c = crate::helper(&setup);
         c.arg("--quiet");
         if target == "windows-x64" {
             // Both, so a test install never touches the real Start menu or app folder.
@@ -456,7 +564,7 @@ fi
             }
             fs::rename(base.join("current"), &previous)?;
             let launcher = base.join(".bareed-recover");
-            let launch = || Command::new(&launcher).arg("--launch")
+            let launch = || crate::helper(&launcher).arg("--launch")
                 .env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share")).spawn();
             let mut first = launch()?;
             let mut second = launch()?;
@@ -480,7 +588,7 @@ fi
             let staged = h.join("BareedSetup");
             fs::copy(&setup, &staged)?;
             let log = h.join("setup-stderr");
-            let mut command = Command::new(&staged);
+            let mut command = crate::helper(&staged);
             command.arg("--update").env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share"))
                 .stderr(fs::File::create(&log)?);
             if legacy {
@@ -513,21 +621,66 @@ fi
             if !fs::read_to_string(&log)?.contains("A newer version is already installed.") {
                 return Err(format!("Setup stopped before downgrade validation (legacy={legacy})").into());
             }
-            if fs::read_to_string(&reason)? != "A newer version is already installed." {
+            // Check the entire versioned handoff, including its ownership header.
+            if fs::read(&reason)? != b"maktab-update-failure-v1\nA newer version is already installed." {
                 return Err("Automatic setup did not reach the version check".into());
             }
         }
-        legacy_upgrade(&setup, target, &version, "0.6.33", "BAREED_LEGACY_SETUP")?;
-        if env::var_os("BAREED_LEGACY_SETUP_34").is_some() {
-            legacy_upgrade(&setup, target, &version, "0.6.34", "BAREED_LEGACY_SETUP_34")?;
-        }
+        let require_all_legacy = env::var_os("CI").is_some();
+        let mut releases = vec![
+            ("0.6.33", "BAREED_LEGACY_SETUP"),
+            ("0.6.34", "BAREED_LEGACY_SETUP_34"),
+            ("0.6.10", "BAREED_LEGACY_SETUP_10"),
+            ("0.6.57", "BAREED_LEGACY_SETUP_57"),
+            ("0.6.60", "BAREED_LEGACY_SETUP_60"),
+            ("0.6.61", "BAREED_LEGACY_SETUP_61"),
+            ("0.6.64", "BAREED_LEGACY_SETUP_64"),
+        ];
+        releases.retain(|(old, var)| require_all_legacy || env::var_os(var).is_some() || *old == "0.6.33");
+        // Two at a time: each has a home of its own and mostly waits.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run = || -> std::result::Result<(), String> {
+            while let Some((old, var)) = releases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                legacy_upgrade(&setup, target, &version, old, var).map_err(|e| format!("Updating {old}: {e}"))?;
+            }
+            Ok(())
+        };
+        thread::scope(|s| {
+            let other = s.spawn(run);
+            let mine = run();
+            mine.and(other.join().unwrap_or_else(|_| Err("An upgrade test panicked".into())))
+        })?;
     }
     println!("setup installed {version} twice");
     Ok(())
 }
 
-/// origin/main (c2f6a2a) src/update.rs:184 drops the staged setup immediately after
-/// spawn. CI supplies the official release installer for the initial install.
+/// Exact `--update` arguments each released Bareed version passes to the new
+/// setup executable: 0.6.10..0.6.34 pass bare `--update` (and unlink the staged
+/// copy after spawn), while 0.6.35+ (including 0.6.57) pass
+/// `--update <lang> <theme> <sha256:size>`.
+#[allow(dead_code)]
+fn legacy_update_args(old: &str, expected_digest: &str) -> (Vec<String>, bool) {
+    let parts: Vec<u32> = old.split('.').filter_map(|p| p.parse().ok()).collect();
+    let modern = parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (0, 6, 35);
+    if modern {
+        (
+            vec![
+                "--update".into(),
+                "en".into(),
+                "Dark".into(),
+                expected_digest.into(),
+            ],
+            false,
+        )
+    } else {
+        (vec!["--update".into()], true)
+    }
+}
+
+/// Tests upgrading from a pinned released Bareed installer (`old`) using the
+/// exact `--update` invocation that released client sends. In CI, missing
+/// fixture env vars fail immediately instead of substituting the current build.
 #[cfg(unix)]
 fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture: &str) -> Result {
     let home = tempfile::tempdir()?;
@@ -548,7 +701,10 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     }
     fs::create_dir_all(&profile)?;
     let legacy = env::var_os(fixture);
-    let mut install = Command::new(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
+    if legacy.is_none() && env::var_os("CI").is_some() {
+        return Err(format!("CI requires released {old} installer in {fixture}; refusing to substitute current setup").into());
+    }
+    let mut install = crate::helper(legacy.as_deref().unwrap_or_else(|| setup.as_os_str()));
     install.arg("--quiet").env("HOME", h).env("XDG_DATA_HOME", &data);
     status(install)?;
     if legacy.is_none() {
@@ -559,11 +715,17 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     }
     let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
     let original = sha256(&current.join(relative))?;
-    let staged = h.join("BareedSetup");
-    fs::copy(setup, &staged)?;
-    let mut update = Command::new(&staged).arg("--update")
-        .env("HOME", h).env("XDG_DATA_HOME", &data).spawn()?;
-    fs::remove_file(staged)?;
+    let receipt = base.join(format!(".bareed-files-{original}"));
+    let receipted = !mac && matches!(old, "0.6.61" | "0.6.64") && legacy.is_some();
+    if receipted && !receipt.is_file() {
+        return Err("Missing released Bareed receipt".into());
+    }
+    if !mac { fs::write(current.join("personal-note.txt"), b"keep this note")?; }
+    let old_image = base.join(".bareed-previous").join(relative);
+    // Setup carries the note over. Nothing needs reporting, so it must end
+    // without a word.
+    let log = h.join("setup-stderr");
+    let mut update = start_update(setup, h, &data, old, &log)?;
     let start = Instant::now();
     loop {
         if let Some(status) = update.try_wait()? {
@@ -571,9 +733,15 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
             break;
         }
         if start.elapsed() > Duration::from_secs(60) {
-            return Err("Legacy setup did not exit".into());
+            let notice = setup_notice(&log)?;
+            let _ = update.kill();
+            let _ = update.wait();
+            return Err(format!("Setup for {old} did not exit. It reported: {notice:?}").into());
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(notice) = setup_notice(&log)? {
+        return Err(format!("Setup reported its own files after {old}: {notice}").into());
     }
     // The released and branch builds can share a version number. Verify both
     // sides of the swap against their actual payloads.
@@ -581,18 +749,160 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let payload = if mac { packaged.join("Bareed.app") } else { packaged };
     if fs::read_to_string(&marker)?.trim() != version
         || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
-        || (original != sha256(&current.join(relative))?
-            && sha256(&current.join(relative).with_file_name("Bareed (kept by Bareed)"))? != original)
+        || (!mac && fs::read(current.join("personal-note.txt"))? != b"keep this note")
+        || (receipted && (receipt.exists() || old_image.exists()))
+        || (!receipted && sha256(&old_image)? != original)
     {
         return Err("Legacy setup did not replace the installation".into());
     }
+    let kept = kept_files(&base, &current)?;
+    if !kept.is_empty() {
+        return Err(format!("Setup left copies of its own files after {old}: {kept:?}").into());
+    }
+    opened_and_held(&base, &profile, None, old)?;
+    close_installed(&base)?;
+    let mailbox = mailbox_mark(&profile);
+
+    // Now with something of the user's: a menu entry they changed on Linux, a
+    // file of theirs in the retained copy on macOS.
+    let desktop = data.join("applications/dev.hamzalabs.bareed.desktop");
+    let custom = if mac {
+        let custom = base.join(".bareed-previous/Contents/Resources/personal-note.txt");
+        fs::write(&custom, "keep this note")?;
+        custom
+    } else {
+        let custom = fs::read_to_string(&desktop)?.replace("Name=Bareed", "Name=My mail");
+        fs::write(&desktop, custom)?;
+        desktop.clone()
+    };
+    let wanted = fs::read(&custom)?;
+    let mut update = start_update(setup, h, &data, version, &log)?;
+    let start = Instant::now();
+    let notice = loop {
+        if let Some(notice) = setup_notice(&log)? { break notice; }
+        if let Some(status) = update.try_wait()? {
+            return Err(format!("Setup ended with {status} and did not report a kept file").into());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = update.kill();
+            let _ = update.wait();
+            return Err("Setup did not report a kept file".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let result = (|| -> Result {
+        // The new Bareed opens its mailbox and runs while the window is up.
+        opened_and_held(&base, &profile, mailbox, old)?;
+        if let Some(status) = update.try_wait()? {
+            return Err(format!("Setup ended with {status} before anyone read: {notice}").into());
+        }
+        if mac {
+            let parked = fs::read_dir(&base)?.flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".bareed-kept-"))
+                .ok_or("Setup did not keep the changed copy")?.path();
+            if fs::read(parked.join("Contents/Resources/personal-note.txt"))? != wanted {
+                return Err("Setup changed a personal file".into());
+            }
+        } else {
+            // That entry and nothing else: the retained copy went silently.
+            if notice != format!("Kept existing desktop entry {}", desktop.display()) {
+                return Err(format!("Unexpected report: {notice}").into());
+            }
+            if fs::read(&desktop)? != wanted {
+                return Err("Setup changed the user's menu entry".into());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Close it as a window manager does. Setup must then really end.
+            close_window(update.id())?;
+            let start = Instant::now();
+            loop {
+                match update.try_wait()? {
+                    Some(status) if status.success() => break,
+                    Some(status) => return Err(format!("Setup ended with {status} after its report").into()),
+                    None if start.elapsed() > Duration::from_secs(20) =>
+                        return Err("Setup kept running after its window was closed".into()),
+                    None => thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        }
+        Ok(())
+    })();
+    // macOS gives a runner no way to click another program's window, so the
+    // test ends its own setup there, after everything above was checked.
+    if update.try_wait()?.is_none() {
+        let _ = update.kill();
+        let _ = update.wait();
+    }
+    result?;
+    close_installed(&base)?;
+    println!("legacy {old} -> {version}: silent update, then a reported one, each with Bareed reopened");
+    Ok(())
+}
+
+/// Starts setup the way released version `old` does, keeping its messages.
+#[cfg(unix)]
+fn start_update(setup: &Path, h: &Path, data: &Path, old: &str, log: &Path) -> Result<std::process::Child> {
+    let staged = h.join("BareedSetup");
+    fs::copy(setup, &staged)?;
+    let expected = format!("{}:{}", sha256(&staged)?, fs::metadata(&staged)?.len());
+    let (args, unlink_after_spawn) = legacy_update_args(old, &expected);
+    let update = crate::helper(&staged)
+        .args(&args)
+        .env("HOME", h)
+        .env("XDG_DATA_HOME", data)
+        .stderr(fs::File::create(log)?)
+        .spawn()?;
+    if unlink_after_spawn {
+        // 0.6.10..0.6.34 drop the staged TempPath immediately after spawn.
+        fs::remove_file(&staged)?;
+    }
+    Ok(update)
+}
+
+/// What setup reported after updating, if anything. The Bareed it starts
+/// writes to the same file, so only setup's own complete lines count.
+#[cfg(unix)]
+fn setup_notice(log: &Path) -> Result<Option<String>> {
+    let text = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+    Ok(text.split_inclusive('\n').filter(|line| line.ends_with('\n'))
+        .find_map(|line| line.strip_prefix("Bareed updated. "))
+        .map(|notice| notice.trim_end().to_owned()))
+}
+
+/// Files setup set aside because it could not tell whose they were.
+#[cfg(unix)]
+fn kept_files(base: &Path, current: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for folder in [base, current] {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains("(kept") || name.starts_with(".bareed-kept-") { found.push(entry.path()); }
+        }
+    }
+    Ok(found)
+}
+
+/// The mailbox's CURRENT file. Opening the mailbox always replaces it.
+#[cfg(unix)]
+fn mailbox_mark(profile: &Path) -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(profile.join("Bareed/Desktop/mail.rocks/CURRENT")).ok()?;
+    Some((meta.ino(), meta.modified().ok()?))
+}
+
+/// Waits until the relaunched Bareed opened its mailbox, then checks it stays
+/// open by the lock it holds. `before` is the mailbox as the last one left it.
+#[cfg(unix)]
+fn opened_and_held(base: &Path, profile: &Path, before: Option<(u64, std::time::SystemTime)>, old: &str) -> Result {
     let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
-    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
-    // A fresh profile cannot contain CURRENT until the relaunched desktop
-    // has acquired its shared install lock. An earlier exclusive probe could
-    // win the race and make installed_lock() fail during startup.
+    // The mailbox cannot change until the relaunched desktop has acquired its
+    // shared install lock. An earlier exclusive probe could win the race and
+    // make installed_lock() fail during startup.
     let launched = Instant::now();
-    while !database.is_file() {
+    while mailbox_mark(profile).is_none_or(|now| Some(now) == before) {
         if launched.elapsed() > Duration::from_secs(60) {
             let root = profile.join("Bareed/Desktop");
             return Err(format!("No mailbox after {old} upgrade (profile={}, vault lock={}, vault={}, database={})",
@@ -605,28 +915,64 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     loop {
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => {
-                if held_since.elapsed() >= Duration::from_secs(3) { break; }
+                if held_since.elapsed() >= Duration::from_secs(3) { return Ok(()); }
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             Ok(()) => return Err("Relaunched desktop released its install lock".into()),
         }
         thread::sleep(Duration::from_millis(100));
     }
-    // Close only this isolated installation through its normal setup request.
+}
+
+/// Close only this isolated installation through its normal setup request.
+#[cfg(unix)]
+fn close_installed(base: &Path) -> Result {
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
     let request = fs::OpenOptions::new().create(true).truncate(false)
         .read(true).write(true).open(base.join(".bareed-quit"))?;
     request.try_lock()?;
     let closing = Instant::now();
     loop {
         match lock.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) if closing.elapsed() < Duration::from_secs(20) =>
                 thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(e.into()),
         }
     }
-    println!("legacy {old} -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
-    Ok(())
+}
+
+/// Asks the one visible window of process `pid` to close, the message a
+/// window manager sends for its close button.
+#[cfg(target_os = "linux")]
+fn close_window(pid: u32) -> Result {
+    use x11rb::{connection::Connection, protocol::xproto::*};
+    let (x, screen) = x11rb::connect(None)?;
+    let root = x.setup().roots[screen].root;
+    let atom = |name: &str| -> Result<u32> { Ok(x.intern_atom(false, name.as_bytes())?.reply()?.atom) };
+    let (owner, protocols, delete) = (atom("_NET_WM_PID")?, atom("WM_PROTOCOLS")?, atom("WM_DELETE_WINDOW")?);
+    let start = Instant::now();
+    loop {
+        let mut windows = Vec::new();
+        for window in x.query_tree(root)?.reply()?.children {
+            // A window can go between these questions; that one is not ours.
+            let Ok(owned) = x.get_property(false, window, owner, AtomEnum::CARDINAL, 0, 1)?.reply() else { continue };
+            let Ok(attributes) = x.get_window_attributes(window)?.reply() else { continue };
+            if owned.value32().and_then(|mut v| v.next()) == Some(pid) && attributes.map_state == MapState::VIEWABLE {
+                windows.push(window);
+            }
+        }
+        if let [window] = windows[..] {
+            let event = ClientMessageEvent::new(32, window, protocols, [delete, x11rb::CURRENT_TIME, 0, 0, 0]);
+            x.send_event(false, window, EventMask::NO_EVENT, event)?.check()?;
+            x.flush()?;
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("Expected one setup window, found {}", windows.len()).into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Open the installed app on a throwaway profile, then update over it: setup
@@ -636,7 +982,7 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     // A request file left by a setup that was killed must not close Bareed.
     fs::write(h.join("Local/Programs/Bareed/.bareed-quit"), b"")?;
     // Started like the Start menu shortcut does, from its own folder.
-    let mut running = Command::new(app)
+    let mut running = crate::helper(app)
         .current_dir(app.parent().ok_or("No install folder")?)
         .arg("--data-dir")
         .arg(profile.path())
@@ -660,7 +1006,7 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     if let Some(s) = running.try_wait()? {
         return Err(format!("A leftover setup request closed Bareed ({s})").into());
     }
-    let mut c = Command::new(setup);
+    let mut c = crate::helper(setup);
     // Like an update Bareed started: setup begins inside the folder it moves.
     c.args(["--quiet", "--close"])
         .current_dir(app.parent().ok_or("No install folder")?)
@@ -710,7 +1056,7 @@ struct TestKey(String);
 impl Drop for TestKey {
     fn drop(&mut self) {
         if cfg!(windows) {
-            let _ = Command::new("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
+            let _ = crate::helper("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"])
                 .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
     }
@@ -718,7 +1064,7 @@ impl Drop for TestKey {
 
 /// One value of the test install's Settings > Apps entry, as `reg` prints it.
 fn listed(key: &TestKey, name: &str) -> Option<String> {
-    let out = Command::new("reg")
+    let out = crate::helper("reg")
         .args(["query", &format!(r"HKCU\{}\Uninstall\Bareed", key.0), "/v", name])
         .output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -744,14 +1090,23 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     let profile = h.join("Local/Bareed/Desktop");
     fs::create_dir_all(profile.join("updates"))?;
     fs::write(profile.join("keep-me"), b"mail")?;
-    fs::write(profile.join("updates/BareedSetup-test.exe"), b"staged")?;
-    let mut c = Command::new(&uninstaller);
+    fs::write(profile.join("updates/BareedSetup-Ab12Cd.exe"), b"staged")?;
+    let mut c = crate::helper(&uninstaller);
     c.arg("--quiet")
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
-    if base.join("current").exists() || base.join(".bareed-previous").exists() {
-        return Err(format!("Uninstall left a program folder in {}", base.display()).into());
+    // The uninstaller Settings > Apps started answers once the app is gone.
+    // Its worker then removes that program's own file, the install lock and
+    // the folder, in that order: the folder going is the end of the work.
+    let start = Instant::now();
+    while base.exists() && start.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if base.exists() {
+        let entries = fs::read_dir(&base)?.map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        return Err(format!("Uninstall left {} containing {entries:?}", base.display()).into());
     }
     if listed(key, "DisplayName").is_some() {
         return Err("Uninstall left Bareed in Settings > Apps".into());
@@ -759,8 +1114,9 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
         return Err("Uninstall left the Start menu shortcut".into());
     }
-    if !profile.join("updates/BareedSetup-test.exe").exists() {
-        return Err("Uninstall removed an unsigned file".into());
+    // A matching name does not prove ownership without a publisher signature.
+    if fs::read(profile.join("updates/BareedSetup-Ab12Cd.exe"))? != b"staged" {
+        return Err("Uninstall changed an unsigned download".into());
     }
     if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
         return Err("Uninstall touched the mail profile".into());
@@ -773,7 +1129,7 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
 fn smoke() -> Result {
     let profile = tempfile::tempdir()?;
     let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
-    let mut child = Command::new(&app).arg("--data-dir").arg(profile.path()).spawn()?;
+    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path()).spawn()?;
     let current = profile.path().join("mail.rocks/CURRENT");
     let start = Instant::now();
     let result = loop {
@@ -1212,5 +1568,51 @@ mod tests {
         assert_eq!(check_feed(f, p).unwrap(), v);
         fs::write(&feed, serde_json::json!({"body": body.replace("9.8.7", "9.8.8"), "signature": sig}).to_string()).unwrap();
         assert!(check_feed(f, p).is_err());
+    }
+
+    #[test]
+    fn legacy_update_args_match_each_released_bareed_version() {
+        for old in ["0.6.10", "0.6.33", "0.6.34"] {
+            let (args, unlink) = legacy_update_args(old, "deadbeef:123");
+            assert_eq!(args, vec!["--update"], "{old}");
+            assert!(unlink, "{old} drops staged TempPath after spawn");
+        }
+        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64"] {
+            let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
+            assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
+            assert!(!unlink, "{modern} keeps staged setup for digest verification");
+        }
+    }
+
+    #[test]
+    fn kit_target_dir_changes_with_rev_and_prunes_stale_revisions() {
+        let rev1 = "74d33123bd44aac437fbe91607906e801f359511";
+        let rev2 = "18d07a65f9cc189e4e45a84f27bcc378ef289981";
+        assert_eq!(
+            extract_git_rev(&format!(
+                "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev={rev1}#{rev1}"
+            ))
+            .unwrap(),
+            rev1
+        );
+        assert!(extract_git_rev("git+https://example.com/no-hash").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("target");
+        // Seed a legacy un-scoped `release/` folder and an older rev1 folder.
+        let legacy_release = base.join("maktab-kit-setup/release");
+        fs::create_dir_all(&legacy_release).unwrap();
+        fs::write(legacy_release.join("stale.rlib"), b"old").unwrap();
+
+        let dir1 = kit_target_dir(&base, rev1).unwrap();
+        assert_eq!(dir1, base.join("maktab-kit-setup").join(rev1));
+        assert!(!legacy_release.exists(), "legacy un-scoped cache dir pruned");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::write(dir1.join("marker"), b"v1").unwrap();
+
+        let dir2 = kit_target_dir(&base, rev2).unwrap();
+        assert_ne!(dir1, dir2, "target dir must change when kit rev changes");
+        assert_eq!(dir2, base.join("maktab-kit-setup").join(rev2));
+        assert!(!dir1.exists(), "previous kit rev folder must be pruned");
     }
 }

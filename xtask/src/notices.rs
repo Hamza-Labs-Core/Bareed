@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub const FILE: &str = "THIRD-PARTY-NOTICES.txt";
@@ -133,7 +132,7 @@ pub const PLATFORMS: [&str; 3] = ["x86_64-pc-windows-msvc", "aarch64-apple-darwi
 
 fn cargo(args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let out = Command::new(cargo).args(args).output()?;
+    let out = crate::helper(cargo).args(args).output()?;
     if !out.status.success() {
         return Err(format!("cargo {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr)).into());
     }
