@@ -12625,6 +12625,15 @@ impl Store {
         self.db.put(key(&["settings", "adapt-mail"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
+    /// How people like to write: font, format, reply audience and window.
+    pub fn writing(&self) -> Result<crate::signature::Writing> {
+        let raw = self.db.get(key(&["settings", "writing"]))?.unwrap_or_default();
+        Ok(crate::signature::Writing::parse(&String::from_utf8_lossy(&raw)))
+    }
+    pub fn set_writing(&self, writing: &crate::signature::Writing) -> Result<()> {
+        self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
+        Ok(())
+    }
     pub fn auto_read(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "auto-read"]))?.as_deref() != Some(b"0"))
     }

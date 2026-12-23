@@ -38,7 +38,7 @@ In the **Accounts** view, choose an account. You then have:
 - **Reconnect** signs in to the account again when the sign-in has expired.
 - **Sender name** sets the name on your mail, and an optional reply-to address. Microsoft and Proton accounts send under the name set with the provider.
 - **Aliases** adds other addresses that belong to you, so Bareed knows your own mail.
-- **Signature** sets a signature in plain text. Choose **Add to new messages** and **Add to replies and forwards**.
+- **Signature** makes the signatures of the account and chooses when they are used. See [Signatures](04-writing-and-sending.md#signatures).
 - **Automatic replies** turns on replies while you are away. This needs a Microsoft account.
 - **Junk email** edits the blocked and safe senders of the account. See [Privacy and blocked content](09-privacy-and-blocked-content.md).
 - **Remove account** removes the account from Bareed. Bareed asks first. Read the next part before you do.

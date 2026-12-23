@@ -97,6 +97,8 @@ export struct ComposeView {
     open: bool,
     session-id: int,
     windowed: bool,
+    // A signature is being written, not a message.
+    signature: bool,
     title: string,
     account-label: string,
     can-switch-account: bool,
@@ -611,6 +613,7 @@ export component ComposePane inherits Rectangle {
     in property <[string]> account-choices;
     in property <[string]> schedule-preset-labels;
     in property <[string]> spell-lang-labels;
+    in property <[string]> signature-choices;
     in property <[RecipientChip]> to-chips;
     in property <[RecipientChip]> cc-chips;
     in property <[RecipientChip]> bcc-chips;
@@ -852,7 +855,14 @@ export component ComposePane inherits Rectangle {
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 6px;
-                Action {
+                if root.view.signature: Action {
+                    text: @tr("Save");
+                    primary: true;
+                    enabled: !root.view.busy;
+                    hint: @tr("Save signature") + (Toolbar.mac ? " (Cmd+Enter)" : " (Ctrl+Enter)");
+                    trigger => { root.action("send", ""); }
+                }
+                if !root.view.signature: Action {
                     text: root.view.scheduling ? @tr("Schedule") : @tr("Send");
                     ribbon: true; width: self.ribbon-width;
                     icon: Dir.rtl ? Icons.sent-rtl : Icons.sent;
@@ -863,7 +873,7 @@ export component ComposePane inherits Rectangle {
                         : @tr("Send") + (Toolbar.mac ? " (Cmd+Enter)" : " (Ctrl+Enter)");
                     trigger => { root.action(root.view.scheduling ? "schedule" : "send", ""); }
                 }
-                Action {
+                if !root.view.signature: Action {
                     ribbon: true; width: self.ribbon-width;
                     icon: Icons.clock;
                     text: root.view.scheduling ? @tr("Back") : @tr("Send later");
@@ -871,19 +881,35 @@ export component ComposePane inherits Rectangle {
                     hint: root.view.scheduling ? @tr("Cancel scheduling") : @tr("Schedule send");
                     trigger => { root.action("toggle-schedule", ""); }
                 }
-                Action {
+                if !root.view.signature: Action {
                     text: @tr("Save draft");
                     enabled: !root.view.busy;
                     hint: @tr("Save draft") + (Toolbar.mac ? " (Cmd+S)" : " (Ctrl+S)");
                     trigger => { root.action("save", ""); }
                 }
-                Action {
+                if !root.view.signature: Action {
                     icon: Icons.attach;
                     enabled: !root.view.busy;
                     hint: @tr("Attach files");
                     trigger => { root.action("attach", ""); }
                 }
-                Action {
+                if root.signature-choices.length > 0: signature-button := Action {
+                    icon: Icons.signature;
+                    enabled: !root.view.busy;
+                    hint: @tr("Signature");
+                    trigger => { signature-menu.show({ x: 0px, y: signature-button.height }); }
+                    signature-menu := ContextMenuArea {
+                        width: 0px; height: 0px;
+                        enabled: false;
+                        Menu {
+                            for name[i] in root.signature-choices: MenuItem {
+                                title: name;
+                                activated => { root.action("signature", "" + i); }
+                            }
+                        }
+                    }
+                }
+                if !root.view.signature: Action {
                     icon: root.view.windowed ? Icons.minimize : Icons.maximize;
                     hint: root.view.windowed ? @tr("Dock in reading pane") : @tr("Pop out to window");
                     trigger => { root.action(root.view.windowed ? "dock" : "popout", ""); }
@@ -891,7 +917,7 @@ export component ComposePane inherits Rectangle {
                 Action {
                     icon: Icons.delete;
                     enabled: !root.view.busy;
-                    hint: @tr("Discard draft");
+                    hint: root.view.signature ? @tr("Discard changes") : @tr("Discard draft");
                     trigger => { root.action("discard", ""); }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -922,13 +948,15 @@ export component ComposePane inherits Rectangle {
                 padding-right: 12px;
                 spacing: 8px;
                 Label {
-                    text: @tr("Save or discard this draft? Unsaved changes will be lost.");
+                    text: root.view.signature
+                        ? @tr("Save or discard this signature? Unsaved changes will be lost.")
+                        : @tr("Save or discard this draft? Unsaved changes will be lost.");
                     font-weight: 600;
                     font-size: 12.5px;
                     horizontal-stretch: 1;
                 }
                 Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
-                Action { text: @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
+                Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
                 Action { text: @tr("Discard"); primary: true; height: 26px; trigger => { root.action("discard-confirm", ""); } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
@@ -1021,12 +1049,12 @@ export component ComposePane inherits Rectangle {
                     }
                 }
                 if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
-                    text: @tr("From: {}", root.view.account-label);
+                    text: root.view.signature ? @tr("Signature for {}", root.view.account-label) : @tr("From: {}", root.view.account-label);
                     color: Colors.muted;
                     font-size: 11.5px;
                 }
 
-                FlexboxLayout {
+                if !root.view.signature: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;
                     Label { text: @tr("To"); color: Colors.muted; width: 66px; font-weight: 500; }
                     RecipientField {
@@ -1125,7 +1153,7 @@ export component ComposePane inherits Rectangle {
 
                 FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
-                    Label { text: @tr("Subject"); color: Colors.muted; width: 66px; font-weight: 500; }
+                    Label { text: root.view.signature ? @tr("Name") : @tr("Subject"); color: Colors.muted; width: 66px; font-weight: 500; }
                     LineEdit {
                         horizontal-stretch: 1;
                         horizontal-alignment: Dir.start;
@@ -1139,8 +1167,8 @@ export component ComposePane inherits Rectangle {
                                 self.clear-selection();
                             }
                         }
-                        placeholder-text: @tr("Add a subject");
-                        accessible-label: @tr("Subject");
+                        placeholder-text: root.view.signature ? @tr("Name this signature") : @tr("Add a subject");
+                        accessible-label: root.view.signature ? @tr("Name") : @tr("Subject");
                         edited(s) => { if (!root.view.busy) { root.field-edited("subject", s); } }
                     }
                 }
@@ -1956,6 +1984,7 @@ export component ComposeWindow inherits Window {
     in property <[string]> account-choices;
     in property <[string]> schedule-preset-labels;
     in property <[string]> spell-lang-labels;
+    in property <[string]> signature-choices;
     in property <[RecipientChip]> to-chips;
     in property <[RecipientChip]> cc-chips;
     in property <[RecipientChip]> bcc-chips;
@@ -2017,6 +2046,7 @@ export component ComposeWindow inherits Window {
         account-choices: root.account-choices;
         schedule-preset-labels: root.schedule-preset-labels;
         spell-lang-labels: root.spell-lang-labels;
+        signature-choices: root.signature-choices;
         to-chips: root.to-chips;
         cc-chips: root.cc-chips;
         bcc-chips: root.bcc-chips;
