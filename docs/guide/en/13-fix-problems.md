@@ -6,6 +6,7 @@
 - To look for an update yourself, open **Settings** > **Updates** > **Check for updates**.
 - If the button reads **Finish saving**, save or close what you are writing, then try again.
 - Setup closes Bareed for you. If a file in Bareed's folder is still in use, setup names the folder it waits for. You can cancel while nothing has changed yet.
+- If another Bareed setup or uninstall is still finishing, setup waits for it for up to 20 seconds. If it is still running after that, close it and try again.
 
 ## Uninstall
 
