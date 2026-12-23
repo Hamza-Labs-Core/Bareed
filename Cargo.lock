@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.63"
+version = "0.6.65"
 dependencies = [
  "ammonia",
  "arboard",
@@ -647,6 +647,7 @@ dependencies = [
  "html5ever",
  "i-slint-backend-testing",
  "i-slint-common",
+ "i-slint-core",
  "iana-time-zone",
  "idna",
  "image",
@@ -704,6 +705,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "vtable",
  "wathaeq-core",
  "wathaeq-render",
  "webpki-roots",
@@ -4722,8 +4724,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.13"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=55f6630a4ede3de49ae40290398e6e165bfc7919#55f6630a4ede3de49ae40290398e6e165bfc7919"
+version = "0.9.14"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=4ef6db4cdaedc6d3d66452ba025640dc095f69b3#4ef6db4cdaedc6d3d66452ba025640dc095f69b3"
 dependencies = [
  "ed25519-dalek",
  "flate2",

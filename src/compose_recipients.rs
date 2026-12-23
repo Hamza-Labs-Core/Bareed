@@ -115,10 +115,114 @@ pub fn split_display_and_email(raw: &str) -> (String, String) {
     (String::new(), trimmed.to_owned())
 }
 
-/// True iff `raw` is a single valid RFC-5322 mailbox entry accepted by `mime::recipients`.
+/// True iff `raw` is a single valid RFC-5322 mailbox entry accepted by `mime::recipients`,
+/// with no second address left out in a comment: "ann@x (bob@y)" would go to Ann only.
 pub fn is_valid_recipient_entry(raw: &str) -> bool {
     let trimmed = crate::provider::mime::trim_mailbox_edge(raw);
-    crate::provider::mime::recipients(trimmed).is_ok_and(|list| list.len() == 1)
+    match crate::provider::mime::recipients(trimmed) {
+        Ok(list) if list.len() == 1 => !comment_names_another(trimmed, &list[0].1),
+        _ => false,
+    }
+}
+
+/// Calls `at` with each character outside quotes, angle brackets and comments, and `within`
+/// with each one inside a comment.
+fn scan_entry(text: &str, mut at: impl FnMut(usize, char), mut within: impl FnMut(char)) {
+    let (mut quoted, mut angle, mut depth, mut escaped) = (false, false, 0usize, false);
+    for (i, c) in text.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '"' if !angle && depth == 0 => quoted = !quoted,
+            '(' if !quoted && !angle => {
+                depth += 1;
+                within(' ');
+            }
+            ')' if !quoted && !angle && depth > 0 => {
+                depth -= 1;
+                within(' ');
+            }
+            _ if depth > 0 => within(c),
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            _ if !quoted && !angle => at(i, c),
+            _ => {}
+        }
+    }
+}
+
+fn comment_names_another(entry: &str, address: &str) -> bool {
+    if !entry.contains('(') {
+        return false;
+    }
+    let mut comment = String::new();
+    scan_entry(entry, |_, _| {}, |c| comment.push(c));
+    comment
+        .split(|c: char| c.is_whitespace() || ",;<>،؛".contains(c))
+        .filter(|word| word.contains('@'))
+        .any(|word| {
+            crate::provider::mime::recipients(word)
+                .is_ok_and(|l| l.iter().any(|(_, a)| !a.eq_ignore_ascii_case(address)))
+        })
+}
+
+/// Splits what was typed or pasted into a recipient field. On top of the mail rules this
+/// takes the Arabic comma and semicolon after a complete address, and white space between
+/// complete addresses (a pasted column: the input turns its line breaks into spaces).
+/// What isn't clearly several addresses stays whole, to be refused as it is.
+pub fn split_typed_recipients(text: &str) -> Vec<String> {
+    crate::provider::mime::split_mailbox_segments(text)
+        .into_iter()
+        .flat_map(|seg| {
+            if is_valid_recipient_entry(&seg) {
+                return vec![seg];
+            }
+            let mut ends = Vec::new();
+            scan_entry(&seg, |i, c| if matches!(c, '،' | '؛') { ends.push(i) }, |_| {});
+            let (mut out, mut from) = (Vec::new(), 0);
+            for end in ends {
+                if let Some(entries) = spaced_entries(&seg[from..end]) {
+                    out.extend(entries);
+                    // Both marks take two bytes.
+                    from = end + '،'.len_utf8();
+                }
+            }
+            match spaced_entries(&seg[from..]) {
+                Some(entries) => out.extend(entries),
+                None => out.push(seg[from..].to_owned()),
+            }
+            out
+        })
+        .collect()
+}
+
+/// The complete addresses in `text` if it holds nothing else. A tab counts between two of
+/// them; at either end it is part of the text, which is then no address.
+fn spaced_entries(text: &str) -> Option<Vec<String>> {
+    let text = crate::provider::mime::trim_mailbox_edge(text);
+    if !text.contains('@') || text.starts_with('\t') || text.ends_with('\t') {
+        return None;
+    }
+    if is_valid_recipient_entry(text) {
+        return Some(vec![text.to_owned()]);
+    }
+    let mut spaces = Vec::new();
+    scan_entry(text, |i, c| if matches!(c, ' ' | '\t' | '\r' | '\n') { spaces.push(i) }, |_| {});
+    let (mut out, mut from) = (Vec::new(), 0);
+    for end in spaces.into_iter().chain([text.len()]) {
+        // "Ann <ann@x>" and "ann@x (Ann)" go on after the space.
+        if text[end..].trim_start().starts_with(['<', '(']) {
+            continue;
+        }
+        let entry = text[from..end].trim();
+        if entry.contains(['@']) && is_valid_recipient_entry(entry) {
+            out.push(entry.to_owned());
+            from = end;
+        }
+    }
+    text[from..].trim().is_empty().then_some(out)
 }
 
 pub fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
@@ -581,7 +685,9 @@ impl ComposeRecipientState {
         }
     }
 
-    /// Installs fresh autocomplete candidates for `field` and `active_query`.
+    /// Installs fresh autocomplete candidates for `field` and `active_query`. The first is
+    /// highlighted for Enter and Tab, but a complete address is never up for replacement:
+    /// then only that same address is.
     pub fn set_autocomplete(
         &mut self,
         field: i32,
@@ -594,9 +700,16 @@ impl ComposeRecipientState {
         }
         self.autocomplete_field = field;
         self.autocomplete_stale = false;
+        self.autocomplete_index = if is_valid_recipient_entry(&active_query) {
+            let same = |(_, address, _): &(String, String, bool)| {
+                address.eq_ignore_ascii_case(crate::provider::mime::trim_mailbox_edge(&active_query))
+            };
+            items.iter().position(same).map_or(-1, |i| i as i32)
+        } else {
+            0
+        };
         self.autocomplete_query = active_query;
         self.autocomplete_candidates = items;
-        self.autocomplete_index = 0;
     }
 
     /// Moves the highlighted autocomplete index up (`-1`) or down (`+1`) when not stale.

@@ -22,7 +22,7 @@ use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
     combine_committed_and_input, is_valid_recipient_entry, parse_recipient_entries,
-    recipient_identity, split_committed_and_input, split_display_and_email,
+    recipient_identity, split_committed_and_input, split_display_and_email, split_typed_recipients,
     trailing_autocomplete_query, ComposePrefilledInit, ComposeRecipientState, RecipientIdentity,
     RecipientPolicyEnv,
 };
@@ -751,8 +751,11 @@ impl DraftSession {
             {
                 return true;
             }
-            let input = crate::provider::mime::trim_mailbox_edge(&self.recipient_inputs[fi]);
-            if !input.is_empty() && crate::provider::mime::recipients(input).is_err() {
+            // Whatever is left in the input must be an address too, never quietly nothing.
+            if split_typed_recipients(&self.recipient_inputs[fi])
+                .iter()
+                .any(|e| !crate::provider::mime::trim_mailbox_edge(e).is_empty() && !is_valid_recipient_entry(e))
+            {
                 return true;
             }
         }
@@ -1019,7 +1022,7 @@ impl DraftSession {
             return false;
         }
         let mut added = false;
-        for seg in crate::provider::mime::split_mailbox_segments(&raw) {
+        for seg in split_typed_recipients(&raw) {
             let trimmed = crate::provider::mime::trim_mailbox_edge(&seg);
             if trimmed.is_empty() {
                 continue;
@@ -1045,15 +1048,55 @@ impl DraftSession {
         added || !raw.is_empty()
     }
 
+    /// Ends work in the recipient field that has the focus: what was typed becomes a recipient
+    /// and its suggestions close. True if there was such a field.
+    fn leave_recipient_field(&mut self) -> bool {
+        let field = std::mem::replace(&mut self.recipients.focused_field, -1);
+        if !(0..3).contains(&field) {
+            return false;
+        }
+        if !self.is_frozen() {
+            self.commit_recipient_input(field as usize);
+        }
+        self.close_suggestions();
+        true
+    }
+
+    fn close_suggestions(&mut self) {
+        self.recipients.clear_autocomplete();
+        self.pending_ac_gen = None;
+        self.chips_rev = self.chips_rev.wrapping_add(1);
+    }
+
+    /// Shows Cc and Bcc, or hides them if nobody is in them: hidden recipients would still
+    /// get the message.
+    fn toggle_cc_bcc(&mut self) {
+        if self.show_cc_bcc {
+            let focused = self.recipients.focused_field;
+            for fi in 1..3 {
+                self.commit_recipient_input(fi);
+            }
+            self.close_suggestions();
+            if (1..3).any(|fi| !self.combined_recipient(fi).is_empty()) {
+                self.status = i18n::tr("Remove the Cc and Bcc recipients to hide these fields.").to_owned();
+                return;
+            }
+            if focused > 0 {
+                self.recipients.focused_field = -1;
+            }
+        }
+        self.show_cc_bcc = !self.show_cc_bcc;
+    }
+
     /// Applies an edit to recipient input `fi`, committing any unquoted `,`/`;`/newline-delimited
-    /// segments using the real RFC-5322 mailbox splitter (preserving quoted commas like
+    /// segments using [`split_typed_recipients`] (preserving quoted commas like
     /// `"Doe, Jane" <jane@x>`, preserving prohibited chars like `\t` before validation (R7),
     /// and keeping valid/invalid identity classes strictly separate (R1)).
     pub fn apply_recipient_input(&mut self, fi: usize, value: &str) -> Option<(String, String)> {
         if fi >= 3 {
             return None;
         }
-        let segs = crate::provider::mime::split_mailbox_segments(value);
+        let segs = split_typed_recipients(value);
         if segs.len() > 1 {
             if let Some((tail, head)) = segs.split_last() {
                 for seg in head {
@@ -1079,7 +1122,8 @@ impl DraftSession {
         self.chips_rev = self.chips_rev.wrapping_add(1);
         self.mark_dirty();
 
-        if let Some(q) = trailing_autocomplete_query(&combined)
+        // Only for what is still being typed: a finished recipient is not up for replacement.
+        if let Some(q) = trailing_autocomplete_query(&self.recipient_inputs[fi])
             .filter(|q| !q.chars().any(crate::avatar::is_confusable_email_char))
         {
             self.recipients.mark_stale_for_query(fi, &q);
@@ -1501,11 +1545,19 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
     install_winit_hooks(ui.window(), None);
 }
 
+/// Stops the compose timers and the spell checker's thread. Bareed calls this
+/// before it exits: left to the end of the process, Windows has already ended
+/// that thread, and waiting for it then is a crash.
+pub fn stop() {
+    let host = HOST.with(|h| h.borrow_mut().take());
+    drop(host);
+}
+
 /// Uninstalls the compose host and clears all sessions (used for clean test teardown).
 #[cfg(test)]
 pub fn uninstall_for_test() {
     close_all();
-    HOST.with(|h| *h.borrow_mut() = None);
+    stop();
     RICH_CLIPBOARD.with(|c| *c.borrow_mut() = None);
     CLIPBOARD_PORT.with(|c| *c.borrow_mut() = Rc::new(OsClipboardPort));
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
@@ -1715,8 +1767,7 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     let id = next_id();
     let session = DraftSession::from_init(id, init);
     SESSIONS.with(|s| s.borrow_mut().push(session));
-    ACTIVE_INLINE.with(|a| a.set(Some(id)));
-    INLINE_VISIBLE.with(|v| v.set(true));
+    activate_inline(id);
     refresh_all_with(workspace);
     queue_spell_debounced(id);
 
@@ -1910,6 +1961,9 @@ pub fn show_inline_drafts() {
 
 /// Hides the inline compose pane temporarily so the user can read mail while keeping drafts open.
 pub fn hide_inline_temporarily() {
+    if let Some(id) = ACTIVE_INLINE.with(Cell::get) {
+        leave_recipient_field(id);
+    }
     INLINE_VISIBLE.with(|v| v.set(false));
     refresh_all();
 }
@@ -2155,8 +2209,10 @@ pub fn on_autocomplete_results(
             {
                 return None;
             }
-            let combined = session.combined_recipient(field.max(0) as usize);
-            if trailing_autocomplete_query(&combined).as_deref() != Some(query) {
+            let Some(input) = usize::try_from(field).ok().and_then(|fi| session.recipient_inputs.get(fi)) else {
+                return None;
+            };
+            if trailing_autocomplete_query(input).as_deref() != Some(query) {
                 return None;
             }
             session
@@ -2437,8 +2493,7 @@ fn focus_inline_session(id: u64) {
 }
 
 fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>) {
-    ACTIVE_INLINE.with(|a| a.set(Some(id)));
-    INLINE_VISIBLE.with(|v| v.set(true));
+    activate_inline(id);
     with_session(id, |s| {
         s.last_chips_rev = 0;
         s.last_files_rev = 0;
@@ -2837,13 +2892,17 @@ fn handle_action(id: u64, name: &str, arg: &str) {
 
     let mut need_spell = false;
     let mut spell_immediate = false;
+    let mut cancel_ac = false;
     with_session(id, |s| {
         if s.is_frozen() {
             return;
         }
         s.active_spell = None;
         match name {
-            "toggle-cc-bcc" => s.show_cc_bcc = !s.show_cc_bcc,
+            "toggle-cc-bcc" => {
+                s.toggle_cc_bcc();
+                cancel_ac = true;
+            }
             "toggle-schedule" => s.scheduling = !s.scheduling,
             "remove-quote" => {
                 s.has_quote = false;
@@ -3047,6 +3106,9 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             _ => {}
         }
     });
+    if cancel_ac {
+        cancel_suggestions(id);
+    }
     refresh_session(id);
     if need_spell {
         if spell_immediate {
@@ -3136,27 +3198,44 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
     }
 }
 
+fn cancel_suggestions(id: u64) {
+    let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+    if let Some(cancel) = cancel {
+        cancel(id);
+    }
+}
+
+/// Draft `id` goes out of sight while one of its recipient fields may have the focus. The
+/// caller refreshes.
+fn leave_recipient_field(id: u64) {
+    if with_session(id, DraftSession::leave_recipient_field).unwrap_or(false) {
+        cancel_suggestions(id);
+    }
+}
+
+/// Puts draft `id` in the inline pane.
+fn activate_inline(id: u64) {
+    if let Some(before) = ACTIVE_INLINE.with(|a| a.replace(Some(id))).filter(|before| *before != id) {
+        leave_recipient_field(before);
+    }
+    INLINE_VISIBLE.with(|v| v.set(true));
+}
+
 fn handle_recipient_focus(id: u64, field_idx: i32, focused: bool) {
     let mut dismiss = false;
     with_session(id, |s| {
         if focused {
+            // The field that had it may only say so afterwards.
+            if s.recipients.focused_field != field_idx {
+                dismiss = s.leave_recipient_field();
+            }
             s.recipients.focused_field = field_idx;
         } else if s.recipients.focused_field == field_idx {
-            s.recipients.focused_field = -1;
-            if !s.is_frozen() && (0..3).contains(&field_idx) {
-                s.commit_recipient_input(field_idx as usize);
-            }
-            s.recipients.clear_autocomplete();
-            s.pending_ac_gen = None;
-            s.chips_rev = s.chips_rev.wrapping_add(1);
-            dismiss = true;
+            dismiss = s.leave_recipient_field();
         }
     });
     if dismiss {
-        let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
-        if let Some(cancel) = cancel {
-            cancel(id);
-        }
+        cancel_suggestions(id);
         refresh_session(id);
         request_visible_avatars_now(None);
     }
@@ -3204,6 +3283,15 @@ fn handle_pick_autocomplete(id: u64, field_idx: usize, address: &str) {
         if s.is_frozen() || field_idx >= 3 {
             return false;
         }
+        // The suggestions are for the text being typed, never for a finished recipient.
+        let typed = trailing_autocomplete_query(&s.recipient_inputs[field_idx]).unwrap_or_default();
+        if !s.recipients.autocomplete_stale
+            && !s.recipients.autocomplete_query.is_empty()
+            && typed.to_lowercase() != s.recipients.autocomplete_query.to_lowercase()
+        {
+            s.close_suggestions();
+            return false;
+        }
         let combined = s.combined_recipient(field_idx);
         let Some(next) = s
             .recipients
@@ -3247,7 +3335,13 @@ fn handle_dismiss_autocomplete(id: u64) {
 
 fn handle_hover_autocomplete(id: u64, idx: i32) {
     let changed = with_session(id, |s| {
+        // The list can open under a resting pointer: that alone never puts a suggestion in
+        // line to replace a complete address.
+        let typed = usize::try_from(s.recipients.autocomplete_field)
+            .ok()
+            .and_then(|fi| s.recipient_inputs.get(fi));
         if !s.recipients.autocomplete_stale
+            && !typed.is_some_and(|t| is_valid_recipient_entry(t))
             && idx >= 0
             && (idx as usize) < s.recipients.autocomplete_candidates.len()
         {
@@ -3277,7 +3371,11 @@ fn handle_recipient_key(
     shift: bool,
     alt: bool,
 ) -> bool {
-    if field_idx >= 3 || alt {
+    // Enter, Tab and the rest mean recipients only while that field has the focus.
+    if field_idx >= 3
+        || alt
+        || with_session(id, |s| s.recipients.focused_field) != Some(field_idx as i32)
+    {
         return false;
     }
     let is_key = |k: Key| text.chars().eq(std::iter::once(char::from(k)));
@@ -3330,8 +3428,10 @@ fn handle_recipient_key(
                 if let Some(addr) = s.recipients.highlighted_address() {
                     return (Some(addr), false, true);
                 }
-                // Stale dropdown: never pick a stale suggestion.
-                return (None, false, false);
+                // Never pick a stale suggestion; a complete address goes in as typed.
+                if !is_valid_recipient_entry(&s.recipient_inputs[field_idx]) {
+                    return (None, false, false);
+                }
             }
             let committed = s.commit_recipient_input(field_idx);
             (None, committed, committed)
@@ -3360,7 +3460,9 @@ fn handle_recipient_key(
                 if let Some(addr) = s.recipients.highlighted_address() {
                     return (Some(addr), false);
                 }
-                return (None, false);
+                if !is_valid_recipient_entry(&s.recipient_inputs[field_idx]) {
+                    return (None, false);
+                }
             }
             // Commit any complete typed email, then let Tab move focus naturally.
             let committed = s.commit_recipient_input(field_idx);
@@ -4369,6 +4471,7 @@ pub(crate) fn pop_out_session(id: u64) {
     let Ok(win) = ComposeWindow::new() else {
         return;
     };
+    leave_recipient_field(id);
     if let Some(ui) = main_ui() {
         win.set_dark(ui.get_dark());
         win.set_rtl(ui.get_rtl());
@@ -4480,6 +4583,7 @@ pub(crate) fn pop_out_session(id: u64) {
 }
 
 fn dock_session(id: u64) {
+    leave_recipient_field(id);
     let win = with_session(id, |s| {
         s.last_chips_rev = 0;
         s.last_files_rev = 0;
@@ -4490,8 +4594,7 @@ fn dock_session(id: u64) {
     if let Some(win) = win {
         close_compose_window(win);
     }
-    ACTIVE_INLINE.with(|a| a.set(Some(id)));
-    INLINE_VISIBLE.with(|v| v.set(true));
+    activate_inline(id);
     refresh_all();
 }
 

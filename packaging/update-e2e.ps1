@@ -254,6 +254,8 @@ public class RequestGate {
     Start-Sleep -Milliseconds 600
     [void]$live.CloseMainWindow()
     if (!$live.WaitForExit(5000)) {throw 'old app did not close'}
+    # A crash on the way out shows only in the exit code.
+    if ($live.ExitCode -ne 0) {throw "Bareed closed with exit code $($live.ExitCode)"}
     Start-Sleep 4
     $b = Wait-Bareed 10000
     "relaunch $($b.CommandLine)"

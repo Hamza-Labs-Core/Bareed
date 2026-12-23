@@ -225,6 +225,9 @@ impl<B: SpellBackend + Send + 'static> Default for SpellQueue<B> {
     }
 }
 
+/// How long dropping a [`SpellWorker`] waits for its thread.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Dedicated background spell-check worker thread.
 ///
 /// Reliable commands (`Add`, `Ignore`, `Suggest`) run in FIFO order before any
@@ -237,9 +240,18 @@ pub struct SpellWorker<B: SpellBackend + Send + 'static = PlatformBackend> {
 }
 
 impl<B: SpellBackend + Send + 'static> Drop for SpellWorker<B> {
+    /// Lets the worker finish what is queued, such as a word being added to
+    /// the dictionary, but never waits long for a stalled system checker.
     fn drop(&mut self) {
         self.wake.take();
         if let Some(handle) = self.handle.take() {
+            let started = std::time::Instant::now();
+            while !handle.is_finished() {
+                if started.elapsed() >= STOP_WAIT {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = handle.join();
         }
     }
@@ -1321,6 +1333,52 @@ mod tests {
     struct MemoryBackend {
         en: HunspellDict,
         ar: HunspellDict,
+    }
+
+    /// Adds a word, or answers a check, only after a while.
+    struct SlowBackend {
+        delay: std::time::Duration,
+        added: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SpellBackend for SlowBackend {
+        fn has_language(&mut self, _lang: &str) -> bool {
+            true
+        }
+        fn check_word(&mut self, _word: &str, _lang: &str) -> bool {
+            true
+        }
+        fn suggest(&mut self, _word: &str, _lang: &str, _limit: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn add_word(&mut self, word: &str, _lang: &str) {
+            std::thread::sleep(self.delay);
+            self.added.lock().unwrap().push(word.to_owned());
+        }
+    }
+
+    #[test]
+    fn stopping_keeps_added_words_and_never_waits_for_a_stalled_checker() {
+        use std::time::{Duration, Instant};
+        let stop = |delay: Duration, words: &[&'static str]| {
+            let added = Arc::new(Mutex::new(Vec::new()));
+            let worker = SpellWorker::with_engine(SpellEngine::with_backend(SlowBackend {
+                delay,
+                added: added.clone(),
+            }));
+            for &word in words {
+                worker.enqueue_command(move |engine| engine.add_word(word, SpellLang::English));
+            }
+            let started = Instant::now();
+            drop(worker);
+            let words = added.lock().unwrap().clone();
+            (words, started.elapsed())
+        };
+        let (words, _) = stop(Duration::from_millis(50), &["Bareed", "Maktab"]);
+        assert_eq!(words, ["Bareed", "Maktab"]);
+        let (words, waited) = stop(Duration::from_secs(20), &["Bareed"]);
+        assert!(words.is_empty());
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
     }
 
     impl SpellBackend for MemoryBackend {

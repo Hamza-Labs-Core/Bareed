@@ -1016,19 +1016,22 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     };
     let start = Instant::now();
     let exited = loop {
-        if running.try_wait()?.is_some() {
-            break true;
+        if let Some(status) = running.try_wait()? {
+            break Some(status);
         }
         if start.elapsed() > Duration::from_secs(30) {
             let _ = running.kill();
             let _ = running.wait();
-            break false;
+            break None;
         }
         thread::sleep(Duration::from_millis(200));
     };
     updated?;
-    if !exited {
-        return Err("Setup did not close the running Bareed".into());
+    // A crash on the way out shows only in the exit status.
+    match exited {
+        Some(status) if status.success() => {}
+        Some(status) => return Err(format!("Bareed closed for setup with {status}").into()),
+        None => return Err("Setup did not close the running Bareed".into()),
     }
     if fs::metadata(app).map(|m| m.len()).unwrap_or(0) == 0 {
         return Err("Setup lost Bareed while updating over a running copy".into());
