@@ -57,7 +57,7 @@ Choose **Search filters** above the list for more:
 - **Important** shows mail sent with high importance. **To me** shows mail with your address in To.
 - Fields for the sender, a recipient, the subject, the folder, the category, and the first and last day.
 
-Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear all**.
+Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear filters**.
 
 While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
 

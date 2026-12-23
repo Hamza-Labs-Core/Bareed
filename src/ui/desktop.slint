@@ -3360,7 +3360,7 @@ export component Desktop inherits Window {
                         if root.filter-chips.length > 0: FlexboxLayout {
                             flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
                             for chip in root.filter-chips: FilterChipButton { text: chip.text; remove => { root.search-filter("Remove:" + chip.at); } }
-                            if root.filter-chips.length > 1: Action { text: @tr("Clear all"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
+                            if root.filter-chips.length > 1: Action { text: @tr("Clear filters"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
