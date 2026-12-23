@@ -2,6 +2,7 @@
 //! editor for a signature, and how new messages start.
 
 use super::*;
+use crate::compose_pane::signing;
 use crate::signature::{Compose, Writing};
 use base64::{engine::general_purpose::STANDARD, Engine};
 

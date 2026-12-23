@@ -11472,7 +11472,6 @@ impl Store {
         self.picture_permission_raw(account, crate::junk::RawSender::new(sender), change)
     }
     /// An account's signature, kept encrypted like its other settings.
-    #[cfg(test)]
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
         match self.db.get(key(&["signature", account]))? {
             Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),

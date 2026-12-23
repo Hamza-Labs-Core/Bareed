@@ -486,7 +486,7 @@ mod rules_view;
 mod rules_import;
 mod rules_link;
 pub(crate) mod signatures;
-mod sweep;
+pub(crate) mod sweep;
 pub(crate) mod folders;
 pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
