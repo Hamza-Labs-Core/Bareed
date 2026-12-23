@@ -6604,7 +6604,7 @@ mod tests {
                 panic!("failed to install PixelPlatform in isolated subprocess");
             }
             let exe = std::env::current_exe().expect("locate test binary");
-            let out = std::process::Command::new(exe)
+            let out = maktab_kit::update::command_without_console(exe)
                 .arg("--exact")
                 .arg("bimi::tests::bimi_list_row_pixel_test_logo_replaces_initials")
                 .arg("--nocapture")

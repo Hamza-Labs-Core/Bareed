@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod attachments;
 mod message_view;
 mod autoreply;
@@ -2780,7 +2780,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_choose_profile(|| {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
             let result = env::current_exe().and_then(|exe| {
-                std::process::Command::new(exe).arg("--data-dir").arg(path).spawn()
+                maktab_kit::update::command_without_console(exe).arg("--data-dir").arg(path).spawn()
             });
             if result.is_ok() { let _ = slint::quit_event_loop(); }
         }
@@ -4754,7 +4754,7 @@ fn diagnostics_omit_sensitive_payloads() {
         let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
         return;
     }
-    let output = std::process::Command::new(env::current_exe().unwrap())
+    let output = maktab_kit::update::command_without_console(env::current_exe().unwrap())
         .args([
             "--exact",
             "diagnostics_omit_sensitive_payloads",

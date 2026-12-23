@@ -130,7 +130,7 @@ fn fetch(pin: &Pin, cache: &Path) -> Result<Vec<u8>> {
 /// not the transport, is what makes the download trustworthy; the limits keep
 /// a slow or oversized response from hanging or filling the build.
 fn curl(url: &str, to: &Path) -> Command {
-    let mut curl = Command::new("curl");
+    let mut curl = crate::helper("curl");
     curl.args(["-fsSL", "--retry", "3", "--retry-all-errors"]);
     curl.args(["--max-filesize", &MAX_PACKAGE.to_string(), "--connect-timeout", "30", "--max-time", "300"]);
     // Abort a transfer that stalls below 1 KiB/s for a minute.
