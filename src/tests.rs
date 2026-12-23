@@ -2142,9 +2142,10 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_sile
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
-    // Switching the calendar back on reminds for it.
-    s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
+    // Switching its reminders back on reminds for it, hidden as it is.
+    s.show_calendar(&account, "fam", false).unwrap();
+    s.remind_of_calendar(&account, "fam", true).unwrap();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Silent party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
