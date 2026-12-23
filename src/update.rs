@@ -2343,16 +2343,22 @@ mod tests {
         syncing
             .recv_timeout(Duration::from_secs(20))
             .expect("the account starts syncing");
-        let live = store.holders.live();
-        for holder in [
+        // A part shows up once its thread runs, and stays until it is stopped.
+        let parts = [
             Holder::AccountSync,
             Holder::AvatarLoader,
             Holder::Autocomplete,
             Holder::MailReader,
             Holder::SenderLogos,
-        ] {
-            assert!(live.contains(&holder), "{holder:?} not running: {live:?}");
-        }
+        ];
+        assert!(
+            settles(|| {
+                let live = store.holders.live();
+                parts.iter().all(|part| live.contains(part))
+            }),
+            "not all of {parts:?} run: {:?}",
+            store.holders.live()
+        );
         drop(store);
 
         // What the Install button and restart() do.

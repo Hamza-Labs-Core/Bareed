@@ -4760,6 +4760,8 @@ fn main() {
         provider::main();
     }
     let result = start();
+    // On every way out, also when Bareed could not start.
+    compose_pane::stop();
     let _ = std::thread::spawn(security::handoff::shutdown).join();
     if let Err(error) = result {
         fatal(error.as_ref());
