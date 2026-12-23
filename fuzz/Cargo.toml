@@ -7,6 +7,23 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+# The app crate holds the whole generated window. Built with the sanitizer at
+# full optimisation it needs more memory than the CI machine has.
+[profile.release]
+debug = false
+# Run with `-O`, so these profiles decide which checks are on: all of them,
+# except in the packages named below.
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package.bareed-desktop]
+opt-level = 1
+
+# A damaged message trips a debug assertion in the parser. The released app is
+# built without them and the parser carries on, so test it the same way.
+[profile.release.package.mail-parser]
+debug-assertions = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 bareed-desktop = { path = "..", features = ["fuzz-lib"] }

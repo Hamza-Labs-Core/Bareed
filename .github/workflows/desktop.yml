@@ -81,6 +81,10 @@ jobs:
       # dependency's licence must be on the MPL-compatible allowlist.
       - run: cargo xtask notices --check
       - run: cargo build --release --locked
+      # The nightly fuzz targets build this library, which lists the app's
+      # modules a second time. Compile it here so a new module cannot break them.
+      - if: runner.os == 'Linux'
+        run: cargo rustc --release --locked --lib --features fuzz-lib -- --emit=metadata
       # Run the ordinary suite without a password service. Only the isolated
       # vault tests and the release smoke test need the system store.
       - if: runner.os == 'Linux'
