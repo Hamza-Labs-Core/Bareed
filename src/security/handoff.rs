@@ -960,7 +960,7 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut cmd = maktab_kit::update::command_without_console(std::env::current_exe().unwrap());
         for name in [
             "BAREED_BASE_TEST",
             "LOCALAPPDATA",
