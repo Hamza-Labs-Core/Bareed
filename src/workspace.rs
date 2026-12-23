@@ -15912,7 +15912,6 @@ mod view_tests {
     mod folder_pane;
     mod feature_shots;
     mod website_shots;
-    mod feature_shots;
     mod picking;
     mod kit_shots;
     mod list_parity;
