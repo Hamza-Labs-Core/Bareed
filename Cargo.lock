@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.62"
+version = "0.6.63"
 dependencies = [
  "ammonia",
  "arboard",
@@ -647,6 +647,7 @@ dependencies = [
  "html5ever",
  "i-slint-backend-testing",
  "i-slint-common",
+ "i-slint-core",
  "iana-time-zone",
  "idna",
  "image",
@@ -705,6 +706,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "vtable",
  "wathaeq-core",
  "wathaeq-render",
  "webpki-roots",

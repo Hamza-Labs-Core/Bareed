@@ -7907,3 +7907,21 @@ msgstr "عُرضت الصور مرة واحدة. لم يُحفظ الإذن لأ
 
 msgid "Default"
 msgstr "افتراضي"
+
+msgid "Cut"
+msgstr "قص"
+
+msgid "Paste"
+msgstr "لصق"
+
+msgid "Select All"
+msgstr "تحديد الكل"
+
+msgid "Clear text"
+msgstr "مسح النص"
+
+msgid "Recipient {} selected. Press Backspace to remove."
+msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
+
+msgid "Remove the Cc and Bcc recipients to hide these fields."
+msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
