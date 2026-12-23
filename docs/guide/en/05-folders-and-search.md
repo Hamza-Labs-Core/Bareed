@@ -65,7 +65,7 @@ Choose **Search filters** above the list for more:
 | `cc:` | a Cc recipient matches |
 | `subject:` | the subject matches |
 | `body:` | the body matches |
-| `category:` | a colour category with that name is set |
+| `category:` | a color category with that name is set |
 | `has:attachment` | there are attachments |
 | `is:unread` or `is:read` | the message is unread, or read |
 | `is:flagged` | the message has a flag |

@@ -50,7 +50,7 @@ A reminder shows as a system notification and in a list in the window. Choose **
 
 ## Categories and printing
 
-- **Categorize** adds a colour category to an event.
+- **Categorize** adds a color category to an event.
 - **Print** (<kbd>Ctrl+P</kbd>) offers **Selected day** or **Selected week**. The page opens in your browser. Print it from there.
 
 ## Dates

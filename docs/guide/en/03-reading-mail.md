@@ -28,7 +28,7 @@ The ribbon acts on the message you opened, or on the messages you picked.
 - **Pin** keeps a message at the top of the folder. **Unpin** takes it off.
 - **Snooze** hides a message in the Inbox until **Tomorrow 08:00**, **Monday 08:00** or a time you choose. It comes back to the top of the Inbox, unread. If Bareed is closed at that time, it comes back the next time you open Bareed. To bring it back sooner, open the **Snoozed** folder and choose **Unsnooze**.
 - **Move to** offers your recent folders. Choose **Other folder...** for the rest.
-- **Categorize** adds a colour category.
+- **Categorize** adds a color category.
 - **Sweep** cleans up mail from one sender, now or for new mail too.
 - **Quick steps** runs two actions with one click. Choose **Manage quick steps** to make one.
 - **Undo** takes back your last changes, such as moves, deletes, flags and pins. It covers up to 32 changes, until you close Bareed. It cannot bring back mail that was deleted permanently.

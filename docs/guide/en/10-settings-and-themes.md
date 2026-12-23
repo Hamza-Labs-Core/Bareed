@@ -11,8 +11,8 @@ Bareed keeps your choice for the next start.
 
 ### Adapt message colors in the dark theme
 
-- **On** adapts the colours of light messages to the dark theme.
-- **Off** keeps the colours of messages.
+- **On** adapts the colors of light messages to the dark theme.
+- **Off** keeps the colors of messages.
 
 In the reading pane, a bar lets you switch for one message with **Show original colors** and **Adapt colors**.
 
@@ -24,7 +24,7 @@ In the reading pane, a bar lets you switch for one message with **Show original 
 
 ## Contact photos
 
-- **Show contact photos** shows photos from your contacts and your organisation beside people's names.
+- **Show contact photos** shows photos from your contacts and your organization beside people's names.
 - **Initials only** shows initials.
 
 ## Reading pane
