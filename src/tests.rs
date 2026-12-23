@@ -1830,7 +1830,7 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"item","kind":"calendar","body":{"title":"Party","start":"2026-12-19T09:00:00Z",
         "end":"2026-12-19T10:00:00Z","attendees":"ann@x.test"}}))
     .unwrap_err();
-    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    assert!(err.to_string().contains("connected mailbox"), "{err}");
     // Removing the mailbox forgets its calendars and choices.
     jobs::execute(&s, &id, json!({"op":"remove-account"})).unwrap();
     assert!(s.calendars(&id).unwrap().is_empty() && s.hidden_calendars(&id).unwrap().is_empty());
@@ -1842,7 +1842,7 @@ fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
         ("POST", "/v1.0/me/events/busy/accept") => graph_error(503, "ServiceUnavailable"),
         ("POST", p) if p.starts_with("/v1.0/me/events/") => (202, Value::Null),
         ("GET", "/v1.0/me/messages/msg-r") => {
-            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id)");
+            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)");
             (200, json!({"@odata.type":"#microsoft.graph.eventMessageRequest","meetingMessageType":"meetingRequest","id":"msg-r","event":{"id":"inv-2"}}))
         }
         ("GET", "/v1.0/me/messages/plain") => (200, json!({"id":"plain"})),
@@ -1897,7 +1897,7 @@ fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
     log.lock().unwrap().clear();
     assert!(jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"busy","response":"maybe"}})).is_err());
     let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"rsvp","body":{"event":"x","response":"accept"}})).unwrap_err();
-    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    assert!(err.to_string().contains("meeting invitation"), "{err}");
     assert_eq!(log.lock().unwrap().len(), 0, "nothing reached Microsoft");
 }
 
@@ -2250,7 +2250,7 @@ fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_w
 fn opened_messages_that_may_be_invitations_are_confirmed_with_microsoft_and_the_answer_is_kept() {
     let (url, log) = graph_fixture(|method, path, query, _body, _base| match (method, path) {
         ("GET", "/v1.0/me/messages/req") => {
-            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id)");
+            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)");
             (200, json!({"@odata.type":"#microsoft.graph.eventMessageRequest","meetingMessageType":"meetingRequest","id":"req","event":{"id":"ev-1"}}))
         }
         // "Invitation: Conference" with a PDF: an ordinary message.
