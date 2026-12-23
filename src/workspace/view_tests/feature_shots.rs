@@ -23,8 +23,8 @@ fn feature_shots() {
     }
 }
 
-/// Three rows picked by their boxes, then dragged onto a folder and onto the
-/// one they are in.
+/// Three rows picked by their boxes, then dragged onto a folder that takes
+/// them and onto the one they are in.
 fn picking(v: &mut View, out: &std::path::Path, theme: &str) {
     v.w.pick(0, &v.ui).unwrap();
     v.w.tick_row(2, false, &v.ui).unwrap();
@@ -35,7 +35,7 @@ fn picking(v: &mut View, out: &std::path::Path, theme: &str) {
         let (p, s) = (e.absolute_position(), e.size());
         slint::LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.)
     };
-    let (from, onto, own) = (middle("Desktop::mailrow", 2), middle("Desktop::frow", 6), middle("Desktop::frow", 0));
+    let (from, onto, own) = (middle("Desktop::mailrow", 2), middle("Desktop::frow", 12), middle("Desktop::frow", 0));
     let send = |event| {
         v.ui.window().dispatch_event(event);
         slint::platform::update_timers_and_animations();
@@ -47,6 +47,7 @@ fn picking(v: &mut View, out: &std::path::Path, theme: &str) {
         send(WindowEvent::PointerMoved { position });
         send(WindowEvent::PointerMoved { position });
         v.w.drag_over(&v.ui.get_drop_on(), false, &v.ui);
+        assert_eq!(v.ui.get_drop_ok(), name == "drag", "{name} in {theme}: {}", v.ui.get_drop_text());
         save(v.ui.window(), out, &format!("{name}-{theme}"));
     }
     send(WindowEvent::PointerExited);
