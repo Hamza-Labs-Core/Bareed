@@ -7,7 +7,7 @@ use std::path::Path;
 
 const EMAIL: &str = "hi@example.com";
 
-fn size(window: &slint::Window, scale_factor: f32) {
+pub(super) fn size(window: &slint::Window, scale_factor: f32) {
     window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
     window.set_size(slint::LogicalSize::new(1440., 900.));
 }

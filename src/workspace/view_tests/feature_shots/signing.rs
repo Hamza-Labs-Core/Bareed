@@ -1,0 +1,35 @@
+//! Signatures: the settings, the form of an account, and the editor.
+use super::super::website_shots::{save, size};
+use super::super::*;
+use slint::ComponentHandle;
+use std::path::Path;
+
+pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
+    use crate::compose_pane as compose;
+    let rtl = theme.starts_with("ar");
+    let (work, text, short) = if rtl {
+        ("العمل", "ريم الورقي\nمديرة المرسم\nهاتف 123 555 0100", "مختصر")
+    } else {
+        ("Work", "Mira Alderfen\nStudio lead, Fernline\nPhone 555 0100", "Short")
+    };
+    for (name, text) in [(work, text), (short, text.lines().next().unwrap())] {
+        let done = crate::jobs::execute(&v.store, "a", json!({"op":"signature","body":{"save":{"name":name,"text":text}}})).unwrap();
+        v.w.account_setting_saved("a", "signature", &done, &v.ui);
+    }
+    v.command("Settings").unwrap();
+    v.run(Lane::List);
+    save(v.ui.window(), out, &format!("writing-settings-{theme}"));
+    v.w.account_setting("Signature", 0, &v.ui).unwrap();
+    save(v.ui.window(), out, &format!("signature-form-{theme}"));
+    v.w.close_form(&v.ui);
+
+    compose::install(&v.ui, compose::ComposeHostCallbacks::simple(std::rc::Rc::new(|_, _, _, _, _| unreachable!())));
+    let account = v.w.accounts[0].clone();
+    let saved = account.signature.all().into_iter().next();
+    let id = compose::signing::edit(&account, saved, crate::pictures::ReceivingProvider::Generic, Some(&v.w));
+    let win = compose::draft_window(id);
+    size(win.window(), 2.);
+    save(win.window(), out, &format!("signature-editor-{theme}"));
+    win.hide().unwrap();
+    compose::uninstall_for_test();
+}
