@@ -345,7 +345,7 @@ lz4-sys 1.11.1+lz4-1.10.0 (MIT)
 mac-notification-sys 0.6.16 (MIT/Apache-2.0)
 mail-builder 2.0.1 (Apache-2.0 OR MIT)
 mail-parser 0.11.9 (Apache-2.0 OR MIT)
-maktab-kit 0.5.0 (MPL-2.0)
+maktab-kit 0.9.14 (MPL-2.0)
 maplit 1.0.2 (MIT/Apache-2.0)
 markup5ever 0.40.0 (MIT OR Apache-2.0)
 md-5 0.11.0 (MIT OR Apache-2.0)
@@ -619,7 +619,6 @@ x11rb-protocol 0.13.2 (MIT OR Apache-2.0)
 x25519-dalek 3.0.0 (BSD-3-Clause)
 x448 0.14.0-pre.12 (Apache-2.0 OR MIT)
 x509-parser 0.18.1 (MIT OR Apache-2.0)
-xattr 1.7.0 (MIT OR Apache-2.0)
 xcursor 0.3.12 (MIT)
 xkbcommon-dl 0.4.2 (MIT)
 xkeysym 0.2.1 (MIT OR Apache-2.0 OR Zlib)
@@ -17105,7 +17104,7 @@ LICENSES/MIT.txt: the same text as adler2 2.0.1 above.
 
 
 ================================================================
-maktab-kit 0.5.0
+maktab-kit 0.9.14
 License: MPL-2.0
 Source: https://github.com/Hamza-Labs-Core/Maktab-Kit
 ================================================================
@@ -18807,7 +18806,7 @@ License: MPL-2.0
 Source: https://github.com/soc/option-ext.git
 ================================================================
 
-LICENSE.txt: the same text as maktab-kit 0.5.0 above.
+LICENSE.txt: the same text as maktab-kit 0.9.14 above.
 
 
 ================================================================
@@ -25739,17 +25738,6 @@ Source: https://github.com/rusticata/x509-parser.git
 LICENSE-APACHE: the same text as ahash 0.8.17 above.
 
 LICENSE-MIT: the same text as asn1-rs 0.7.2 above.
-
-
-================================================================
-xattr 1.7.0
-License: MIT OR Apache-2.0
-Source: https://github.com/Stebalien/xattr
-================================================================
-
-LICENSE-APACHE: the same text as ahash 0.8.17 above.
-
-LICENSE-MIT: the same text as tempfile 3.27.0 above.
 
 
 ================================================================
