@@ -76,10 +76,30 @@ impl Draft {
     }
     fn paste(&self, text: &str) {
         CLIP.with_borrow_mut(|c| *c = text.into());
+        self.with_control("v");
+    }
+    fn with_control(&self, key: impl Into<SharedString>) {
         self.win.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
-        self.key("v");
+        self.key(key);
         self.win.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
         self.tick();
+    }
+    /// Home and End leave the caret alone on macOS. Cmd with an arrow moves it there, and
+    /// Slint calls that key Control.
+    fn to_line(&self, end: bool) {
+        match (cfg!(target_os = "macos"), end) {
+            (true, false) => self.with_control(Key::LeftArrow),
+            (true, true) => self.with_control(Key::RightArrow),
+            (false, false) => self.key(Key::Home),
+            (false, true) => self.key(Key::End),
+        }
+        self.tick();
+    }
+    fn to_line_start(&self) {
+        self.to_line(false);
+    }
+    fn to_line_end(&self) {
+        self.to_line(true);
     }
     fn part(&self, id: &str) -> ElementHandle {
         ElementHandle::find_by_element_id(&self.win, &format!("RecipientField::{id}")).next().unwrap()
@@ -218,12 +238,10 @@ fn a_long_address_fills_the_row_and_scrolls_with_the_caret() {
         };
         if long == "x" {
             assert!(shows(true) && !shows(false));
-            d.key(Key::Home);
-            d.tick();
+            d.to_line_start();
             assert!(shows(false) && !shows(true));
-            d.key(Key::End);
-            d.tick();
-            assert!(shows(true));
+            d.to_line_end();
+            assert!(shows(true) && !shows(false));
         }
         d.assert_input_in_view();
     }
