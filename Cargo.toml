@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.62"
+version = "0.6.63"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -151,4 +151,7 @@ slint-build = "=1.19.1"
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
+# A stand-in for the menus the system draws (compose_pane::tests::recipients).
+i-slint-core = { version = "=1.19.1", default-features = false }
+vtable = "=0.5.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
