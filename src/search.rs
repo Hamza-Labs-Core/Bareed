@@ -576,7 +576,7 @@ mod tests {
         }
         assert!(parse("after:2026-03-01 before:2026-03-01").unwrap_err().contains("No day"));
         assert!(parse("has:pictures").unwrap_err().contains("has:attachment"));
-        assert!(parse("is:important").unwrap_err().contains("is:unread"));
+        assert!(parse("is:urgent").unwrap_err().contains("is:unread"));
     }
 
     #[test]
