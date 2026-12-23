@@ -35,7 +35,7 @@ fn span(meeting: &Value) -> Option<(DateTime<Local>, DateTime<Local>, String)> {
 
 /// The card for a message that carries a meeting; an empty one for any other.
 pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
-    use crate::i18n::{tr, tr1, tr2};
+    use crate::i18n::{tr, tr1};
     let m = &v["meeting"];
     if junk || !m.is_object() {
         return Default::default();

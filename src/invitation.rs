@@ -176,6 +176,12 @@ pub struct Meeting {
     lines: Vec<Line>,
     zones: Vec<String>,
 }
+impl Meeting {
+    /// The same meeting, about this occurrence of it, or about all of them.
+    pub fn about(&self, occurrence: Option<Moment>) -> Meeting {
+        Meeting { occurrence, ..self.clone() }
+    }
+}
 
 /// `text` with its line breaks and marks as a calendar file escapes them.
 fn unescape(text: &str) -> String {
@@ -421,7 +427,8 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
     let mut stack: Vec<String> = vec![];
     let mut method = String::new();
     let (mut events, mut event): (Vec<Vec<Line>>, Option<Vec<Line>>) = (vec![], None);
-    let (mut zones, mut zone): (Vec<(OwnZone, Vec<String>)>, Option<(OwnZone, Vec<String>)>) = (vec![], None);
+    let mut zones: Vec<(OwnZone, Vec<String>)> = vec![];
+    let mut zone = None;
     let mut calendar = false;
     for line in joined.iter().filter_map(|l| Line::read(l)) {
         let what = line.value.trim().to_ascii_uppercase();

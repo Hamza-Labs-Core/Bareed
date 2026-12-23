@@ -27,7 +27,7 @@ fn kept(s: &Store, account: &str, m: &Meeting) -> Result<Option<Value>> {
     }))
 }
 fn master(s: &Store, account: &str, m: &Meeting) -> Result<Option<Value>> {
-    kept(s, account, &Meeting { occurrence: None, ..m.clone() })
+    kept(s, account, &m.about(None))
 }
 
 /// Adds what the reading pane shows about a message's meeting: when, where,
@@ -341,7 +341,7 @@ fn keep(s: &Store, account: &str, m: &Meeting, old: Option<Value>, message: &str
             }
         }
         for gone in m.left_out() {
-            let one = Meeting { occurrence: Some(gone.clone()), ..m.clone() };
+            let one = m.about(Some(gone.clone()));
             s.save_item(account, "calendar", exception(&one, &series, json!({"isCancelled":true,"leftOut":true})))?;
         }
     }
