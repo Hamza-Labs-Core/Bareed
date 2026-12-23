@@ -1,0 +1,51 @@
+# Start here
+
+Bareed (بريد) is a mail and calendar app for your computer. It connects to your mailboxes and also has a calendar, contacts and tasks.
+
+## Install
+
+Run Bareed Setup, choose **Install**, then **Launch Bareed**. You do not need administrator access.
+
+## First start
+
+Bareed starts with no account. To read mail, add an account first. See [Accounts](02-accounts.md).
+
+Without an account, **Calendar**, **People** and **Tasks** work on this computer. What you add there does not move to an account that you connect later, and those views then show the account's own items. If you plan to use an account, connect it before you add events, contacts or tasks.
+
+## The side rail
+
+The narrow bar at the side of the window has these buttons. Point at a button to see its name.
+
+- **New mail** starts a message.
+- **Mail** (<kbd>Ctrl+1</kbd>), **Calendar** (<kbd>Ctrl+2</kbd>), **People** (<kbd>Ctrl+3</kbd>), **Tasks** (<kbd>Ctrl+4</kbd>) and **Rules** open the views.
+- **Settings**, at the bottom, opens the settings.
+
+## The title bar
+
+- **Sync** syncs the mailbox. Next to it you see when it last synced, or that the last sync failed. You can also press <kbd>F9</kbd>.
+- The search box searches the view you are in. Press <kbd>Ctrl+E</kbd> or <kbd>F3</kbd> to go to it.
+- The button **Update ready** appears when there is an update.
+
+## The Mail view
+
+- **Folder pane.** Your account, **Favorites**, **Folders** and **Accounts**.
+- **Message list.** The folder name, **Sort messages**, **Conversations**, **Search filters**, the Focused Inbox switch and **Refresh**.
+- **Ribbon.** **New mail**, **Delete**, **Archive**, **Report**, **Sweep**, **Move to**, **Reply**, **Reply all**, **Forward**, **Read** or **Unread**, **Flag** or **Unflag**, **Pin** or **Unpin**, **Snooze** or **Unsnooze**, **Categorize**, **Quick steps**, **Rules**, **Print**, **Undo** and **More**. A command that does not apply is dimmed.
+- **Reading pane.** The open message.
+
+In a narrow window, commands that do not fit move into **More**.
+
+## People and Tasks
+
+- **People** keeps a name, an email address, a company and a photo for each contact.
+- **Tasks** keeps a title and a due date for each task. Choose **Complete** when a task is done.
+
+## When you close Bareed
+
+Closing the window closes the app. While it is closed, Bareed does not check for mail, run its own rules, show reminders or send what waits in the **Outbox**. If mail is waiting there, Bareed asks before it closes.
+
+## Read next
+
+- [Accounts](02-accounts.md)
+- [Reading mail](03-reading-mail.md)
+- [Keyboard shortcuts](11-keyboard-shortcuts.md)
