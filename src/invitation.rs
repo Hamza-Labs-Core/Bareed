@@ -428,7 +428,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
     let mut method = String::new();
     let (mut events, mut event): (Vec<Vec<Line>>, Option<Vec<Line>>) = (vec![], None);
     let mut zones: Vec<(OwnZone, Vec<String>)> = vec![];
-    let mut zone = None;
+    let mut zone: Option<(OwnZone, Vec<String>)> = None;
     let mut calendar = false;
     for line in joined.iter().filter_map(|l| Line::read(l)) {
         let what = line.value.trim().to_ascii_uppercase();
