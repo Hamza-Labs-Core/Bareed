@@ -710,26 +710,11 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
         return Err("Missing released Bareed receipt".into());
     }
     if !mac { fs::write(current.join("personal-note.txt"), b"keep this note")?; }
-    // Pre-receipt Linux executables cannot be authenticated as kit-owned.
-    // The kit preserves them next to the replacement on a name collision.
-    let old_image = if !mac && !current.join(".maktab-manifest").exists() {
-        current.join("Bareed (kept)")
-    } else {
-        base.join(".bareed-previous").join(relative)
-    };
-    let staged = h.join("BareedSetup");
-    fs::copy(setup, &staged)?;
-    let expected = format!("{}:{}", sha256(&staged)?, fs::metadata(&staged)?.len());
-    let (args, unlink_after_spawn) = legacy_update_args(old, &expected);
-    let mut update = crate::helper(&staged)
-        .args(&args)
-        .env("HOME", h)
-        .env("XDG_DATA_HOME", &data)
-        .spawn()?;
-    if unlink_after_spawn {
-        // 0.6.10..0.6.34 drop the staged TempPath immediately after spawn.
-        fs::remove_file(&staged)?;
-    }
+    let old_image = base.join(".bareed-previous").join(relative);
+    // Setup carries the note over. Nothing needs reporting, so it must end
+    // without a word.
+    let log = h.join("setup-stderr");
+    let mut update = start_update(setup, h, &data, old, &log)?;
     let start = Instant::now();
     loop {
         if let Some(status) = update.try_wait()? {
@@ -737,9 +722,15 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
             break;
         }
         if start.elapsed() > Duration::from_secs(60) {
-            return Err("Legacy setup did not exit".into());
+            let notice = setup_notice(&log)?;
+            let _ = update.kill();
+            let _ = update.wait();
+            return Err(format!("Setup for {old} did not exit. It reported: {notice:?}").into());
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(notice) = setup_notice(&log)? {
+        return Err(format!("Setup reported its own files after {old}: {notice}").into());
     }
     // The released and branch builds can share a version number. Verify both
     // sides of the swap against their actual payloads.
@@ -748,18 +739,159 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     if fs::read_to_string(&marker)?.trim() != version
         || sha256(&current.join(relative))? != sha256(&payload.join(relative))?
         || (!mac && fs::read(current.join("personal-note.txt"))? != b"keep this note")
-        || (receipted && (receipt.exists() || old_image.exists() || base.join(".bareed-previous").join(relative).exists()))
+        || (receipted && (receipt.exists() || old_image.exists()))
         || (!receipted && sha256(&old_image)? != original)
     {
         return Err("Legacy setup did not replace the installation".into());
     }
+    let kept = kept_files(&base, &current)?;
+    if !kept.is_empty() {
+        return Err(format!("Setup left copies of its own files after {old}: {kept:?}").into());
+    }
+    opened_and_held(&base, &profile, None, old)?;
+    close_installed(&base)?;
+    let mailbox = mailbox_mark(&profile);
+
+    // Now with something of the user's: a menu entry they changed on Linux, a
+    // file of theirs in the retained copy on macOS.
+    let desktop = data.join("applications/dev.hamzalabs.bareed.desktop");
+    let custom = if mac {
+        let custom = base.join(".bareed-previous/Contents/Resources/personal-note.txt");
+        fs::write(&custom, "keep this note")?;
+        custom
+    } else {
+        let custom = fs::read_to_string(&desktop)?.replace("Name=Bareed", "Name=My mail");
+        fs::write(&desktop, custom)?;
+        desktop.clone()
+    };
+    let wanted = fs::read(&custom)?;
+    let mut update = start_update(setup, h, &data, version, &log)?;
+    let start = Instant::now();
+    let notice = loop {
+        if let Some(notice) = setup_notice(&log)? { break notice; }
+        if let Some(status) = update.try_wait()? {
+            return Err(format!("Setup ended with {status} and did not report a kept file").into());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = update.kill();
+            let _ = update.wait();
+            return Err("Setup did not report a kept file".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let result = (|| -> Result {
+        // The new Bareed opens its mailbox and runs while the window is up.
+        opened_and_held(&base, &profile, mailbox, old)?;
+        if let Some(status) = update.try_wait()? {
+            return Err(format!("Setup ended with {status} before anyone read: {notice}").into());
+        }
+        if mac {
+            let parked = fs::read_dir(&base)?.flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".bareed-kept-"))
+                .ok_or("Setup did not keep the changed copy")?.path();
+            if fs::read(parked.join("Contents/Resources/personal-note.txt"))? != wanted {
+                return Err("Setup changed a personal file".into());
+            }
+        } else {
+            // That entry and nothing else: the retained copy went silently.
+            if notice != format!("Kept existing desktop entry {}", desktop.display()) {
+                return Err(format!("Unexpected report: {notice}").into());
+            }
+            if fs::read(&desktop)? != wanted {
+                return Err("Setup changed the user's menu entry".into());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Close it as a window manager does. Setup must then really end.
+            close_window(update.id())?;
+            let start = Instant::now();
+            loop {
+                match update.try_wait()? {
+                    Some(status) if status.success() => break,
+                    Some(status) => return Err(format!("Setup ended with {status} after its report").into()),
+                    None if start.elapsed() > Duration::from_secs(20) =>
+                        return Err("Setup kept running after its window was closed".into()),
+                    None => thread::sleep(Duration::from_millis(100)),
+                }
+            }
+        }
+        Ok(())
+    })();
+    // macOS gives a runner no way to click another program's window, so the
+    // test ends its own setup there, after everything above was checked.
+    if update.try_wait()?.is_none() {
+        let _ = update.kill();
+        let _ = update.wait();
+    }
+    result?;
+    close_installed(&base)?;
+    println!("legacy {old} -> {version}: silent update, then a reported one, each with Bareed reopened");
+    Ok(())
+}
+
+/// Starts setup the way released version `old` does, keeping its messages.
+#[cfg(unix)]
+fn start_update(setup: &Path, h: &Path, data: &Path, old: &str, log: &Path) -> Result<std::process::Child> {
+    let staged = h.join("BareedSetup");
+    fs::copy(setup, &staged)?;
+    let expected = format!("{}:{}", sha256(&staged)?, fs::metadata(&staged)?.len());
+    let (args, unlink_after_spawn) = legacy_update_args(old, &expected);
+    let update = crate::helper(&staged)
+        .args(&args)
+        .env("HOME", h)
+        .env("XDG_DATA_HOME", data)
+        .stderr(fs::File::create(log)?)
+        .spawn()?;
+    if unlink_after_spawn {
+        // 0.6.10..0.6.34 drop the staged TempPath immediately after spawn.
+        fs::remove_file(&staged)?;
+    }
+    Ok(update)
+}
+
+/// What setup reported after updating, if anything. The Bareed it starts
+/// writes to the same file, so only setup's own complete lines count.
+#[cfg(unix)]
+fn setup_notice(log: &Path) -> Result<Option<String>> {
+    let text = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+    Ok(text.split_inclusive('\n').filter(|line| line.ends_with('\n'))
+        .find_map(|line| line.strip_prefix("Bareed updated. "))
+        .map(|notice| notice.trim_end().to_owned()))
+}
+
+/// Files setup set aside because it could not tell whose they were.
+#[cfg(unix)]
+fn kept_files(base: &Path, current: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for folder in [base, current] {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains("(kept") || name.starts_with(".bareed-kept-") { found.push(entry.path()); }
+        }
+    }
+    Ok(found)
+}
+
+/// The mailbox's CURRENT file. Opening the mailbox always replaces it.
+#[cfg(unix)]
+fn mailbox_mark(profile: &Path) -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(profile.join("Bareed/Desktop/mail.rocks/CURRENT")).ok()?;
+    Some((meta.ino(), meta.modified().ok()?))
+}
+
+/// Waits until the relaunched Bareed opened its mailbox, then checks it stays
+/// open by the lock it holds. `before` is the mailbox as the last one left it.
+#[cfg(unix)]
+fn opened_and_held(base: &Path, profile: &Path, before: Option<(u64, std::time::SystemTime)>, old: &str) -> Result {
     let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
-    let database = profile.join("Bareed/Desktop/mail.rocks/CURRENT");
-    // A fresh profile cannot contain CURRENT until the relaunched desktop
-    // has acquired its shared install lock. An earlier exclusive probe could
-    // win the race and make installed_lock() fail during startup.
+    // The mailbox cannot change until the relaunched desktop has acquired its
+    // shared install lock. An earlier exclusive probe could win the race and
+    // make installed_lock() fail during startup.
     let launched = Instant::now();
-    while !database.is_file() {
+    while mailbox_mark(profile).is_none_or(|now| Some(now) == before) {
         if launched.elapsed() > Duration::from_secs(60) {
             let root = profile.join("Bareed/Desktop");
             return Err(format!("No mailbox after {old} upgrade (profile={}, vault lock={}, vault={}, database={})",
@@ -772,28 +904,64 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     loop {
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => {
-                if held_since.elapsed() >= Duration::from_secs(3) { break; }
+                if held_since.elapsed() >= Duration::from_secs(3) { return Ok(()); }
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             Ok(()) => return Err("Relaunched desktop released its install lock".into()),
         }
         thread::sleep(Duration::from_millis(100));
     }
-    // Close only this isolated installation through its normal setup request.
+}
+
+/// Close only this isolated installation through its normal setup request.
+#[cfg(unix)]
+fn close_installed(base: &Path) -> Result {
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
     let request = fs::OpenOptions::new().create(true).truncate(false)
         .read(true).write(true).open(base.join(".bareed-quit"))?;
     request.try_lock()?;
     let closing = Instant::now();
     loop {
         match lock.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) if closing.elapsed() < Duration::from_secs(20) =>
                 thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(e.into()),
         }
     }
-    println!("legacy {old} -> {version} verified swap and responsive desktop after unlink (mailbox={})", database.is_file());
-    Ok(())
+}
+
+/// Asks the one visible window of process `pid` to close, the message a
+/// window manager sends for its close button.
+#[cfg(target_os = "linux")]
+fn close_window(pid: u32) -> Result {
+    use x11rb::{connection::Connection, protocol::xproto::*};
+    let (x, screen) = x11rb::connect(None)?;
+    let root = x.setup().roots[screen].root;
+    let atom = |name: &str| -> Result<u32> { Ok(x.intern_atom(false, name.as_bytes())?.reply()?.atom) };
+    let (owner, protocols, delete) = (atom("_NET_WM_PID")?, atom("WM_PROTOCOLS")?, atom("WM_DELETE_WINDOW")?);
+    let start = Instant::now();
+    loop {
+        let mut windows = Vec::new();
+        for window in x.query_tree(root)?.reply()?.children {
+            // A window can go between these questions; that one is not ours.
+            let Ok(owned) = x.get_property(false, window, owner, AtomEnum::CARDINAL, 0, 1)?.reply() else { continue };
+            let Ok(attributes) = x.get_window_attributes(window)?.reply() else { continue };
+            if owned.value32().and_then(|mut v| v.next()) == Some(pid) && attributes.map_state == MapState::VIEWABLE {
+                windows.push(window);
+            }
+        }
+        if let [window] = windows[..] {
+            let event = ClientMessageEvent::new(32, window, protocols, [delete, x11rb::CURRENT_TIME, 0, 0, 0]);
+            x.send_event(false, window, EventMask::NO_EVENT, event)?.check()?;
+            x.flush()?;
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("Expected one setup window, found {}", windows.len()).into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Open the installed app on a throwaway profile, then update over it: setup
@@ -914,6 +1082,13 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
+    // The uninstaller Settings > Apps started answers once the app is gone.
+    // Its worker then removes that program's own file, the install lock and
+    // the folder, in that order: the folder going is the end of the work.
+    let start = Instant::now();
+    while base.exists() && start.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(100));
+    }
     if base.exists() {
         let entries = fs::read_dir(&base)?.map(|entry| entry.map(|e| e.file_name()))
             .collect::<std::io::Result<Vec<_>>>()?;

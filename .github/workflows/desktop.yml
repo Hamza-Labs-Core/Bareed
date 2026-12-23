@@ -299,7 +299,7 @@ jobs:
           # Keep every test install's Settings > Apps entry under a throwaway key.
           $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
           $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$testKey"
-          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','legacy-failure','upgrade','downgrade','fast','locked') {
+          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','notice-0.6.10','notice-0.6.61','legacy-failure','upgrade','downgrade','fast','locked') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
           $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"

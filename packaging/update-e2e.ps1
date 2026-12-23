@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","legacy-failure")][string]$Case,
+  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","notice-0.6.10","notice-0.6.61","legacy-failure")][string]$Case,
   [Parameter(Mandatory)][string]$Setup
 )
 $ErrorActionPreference = "Stop"
@@ -36,13 +36,13 @@ function Wait-Bareed([int]$ms) {
 function Close-Fixture { Get-Bareed | ForEach-Object { $owned = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($owned -and $owned.Path -eq "$App\Bareed.exe") { [void]$owned.CloseMainWindow() } } }
 
 $initial = $Setup
-if ($Case -eq "legacy-0.6.10") {
+if ($Case -in "legacy-0.6.10","notice-0.6.10") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_10).Path
 } elseif ($Case -eq "legacy-0.6.33") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP).Path
 } elseif ($Case -in "legacy-0.6.34","rollback-0.6.34") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_34).Path
-} elseif ($Case -in "legacy-0.6.61","rollback-0.6.61") {
+} elseif ($Case -in "legacy-0.6.61","rollback-0.6.61","notice-0.6.61") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_61).Path
 } elseif ($Case -in "legacy-0.6.60","rollback-0.6.60") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_60).Path
@@ -56,10 +56,14 @@ $version = (Get-Content "$App\.bareed-version").Trim()
 
 try {
 switch ($Case) {
-  { $_ -in "legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","legacy-failure" } {
+  { $_ -in "legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","notice-0.6.10","notice-0.6.61","legacy-failure" } {
     $modern = $Case -eq "legacy-failure"
     $rollback = $Case -like "rollback-*"
     $failure = $modern -or $rollback
+    # Setup keeps a window open only when it has something to say: a file of
+    # the user's it kept, or a failure that 0.6.34 cannot show by itself.
+    $notice = $Case -like "notice-*"
+    $window = $notice -or $Case -eq "rollback-0.6.34"
     $expectsFlag = $modern -or ($rollback -and $Case -ne "rollback-0.6.34")
     $installed = if ($modern) { "999.0.0" } else { ($Case -split "-", 2)[1] }
     if ($modern) {
@@ -68,8 +72,9 @@ switch ($Case) {
       throw "Expected the released $installed client"
     }
     [IO.File]::WriteAllText("$App\old-install", "legacy")
+    if ($notice) { [IO.File]::WriteAllText("$App\README.md", "my notes") }
     $original = (Get-FileHash "$App\Bareed.exe").Hash
-    if ($Case -eq "legacy-0.6.61" -and !(Test-Path "$H\Local\Programs\Bareed\.bareed-files-$($original.ToLowerInvariant())")) { throw "Missing released Bareed receipt" }
+    if ($installed -eq "0.6.61" -and !(Test-Path "$H\Local\Programs\Bareed\.bareed-files-$($original.ToLowerInvariant())")) { throw "Missing released Bareed receipt" }
     $old = Start-Iso "$App\Bareed.exe" ""
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path "$H\Local\Bareed\Desktop\mail.rocks\CURRENT")) {
@@ -86,7 +91,7 @@ switch ($Case) {
     Register-ObjectEvent -InputObject $watch -EventName Created -SourceIdentifier $createdId | Out-Null
     $watch.EnableRaisingEvents = $true
     # 0.6.10..0.6.34 pass only --update; 0.6.57 and later pass --update <lang> <theme> <sha256:size>.
-    $arguments = if ($Case -in "legacy-0.6.57","legacy-0.6.60","legacy-0.6.61") { $update } else { "--update" }
+    $arguments = if ($Case -in "legacy-0.6.57","legacy-0.6.60","legacy-0.6.61","notice-0.6.61") { $update } else { "--update" }
     $previous = Join-Path $reasonDir ".bareed-previous"
     if ($rollback) {
       # Reproduce an interrupted swap, then fail before the worker starts.
@@ -109,7 +114,25 @@ switch ($Case) {
     }
     $p = Start-Iso $Setup $arguments
     if (!$old.WaitForExit(15000)) {throw "original client did not close"}
-    if (!$p.WaitForExit(30000) -or $p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result"}
+    if ($window) {
+      # The window must not hold up the update or the relaunch.
+      $b = Wait-Bareed 30000
+      if (!$b -or $b.ProcessId -eq $old.Id) { throw "setup did not relaunch Bareed before reporting" }
+      $shown = [Diagnostics.Stopwatch]::StartNew()
+      do {
+        if ($p.HasExited) { throw "setup exited with $($p.ExitCode) without reporting" }
+        Start-Sleep -Milliseconds 200
+        $p.Refresh()
+      } while ($p.MainWindowHandle -eq [IntPtr]::Zero -and $shown.Elapsed.TotalSeconds -lt 15)
+      # The progress window may still be the one found at first.
+      Start-Sleep 2
+      $p.Refresh()
+      if ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero) { throw "setup did not report anything" }
+      if (!$p.CloseMainWindow()) { throw "setup window could not be closed" }
+    }
+    # Without anything to report, setup must end by itself.
+    if (!$p.WaitForExit(30000)) {throw "legacy setup did not exit: window '$($p.MainWindowTitle)'"}
+    if ($p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result $($p.ExitCode)"}
     $b = Wait-Bareed 10000
     if (!$b -or $b.ProcessId -eq $old.Id -or (($b.CommandLine -match "--update-failed") -ne $expectsFlag)) {
       throw "legacy client was not relaunched with compatible arguments"
@@ -129,7 +152,10 @@ switch ($Case) {
     if (!$expectsFlag -and (Get-Event -SourceIdentifier $createdId -ErrorAction SilentlyContinue)) {
       throw "legacy client was given a failure file"
     }
-    if ($Case -eq "legacy-0.6.61" -and ((Test-Path "$App\Bareed (kept).exe") -or (Test-Path "$App\BareedUninstall (kept).exe") -or (Test-Path "$H\Local\Programs\Bareed\.bareed-files-$($original.ToLowerInvariant())"))) { throw "Verified legacy program files were left behind" }
+    $kept = @(Get-ChildItem -LiteralPath $App -Force | Where-Object Name -like "*(kept)*" | ForEach-Object Name)
+    if (($kept -join ",") -ne $(if ($notice) { "README (kept).md" } else { "" })) { throw "unexpected kept files: $($kept -join ', ')" }
+    if ($notice -and [IO.File]::ReadAllText("$App\README (kept).md") -ne "my notes") { throw "edited file changed" }
+    if ($wanted -ne $installed -and (Test-Path "$H\Local\Programs\Bareed\.bareed-files-*")) { throw "legacy receipt was left behind" }
     if ($failure -and (Get-FileHash "$App\Bareed.exe").Hash -ne $original) { throw "legacy binary changed" }
     if ($rollback -and (Test-Path $previous)) { throw "backup was not restored" }
     "$Case --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
