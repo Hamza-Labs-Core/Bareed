@@ -1545,11 +1545,19 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
     install_winit_hooks(ui.window(), None);
 }
 
+/// Stops the compose timers and the spell checker's thread. Bareed calls this
+/// before it exits: left to the end of the process, Windows has already ended
+/// that thread, and waiting for it then is a crash.
+pub fn stop() {
+    let host = HOST.with(|h| h.borrow_mut().take());
+    drop(host);
+}
+
 /// Uninstalls the compose host and clears all sessions (used for clean test teardown).
 #[cfg(test)]
 pub fn uninstall_for_test() {
     close_all();
-    HOST.with(|h| *h.borrow_mut() = None);
+    stop();
     RICH_CLIPBOARD.with(|c| *c.borrow_mut() = None);
     CLIPBOARD_PORT.with(|c| *c.borrow_mut() = Rc::new(OsClipboardPort));
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
