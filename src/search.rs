@@ -368,7 +368,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
     let mut ts = terms(query);
     let on = shown(query, today);
     let toggle = |ts: &mut Vec<Term>, was: bool, key: &str, values: &[&str], add: &str| {
-        ts.retain(|t| !(t.key == key && values.contains(&t.value.as_str())));
+        leave_out(ts, |t| t.key == key && values.contains(&t.value.as_str()));
         if !was {
             ts.push(Term { raw: add.into(), key: key.into(), raw_value: String::new(), value: String::new() });
         }
@@ -378,7 +378,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         "Clear filters" => return String::new(),
         c if c.starts_with("Remove:") => {
             if let Some(at) = c[7..].parse::<usize>().ok().filter(|at| *at < ts.len()) {
-                ts.remove(at);
+                take_term(&mut ts, at);
             }
         }
         c if c.starts_with("Set:") => {
@@ -395,7 +395,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         "Attachments" => toggle(&mut ts, on.attachment, "has", &["attachment", "attachments"], "has:attachment"),
         "From" | "To" | "Subject" => {
             let key = choice.to_lowercase();
-            ts.retain(|t| !(t.key == key && t.value.is_empty()));
+            leave_out(&mut ts, |t| t.key == key && t.value.is_empty());
             let mut text = joined(&ts);
             if !text.is_empty() {
                 text.push(' ');
@@ -403,7 +403,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
             return text + &key + ":";
         }
         c if DATES.contains(&c) => {
-            ts.retain(|t| t.key != "after" && t.key != "before");
+            leave_out(&mut ts, |t| t.key == "after" || t.key == "before");
             if let Some(d) = date_start(c, today) {
                 ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), raw_value: String::new(), value: String::new() });
             }
@@ -424,12 +424,17 @@ fn term_text(key: &str, value: &str) -> String {
 /// an empty value takes them away.
 pub fn set_field(query: &str, key: &str, value: &str) -> String {
     let mut ts = terms(query);
-    let at = ts.iter().position(|t| t.key == key).unwrap_or(ts.len());
-    ts.retain(|t| t.key != key);
-    if !value.replace('"', " ").trim().is_empty() {
-        let raw = term_text(key, value);
-        ts.insert(at.min(ts.len()), Term { raw, key: key.into(), raw_value: String::new(), value: String::new() });
+    if value.replace('"', " ").trim().is_empty() {
+        leave_out(&mut ts, |t| t.key == key);
+        return joined(&ts);
     }
+    // The first takes the value where it stands, also beside an `OR`.
+    let new = Term { raw: term_text(key, value), key: "\0".into(), raw_value: String::new(), value: String::new() };
+    match ts.iter().position(|t| t.key == key) {
+        Some(at) => ts[at] = new,
+        None => ts.push(new),
+    }
+    leave_out(&mut ts, |t| t.key == key);
     joined(&ts)
 }
 
@@ -572,6 +577,27 @@ pub fn reach(scope: &str, query: &str) -> Reach {
 /// Whether the results may be in other folders than the one shown.
 pub fn crosses_folders(scope: &str, query: &str) -> bool {
     reach(scope, query) != Reach::Folder
+}
+
+/// Takes away the term at `at`, and with it the `OR` that joined it to the
+/// one before it, or else to the one after it.
+fn take_term(ts: &mut Vec<Term>, at: usize) {
+    let or = |t: Option<&Term>| t.is_some_and(|t| t.key == OPERATOR && t.value == "or");
+    let itself = or(ts.get(at));
+    ts.remove(at);
+    if itself {
+        return;
+    }
+    if at > 0 && or(ts.get(at - 1)) {
+        ts.remove(at - 1);
+    } else if or(ts.get(at)) {
+        ts.remove(at);
+    }
+}
+fn leave_out(ts: &mut Vec<Term>, gone: impl Fn(&Term) -> bool) {
+    while let Some(at) = ts.iter().position(&gone) {
+        take_term(ts, at);
+    }
 }
 
 /// The terms as query text, with a quote left open while typing closed, so a

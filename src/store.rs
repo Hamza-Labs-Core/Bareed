@@ -8301,17 +8301,25 @@ impl Store {
     ) -> Option<(Vec<u8>, usize)> {
         let mut best = key(&["list", account, folder]);
         let mut smallest = usize::MAX;
-        for token in tokens.iter().take(128) {
-            if cancelled() {
-                return None;
+        // When every part of the text is in many messages, count further: the
+        // rarest part may still be in far fewer than the one counted first.
+        for cap in [16, 1024] {
+            smallest = usize::MAX;
+            for token in tokens.iter().take(128) {
+                if cancelled() {
+                    return None;
+                }
+                let prefix = key(&[ns, account, folder, token]);
+                let n = self.rows(prefix.clone()).take(smallest.min(cap)).count();
+                if n < smallest {
+                    smallest = n;
+                    best = prefix;
+                }
+                if n == 0 {
+                    break;
+                }
             }
-            let prefix = key(&[ns, account, folder, token]);
-            let n = self.rows(prefix.clone()).take(smallest.min(16)).count();
-            if n < smallest {
-                smallest = n;
-                best = prefix;
-            }
-            if n == 0 {
+            if smallest < cap {
                 break;
             }
         }

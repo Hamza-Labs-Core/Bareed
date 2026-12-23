@@ -80,6 +80,14 @@ export component MarkedLine inherits Rectangle {
     in property <styled-text> text;
     in property <color> ink;
     in property <length> size: 12px;
+    // Styled text takes the pointer for its links. Here it goes to what the
+    // line is in: where it is in the window, and for `moved` whether it is
+    // held down and has gone far enough for a drag.
+    callback pointer(PointerEvent, length, length);
+    callback moved(bool, bool, length, length);
+    callback clicked();
+    // 1 when the pointer comes, -1 when it leaves.
+    callback hovered(int);
     height: root.size * 1.4;
     min-width: 0px;
     clip: true;
@@ -88,6 +96,16 @@ export component MarkedLine inherits Rectangle {
         text: root.text; default-color: root.ink; default-font-size: root.size;
         horizontal-alignment: Dir.start;
         accessible-role: none;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => { root.pointer(e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        moved => {
+            root.moved(self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
+                self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        }
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover ? 1 : -1); }
     }
 }
 

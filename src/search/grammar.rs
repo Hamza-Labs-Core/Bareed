@@ -170,6 +170,11 @@ mod tests {
         // An OR goes with the term it joined.
         assert_eq!(apply(q, "Remove:2", today), "a NOT from:ann -is:read");
         assert_eq!(apply(q, "Remove:0", today), "from:bo NOT from:ann -is:read");
+        assert_eq!(apply(q, "Remove:1", today), "a from:bo NOT from:ann -is:read");
+        assert_eq!(apply("x a OR b OR c", "Remove:1", today), "x b OR c");
+        assert_eq!(apply("x a OR b OR c", "Remove:3", today), "x a OR c");
+        assert_eq!(set_field("x from:a OR b from:c", "from", "d"), "x from:d OR b");
+        assert_eq!(set_field("x from:a OR b", "from", ""), "x b");
     }
 
     #[test]

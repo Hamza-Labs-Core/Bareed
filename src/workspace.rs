@@ -6184,7 +6184,9 @@ impl Workspace {
                         .get(i)
                         .is_some_and(|e| e.conversation == self.thread_tag)
             };
-            if v == self.selected && picked_matches && ui.get_tools().row_count() != 0 {
+            // Another search marks other words in the same message.
+            let same_marks = v["pictureKey"].is_string() || self.body_words == self.sought(ui).text;
+            if v == self.selected && same_marks && picked_matches && ui.get_tools().row_count() != 0 {
                 self.sync_ribbon(ui);
                 if self.thread_open != self.shown_thread_open {
                     self.show_thread(&self.thread_tag.clone(), &v, ui);

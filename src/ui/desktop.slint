@@ -1213,6 +1213,37 @@ export component Desktop inherits Window {
         root.drag-from = "";
         root.drop-on = "";
     }
+    // The pointer on a list row, or on the marked text in it, which would
+    // otherwise keep it from the row.
+    property <bool> row-ctrl;
+    property <bool> row-shift;
+    function row-pointer(i: int, e: PointerEvent, x: length, y: length) {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            root.drag-ended = false;
+            root.drag-armed = true;
+            root.row-ctrl = e.modifiers.control || e.modifiers.meta;
+            root.row-shift = e.modifiers.shift;
+        }
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.show-row-menu(i, x, y); }
+        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+        // Dropped on a folder of the pane: moved there, or copied with Ctrl.
+        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+            let armed = root.drag-armed;
+            root.drag-armed = false;
+            if (armed && root.drag-kind == "row" && root.drag-row == i) { root.finish-drag(e.modifiers.control); }
+        }
+    }
+    function row-moved(i: int, down: bool, far: bool, x: length, y: length) {
+        if (root.mode == "Mail" && down && far && root.drag-armed && root.drag-kind == "") {
+            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = i; root.begin-row-drag(i);
+        }
+        if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
+    }
+    function row-clicked(i: int) {
+        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
+        else if (root.mode == "Mail" && (root.row-ctrl || root.row-shift)) { root.kb-nav = false; shortcuts.focus(); root.pick-row(i, root.row-ctrl, root.row-shift); }
+        else { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
+    }
     function cancel-drag() {
         root.drag-armed = false;
         if (root.drag-kind != "") {
@@ -3478,7 +3509,11 @@ export component Desktop inherits Window {
                                 property <bool> row-selected: mailrow.is-picked || mailrow.in-multi;
                                 // A result in another mailbox has no actions until it is opened.
                                 property <bool> row-actions: root.mode == "Mail" && mailrow.row-hovered && r.mailbox < 0;
-                                property <bool> row-hovered: rh.has-hover || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
+                                // The marked texts under the pointer.
+                                property <int> over-marks;
+                                property <bool> has-marks: r.marked;
+                                changed has-marks => { self.over-marks = 0; }
+                                property <bool> row-hovered: rh.has-hover || (r.marked && mailrow.over-marks > 0) || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
                                 property <string> status-tags: (r.unread ? @tr("Unread") + ", " : "")
                                     + (r.flagged ? @tr("Flagged") + ", " : "")
                                     + (r.pinned ? @tr("Pinned") + ", " : "")
@@ -3505,40 +3540,12 @@ export component Desktop inherits Window {
                                 if mailrow.in-multi && !mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent.transparentize(0.5);}
                                 rh := TouchArea {
                                     mouse-cursor: pointer;
-                                    property <bool> ctrl;
-                                    property <bool> shift;
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                            root.drag-ended = false;
-                                            root.drag-armed = true;
-                                            self.ctrl = e.modifiers.control || e.modifiers.meta;
-                                            self.shift = e.modifiers.shift;
-                                        }
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                            root.show-row-menu(mailrow.i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                        }
-                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
-                                        // Dropped on a folder of the pane: moved there, or copied with Ctrl.
-                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                            let armed = root.drag-armed;
-                                            root.drag-armed = false;
-                                            if (armed && root.drag-kind == "row" && root.drag-row == mailrow.i) {
-                                                root.finish-drag(e.modifiers.control);
-                                            }
-                                        }
-                                    }
+                                    pointer-event(e) => { root.row-pointer(mailrow.i, e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     moved => {
-                                        if (root.mode == "Mail" && self.pressed && root.drag-armed && root.drag-kind == ""
-                                            && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
-                                            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i; root.begin-row-drag(mailrow.i);
-                                        }
-                                        if (root.drag-kind == "row" && root.drag-row == mailrow.i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                        root.row-moved(mailrow.i, self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
+                                            self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     }
-                                    clicked => {
-                                        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
-                                        else if (root.mode == "Mail" && (self.ctrl || self.shift)) { root.kb-nav = false; shortcuts.focus(); root.pick-row(mailrow.i, self.ctrl, self.shift); }
-                                        else { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
-                                    }
+                                    clicked => { root.row-clicked(mailrow.i); }
                                 }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
@@ -3612,7 +3619,7 @@ export component Desktop inherits Window {
                                                 text: "↓"; color: Colors.muted; font-size: 11px; font-weight: 600; vertical-alignment: center;
                                                 accessible-role: none;
                                             }
-                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; }
+                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointer(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                             if !r.marked: Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
@@ -3750,9 +3757,9 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
-                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; }
+                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointer(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                        if r.marked: MarkedLine { text: r.preview-marked; ink: Colors.muted; size: 11px; }
+                                        if r.marked: MarkedLine { text: r.preview-marked; ink: Colors.muted; size: 11px; pointer(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if root.mode=="Mail" && !r.marked: Label{text:r.preview;color:Colors.muted;font-size:11px;}
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {

@@ -143,7 +143,7 @@ fn a_folder_is_searched_with_those_under_it() {
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
-    let names = |v: &View| v.ui.get_saved_searches().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let names = |v: &View| v.ui.get_saved_searches().iter().map(|s| crate::bidi::strip_bidi_controls(&s)).collect::<Vec<_>>();
     assert_eq!(names(&v), ["Unread mail", "Large mail"]);
     let save = |v: &mut View, name: &str| {
         v.command("Save search").unwrap();
@@ -216,6 +216,34 @@ fn what_a_search_found_is_marked_in_the_rows_and_the_message() {
     v.w.pick(at, &v.ui).unwrap();
     v.run(Lane::Detail);
     assert!(!v.ui.get_rich());
+}
+
+#[test]
+fn a_click_on_marked_words_opens_the_row() {
+    use slint::platform::{update_timers_and_animations, PointerEventButton, WindowEvent};
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    find(&mut v, "All folders", "launch");
+    assert_eq!(v.rows(), ["b", "a"]);
+    let clicked = Rc::new(std::cell::Cell::new(-1));
+    let seen = clicked.clone();
+    v.ui.on_select_row(move |i| seen.set(i));
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    update_timers_and_animations();
+    let row = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").nth(1).unwrap();
+    // The sender, the subject and the preview are one under another.
+    for y in [0.3, 0.5, 0.75] {
+        clicked.set(-1);
+        let at = row.absolute_position();
+        let position = slint::LogicalPosition::new(at.x + row.size().width / 3., at.y + row.size().height * y);
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        update_timers_and_animations();
+        assert_eq!(clicked.get(), 1, "at {y}");
+    }
+    v.ui.hide().unwrap();
 }
 
 /// A search of bodies, folders and mailboxes over 200,000 messages. The times
