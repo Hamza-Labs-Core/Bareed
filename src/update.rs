@@ -1967,9 +1967,13 @@ mod tests {
         if setup.is_some() {
             let root = temp.path().join("isolated");
             let installed = root.join("Local/Programs/Bareed/current");
-            let old = std::env::var_os("BAREED_TEST_DESKTOP").unwrap();
-            fs::create_dir_all(&installed).unwrap();
-            fs::copy(old, installed.join("Bareed.exe")).unwrap();
+            // A real installation: a lone copied Bareed.exe is not provably
+            // ours, so setup would keep it and wait for someone to read that.
+            assert!(maktab_kit::update::command_without_console(std::env::var_os("BAREED_TEST_SETUP").unwrap())
+                .arg("--quiet")
+                .env("LOCALAPPDATA", root.join("Local"))
+                .env("APPDATA", root.join("Roaming"))
+                .status().unwrap().success());
             fs::write(installed.join(".bareed-version"), "0.6.30").unwrap();
             let mut child = ready
                 .spawn(|cmd| {
@@ -1977,7 +1981,18 @@ mod tests {
                         .env("APPDATA", root.join("Roaming"));
                 })
                 .unwrap();
-            assert!(child.wait().unwrap().success());
+            let started = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() { break status; }
+                if started.elapsed() > Duration::from_secs(60) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("setup did not end by itself");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(status.success());
+            assert!(!installed.join("Bareed (kept).exe").exists());
             assert_eq!(
                 fs::read_to_string(installed.join(".bareed-version"))
                     .unwrap()

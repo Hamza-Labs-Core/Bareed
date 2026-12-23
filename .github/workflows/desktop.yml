@@ -288,13 +288,13 @@ jobs:
       - name: Windows one-click updates and recovery
         if: runner.os == 'Windows'
         shell: pwsh
-        timeout-minutes: 12
+        # Also compiles the Kit's setup tests for the recovery check.
+        timeout-minutes: 20
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = @(Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe')
           if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
           $env:BAREED_TEST_SETUP = $setup[0].FullName
-          $env:BAREED_TEST_DESKTOP = (Resolve-Path target/release/bareed-desktop.exe).Path
           $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
           # Keep every test install's Settings > Apps entry under a throwaway key.
           $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"

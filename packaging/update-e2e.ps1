@@ -128,11 +128,16 @@ switch ($Case) {
       Start-Sleep 2
       $p.Refresh()
       if ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero) { throw "setup did not report anything" }
-      if (!$p.CloseMainWindow()) { throw "setup window could not be closed" }
     }
-    # Without anything to report, setup must end by itself.
-    if (!$p.WaitForExit(30000)) {throw "legacy setup did not exit: window '$($p.MainWindowTitle)'"}
-    if ($p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result $($p.ExitCode)"}
+    # A report stays open until the end of this case, as if nobody is there.
+    if ($notice) {
+      if ($p.HasExited) { throw "setup ended before anyone read its report" }
+    } else {
+      if ($window -and !$p.CloseMainWindow()) { throw "setup window could not be closed" }
+      # Without anything to report, setup must end by itself.
+      if (!$p.WaitForExit(30000)) {throw "legacy setup did not exit: window '$($p.MainWindowTitle)'"}
+      if ($p.ExitCode -ne [int]$failure) {throw "unexpected legacy setup result $($p.ExitCode)"}
+    }
     $b = Wait-Bareed 10000
     if (!$b -or $b.ProcessId -eq $old.Id -or (($b.CommandLine -match "--update-failed") -ne $expectsFlag)) {
       throw "legacy client was not relaunched with compatible arguments"
@@ -158,6 +163,18 @@ switch ($Case) {
     if ($wanted -ne $installed -and (Test-Path "$H\Local\Programs\Bareed\.bareed-files-*")) { throw "legacy receipt was left behind" }
     if ($failure -and (Get-FileHash "$App\Bareed.exe").Hash -ne $original) { throw "legacy binary changed" }
     if ($rollback -and (Test-Path $previous)) { throw "backup was not restored" }
+    if ($notice) {
+      # The unread report must not hold up the next installation, and one
+      # without a window ends by itself even with a kept file to mention.
+      [IO.File]::WriteAllText("$App\README.md", "more notes")
+      $q = Start-Iso $Setup "--quiet --close"
+      if (!$q.WaitForExit(60000)) { throw "quiet setup waited for the open report" }
+      if ($q.ExitCode -ne 0) { throw "quiet setup failed with $($q.ExitCode) beside the open report" }
+      if (!(Get-ChildItem -LiteralPath $App | Where-Object { $_.Name -like "README (kept*" -and [IO.File]::ReadAllText($_.FullName) -eq "more notes" })) { throw "quiet setup lost an edited file" }
+      $p.Refresh()
+      if ($p.HasExited -or !$p.CloseMainWindow()) { throw "setup window could not be closed" }
+      if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0) { throw "setup did not end after its report was closed" }
+    }
     "$Case --update exit=$($p.ExitCode) closed $($old.Id) and relaunched $($b.ProcessId)"
   }
   "upgrade" {
