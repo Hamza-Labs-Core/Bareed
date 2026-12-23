@@ -32344,6 +32344,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 typing,
                 searching: false,
                 help: false,
+                selecting: false,
                 mac: false,
             };
             let press = crate::shortcuts::Press { text: &text, ctrl, shift, alt };
@@ -32901,6 +32902,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(

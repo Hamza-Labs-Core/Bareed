@@ -19314,6 +19314,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -20346,6 +20347,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -20538,6 +20540,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -20813,6 +20816,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -21239,6 +21243,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -21843,6 +21848,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -22151,6 +22157,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
