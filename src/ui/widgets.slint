@@ -458,20 +458,22 @@ export component ChipRemoveButton inherits FocusScope {
 export component RecipientChipBar inherits FlexboxLayout {
     in property <[RecipientChip]> chips;
     in property <int> field-index;
+    in property <int> selected-index: -1;
     in property <bool> enabled: true;
     callback remove(int, string);
     flex-direction: Dir.row;
     flex-wrap: wrap;
     spacing: 5px;
     alignment: start;
-    for chip in root.chips: rc-chip := Rectangle {
+    cross-axis-alignment: center;
+    for chip[i] in root.chips: rc-chip := Rectangle {
         height: 26px;
         width: min(240px, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: chip.invalid ? #d1343822 : Colors.chip;
-        border-width: 1px;
-        border-color: chip.invalid ? #d13438 : Colors.edge;
+        border-width: root.selected-index == i ? 2px : 1px;
+        border-color: root.selected-index == i ? Colors.accent : chip.invalid ? #d13438 : Colors.edge;
         FlexboxLayout {
             flex-direction: Dir.row;
             flex-wrap: no-wrap;
@@ -509,6 +511,7 @@ export component RecipientChipBar inherits FlexboxLayout {
             }
         }
     }
+    @children
 }
 
 export component AutocompleteDropdown inherits Rectangle {

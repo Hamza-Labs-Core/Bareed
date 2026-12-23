@@ -132,6 +132,56 @@ fn install_controlled_host(
 // ---------------------------------------------------------------------------
 
 #[test]
+fn recipient_chip_navigation_in_wrapping_fields() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    for rtl in [false, true] {
+        let ui = Desktop::new().unwrap();
+        ui.set_rtl(rtl);
+        let (_guard, _, _) = install_controlled_host(&ui);
+        let mut init = sample_init("a1", "imap");
+        let addresses = "first@example.com, second@example.com, third@example.com";
+        init.to = addresses.into();
+        init.cc = addresses.into();
+        init.bcc = addresses.into();
+        let id = open_draft(init, None);
+        pop_out_session(id);
+        let win = draft_window(id);
+        win.window().set_size(slint::PhysicalSize::new(640, 800));
+        for (fi, label) in ["To", "Cc", "Bcc"].iter().enumerate() {
+            let field = ElementHandle::find_by_accessible_label(&win, label)
+                .find(|e| e.size().width > 70.0)
+                .expect("editable field");
+            let p = field.absolute_position();
+            if fi == 0 {
+                let first_y = ElementHandle::find_by_accessible_label(&win, "Remove first@example.com")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(p.y >= first_y + 24.0, "input should wrap after chips: {p:?}, {first_y}");
+            }
+            let position = slint::LogicalPosition::new(p.x + 5.0, p.y + 10.0);
+            let button = PointerEventButton::Left;
+            win.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            win.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            let (prev, next) = if rtl {
+                (Key::RightArrow, Key::LeftArrow)
+            } else {
+                (Key::LeftArrow, Key::RightArrow)
+            };
+            for key in [Key::Backspace, prev, next, prev, Key::Delete] {
+                win.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                win.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            }
+            let remaining = with_session(id, |s| s.committed_recipients[fi].clone()).unwrap();
+            assert_eq!(remaining, ["first@example.com", "third@example.com"], "{label}");
+        }
+    }
+}
+
+#[test]
 fn p1_01_send_and_schedule_during_manual_save_complete_cleanly() {
     let _lock = lock_ui_test();
     ensure_headless_slint();

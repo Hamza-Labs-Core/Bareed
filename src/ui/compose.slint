@@ -147,6 +147,95 @@ export struct ComposeView {
     fmt: ComposeFormatState,
 }
 
+// Keep the insertion point in the same wrapping row as the committed addresses.
+component RecipientField inherits Rectangle {
+    in property <[RecipientChip]> chips;
+    in property <int> field-index;
+    in property <int> focus-seq;
+    in property <bool> busy;
+    in property <string> label;
+    in property <string> value;
+    callback edited(string);
+    callback remove(int, string);
+    callback focused(bool);
+    property <int> selected: -1;
+    changed focus-seq => { input.focus(); }
+    changed value => {
+        if (input.text != root.value) {
+            input.text = root.value;
+            input.set-selection-offsets(0, 0);
+        }
+        root.selected = -1;
+    }
+    changed chips => { root.selected = -1; }
+    horizontal-stretch: 1;
+    min-height: 32px;
+    background: Colors.paper;
+    border-radius: 4px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Colors.accent : Colors.edge;
+    TouchArea {
+        mouse-cursor: text;
+        clicked => { root.selected = -1; input.focus(); }
+    }
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (!input.has-focus || root.busy || e.modifiers.control || e.modifiers.shift || e.modifiers.alt) {
+                return reject;
+            }
+            let previous = e.text == (Dir.rtl ? Key.RightArrow : Key.LeftArrow);
+            let next = e.text == (Dir.rtl ? Key.LeftArrow : Key.RightArrow);
+            if (root.selected >= 0 && root.selected < root.chips.length) {
+                if (previous || next) {
+                    root.selected = previous ? max(0, root.selected - 1)
+                        : root.selected + 1 < root.chips.length ? root.selected + 1 : -1;
+                    return accept;
+                }
+                if (e.text == Key.Backspace || e.text == Key.Delete) {
+                    root.remove(root.field-index, root.chips[root.selected].address);
+                    root.selected = -1;
+                    return accept;
+                }
+                root.selected = -1;
+                if (e.text == Key.Escape) { return accept; }
+            } else if ((previous || e.text == Key.Backspace) && root.chips.length > 0
+                && input.cursor-position-byte-offset == 0 && input.anchor-position-byte-offset == 0) {
+                root.selected = root.chips.length - 1;
+                return accept;
+            }
+            return reject;
+        }
+        RecipientChipBar {
+            padding-left: 6px; padding-right: 6px; padding-top: 3px; padding-bottom: 3px;
+            chips: root.chips;
+            selected-index: root.selected;
+            field-index: root.field-index;
+            enabled: !root.busy;
+            remove(fi, addr) => { root.remove(fi, addr); }
+            input := TextInput {
+                min-width: 80px;
+                preferred-width: 100px;
+                horizontal-stretch: 1;
+                height: 26px;
+                font-size: 12px;
+                single-line: true;
+                read-only: root.busy;
+                horizontal-alignment: Dir.start;
+                vertical-alignment: center;
+                color: Colors.ink;
+                accessible-label: root.label;
+                text: root.value;
+                changed has-focus => {
+                    root.selected = -1;
+                    root.focused(self.has-focus);
+                }
+                changed cursor-position-byte-offset => { root.selected = -1; }
+                edited => { root.selected = -1; root.edited(self.text); }
+            }
+        }
+    }
+}
+
 // Compact vector-icon button matching Bareed's toolbar style & Tips tooltip system,
 // preserving focus on the rich text editor so formatting buttons never steal the caret.
 component FormatButton inherits Rectangle {
@@ -203,8 +292,9 @@ component FormatButton inherits Rectangle {
         y: root.indicator-color != transparent ? 3px : (parent.height - self.height) / 2;
         width: 16px;
         height: 16px;
-        icon: root.shape;
-        directional: root.directional;
+        // The kit's global direction can differ from this compose window.
+        icon: root.directional && Dir.rtl && root.shape.mirrored != ""
+            ? { path: root.shape.mirrored, mirrored: "" } : root.shape;
         color: root.selected ? Colors.accent : Colors.ink;
     }
     lbl := Text {
@@ -215,7 +305,9 @@ component FormatButton inherits Rectangle {
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
-        y: root.indicator-color != transparent ? -2px : 0px;
+        width: parent.width;
+        height: parent.height;
+        y: root.indicator-color != transparent ? -3px : 0px;
         accessible-role: none;
     }
     if root.indicator-color != transparent: Rectangle {
@@ -377,7 +469,7 @@ export component ComposePane inherits Rectangle {
     }
 
     // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule), Ctrl+S (Save draft),
-    // and recipient field keys (Down/Up/Enter/Tab/Escape/Backspace) across both pane and pop-out.
+    // and autocomplete keys (Down/Up/Enter/Tab/Escape) across both pane and pop-out.
     pane-keys := FocusScope {
         width: parent.width;
         height: parent.height;
@@ -416,7 +508,7 @@ export component ComposePane inherits Rectangle {
                 return accept;
             }
             if (root.local-focused-recipient >= 0 && !root.view.busy) {
-                if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == Key.Tab || e.text == Key.Escape || e.text == Key.Backspace) {
+                if (e.text == Key.DownArrow || e.text == Key.UpArrow || e.text == Key.Return || e.text == Key.Tab || e.text == Key.Escape) {
                     if (root.recipient-key(root.local-focused-recipient, e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
                         return accept;
                     }
@@ -671,35 +763,18 @@ export component ComposePane inherits Rectangle {
                     font-size: 11.5px;
                 }
 
-                // To field with recipient chips + autocomplete dropdown
-                if root.to-chips.length > 0: RecipientChipBar {
-                    chips: root.to-chips;
-                    field-index: 0;
-                    enabled: !root.view.busy;
-                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.to-focus-seq += 1; }
-                }
                 FlexboxLayout {
-                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;
                     Label { text: @tr("To"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    to-edit := LineEdit {
-                        property <int> focus-seq: root.to-focus-seq;
-                        changed focus-seq => { self.focus(); }
-                        horizontal-stretch: 1;
-                        horizontal-alignment: Dir.start;
-                        read-only: root.view.busy;
-                        property <string> shown-value: root.view.to;
-                        text: self.shown-value;
-                        changed shown-value => {
-                            if (self.text != self.shown-value) {
-                                self.text = self.shown-value;
-                                self.select-all();
-                                self.clear-selection();
-                            }
-                        }
-                        placeholder-text: @tr("Recipients");
-                        accessible-label: @tr("To");
-                        changed has-focus => {
-                            if (self.has-focus) {
+                    RecipientField {
+                        label: @tr("To");
+                        chips: root.to-chips;
+                        field-index: 0;
+                        focus-seq: root.to-focus-seq;
+                        busy: root.view.busy;
+                        value: root.view.to;
+                        focused(active) => {
+                            if (active) {
                                 root.local-focused-recipient = 0;
                                 root.recipient-focus(0, true);
                             } else if (root.local-focused-recipient == 0) {
@@ -707,6 +782,7 @@ export component ComposePane inherits Rectangle {
                                 root.recipient-focus(0, false);
                             }
                         }
+                        remove(fi, addr) => { root.remove-recipient(fi, addr); root.to-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("to", s); } }
                     }
                     Action {
@@ -725,34 +801,18 @@ export component ComposePane inherits Rectangle {
                     pick(fi, addr) => { root.pick-autocomplete(fi, addr); root.to-focus-seq += 1; }
                 }
 
-                // Cc field with recipient chips + autocomplete dropdown
-                if root.view.show-cc-bcc && root.cc-chips.length > 0: RecipientChipBar {
-                    chips: root.cc-chips;
-                    field-index: 1;
-                    enabled: !root.view.busy;
-                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.cc-focus-seq += 1; }
-                }
                 if root.view.show-cc-bcc: FlexboxLayout {
-                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;
                     Label { text: @tr("Cc"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    cc-edit := LineEdit {
-                        property <int> focus-seq: root.cc-focus-seq;
-                        changed focus-seq => { self.focus(); }
-                        horizontal-stretch: 1;
-                        horizontal-alignment: Dir.start;
-                        read-only: root.view.busy;
-                        property <string> shown-value: root.view.cc;
-                        text: self.shown-value;
-                        changed shown-value => {
-                            if (self.text != self.shown-value) {
-                                self.text = self.shown-value;
-                                self.select-all();
-                                self.clear-selection();
-                            }
-                        }
-                        accessible-label: @tr("Cc");
-                        changed has-focus => {
-                            if (self.has-focus) {
+                    RecipientField {
+                        label: @tr("Cc");
+                        chips: root.cc-chips;
+                        field-index: 1;
+                        focus-seq: root.cc-focus-seq;
+                        busy: root.view.busy;
+                        value: root.view.cc;
+                        focused(active) => {
+                            if (active) {
                                 root.local-focused-recipient = 1;
                                 root.recipient-focus(1, true);
                             } else if (root.local-focused-recipient == 1) {
@@ -760,6 +820,7 @@ export component ComposePane inherits Rectangle {
                                 root.recipient-focus(1, false);
                             }
                         }
+                        remove(fi, addr) => { root.remove-recipient(fi, addr); root.cc-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("cc", s); } }
                     }
                 }
@@ -772,34 +833,18 @@ export component ComposePane inherits Rectangle {
                     pick(fi, addr) => { root.pick-autocomplete(fi, addr); root.cc-focus-seq += 1; }
                 }
 
-                // Bcc field with recipient chips + autocomplete dropdown
-                if root.view.show-cc-bcc && root.bcc-chips.length > 0: RecipientChipBar {
-                    chips: root.bcc-chips;
-                    field-index: 2;
-                    enabled: !root.view.busy;
-                    remove(fi, addr) => { root.remove-recipient(fi, addr); root.bcc-focus-seq += 1; }
-                }
                 if root.view.show-cc-bcc: FlexboxLayout {
-                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;
                     Label { text: @tr("Bcc"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    bcc-edit := LineEdit {
-                        property <int> focus-seq: root.bcc-focus-seq;
-                        changed focus-seq => { self.focus(); }
-                        horizontal-stretch: 1;
-                        horizontal-alignment: Dir.start;
-                        read-only: root.view.busy;
-                        property <string> shown-value: root.view.bcc;
-                        text: self.shown-value;
-                        changed shown-value => {
-                            if (self.text != self.shown-value) {
-                                self.text = self.shown-value;
-                                self.select-all();
-                                self.clear-selection();
-                            }
-                        }
-                        accessible-label: @tr("Bcc");
-                        changed has-focus => {
-                            if (self.has-focus) {
+                    RecipientField {
+                        label: @tr("Bcc");
+                        chips: root.bcc-chips;
+                        field-index: 2;
+                        focus-seq: root.bcc-focus-seq;
+                        busy: root.view.busy;
+                        value: root.view.bcc;
+                        focused(active) => {
+                            if (active) {
                                 root.local-focused-recipient = 2;
                                 root.recipient-focus(2, true);
                             } else if (root.local-focused-recipient == 2) {
@@ -807,6 +852,7 @@ export component ComposePane inherits Rectangle {
                                 root.recipient-focus(2, false);
                             }
                         }
+                        remove(fi, addr) => { root.remove-recipient(fi, addr); root.bcc-focus-seq += 1; }
                         edited(s) => { if (!root.view.busy) { root.field-edited("bcc", s); } }
                     }
                 }
@@ -1274,8 +1320,19 @@ export component ComposePane inherits Rectangle {
                     }
 
                     // 3. List bullet / number markers
+                    for d in root.decor: Rectangle {
+                        visible: d.kind == 0 && (d.text == "•" || d.text == "◦" || d.text == "▪");
+                        width: clamp(d.h * 0.26, 4px, 8px);
+                        height: self.width;
+                        x: d.rtl ? d.x + 3px : d.x + d.w - self.width - 3px;
+                        y: d.y + (d.h - self.height) / 2;
+                        border-radius: d.text == "▪" ? 0px : self.width / 2;
+                        border-width: 1px;
+                        border-color: Colors.ink;
+                        background: d.text == "◦" ? transparent : Colors.ink;
+                    }
                     for d in root.decor: Text {
-                        visible: d.kind == 0;
+                        visible: d.kind == 0 && d.text.ends-with(".");
                         x: d.x; y: d.y; width: d.w; height: d.h;
                         text: d.text;
                         color: Colors.muted;

@@ -304,6 +304,45 @@ fn arabic_harakat_backspace_vs_grapheme_navigation_and_zwj_split() {
 }
 
 #[test]
+fn mixed_script_paint_matches_caret_and_selection() {
+    for (text, token, link) in [
+        ("الساعة 10 صباحاً", "10", false),
+        ("راجع Bareed اليوم", "Bareed", false),
+        ("افتح example.com ثم تابع", "example.com", true),
+        ("الموعد (10:30)، غداً", "10:30", false),
+        ("Read بريد today", "بريد", false),
+    ] {
+        let mut doc = RichDocument::from_plain_text(text);
+        let start = text.find(token).unwrap();
+        let end = start + token.len();
+        doc.set_selection(DocSelection {
+            anchor: DocPos::new(0, start),
+            focus: DocPos::new(0, end),
+        });
+        if link {
+            doc.set_link("https://example.com").unwrap();
+        }
+        let mut layout = EditorLayout::new();
+        layout.rebuild(&doc, 800.0, &HashMap::new());
+        let paint = layout.paint(&doc, &[]);
+        assert!(paint.runs.iter().all(|r| r.text.trim() == r.text));
+        let left = paint.selection_rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+        let right = paint.selection_rects.iter().map(|r| r.x + r.w).fold(0.0, f32::max);
+        assert!(left < right, "{text}");
+        let run = paint.runs.iter().find(|r| r.text.contains(token)).unwrap();
+        assert_eq!(run.is_link, link);
+        assert!((run.x - left).abs() < 1.0 && (run.x + run.w - right).abs() < 1.0,
+            "{text}: {run:?} vs {left}..{right}");
+        for (offset, _) in token.char_indices().skip(1) {
+            let pos = DocPos::new(0, start + offset);
+            let caret = layout.caret_rect(pos);
+            assert!(caret.x >= left - 1.0 && caret.x <= right + 1.0, "{text}");
+            assert_eq!(layout.hit_test(caret.x, caret.y + caret.height / 2.0), pos, "{text}");
+        }
+    }
+}
+
+#[test]
 fn arabic_and_mixed_bidi_visual_caret_movement_and_hit_testing() {
     // 1. Pure Arabic RTL line: logical start (offset 0) is on the visual RIGHT;
     //    moving visually LEFT advances toward the logical end!

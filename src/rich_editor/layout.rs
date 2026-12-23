@@ -873,12 +873,16 @@ impl EditorLayout {
                 } else {
                     bl.content_x - LIST_GUTTER
                 };
+                let (top, height) = bl.layout.lines().next().map_or((0.0, bl.height), |line| {
+                    let m = line.metrics();
+                    (m.block_min_coord, (m.block_max_coord - m.block_min_coord).max(16.0))
+                });
                 out.decor.push(PaintDecor {
                     kind: DecorKind::ListMarker,
                     x: marker_x,
-                    y: bl.y,
+                    y: bl.y + top,
                     w: LIST_GUTTER - 4.0,
-                    h: 20.0,
+                    h: height,
                     text: bl.marker.clone(),
                     color: None,
                     rtl: bl.rtl,
@@ -988,6 +992,8 @@ impl EditorLayout {
                 let lm = line.metrics();
                 let line_y = bl.y + code_top + lm.block_min_coord;
                 let line_h = (lm.block_max_coord - lm.block_min_coord).max(16.0);
+                let mut previous = None;
+                let mut clusters = None;
                 for item in line.items() {
                     match item {
                         PositionedLayoutItem::InlineBox(ibox) => {
@@ -1006,10 +1012,32 @@ impl EditorLayout {
                         }
                         PositionedLayoutItem::GlyphRun(grun) => {
                             let run = grun.run();
-                            let range = run.text_range();
-                            let raw_slice = block.text.get(range.clone()).unwrap_or("");
-                            if raw_slice.is_empty() || raw_slice == OBJECT_REPLACEMENT.to_string() {
-                                continue;
+                            // A shaped run can span several brushes. Consume its clusters in
+                            // visual order once, retaining Parley's advances for spaces. Slint
+                            // reshapes each Text independently and otherwise reorders neutral
+                            // spaces at bidi boundaries (for example on either side of "10").
+                            if previous.as_ref() != Some(&run.text_range()) {
+                                previous = Some(run.text_range());
+                                clusters = Some(run.visual_clusters().peekable());
+                            }
+                            let clusters = clusters.as_mut().unwrap();
+                            let mut x = bl.content_x + grun.offset();
+                            let mut text_x = None;
+                            let mut text_end = x;
+                            let mut start = run.text_range().end;
+                            let mut end = run.text_range().start;
+                            while let Some(cluster) =
+                                clusters.next_if(|c| c.style_index() == grun.style_index())
+                            {
+                                let bytes = cluster.text_range();
+                                let slice = &block.text[bytes.clone()];
+                                if !slice.trim().is_empty() && !slice.starts_with(OBJECT_REPLACEMENT) {
+                                    text_x.get_or_insert(x);
+                                    text_end = x + cluster.advance();
+                                    start = start.min(bytes.start);
+                                    end = end.max(bytes.end);
+                                }
+                                x += cluster.advance();
                             }
                             let brush_id = grun.style().brush.0;
                             let style: InlineStyle = if doc.plain_text_mode || brush_id == 0 {
@@ -1030,9 +1058,6 @@ impl EditorLayout {
                             let is_link = style.link.is_some();
                             let underline = style.underline || is_link;
                             let strikethrough = style.strikethrough;
-
-                            // Preserve Arabic cursive joining across mid-word style splits via ZWJ.
-                            let display_text = preserve_arabic_joining(&block.text, range.start, range.end);
 
                             if let Some(bg) = style.highlight {
                                 out.decor.push(PaintDecor {
@@ -1071,10 +1096,12 @@ impl EditorLayout {
                                 });
                             }
 
+                            let Some(text_x) = text_x else { continue };
+                            let display_text = preserve_arabic_joining(&block.text, start, end);
                             out.runs.push(PaintTextRun {
-                                x: run_x,
+                                x: text_x,
                                 y: line_y,
-                                w: run_w + 2.0,
+                                w: (text_end - text_x).max(1.0),
                                 h: line_h,
                                 text: display_text,
                                 // Slint otherwise inherits the UI font, whose wider glyphs
