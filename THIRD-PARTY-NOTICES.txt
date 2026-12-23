@@ -345,7 +345,7 @@ lz4-sys 1.11.1+lz4-1.10.0 (MIT)
 mac-notification-sys 0.6.16 (MIT/Apache-2.0)
 mail-builder 2.0.1 (Apache-2.0 OR MIT)
 mail-parser 0.11.9 (Apache-2.0 OR MIT)
-maktab-kit 0.9.11 (MPL-2.0)
+maktab-kit 0.9.13 (MPL-2.0)
 maplit 1.0.2 (MIT/Apache-2.0)
 markup5ever 0.40.0 (MIT OR Apache-2.0)
 md-5 0.11.0 (MIT OR Apache-2.0)
@@ -17104,7 +17104,7 @@ LICENSES/MIT.txt: the same text as adler2 2.0.1 above.
 
 
 ================================================================
-maktab-kit 0.9.11
+maktab-kit 0.9.13
 License: MPL-2.0
 Source: https://github.com/Hamza-Labs-Core/Maktab-Kit
 ================================================================
@@ -18806,7 +18806,7 @@ License: MPL-2.0
 Source: https://github.com/soc/option-ext.git
 ================================================================
 
-LICENSE.txt: the same text as maktab-kit 0.9.11 above.
+LICENSE.txt: the same text as maktab-kit 0.9.13 above.
 
 
 ================================================================
