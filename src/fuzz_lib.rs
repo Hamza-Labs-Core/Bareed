@@ -9,9 +9,12 @@ mod autoreply;
 mod avatar;
 mod bidi;
 mod bimi;
+mod body_index;
 mod calendar;
 mod categories;
 mod compose;
+mod compose_pane;
+mod compose_recipients;
 mod focused;
 mod hijri;
 mod holders;
@@ -19,6 +22,8 @@ mod i18n;
 mod install_paths;
 mod jobs;
 mod junk;
+mod keyboard_layout;
+mod list_sort;
 mod lookalike;
 mod message_view;
 mod pictures;
@@ -30,6 +35,7 @@ mod provider;
 mod reader;
 mod reminders;
 mod rich;
+mod rich_editor;
 mod rules;
 mod search;
 mod security;
@@ -38,6 +44,7 @@ mod shortcuts;
 mod signature;
 #[cfg(windows)]
 mod snap;
+mod spellcheck;
 mod spool;
 mod store;
 #[cfg(windows)]
@@ -49,6 +56,7 @@ mod tray;
 mod unix;
 mod update;
 mod vault;
+mod verified_file;
 mod viewer_pane;
 mod viewers;
 mod window_theme;
@@ -63,6 +71,7 @@ static SAVE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {
+    static SYSTEM_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DB: std::cell::RefCell<Option<std::sync::Arc<store::Store>>> = const { std::cell::RefCell::new(None) };
 }
 #[derive(Clone)]
@@ -91,6 +100,10 @@ pub(crate) fn background(_account: &str, _request: serde_json::Value) -> bool {
     false
 }
 pub(crate) fn update_sign_in_countdown(_ui: &Desktop, _seconds: u64) {}
+fn close_hint(_ui: &Desktop) {}
+fn format_submit_status(_op: &str, _provider: &str, _v: &serde_json::Value) -> String {
+    String::new()
+}
 
 pub fn mime_read(data: &[u8]) {
     let when = chrono::DateTime::from_timestamp(1_700_000_000, 0)
