@@ -18,6 +18,8 @@ use std::{
 #[cfg(not(test))]
 use std::process::{Child, Command, Stdio};
 
+mod copy;
+
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
 /// removal holds it exclusively, so no write can land after the account is gone.
@@ -4653,20 +4655,11 @@ pub(crate) fn run_with_clock(
             return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
-            let config = s.config(account)?;
-            let destination = required(b, "/value")?;
-            if !matches!(config["provider"].as_str(), Some("outlook" | "imap"))
-                || !crate::store::physical_id(&config, &destination) {
-                return Err(crate::i18n::tr("No supported destination for this copy.").into());
-            }
-            let message = s.record(account, "Mail", &id)?;
-            if message["pendingPurge"].is_string() { return Err(crate::i18n::tr("This message is being deleted.").into()); }
-            let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
-                "destination":destination}))?;
-            if result["copied"] != true { return Err(crate::i18n::tr("Copy not confirmed. Check the destination before retrying.").into()); }
-            let note = if sync_mail(s, account, now, false).is_ok() { crate::i18n::tr("Message copied.") }
-                else { crate::i18n::tr("Message copied. Sync to update this folder.") };
-            return Ok(json!({"ok":true,"note":note}));
+            let ids: Vec<String> = match b["messages"].as_array() {
+                Some(list) => list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(),
+                None => vec![id.clone()],
+            };
+            return copy::copy_messages(s, account, &ids, &required(b, "/value")?, now);
         }
         "report-phishing" => {
             let config = s.config(account)?;

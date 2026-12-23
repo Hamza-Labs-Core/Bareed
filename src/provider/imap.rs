@@ -993,8 +993,16 @@ impl Imap {
     }
     /// Moves one message; returns (destination UIDVALIDITY, new UID) from COPYUID.
     pub fn move_to(&mut self, uid: u32, target: &str) -> Result<Option<(u64, u64)>> {
+        self.place("UID MOVE", uid, target)
+    }
+    /// Copies one message; returns (destination UIDVALIDITY, new UID) from
+    /// COPYUID, where the server sends it.
+    pub fn copy_to(&mut self, uid: u32, target: &str) -> Result<Option<(u64, u64)>> {
+        self.place("UID COPY", uid, target)
+    }
+    fn place(&mut self, verb: &str, uid: u32, target: &str) -> Result<Option<(u64, u64)>> {
         let encoded = utf7_encode(target);
-        let r = self.command(&[Arg::Raw(&format!("UID MOVE {uid}")), Arg::Str(encoded.as_bytes())])?;
+        let r = self.command(&[Arg::Raw(&format!("{verb} {uid}")), Arg::Str(encoded.as_bytes())])?;
         let texts = std::iter::once(r.text.clone())
             .chain(r.untagged.iter().map(|l| String::from_utf8_lossy(l).into_owned()));
         for text in texts {
@@ -2270,9 +2278,13 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     };
     let existing_flags = current.flags.clone().unwrap_or_default();
     if kind == "copy" {
-        let encoded = utf7_encode(&value);
-        c.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
-        return Ok(json!({"copied":true}));
+        let copy = c.copy_to(uid, &value)?;
+        // A Gmail copy is another label on the same message: moving "the copy"
+        // to Trash would take the original along, so it is not named for Undo.
+        return Ok(match copy {
+            Some((v, new)) if !c.has("X-GM-EXT-1") => json!({"remote":remote_key(&value, v, new)}),
+            _ => json!({}),
+        });
     }
     if kind == "move" {
         // A coalesced undo may already be in the destination. Verify the

@@ -479,6 +479,7 @@ mod rules_import;
 mod rules_link;
 pub(crate) mod sweep;
 pub(crate) mod folders;
+mod selecting;
 pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 /// Snapshot of an open compose editor paused behind the Proton recipient
@@ -866,9 +867,10 @@ pub struct Workspace {
     /// Keyboard range/cursor index for Shift+Up/Down and Ctrl+Up/Down/Space
     /// multi-selection in Mail.
     range_head: Option<(String, bool)>,
-    /// The messages of a list row being dragged, the message a Ctrl drop
-    /// copies, and the folder they were in.
-    row_drag: Option<(ListTarget, String, String)>,
+    /// The check boxes are on every row: the last pick was with one.
+    checks: bool,
+    /// The messages being dragged from the list.
+    row_drag: Option<selecting::RowDrag>,
     /// The folder tree of the account shown, and what it was built from.
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
@@ -1055,6 +1057,7 @@ impl Workspace {
             anchor_off_page: false,
             selection_view: String::new(),
             range_head: None,
+            checks: false,
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
@@ -3155,6 +3158,8 @@ impl Workspace {
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
+        self.checks = false;
+        ui.set_list_checks(false);
         self.selection_view.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
@@ -5373,7 +5378,7 @@ impl Workspace {
         }
         items.push("Archive");
         items.push("Move");
-        if !multi && !self.destinations("Copy to").is_empty() {
+        if !self.destinations("Copy to").is_empty() {
             items.push("Copy to");
         }
         // Group 2
@@ -5452,7 +5457,8 @@ impl Workspace {
                 | "View message source"
         );
         let needs_detail = preserve_open
-            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently" | "Copy to"));
+            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently"))
+            || (!multi_active && action == "Copy to");
         tracing::debug!(needs_detail, preserve_open, "Dispatching message menu action");
         self.open_intent = None;
         let preserve_multi = multi_active && !needs_detail;
@@ -7672,6 +7678,14 @@ impl Workspace {
             self.set_mail_sort(action, ui)?;
             return Ok(None);
         }
+        if action == "Clear selection" && self.section == "Mail" {
+            // The message shown stays shown, and picked alone.
+            ui.set_mail_active(false);
+            self.clear_extra_rows(ui);
+            self.sync_ribbon(ui);
+            self.show_multi_status(ui);
+            return Ok(None);
+        }
         if action == "Select all" && self.section == "Mail" {
             ui.set_mail_active(false);
             if self.entries.is_empty() {
@@ -8248,7 +8262,9 @@ impl Workspace {
                 return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                if action == "Copy to" {
+                if let Some(messages) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
+                    self.draft_base = json!({"messages":messages});
+                } else if action == "Copy to" {
                     if id.is_empty() || v["pendingPurge"].is_string() { return Err(crate::i18n::tr("Select an available message first.").into()); }
                     self.draft_base = json!({"id":id});
                 }
@@ -8833,6 +8849,9 @@ impl Workspace {
             "Copy to" | "Move" | "Run on folder" => {
                 let target = self.destination_id(&form, &f(0))?;
                 if form == "Copy to" {
+                    if let Some(messages) = self.draft_base["messages"].as_array() {
+                        return Ok(Some(json!({"op":"copy-message","body":{"messages":messages,"value":target}})));
+                    }
                     let id = val(&self.draft_base, "/id");
                     if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
@@ -12602,17 +12621,8 @@ impl Workspace {
                 if target != anchor {
                     self.pick_with(target, true, false, ui)?;
                     self.announce_selection_cursor(target, ui);
-                } else if let Some((next_id, next_child)) = self.extra_rows.first().cloned() {
-                    if let Some(next_idx) = self
-                        .entries
-                        .iter()
-                        .position(|e| e.id == next_id && e.child == next_child)
-                    {
-                        self.extra_rows.remove(0);
-                        self.open_row(next_idx, ui)?;
-                        self.reconcile_extra_rows(ui);
-                        self.sync_ribbon(ui);
-                    }
+                } else {
+                    self.unpick_shown_row(ui)?;
                 }
             }
             c if crate::shortcuts::step(Some(0), 1, c).is_some() => {
@@ -13070,7 +13080,7 @@ impl Workspace {
         let off_page = self.off_page_selected_count();
         if off_page > 0 {
             crate::i18n::tr_fmt("{} selected, {} not on this page", &[&total, &off_page])
-        } else if total > 1 {
+        } else if total > 1 || (self.checks && total == 1) {
             crate::i18n::tr_n("{} item selected.", "{} items selected.", total as i64)
         } else {
             String::new()
@@ -13101,7 +13111,10 @@ impl Workspace {
         new_range_head: Option<usize>,
         ui: &Desktop,
     ) {
-        let had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        let mut had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        if new_extra.is_empty() {
+            had |= std::mem::take(&mut self.checks);
+        }
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
@@ -13116,6 +13129,7 @@ impl Workspace {
             self.sync_multi(ui);
         } else {
             ui.set_selection_summary("".into());
+            ui.set_list_checks(false);
             self.sync_selection_cursor(ui);
         }
     }
@@ -13300,8 +13314,10 @@ impl Workspace {
             }
             self.set_range_head(i);
             self.reconcile_extra_rows(ui);
-        } else {
+        } else if self.extra_rows.is_empty() {
             self.reconcile_extra_rows(ui);
+        } else {
+            return self.unpick_shown_row(ui);
         }
         self.sync_ribbon(ui);
         self.show_multi_status(ui);
@@ -13314,6 +13330,8 @@ impl Workspace {
             ui.set_row_multi(model(flags));
         }
         ui.set_ribbon_multi(self.selected_count() > 1);
+        ui.set_list_checks(self.checks || self.selected_count() > 1);
+        ui.set_all_checked(!self.entries.is_empty() && (0..self.entries.len()).all(|i| self.is_row_selected(i)));
         ui.set_selection_summary(self.selection_summary_text().into());
         self.sync_selection_cursor(ui);
     }
@@ -15893,6 +15911,8 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod folder_pane;
     mod website_shots;
+    mod feature_shots;
+    mod picking;
     mod kit_shots;
     mod list_parity;
     mod outbox;

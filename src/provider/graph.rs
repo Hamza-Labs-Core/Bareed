@@ -423,13 +423,14 @@ impl Graph {
         super::emit_source(io, response.body_mut().as_reader(), export)
     }
 
-    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
+    /// Copies one message; returns what the copy is called.
+    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<String> {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
             Some(&json!({"destinationId":destination})))?;
-        if result["id"].as_str().is_none_or(str::is_empty) {
-            return Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into());
+        match result["id"].as_str() {
+            Some(id) if !id.is_empty() => Ok(id.to_owned()),
+            _ => Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into()),
         }
-        Ok(())
     }
 
     pub fn report_phishing(&self, remote: &str) -> Result<()> {

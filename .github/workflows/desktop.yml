@@ -131,6 +131,22 @@ jobs:
           name: bareed-website
           path: ${{ runner.temp }}/website/*.png
           if-no-files-found: error
+      # What a pull request changed on screen, for its review.
+      - name: Render feature pictures at 2x scale
+        if: runner.os == 'Linux'
+        env:
+          BAREED_FEATURE_SHOTS: ${{ runner.temp }}/features
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            cargo test --release --locked -j 2 --bin bareed-desktop feature_shots -- --test-threads=1
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: bareed-features
+          path: ${{ runner.temp }}/features/*.png
+          if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'

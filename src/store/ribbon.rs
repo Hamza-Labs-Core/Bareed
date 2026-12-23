@@ -28,6 +28,33 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers copies the server just made, by what it calls them, so Undo
+    /// moves them to Trash. Nothing is recorded, and `false` returned, when a
+    /// copy is not here as a message of its own (it may be an `original`),
+    /// or the mailbox has no Trash to move it to.
+    pub fn record_copy_undo(&self, account: &str, folder: &str, remotes: &[String], originals: &[String]) -> Result<bool> {
+        let config = self.config(account)?;
+        let trash = config["folders"].as_array().into_iter().flatten()
+            .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default();
+        if trash.is_empty() || trash == folder { return Ok(false); }
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = Vec::with_capacity(remotes.len());
+        for remote in remotes {
+            let Some(id) = self.remote_id(account, remote)? else { return Ok(false) };
+            if originals.contains(&id) || self.record(account, "Mail", &id)?["folder"] != folder { return Ok(false); }
+            ids.push(id);
+        }
+        Self::sort_mail_ids_by_key(account, &mut ids);
+        ids.dedup();
+        if ids.is_empty() { return Ok(false); }
+        let edits = ids.into_iter().map(|id| UndoEdit {
+            id, field: "folder", expected: json!(folder), inverse: json!({"type":"move","value":trash}),
+        }).collect();
+        UndoGroup { order: undo_order(), edits, rule: None, previous_rule: None, server: None, folder: None }.record(&mut stack);
+        Ok(true)
+    }
+
     pub fn run_quick_step(&self, account: &str, id: &str, step: &Value) -> Result<bool> {
         self.run_ordered_step(account, id, step, undo_order())
     }

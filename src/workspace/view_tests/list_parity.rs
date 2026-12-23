@@ -443,7 +443,7 @@ fn right_click_menu_respects_virtual_folder_multi_pick_blocked_sender_and_divide
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     let multi_menu = v.w.row_context(0);
     for hidden in [
-        "Reply", "Reply all", "Copy to", "Sweep", "Create rule from this message",
+        "Reply", "Reply all", "Sweep", "Create rule from this message",
         "Block sender", "Unblock sender", "Report phishing", "Print", "View message source",
     ] {
         assert!(!multi_menu.contains(&hidden), "multi-pick must hide {hidden}: {multi_menu:?}");
