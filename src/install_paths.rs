@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use kit::{LAUNCH_WAIT, SETTLE_DELAY, SETTLE_RETRIES, UPDATE_FAILED};
+pub use kit::UPDATE_FAILED;
+#[cfg(test)]
+use kit::{LAUNCH_WAIT, SETTLE_DELAY, SETTLE_RETRIES};
 
 #[allow(unused_imports)]
 pub use kit::plain;
