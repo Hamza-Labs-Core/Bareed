@@ -537,7 +537,7 @@ fn a_library_in_the_working_folder_or_path_is_not_loaded() {
     let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     std::fs::copy(windows.join("System32").join("version.dll"), dir.path().join(NAME)).unwrap();
     let path = std::env::join_paths([dir.path().to_owned(), windows.join("System32")]).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
         .args(["--exact", "security::windows::a_library_in_the_working_folder_or_path_is_not_loaded"])
         .env("BAREED_DLL_TEST", "1")
         .env("PATH", path)
