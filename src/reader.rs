@@ -788,7 +788,21 @@ fn read_selected(
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
                     let filter = crate::search::parse(&query)?;
-                    let scope = if all_folders {
+                    // A folder named in the query is searched whatever is shown.
+                    let named = match &filter.folder {
+                        Some(name) => Some(
+                            accounts
+                                .iter()
+                                .find(|a| a.id == account)
+                                .and_then(|a| crate::search::folder_named(&a.folders, name))
+                                .ok_or_else(|| crate::i18n::tr1("There is no folder named \"{}\".", name))?
+                                .to_owned(),
+                        ),
+                        None => None,
+                    };
+                    let scope = if let Some(folder) = &named {
+                        crate::store::Scope::Folder(folder.clone())
+                    } else if all_folders {
                         crate::store::Scope::All
                     } else if label {
                         crate::store::Scope::Label(folder.clone())
@@ -798,6 +812,11 @@ fn read_selected(
                     let (mut rows, incomplete) =
                         store.search_mail_sorted(&account, &scope, &filter, start, page, sort, &cancelled)?;
                     search_incomplete = incomplete;
+                    if let Some(folder) = named {
+                        for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
+                            row.folder = folder.clone();
+                        }
+                    }
                     if all_folders {
                         // Name each result's folder in a search of all of them.
                         let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();

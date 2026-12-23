@@ -1,6 +1,6 @@
 //! Search queries like Outlook's: free text combined with `from:`, `to:`,
 //! `subject:`, `category:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
-//! `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
+//! `is:important`, `folder:`, `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
 //! double quotes: `subject:"quarterly report"`, `"exact phrase"`.
 //!
 //! Parsing is cheap and pure; the store runs the parsed filter on the reader
@@ -90,6 +90,10 @@ pub struct Filter {
     /// `is:unread` (Some(false)) or `is:read` (Some(true)).
     pub read: Option<bool>,
     pub flagged: bool,
+    /// `is:important`: sent with high importance.
+    pub important: bool,
+    /// Only this folder, by its name or path, whatever folder is shown.
+    pub folder: Option<String>,
     /// Received before this day (the day itself excluded), in local time.
     pub before: Option<NaiveDate>,
     /// Received on or after this day, in local time.
@@ -128,7 +132,14 @@ struct Term {
     raw_value: String,
     value: String,
 }
-const KEYS: &[&str] = &["from", "to", "cc", "subject", "body", "category", "has", "is", "before", "after"];
+impl Term {
+    /// The value as typed, with its case, without `key:` and quotes.
+    fn typed(&self) -> String {
+        let text = self.raw.replace('"', "");
+        if self.key.is_empty() { text } else { text.split_once(':').map_or("", |(_, v)| v).trim().to_owned() }
+    }
+}
+pub const KEYS: &[&str] = &["from", "to", "cc", "subject", "body", "category", "folder", "has", "is", "before", "after"];
 
 /// Splits a query into terms. Double quotes group words, also after `key:`;
 /// an unclosed quote runs to the end, so a query being typed still parses.
@@ -207,6 +218,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
                 f.subject.push(t.value);
             }
             "body" => f.body.push(t.value),
+            "folder" => f.folder = Some(t.value),
             "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
@@ -216,7 +228,8 @@ pub fn parse(query: &str) -> Result<Filter, String> {
                 "unread" => f.read = Some(false),
                 "read" => f.read = Some(true),
                 "flagged" | "starred" => f.flagged = true,
-                other => return Err(i18n::tr1("is: takes is:unread, is:read or is:flagged, not \"{}\".", &other)),
+                "important" => f.important = true,
+                other => return Err(i18n::tr1("is: takes is:unread, is:read, is:flagged or is:important, not \"{}\".", &other)),
             },
             "before" => f.before = Some(date("before", &t.value)?),
             "after" => f.after = Some(date("after", &t.value)?),
@@ -291,6 +304,21 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         }
     };
     match choice {
+        "Important" => toggle(&mut ts, asks(query, "is", "important"), "is", &["important"], "is:important"),
+        "Clear filters" => return String::new(),
+        c if c.starts_with("Remove:") => {
+            if let Some(at) = c[7..].parse::<usize>().ok().filter(|at| *at < ts.len()) {
+                ts.remove(at);
+            }
+        }
+        c if c.starts_with("Set:") => {
+            let (key, value) = c[4..].split_once(':').unwrap_or_default();
+            return match key {
+                "last" => set_last_day(query, value),
+                "after" => set_field(query, key, &plain_date(value)),
+                _ => set_field(query, key, value),
+            };
+        }
         // is:read and is:unread exclude each other: either goes.
         "Unread" => toggle(&mut ts, on.unread, "is", &["unread", "read"], "is:unread"),
         "Flagged" => toggle(&mut ts, on.flagged, "is", &["flagged", "starred"], "is:flagged"),
@@ -315,6 +343,134 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
     joined(&ts)
 }
 
+/// `key:value` as query text, in quotes when the value has spaces.
+fn term_text(key: &str, value: &str) -> String {
+    let value = value.replace('"', " ");
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.contains(' ') { format!("{key}:\"{value}\"") } else { format!("{key}:{value}") }
+}
+
+/// The query with `key:` set to `value`, in place of every such term it has;
+/// an empty value takes them away.
+pub fn set_field(query: &str, key: &str, value: &str) -> String {
+    let mut ts = terms(query);
+    let at = ts.iter().position(|t| t.key == key).unwrap_or(ts.len());
+    ts.retain(|t| t.key != key);
+    if !value.replace('"', " ").trim().is_empty() {
+        let raw = term_text(key, value);
+        ts.insert(at.min(ts.len()), Term { raw, key: key.into(), raw_value: String::new(), value: String::new() });
+    }
+    joined(&ts)
+}
+
+/// The value typed for `key:`, the last one when there are several.
+pub fn field(query: &str, key: &str) -> String {
+    terms(query)
+        .iter()
+        .rev()
+        .find(|t| t.key == key && !t.value.is_empty())
+        .map(Term::typed)
+        .unwrap_or_default()
+}
+
+/// Whether the query has `key:value`.
+pub fn asks(query: &str, key: &str, value: &str) -> bool {
+    terms(query).iter().any(|t| t.key == key && t.value == value)
+}
+
+/// Every term of the query as a chip: its place in the query and its text.
+pub fn chips(query: &str) -> Vec<(usize, String)> {
+    terms(query)
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.value.is_empty())
+        .map(|(at, t)| {
+            let typed = t.typed();
+            let text = match (t.key.as_str(), t.value.as_str()) {
+                ("from", _) => i18n::tr1("From: {}", &typed),
+                ("to", _) => i18n::tr1("To: {}", &typed),
+                ("cc", _) => i18n::tr1("Cc: {}", &typed),
+                ("subject", _) => i18n::tr1("Subject: {}", &typed),
+                ("body", _) => i18n::tr1("In the text: {}", &typed),
+                ("category", _) => i18n::tr1("Category: {}", &typed),
+                ("folder", _) => i18n::tr1("Folder: {}", &typed),
+                ("after", _) => i18n::tr1("From day: {}", &typed),
+                ("before", day) => match date("before", day).ok().and_then(|d| d.pred_opt()) {
+                    Some(last) => i18n::tr1("To day: {}", &last),
+                    None => typed.clone(),
+                },
+                ("has", "attachment" | "attachments") => i18n::tr("Has attachments").to_owned(),
+                ("is", "unread") => i18n::tr("Unread").to_owned(),
+                ("is", "read") => i18n::tr("Read").to_owned(),
+                ("is", "flagged" | "starred") => i18n::tr("Flagged").to_owned(),
+                ("is", "important") => i18n::tr("Important").to_owned(),
+                _ => typed.clone(),
+            };
+            (at, text)
+        })
+        .collect()
+}
+
+/// A day typed as 2026-12-31, 2026/12/31 or 2026-1-5, in any digits, as
+/// `after:` and `before:` take it; other text is left for `parse` to refuse.
+fn plain_date(value: &str) -> String {
+    let value = normalize_digits(value.trim()).replace(['/', '.'], "-");
+    NaiveDate::parse_from_str(&value, "%Y-%m-%d").map_or(value, |d| d.format("%Y-%m-%d").to_string())
+}
+
+/// The last day the query takes in: the one before its `before:`.
+pub fn last_day(query: &str) -> String {
+    let before = field(query, "before");
+    match date("before", &before).ok().and_then(|d| d.pred_opt()) {
+        Some(day) => day.format("%Y-%m-%d").to_string(),
+        None => before,
+    }
+}
+fn set_last_day(query: &str, day: &str) -> String {
+    let day = plain_date(day);
+    let next = NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok().and_then(|d| d.succ_opt());
+    set_field(query, "before", &next.map_or(day, |d| d.format("%Y-%m-%d").to_string()))
+}
+
+/// The term at the end of the query, still being typed: its key ("" for
+/// plain text) and normalized value. Nothing after a space.
+pub fn typing(query: &str) -> (String, String) {
+    let open = query.matches('"').count() % 2 == 1;
+    if !open && query.ends_with(char::is_whitespace) {
+        return Default::default();
+    }
+    terms(query).pop().map(|t| (t.key, t.value)).unwrap_or_default()
+}
+
+/// The query with the term being typed finished as `key:value`; with no
+/// value, as `key:` to type one after.
+pub fn finish(query: &str, key: &str, value: &str) -> String {
+    let mut ts = terms(query);
+    if typing(query) != Default::default() {
+        ts.pop();
+    }
+    ts.push(Term { raw: term_text(key, value), key: key.into(), raw_value: String::new(), value: String::new() });
+    joined(&ts)
+}
+
+/// The folder a `folder:` term names: by its id, the name shown or its path.
+pub fn folder_named<'a>(folders: &'a [(String, String, String, bool)], name: &str) -> Option<&'a str> {
+    let name = normalize(name.trim());
+    if name.is_empty() {
+        return None;
+    }
+    let real = || folders.iter().filter(|f| !f.0.starts_with('@') && f.2 != "label");
+    real()
+        .find(|f| normalize(&f.0) == name)
+        .or_else(|| real().find(|f| normalize(&i18n::format_folder_name(&f.0, &f.1, &f.2)) == name || normalize(&f.1) == name))
+        .map(|f| f.0.as_str())
+}
+
+/// Whether the results may be in other folders than the one shown.
+pub fn crosses_folders(scope: &str, query: &str) -> bool {
+    scope == "All folders" || !field(query, "folder").is_empty()
+}
+
 /// The terms as query text, with a quote left open while typing closed, so a
 /// term the filter row adds after it stays a term of its own.
 fn joined(ts: &[Term]) -> String {
@@ -327,6 +483,61 @@ fn joined(ts: &[Term]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fields_and_chips_edit_the_typed_query() {
+        let _l = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let q = set_field("plan", "from", "Ann Lee");
+        assert_eq!(q, "plan from:\"Ann Lee\"");
+        assert_eq!(field(&q, "from"), "Ann Lee");
+        // A field is replaced where it stands, and its quotes stay balanced.
+        assert_eq!(set_field("from:bo plan", "from", "a\" b"), "from:\"a b\" plan");
+        assert_eq!(set_field("from:bo plan from:cy", "from", " "), "plan");
+        let q = "plan from:\"Ann Lee\" is:unread before:2026-04-01 is:important cc:";
+        let texts: Vec<String> = chips(q).into_iter().map(|c| c.1).collect();
+        assert_eq!(texts, ["plan", "From: Ann Lee", "Unread", "To day: 2026-03-31", "Important"]);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(apply(q, "Remove:1", today), "plan is:unread before:2026-04-01 is:important cc:");
+        assert_eq!(apply(q, "Remove:99", today), q);
+        assert_eq!(apply(q, "Clear filters", today), "");
+        assert!(parse(q).unwrap().important);
+        assert_eq!(apply("a is:important", "Important", today), "a");
+    }
+
+    #[test]
+    fn days_are_whole_and_taken_in_any_digits() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let q = apply("", "Set:after:2026/3/1", today);
+        let q = apply(&q, "Set:last:\u{0662}\u{0660}\u{0662}\u{0666}-\u{0660}\u{0663}-\u{0663}\u{0661}", today);
+        assert_eq!(q, "after:2026-03-01 before:2026-04-01");
+        assert_eq!(last_day(&q), "2026-03-31");
+        assert_eq!(apply(&q, "Set:last:", today), "after:2026-03-01");
+        assert!(parse(&apply("", "Set:after:soon", today)).is_err());
+    }
+
+    #[test]
+    fn suggestions_finish_the_term_being_typed() {
+        assert_eq!(typing("plan An"), (String::new(), "an".into()));
+        assert_eq!(typing("plan from:\"An L"), ("from".into(), "an l".into()));
+        assert_eq!(typing("plan "), Default::default());
+        assert_eq!(finish("plan An", "from", "ann@x.test"), "plan from:ann@x.test");
+        assert_eq!(finish("plan to:\"bo l", "to", "bo@x.test"), "plan to:bo@x.test");
+        assert_eq!(finish("plan ", "from", "ann@x.test"), "plan from:ann@x.test");
+        assert_eq!(finish("fro", "from", ""), "from:");
+    }
+
+    #[test]
+    fn a_folder_is_found_by_name_or_path() {
+        let _l = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let f = |id: &str, name: &str, role: &str| (id.to_owned(), name.to_owned(), role.to_owned(), false);
+        let folders = [f("INBOX", "Inbox", "inbox"), f("Work/Old", "Old", ""), f("Home/Old", "Old", ""), f("x", "Tag", "label")];
+        assert_eq!(folder_named(&folders, "home/old"), Some("Home/Old"));
+        assert_eq!(folder_named(&folders, "Old"), Some("Work/Old"));
+        assert_eq!(folder_named(&folders, "Tag"), None);
+        assert_eq!(folder_named(&folders, ""), None);
+        assert!(crosses_folders("This folder", "folder:old x"));
+        assert!(!crosses_folders("This folder", "x"));
+    }
     fn day(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
     }

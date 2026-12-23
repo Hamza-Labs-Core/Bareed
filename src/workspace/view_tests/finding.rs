@@ -1,0 +1,134 @@
+//! Filters as fields and chips, related mail and search suggestions.
+use super::*;
+use crate::workspace::finding::{FROM_SENDER, RELATED};
+
+fn mailbox() -> View {
+    let mut plan = message("Launch plan", "Ann", "2026-03-01T09:00:00Z", "<a@x>", "");
+    plan["importance"] = json!("high");
+    let mut reply = message("RE: Launch plan", "Zoe", "2026-03-03T09:00:00Z", "<b@x>", "<a@x>");
+    reply["folder"] = json!("Archive");
+    let mut other = message("Lunch", "Ann", "2026-04-02T09:00:00Z", "<c@x>", "");
+    other["folder"] = json!("Archive");
+    let last = message("Budget", "Mid", "2026-04-03T09:00:00Z", "<d@x>", "");
+    let mut v = View::new(false, &[("a", plan), ("b", reply), ("c", other), ("d", last)]);
+    v.ui.set_search_scope("This folder".into());
+    v.run(Lane::List);
+    v
+}
+fn choose(v: &mut View, choice: &str) {
+    v.w.filter_choice(choice, &v.ui).unwrap();
+    v.run(Lane::List);
+}
+fn chips(v: &View) -> Vec<String> {
+    v.ui.get_filter_chips().iter().map(|c| c.text.to_string()).collect()
+}
+fn hints(v: &View) -> Vec<(String, String)> {
+    v.ui.get_search_hints().iter().map(|h| (h.kind.to_string(), h.text.to_string())).collect()
+}
+
+#[test]
+fn filters_combine_and_each_chip_comes_off_by_itself() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = mailbox();
+    choose(&mut v, "All folders");
+    choose(&mut v, "Set:from:Ann");
+    assert_eq!(v.rows(), ["c", "a"]);
+    choose(&mut v, "Set:last:2026-03-31");
+    assert_eq!(v.rows(), ["a"]);
+    choose(&mut v, "Important");
+    assert_eq!(v.rows(), ["a"]);
+    assert_eq!(chips(&v), ["From: Ann", "To day: 2026-03-31", "Important"]);
+    assert_eq!(v.ui.get_filter_from(), "Ann");
+    assert_eq!(v.ui.get_filter_last_day(), "2026-03-31");
+    let day = v.ui.get_filter_chips().iter().nth(1).unwrap().at;
+    choose(&mut v, &format!("Remove:{day}"));
+    choose(&mut v, "Important");
+    assert_eq!(v.rows(), ["c", "a"]);
+    choose(&mut v, "Clear filters");
+    assert!(chips(&v).is_empty());
+    assert!(v.ui.get_search().is_empty());
+    assert_eq!(v.rows(), ["d", "a"]);
+}
+
+#[test]
+fn a_folder_filter_finds_and_moves_mail_of_that_folder() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = mailbox();
+    let at = v.ui.get_filter_folders().iter().position(|f| f == "Archive").unwrap();
+    choose(&mut v, &format!("Folder:{at}"));
+    assert_eq!(v.rows(), ["c", "b"]);
+    assert_eq!(v.ui.get_filter_folder() as usize, at);
+    // An action on a result names the folder it is in, not the one shown.
+    v.w.pick(0, &v.ui).unwrap();
+    v.run(Lane::Detail);
+    let job = v.command("Trash").unwrap().unwrap();
+    assert_eq!(job["body"]["value"], "Trash");
+    crate::jobs::execute(&v.store, "a", job).unwrap();
+    assert_eq!(v.store.record("a", "Mail", "c").unwrap()["folder"], "Trash");
+    // Choosing a scope takes the folder filter off.
+    choose(&mut v, "This folder");
+    assert_eq!(v.rows(), ["d", "a"]);
+    v.ui.set_search("folder:nowhere".into());
+    v.w.search(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.ui.get_search_error(), "There is no folder named \"nowhere\".");
+}
+
+#[test]
+fn related_mail_is_found_in_every_folder() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = mailbox();
+    let plan = v.rows().iter().position(|r| r == "a").unwrap();
+    assert!(v.w.row_context(plan).contains(&FROM_SENDER));
+    assert!(v.w.row_command(plan, RELATED, &v.ui).unwrap().is_none());
+    v.run(Lane::List);
+    assert_eq!(v.rows(), ["b", "a"]);
+    let plan = v.rows().iter().position(|r| r == "a").unwrap();
+    v.w.row_command(plan, FROM_SENDER, &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.rows(), ["c", "a"]);
+    assert_eq!(v.ui.get_search(), "from:ann@x.test");
+}
+
+#[test]
+fn suggestions_offer_earlier_searches_people_and_filters() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = mailbox();
+    for q in ["plan is:unread", "budget", "from:ann lunch"] {
+        v.ui.set_search(q.into());
+        v.w.remember_search(&v.ui);
+    }
+    let saved = v.w.recents_save.take().unwrap();
+    let (account, list): (String, Vec<String>) =
+        serde_json::from_str(saved.strip_prefix("recent-searches:").unwrap()).unwrap();
+    v.store.save_recent_searches(&account, &list).unwrap();
+    assert_eq!(v.store.recent_searches("a").unwrap(), ["from:ann lunch", "budget", "plan is:unread"]);
+
+    v.ui.set_search("".into());
+    assert_eq!(v.w.show_hints(&v.ui), None);
+    let kinds: Vec<String> = hints(&v).into_iter().map(|h| h.0).collect();
+    assert_eq!(kinds, ["recent", "recent", "recent", "forget"]);
+    v.w.forget_hint(1, &v.ui);
+    assert!(!hints(&v).iter().any(|h| h.1 == "budget"));
+
+    v.ui.set_search("is:unread fro".into());
+    assert_eq!(v.w.show_hints(&v.ui).as_deref(), Some("fro"));
+    assert_eq!(hints(&v), [("filter".to_owned(), "from:".to_owned())]);
+    v.w.pick_hint(0, &v.ui).unwrap();
+    assert_eq!(v.ui.get_search(), "is:unread from:");
+    v.ui.set_search("pla".into());
+    v.w.show_hints(&v.ui);
+    assert_eq!(hints(&v), [("recent".to_owned(), "plan is:unread".to_owned())]);
+    v.w.pick_hint(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.rows(), ["a"]);
+
+    v.ui.set_search("".into());
+    v.w.show_hints(&v.ui);
+    let last = hints(&v).len() - 1;
+    v.w.pick_hint(last, &v.ui).unwrap();
+    assert!(v.w.recent_searches.get("a").is_none());
+    assert!(hints(&v).is_empty());
+    v.store.save_recent_searches("a", &[]).unwrap();
+    assert!(v.store.recent_searches("a").unwrap().is_empty());
+}

@@ -204,6 +204,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "pending",
     "pending-message",
     "queued",
+    "recent-searches",
     "recheck",
     "record",
     "refby",
@@ -1186,6 +1187,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
 mod folders;
+mod recents;
 mod ribbon;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
@@ -9051,7 +9053,8 @@ impl Store {
         whole: &dyn Fn(&str) -> Result<Option<Value>>,
     ) -> Result<bool> {
         let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
-            && (!f.flagged || v["flagged"] == true);
+            && (!f.flagged || v["flagged"] == true)
+            && (!f.important || crate::list_sort::parse_importance(&val(v, "/importance")) == 1);
         if ok && (from.is_some() || until.is_some()) {
             let stamp = DateTime::parse_from_rfc3339(&val(v, "/date"))
                 .map_or(0, |d| d.timestamp_micros())
