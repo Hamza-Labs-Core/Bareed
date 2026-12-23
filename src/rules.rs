@@ -1236,8 +1236,11 @@ pub fn format_condition_summary(cond: &Value) -> String {
             crate::i18n::tr1("From domain {}", &crate::bidi::safe_identity(value.trim_start_matches('@')))
         }
         _ => ["field", "op", "value"]
-            .iter()
-            .filter_map(|k| cond[*k].as_str())
+            .into_iter()
+            .filter_map(|k| {
+                let text = cond[k].as_str()?;
+                Some(if k == "value" { text.to_owned() } else { crate::i18n::tr_str(text) })
+            })
             .collect::<Vec<_>>()
             .join(" "),
     }
@@ -2270,8 +2273,11 @@ pub fn format_action_summary(action: &Value) -> String {
             crate::i18n::tr1("Reply with template: {}", &crate::bidi::safe_identity(label))
         }
         _ => ["type", "value"]
-            .iter()
-            .filter_map(|k| action[*k].as_str())
+            .into_iter()
+            .filter_map(|k| {
+                let text = action[k].as_str()?;
+                Some(if k == "value" { text.to_owned() } else { crate::i18n::tr_str(text) })
+            })
             .collect::<Vec<_>>()
             .join(" "),
     }

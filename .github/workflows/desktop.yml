@@ -106,6 +106,27 @@ jobs:
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      - name: Render website pictures at 1440x900 and 2x scale
+        if: runner.os == 'Linux'
+        env:
+          BAREED_WEBSITE_SHOTS: ${{ runner.temp }}/website
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            cargo test --release --locked -j 2 --bin bareed-desktop website_shots -- --test-threads=1
+          '
+          for theme in en-light en-dark ar-light ar-dark; do
+            test -s "$BAREED_WEBSITE_SHOTS/inbox-$theme.png"
+            for view in inbox calendar rules compose; do
+              test -s "$BAREED_WEBSITE_SHOTS/$view-$theme@2x.png"
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: bareed-website
+          path: ${{ runner.temp }}/website/*.png
+          if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'
