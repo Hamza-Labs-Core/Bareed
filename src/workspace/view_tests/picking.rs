@@ -148,10 +148,8 @@ fn a_selection_is_copied_from_the_menu_and_by_dragging_with_ctrl() {
     assert_eq!(v.w.drop_rows(0, &trash, true, &v.ui).unwrap().unwrap(), copy);
     assert!(v.w.row_context(1).contains(&"Copy to"));
     v.command("Copy to").unwrap();
-    let mut fields = v.w.fields.clone();
-    fields[0].value = "Trash".into();
-    fields[0].value_key = "Trash".into();
-    v.ui.set_fields(model(fields));
+    v.w.fields[0].value = "Trash".into();
+    v.w.fields[0].value_key = "Trash".into();
     // What was picked when the dialog opened, not what is picked now.
     v.w.pick(2, &v.ui).unwrap();
     assert_eq!(v.w.submit("Apply", &v.ui).unwrap().unwrap(), copy);
