@@ -20,6 +20,7 @@ mod hijri;
 mod holders;
 mod i18n;
 mod install_paths;
+mod invitation;
 mod jobs;
 mod junk;
 mod keyboard_layout;

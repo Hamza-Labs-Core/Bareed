@@ -260,7 +260,11 @@ pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> 
             .decode(encoded)
             .map_err(|_| "Redirected message payload is damaged.")?
     } else {
-        mime::build_as(&mime::Identity::of(config), &from, draft)?
+        // An answer to a meeting comes from the address that was invited, one
+        // of the account's own; the envelope stays the account's.
+        let own = crate::pictures::own_addresses_from_config(config);
+        let author = Some(val(draft, "/fromAddress")).filter(|a| crate::invitation::is_own(a, &own)).unwrap_or_else(|| from.clone());
+        mime::build_as(&mime::Identity::of(config), &author, draft)?
     };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {

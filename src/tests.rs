@@ -2280,7 +2280,7 @@ fn opened_messages_that_may_be_invitations_are_confirmed_with_microsoft_and_the_
     s.merge_remote(&id, "req", &json!({"isRead":true}), &[]).unwrap();
     assert!(crate::workspace::confirmed_invitation(&kept(&req)));
     assert!(writes(&log).is_empty(), "checking only reads");
-    // Mailboxes without Microsoft can't be asked.
+    // Only a message that is there can be checked, whatever the mailbox.
     let imap = s.connect_account(json!({"provider":"imap","email":"me@x.test","folders":[]})).unwrap();
     assert!(jobs::execute(&s, &imap, json!({"op":"check-invitation","body":{"message":"x"}})).is_err());
 }

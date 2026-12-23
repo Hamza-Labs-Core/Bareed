@@ -18,6 +18,7 @@ mod i18n;
 #[cfg(test)]
 mod i18n_tests;
 mod install_paths;
+mod invitation;
 #[cfg(windows)]
 mod system_libraries;
 mod jobs;
@@ -1639,6 +1640,9 @@ fn workers(
                                     "categories-delete" => i18n::tr("Category deleted.").to_owned(),
                                     "categories-sync" => String::new(),
                                     "rsvp" => match v["response"].as_str() {
+                                        _ if v["queued"] == true => i18n::tr("Your response is in the Outbox and goes when you're back online.").to_owned(),
+                                        _ if v["proposed"] == true => i18n::tr("New time proposed to the organizer.").to_owned(),
+                                        Some("remove") => i18n::tr("Removed from your calendar.").to_owned(),
                                         Some("decline") => i18n::tr("Meeting declined.").to_owned(),
                                         Some("tentativelyAccept") => i18n::tr("Answered tentatively.").to_owned(),
                                         _ => i18n::tr("Meeting accepted.").to_owned(),

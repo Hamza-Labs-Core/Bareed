@@ -1833,6 +1833,17 @@ impl Graph {
         if !comment.trim().is_empty() {
             body["comment"] = json!(comment);
         }
+        if data["proposed"].is_object() {
+            if response == "accept" {
+                return Err("Unknown meeting response.".into());
+            }
+            let at = |field: &str| -> Result<Value> {
+                let time = chrono::DateTime::parse_from_rfc3339(&val(data, field))?.with_timezone(&chrono::Utc);
+                Ok(json!({"dateTime":time.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}))
+            };
+            body["proposedNewTime"] = json!({"start":at("/proposed/start")?,"end":at("/proposed/end")?});
+            body["sendResponse"] = json!(true);
+        }
         self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
         Ok(json!({"ok":true,"event":event}))
     }
@@ -1844,10 +1855,16 @@ impl Graph {
         let m = self.req(
             "GET",
             &format!("/me/messages/{}", quote(message)),
-            &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
+            &[("$expand", "microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)")],
             None,
         )?;
-        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id")}))
+        let mut details = json!({});
+        for field in ["start", "end", "isAllDay", "location", "organizer", "allowNewTimeProposals"] {
+            if !m["event"][field].is_null() {
+                details[field] = m["event"][field].clone();
+            }
+        }
+        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id"),"details":details}))
     }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");

@@ -2216,9 +2216,6 @@ msgstr "طلب تحديث غير صالح"
 msgid "Invalid scheduled time"
 msgstr "وقت جدولة غير صالح"
 
-msgid "Inviting people needs a Microsoft account. This calendar can't send invitations."
-msgstr "تتطلب دعوة الأشخاص حساب Microsoft. لا يمكن لهذا التقويم إرسال الدعوات."
-
 msgid "Malformed attachment list."
 msgstr "قائمة المرفقات غير صالحة."
 
@@ -2933,9 +2930,6 @@ msgstr "تغيّرت المجلدات الأخيرة. اختر المجلد مر
 
 msgid "Select an available message first."
 msgstr "اختر رسالة متاحة أولًا."
-
-msgid "Sending meeting invitations needs a Microsoft account."
-msgstr "يتطلب إرسال دعوات الاجتماعات حساب Microsoft."
 
 msgid "The attached .eml is rebuilt from the saved message when you send or save."
 msgstr "يُعاد بناء ملف .eml المرفق من الرسالة المحفوظة عند الإرسال أو الحفظ."
@@ -7925,3 +7919,118 @@ msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
 
 msgid "Remove the Cc and Bcc recipients to hide these fields."
 msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
+
+msgid "The response could not be sent."
+msgstr "تعذّر إرسال الرد."
+
+msgid "The invitation is no longer in this mailbox, so Bareed can't answer it."
+msgstr "لم تعد الدعوة في صندوق البريد هذا، فلا يمكن لبريد الرد عليها."
+
+msgid "This message has no meeting Bareed can answer."
+msgstr "ليس في هذه الرسالة اجتماع يمكن لبريد الرد عليه."
+
+msgid "This meeting wasn't cancelled."
+msgstr "لم يُلغَ هذا الاجتماع."
+
+msgid "This invitation is out of date. Answer the newer one."
+msgstr "هذه الدعوة قديمة. ردّ على الدعوة الأحدث."
+
+msgid "New time proposed: {}"
+msgstr "اقتراح وقت جديد: {}"
+
+msgid "Accepted: {}"
+msgstr "مقبول: {}"
+
+msgid "Tentative: {}"
+msgstr "مبدئي: {}"
+
+msgid "Declined: {}"
+msgstr "مرفوض: {}"
+
+msgid "Cancelled: {}"
+msgstr "أُلغي: {}"
+
+msgid "Invitation: {}"
+msgstr "دعوة: {}"
+
+msgid "Updated invitation: {}"
+msgstr "دعوة محدّثة: {}"
+
+msgid "Check the event's dates."
+msgstr "تحقق من تواريخ الحدث."
+
+msgid "Inviting people needs a connected mailbox to send the invitations from."
+msgstr "تحتاج دعوة الأشخاص إلى صندوق بريد متصل تُرسل منه الدعوات."
+
+msgid "Your response is in the Outbox and goes when you're back online."
+msgstr "ردّك في صندوق الصادر، وسيُرسل عند عودة الاتصال."
+
+msgid "New time proposed to the organizer."
+msgstr "أُرسل اقتراح الوقت الجديد إلى المنظّم."
+
+msgid "Removed from your calendar."
+msgstr "أُزيل من تقويمك."
+
+msgid "{}, all day"
+msgstr "{}، طوال اليوم"
+
+msgid "{} to {}, all day"
+msgstr "من {} إلى {}، طوال اليوم"
+
+msgid "This invitation is out of date: a newer one is already in your calendar."
+msgstr "هذه الدعوة قديمة: في تقويمك دعوة أحدث منها."
+
+msgid "{} accepted."
+msgstr "قَبِل {} الدعوة."
+
+msgid "{} answered tentatively."
+msgstr "ردّ {} مبدئيًا."
+
+msgid "{} declined."
+msgstr "رفض {} الدعوة."
+
+msgid "{} proposes this time."
+msgstr "يقترح {} هذا الوقت."
+
+msgid "This changes a meeting in your calendar. Answer it again to update your calendar."
+msgstr "تغيّر هذه الدعوة اجتماعًا في تقويمك. ردّ عليها من جديد لتحديث التقويم."
+
+msgid "You proposed {}."
+msgstr "اقترحتَ {}."
+
+msgid "You accepted this meeting."
+msgstr "قبلتَ هذا الاجتماع."
+
+msgid "You answered tentatively."
+msgstr "رددتَ مبدئيًا."
+
+msgid "You declined this meeting."
+msgstr "رفضتَ هذا الاجتماع."
+
+msgid "Repeats"
+msgstr "يتكرر"
+
+msgid "You're free at this time."
+msgstr "أنت متفرغ في هذا الوقت."
+
+msgid "Conflicts with {} and more."
+msgstr "يتعارض مع {} وغيره."
+
+msgid "Conflicts with {}."
+msgstr "يتعارض مع {}."
+
+msgid "The organizer of this meeting doesn't take other times."
+msgstr "لا يقبل منظّم هذا الاجتماع أوقاتًا أخرى."
+
+msgid "Propose new time"
+msgstr "اقتراح وقت جديد"
+
+msgid "Remove from calendar"
+msgstr "إزالة من التقويم"
+
+msgid "Meeting"
+msgstr "اجتماع"
+
+msgctxt "meeting"
+msgid "When"
+msgstr "الموعد"

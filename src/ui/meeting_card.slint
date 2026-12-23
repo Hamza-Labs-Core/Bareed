@@ -1,0 +1,58 @@
+// What an invitation says, above the message: when, where, who asks, and
+// what is already in the calendar at that time. The answers themselves are
+// in the toolbar above the message, as in Outlook.
+import { Icons } from "@maktab_kit/kit.slint";
+import { Colors, Dir, Action } from "widgets.slint";
+
+export struct MeetingInfo {
+    shown: bool,
+    when: string,
+    // The time in the organizer's zone, when it is another one.
+    zone: string,
+    place: string,
+    organizer: string,
+    // What was answered, or what became of the meeting.
+    note: string,
+    conflict: string,
+    can-propose: bool,
+    can-remove: bool,
+}
+
+component Line inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <color> ink: Colors.ink;
+    spacing: 8px;
+    accessible-role: text;
+    accessible-label: root.name + ": " + root.value;
+    if !Dir.rtl: Text { width: 76px; text: root.name; color: Colors.muted; font-size: 12px; horizontal-alignment: Dir.start; accessible-role: none; }
+    Text { horizontal-stretch: 1; text: root.value; color: root.ink; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; accessible-role: none; }
+    if Dir.rtl: Text { width: 76px; text: root.name; color: Colors.muted; font-size: 12px; horizontal-alignment: Dir.start; accessible-role: none; }
+}
+
+export component MeetingCard inherits Rectangle {
+    in property <MeetingInfo> meeting;
+    callback act(string);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Colors.edge;
+    background: Colors.list;
+    accessible-role: groupbox;
+    accessible-label: @tr("Meeting");
+    VerticalLayout {
+        padding: 10px; spacing: 5px;
+        if root.meeting.note != "": Text {
+            text: root.meeting.note; color: Colors.ink; font-size: 12px; font-weight: 600; wrap: word-wrap;
+            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text;
+        }
+        Line { name: @tr("meeting" => "When"); value: root.meeting.when; }
+        if root.meeting.zone != "": Line { name: ""; value: root.meeting.zone; ink: Colors.muted; }
+        if root.meeting.place != "": Line { name: @tr("Location"); value: root.meeting.place; }
+        if root.meeting.organizer != "": Line { name: @tr("Organizer"); value: root.meeting.organizer; }
+        if root.meeting.conflict != "": Line { name: @tr("Calendar"); value: root.meeting.conflict; }
+        if root.meeting.can-propose || root.meeting.can-remove: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; spacing: 6px;
+            if root.meeting.can-propose: Action { focus-id: "Propose new time"; text: @tr("Propose new time"); icon: Icons.calendar; trigger => { root.act("Propose new time"); } }
+            if root.meeting.can-remove: Action { focus-id: "Remove from calendar"; text: @tr("Remove from calendar"); icon: Icons.trash; trigger => { root.act("Remove from calendar"); } }
+        }
+    }
+}
