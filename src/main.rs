@@ -41,6 +41,8 @@ mod search;
 #[cfg(test)]
 mod fuzz_corpus_tests;
 #[cfg(test)]
+mod local_items_tests;
+#[cfg(test)]
 mod sec09_corpus_tests;
 #[cfg(test)]
 mod sec_b5_review_tests;
