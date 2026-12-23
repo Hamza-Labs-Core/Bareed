@@ -2273,6 +2273,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
+            let recent_searches: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.recent_searches(&a.id).ok()?))).collect();
             let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, recent_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
@@ -2286,16 +2288,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let bimi_use_doh = store.bimi_use_doh()?;
             let mut favorite_folders = std::collections::HashMap::new();
             let mut folder_sort = std::collections::HashMap::new();
-            let mut recent_searches = std::collections::HashMap::new();
             for acc in &accounts {
                 if let Ok(Some(favs)) = store.favorite_folders(&acc.id) {
                     favorite_folders.insert(acc.id.clone(), favs);
                 }
                 if let Ok(Some(sorted)) = store.folder_sort(&acc.id) {
                     folder_sort.insert(acc.id.clone(), sorted);
-                }
-                if let Ok(recent) = store.recent_searches(&acc.id) {
-                    recent_searches.insert(acc.id.clone(), recent);
                 }
             }
             Ok((
