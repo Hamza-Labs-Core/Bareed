@@ -327,6 +327,8 @@ jobs:
             $env:TMP = $homeDir
             $env:TEMP = $homeDir
             $env:BAREED_TEST_INTERRUPTED_UPDATE = '1'
+            # Stops the test's worker right after it moved the old version aside.
+            $env:BAREED_TEST_SWAP_CRASH_AFTER_PREVIOUS = '1'
             $env:MAKTAB_SETUP_TEST_UI = '1'
             cargo test --manifest-path $kitManifest --target-dir $kitTarget --release --locked -j 2 -p maktab-setup -- tests::interrupted_update_relaunches_managed_desktop --exact --nocapture
             if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }
