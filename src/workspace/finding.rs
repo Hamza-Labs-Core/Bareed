@@ -152,7 +152,8 @@ impl Workspace {
 
     fn save_recents(&mut self, account: &str) {
         let list = self.recent_searches.get(account).cloned().unwrap_or_default();
-        self.recents_save = serde_json::to_string(&(account, list)).ok().map(|s| format!("recent-searches:{s}"));
+        // In order, so nothing cleared in one mailbox is lost to a search in another.
+        self.recents_save.extend(serde_json::to_string(&(account, list)).ok().map(|s| format!("recent-searches:{s}")));
     }
 
     /// Shows earlier searches and filters that fit the text typed. Returns

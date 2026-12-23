@@ -877,7 +877,7 @@ pub struct Workspace {
     /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
-    pub recents_save: Option<String>,
+    pub recents_save: Vec<String>,
     /// The rows shown under the search box.
     hints: Vec<finding::Hint>,
     /// Active message list sort field and direction (default Date Desc).
@@ -1066,7 +1066,7 @@ impl Workspace {
             folder_tree: Default::default(),
             pending_deferred_job: None,
             recent_searches: Default::default(),
-            recents_save: None,
+            recents_save: vec![],
             hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
             avatar_cache: Default::default(),

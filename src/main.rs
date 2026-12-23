@@ -4244,6 +4244,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_search_hint({
         let weak = ui.as_weak();
+        let recents_tx = theme_tx.clone();
         move |what, i| {
             let Some(ui) = weak.upgrade() else { return };
             if !workspace_available(&ui) {
@@ -4262,6 +4263,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     w.hide_hints(&ui);
                 }
                 _ => w.hide_hints(&ui),
+            });
+            // At once: what was just cleared must not come back after a quick exit.
+            with_state(|w| {
+                for saved in w.recents_save.drain(..) {
+                    let _ = recents_tx.send(saved);
+                }
             });
         }
     });
@@ -4285,7 +4292,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
                     with_state(|w| {
-                        if let Some(saved) = w.recents_save.take() {
+                        for saved in w.recents_save.drain(..) {
                             let _ = recents_tx.send(saved);
                         }
                         if ui.get_form().is_empty() && version.replace(revision) != revision {
