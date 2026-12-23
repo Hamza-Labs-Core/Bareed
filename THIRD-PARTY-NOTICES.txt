@@ -48,7 +48,7 @@ aho-corasick 1.1.5 (Unlicense OR MIT)
 alloc-no-stdlib 2.0.4 (BSD-3-Clause)
 alloc-stdlib 0.2.4 (BSD-3-Clause)
 allocator-api2 0.2.22 (MIT OR Apache-2.0)
-ammonia 4.2.6 (MIT OR Apache-2.0)
+ammonia 4.2.7 (MIT OR Apache-2.0)
 anyhow 1.0.105 (MIT OR Apache-2.0)
 arboard 3.7.0 (MIT OR Apache-2.0)
 argon2 0.6.0 (MIT OR Apache-2.0)
@@ -3221,7 +3221,7 @@ LICENSE-MIT: the same text as adler2 2.0.1 above.
 
 
 ================================================================
-ammonia 4.2.6
+ammonia 4.2.7
 License: MIT OR Apache-2.0
 Source: https://github.com/rust-ammonia/ammonia
 ================================================================
@@ -7974,7 +7974,7 @@ License: MIT OR Apache-2.0
 Source: https://github.com/srijs/rust-crc32fast
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -9177,7 +9177,7 @@ License: Apache-2.0 OR MIT
 Source: https://github.com/mmastrac/rust-ctor
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -10134,7 +10134,7 @@ License: MIT OR Apache-2.0
 Source: https://github.com/colin-kiegel/rust-derive-builder
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -11005,7 +11005,7 @@ License: Apache-2.0 AND MIT
 Source: https://github.com/rust-windowing/winit
 ================================================================
 
-LICENSE: the same text as ammonia 4.2.6 above.
+LICENSE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-LIBM-MIT ---
 
@@ -12383,7 +12383,7 @@ License: MIT/Apache-2.0
 Source: https://github.com/sfackler/foreign-types
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -12414,7 +12414,7 @@ License: MIT/Apache-2.0
 Source: https://github.com/sfackler/foreign-types
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 LICENSE-MIT: the same text as foreign-types 0.5.0 above.
 
@@ -13893,7 +13893,7 @@ License: MIT OR Apache-2.0
 Source: https://github.com/KokaKiwi/rust-hex
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -18427,7 +18427,7 @@ License: MIT OR Apache-2.0
 Source: https://github.com/hoodie/notify-rust
 ================================================================
 
-LICENSE-Apache: the same text as ammonia 4.2.6 above.
+LICENSE-Apache: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -19889,7 +19889,7 @@ License: MIT/Apache-2.0
 Source: http://github.com/tailhook/quick-error
 ================================================================
 
-LICENSE-APACHE: the same text as ammonia 4.2.6 above.
+LICENSE-APACHE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE-MIT ---
 
@@ -22943,7 +22943,7 @@ License: Apache-2.0
 Source: https://github.com/tauri-apps/tao
 ================================================================
 
-LICENSE: the same text as ammonia 4.2.6 above.
+LICENSE: the same text as ammonia 4.2.7 above.
 
 --- LICENSE.spdx ---
 
@@ -23832,7 +23832,7 @@ License: Apache-2.0
 Source: https://github.com/yeslogic/unicode-joining-type
 ================================================================
 
-LICENSE: the same text as ammonia 4.2.6 above.
+LICENSE: the same text as ammonia 4.2.7 above.
 
 
 ================================================================
@@ -25480,7 +25480,7 @@ License: Apache-2.0
 Source: https://github.com/rust-windowing/winit
 ================================================================
 
-LICENSE: the same text as ammonia 4.2.6 above.
+LICENSE: the same text as ammonia 4.2.7 above.
 
 
 ================================================================
