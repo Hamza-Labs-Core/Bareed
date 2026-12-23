@@ -127,7 +127,7 @@ fn suggestions_offer_earlier_searches_people_and_filters() {
     v.w.show_hints(&v.ui);
     let last = hints(&v).len() - 1;
     v.w.pick_hint(last, &v.ui).unwrap();
-    assert!(v.w.recent_searches.get("a").is_none());
+    assert!(!v.w.recent_searches.contains_key("a"));
     assert!(hints(&v).is_empty());
     v.store.save_recent_searches("a", &[]).unwrap();
     assert!(v.store.recent_searches("a").unwrap().is_empty());
