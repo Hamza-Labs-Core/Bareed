@@ -16128,6 +16128,8 @@ mod view_tests {
                 "Junk",
                 "Block sender",
                 "Report phishing",
+                "Find from sender",
+                "Find related",
                 "Print",
                 "View message source"
             ]
