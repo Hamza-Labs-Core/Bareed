@@ -15,7 +15,7 @@ Click a row to read it. Clicking a conversation also shows its messages under it
 
 Point at a row for quick buttons that delete, flag or pin the message, or mark it as read or unread.
 
-Hold <kbd>Ctrl</kbd> and click to pick several messages, or hold <kbd>Shift</kbd> and click to pick a range. The ribbon then acts on all of them.
+To pick several messages, tick the check box that shows when you point at a row. You can also hold <kbd>Ctrl</kbd> and click, or hold <kbd>Shift</kbd> and click to pick a range. The ribbon then acts on all of them. Press <kbd>Esc</kbd> to clear the selection.
 
 ## Act on a message
 
