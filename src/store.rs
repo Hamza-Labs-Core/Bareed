@@ -206,6 +206,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "pending-message",
     "queued",
     "recent-searches",
+    "saved-searches",
     "recheck",
     "record",
     "refby",
@@ -437,6 +438,8 @@ fn list_stamp(msg: &Value) -> i64 {
 pub enum Scope {
     /// One folder; "@star" is every flagged message.
     Folder(String),
+    /// Several folders.
+    Folders(Vec<String>),
     Label(String),
     /// Every folder of the account.
     All,
@@ -774,6 +777,10 @@ pub struct Entry {
     /// The message's physical folder when known (populated in mail lists,
     /// virtual views, and cross-folder searches; empty in single-folder searches).
     pub folder: String,
+    /// The mailbox of a search result that is not in the one shown; empty for
+    /// every other row. Such a row's `id` is not a message ID, so nothing but
+    /// opening it can act on it (see `reader::search`).
+    pub mailbox: String,
     /// True on a conversation summary row whose messages come from more than one
     /// distinct sender (so a single verified checkmark never implies every
     /// participant in the thread is verified).
@@ -816,7 +823,7 @@ pub struct Entry {
 /// A row's place in a date-ordered mail index: its key's encoded (date, id)
 /// tail. A next page starts after it, so mail arriving or leaving while
 /// paging neither repeats nor skips a row.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor(Vec<u8>);
 /// Where a page of mail starts.
 #[derive(Clone, Copy, Debug)]
@@ -1189,6 +1196,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 }
 mod folders;
 mod recents;
+pub use recents::SavedSearch;
 mod search_more;
 mod ribbon;
 
@@ -8477,8 +8485,12 @@ impl Store {
                 Some(ps) => sources.extend(ps),
                 None => return Ok((vec![], false)),
             },
-            Scope::All => {
-                for f in self.mail_folders(account, cancelled)? {
+            Scope::All | Scope::Folders(_) => {
+                let folders = match scope {
+                    Scope::Folders(fs) => fs.clone(),
+                    _ => self.mail_folders(account, cancelled)?,
+                };
+                for f in folders {
                     match self.candidates_for_filter(account, &f, filter, &legacy_tokens, cancelled) {
                         Some(ps) => sources.extend(ps),
                         None => return Ok((vec![], false)),
@@ -8698,6 +8710,16 @@ impl Store {
                     Scope::Folder(f) if f == "@star" => v["flagged"] == true,
                     Scope::All if filter.flagged => v["flagged"] == true,
                     Scope::All => true,
+                    Scope::Folders(fs) => {
+                        let mut folder = val(&v, "/folder");
+                        if folder.is_empty() {
+                            if let Some(m) = read_full()? {
+                                sort = sort_key(list_stamp(&m));
+                                folder = val(&m, "/folder");
+                            }
+                        }
+                        fs.contains(&folder)
+                    }
                     Scope::Folder(f) => {
                         let folder = val(&v, "/folder");
                         if !folder.is_empty() && folder == *f {
@@ -8801,6 +8823,7 @@ impl Store {
                             }
                             let folder_ok = match scope {
                                 Scope::All => true,
+                                Scope::Folders(fs) => v["folder"].is_null() || fs.contains(&val(&v, "/folder")),
                                 Scope::Folder(f) => {
                                     val(&v, "/folder") == *f
                                         || v["folder"].is_null()
@@ -8820,6 +8843,13 @@ impl Store {
                                 continue;
                             }
                             let mut sort = brief_sort(&v, &id);
+                            if let (Scope::Folders(fs), true) = (scope, v["folder"].is_null()) {
+                                let Some(m) = whole(&id)? else { continue };
+                                sort = sort_key(list_stamp(&m));
+                                if !fs.contains(&val(&m, "/folder")) {
+                                    continue;
+                                }
+                            }
                             if let Scope::Folder(f) = scope {
                                 if val(&v, "/folder") != *f {
                                     let Some(m) = whole(&id)? else { continue };
@@ -8912,7 +8942,7 @@ impl Store {
                 continue;
             }
             let mut resolved_folder = val(&v, "/folder");
-            let need_folder = *scope == Scope::All
+            let need_folder = matches!(scope, Scope::All | Scope::Folders(_))
                 || matches!(scope, Scope::Label(_))
                 || matches!(scope, Scope::Folder(f) if f == "@star")
                 || matches!(scope, Scope::Folder(f) if !resolved_folder.is_empty() && resolved_folder != *f);

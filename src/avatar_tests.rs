@@ -14921,7 +14921,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             expanded: String::new(),
             tab: None,
             inbox_folder: None,
-            all_folders: false,
+            reach: Default::default(),
             after: None,
             sort: crate::list_sort::MailSort::default(),
         };

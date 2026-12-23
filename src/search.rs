@@ -14,6 +14,7 @@ use crate::i18n;
 use chrono::{Datelike, NaiveDate};
 
 mod grammar;
+pub mod marks;
 
 /// Normalizes a category name for search matching: applies Unicode case folding
 /// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization
@@ -543,9 +544,34 @@ pub fn folder_named<'a>(folders: &'a [(String, String, String, bool)], name: &st
         .map(|f| f.0.as_str())
 }
 
+/// The choices of where to search, as the window keeps them.
+pub const SCOPES: &[&str] = &["This folder", "With subfolders", "All folders", "All mailboxes"];
+
+/// How far a search looks from the folder shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    #[default]
+    Folder,
+    /// The folder and every folder under it.
+    Below,
+    /// Every folder of the mailbox.
+    Mailbox,
+    /// Every folder of every mailbox.
+    Everywhere,
+}
+pub fn reach(scope: &str, query: &str) -> Reach {
+    match scope {
+        "All mailboxes" => Reach::Everywhere,
+        "All folders" => Reach::Mailbox,
+        _ if !field(query, "folder").is_empty() => Reach::Mailbox,
+        "With subfolders" => Reach::Below,
+        _ => Reach::Folder,
+    }
+}
+
 /// Whether the results may be in other folders than the one shown.
 pub fn crosses_folders(scope: &str, query: &str) -> bool {
-    scope == "All folders" || !field(query, "folder").is_empty()
+    reach(scope, query) != Reach::Folder
 }
 
 /// The terms as query text, with a quote left open while typing closed, so a

@@ -43,6 +43,8 @@ impl Workspace {
 
     /// Shows what the query asks for as fields and chips.
     pub(super) fn show_filters(&self, query: &str, ui: &Desktop) {
+        self.show_saved_searches(ui);
+        crate::pictures::mail::seek(ui, &self.sought(ui).text);
         let chips: Vec<FilterChip> = if self.section == "Mail" {
             search::chips(query)
                 .into_iter()
@@ -91,13 +93,18 @@ impl Workspace {
         ui.set_filter_category(at as i32);
     }
 
+    /// What to mark in the results and the open message.
+    pub(super) fn sought(&self, ui: &Desktop) -> search::marks::Words {
+        if self.section == "Mail" { search::marks::words(&ui.get_search()) } else { Default::default() }
+    }
+
     /// A choice in the filter panel or a chip taken away.
     pub fn filter_choice(&mut self, choice: &str, ui: &Desktop) -> Result<()> {
         let query = ui.get_search();
         let nth = |rest: &str| rest.parse::<usize>().unwrap_or(0).checked_sub(1);
-        let next = if matches!(choice, "This folder" | "All folders") {
+        let next = if search::SCOPES.contains(&choice) {
             ui.set_search_scope(choice.into());
-            // One of the two is chosen instead of a folder by name.
+            // One of them is chosen instead of a folder by name.
             search::set_field(&query, "folder", "")
         } else if choice == "To me" {
             let me = if ui.get_filter_to_me() { "" } else { &self.current().email };

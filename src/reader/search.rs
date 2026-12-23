@@ -1,0 +1,141 @@
+//! Mail searches: where they look, and the results of several mailboxes as
+//! one list.
+use crate::search::Reach;
+use crate::store::{Account, Entry, Scope, Start, Store, PAGE};
+use crate::Result;
+
+/// Never in a message ID. A result of another mailbox has an ID with it, which
+/// no message has: an action that reached such a row would find nothing.
+const MARK: char = '\u{1}';
+
+pub struct Ask<'a> {
+    /// The mailbox and folder shown.
+    pub account: &'a str,
+    pub folder: &'a str,
+    pub query: &'a str,
+    pub label: bool,
+    pub reach: Reach,
+    pub page: usize,
+    pub sort: crate::list_sort::MailSort,
+}
+
+/// The message ID behind the row ID of a result in another mailbox.
+pub fn message_id(row: &str) -> &str {
+    row.rsplit(MARK).next().unwrap_or(row)
+}
+
+/// The results, and whether some may be missing while mail is indexed.
+pub fn mail(
+    store: &Store,
+    accounts: &[Account],
+    ask: &Ask,
+    start: Start,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<Entry>, bool)> {
+    let filter = crate::search::parse(ask.query)?;
+    let no_folder = || crate::i18n::tr1("There is no folder named \"{}\".", &filter.folder.as_deref().unwrap_or(""));
+    if ask.reach != Reach::Everywhere {
+        return Ok(one(store, accounts, ask.account, ask, &filter, start, ask.page, ask.sort, cancelled)?.ok_or_else(no_folder)?);
+    }
+    // Each mailbox gives its page after the same place in the order of dates,
+    // so the first of them together are the page of the whole.
+    let mut after = match start {
+        Start::After(cursor) => Some(cursor.clone()),
+        Start::Page(_) => None,
+    };
+    let mut skip = if after.is_some() { 0 } else { ask.page };
+    loop {
+        let (mut all, mut incomplete, mut found) = (vec![], false, false);
+        for a in accounts {
+            if cancelled() {
+                return Ok((vec![], false));
+            }
+            let start = after.as_ref().map_or(Start::Page(0), Start::After);
+            let Some((mut rows, partial)) = one(store, accounts, &a.id, ask, &filter, start, 0, Default::default(), cancelled)? else {
+                continue;
+            };
+            found = true;
+            incomplete |= partial;
+            for row in &mut rows {
+                row.preview = crate::i18n::tr_fmt("{} · {}", &[&crate::bidi::safe_address(&a.email), &row.preview]);
+                if a.id != ask.account {
+                    row.mailbox = a.id.clone();
+                    row.id = format!("{MARK}{}{MARK}{}", a.id, row.id);
+                    row.folder.clear();
+                    // Pictures and logos of senders follow the mailbox shown.
+                    row.verdict_known = false;
+                }
+            }
+            all.append(&mut rows);
+        }
+        if !found && !accounts.is_empty() {
+            return Err(no_folder().into());
+        }
+        all.sort_by(|x, y| x.cursor.cmp(&y.cursor));
+        all.truncate(PAGE + 1);
+        if skip == 0 || all.len() <= PAGE {
+            return Ok((if skip == 0 { all } else { vec![] }, incomplete));
+        }
+        skip -= 1;
+        after = all[PAGE - 1].cursor.clone();
+    }
+}
+
+/// One mailbox's results; None when it has no folder of the name asked for.
+#[allow(clippy::too_many_arguments)]
+fn one(
+    store: &Store,
+    accounts: &[Account],
+    account: &str,
+    ask: &Ask,
+    filter: &crate::search::Filter,
+    start: Start,
+    page: usize,
+    sort: crate::list_sort::MailSort,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(Vec<Entry>, bool)>> {
+    let mailbox = accounts.iter().find(|a| a.id == account);
+    let mut filter = filter.clone();
+    if let Some(a) = mailbox {
+        filter.sent_from(&std::iter::once(&a.email).chain(&a.aliases).map(|e| e.to_lowercase()).collect::<Vec<_>>());
+    }
+    // A folder named in the query is searched whatever is shown.
+    let named = match &filter.folder {
+        Some(name) => match mailbox.and_then(|a| crate::search::folder_named(&a.folders, name)) {
+            Some(id) => Some(id.to_owned()),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let shown = ask.folder.to_owned();
+    let scope = match (&named, ask.reach) {
+        (Some(folder), _) => Scope::Folder(folder.clone()),
+        (None, Reach::Mailbox | Reach::Everywhere) => Scope::All,
+        (None, _) if ask.label => Scope::Label(shown),
+        // Views such as Starred have no folders under them.
+        (None, Reach::Below) if !shown.starts_with('@') => {
+            Scope::Folders(crate::rules::folder_and_below(&store.config(account)?, &shown))
+        }
+        (None, _) => Scope::Folder(shown),
+    };
+    let (mut rows, incomplete) = store.search_mail_sorted(account, &scope, &filter, start, page, sort, cancelled)?;
+    if let Some(folder) = named {
+        for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
+            row.folder = folder.clone();
+        }
+    }
+    if ask.reach != Reach::Folder {
+        // Name each result's folder in a search of several.
+        let names = mailbox.map(|a| a.folders.as_slice()).unwrap_or_default();
+        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
+            let name = match names.iter().find(|f| f.0 == row.folder) {
+                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
+                // Waiting for the server's Snoozed folder.
+                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
+                None => row.folder.clone(),
+            };
+            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
+        }
+    }
+    Ok(Some((rows, incomplete)))
+}

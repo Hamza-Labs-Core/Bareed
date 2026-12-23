@@ -8021,3 +8021,42 @@ msgstr "لا يمكن الجمع بين folder: و OR أو NOT."
 
 msgid "size: takes a size like size:>5mb, size:<100kb or size:1mb..5mb, not \"{}\"."
 msgstr "يأخذ size: حجمًا مثل size:>5mb أو size:<100kb أو size:1mb..5mb، وليس \"{}\"."
+
+msgid "Unread mail"
+msgstr "البريد غير المقروء"
+
+msgid "Large mail"
+msgstr "الرسائل الكبيرة"
+
+msgid "Save search"
+msgstr "حفظ البحث"
+
+msgid "Rename search"
+msgstr "إعادة تسمية البحث"
+
+msgid "Delete search"
+msgstr "حذف البحث"
+
+msgid "All mailboxes"
+msgstr "كل صناديق البريد"
+
+msgid "With subfolders"
+msgstr "مع المجلدات الفرعية"
+
+msgid "Saved searches"
+msgstr "عمليات البحث المحفوظة"
+
+msgid "Name the search."
+msgstr "اكتب اسمًا للبحث."
+
+msgid "Another search has this name."
+msgstr "يوجد بحث آخر بهذا الاسم."
+
+msgid "The folder of this search is no longer there."
+msgstr "لم يعد مجلد هذا البحث موجودًا."
+
+msgid "The search \"{}\" is no longer saved."
+msgstr "لم يعد البحث \"{}\" محفوظًا."
+
+msgid "This message is in another mailbox. Open it first."
+msgstr "هذه الرسالة في صندوق بريد آخر. افتحها أولًا."

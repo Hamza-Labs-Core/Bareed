@@ -9,6 +9,8 @@ use std::sync::{
     Arc, Mutex,
 };
 
+pub mod search;
+
 pub enum Query {
     List {
         account: String,
@@ -25,8 +27,8 @@ pub enum Query {
         tab: Option<String>,
         /// Inbox folder ID to read Focused/Other unread counts for, when in Inbox.
         inbox_folder: Option<String>,
-        /// Search every folder, not only `folder` (the search scope).
-        all_folders: bool,
+        /// How far a search looks from `folder`.
+        reach: crate::search::Reach,
         /// Where the page starts: after this row of the page before; None
         /// reads `page` by number.
         after: Option<crate::store::Cursor>,
@@ -753,7 +755,7 @@ fn read_selected(
             expanded,
             tab,
             inbox_folder,
-            all_folders,
+            reach,
             after,
             sort,
         } => {
@@ -787,52 +789,9 @@ fn read_selected(
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
-                    let mut filter = crate::search::parse(&query)?;
-                    if let Some(a) = accounts.iter().find(|a| a.id == account) {
-                        filter.sent_from(&std::iter::once(&a.email).chain(&a.aliases).map(|e| e.to_lowercase()).collect::<Vec<_>>());
-                    }
-                    // A folder named in the query is searched whatever is shown.
-                    let named = match &filter.folder {
-                        Some(name) => Some(
-                            accounts
-                                .iter()
-                                .find(|a| a.id == account)
-                                .and_then(|a| crate::search::folder_named(&a.folders, name))
-                                .ok_or_else(|| crate::i18n::tr1("There is no folder named \"{}\".", name))?
-                                .to_owned(),
-                        ),
-                        None => None,
-                    };
-                    let scope = if let Some(folder) = &named {
-                        crate::store::Scope::Folder(folder.clone())
-                    } else if all_folders {
-                        crate::store::Scope::All
-                    } else if label {
-                        crate::store::Scope::Label(folder.clone())
-                    } else {
-                        crate::store::Scope::Folder(folder.clone())
-                    };
-                    let (mut rows, incomplete) =
-                        store.search_mail_sorted(&account, &scope, &filter, start, page, sort, &cancelled)?;
+                    let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
+                    let (rows, incomplete) = search::mail(store, &accounts, &ask, start, &cancelled)?;
                     search_incomplete = incomplete;
-                    if let Some(folder) = named {
-                        for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
-                            row.folder = folder.clone();
-                        }
-                    }
-                    if all_folders {
-                        // Name each result's folder in a search of all of them.
-                        let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
-                        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
-                            let name = match names.iter().find(|f| f.0 == row.folder) {
-                                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
-                                // Waiting for the server's Snoozed folder.
-                                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
-                                None => row.folder.clone(),
-                            };
-                            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
-                        }
-                    }
                     rows
                 }
                 "Mail" => store.mail_sorted(
@@ -932,7 +891,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     w.present_month(u64::MAX, &id, month, accounts, local, &ui).unwrap();
     assert_eq!(w.current().categories[0].name, "Work");
     let list = Query::List {
-        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
+        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, reach: Default::default(), after: None, page: 0, label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
         sort: crate::list_sort::MailSort::default(),
     };

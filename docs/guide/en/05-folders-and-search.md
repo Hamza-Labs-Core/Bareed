@@ -51,7 +51,7 @@ Bareed searches the mail that is on this computer. Mail it has not downloaded ye
 
 Choose **Search filters** above the list for more:
 
-- **Search in**: **This folder** or **All folders**.
+- **Search in**: **This folder**, **With subfolders**, **All folders**, or **All mailboxes** when you have more than one.
 - **Received**: **Any time**, **Today**, **Last 7 days**, **Last 30 days**, **This year** or **Custom dates**.
 - **Unread**, **Flagged** and **Attachments** show only that mail.
 - **Important** shows mail sent with high importance. **To me** shows mail with your address in To.
@@ -70,10 +70,14 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | `from:` | the sender matches |
 | `to:` | a To recipient matches |
 | `cc:` | a Cc recipient matches |
+| `bcc:` | a Bcc recipient matches, in mail you sent |
+| `participants:` | the sender or any recipient matches |
 | `subject:` | the subject matches |
 | `body:` | the body matches |
 | `category:` | a color category with that name is set |
 | `has:attachment` | there are attachments |
+| `filename:` | an attachment has that name, once Bareed has read the message's list of attachments |
+| `size:` | the size fits, such as `size:>5mb`, `size:<100kb` or `size:1mb..5mb` |
 | `is:unread` or `is:read` | the message is unread, or read |
 | `is:flagged` | the message has a flag |
 | `is:important` | it was sent with high importance |
@@ -81,6 +85,21 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | `before:` and `after:` | it arrived before, or on and after, a date such as `2026-12-01` |
 
 Put words in double quotes to find them together, such as `subject:"quarterly report"`.
+
+Every term must match. Write `OR` in capitals between two terms to accept either: `from:ann OR from:sam budget` finds mail about the budget from Ann or from Sam. Write `NOT` or a minus sign before a term to leave out what it matches: `budget -from:ann`.
+
+Bareed marks what it found in the results and in the open message. Messages with simple formatting are not marked.
+
+### Search every mailbox
+
+With **All mailboxes**, the results of all your accounts are in one list, newest first. The colored dot and the address show which mailbox a result is in. Open a result to switch to its mailbox; the search stays. Until you open it, a result in another mailbox can't be selected, moved or deleted.
+
+### Save a search
+
+1. Search for something, then choose **Save search** above the list.
+2. Type a name and choose **Save**.
+
+The search is now under **Saved searches** below the folders. Click it to run it again. Right-click it to rename or delete it. Saving another search under the same name replaces it. **Unread mail** and **Large mail** are always there. Each mailbox has its own saved searches, and they stay on this computer.
 
 Search ignores Arabic diacritics, and treats the spellings of alef, yeh and ta marbuta as the same. You can type Arabic-Indic digits.
 
