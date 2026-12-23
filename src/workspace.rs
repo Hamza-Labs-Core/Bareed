@@ -881,11 +881,11 @@ pub struct Workspace {
     /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
-    pub recents_save: Option<String>,
+    pub recents_save: Vec<String>,
     /// The searches kept in each mailbox's folder pane.
     pub saved_searches: std::collections::HashMap<String, Vec<crate::store::SavedSearch>>,
-    /// Their change to store, as [`Self::recents_save`].
-    pub searches_save: Option<String>,
+    /// Their changes to store, as [`Self::recents_save`].
+    pub searches_save: Vec<String>,
     /// The one being renamed.
     saved_search_named: String,
     /// The rows shown under the search box.
@@ -1078,9 +1078,9 @@ impl Workspace {
             folder_tree: Default::default(),
             pending_deferred_job: None,
             recent_searches: Default::default(),
-            recents_save: None,
+            recents_save: vec![],
             saved_searches: Default::default(),
-            searches_save: None,
+            searches_save: vec![],
             saved_search_named: String::new(),
             hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),

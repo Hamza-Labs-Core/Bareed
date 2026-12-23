@@ -103,7 +103,7 @@ fn suggestions_offer_earlier_searches_people_and_filters() {
         v.ui.set_search(q.into());
         v.w.remember_search(&v.ui);
     }
-    let saved = v.w.recents_save.take().unwrap();
+    let saved = v.w.recents_save.pop().unwrap();
     let (account, list): (String, Vec<String>) =
         serde_json::from_str(saved.strip_prefix("recent-searches:").unwrap()).unwrap();
     v.store.save_recent_searches(&account, &list).unwrap();
@@ -133,6 +133,9 @@ fn suggestions_offer_earlier_searches_people_and_filters() {
     let last = hints(&v).len() - 1;
     v.w.pick_hint(last, &v.ui).unwrap();
     assert!(!v.w.recent_searches.contains_key("a"));
+    // Clearing waits its turn behind the earlier saves, and none is dropped.
+    assert!(v.w.recents_save.len() > 1);
+    assert_eq!(v.w.recents_save.last().unwrap(), "recent-searches:[\"a\",[]]");
     assert!(hints(&v).is_empty());
     v.store.save_recent_searches("a", &[]).unwrap();
     assert!(v.store.recent_searches("a").unwrap().is_empty());

@@ -122,7 +122,7 @@ impl Workspace {
 
     fn keep_searches(&mut self, account: &str, list: Vec<SavedSearch>) {
         if let Ok(text) = serde_json::to_string(&(account, &list)) {
-            self.searches_save = Some(format!("saved-searches:{text}"));
+            self.searches_save.push(format!("saved-searches:{text}"));
         }
         self.saved_searches.insert(account.to_owned(), list);
     }

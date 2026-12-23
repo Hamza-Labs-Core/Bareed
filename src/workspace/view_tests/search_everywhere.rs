@@ -163,7 +163,7 @@ fn searches_are_saved_renamed_run_and_deleted() {
 
     // Kept on disk, and removed with the mailbox.
     let id = v.w.current().id.clone();
-    let text = v.w.searches_save.take().unwrap();
+    let text = v.w.searches_save.pop().unwrap();
     let (account, list): (String, Vec<crate::store::SavedSearch>) =
         serde_json::from_str(text.strip_prefix("saved-searches:").unwrap()).unwrap();
     assert_eq!(account, id);
