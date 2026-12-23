@@ -930,7 +930,17 @@ fn close_installed(base: &Path) -> Result {
     let lock = fs::OpenOptions::new().read(true).write(true).open(base.join(".bareed-install.lock"))?;
     let request = fs::OpenOptions::new().create(true).truncate(false)
         .read(true).write(true).open(base.join(".bareed-quit"))?;
-    request.try_lock()?;
+    // The running Bareed looks for a waiting setup by sharing this lock for a
+    // moment. Setup simply asks again then, and so does this check.
+    let asking = Instant::now();
+    loop {
+        match request.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if asking.elapsed() < Duration::from_secs(5) =>
+                thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("Could not ask Bareed to close: {e}").into()),
+        }
+    }
     let closing = Instant::now();
     loop {
         match lock.try_lock() {
