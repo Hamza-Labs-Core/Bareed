@@ -19,11 +19,15 @@ fn choose(v: &mut View, choice: &str) {
     v.w.filter_choice(choice, &v.ui).unwrap();
     v.run(Lane::List);
 }
+/// What people typed stands between direction marks, so Arabic and Latin text don't mix up.
+fn shown(text: &str) -> String {
+    crate::bidi::strip_bidi_controls(text)
+}
 fn chips(v: &View) -> Vec<String> {
-    v.ui.get_filter_chips().iter().map(|c| c.text.to_string()).collect()
+    v.ui.get_filter_chips().iter().map(|c| shown(&c.text)).collect()
 }
 fn hints(v: &View) -> Vec<(String, String)> {
-    v.ui.get_search_hints().iter().map(|h| (h.kind.to_string(), h.text.to_string())).collect()
+    v.ui.get_search_hints().iter().map(|h| (h.kind.to_string(), shown(&h.text))).collect()
 }
 
 #[test]
@@ -37,6 +41,7 @@ fn filters_combine_and_each_chip_comes_off_by_itself() {
     assert_eq!(v.rows(), ["a"]);
     choose(&mut v, "Important");
     assert_eq!(v.rows(), ["a"]);
+    assert!(v.ui.get_filter_chips().iter().all(|c| c.text == crate::bidi::isolate_auto(&c.text)));
     assert_eq!(chips(&v), ["From: Ann", "To day: 2026-03-31", "Important"]);
     assert_eq!(v.ui.get_filter_from(), "Ann");
     assert_eq!(v.ui.get_filter_last_day(), "2026-03-31");
