@@ -862,6 +862,8 @@ struct Screen {
     /// Width of the reading pane and the window's scale, as last reported.
     width: f32,
     scale: f32,
+    /// Reading-pane zoom factor (0.7..=2.0, default 1.0).
+    zoom: f32,
     /// How far the top of the open message is above the top of the pane.
     offset: f32,
     pace: Pace,
@@ -977,6 +979,7 @@ thread_local! {
         shaper: None,
         width: DEFAULT_WIDTH,
         scale: 1.,
+        zoom: 1.,
         offset: 0.,
         pace: Pace::default(),
         waiting: None,
@@ -1184,6 +1187,35 @@ pub(crate) fn test_stash_unstructured_png_only(width: u32, height: u32) {
 #[cfg(test)]
 pub(crate) fn test_unstructured_picture_count() -> usize {
     SCREEN.with(|screen| screen.borrow().unstructured_pictures.len())
+}
+
+/// Sets the reading-pane zoom factor (`70..=200` percent) and re-lays out
+/// any shown structured HTML message so text reflows and scales smoothly.
+pub(crate) fn set_zoom(ui: &crate::Desktop, percent: i32) {
+    let zoom = (percent.clamp(70, 200) as f32) / 100.0;
+    let changed = SCREEN.with(|screen| {
+        let mut s = screen.borrow_mut();
+        if (s.zoom - zoom).abs() < 0.001 {
+            return false;
+        }
+        s.zoom = zoom;
+        s.map = None;
+        s.laid = None;
+        s.chosen = None;
+        s.down = None;
+        true
+    });
+    if !changed {
+        return;
+    }
+    for rows in [ui.get_body_blocks(), ui.get_preview_blocks()] {
+        for index in 0..rows.row_count() {
+            if let Some(mut row) = rows.row_data(index).filter(|row| row.doc > 0) {
+                row.page = page(row.doc);
+                rows.set_row_data(index, row);
+            }
+        }
+    }
 }
 
 /// The reading pane reports its width. Lay the shown messages out again
@@ -1644,25 +1676,27 @@ pub(crate) fn tip(link: &str) -> (String, String) {
 fn mapped(doc: i32) -> Option<(Rc<select::Map>, f32)> {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
         let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
-        if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, width, scale)) {
+        let layout_w = (width / zoom).max(240.);
+        if let Some((_, _, _, fit, map)) = screen.map.as_ref().filter(|m| (m.0, m.1, m.2) == (doc, layout_w, scale)) {
             return Some((map.clone(), *fit));
         }
-        let pane = screen.width;
+        let pane = layout_w;
         let shown = screen.shown.iter().find(|(k, _)| *k == doc).map(|(_, s)| Shown::at(s, pane))?;
-        let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, width, scale)).map(|l| (l.3.clone(), l.4));
+        let kept = screen.laid.as_ref().filter(|l| (l.0, l.1, l.2) == (doc, layout_w, scale)).map(|l| (l.3.clone(), l.4));
         let (page, fit) = match kept {
             Some(kept) => kept,
             None => {
-                let page = engine_page(&mut screen, &shown, width, scale);
-                let fit = fit(&page, width);
+                let page = engine_page(&mut screen, &shown, layout_w, scale);
+                let fit = fit(&page, layout_w) * zoom;
                 (Rc::new(page), fit)
             }
         };
         // The kept page may be older than the shaped text: break the lines
         // of every run at its own width again, which costs no shaping.
         let map = Rc::new(select::Map::new(&page, &shown.doc.leaves, &mut shown.shaped.borrow_mut().1));
-        screen.map = Some((doc, width, scale, fit, map.clone()));
+        screen.map = Some((doc, layout_w, scale, fit, map.clone()));
         Some((map, fit))
     })
 }
@@ -1951,23 +1985,21 @@ fn picture_at(doc: i32, x: f32, y: f32) -> Option<(CachedImage, String)> {
     let over_text = mapped(doc).is_some_and(|(map, f)| f > 0. && map.text_at(x / f, y / f));
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
-        let pane = screen.width;
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
+        let width = (screen.width / zoom).max(240.);
         let shown = screen
             .shown
             .iter()
             .find(|(k, _)| *k == doc)
-            .map(|(_, s)| Shown::at(s, pane))?;
-        let (width, scale) = (
-            screen.width.max(240.),
-            if screen.scale > 0. { screen.scale } else { 1. },
-        );
+            .map(|(_, s)| Shown::at(s, width))?;
+        let scale = if screen.scale > 0. { screen.scale } else { 1. };
         let (page, fit) = match &screen.laid {
             Some((id, w, s, p, f)) if *id == doc && (*w - width).abs() < 0.5 && *s == scale => {
                 (Rc::clone(p), *f)
             }
             _ => {
                 let p = Rc::new(engine_page(&mut screen, &shown, width, scale));
-                let f = fit(&p, width);
+                let f = fit(&p, width) * zoom;
                 screen.laid = Some((doc, width, scale, Rc::clone(&p), f));
                 (p, f)
             }
@@ -2931,25 +2963,27 @@ fn shrunk(items: &mut [crate::MailItem], fit: f32) {
 fn page(id: i32) -> crate::MailPage {
     SCREEN.with(|screen| {
         let mut screen = screen.borrow_mut();
-        let pane = screen.width;
+        let zoom = if screen.zoom > 0. { screen.zoom } else { 1. };
+        let pane = (screen.width / zoom).max(240.);
         let Some(shown) = screen.shown.iter().find(|(k, _)| *k == id).map(|(_, s)| Shown::at(s, pane)) else {
             return crate::MailPage::default();
         };
         // A pane narrower than a phone has no sensible mail layout.
-        let (width, scale) = (screen.width.max(240.), if screen.scale > 0. { screen.scale } else { 1. });
+        let (width, scale) = (pane, if screen.scale > 0. { screen.scale } else { 1. });
         let page = engine_page(&mut screen, &shown, width, scale);
         let (covered_shown, covered_target) = covered_here(&shown, &page).unwrap_or_default();
         let fit = fit(&page, width);
+        let total = fit * zoom;
         let (mut items, adapted) = {
             let screen = &mut *screen;
             let shaper = &mut screen.shaper.as_mut().unwrap().1;
-            paint(&shown, &page, shaper, fit, scale, &mut screen.scaled)
+            paint(&shown, &page, shaper, total, scale, &mut screen.scaled)
         };
-        if fit < 1. {
-            shrunk(&mut items, fit);
+        if (total - 1.).abs() > 0.001 {
+            shrunk(&mut items, total);
         }
-        let height = page.height * fit;
-        screen.laid = Some((id, width, scale, Rc::new(page), fit));
+        let height = page.height * total;
+        screen.laid = Some((id, width, scale, Rc::new(page), total));
         // Something of the message is another colour when the dark theme
         // adapts it: the reader is offered its own colours back.
         crate::MailPage {
@@ -6324,6 +6358,67 @@ mod twenty_eighth {
             s.scale = 1.;
             s.width = 0.;
             s.unstructured_pictures.clear();
+        });
+    }
+
+    #[test]
+    fn r6_picture_at_200_percent_zoom_targets_zoomed_picture_coordinates() {
+        i_slint_backend_testing::init_no_event_loop();
+        // Two stacked images: top 120x60 (red) and bottom 120x60 (blue).
+        // At 200% zoom, the top image occupies y=[0..120], bottom occupies y=[120..240].
+        // Clicking at y=150 must hit the bottom (blue) image, NOT miss or hit the wrong area!
+        let make_solid = |w: u32, h: u32, r: u8, b: u8| {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                rgba.extend_from_slice(&[r, 40, b, 255]);
+            }
+            CachedImage {
+                pixels: slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h),
+                digest: [r; 32],
+            }
+        };
+        let html = r#"<!DOCTYPE html><html><body style="margin:0"><div><img src="https://cdn.x.io/top.png" width="120" height="60" alt="TopImg" style="display:block"></div><div><img src="https://cdn.x.io/bot.png" width="120" height="60" alt="BotImg" style="display:block"></div></body></html>"#;
+        let mut blocks = layout(&crate::provider::mime::picture_html(html)).expect("zoomed layout");
+        let top_img = make_solid(120, 60, 220, 10);
+        let bot_img = make_solid(120, 60, 10, 220);
+        for b in blocks.iter_mut().filter(|b| !b.src.is_empty()) {
+            if b.src.contains("top.png") {
+                b.pixels = Some(top_img.clone());
+            } else if b.src.contains("bot.png") {
+                b.pixels = Some(bot_img.clone());
+            }
+        }
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.width = 700.;
+            s.scale = 1.0;
+            s.zoom = 2.0;
+            s.laid = None;
+        });
+        let doc_rows = rows(blocks);
+        let doc = doc_rows[0].doc;
+        let imgs: Vec<_> = doc_rows[0]
+            .page
+            .items
+            .iter()
+            .filter(|i| i.kind == 3)
+            .collect();
+        assert_eq!(imgs.len(), 2, "expected 2 painted image items");
+        // Verify painted bottom image is actually at zoomed coordinates (y >= 110, width ~ 240).
+        let bot = &imgs[1];
+        assert!(bot.w > 200. && bot.y >= 100., "expected 200% zoomed geometry, got {bot:?}");
+        // Right-clicking the center of the zoomed bottom image must return BotImg (blue)!
+        let hit = picture_at(doc, bot.x + bot.w * 0.5, bot.y + bot.h * 0.5)
+            .expect("picture_at must hit zoomed bottom image");
+        assert_eq!(hit.1, "BotImg", "right-click at 200% zoom hit wrong picture: {:?}", hit.1);
+        assert_eq!(hit.0.pixels.as_bytes()[2], 220);
+        // Reset screen state.
+        SCREEN.with(|s| {
+            let mut s = s.borrow_mut();
+            s.zoom = 1.0;
+            s.scale = 1.0;
+            s.width = 0.0;
+            s.laid = None;
         });
     }
 }

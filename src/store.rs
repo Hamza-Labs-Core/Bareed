@@ -208,6 +208,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "record",
     "refby",
     "reindex",
+    "body-reindex",
     "unindexable",
     "reminded",
     "remote",
@@ -218,6 +219,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "rule-touch",
     "search",
     "search2",
+    "searchb",
     "sequence",
     "signature",
     "pictures",
@@ -404,6 +406,16 @@ fn recipients(msg: &Value) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+/// A message's Cc recipients, names and addresses, for search's `cc:`.
+fn cc_recipients(msg: &Value) -> String {
+    msg["ccRecipients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| format!("{} {}", val(r, "/emailAddress/name"), val(r, "/emailAddress/address")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 /// The sort component of list and search index keys (see `listing`):
 /// newest first, so a time range is one contiguous run of keys.
 fn sort_key(micros: i64) -> String {
@@ -575,12 +587,158 @@ fn conversation_of(msg: &Value, id: &str) -> String {
         .next();
     named.map_or_else(|| format!("m:{id}"), |root| format!("h:{root}"))
 }
+enum CandidateSource {
+    Prefix(Vec<u8>),
+    BodyBloom {
+        prefix: Vec<u8>,
+        trigrams: Vec<String>,
+    },
+}
+
+fn de_null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(serde::Deserialize, Default)]
+struct SortBrief {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    sender: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    to: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    date: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    read: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    flagged: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pinned: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    attach: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    importance: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    size: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    tab: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    categories: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CompactSortKey {
+    pinned: bool,
+    num: i64,
+    text: String,
+    received: i64,
+    id: String,
+}
+
+impl CompactSortKey {
+    fn from_brief(b: &SortBrief, field: crate::list_sort::SortField, first_cat: String) -> Self {
+        let received = crate::list_sort::parse_timestamp_micros(&b.date);
+        let (num, text) = match field {
+            crate::list_sort::SortField::Date => (received, String::new()),
+            crate::list_sort::SortField::From => (0, crate::search::normalize(b.sender.trim())),
+            crate::list_sort::SortField::To => (0, crate::search::normalize(b.to.trim())),
+            crate::list_sort::SortField::Subject => (0, crate::search::normalize(b.title.trim())),
+            crate::list_sort::SortField::Size => (b.size.min(i64::MAX as u64) as i64, String::new()),
+            crate::list_sort::SortField::Importance => {
+                (crate::list_sort::parse_importance(&b.importance) as i64, String::new())
+            }
+            crate::list_sort::SortField::Flagged => (i64::from(b.flagged), String::new()),
+            crate::list_sort::SortField::Category => (0, crate::search::normalize(first_cat.trim())),
+            crate::list_sort::SortField::Attachments => (i64::from(b.attach), String::new()),
+            crate::list_sort::SortField::Read => (i64::from(!b.read), String::new()),
+        };
+        Self { pinned: b.pinned, num, text, received, id: b.id.clone() }
+    }
+
+    fn from_value(v: &Value, field: crate::list_sort::SortField, first_cat: String) -> Self {
+        let received = crate::list_sort::parse_timestamp_micros(&val(v, "/date"));
+        let (num, text) = match field {
+            crate::list_sort::SortField::Date => (received, String::new()),
+            crate::list_sort::SortField::From => (0, crate::search::normalize(val(v, "/sender").trim())),
+            crate::list_sort::SortField::To => (0, crate::search::normalize(val(v, "/to").trim())),
+            crate::list_sort::SortField::Subject => (0, crate::search::normalize(val(v, "/title").trim())),
+            crate::list_sort::SortField::Size => {
+                (v["size"].as_u64().unwrap_or(0).min(i64::MAX as u64) as i64, String::new())
+            }
+            crate::list_sort::SortField::Importance => {
+                (crate::list_sort::parse_importance(&val(v, "/importance")) as i64, String::new())
+            }
+            crate::list_sort::SortField::Flagged => (i64::from(v["flagged"] == true), String::new()),
+            crate::list_sort::SortField::Category => (0, crate::search::normalize(first_cat.trim())),
+            crate::list_sort::SortField::Attachments => (i64::from(v["attach"] == true), String::new()),
+            crate::list_sort::SortField::Read => (i64::from(v["read"] != true), String::new()),
+        };
+        Self { pinned: v["pinned"] == true, num, text, received, id: val(v, "/id") }
+    }
+}
+
+fn compare_compact(a: &CompactSortKey, b: &CompactSortKey, sort: crate::list_sort::MailSort) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let pin = b.pinned.cmp(&a.pinned);
+    if pin != Ordering::Equal {
+        return pin;
+    }
+    let primary = match sort.field {
+        crate::list_sort::SortField::From
+        | crate::list_sort::SortField::To
+        | crate::list_sort::SortField::Subject => a.text.cmp(&b.text),
+        crate::list_sort::SortField::Category => match (a.text.is_empty(), b.text.is_empty()) {
+            (false, true) => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            _ => a.text.cmp(&b.text),
+        },
+        _ => a.num.cmp(&b.num),
+    };
+    let ordered = match sort.dir {
+        crate::list_sort::SortDir::Asc => primary,
+        crate::list_sort::SortDir::Desc => primary.reverse(),
+    };
+    if ordered != Ordering::Equal {
+        return ordered;
+    }
+    b.received.cmp(&a.received).then_with(|| b.id.cmp(&a.id))
+}
+
+fn select_sorted_page<T>(
+    items: &mut Vec<T>,
+    skip: usize,
+    take: usize,
+    sort: crate::list_sort::MailSort,
+    key_of: impl Fn(&T) -> &CompactSortKey,
+) -> Vec<T> {
+    if skip >= items.len() || take == 0 {
+        return Vec::new();
+    }
+    let end = (skip + take).min(items.len());
+    let cmp = |a: &T, b: &T| compare_compact(key_of(a), key_of(b), sort);
+    items.select_nth_unstable_by(end - 1, cmp);
+    if skip > 0 {
+        items[..end].select_nth_unstable_by(skip, cmp);
+    }
+    items[skip..end].sort_by(cmp);
+    items.drain(skip..end).collect()
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub title: String,
     pub subtitle: String,
     pub meta: String,
+    /// Raw RFC3339 received timestamp for locale/Outlook date formatting and sorting.
+    pub received: String,
     pub unread: bool,
     pub preview: String,
     /// The conversation's tag in a grouped mail list; empty otherwise.
@@ -592,6 +750,14 @@ pub struct Entry {
     /// Whether the message, or any of the conversation's newest, is flagged.
     pub flagged: bool,
     pub pinned: bool,
+    /// Whether the message (or any member in a conversation) has attachments.
+    pub attach: bool,
+    /// Message importance: `1` = High, `0` = Normal, `-1` = Low.
+    pub importance: i8,
+    /// Approximate message size in bytes (for Size sorting).
+    pub size: u64,
+    /// To recipients summary (for To sorting and Sent folder display).
+    pub to: String,
     /// A conversation's row: the IDs of all its messages in the folder when
     /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
@@ -1043,6 +1209,8 @@ pub struct Store {
     pub calendar: Signal,
     search_key: [u8; 32],
     search_v2_ready: AtomicBool,
+    search_body_ready: AtomicBool,
+    body_audit_done: AtomicBool,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
@@ -1071,6 +1239,10 @@ pub struct Store {
     /// locks candidate and superseding messages, for concurrency tests.
     #[cfg(test)]
     pub cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs inside `audit_body_index` right after taking its snapshot and before
+    /// deleting candidate orphans, so tests can race a concurrent ingest against it.
+    #[cfg(test)]
+    pub audit_orphan_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -1788,6 +1960,8 @@ impl Store {
             calendar: Signal::default(),
             search_key,
             search_v2_ready: AtomicBool::new(false),
+            search_body_ready: AtomicBool::new(false),
+            body_audit_done: AtomicBool::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
@@ -1802,6 +1976,8 @@ impl Store {
             remote_hook: Mutex::new(None),
             #[cfg(test)]
             cleanup_hook: Mutex::new(None),
+            #[cfg(test)]
+            audit_orphan_hook: Mutex::new(None),
             #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             #[cfg(test)]
@@ -1874,6 +2050,8 @@ impl Store {
                 calendar,
                 search_key,
                 search_v2_ready,
+                search_body_ready,
+                body_audit_done,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -1888,6 +2066,8 @@ impl Store {
                 remote_hook,
                 #[cfg(test)]
                 cleanup_hook,
+                #[cfg(test)]
+                audit_orphan_hook,
                 #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
@@ -1951,6 +2131,8 @@ impl Store {
                 calendar,
                 search_key,
                 search_v2_ready,
+                search_body_ready,
+                body_audit_done,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -1965,6 +2147,8 @@ impl Store {
                 remote_hook,
                 #[cfg(test)]
                 cleanup_hook,
+                #[cfg(test)]
+                audit_orphan_hook,
                 #[cfg(test)]
                 deadlocks,
                 #[cfg(test)]
@@ -2026,6 +2210,16 @@ impl Store {
         let v2_done = store.db.get(&search)?.is_some()
             && store.rows(key(&["reindex"])).next().is_none();
         store.search_v2_ready.store(v2_done, Ordering::Release);
+        let body_search = key(&["settings", "search-body-index-v2"]);
+        if store.db.get(&body_search)?.is_none()
+            && store.rows(key(&["brief"])).next().is_none()
+            && store.rows(key(&["body-reindex"])).next().is_none()
+        {
+            store.db.put(&body_search, b"1")?;
+        }
+        let body_done = store.db.get(&body_search)?.is_some()
+            && store.rows(key(&["body-reindex"])).next().is_none();
+        store.search_body_ready.store(body_done, Ordering::Release);
         let focused_indexed = key(&["settings", "focused-index"]);
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
@@ -2767,6 +2961,14 @@ impl Store {
         self.cipher.encrypt(v.to_string().as_bytes()).into_bytes()
     }
     fn unpack(&self, bytes: &[u8]) -> Result<Value> {
+        let plain = Zeroizing::new(
+            self.cipher
+                .decrypt(std::str::from_utf8(bytes)?)
+                .map_err(|_| terminal_err(crate::i18n::tr("Cannot authenticate cached record")))?,
+        );
+        Ok(serde_json::from_slice(&plain)?)
+    }
+    fn unpack_as<T: serde::de::DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
         let plain = Zeroizing::new(
             self.cipher
                 .decrypt(std::str::from_utf8(bytes)?)
@@ -3984,6 +4186,44 @@ impl Store {
         let sort = sort_key(list_stamp(msg));
         Ok(tx.get(key(&["search2", account, &val(msg, "/folder"), &token, &sort, id]))?.is_some())
     }
+    fn body_search_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
+        if msg["pendingPurge"].is_string() {
+            return Vec::new();
+        }
+        let folder = val(msg, "/folder");
+        let sort = sort_key(list_stamp(msg));
+        let mut keys = vec![key(&["searchb", account, &folder, &sort, id])];
+        if msg["protonBody"] == true {
+            for (view, member) in [
+                ("5", !matches!(folder.as_str(), "3" | "4")),
+                ("10", msg["flagged"] == true),
+                ("7", msg["protonSent"] == true),
+                ("8", msg["protonDraftFolder"] == true),
+            ] {
+                if member && view != folder {
+                    keys.push(key(&["searchb", account, view, &sort, id]));
+                }
+            }
+        }
+        keys
+    }
+    fn has_body_search_entry(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        expected_tag: [u8; crate::body_index::BRIEF_TAG_LEN],
+    ) -> Result<bool> {
+        if msg["pendingPurge"].is_string() {
+            return Ok(true);
+        }
+        let sort = sort_key(list_stamp(msg));
+        let primary = key(&["searchb", account, &val(msg, "/folder"), &sort, id]);
+        Ok(tx
+            .get(primary)?
+            .is_some_and(|raw| crate::body_index::bloom_brief_tag(&raw) == Some(expected_tag)))
+    }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
@@ -4044,10 +4284,19 @@ impl Store {
         let cats: Vec<String> = crate::categories::names_of(msg);
         let tab = crate::focused::classification_of(msg);
         let mut brief = json!({"id":id,"title":title,"wakeAt":msg["wakeAt"],"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"categories":cats,"tab":tab});
-        // For search's to: and has:attachment without reading the whole message.
+        // For search's to:, cc: and has:attachment without reading the whole message.
+        // Always write `cc` (even when empty) so `cc:` never decrypts whole records.
         brief["to"] = json!(recipients(msg));
+        brief["cc"] = json!(cc_recipients(msg));
         brief["pinned"] = json!(msg["pinned"] == true);
         brief["attach"] = json!(msg["hasAttachments"] == true);
+        let importance = val(msg, "/importance");
+        brief["importance"] = json!(if importance.eq_ignore_ascii_case("normal") {
+            ""
+        } else {
+            importance.as_str()
+        });
+        brief["size"] = json!(crate::body_index::estimate_size(msg));
         brief["folder"] = json!(folder);
         if let Some(woke) = msg["wokeAt"].as_i64() {
             brief["wokeAt"] = json!(woke);
@@ -4245,6 +4494,9 @@ impl Store {
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
         let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
         for k in self.listing(account, id, msg, &group).0 {
+            tx.delete(k)?;
+        }
+        for k in self.body_search_keys(account, id, msg) {
             tx.delete(k)?;
         }
         if !self.search_v2_ready.load(Ordering::Acquire) {
@@ -4934,6 +5186,462 @@ impl Store {
     /// deferred `reindex` messages remaining.
     pub fn search_v2_ready(&self) -> bool {
         self.search_v2_ready.load(Ordering::Acquire)
+    }
+    /// Returns true once the one-time hashed message-body search index
+    /// (`searchb`) has finished covering every existing message.
+    pub fn search_body_ready(&self) -> bool {
+        self.search_body_ready.load(Ordering::Acquire)
+    }
+    /// One-time resumable background backfill of hashed body trigrams (`searchb`)
+    /// for existing profiles. Writes only `searchb` keys in small batches so the
+    /// UI and sync remain responsive, checkpoints after every batch, and resumes
+    /// cleanly across restarts.
+    pub fn index_bodies(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_bodies_in(64, cancelled)
+    }
+    pub fn index_bodies_in(&self, size: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_bodies_batches(size, usize::MAX, cancelled)
+    }
+    pub fn index_bodies_batches(
+        &self,
+        size: usize,
+        batches: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let mut indexed = self.index_bodies_set_aside(cancelled)?;
+        let done = key(&["settings", "search-body-index-v2"]);
+        if self.db.get(&done)?.is_some() {
+            let mut audited = false;
+            if !self.body_audit_done.load(Ordering::Acquire) {
+                audited = self.audit_body_index(cancelled)?;
+                if !cancelled() {
+                    self.body_audit_done.store(true, Ordering::Release);
+                }
+            }
+            if self.rows(key(&["body-reindex"])).next().is_none() {
+                self.search_body_ready.store(true, Ordering::Release);
+            }
+            if indexed || audited {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            return Ok(indexed || audited);
+        }
+        // Clean up any pre-Bloom v1 `searchb` postings once before v2 backfill starts.
+        let legacy_done = key(&["settings", "search-body-index"]);
+        let legacy_cp = key(&["settings", "search-body-index-at"]);
+        if self.db.get(&legacy_done)?.is_some() || self.db.get(&legacy_cp)?.is_some() {
+            for row in self.rows(key(&["searchb"])) {
+                let (k, _) = row?;
+                if split_key(&k).len() != 5 {
+                    self.db.delete(k)?;
+                }
+            }
+            self.db.delete(&legacy_done)?;
+            self.db.delete(&legacy_cp)?;
+        }
+        let checkpoint = key(&["settings", "search-body-index-v2-at"]);
+        let resume = self.db.get(&checkpoint)?;
+        let prefix = key(&["brief"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mode = match &resume {
+            Some(at) => IteratorMode::From(at, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+        let (mut batch, mut left) = (Vec::<(String, String)>::new(), batches);
+        let mut last: Option<Box<[u8]>> = None;
+        let mut rows = self.db.iterator_opt(mode, bounds);
+        loop {
+            let row = rows.next().transpose()?;
+            let end = row.is_none();
+            if let Some((k, _)) = row {
+                if resume.as_deref() == Some(&*k) {
+                    continue;
+                }
+                let parts = split_key(&k);
+                if parts.len() == 3 {
+                    batch.push((
+                        String::from_utf8_lossy(parts[1]).into_owned(),
+                        String::from_utf8_lossy(parts[2]).into_owned(),
+                    ));
+                }
+                last = Some(k);
+            }
+            if batch.len() == size || (end && !batch.is_empty()) {
+                if left == 0 || cancelled() {
+                    break;
+                }
+                self.index_bodies_resilient(&batch)?;
+                indexed = true;
+                batch.clear();
+                left -= 1;
+                if let Some(at) = &last {
+                    self.db.put(&checkpoint, at)?;
+                }
+            }
+            if end {
+                if self.index_bodies_set_aside(cancelled)? {
+                    indexed = true;
+                }
+                if self.rows(key(&["body-reindex"])).next().is_some() {
+                    break;
+                }
+                self.db.put(&done, b"1")?;
+                self.db.delete(&checkpoint)?;
+                self.search_body_ready.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if indexed {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(indexed)
+    }
+    fn index_bodies_resilient(&self, batch: &[(String, String)]) -> Result<()> {
+        if self.retrying(|| self.index_bodies_batch(batch)).is_ok() {
+            return Ok(());
+        }
+        for item in batch {
+            if self.retrying(|| self.index_bodies_batch(std::slice::from_ref(item))).is_err() {
+                let lock = crate::jobs::account_lock(&self.root, &item.0);
+                let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+                if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
+                    let rk = key(&["body-reindex", &item.0, &item.1]);
+                    if self.is_unreadable_mail(&item.0, &item.1)? {
+                        let prev = self.db.get(&rk)?.and_then(|v| v.first().copied()).unwrap_or(0);
+                        let next = prev.saturating_add(1);
+                        if next >= MAX_REINDEX_ATTEMPTS {
+                            self.db.delete(&rk)?;
+                        } else {
+                            self.db.put(&rk, [next])?;
+                        }
+                    } else {
+                        self.db.put(&rk, b"")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn index_bodies_set_aside(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let keys: Vec<(Box<[u8]>, Box<[u8]>)> = self
+            .rows(key(&["body-reindex"]))
+            .collect::<std::result::Result<_, _>>()?;
+        let mut indexed = false;
+        for (k, val_bytes) in keys {
+            if cancelled() {
+                break;
+            }
+            let parts = split_key(&k);
+            if parts.len() != 3 {
+                continue;
+            }
+            let account = String::from_utf8_lossy(parts[1]).into_owned();
+            let id = String::from_utf8_lossy(parts[2]).into_owned();
+            if self.retrying(|| self.index_bodies_batch(&[(account.clone(), id.clone())])).is_ok() {
+                self.db.delete(&k)?;
+                indexed = true;
+            } else {
+                let lock = crate::jobs::account_lock(&self.root, &account);
+                let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+                if self.db.get(Self::record_key(&account, "Mail", &id))?.is_none() {
+                    self.db.delete(&k)?;
+                } else if self.is_unreadable_mail(&account, &id)? {
+                    let prev = val_bytes.first().copied().unwrap_or(0);
+                    let next = prev.saturating_add(1);
+                    if next >= MAX_REINDEX_ATTEMPTS {
+                        self.db.delete(&k)?;
+                    } else {
+                        self.db.put(&k, [next])?;
+                    }
+                }
+            }
+        }
+        Ok(indexed)
+    }
+    /// Writes only `searchb` postings for a batch of existing messages. Never
+    /// rewrites unrelated index namespaces or counters, keeping contention low.
+    fn index_bodies_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.sort();
+        acct_names.dedup();
+        let locks: Vec<_> = acct_names
+            .iter()
+            .map(|a| crate::jobs::account_lock(&self.root, a))
+            .collect();
+        let _guards: Vec<_> = locks
+            .iter()
+            .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let keyed = Self::ordered_index_batch(batch);
+        let tx = self.tx();
+        let mut locked = Vec::with_capacity(keyed.len());
+        for (rk, account, id) in &keyed {
+            let Some(data) = tx.get_for_update(rk, true)? else {
+                continue;
+            };
+            locked.push((*account, *id, self.unpack(&data)?));
+        }
+        let base = crate::body_index::base_hmac(&self.search_key);
+        for (account, id, msg) in &locked {
+            let summary_key = key(&["brief", account, id]);
+            let Some(mut brief_raw) = tx.get(&summary_key)? else {
+                continue;
+            };
+            // Backfill newly introduced brief fields (`size`, `importance`, `cc`, `attach`, `to`)
+            // on existing profiles in the same pass so sorting and `cc:` work without full reads.
+            if let Ok(mut brief) = self.unpack(&brief_raw) {
+                let needs_brief = brief.get("size").is_none()
+                    || brief.get("importance").is_none()
+                    || brief.get("cc").is_none()
+                    || brief.get("attach").is_none()
+                    || brief.get("to").is_none();
+                if needs_brief {
+                    if brief.get("size").is_none() {
+                        brief["size"] = json!(crate::body_index::estimate_size(msg));
+                    }
+                    if brief.get("importance").is_none() {
+                        let imp = val(msg, "/importance");
+                        brief["importance"] = json!(if imp.eq_ignore_ascii_case("normal") {
+                            ""
+                        } else {
+                            imp.as_str()
+                        });
+                    }
+                    if brief.get("cc").is_none() {
+                        brief["cc"] = json!(cc_recipients(msg));
+                    }
+                    if brief.get("attach").is_none() {
+                        brief["attach"] = json!(msg["hasAttachments"] == true);
+                    }
+                    if brief.get("to").is_none() {
+                        brief["to"] = json!(recipients(msg));
+                    }
+                    brief_raw = self.pack(&brief);
+                    tx.put(&summary_key, &brief_raw)?;
+                }
+            }
+            let brief_tag = crate::body_index::brief_fingerprint(&brief_raw);
+            if self.has_body_search_entry(&tx, account, id, msg, brief_tag)? {
+                continue;
+            }
+            let body_keys = self.body_search_keys(account, id, msg);
+            if !body_keys.is_empty() {
+                let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+                for k in body_keys {
+                    tx.put(k, &bloom)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// Low-priority, cancellable post-startup audit of `searchb`.
+    /// Runs once per session on the background indexer thread (never in `Store::open`).
+    /// Walks only raw keys and ciphertext fingerprints (zero decryption) to detect:
+    /// - messages written by an older Bareed without `searchb`,
+    /// - messages overwritten in place under the same `(folder, sort, id)` (`brief_tag` mismatch),
+    /// - v1 Bloom records lacking `brief_tag`, and
+    /// - orphaned `searchb` entries left behind after deletes/moves by an older Bareed.
+    pub fn audit_body_index(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let snap = self.db.snapshot();
+        let brief_prefix = key(&["brief"]);
+        let mut brief_tags: std::collections::HashMap<Box<[u8]>, [u8; crate::body_index::BRIEF_TAG_LEN]> =
+            std::collections::HashMap::new();
+        {
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(brief_prefix.as_slice()));
+            for (n, row) in snap.iterator_opt(IteratorMode::Start, opts).enumerate() {
+                if n & 0xFF == 0 && cancelled() {
+                    return Ok(false);
+                }
+                let (k, v) = row?;
+                if k.len() > brief_prefix.len() {
+                    brief_tags.insert(
+                        k[brief_prefix.len()..].into(),
+                        crate::body_index::brief_fingerprint(&v),
+                    );
+                }
+            }
+        }
+        let list_prefix = key(&["list"]);
+        let searchb_prefix = key(&["searchb"]);
+        let mut list_opts = ReadOptions::default();
+        list_opts.set_iterate_range(rocksdb::PrefixRange(list_prefix.as_slice()));
+        let mut sb_opts = ReadOptions::default();
+        sb_opts.set_iterate_range(rocksdb::PrefixRange(searchb_prefix.as_slice()));
+        let mut list_it = snap.iterator_opt(IteratorMode::Start, list_opts);
+        let mut sb_it = snap.iterator_opt(IteratorMode::Start, sb_opts);
+
+        let next_list = |it: &mut rocksdb::DBIteratorWithThreadMode<'_, rocksdb::TransactionDB>|
+            -> Result<Option<Box<[u8]>>> {
+            while let Some(res) = it.next() {
+                let (k, _) = res?;
+                let parts = split_key(&k);
+                if parts.len() == 5 && parts[2] != b"@star" {
+                    return Ok(Some(k));
+                }
+            }
+            Ok(None)
+        };
+        let next_sb = |it: &mut rocksdb::DBIteratorWithThreadMode<'_, rocksdb::TransactionDB>|
+            -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
+            while let Some(res) = it.next() {
+                let (k, v) = res?;
+                if k.len() > searchb_prefix.len() {
+                    return Ok(Some((k, v)));
+                }
+            }
+            Ok(None)
+        };
+
+        let mut cur_l = next_list(&mut list_it)?;
+        let mut cur_s = next_sb(&mut sb_it)?;
+        let mut dirty: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut orphans: Vec<Box<[u8]>> = Vec::new();
+        let mut lookup_buf: Vec<u8> = Vec::with_capacity(128);
+        let mut steps = 0usize;
+
+        while cur_l.is_some() || cur_s.is_some() {
+            steps += 1;
+            if steps & 0xFF == 0 && cancelled() {
+                return Ok(false);
+            }
+            match (&cur_l, &cur_s) {
+                (Some(lk), Some((sk, sv))) => match lk[list_prefix.len()..].cmp(&sk[searchb_prefix.len()..]) {
+                    std::cmp::Ordering::Less => {
+                        let parts = split_key(lk);
+                        if parts.len() == 5 {
+                            dirty.insert((
+                                String::from_utf8_lossy(parts[1]).into_owned(),
+                                String::from_utf8_lossy(parts[4]).into_owned(),
+                            ));
+                        }
+                        cur_l = next_list(&mut list_it)?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        orphans.push(sk.clone());
+                        cur_s = next_sb(&mut sb_it)?;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let parts = split_key(lk);
+                        if parts.len() == 5 {
+                            lookup_buf.clear();
+                            lookup_buf.extend_from_slice(&(parts[1].len() as u32).to_be_bytes());
+                            lookup_buf.extend_from_slice(parts[1]);
+                            lookup_buf.extend_from_slice(&(parts[4].len() as u32).to_be_bytes());
+                            lookup_buf.extend_from_slice(parts[4]);
+                            let expected = brief_tags.get(lookup_buf.as_slice()).copied();
+                            let actual = crate::body_index::bloom_brief_tag(sv);
+                            if expected.is_none() || actual != expected {
+                                dirty.insert((
+                                    String::from_utf8_lossy(parts[1]).into_owned(),
+                                    String::from_utf8_lossy(parts[4]).into_owned(),
+                                ));
+                            }
+                        }
+                        cur_l = next_list(&mut list_it)?;
+                        cur_s = next_sb(&mut sb_it)?;
+                    }
+                },
+                (Some(lk), None) => {
+                    let parts = split_key(lk);
+                    if parts.len() == 5 {
+                        dirty.insert((
+                            String::from_utf8_lossy(parts[1]).into_owned(),
+                            String::from_utf8_lossy(parts[4]).into_owned(),
+                        ));
+                    }
+                    cur_l = next_list(&mut list_it)?;
+                }
+                (None, Some((sk, _))) => {
+                    orphans.push(sk.clone());
+                    cur_s = next_sb(&mut sb_it)?;
+                }
+                (None, None) => break,
+            }
+        }
+        drop(list_it);
+        drop(sb_it);
+        drop(snap);
+
+        let mut changed = false;
+        if !orphans.is_empty() {
+            #[cfg(test)]
+            if let Some(hook) = self.audit_orphan_hook.lock().unwrap().take() {
+                hook();
+            }
+            for chunk in orphans.chunks(256) {
+                if cancelled() {
+                    return Ok(changed);
+                }
+                let mut parsed: Vec<(Option<Vec<u8>>, Vec<u8>, &[u8])> = chunk
+                    .iter()
+                    .map(|ok| {
+                        let parts = split_key(ok);
+                        let mail_key = (parts.len() == 5).then(|| {
+                            Self::record_key(
+                                &String::from_utf8_lossy(parts[1]),
+                                "Mail",
+                                &String::from_utf8_lossy(parts[4]),
+                            )
+                        });
+                        let mut list_key = Vec::with_capacity(
+                            list_prefix.len() + ok.len().saturating_sub(searchb_prefix.len()),
+                        );
+                        list_key.extend_from_slice(&list_prefix);
+                        if ok.len() > searchb_prefix.len() {
+                            list_key.extend_from_slice(&ok[searchb_prefix.len()..]);
+                        }
+                        (mail_key, list_key, ok.as_ref())
+                    })
+                    .collect();
+                parsed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
+                let deleted_any = self.retrying(|| {
+                    let tx = self.tx();
+                    let mut removed = false;
+                    let mut locked_mail: Option<&[u8]> = None;
+                    for (mail_key, list_key, ok) in &parsed {
+                        if let Some(mk) = mail_key.as_deref() {
+                            if locked_mail != Some(mk) {
+                                let _ = tx.get_for_update(mk, true)?;
+                                locked_mail = Some(mk);
+                            }
+                        }
+                        if tx.get_for_update(*ok, true)?.is_none() {
+                            continue;
+                        }
+                        if tx.get(list_key)?.is_some() {
+                            continue;
+                        }
+                        tx.delete(*ok)?;
+                        removed = true;
+                    }
+                    self.commit(tx)?;
+                    Ok(removed)
+                })?;
+                if deleted_any {
+                    changed = true;
+                }
+            }
+        }
+        if !dirty.is_empty() {
+            let items: Vec<(String, String)> = dirty.into_iter().collect();
+            for chunk in items.chunks(256) {
+                if cancelled() {
+                    return Ok(changed);
+                }
+                let tx = self.tx();
+                for (account, id) in chunk {
+                    tx.put(key(&["body-reindex", account, id]), b"1")?;
+                }
+                tx.commit()?;
+            }
+            if self.index_bodies_set_aside(cancelled)? {
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
     /// Versions 0.6.2 and 0.6.3 already assigned conversations but wrote no search postings.
     /// Keep a separate checkpoint, sharing the locked re-list and retry path.
@@ -5734,14 +6442,20 @@ impl Store {
                     } else {
                         incomplete_sender_set = true;
                     }
+                    let raw_date = val(&v, "/date");
                     let entry = Entry {
                         id: val(&v, "/id"),
                         title: val(&v, "/title"),
                         subtitle: sender.clone(),
-                        meta: val(&v, "/date").chars().take(10).collect(),
+                        meta: raw_date.chars().take(10).collect(),
+                        received: raw_date,
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
                         pinned: v["pinned"] == true,
+                        attach: v["attach"] == true,
+                        importance: crate::list_sort::parse_importance(&val(&v, "/importance")),
+                        size: v["size"].as_u64().unwrap_or(0),
+                        to: val(&v, "/to"),
                         preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
@@ -5763,6 +6477,9 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.attach |= entry.attach;
+                            r.importance = r.importance.max(entry.importance);
+                            r.size = r.size.saturating_add(entry.size);
                             r.suspicious |= entry.suspicious;
                             r.verdict_known &= entry.verdict_known;
                             r.authorship = r.authorship.merge_conservative(entry.authorship);
@@ -5796,14 +6513,20 @@ impl Store {
                         incomplete_sender_set = true;
                     }
                     let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                    let raw_date = val(&v, "/date");
                     let entry = Entry {
                         id: val(&v, "/id"),
                         title: val(&v, "/title"),
                         subtitle: sender.clone(),
-                        meta: val(&v, "/date").chars().take(10).collect(),
+                        meta: raw_date.chars().take(10).collect(),
+                        received: raw_date,
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
                         pinned: v["pinned"] == true,
+                        attach: v["attach"] == true,
+                        importance: crate::list_sort::parse_importance(&val(&v, "/importance")),
+                        size: v["size"].as_u64().unwrap_or(0),
+                        to: val(&v, "/to"),
                         preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
@@ -5825,6 +6548,9 @@ impl Store {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
                             r.pinned |= entry.pinned;
+                            r.attach |= entry.attach;
+                            r.importance = r.importance.max(entry.importance);
+                            r.size = r.size.saturating_add(entry.size);
                             r.suspicious |= entry.suspicious;
                             r.verdict_known &= entry.verdict_known;
                             r.authorship = r.authorship.merge_conservative(entry.authorship);
@@ -6672,11 +7398,20 @@ impl Store {
         brief["authorship"] = json!(authorship.as_str());
         brief["policyClassified"] = json!(true);
         let encoded = self.pack(&brief);
+        let brief_tag = crate::body_index::brief_fingerprint(&encoded);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
         tx.delete(key(&["unindexable", account, id]))?;
         for k in keys {
             tx.put(k, &summary_key)?;
+        }
+        let body_keys = self.body_search_keys(account, id, msg);
+        if !body_keys.is_empty() {
+            let base = crate::body_index::base_hmac(&self.search_key);
+            let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+            for k in body_keys {
+                tx.put(k, &bloom)?;
+            }
         }
         if !counted {
             self.count(tx, account, msg, &group, 1)?;
@@ -6854,14 +7589,20 @@ impl Store {
     }
     /// A mail list row from a message's summary.
     fn entry(v: &Value) -> Entry {
+        let raw_date = val(v, "/date");
         Entry {
             id: val(v, "/id"),
             title: val(v, "/title"),
             subtitle: val(v, "/sender"),
-            meta: val(v, "/date").chars().take(10).collect(),
+            meta: raw_date.chars().take(10).collect(),
+            received: raw_date,
             unread: v["read"] != true,
             flagged: v["flagged"] == true,
             pinned: v["pinned"] == true,
+            attach: v["attach"] == true,
+            importance: crate::list_sort::parse_importance(&val(v, "/importance")),
+            size: v["size"].as_u64().unwrap_or(0),
+            to: val(v, "/to"),
             preview: mail_preview(v),
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
@@ -6871,6 +7612,628 @@ impl Store {
             authorship: crate::avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
             ..Default::default()
         }
+    }
+    /// Like [`Self::mail_from`], applying any [`crate::list_sort::MailSort`].
+    /// Default `(Date, Desc)` delegates directly to the cursor-indexed fast path.
+    /// `(Date, Asc)` walks pinned messages from the front and unpinned messages
+    /// in reverse index order in O(PAGE). Other fields sort bounded folder
+    /// summaries in memory using `compare_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mail_sorted(
+        &self,
+        account: &str,
+        folder: &str,
+        query: &str,
+        start: Start,
+        page: usize,
+        flagged: bool,
+        label: bool,
+        tab: Option<&str>,
+        sort: crate::list_sort::MailSort,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        if sort.is_default() {
+            return self.mail_from(account, folder, query, start, flagged, label, tab, cancelled);
+        }
+        if !query.trim().is_empty() {
+            let scope = if label {
+                Scope::Label(folder.into())
+            } else if flagged {
+                Scope::Folder("@star".into())
+            } else {
+                Scope::Folder(folder.into())
+            };
+            return Ok(self
+                .search_mail_sorted(account, &scope, &crate::search::parse(query)?, start, page, sort, cancelled)?
+                .0);
+        }
+        let tab = if flagged || label { None } else { tab.and_then(crate::focused::normalize) };
+        let snapshot = self.db.snapshot();
+        let indexed = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
+        let prefix = match tab {
+            Some(t) if indexed => key(&["tablist", account, folder, t]),
+            _ => key(&[
+                if label { "label" } else { "list" },
+                account,
+                if flagged { "@star" } else { folder },
+            ]),
+        };
+        let need_folder = flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8");
+        let load_entry = |ptr: &[u8]| -> Result<Option<Entry>> {
+            let Some(bytes) = snapshot.get(ptr)? else {
+                return Ok(None);
+            };
+            let v = self.unpack(&bytes)?;
+            let mut entry = Self::entry(&v);
+            if tab.is_some_and(|t| t != entry.tab) {
+                return Ok(None);
+            }
+            if need_folder {
+                entry.folder = val(&v, "/folder");
+                if entry.folder.is_empty() {
+                    if let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &entry.id))? {
+                        if let Ok(m) = self.unpack(&raw) {
+                            entry.folder = val(&m, "/folder");
+                        }
+                    }
+                }
+            }
+            entry.categories = self.brief_categories(&snapshot, account, &v)?;
+            Ok(Some(entry))
+        };
+        // Fast path for Date ascending: pinned items sit at the start of the
+        // index (sort_key first byte < 'c'), unpinned sit at the end in newest-first
+        // order, so reverse iteration yields oldest-first in O(PAGE) time.
+        if sort.field == crate::list_sort::SortField::Date && sort.dir == crate::list_sort::SortDir::Asc {
+            let mut pinned = Vec::new();
+            let mut p_bounds = ReadOptions::default();
+            p_bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            for hit in snapshot.iterator_opt(IteratorMode::Start, p_bounds) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (k, ptr) = hit?;
+                let parts = split_key(&k);
+                let sort_part = parts.get(parts.len().saturating_sub(2)).copied().unwrap_or(&[]);
+                if sort_part.first().is_none_or(|b| *b >= b'c') {
+                    break;
+                }
+                if let Some(entry) = load_entry(&ptr)? {
+                    if entry.pinned {
+                        pinned.push(entry);
+                    }
+                }
+            }
+            pinned.sort_by(|a, b| crate::list_sort::compare_entries(a, b, sort));
+            let skip = page.saturating_mul(PAGE);
+            let mut out = Vec::new();
+            let mut skipped = 0usize;
+            for entry in pinned {
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(entry);
+                if out.len() > PAGE {
+                    return Ok(out);
+                }
+            }
+            let mut r_bounds = ReadOptions::default();
+            r_bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            for hit in snapshot.iterator_opt(IteratorMode::End, r_bounds) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (_, ptr) = hit?;
+                let Some(entry) = load_entry(&ptr)? else {
+                    continue;
+                };
+                if entry.pinned {
+                    continue;
+                }
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                out.push(entry);
+                if out.len() > PAGE {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        // Full-folder compact sort (no artificial row cap): extract only compact
+        // sort keys across every message in the folder, select the requested page
+        // in O(N), and hydrate full `Entry` structs only for the `PAGE + 1` winners.
+        let need_cats = sort.field == crate::list_sort::SortField::Category;
+        let mut keys: Vec<(CompactSortKey, Box<[u8]>)> = Vec::new();
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            let (_, ptr) = hit?;
+            let Some(bytes) = snapshot.get(&ptr)? else {
+                continue;
+            };
+            let b: SortBrief = self.unpack_as(&bytes)?;
+            let member_tab = crate::focused::normalize(&b.tab).unwrap_or(crate::focused::FOCUSED);
+            if tab.is_some_and(|t| t != member_tab) {
+                continue;
+            }
+            let first_cat = if need_cats {
+                self.first_brief_category_name(&snapshot, account, &b.categories)?
+            } else {
+                String::new()
+            };
+            keys.push((CompactSortKey::from_brief(&b, sort.field, first_cat), ptr));
+        }
+        let skip = page.saturating_mul(PAGE);
+        let winners = select_sorted_page(&mut keys, skip, PAGE + 1, sort, |x| &x.0);
+        let mut out = Vec::with_capacity(winners.len());
+        for (_, ptr) in winners {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            if let Some(entry) = load_entry(&ptr)? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+    /// Hydrates a single conversation summary (and its children when `tag == expanded`)
+    /// from its `conv` index, matching [`Self::conversations_tab`].
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_conversation(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, rocksdb::TransactionDB>,
+        account: &str,
+        folder: &str,
+        tag: &str,
+        lead_pinned: bool,
+        tab: Option<&str>,
+        use_tab_index: bool,
+        expanded: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(Entry, Vec<Entry>)>> {
+        let (total, unread) = counts(snapshot.get(key(&["convstat", account, folder, tag]))?);
+        let members = key(&["conv", account, folder, tag]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
+        let (mut row, mut children, mut senders, mut ids) =
+            (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+        let mut sender_addrs = std::collections::HashSet::<String>::new();
+        let mut incomplete_sender_set = false;
+        let mut tab_unread = false;
+        for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            if cancelled() {
+                return Ok(None);
+            }
+            let (k, summary) = member?;
+            let parts = split_key(&k);
+            let Some(id_bytes) = parts.get(5) else {
+                continue;
+            };
+            let id_str = String::from_utf8_lossy(id_bytes).into_owned();
+            if let Some(t) = tab {
+                if ids.len() >= MEMBERS_READ && use_tab_index {
+                    let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+                    if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
+                        ids.push(id_str);
+                        incomplete_sender_set = true;
+                        if !tab_unread && (total == 0 || unread > 0) {
+                            if let Some(bytes) = snapshot.get(summary)? {
+                                let v = self.unpack(&bytes)?;
+                                tab_unread |= v["read"] != true;
+                            }
+                        }
+                        continue;
+                    }
+                    if snapshot.get(key(&["list", account, folder, &sort, &id_str]))?.is_some() {
+                        continue;
+                    }
+                }
+                let Some(bytes) = snapshot.get(summary)? else {
+                    incomplete_sender_set = true;
+                    continue;
+                };
+                let v = self.unpack(&bytes)?;
+                let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                if member_tab != t {
+                    continue;
+                }
+                ids.push(id_str);
+                tab_unread |= v["read"] != true;
+                if ids.len() > MEMBERS_READ {
+                    incomplete_sender_set = true;
+                    continue;
+                }
+                let sender = val(&v, "/sender");
+                if !sender.is_empty() && !senders.contains(&sender) {
+                    senders.push(sender.clone());
+                }
+                let raw_addr = val(&v, "/address");
+                if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                    sender_addrs.insert(norm);
+                } else {
+                    incomplete_sender_set = true;
+                }
+                let raw_date = val(&v, "/date");
+                let entry = Entry {
+                    id: val(&v, "/id"),
+                    title: val(&v, "/title"),
+                    subtitle: sender.clone(),
+                    meta: raw_date.chars().take(10).collect(),
+                    received: raw_date,
+                    unread: v["read"] != true,
+                    flagged: v["flagged"] == true,
+                    pinned: v["pinned"] == true,
+                    attach: v["attach"] == true,
+                    importance: crate::list_sort::parse_importance(&val(&v, "/importance")),
+                    size: v["size"].as_u64().unwrap_or(0),
+                    to: val(&v, "/to"),
+                    preview: mail_preview(&v),
+                    conversation: tag.to_owned(),
+                    count: 1,
+                    child: true,
+                    members: vec![],
+                    address: raw_addr,
+                    sender_name: sender,
+                    categories: self.brief_categories(snapshot, account, &v)?,
+                    tab: member_tab.to_owned(),
+                    folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                    suspicious: v["suspicious"] == true,
+                    verdict_known: v["verdictKnown"] == true,
+                    authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
+                    ..Default::default()
+                };
+                match &mut row {
+                    None => row = Some(Entry { child: false, ..entry.clone() }),
+                    Some(r) => {
+                        r.unread |= entry.unread;
+                        r.flagged |= entry.flagged;
+                        r.pinned |= entry.pinned;
+                        r.attach |= entry.attach;
+                        r.importance = r.importance.max(entry.importance);
+                        r.size = r.size.saturating_add(entry.size);
+                        r.suspicious |= entry.suspicious;
+                        r.verdict_known &= entry.verdict_known;
+                        r.authorship = r.authorship.merge_conservative(entry.authorship);
+                        for c in &entry.categories {
+                            if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                                r.categories.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                children.push(entry);
+            } else {
+                ids.push(id_str);
+                if ids.len() > MEMBERS_READ {
+                    incomplete_sender_set = true;
+                    continue;
+                }
+                let Some(bytes) = snapshot.get(summary)? else {
+                    incomplete_sender_set = true;
+                    continue;
+                };
+                let v = self.unpack(&bytes)?;
+                let sender = val(&v, "/sender");
+                if !sender.is_empty() && !senders.contains(&sender) {
+                    senders.push(sender.clone());
+                }
+                let raw_addr = val(&v, "/address");
+                if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                    sender_addrs.insert(norm);
+                } else {
+                    incomplete_sender_set = true;
+                }
+                let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                let raw_date = val(&v, "/date");
+                let entry = Entry {
+                    id: val(&v, "/id"),
+                    title: val(&v, "/title"),
+                    subtitle: sender.clone(),
+                    meta: raw_date.chars().take(10).collect(),
+                    received: raw_date,
+                    unread: v["read"] != true,
+                    flagged: v["flagged"] == true,
+                    pinned: v["pinned"] == true,
+                    attach: v["attach"] == true,
+                    importance: crate::list_sort::parse_importance(&val(&v, "/importance")),
+                    size: v["size"].as_u64().unwrap_or(0),
+                    to: val(&v, "/to"),
+                    preview: mail_preview(&v),
+                    conversation: tag.to_owned(),
+                    count: 1,
+                    child: true,
+                    members: vec![],
+                    address: raw_addr,
+                    sender_name: sender,
+                    categories: self.brief_categories(snapshot, account, &v)?,
+                    tab: member_tab.to_owned(),
+                    folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                    suspicious: v["suspicious"] == true,
+                    verdict_known: v["verdictKnown"] == true,
+                    authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
+                    ..Default::default()
+                };
+                match &mut row {
+                    None => row = Some(Entry { child: false, ..entry.clone() }),
+                    Some(r) => {
+                        r.unread |= entry.unread;
+                        r.flagged |= entry.flagged;
+                        r.pinned |= entry.pinned;
+                        r.attach |= entry.attach;
+                        r.importance = r.importance.max(entry.importance);
+                        r.size = r.size.saturating_add(entry.size);
+                        r.suspicious |= entry.suspicious;
+                        r.verdict_known &= entry.verdict_known;
+                        r.authorship = r.authorship.merge_conservative(entry.authorship);
+                        for c in &entry.categories {
+                            if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                                r.categories.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                children.push(entry);
+            }
+        }
+        let Some(mut row) = row else { return Ok(None) };
+        if tab.is_some() {
+            row.count = ids.len();
+            row.unread = tab_unread;
+        } else {
+            row.count = if total > 0 { total as usize } else { ids.len() };
+            row.unread = if total > 0 { unread > 0 } else { row.unread };
+        }
+        if tab.is_none() || use_tab_index {
+            row.pinned |= lead_pinned;
+        }
+        row.members = ids;
+        if row.count > MEMBERS_READ {
+            incomplete_sender_set = true;
+        }
+        row.mixed_senders = sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
+        if senders.len() > 1 {
+            let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            if senders.len() > 3 {
+                names.push_str("; …");
+            }
+            row.subtitle = names;
+        }
+        let expand_children = if children.len() > 1 && tag == expanded {
+            children
+        } else {
+            vec![]
+        };
+        Ok(Some((row, expand_children)))
+    }
+    /// Like [`Self::conversations_tab`], applying any [`crate::list_sort::MailSort`]
+    /// across the entire folder in a single cancellable pass (zero conversation cap)
+    /// and hydrating only the `PAGE + 1` conversations shown on `page`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conversations_sorted(
+        &self,
+        account: &str,
+        folder: &str,
+        page: usize,
+        expanded: &str,
+        tab: Option<&str>,
+        sort: crate::list_sort::MailSort,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        if sort.is_default() {
+            return self.conversations_tab(account, folder, page, expanded, tab, cancelled);
+        }
+        let tab = tab.and_then(crate::focused::normalize);
+        let snapshot = self.db.snapshot();
+        let use_tab_index = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
+        let prefix = match (tab, use_tab_index) {
+            (Some(t), true) => key(&["tabthread", account, folder, t]),
+            _ => key(&["thread", account, folder]),
+        };
+        let tag_index = if use_tab_index { 5 } else { 4 };
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+
+        let skip = page.saturating_mul(PAGE);
+        // Zero-decrypt fast path for Date ascending when the tab index covers the folder:
+        // the `thread`/`tabthread` key itself carries each conversation's newest sort key
+        // and pin bit, so we select the `PAGE + 1` conversation tags before reading any brief.
+        if sort.field == crate::list_sort::SortField::Date
+            && sort.dir == crate::list_sort::SortDir::Asc
+            && (tab.is_none() || use_tab_index)
+        {
+            let mut seen = std::collections::HashSet::<String>::new();
+            let mut convs: Vec<(bool, Vec<u8>, String)> = Vec::new();
+            for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (k, _) = hit?;
+                let parts = split_key(&k);
+                let Some(tag_b) = parts.get(tag_index) else {
+                    continue;
+                };
+                let tag = String::from_utf8_lossy(tag_b).into_owned();
+                if !seen.insert(tag.clone()) {
+                    continue;
+                }
+                let sort_part = parts.get(tag_index - 1).copied().unwrap_or(&[]);
+                let lead_pinned = sort_part.first().is_some_and(|b| *b < b'c');
+                convs.push((lead_pinned, sort_part.to_vec(), tag));
+            }
+            // Pinned first; within each group, larger inverted sort key = older first!
+            let cmp = |a: &(bool, Vec<u8>, String), b: &(bool, Vec<u8>, String)| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            };
+            let end = (skip + PAGE + 1).min(convs.len());
+            if skip >= convs.len() {
+                return Ok(vec![]);
+            }
+            if end > 0 {
+                convs.select_nth_unstable_by(end - 1, cmp);
+            }
+            if skip > 0 {
+                convs[..end].select_nth_unstable_by(skip, cmp);
+            }
+            convs[skip..end].sort_by(cmp);
+            let mut out = Vec::new();
+            for (lead_pinned, _, tag) in convs.into_iter().skip(skip).take(PAGE + 1) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                if let Some((row, children)) = self.hydrate_conversation(
+                    &snapshot,
+                    account,
+                    folder,
+                    &tag,
+                    lead_pinned,
+                    tab,
+                    use_tab_index,
+                    expanded,
+                    cancelled,
+                )? {
+                    out.push(row);
+                    out.extend(children);
+                }
+            }
+            return Ok(out);
+        }
+
+        // Single-pass full-folder conversation key aggregation (no 2,000 cap).
+        let need_cats = sort.field == crate::list_sort::SortField::Category;
+        let mut by_tag: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut convs: Vec<(CompactSortKey, String, bool)> = Vec::new();
+        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            let (k, ptr) = hit?;
+            let parts = split_key(&k);
+            let Some(tag_b) = parts.get(tag_index) else {
+                continue;
+            };
+            let tag = String::from_utf8_lossy(tag_b).into_owned();
+            let sort_part = parts.get(tag_index - 1).copied().unwrap_or(&[]);
+            let lead_pinned = (tab.is_none() || use_tab_index)
+                && sort_part.first().is_some_and(|b| *b < b'c');
+            let Some(bytes) = snapshot.get(&ptr)? else {
+                continue;
+            };
+            let b: SortBrief = self.unpack_as(&bytes)?;
+            let member_tab = crate::focused::normalize(&b.tab).unwrap_or(crate::focused::FOCUSED);
+            if tab.is_some_and(|t| t != member_tab) {
+                continue;
+            }
+            if let Some(&idx) = by_tag.get(&tag) {
+                let (ck, _, lp) = &mut convs[idx];
+                *lp |= lead_pinned;
+                ck.pinned |= b.pinned || lead_pinned;
+                match sort.field {
+                    crate::list_sort::SortField::Size => {
+                        ck.num = ck.num.saturating_add(b.size as i64);
+                    }
+                    crate::list_sort::SortField::Importance => {
+                        ck.num = ck.num.max(crate::list_sort::parse_importance(&b.importance) as i64);
+                    }
+                    crate::list_sort::SortField::Flagged => {
+                        ck.num |= i64::from(b.flagged);
+                    }
+                    crate::list_sort::SortField::Attachments => {
+                        ck.num |= i64::from(b.attach);
+                    }
+                    crate::list_sort::SortField::Read => {
+                        ck.num |= i64::from(!b.read);
+                    }
+                    crate::list_sort::SortField::Category if ck.text.is_empty() => {
+                        let first_cat = self.first_brief_category_name(&snapshot, account, &b.categories)?;
+                        if !first_cat.is_empty() {
+                            ck.text = crate::search::normalize(first_cat.trim());
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let first_cat = if need_cats {
+                    self.first_brief_category_name(&snapshot, account, &b.categories)?
+                } else {
+                    String::new()
+                };
+                let mut ck = CompactSortKey::from_brief(&b, sort.field, first_cat);
+                ck.pinned |= lead_pinned;
+                let idx = convs.len();
+                by_tag.insert(tag.clone(), idx);
+                convs.push((ck, tag, lead_pinned));
+            }
+        }
+        let winners = select_sorted_page(&mut convs, skip, PAGE + 1, sort, |x| &x.0);
+        let mut out = Vec::new();
+        for (_, tag, lead_pinned) in winners {
+            if cancelled() {
+                return Ok(vec![]);
+            }
+            if let Some((row, children)) = self.hydrate_conversation(
+                &snapshot,
+                account,
+                folder,
+                &tag,
+                lead_pinned,
+                tab,
+                use_tab_index,
+                expanded,
+                cancelled,
+            )? {
+                out.push(row);
+                out.extend(children);
+            }
+        }
+        Ok(out)
+    }
+    /// Like [`Self::search_mail_checked`], applying any [`crate::list_sort::MailSort`]
+    /// across EVERY matching message (no 2,000-result cap) in a single cancellable pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_mail_sorted<'c>(
+        &self,
+        account: &str,
+        scope: &Scope,
+        filter: &crate::search::Filter,
+        start: impl Into<Start<'c>>,
+        page: usize,
+        sort: crate::list_sort::MailSort,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<Entry>, bool)> {
+        if sort.is_default() {
+            return self.search_mail_checked(account, scope, filter, start, cancelled);
+        }
+        self.search_mail_impl(account, scope, filter, Start::Page(0), Some((page, sort)), cancelled)
+    }
+    /// Resolves only the first visible category name for `SortField::Category` without
+    /// unpacking a full `serde_json::Value`.
+    fn first_brief_category_name(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, rocksdb::TransactionDB>,
+        account: &str,
+        brief_cats: &[String],
+    ) -> Result<String> {
+        let mut names: Vec<String> = brief_cats.to_vec();
+        if let Some(raw) = snapshot.get(key(&["categories", account]))? {
+            if let Ok(cats) = serde_json::from_value::<Vec<crate::categories::Category>>(self.unpack(&raw)?) {
+                let mut filtered = Vec::new();
+                for name in names {
+                    if cats.iter().any(|c| crate::categories::same_name(&c.name, &name)) {
+                        filtered.push(name);
+                    }
+                }
+                names = filtered;
+            }
+        }
+        Ok(names.into_iter().next().unwrap_or_default())
     }
     /// The account's mail folders that hold messages, found by skipping
     /// from one folder's list entries to the next: a seek per folder.
@@ -6899,14 +8262,14 @@ impl Store {
             }
         }
     }
-    fn candidates_in(
+    fn candidates_in_counted(
         &self,
         ns: &str,
         account: &str,
         folder: &str,
         tokens: &BTreeSet<String>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, usize)> {
         let mut best = key(&["list", account, folder]);
         let mut smallest = usize::MAX;
         for token in tokens.iter().take(128) {
@@ -6923,31 +8286,107 @@ impl Store {
                 break;
             }
         }
-        Some(best)
+        Some((best, smallest))
     }
-    /// The index entries to read for a search of one folder: with words to
-    /// look for, the posting list of their rarest trigram (probing a few
-    /// entries per trigram); otherwise the folder's whole list. While the v2
-    /// migration is still running, also probes legacy v1 postings through the
-    /// index with un-normalized query tokens so pure-ASCII and exact v1 queries
-    /// stay fast without a folder scan. None once `cancelled`.
-    fn candidates(
+    /// The index sources to read for a search of one folder: picks the narrowest
+    /// index path across `search2` (`from:`, `subject:`, free words) and compact
+    /// per-message Bloom records in `searchb` (`body:` and free words).
+    /// Multi-word queries where one word is in the subject and another is in the
+    /// body always match because each free word probes the union of `search2`
+    /// and `searchb`. Returns `None` once `cancelled`.
+    fn candidates_for_filter(
         &self,
         account: &str,
         folder: &str,
-        tokens: &BTreeSet<String>,
+        filter: &crate::search::Filter,
         legacy_tokens: &BTreeSet<String>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<Vec<Vec<u8>>> {
-        let mut out = vec![self.candidates_in("search2", account, folder, tokens, cancelled)?];
+    ) -> Option<Vec<CandidateSource>> {
+        let mut best_header: Option<(Vec<u8>, usize)> = None;
+        for term in filter.from.iter().chain(&filter.subject) {
+            let toks = self.tokens(term);
+            if toks.is_empty() {
+                continue;
+            }
+            let (p, n) = self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
+            if best_header.as_ref().is_none_or(|(_, cur)| n < *cur) {
+                best_header = Some((p, n));
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let mut out: Vec<CandidateSource> = Vec::new();
+        // If `from:` or `subject:` already gives an empty or small posting list (< 16),
+        // `search2` alone beats scanning `searchb` Bloom filters.
+        if let Some((p, n)) = &best_header {
+            if *n < 16 {
+                out.push(CandidateSource::Prefix(p.clone()));
+            }
+        }
+        if out.is_empty() && !filter.body.is_empty() {
+            // Every `body:` term MUST appear in the body: combine all their trigrams
+            // into a single Bloom check so false positives stay near zero.
+            let mut body_tris = Vec::new();
+            for term in &filter.body {
+                for tri in crate::body_index::query_trigrams(term) {
+                    if !body_tris.contains(&tri) {
+                        body_tris.push(tri);
+                    }
+                }
+            }
+            if !body_tris.is_empty() {
+                out.push(CandidateSource::BodyBloom {
+                    prefix: key(&["searchb", account, folder]),
+                    trigrams: body_tris,
+                });
+            }
+        }
+        if out.is_empty() && !filter.words.is_empty() {
+            // Pick the free word with the smallest `search2` posting count (breaking ties
+            // by most trigrams so the Bloom filter has the lowest false-positive rate).
+            let mut best_word: Option<(Vec<u8>, usize, Vec<String>)> = None;
+            for term in &filter.words {
+                let tris = crate::body_index::query_trigrams(term);
+                if tris.is_empty() {
+                    continue;
+                }
+                let toks = self.tokens(term);
+                let (p2, n2) = self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
+                let better = match &best_word {
+                    None => true,
+                    Some((_, cur_n, cur_tris)) => {
+                        n2 < *cur_n || (n2 == *cur_n && tris.len() > cur_tris.len())
+                    }
+                };
+                if better {
+                    best_word = Some((p2, n2, tris));
+                }
+            }
+            if let Some((p2, n2, tris)) = best_word {
+                if n2 > 0 {
+                    out.push(CandidateSource::Prefix(p2));
+                }
+                out.push(CandidateSource::BodyBloom {
+                    prefix: key(&["searchb", account, folder]),
+                    trigrams: tris,
+                });
+            }
+        }
+        if out.is_empty() {
+            if let Some((p, _)) = best_header {
+                out.push(CandidateSource::Prefix(p));
+            } else {
+                out.push(CandidateSource::Prefix(key(&["list", account, folder])));
+            }
+        }
         if !self.search_v2_ready.load(Ordering::Acquire)
             && !legacy_tokens.is_empty()
             && self.rows(key(&["search", account, folder])).next().is_some()
         {
-            out.push(self.candidates_in("search", account, folder, legacy_tokens, cancelled)?);
+            let (p, _) = self.candidates_in_counted("search", account, folder, legacy_tokens, cancelled)?;
+            out.push(CandidateSource::Prefix(p));
         }
-        out.sort();
-        out.dedup();
         Some(out)
     }
     /// Mail matching a parsed search, newest first, a page of `PAGE` (and one
@@ -6975,33 +8414,43 @@ impl Store {
         start: impl Into<Start<'c>>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Entry>, bool)> {
+        self.search_mail_impl(account, scope, filter, start.into(), None, cancelled)
+    }
+    fn search_mail_impl<'c>(
+        &self,
+        account: &str,
+        scope: &Scope,
+        filter: &crate::search::Filter,
+        start: Start<'c>,
+        sorted: Option<(usize, crate::list_sort::MailSort)>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<Entry>, bool)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
-        let start = start.into();
-        let terms: Vec<&str> = filter.indexed_terms().map(String::as_str).collect();
-        let mut tokens = BTreeSet::new();
-        for term in &terms {
-            tokens.extend(self.tokens(term));
-        }
         let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
+        let body_ready = self.search_body_ready.load(Ordering::Acquire);
         let mut legacy_tokens = BTreeSet::new();
-        if !v2_ready && !terms.is_empty() {
+        if !v2_ready {
             for term in filter.legacy_indexed_terms() {
                 legacy_tokens.extend(self.legacy_tokens(term));
             }
         }
-        let mut prefixes: Vec<Vec<u8>> = vec![];
+        let mut sources: Vec<CandidateSource> = vec![];
         match scope {
-            Scope::Label(label) => prefixes.push(key(&["label", account, label])),
-            Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
-            Scope::All if filter.flagged => prefixes.push(key(&["list", account, "@star"])),
-            Scope::Folder(f) => match self.candidates(account, f, &tokens, &legacy_tokens, cancelled) {
-                Some(ps) => prefixes.extend(ps),
+            Scope::Label(label) => sources.push(CandidateSource::Prefix(key(&["label", account, label]))),
+            Scope::Folder(f) if f == "@star" => {
+                sources.push(CandidateSource::Prefix(key(&["list", account, "@star"])));
+            }
+            Scope::All if filter.flagged => {
+                sources.push(CandidateSource::Prefix(key(&["list", account, "@star"])));
+            }
+            Scope::Folder(f) => match self.candidates_for_filter(account, f, filter, &legacy_tokens, cancelled) {
+                Some(ps) => sources.extend(ps),
                 None => return Ok((vec![], false)),
             },
             Scope::All => {
                 for f in self.mail_folders(account, cancelled)? {
-                    match self.candidates(account, &f, &tokens, &legacy_tokens, cancelled) {
-                        Some(ps) => prefixes.extend(ps),
+                    match self.candidates_for_filter(account, &f, filter, &legacy_tokens, cancelled) {
+                        Some(ps) => sources.extend(ps),
                         None => return Ok((vec![], false)),
                     }
                 }
@@ -7019,6 +8468,7 @@ impl Store {
             Start::After(cursor) => (0, Some(cursor.0.as_slice())),
         };
         let snapshot = self.db.snapshot();
+        let base_hmac = crate::body_index::base_hmac(&self.search_key);
         type Row = std::result::Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
         let mut runs: Vec<(Box<dyn Iterator<Item = Row> + '_>, Option<(Box<[u8]>, Box<[u8]>)>)> = vec![];
         // Woken messages sort by their wake, newer than their date, so a
@@ -7048,10 +8498,13 @@ impl Store {
         // Each run's next entry, ordered by its (date, id) key tail as the
         // index orders it: the newest first across every run.
         let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
-        for prefix in prefixes {
+        for source in sources {
             if cancelled() {
                 return Ok((vec![], false));
             }
+            let prefix = match &source {
+                CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => p.clone(),
+            };
             // Newest first: `before:` is where a run starts, `after:` where it ends.
             let mut begin = match until {
                 Some(b) if b <= 0 => continue,
@@ -7071,8 +8524,34 @@ impl Store {
             if let Some(end) = end {
                 opts.set_iterate_upper_bound(end);
             }
-            let mut rows: Box<dyn Iterator<Item = Row>> =
-                Box::new(snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts));
+            let raw_iter = snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
+            let mut rows: Box<dyn Iterator<Item = Row> + '_> = match &source {
+                CandidateSource::Prefix(_) => Box::new(raw_iter),
+                CandidateSource::BodyBloom { trigrams, .. } => {
+                    let tris = trigrams.clone();
+                    let acct = account.to_owned();
+                    let hmac = base_hmac.clone();
+                    Box::new(raw_iter.filter_map(move |item| {
+                        if cancelled() {
+                            return None;
+                        }
+                        match item {
+                            Err(e) => Some(Err(e)),
+                            Ok((k, bloom)) => {
+                                let parts = split_key(&k);
+                                let id_b = parts.get(4)?;
+                                let id = std::str::from_utf8(id_b).ok()?;
+                                if crate::body_index::bloom_matches(&bloom, &hmac, &acct, id, &tris) {
+                                    let brief_ptr = key(&["brief", &acct, id]).into_boxed_slice();
+                                    Some(Ok((k, brief_ptr)))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
             if let Some((k, ptr)) = rows.next().transpose()? {
                 heads.push(Reverse((tail(&k), runs.len())));
                 runs.push((rows, Some((k, ptr))));
@@ -7085,8 +8564,22 @@ impl Store {
                     k.extend_from_slice(&(p.len() as u32).to_be_bytes());
                     k.extend_from_slice(p);
                 }
-                if let Some(ptr) = snapshot.get(&k)? {
-                    early.push(Ok((k.into_boxed_slice(), ptr.into_boxed_slice())));
+                if let Some(val_bytes) = snapshot.get(&k)? {
+                    match &source {
+                        CandidateSource::Prefix(_) => {
+                            early.push(Ok((k.into_boxed_slice(), val_bytes.into_boxed_slice())));
+                        }
+                        CandidateSource::BodyBloom { trigrams, .. } => {
+                            if let Ok(id_str) = std::str::from_utf8(id) {
+                                if crate::body_index::bloom_matches(
+                                    &val_bytes, &base_hmac, account, id_str, trigrams,
+                                ) {
+                                    let brief_ptr = key(&["brief", account, id_str]).into_boxed_slice();
+                                    early.push(Ok((k.into_boxed_slice(), brief_ptr)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(early.into_iter());
@@ -7098,7 +8591,7 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let mut incomplete = false;
+        let mut incomplete = !body_ready && filter.searches_body();
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -7335,6 +8828,7 @@ impl Store {
             }
         }
         let (mut out, mut skip) = (vec![], skip);
+        let mut sorted_hits: Vec<(CompactSortKey, Box<[u8]>, String, Vec<String>)> = Vec::new();
         // A single Proton record can occur in several sorted folder runs.
         // Identical (date, id) tails are adjacent in the merge; `seen_ids`
         // also prevents duplicate entries if two runs ever disagree on sort.
@@ -7387,22 +8881,13 @@ impl Store {
             }) {
                 continue;
             }
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            let mut entry = Self::entry(&v);
-            entry.categories = categories;
-            entry.cursor = Some(Cursor(sort));
+            let mut resolved_folder = val(&v, "/folder");
             let need_folder = *scope == Scope::All
                 || matches!(scope, Scope::Label(_))
                 || matches!(scope, Scope::Folder(f) if f == "@star")
-                || matches!(scope, Scope::Folder(f) if !entry.folder.is_empty() && entry.folder != *f);
+                || matches!(scope, Scope::Folder(f) if !resolved_folder.is_empty() && resolved_folder != *f);
             if need_folder {
-                if entry.folder.is_empty() {
-                    // Stored before summaries named their folder: the
-                    // key names it, except a flagged message's (@star) or label's,
-                    // whose folder is on the message itself.
+                if resolved_folder.is_empty() {
                     let parts = split_key(&k);
                     let ns = parts.first().copied();
                     let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
@@ -7411,20 +8896,54 @@ impl Store {
                         || ns == Some(b"deferred".as_slice())
                         || ns == Some(b"unmigrated".as_slice())
                     {
-                        match whole(&entry.id)? {
-                            Some(m) => entry.folder = val(&m, "/folder"),
+                        match whole(&val(&v, "/id"))? {
+                            Some(m) => resolved_folder = val(&m, "/folder"),
                             None => continue,
                         }
                     } else {
-                        entry.folder = folder;
+                        resolved_folder = folder;
                     }
                 }
             } else {
-                entry.folder.clear();
+                resolved_folder.clear();
             }
+            if let Some((_, sort_spec)) = sorted {
+                let ck = CompactSortKey::from_value(&v, sort_spec.field, categories.first().cloned().unwrap_or_default());
+                sorted_hits.push((ck, ptr, resolved_folder, categories));
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let mut entry = Self::entry(&v);
+            entry.categories = categories;
+            entry.cursor = Some(Cursor(sort));
+            entry.folder = resolved_folder;
             out.push(entry);
             if out.len() > PAGE {
                 break;
+            }
+        }
+        if let Some((page, sort_spec)) = sorted {
+            if cancelled() {
+                return Ok((vec![], false));
+            }
+            let page_skip = page.saturating_mul(PAGE);
+            let winners = select_sorted_page(&mut sorted_hits, page_skip, PAGE + 1, sort_spec, |x| &x.0);
+            for (_, ptr, resolved_folder, categories) in winners {
+                if cancelled() {
+                    return Ok((vec![], false));
+                }
+                let Some(bytes) = snapshot.get(&ptr)? else {
+                    continue;
+                };
+                if let Ok(v) = self.unpack(&bytes) {
+                    let mut entry = Self::entry(&v);
+                    entry.categories = categories;
+                    entry.folder = resolved_folder;
+                    out.push(entry);
+                }
             }
         }
         Ok((out, incomplete))
@@ -7523,42 +9042,99 @@ impl Store {
             ok = from.is_none_or(|a| stamp >= a) && until.is_none_or(|b| stamp < b);
         }
         let norm = |p: &str| crate::search::normalize(&val(v, p));
-        if ok && (!f.words.is_empty() || !f.from.is_empty() || !f.subject.is_empty()) {
-            let title = if !f.words.is_empty() || !f.subject.is_empty() {
-                norm("/title")
-            } else {
-                String::new()
-            };
-            let (sender, address) = if !f.words.is_empty() || !f.from.is_empty() {
+        let mut loaded_whole: Option<Option<Value>> = None;
+        if ok && (!f.from.is_empty() || !f.subject.is_empty()) {
+            let title = if !f.subject.is_empty() { norm("/title") } else { String::new() };
+            let (sender, address) = if !f.from.is_empty() {
                 (norm("/sender"), norm("/address"))
             } else {
                 (String::new(), String::new())
             };
-            ok = f.words.iter().all(|w| title.contains(w) || sender.contains(w) || address.contains(w))
-                && f.from.iter().all(|w| sender.contains(w) || address.contains(w))
+            ok = f.from.iter().all(|w| sender.contains(w) || address.contains(w))
                 && f.subject.iter().all(|w| title.contains(w));
         }
-        if !ok || (f.to.is_empty() && !f.attachment) {
+        if ok && (!f.words.is_empty() || !f.body.is_empty()) {
+            let pending_purge = v["pendingPurge"] == true;
+            let title = if !f.words.is_empty() { norm("/title") } else { String::new() };
+            let (sender, address) = if !f.words.is_empty() {
+                (norm("/sender"), norm("/address"))
+            } else {
+                (String::new(), String::new())
+            };
+            let preview = if pending_purge {
+                String::new()
+            } else {
+                crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
+            };
+            let brief_words_ok = f.words.iter().all(|w| {
+                title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
+            });
+            let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
+            if !(brief_words_ok && brief_body_ok) {
+                if pending_purge {
+                    ok = false;
+                } else {
+                    if loaded_whole.is_none() {
+                        loaded_whole = Some(whole(&val(v, "/id"))?);
+                    }
+                    let Some(m) = loaded_whole.as_ref().and_then(Option::as_ref) else {
+                        return Ok(false);
+                    };
+                    if m["pendingPurge"].is_string() {
+                        ok = false;
+                    } else {
+                        let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        ok = f.words.iter().all(|w| {
+                            title.contains(w) || sender.contains(w) || address.contains(w) || body.contains(w)
+                        }) && f.body.iter().all(|w| body.contains(w));
+                    }
+                }
+            }
+        }
+        if !ok || (f.to.is_empty() && f.cc.is_empty() && !f.attachment) {
             return Ok(ok);
         }
-        let stored_before = v.get("to").is_none() || v.get("attach").is_none();
-        let whole = if stored_before {
-            match whole(&val(v, "/id"))? {
-                Some(m) => Some(m),
-                None => return Ok(false),
+        let need_whole_attach = f.attachment && v.get("attach").is_none();
+        let need_whole_to = !f.to.is_empty() && v.get("to").is_none();
+        let need_whole_cc = !f.cc.is_empty() && v.get("cc").is_none();
+        if need_whole_attach || need_whole_to || need_whole_cc {
+            if loaded_whole.is_none() {
+                loaded_whole = Some(whole(&val(v, "/id"))?);
             }
+            if loaded_whole.as_ref().and_then(Option::as_ref).is_none() {
+                return Ok(false);
+            }
+        }
+        let whole_ref = loaded_whole.as_ref().and_then(Option::as_ref);
+        let attach = if need_whole_attach {
+            whole_ref.is_some_and(|m| m["hasAttachments"] == true)
         } else {
-            None
+            v["attach"] == true
         };
-        let attach = whole.as_ref().map_or(v["attach"] == true, |m| m["hasAttachments"] == true);
         if f.attachment && !attach {
             return Ok(false);
         }
-        if f.to.is_empty() {
-            return Ok(true);
+        if !f.to.is_empty() {
+            let to = if need_whole_to {
+                whole_ref.map_or_else(String::new, |m| crate::search::normalize(&recipients(m)))
+            } else {
+                norm("/to")
+            };
+            if !f.to.iter().all(|w| to.contains(w)) {
+                return Ok(false);
+            }
         }
-        let to = whole.as_ref().map_or_else(|| norm("/to"), |m| crate::search::normalize(&recipients(m)));
-        Ok(f.to.iter().all(|w| to.contains(w)))
+        if !f.cc.is_empty() {
+            let cc = if need_whole_cc {
+                whole_ref.map_or_else(String::new, |m| crate::search::normalize(&cc_recipients(m)))
+            } else {
+                norm("/cc")
+            };
+            if !f.cc.iter().all(|w| cc.contains(w)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// True when `organizer_address` belongs to someone the user knows:
     /// own address, contact, correspondent, allowed/safe sender, or same
@@ -8165,6 +9741,32 @@ impl Store {
     }
     pub fn set_ribbon_hidden(&self, hidden: &str) -> Result<()> {
         self.db.put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
+        Ok(())
+    }
+    /// Reading-pane zoom percentage (70..=200, default 100).
+    pub fn mail_zoom(&self) -> Result<i32> {
+        Ok(self
+            .db
+            .get(key(&["settings", "mail-zoom"]))?
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<i32>().ok())
+            .unwrap_or(100)
+            .clamp(70, 200))
+    }
+    pub fn set_mail_zoom(&self, percent: i32) -> Result<()> {
+        let clamped = percent.clamp(70, 200);
+        self.db.put(key(&["settings", "mail-zoom"]), clamped.to_string().as_bytes())?;
+        Ok(())
+    }
+    /// Active message list sort (`field:dir`, default `date:desc`).
+    pub fn mail_sort(&self) -> Result<crate::list_sort::MailSort> {
+        Ok(self
+            .db
+            .get(key(&["settings", "mail-sort"]))?
+            .map(|bytes| crate::list_sort::MailSort::parse(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default())
+    }
+    pub fn set_mail_sort(&self, sort: crate::list_sort::MailSort) -> Result<()> {
+        self.db.put(key(&["settings", "mail-sort"]), sort.encode().as_bytes())?;
         Ok(())
     }
     /// Global privacy setting: ask before downloading remote pictures for
@@ -11669,7 +13271,7 @@ impl Store {
     }
     #[cfg(test)]
     pub fn forget_search_index(&self) -> Result<()> {
-        for ns in ["search", "search2"] {
+        for ns in ["search", "search2", "searchb"] {
             for row in self.rows(key(&[ns])) {
                 self.db.delete(row?.0)?;
             }
@@ -11677,6 +13279,137 @@ impl Store {
         self.db.delete(key(&["settings", "search-index-v2"]))?;
         self.db.delete(key(&["settings", "search-index-v2-at"]))?;
         self.search_v2_ready.store(false, Ordering::Release);
+        Ok(())
+    }
+    /// Simulates an existing profile upgraded before body indexing existed:
+    /// clears `searchb` and the body-index markers while keeping `search2`
+    /// intact, so tests can verify resumable background body reindexing.
+    #[cfg(test)]
+    pub fn forget_body_search_index(&self) -> Result<()> {
+        for ns in ["searchb", "body-reindex"] {
+            for row in self.rows(key(&[ns])) {
+                self.db.delete(row?.0)?;
+            }
+        }
+        self.db.delete(key(&["settings", "search-body-index"]))?;
+        self.db.delete(key(&["settings", "search-body-index-at"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v2"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v2-at"]))?;
+        self.search_body_ready.store(false, Ordering::Release);
+        Ok(())
+    }
+    /// Returns every raw key in the given namespace, for tests verifying that
+    /// no readable message-body plaintext appears on disk.
+    #[cfg(test)]
+    pub fn raw_namespace_keys(&self, namespace: &str) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for row in self.rows(key(&[namespace])) {
+            out.push(row?.0.into_vec());
+        }
+        Ok(out)
+    }
+    /// Deletes raw RocksDB keys directly, for concurrency/race tests.
+    #[cfg(test)]
+    pub fn delete_raw_keys_for_test(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let tx = self.tx();
+        for k in keys {
+            tx.delete(k)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// Returns the decrypted summary JSON (`brief`) for a message, for tests.
+    #[cfg(test)]
+    pub fn brief_json_for_test(&self, account: &str, id: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.db.get(key(&["brief", account, id]))? else {
+            return Ok(None);
+        };
+        Ok(Some(self.unpack(&raw)?))
+    }
+    /// Strips `size`, `importance`, and `cc` from every stored brief of `account`
+    /// to simulate a profile upgraded from before those fields existed.
+    #[cfg(test)]
+    pub fn strip_legacy_brief_fields_for_test(&self, account: &str) -> Result<()> {
+        let prefix = key(&["brief", account]);
+        let keys: Vec<(Box<[u8]>, Box<[u8]>)> = self
+            .rows(prefix)
+            .collect::<std::result::Result<_, _>>()?;
+        let tx = self.tx();
+        for (k, raw) in keys {
+            let mut v = self.unpack(&raw)?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("size");
+                obj.remove("importance");
+                obj.remove("cc");
+            }
+            tx.put(k, self.pack(&v))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// Simulates an older Bareed build writing to a profile whose body index was
+    /// already marked complete: ingests `new_id` without `searchb` or `size`/`cc`/`importance`
+    /// in `brief`, updates `existing_id`'s body & `brief` in place under the same
+    /// `(folder, sort, id)` without touching `searchb`, and inserts an orphaned `searchb`
+    /// key for a message deleted/moved by the older build.
+    #[cfg(test)]
+    pub fn simulate_older_bareed_write_for_test(
+        &self,
+        account: &str,
+        new_id: &str,
+        new_msg: Value,
+        existing_id: &str,
+        updated_body: &str,
+        orphan_folder: &str,
+        orphan_id: &str,
+    ) -> Result<()> {
+        let tx = self.tx();
+        // 1. New message written by older Bareed: record + list + legacy brief (no size/cc/importance, no searchb).
+        let mut nm = new_msg;
+        nm["id"] = json!(new_id);
+        let group = self.group(&tx, account, new_id, &nm)?;
+        let (keys, mut brief) = self.listing(account, new_id, &nm, &group);
+        if let Some(obj) = brief.as_object_mut() {
+            obj.remove("size");
+            obj.remove("importance");
+            obj.remove("cc");
+        }
+        let summary_key = key(&["brief", account, new_id]);
+        tx.put(Self::record_key(account, "Mail", new_id), self.pack(&nm))?;
+        tx.put(&summary_key, self.pack(&brief))?;
+        for k in keys {
+            tx.put(k, &summary_key)?;
+        }
+        // 2. Existing message overwritten in place under the SAME (folder, sort, id) with new body & fresh brief.
+        let ek = Self::record_key(account, "Mail", existing_id);
+        if let Some(raw) = tx.get_for_update(&ek, true)? {
+            let mut em = self.unpack(&raw)?;
+            em["body"]["content"] = json!(updated_body);
+            let egroup = self.group(&tx, account, existing_id, &em)?;
+            let (_, mut ebrief) = self.listing(account, existing_id, &em, &egroup);
+            if let Some(obj) = ebrief.as_object_mut() {
+                obj.remove("size");
+                obj.remove("importance");
+                obj.remove("cc");
+            }
+            tx.put(&ek, self.pack(&em))?;
+            tx.put(key(&["brief", account, existing_id]), self.pack(&ebrief))?;
+        }
+        // 3. Orphaned searchb key left behind after older Bareed moved/deleted a message.
+        let base = crate::body_index::base_hmac(&self.search_key);
+        let orphan_bloom = crate::body_index::encode_bloom(
+            &base,
+            account,
+            orphan_id,
+            &["orp".into()],
+            false,
+            [0u8; crate::body_index::BRIEF_TAG_LEN],
+        );
+        tx.put(
+            key(&["searchb", account, orphan_folder, &sort_key(1_700_000_000_000_000), orphan_id]),
+            orphan_bloom,
+        )?;
+        tx.commit()?;
         Ok(())
     }
     /// Simulates a profile upgraded from Bareed v1 search (before Arabic
@@ -11829,21 +13562,21 @@ impl Store {
         folder: &str,
         filter: &crate::search::Filter,
     ) -> Vec<String> {
-        let terms: Vec<&str> = filter.indexed_terms().map(String::as_str).collect();
-        let mut tokens = BTreeSet::new();
-        for term in &terms {
-            tokens.extend(self.tokens(term));
-        }
         let mut legacy = BTreeSet::new();
-        if !self.search_v2_ready.load(Ordering::Acquire) && !terms.is_empty() {
+        if !self.search_v2_ready.load(Ordering::Acquire) {
             for term in filter.legacy_indexed_terms() {
                 legacy.extend(self.legacy_tokens(term));
             }
         }
-        self.candidates(account, folder, &tokens, &legacy, &|| false)
+        self.candidates_for_filter(account, folder, filter, &legacy, &|| false)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|p| split_key(&p).first().map(|ns| String::from_utf8_lossy(ns).into_owned()))
+            .filter_map(|src| {
+                let p = match &src {
+                    CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => p,
+                };
+                split_key(p).first().map(|ns| String::from_utf8_lossy(ns).into_owned())
+            })
             .collect()
     }
     #[cfg(test)]
@@ -13020,6 +14753,7 @@ impl Store {
         tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
+        tx.delete(key(&["body-reindex", account, &id]))?;
         tx.delete(&rk)?;
         self.commit(tx)
     }
@@ -14197,6 +15931,7 @@ impl Store {
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["recheck", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
+        tx.delete(key(&["body-reindex", account, id]))?;
         ctx.dirty_deletes.insert((account.to_owned(), id.to_owned()));
         Ok(())
     }
@@ -14943,6 +16678,7 @@ impl Store {
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
+        tx.delete(key(&["body-reindex", account, id]))?;
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
@@ -17864,6 +19600,7 @@ impl Store {
         tx.delete(key(&["brief", a, id]))?;
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;
+        tx.delete(key(&["body-reindex", a, id]))?;
         Ok(())
     }
     fn apply_folder(&self, initial: &FolderJob) -> Result<Value> {

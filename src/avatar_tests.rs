@@ -14923,6 +14923,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             inbox_folder: None,
             all_folders: false,
             after: None,
+            sort: crate::list_sort::MailSort::default(),
         };
         let crate::reader::Data::List(
             stale_rows,
