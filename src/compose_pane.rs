@@ -807,7 +807,8 @@ impl DraftSession {
             || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(1)).is_empty()
             || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(2)).is_empty()
             || !self.subject.trim().is_empty()
-            || !self.files.is_empty()
+            // The pictures of a signature nobody wrote over come back with it.
+            || self.files.iter().any(|f| f.kind != AttachmentKind::InlineBody || !self.untouched())
             || (plain.trim() != self.initial_body.trim() && !plain.trim().is_empty())
     }
 

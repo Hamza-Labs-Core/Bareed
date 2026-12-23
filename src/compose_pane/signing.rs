@@ -127,7 +127,7 @@ impl DraftSession {
             .max_by_key(|r| (r.start, r.len()))
     }
     /// Nothing was written or formatted since the message was opened.
-    fn untouched(&self) -> bool {
+    pub(super) fn untouched(&self) -> bool {
         same(self.doc.blocks(), &self.initial_blocks)
     }
     /// Puts `saved` in place of the signature the message has, under the text

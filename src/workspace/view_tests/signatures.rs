@@ -73,7 +73,7 @@ fn the_chosen_way_to_reply_comes_first() {
     assert_eq!(v.tools()[..2], ["Reply", "Reply all"]);
     v.store.set_writing(&Writing { reply_all: true, ..Default::default() }).unwrap();
     signing::set_writing(v.store.writing().unwrap());
-    v.w.refresh(&v.ui).unwrap();
+    v.w.writing_changed(&v.ui).unwrap();
     v.run(Lane::List);
     v.run(Lane::Detail);
     assert_eq!(v.tools()[..2], ["Reply all", "Reply"]);

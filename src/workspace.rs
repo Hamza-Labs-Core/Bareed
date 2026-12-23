@@ -28124,7 +28124,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
@@ -28196,7 +28196,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {

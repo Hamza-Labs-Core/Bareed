@@ -10,6 +10,13 @@ const CHANGE: &str = "Edit or delete";
 pub(super) const DELETE: &str = "Delete signature";
 
 impl Workspace {
+    /// Another way to reply was chosen in Settings: the toolbar is built
+    /// again, also for a message that has not changed.
+    pub fn writing_changed(&mut self, ui: &Desktop) -> Result<()> {
+        sync_tools(ui, &[]);
+        self.refresh(ui)
+    }
+
     /// The form for the signatures of `acc`.
     pub(super) fn show_signatures(&mut self, acc: &Account, ui: &Desktop) {
         let all = acc.signature.all();

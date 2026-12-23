@@ -2807,7 +2807,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             show_writing(&ui, writing);
             with_state(|w| {
                 // The toolbar offers the chosen way to reply first.
-                if let Err(e) = w.refresh(&ui) {
+                if let Err(e) = w.writing_changed(&ui) {
                     ui.set_status(e.to_string().into());
                 }
             });
