@@ -1018,7 +1018,7 @@ impl EditorLayout {
                             // spaces at bidi boundaries (for example on either side of "10").
                             if previous.as_ref() != Some(&run.text_range()) {
                                 previous = Some(run.text_range());
-                                clusters = Some(run.visual_clusters().peekable());
+                                clusters = Some(run_clusters(run).into_iter().peekable());
                             }
                             let clusters = clusters.as_mut().unwrap();
                             let mut x = bl.content_x + grun.offset();
@@ -1026,8 +1026,8 @@ impl EditorLayout {
                             let mut text_end = x;
                             let mut start = run.text_range().end;
                             let mut end = run.text_range().start;
-                            while let Some(cluster) =
-                                clusters.next_if(|c| c.style_index() == grun.style_index())
+                            while let Some((cluster, _)) = clusters
+                                .next_if(|(_, style)| style.is_none_or(|s| s == grun.style_index()))
                             {
                                 let bytes = cluster.text_range();
                                 let slice = &block.text[bytes.clone()];
@@ -1143,6 +1143,27 @@ impl EditorLayout {
         }
         self.blocks.len().saturating_sub(1)
     }
+}
+
+/// The clusters of `run` in visual order, each with the style its glyphs are drawn in, as
+/// Parley splits a run into glyph runs: joined letters («لا», "ffi") are one glyph and take
+/// the first letter's style even where a style boundary falls inside them. `None` is for
+/// text without glyphs, which belongs to no glyph run and goes with whichever is being read.
+fn run_clusters<'a, B: parley::Brush>(run: &parley::Run<'a, B>) -> Vec<(parley::Cluster<'a, B>, Option<u16>)> {
+    let mut style = None;
+    let mut out: Vec<_> = run
+        .clusters()
+        .map(|c| {
+            if !c.is_ligature_continuation() {
+                style = c.glyphs().next().map(|_| c.style_index());
+            }
+            (c, style)
+        })
+        .collect();
+    if run.is_rtl() {
+        out.reverse();
+    }
+    out
 }
 
 /// Inserts U+200D (ZWJ) at the edges of a visual run if a style boundary split

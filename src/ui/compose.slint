@@ -154,31 +154,99 @@ component RecipientField inherits Rectangle {
     in property <int> focus-seq;
     in property <bool> busy;
     in property <string> label;
+    in property <string> placeholder;
     in property <string> value;
+    // Past this the addresses scroll, so that the subject and the message keep their room.
+    in property <length> max-field-height: 125px;
     callback edited(string);
     callback remove(int, string);
     callback focused(bool);
     property <int> selected: -1;
-    changed focus-seq => { input.focus(); }
-    changed value => {
+    property <string> selected-address;
+    property <string> announcement;
+    property <bool> menu-open;
+
+    // Rust keeps only the address still being typed in the input. A commit can leave
+    // `value` as it was ("" before and after a pasted "a@b.c,"), which `changed value`
+    // cannot see, so every edit checks too.
+    function sync-text() {
         if (input.text != root.value) {
             input.text = root.value;
-            input.set-selection-offsets(0, 0);
+            // The end of the text, where typing goes on (an offset past it means the end).
+            input.set-selection-offsets(1000000, 1000000);
         }
-        root.selected = -1;
     }
-    changed chips => { root.selected = -1; }
+    function select(index: int) {
+        root.selected = index;
+        root.selected-address = index >= 0 ? root.chips[index].address : "";
+        root.announcement = index >= 0
+            ? @tr("Recipient {} selected. Press Backspace to remove.",
+                root.chips[index].name != "" && root.chips[index].name != root.chips[index].address
+                    ? root.chips[index].name + ", " + root.chips[index].address : root.chips[index].address)
+            : "";
+    }
+    // Opening the menu takes the focus for a while; what is being typed stays as it is.
+    function open-menu(x: length, y: length) {
+        if (!input.has-focus) { input.focus(); }
+        root.menu-open = true;
+        menu.show({ x: x, y: y + scroll.content-y });
+    }
+    function reveal(top: length, tall: length) {
+        if (top + tall + 3px > scroll.visible-height - scroll.content-y) {
+            scroll.content-y = scroll.visible-height - top - tall - 3px;
+        }
+        if (top - 3px < -scroll.content-y) {
+            scroll.content-y = min(0px, 3px - top);
+        }
+    }
+
+    changed focus-seq => { input.focus(); }
+    changed value => { root.sync-text(); }
+    changed chips => {
+        // Pictures arriving later also replace the chips: keep the highlight on its address.
+        if (root.selected >= root.chips.length || (root.selected >= 0 && root.chips[root.selected].address != root.selected-address)) {
+            root.select(-1);
+        }
+    }
     horizontal-stretch: 1;
-    min-height: 32px;
+    min-width: 160px;
+    // How the addresses wrap follows from the width, which the layout around this gives along
+    // with the height: copied when it changes, so that the layout never waits for itself.
+    property <length> wanted: clamp(bar.preferred-height, 32px, max(32px, root.max-field-height));
+    property <length> tall: 32px;
+    changed wanted => { root.tall = root.wanted; }
+    init => { root.tall = root.wanted; }
+    min-height: root.tall;
+    preferred-height: root.tall;
+    max-height: root.tall;
     background: Colors.paper;
     border-radius: 4px;
     border-width: input.has-focus ? 2px : 1px;
     border-color: input.has-focus ? Colors.accent : Colors.edge;
-    TouchArea {
-        mouse-cursor: text;
-        clicked => { root.selected = -1; input.focus(); }
+
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        clip: true;
+        accessible-role: text;
+        accessible-live-region: polite;
+        accessible-label: root.announcement;
     }
     FocusScope {
+        // Placed by hand: the field's height comes from `tall`, not from what is inside.
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if (e.text == Key.Menu || (e.text == Key.F10 && e.modifiers.shift)) {
+                root.open-menu(slot.x + 8px, slot.y + slot.height);
+                return accept;
+            }
+            return reject;
+        }
         capture-key-pressed(e) => {
             if (!input.has-focus || root.busy || e.modifiers.control || e.modifiers.shift || e.modifiers.alt) {
                 return reject;
@@ -187,50 +255,182 @@ component RecipientField inherits Rectangle {
             let next = e.text == (Dir.rtl ? Key.LeftArrow : Key.RightArrow);
             if (root.selected >= 0 && root.selected < root.chips.length) {
                 if (previous || next) {
-                    root.selected = previous ? max(0, root.selected - 1)
-                        : root.selected + 1 < root.chips.length ? root.selected + 1 : -1;
+                    root.select(previous ? max(0, root.selected - 1)
+                        : root.selected + 1 < root.chips.length ? root.selected + 1 : -1);
                     return accept;
                 }
                 if (e.text == Key.Backspace || e.text == Key.Delete) {
-                    root.remove(root.field-index, root.chips[root.selected].address);
-                    root.selected = -1;
+                    // A held key never deletes: each address takes a press of its own.
+                    if (!e.repeat) {
+                        let address = root.chips[root.selected].address;
+                        root.select(-1);
+                        root.remove(root.field-index, address);
+                    }
                     return accept;
                 }
-                root.selected = -1;
+                root.select(-1);
                 if (e.text == Key.Escape) { return accept; }
-            } else if ((previous || e.text == Key.Backspace) && root.chips.length > 0
-                && input.cursor-position-byte-offset == 0 && input.anchor-position-byte-offset == 0) {
-                root.selected = root.chips.length - 1;
+            } else if ((previous || e.text == Key.Backspace) && root.chips.length > 0 && input.preedit-text == ""
+                // An emptied input can still report where the caret was in the old text.
+                && (input.text == "" || (input.cursor-position-byte-offset == 0 && input.anchor-position-byte-offset == 0))) {
+                if (!e.repeat || previous) { root.select(root.chips.length - 1); }
                 return accept;
             }
             return reject;
         }
-        RecipientChipBar {
-            padding-left: 6px; padding-right: 6px; padding-top: 3px; padding-bottom: 3px;
-            chips: root.chips;
-            selected-index: root.selected;
-            field-index: root.field-index;
-            enabled: !root.busy;
-            remove(fi, addr) => { root.remove(fi, addr); }
-            input := TextInput {
-                min-width: 80px;
-                preferred-width: 100px;
-                horizontal-stretch: 1;
-                height: 26px;
-                font-size: 12px;
-                single-line: true;
-                read-only: root.busy;
-                horizontal-alignment: Dir.start;
-                vertical-alignment: center;
-                color: Colors.ink;
-                accessible-label: root.label;
-                text: root.value;
-                changed has-focus => {
-                    root.selected = -1;
-                    root.focused(self.has-focus);
+        // The menu a LineEdit has. Shown by `open-menu`, never by itself.
+        menu := ContextMenuArea {
+            enabled: false;
+            Menu {
+                if !root.busy: MenuItem { title: @tr("Undo"); activated => { input.undo(); } }
+                if !root.busy: MenuItem { title: @tr("Redo"); activated => { input.redo(); } }
+                if !root.busy: MenuSeparator { }
+                if !root.busy: MenuItem { title: @tr("Cut"); enabled: input.has-selection; activated => { input.cut(); } }
+                MenuItem { title: @tr("Copy"); enabled: input.has-selection; activated => { input.copy(); } }
+                if !root.busy: MenuItem { title: @tr("Paste"); activated => { input.paste(); } }
+                MenuItem { title: @tr("Select All"); enabled: input.text != ""; activated => { input.select-all(); } }
+            }
+            scroll := ScrollView {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: max(self.height, bar.preferred-height);
+                horizontal-scrollbar-policy: always-off;
+                changed visible-height => { root.reveal(slot.y, slot.height); }
+                TouchArea {
+                    width: scroll.width;
+                    height: scroll.content-height;
+                    mouse-cursor: text;
+                    clicked => { root.select(-1); input.focus(); }
+                    pointer-event(e) => {
+                        if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                            root.open-menu(self.mouse-x, self.mouse-y);
+                        }
+                    }
                 }
-                changed cursor-position-byte-offset => { root.selected = -1; }
-                edited => { root.selected = -1; root.edited(self.text); }
+                bar := RecipientChipBar {
+                    x: 0px;
+                    y: 0px;
+                    width: scroll.width;
+                    height: scroll.content-height;
+                    // A long list in a narrow window keeps two to a row, a short one its whole addresses.
+                    max-chip-width: root.chips.length > 6 ? clamp((self.width - 23px) / 2, 160px, 240px) : 240px;
+                    // The scroll bar lies over the end of the row.
+                    padding-left: 6px; padding-right: 12px; padding-top: 3px; padding-bottom: 3px;
+                    chips: root.chips;
+                    selected-index: root.selected;
+                    field-index: root.field-index;
+                    enabled: !root.busy;
+                    pickable: !root.busy;
+                    picked(i) => { input.focus(); root.select(i); }
+                    menu-asked(x, y) => { root.open-menu(x, y); }
+                    reveal(top, tall) => { root.reveal(top, tall); }
+                    remove(fi, addr) => { root.remove(fi, addr); }
+                    // The place of the text in the row; a row of its own once the text needs one.
+                    slot := Rectangle {
+                        property <length> at: self.y;
+                        min-width: 60px;
+                        preferred-width: max(140px, input.preferred-width + 24px);
+                        height: 26px;
+                        changed at => { root.reveal(self.y, self.height); }
+                        // What the text gets: all of the row up to its end.
+                        holder := Rectangle {
+                            property <length> end-room: clear.visible ? 20px : 0px;
+                            property <length> text-room: self.width - self.end-room;
+                            x: Dir.rtl ? bar.padding-left - slot.x : 0px;
+                            // Scrolled away, a (blank) pixel of it stays in view: Slint can take the focus
+                            // from an input at the very edge, and the keys would stop working.
+                            y: clamp(0px, 1px - self.height - scroll.content-y - slot.y,
+                                scroll.visible-height - 1px - scroll.content-y - slot.y);
+                            height: slot.height;
+                            width: Dir.rtl ? slot.x + slot.width - bar.padding-left : bar.width - bar.padding-right - slot.x;
+                            changed text-room => { input.show-caret(); }
+                            if root.placeholder != "" && root.chips.length == 0 && input.text == "" && input.preedit-text == "": Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.placeholder;
+                                font-size: input.font-size;
+                                color: Colors.muted;
+                                horizontal-alignment: Dir.start;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            Rectangle {
+                                x: Dir.rtl ? holder.end-room : 0px;
+                                width: holder.text-room;
+                                clip: true;
+                                input := TextInput {
+                                    property <length> shift;
+                                    property <length> caret;
+                                    function show-caret() {
+                                        if (self.caret + self.shift < 8px) {
+                                            self.shift = 8px - self.caret;
+                                        } else if (self.caret + self.shift > holder.text-room - 8px - self.text-cursor-width) {
+                                            self.shift = holder.text-room - 8px - self.text-cursor-width - self.caret;
+                                        }
+                                    }
+                                    x: min(0px, max(holder.text-room - self.width - self.text-cursor-width, self.shift));
+                                    width: max(holder.text-room - self.text-cursor-width, self.preferred-width);
+                                    height: 100%;
+                                    font-size: 12px;
+                                    single-line: true;
+                                    read-only: root.busy;
+                                    horizontal-alignment: Dir.start;
+                                    vertical-alignment: center;
+                                    color: Colors.ink;
+                                    selection-background-color: Palette.selection-background;
+                                    selection-foreground-color: Palette.selection-foreground;
+                                    accessible-label: root.label;
+                                    accessible-placeholder-text: root.placeholder;
+                                    text: root.value;
+                                    changed has-focus => {
+                                        if (!self.has-focus && root.menu-open) { return; }
+                                        root.menu-open = false;
+                                        root.select(-1);
+                                        if (self.has-focus) { root.reveal(slot.y, slot.height); }
+                                        root.focused(self.has-focus);
+                                    }
+                                    cursor-position-changed(at) => {
+                                        self.caret = at.x;
+                                        self.show-caret();
+                                        root.reveal(slot.y, slot.height);
+                                    }
+                                    changed cursor-position-byte-offset => { root.select(-1); }
+                                    edited => {
+                                        root.select(-1);
+                                        root.edited(self.text);
+                                        root.sync-text();
+                                    }
+                                }
+                            }
+                            clear := Rectangle {
+                                x: Dir.rtl ? 0px : parent.width - self.width;
+                                width: 18px;
+                                visible: input.has-focus && input.text != "" && !root.busy;
+                                accessible-role: button;
+                                accessible-label: @tr("Clear text");
+                                accessible-action-default => { clear-hit.clicked(); }
+                                Image {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 14px;
+                                    height: 14px;
+                                    source: Icons.close;
+                                    colorize: clear-hit.has-hover ? Colors.ink : Colors.muted;
+                                    accessible-role: none;
+                                }
+                                clear-hit := TouchArea {
+                                    clicked => {
+                                        input.text = "";
+                                        root.edited("");
+                                        input.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -404,7 +604,13 @@ export component ComposePane inherits Rectangle {
     property <string> key-changes-scroll-dir: "";
     property <bool> dragging: false;
 
+    // Four rows of addresses, fewer in a small window or with Cc and Bcc open.
+    // The height is copied when it changes: a binding would make the pane's own layout depend on itself.
+    property <length> known-height: 600px;
+    property <length> max-recipients-height: clamp(root.known-height * (root.view.show-cc-bcc ? 0.14 : 0.2), 63px, 125px);
+
     function report-bounds() {
+        root.known-height = root.height;
         root.bounds-changed(
             root.absolute-position.x,
             root.absolute-position.y,
@@ -773,6 +979,8 @@ export component ComposePane inherits Rectangle {
                         focus-seq: root.to-focus-seq;
                         busy: root.view.busy;
                         value: root.view.to;
+                        max-field-height: root.max-recipients-height;
+                        placeholder: @tr("Recipients");
                         focused(active) => {
                             if (active) {
                                 root.local-focused-recipient = 0;
@@ -811,6 +1019,7 @@ export component ComposePane inherits Rectangle {
                         focus-seq: root.cc-focus-seq;
                         busy: root.view.busy;
                         value: root.view.cc;
+                        max-field-height: root.max-recipients-height;
                         focused(active) => {
                             if (active) {
                                 root.local-focused-recipient = 1;
@@ -843,6 +1052,7 @@ export component ComposePane inherits Rectangle {
                         focus-seq: root.bcc-focus-seq;
                         busy: root.view.busy;
                         value: root.view.bcc;
+                        max-field-height: root.max-recipients-height;
                         focused(active) => {
                             if (active) {
                                 root.local-focused-recipient = 2;

@@ -342,6 +342,81 @@ fn mixed_script_paint_matches_caret_and_selection() {
     }
 }
 
+/// Letters joined into one glyph («لا», "ffi") have one style, wherever the boundary falls:
+/// the text on the page must still be all of the text, once.
+#[test]
+fn paint_draws_all_text_once_wherever_styles_change() {
+    let samples = [
+        "الساعة 10 صباحاً راجع Bareed اليوم ثم example.com (10:30)، غداً",
+        "السلام عليكم لا لأ لإ بالاسم الله office difficult fi ffl",
+        "مُحَمَّدٌ قال \"Hello\" 😀 👨\u{200d}👩\u{200d}👧 🇯🇴 e\u{301}a",
+        "A\tB\t ج \tد  double  spaces 12 34 ",
+        "می\u{200c}خواهم \u{200f}abc\u{200f} x\u{200e}y\u{feff}z ❤\u{fe0f} ok",
+        "Read بريد today - 3 + 4 = 7 [ref] {x} 25% من",
+    ];
+    fn seen(text: &str) -> Vec<char> {
+        let mut out: Vec<char> = text
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{feff}' | '\u{fe0f}')
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+    fn restyle(doc: &mut RichDocument, from: usize, to: usize, how: usize) {
+        doc.set_selection(DocSelection { anchor: DocPos::new(0, from), focus: DocPos::new(0, to) });
+        match how {
+            0 => doc.set_color(Some(0xff0000)),
+            1 => doc.set_link("https://example.com").unwrap(),
+            2 => doc.toggle_bold(),
+            _ => doc.toggle_underline(),
+        }
+    }
+    fn check(doc: &RichDocument, width: f32) {
+        let mut layout = EditorLayout::new();
+        layout.rebuild(doc, width, &HashMap::new());
+        let runs = layout.paint(doc, &[]).runs;
+        let painted: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            seen(&painted),
+            seen(&doc.to_plain_text()),
+            "width {width}: {:?}",
+            runs.iter().map(|r| &r.text).collect::<Vec<_>>()
+        );
+    }
+    // A boundary at every letter, coloured only so that the font and so the joining stay.
+    for text in samples {
+        for (cut, _) in text.char_indices().skip(1) {
+            let mut doc = RichDocument::from_plain_text(text);
+            restyle(&mut doc, 0, cut, 0);
+            check(&doc, 800.0);
+        }
+    }
+    // Then the reviewer's random mixture, from a fixed seed.
+    let mut seed = 1u64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for text in samples {
+        let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        for case in 0..200 {
+            let mut doc = RichDocument::from_plain_text(text);
+            for _ in 0..case % 4 {
+                let (a, b) = (cuts[random(cuts.len())], cuts[random(cuts.len())]);
+                if a != b {
+                    restyle(&mut doc, a.min(b), a.max(b), random(4));
+                }
+            }
+            check(&doc, [90.0, 160.0, 300.0, 800.0][random(4)]);
+        }
+    }
+}
+
 #[test]
 fn arabic_and_mixed_bidi_visual_caret_movement_and_hit_testing() {
     // 1. Pure Arabic RTL line: logical start (offset 0) is on the visual RIGHT;

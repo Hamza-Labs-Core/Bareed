@@ -2,6 +2,8 @@
 //! (`ComposePane` inline inside `Desktop` AND popped-out `ComposeWindow`),
 //! covering all P1/P2/P3 review findings and main-compose parity capabilities.
 
+mod recipients;
+
 use super::*;
 use crate::avatar::{self, AvatarLoader, AvatarPolicy, AuthorshipVerdict, ResolvedAvatar};
 use crate::compose_recipients::ComposePrefilledInit;
@@ -151,10 +153,20 @@ fn recipient_chip_navigation_in_wrapping_fields() {
         pop_out_session(id);
         let win = draft_window(id);
         win.window().set_size(slint::PhysicalSize::new(640, 800));
+        win.show().unwrap();
         for (fi, label) in ["To", "Cc", "Bcc"].iter().enumerate() {
-            let field = ElementHandle::find_by_accessible_label(&win, label)
-                .find(|e| e.size().width > 70.0)
-                .expect("editable field");
+            // The fields take the height of their rows of addresses.
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+            }
+            let found: Vec<_> = ElementHandle::find_by_accessible_label(&win, label)
+                .map(|e| (e.absolute_position(), e.size(), e))
+                .collect();
+            let field = &found
+                .iter()
+                .find(|(_, size, _)| size.width > 70.0)
+                .unwrap_or_else(|| panic!("editable field {label}: {:?}", found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()))
+                .2;
             let p = field.absolute_position();
             if fi == 0 {
                 let first_y = ElementHandle::find_by_accessible_label(&win, "Remove first@example.com")

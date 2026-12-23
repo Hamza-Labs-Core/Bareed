@@ -460,6 +460,14 @@ export component RecipientChipBar inherits FlexboxLayout {
     in property <int> field-index;
     in property <int> selected-index: -1;
     in property <bool> enabled: true;
+    // A click on an address highlights it.
+    in property <bool> pickable;
+    callback picked(int);
+    // A right click on one, at this place in the bar.
+    callback menu-asked(length, length);
+    in property <length> max-chip-width: 240px;
+    // The highlighted address moved to this place in the bar.
+    callback reveal(length, length);
     callback remove(int, string);
     flex-direction: Dir.row;
     flex-wrap: wrap;
@@ -467,13 +475,29 @@ export component RecipientChipBar inherits FlexboxLayout {
     alignment: start;
     cross-axis-alignment: center;
     for chip[i] in root.chips: rc-chip := Rectangle {
+        property <bool> highlighted: root.selected-index == i;
+        changed highlighted => { if (self.highlighted) { root.reveal(self.y, self.height); } }
+        accessible-role: list-item;
+        accessible-label: chip.name != "" && chip.name != chip.address ? chip.name + ", " + chip.address : chip.address;
+        accessible-item-selectable: root.pickable;
+        accessible-item-selected: self.highlighted;
+        accessible-item-index: i;
+        accessible-item-count: root.chips.length;
         height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 60px);
+        width: min(root.max-chip-width, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: chip.invalid ? #d1343822 : Colors.chip;
-        border-width: root.selected-index == i ? 2px : 1px;
-        border-color: root.selected-index == i ? Colors.accent : chip.invalid ? #d13438 : Colors.edge;
+        border-width: self.highlighted ? 2px : 1px;
+        border-color: self.highlighted ? Colors.accent : chip.invalid ? #d13438 : Colors.edge;
+        if root.pickable: TouchArea {
+            clicked => { root.picked(i); }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    root.menu-asked(rc-chip.x + self.mouse-x, rc-chip.y + self.mouse-y);
+                }
+            }
+        }
         FlexboxLayout {
             flex-direction: Dir.row;
             flex-wrap: no-wrap;
