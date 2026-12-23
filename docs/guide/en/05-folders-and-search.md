@@ -54,7 +54,14 @@ Choose **Search filters** above the list for more:
 - **Search in**: **This folder** or **All folders**.
 - **Received**: **Any time**, **Today**, **Last 7 days**, **Last 30 days**, **This year** or **Custom dates**.
 - **Unread**, **Flagged** and **Attachments** show only that mail.
-- **From:**, **To:** and **Subject:** start a term in the search box.
+- **Important** shows mail sent with high importance. **To me** shows mail with your address in To.
+- Fields for the sender, a recipient, the subject, the folder, the category, and the first and last day.
+
+Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear filters**.
+
+While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
+
+Right-click a message and choose **Find mail from this sender** or **Find related messages** to search all folders.
 
 ### Terms you can type
 
@@ -69,6 +76,8 @@ Choose **Search filters** above the list for more:
 | `has:attachment` | there are attachments |
 | `is:unread` or `is:read` | the message is unread, or read |
 | `is:flagged` | the message has a flag |
+| `is:important` | it was sent with high importance |
+| `folder:` | it is in the folder with that name |
 | `before:` and `after:` | it arrived before, or on and after, a date such as `2026-12-01` |
 
 Put words in double quotes to find them together, such as `subject:"quarterly report"`.

@@ -224,6 +224,9 @@ msgstr "مهمة"
 msgid "To me"
 msgstr "مرسلة إليّ"
 
+msgid "Clear filters"
+msgstr "مسح عوامل التصفية"
+
 msgid "Clear all filters"
 msgstr "مسح كل عوامل التصفية"
 
