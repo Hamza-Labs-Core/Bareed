@@ -81,26 +81,52 @@ jobs:
       # dependency's licence must be on the MPL-compatible allowlist.
       - run: cargo xtask notices --check
       - run: cargo build --release --locked
+      # Run the ordinary suite without a password service. Only the isolated
+      # vault tests and the release smoke test need the system store.
       - if: runner.os == 'Linux'
         run: |
+          BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
-            cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+            cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
             xvfb-run -a cargo xtask smoke
           '
       - if: runner.os == 'macOS'
         run: |
-          cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
       # The search timing test runs on its own: other tests running beside it skew the clock.
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
       - if: runner.os == 'Windows'
         run: |
-          cargo test --release --locked -- --skip searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      - name: Render website pictures at 1440x900 and 2x scale
+        if: runner.os == 'Linux'
+        env:
+          BAREED_WEBSITE_SHOTS: ${{ runner.temp }}/website
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            cargo test --release --locked -j 2 --bin bareed-desktop website_shots -- --test-threads=1
+          '
+          for theme in en-light en-dark ar-light ar-dark; do
+            test -s "$BAREED_WEBSITE_SHOTS/inbox-$theme.png"
+            for view in inbox calendar rules compose; do
+              test -s "$BAREED_WEBSITE_SHOTS/$view-$theme@2x.png"
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: bareed-website
+          path: ${{ runner.temp }}/website/*.png
+          if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'

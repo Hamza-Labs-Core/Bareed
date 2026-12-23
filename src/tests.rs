@@ -236,7 +236,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let store = Store::open(tmp.path()).unwrap();
+    let store = Store::open_for_native_window(tmp.path()).unwrap();
     store.connect_account(json!({"email":"fixture@example.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
         "imapPort":listener.local_addr().unwrap().port(),"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"fixture","password":"fixture","folders":[]})).unwrap();
     drop(store);

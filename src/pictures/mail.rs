@@ -299,10 +299,10 @@ fn standing_style(leaf: &tree::Leaf) -> Style {
     style
 }
 
-/// The face the stand-in words are painted in: the one they were measured
+/// The face the words are painted in: the one they were measured
 /// in. A leaf that names no family was measured in the face of the system,
 /// and Slint is asked for that face by name, not left to choose its own.
-fn standing_family(shaper: &mut text::Shaper, style: &Style) -> String {
+fn paint_family(shaper: &mut text::Shaper, style: &Style) -> String {
     [style.family(), "system-ui", "sans-serif"]
         .into_iter()
         .map(|family| shaper.concrete(family))
@@ -2774,7 +2774,7 @@ fn paint(
                     text: rich.unwrap_or_default(),
                     label: label.into(),
                     link: leaf.filter(|leaf| leaf.native() || leaf.breaks()).map(|leaf| leaf.link.as_str()).unwrap_or("").into(),
-                    family: shaper.concrete(s.family()).into(),
+                    family: paint_family(shaper, s).into(),
                     size: s.size,
                     weight: if weight > 0 { weight } else { 400 },
                     italic: s.italic,
@@ -2856,7 +2856,7 @@ fn paint(
                     out.push(crate::MailItem {
                         label: shown.standing(leaf).into(),
                         link: item.link.as_str().into(),
-                        family: standing_family(shaper, &style).into(),
+                        family: paint_family(shaper, &style).into(),
                         size: style.size,
                         ..base(item, 7)
                     });

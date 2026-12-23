@@ -7904,3 +7904,6 @@ msgstr "بلغت هذه الرسالة الحدّ الأقصى لعدد الفق
 
 msgid "Pictures were shown once. Permission wasn't saved because this sender address contains hidden or look-alike characters."
 msgstr "عُرضت الصور مرة واحدة. لم يُحفظ الإذن لأن عنوان هذا المرسِل يحتوي على أحرف مخفية أو متشابهة."
+
+msgid "Default"
+msgstr "افتراضي"
