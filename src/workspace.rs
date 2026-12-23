@@ -15910,6 +15910,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod folder_pane;
+    mod feature_shots;
     mod website_shots;
     mod feature_shots;
     mod picking;
