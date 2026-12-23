@@ -1,19 +1,21 @@
 # Calendar
 
-Open **Calendar** with <kbd>Ctrl+2</kbd>. Without an account, the calendar lives on this computer.
+Open **Calendar** with <kbd>Ctrl+2</kbd>.
+
+Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. With any other account, or without an account, events are only on this computer. Removing the account deletes them. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
 
 ## Change the view
 
-- Choose **Day**, **Work week**, **Week**, **Month** or **Agenda**. The keys are <kbd>1</kbd> to <kbd>5</kbd>.
+- Choose **Day**, **Work week**, **Week**, **Month** or **Agenda**, or press <kbd>1</kbd> to <kbd>5</kbd>.
 - **Today** (<kbd>T</kbd>) returns to today. **Previous period** and **Next period** step back and forward.
-- Press the left and right arrow keys for a day, and the up and down arrow keys for a week.
-- Use the small month calendar to jump to a day. Its year picker jumps to any month of any year.
+- The left and right arrow keys move one day. The up and down arrow keys move one week.
+- Click a day in the small month calendar to go to it. Its year picker goes to any month of any year.
 
 **Agenda** lists what is coming up. Choose **Load 30 more days** to see more.
 
 ## Show or hide a calendar
 
-Under **Calendars**, click a calendar to show or hide its events. Each calendar has its own colour.
+Under **Calendars**, click a calendar to show or hide its events. A hidden calendar also gives no reminders.
 
 ## Add an event
 
@@ -21,15 +23,19 @@ Under **Calendars**, click a calendar to show or hide its events. Each calendar 
 2. Fill in **Subject**, **Start date (YYYY-MM-DD)**, **Starts (HH:MM)**, **End date (YYYY-MM-DD)**, **Ends (HH:MM)** and **Location**.
 3. Choose **All day** for an event without a time.
 4. Choose a **Reminder**.
-5. To invite people, type addresses in **Invite people (email addresses, separated by commas)**.
+5. To invite people, type addresses in **Invite people (email addresses, separated by commas)**. This needs a Microsoft account.
 6. With more than one calendar you can write to, choose the **Calendar**.
 7. Choose **Save**.
 
-To change an event, select it and choose **Edit**. Press <kbd>Delete</kbd> to delete it.
+To change an event, double-click it, or select it and choose **Edit**. Press <kbd>Delete</kbd> to delete it. Bareed asks first, and you cannot undo it.
+
+### Repeating events
+
+Bareed shows repeating events from your account, but cannot make, change, delete or answer them. Use your calendar on the web for that.
 
 ## Invitations
 
-A meeting invitation shows the organizer, the attendees and everyone's response.
+A meeting invitation shows the organizer, the attendees and their responses. To answer in Bareed, you need a Microsoft account.
 
 - Choose **Accept**, **Tentative** or **Decline**. You can add a **Comment (optional)**, and choose whether to send a response to the organizer.
 - You can answer from the invitation email as well.
@@ -40,14 +46,14 @@ Bareed keeps these out of your calendar and out of reminders until you answer. A
 
 ## Reminders
 
-A reminder shows as a system notification and in a list in the window. Choose **Dismiss** for one, or **Dismiss all**. A reminder is never shown twice.
+A reminder shows as a system notification and in a list in the window. Choose **Dismiss** for one, or **Dismiss all**. Reminders show only while Bareed is open.
 
 ## Categories and printing
 
 - **Categorize** adds a colour category to an event.
-- **Print** (<kbd>Ctrl+P</kbd>) prints a day or a week of events.
+- **Print** (<kbd>Ctrl+P</kbd>) offers **Selected day** or **Selected week**. The page opens in your browser. Print it from there.
 
 ## Dates
 
-- In Arabic, the week starts on Sunday.
+- In English, the week starts on Monday. In Arabic, it starts on Sunday.
 - To show Hijri dates, open **Settings** > **Language** and turn on **Hijri dates (Umm al-Qura)**.

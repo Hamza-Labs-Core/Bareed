@@ -6,7 +6,7 @@ Press <kbd>Ctrl+N</kbd>, or choose **New mail**.
 
 ## Fill in the message
 
-- **From** is the account you send from. Change it while you write. The signature changes with it, as long as you have not edited it.
+- **From** is the account you send from. You can change it while you write. The signature changes with it, as long as you have not edited it.
 - Type names or addresses in **To**. Choose **Cc/Bcc** to show **Cc** and **Bcc**.
 - Type the **Subject**.
 - Write the **Message body**.
@@ -19,46 +19,52 @@ Select text, then use the toolbar:
 - **Bold**, **Italic**, **Underline**, **Strikethrough**, **Code**, **Font colour**, **Highlight colour**.
 - **Bulleted list**, **Numbered list**, **Decrease indent**, **Increase indent**.
 - **Align left**, **Align center**, **Align right**, **Justify**.
-- **Left-to-right text direction** and **Right-to-left text direction** set each paragraph's direction.
+- **Left-to-right text direction** and **Right-to-left text direction** set the direction of a paragraph.
 - **Quote**, **Insert horizontal line**, **Insert link**, **Insert picture**, **Paste picture**, **Clear formatting**.
 
-Choose **Plain** to send without formatting. Choose **Rich** to go back.
+Choose **Plain** to send without formatting. The message then goes out without formatting and without the pictures in its text. Choose **Rich** to go back.
 
-Spelling is checked on this computer, in English and in Arabic. Click a marked word to see suggestions, or choose **Ignore** or **Add**.
+### Spelling
+
+Spelling is checked on this computer, in English and in Arabic, with the spelling languages installed on your system. Click a marked word to see suggestions, or choose **Ignore** or **Add**.
 
 ## Attach files
 
-Choose **Attach files** to pick files. Or drop them on the message. A dropped picture goes into the text, and other files are attached. To remove one, choose the remove button next to it.
+Choose **Attach files**, or drop files on the message. On Windows, a picture dropped on the text goes into the text. Other files are attached. To remove a file, choose the remove button next to it.
 
-A message carries up to 25 MB of attachments and up to 100 files. A picture inside the text can be up to 8 MB and 12 megapixels.
+A message carries up to 25 MB of attachments and up to 100 files. A picture inside the text can be up to 8 MB, 12 megapixels and 8,192 pixels on a side.
 
 ## Send now
 
-Press <kbd>Ctrl+Enter</kbd>, or choose **Send**.
+Press <kbd>Ctrl+Enter</kbd>, or choose **Send**. A sent message cannot be called back.
 
-If a Proton recipient's key has changed, Bareed stops before sending and shows **Changed recipient keys**. Choose **Trust new key & send** when you trust the new key.
+If a Proton recipient's key has changed, Bareed stops before sending and shows **Changed recipient keys**. Choose **Trust new key & send** only if you trust the new key.
 
 ## Send later
 
 1. Choose **Send later**.
-2. Under **Send at:**, choose a time, or type one as `YYYY-MM-DD HH:MM`.
+2. Under **Send at:**, choose a time, or choose **Custom** and type one as `YYYY-MM-DD HH:MM`.
 3. Choose **Schedule**.
 
-The message waits in the **Scheduled** folder until its time. Choose a scheduled message, then:
+The message waits in the **Scheduled** folder. Choose it there, then:
 
 - **Edit time** changes the time.
 - **Send now** sends it at once.
-- **Cancel send** cancels it, and **Cancel & edit** opens it again.
+- **Cancel send** cancels the sending and keeps the message in **Drafts**.
+- **Cancel & edit** cancels the sending and opens the message.
 
-Outlook accounts send on time even when Bareed is closed. Other accounts send while Bareed is open, or the next time it starts.
+Microsoft accounts send on time even when Bareed is closed. With other accounts, keep Bareed open. If it is closed at that time, the message goes out the next time you open Bareed.
 
 ## Drafts
 
-- Press <kbd>Ctrl+S</kbd>, or choose **Save draft**.
-- When you close a draft with changes, Bareed asks: *Save or discard this draft? Unsaved changes will be lost.* Choose **Save draft**, **Discard** or **Keep editing**.
-- Drafts stay in the **Drafts** folder. They open beside your mail in their own tabs. Choose **Pop out to window** for a separate window, or **Dock in reading pane** to bring it back.
-- **Discard draft** throws the draft away.
+- Bareed saves a draft by itself a few seconds after you stop typing. To save at once, press <kbd>Ctrl+S</kbd> or choose **Save draft**.
+- Drafts are in the **Drafts** folder, on this computer. You do not see them on your phone or on another computer. In a Proton account, a draft you save yourself is also saved with Proton.
+- Open drafts are next to your mail, each in its own tab. **Pop out to window** gives a draft its own window. **Dock in reading pane** brings it back.
+- **Discard draft** closes the draft without its latest changes. If there are unsaved changes, Bareed asks: *Save or discard this draft? Unsaved changes will be lost.* Choose **Save draft**, **Discard** or **Keep editing**.
+- A version that was already saved stays in **Drafts**. To remove it, open **Drafts**, select it and choose **Delete**.
 
 ## Outbox
 
-Mail written while you are offline waits in the **Outbox**. It goes out when the connection returns.
+Mail you send while you are offline waits in the **Outbox**, and goes out when the connection returns. Bareed must be open.
+
+If Bareed cannot tell whether a message was sent, it keeps it in the **Outbox** and says so. Look in your sent mail before you send it again, so that it does not go out twice.

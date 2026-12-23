@@ -1,80 +1,96 @@
-# اختتصارات لوحة المفاتيح
+# اختصارات لوحة المفاتيح
 
-على Mac اقرأ <kbd>Ctrl</kbd> كما لو كانت <kbd>Cmd</kbd>. لا يعمل الاختصار أثناء الكتابة في مربع البحث. تعمل المفاتيح على لوحة المفاتيح العربية أيضًا.
+على Mac استخدم <kbd>Cmd</kbd> بدل <kbd>Ctrl</kbd>. وإذا كان لجهاز Mac اختصار مختلف، وجدته في الجدول.
 
-اضغط <kbd>F1</kbd> أو `?` لعرض هذه القائمة داخل بريد.
+لا تعمل اختصارات الرسائل وأنت تكتب في مربع نص. وتعمل الاختصارات مع لوحة المفاتيح العربية أيضًا.
 
-## في أي مكان
+اضغط <kbd>F1</kbd> أو `?` لترى قائمة الاختصارات داخل بريد.
+
+## في كل الأقسام
 
 | المفاتيح | ما تفعله |
 | --- | --- |
 | <kbd>F1</kbd> أو `?` | اختصارات لوحة المفاتيح |
-| <kbd>Ctrl+E</kbd> أو <kbd>F3</kbd> | بحث. على Mac: <kbd>Ctrl+Alt+F</kbd> |
+| <kbd>Ctrl+E</kbd> أو <kbd>F3</kbd> | البحث. وعلى Mac أيضًا <kbd>Cmd+Alt+F</kbd> |
 | <kbd>Esc</kbd> | إغلاق مربع الحوار، أو الخروج من البحث |
-| <kbd>F5</kbd> أو <kbd>F9</kbd> | مزامنة الآن. على Mac: <kbd>Ctrl+K</kbd> |
+| <kbd>F5</kbd> أو <kbd>F9</kbd> | المزامنة الآن. وعلى Mac أيضًا <kbd>Cmd+K</kbd> |
 | <kbd>Ctrl+1</kbd>، <kbd>Ctrl+2</kbd>، <kbd>Ctrl+3</kbd>، <kbd>Ctrl+4</kbd> | البريد، التقويم، الأشخاص، المهام |
-| <kbd>Ctrl+N</kbd> | رسالة جديدة. حدث جديد أو جهة اتصال أو مهمة أو قاعدة في تلك العروض |
-| <kbd>Ctrl+P</kbd> | طباعة |
-| <kbd>Ctrl+Z</kbd> | التراجع عن الإجراء الأخير |
+| <kbd>Ctrl+N</kbd> | رسالة جديدة. وفي الأقسام الأخرى: حدث أو جهة اتصال أو مهمة أو قاعدة جديدة |
 | مفاتيح الأسهم، <kbd>Home</kbd>، <kbd>End</kbd>، <kbd>PgUp</kbd>، <kbd>PgDn</kbd> | التنقل في القائمة |
-| <kbd>Enter</kbd> | فتح الصف. يوسّع المحادثة |
+| <kbd>Enter</kbd> | فتح الصف |
+| <kbd>Delete</kbd> | حذف ما حددته |
 
 ## البريد
 
 | المفاتيح | ما تفعله |
 | --- | --- |
-| <kbd>Ctrl+R</kbd> | رد |
-| <kbd>Ctrl+Shift+R</kbd> | رد على الكل |
-| <kbd>Ctrl+F</kbd> | إعادة توجيه. على Mac: <kbd>Ctrl+J</kbd> |
-| <kbd>Ctrl+Q</kbd> | تعيين كمقروءة. على Mac: <kbd>Ctrl+T</kbd> |
-| <kbd>Ctrl+U</kbd> | تعيين كغير مقروءة. على Mac: <kbd>Ctrl+Shift+T</kbd> |
-| <kbd>Delete</kbd> | حذف، وينقل البريد إلى مجلد العناصر المحذوفة. على Mac أيضًا <kbd>Cmd+Backspace</kbd> |
-| <kbd>Backspace</kbd> | أرشفة الرسالة. على Mac: <kbd>Ctrl+Shift+E</kbd> |
-| <kbd>Ctrl+Shift+V</kbd> | نقل إلى مجلد. على Mac: <kbd>Ctrl+Shift+M</kbd> |
-| <kbd>Insert</kbd> أو <kbd>Ctrl+Shift+G</kbd> | إضافة علم أو إزالته |
+| <kbd>Ctrl+R</kbd> | الرد |
+| <kbd>Ctrl+Shift+R</kbd> | الرد على الكل |
+| <kbd>Ctrl+F</kbd> | إعادة التوجيه. على Mac: <kbd>Cmd+J</kbd> |
+| <kbd>Ctrl+Q</kbd> | جعل الرسالة مقروءة. على Mac: <kbd>Cmd+T</kbd> |
+| <kbd>Ctrl+U</kbd> | جعل الرسالة غير مقروءة. على Mac: <kbd>Cmd+Shift+T</kbd> |
+| <kbd>Delete</kbd> | نقل الرسالة إلى مجلد العناصر المحذوفة. وعلى Mac أيضًا <kbd>Backspace</kbd> |
+| <kbd>Backspace</kbd> | أرشفة الرسالة. على Mac: <kbd>Cmd+Shift+E</kbd> |
+| <kbd>Ctrl+Shift+V</kbd> | النقل إلى مجلد. على Mac: <kbd>Cmd+Shift+M</kbd> |
+| <kbd>Insert</kbd> أو <kbd>Ctrl+Shift+G</kbd> | وضع العلامة أو إزالتها |
+| <kbd>Ctrl+Z</kbd> | التراجع عن آخر إجراء |
+| <kbd>Ctrl+P</kbd> | الطباعة. يعمل في التقويم أيضًا |
 | <kbd>Ctrl+A</kbd> | تحديد كل الرسائل في القائمة |
-| <kbd>Ctrl</kbd> مع `+` أو `-` أو `0` | تكبير جزء القراءة أو تصغيره أو إعادته |
-| <kbd>Ctrl</kbd> مع مفاتيح الأسهم | تحريك مؤشر التحديد دون تغيير التحديد |
-| <kbd>Ctrl+Space</kbd> | تبديل تحديد الصف |
-| <kbd>Shift</kbd> مع مفاتيح الأسهم | توسيع التحديد |
-| <kbd>Shift+F10</kbd> | فتح قائمة رسالة أو مجلد |
+| <kbd>Shift</kbd> مع سهم الأعلى أو الأسفل | توسيع التحديد |
+| <kbd>Ctrl</kbd> مع سهم الأعلى أو الأسفل | التنقل دون تغيير التحديد |
+| <kbd>Ctrl+Space</kbd> | إضافة الصف إلى التحديد أو إخراجه منه |
+| <kbd>Ctrl</kbd> مع `+` أو `-` أو `0` | تكبير الرسالة أو تصغيرها أو إعادتها إلى حجمها |
+| <kbd>Shift+F10</kbd> | فتح قائمة الرسالة |
+| <kbd>Alt</kbd> أو <kbd>F10</kbd> | إظهار أحرف الشريط. لا يعمل على Mac |
 
 ## في رسالة جديدة
 
 | المفاتيح | ما تفعله |
 | --- | --- |
-| <kbd>Ctrl+Enter</kbd> | إرسال |
-| <kbd>Alt+S</kbd> | إرسال |
+| <kbd>Ctrl+Enter</kbd> أو <kbd>Alt+S</kbd> | الإرسال |
 | <kbd>Ctrl+S</kbd> | حفظ المسودة |
 | <kbd>Ctrl+B</kbd>، <kbd>Ctrl+I</kbd>، <kbd>Ctrl+U</kbd> | غامق، مائل، تسطير |
 | <kbd>Ctrl+K</kbd> | إدراج رابط |
-| <kbd>Ctrl+Shift+L</kbd> | تعداد نقطي |
-| <kbd>Ctrl+Shift+O</kbd> | تعداد رقمي |
+| <kbd>Ctrl+Shift+L</kbd> | قائمة نقطية |
+| <kbd>Ctrl+Shift+O</kbd> | قائمة مرقّمة |
+| <kbd>Tab</kbd>، <kbd>Shift+Tab</kbd> | زيادة المسافة البادئة أو إنقاصها |
 | <kbd>Ctrl+[</kbd>، <kbd>Ctrl+]</kbd> | تصغير حجم الخط أو تكبيره |
 | <kbd>Ctrl+L</kbd>، <kbd>Ctrl+E</kbd>، <kbd>Ctrl+R</kbd>، <kbd>Ctrl+J</kbd> | محاذاة إلى اليسار، توسيط، محاذاة إلى اليمين، ضبط |
 | <kbd>Ctrl+Space</kbd> | مسح التنسيق |
-| <kbd>Ctrl+Z</kbd>، <kbd>Ctrl+Y</kbd> | تراجع، إعادة في المحرر |
-| <kbd>Ctrl+Shift+V</kbd> | لصق كنص عادي |
-| <kbd>Esc</kbd> | إلغاء |
+| <kbd>Ctrl+Z</kbd> | تراجع |
+| <kbd>Ctrl+Y</kbd> أو <kbd>Ctrl+Shift+Z</kbd> | إعادة |
+| <kbd>Ctrl+Shift+V</kbd> | اللصق كنص عادي |
+
+## في معاينة مرفق
+
+| المفاتيح | ما تفعله |
+| --- | --- |
+| <kbd>Ctrl+F</kbd> | البحث في الملف |
+| <kbd>Ctrl+C</kbd> | نسخ النص المحدد |
+| <kbd>Ctrl+S</kbd> | حفظ نسخة |
+| <kbd>Ctrl+P</kbd> | الطباعة |
+| <kbd>Ctrl</kbd> مع `+` أو `-` أو `0` | التكبير أو التصغير أو العودة إلى الحجم الأصلي |
+| <kbd>Esc</kbd> | العودة إلى الرسالة |
 
 ## التقويم
 
 | المفاتيح | ما تفعله |
 | --- | --- |
-| <kbd>1</kbd> إلى <kbd>5</kbd>، أو <kbd>Ctrl+Alt+1</kbd> إلى <kbd>Ctrl+Alt+5</kbd> | اليوم، أسبوع العمل، الأسبوع، الشهر، جدول الأعمال |
-| مفتاحا السهمين الأيسر والأيمن | اليوم السابق، اليوم التالي. في العربية ينقلب الترتيب |
-| مفتاحا السهمين الأعلى والأسفل | الأسبوع السابق، الأسبوع التالي |
+| <kbd>1</kbd> إلى <kbd>5</kbd>، أو <kbd>Ctrl+Alt+1</kbd> إلى <kbd>Ctrl+Alt+5</kbd> | يوم، أسبوع العمل، أسبوع، شهر، جدول الأعمال |
+| السهم الأيمن، السهم الأيسر | اليوم السابق، اليوم التالي. وفي الواجهة الإنجليزية: اليوم التالي، اليوم السابق |
+| السهم الأعلى، السهم الأسفل | الأسبوع السابق، الأسبوع التالي |
 | <kbd>PgUp</kbd>، <kbd>PgDn</kbd> | الفترة السابقة، الفترة التالية |
-| <kbd>Home</kbd> أو <kbd>T</kbd> | اليوم |
+| <kbd>Home</kbd> أو <kbd>T</kbd> | تاريخ اليوم |
 
 ## القواعد
 
 | المفاتيح | ما تفعله |
 | --- | --- |
-| <kbd>Ctrl+A</kbd> | اختيار كل القواعد المعروضة |
-| <kbd>Ctrl+PgUp</kbd>، <kbd>Ctrl+PgDn</kbd> | صفحة القواعد السابقة، صفحة القواعد التالية |
+| <kbd>Alt</kbd> مع سهم الأعلى أو الأسفل | نقل القاعدة لأعلى أو لأسفل. على Mac: <kbd>Option</kbd> |
+| <kbd>Ctrl+A</kbd> | تحديد كل القواعد المعروضة |
+| <kbd>Ctrl+PgUp</kbd>، <kbd>Ctrl+PgDn</kbd> | الصفحة السابقة، الصفحة التالية |
 | <kbd>Enter</kbd> | تحرير القاعدة |
-| <kbd>Esc</kbd> | ترك القواعد المختارة معًا |
+| <kbd>Esc</kbd> | إلغاء التحديد |
 
 ## المجلدات
 
@@ -83,9 +99,9 @@
 | مفاتيح الأسهم، <kbd>Home</kbd>، <kbd>End</kbd> | التنقل بين المجلدات |
 | <kbd>Enter</kbd> أو <kbd>Space</kbd> | فتح المجلد |
 | <kbd>Shift+F10</kbd> | فتح قائمة المجلد |
-| <kbd>F2</kbd> | إعادة تسمية |
+| <kbd>F2</kbd> | إعادة التسمية |
 | <kbd>Delete</kbd> | حذف المجلد |
 
 ## عبارات البحث
 
-`from:` `to:` `cc:` `subject:` `body:` `category:` `has:attachment` `is:unread` `is:read` `is:flagged` `before:YYYY-MM-DD` `after:YYYY-MM-DD` `"exact words"`
+راجع [عبارات يمكنك كتابتها](05-folders-and-search.md#عبارات-يمكنك-كتابتها).
