@@ -1,5 +1,5 @@
 ﻿param(
-  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","notice-0.6.10","notice-0.6.61","legacy-failure")][string]$Case,
+  [Parameter(Mandatory)][ValidateSet("upgrade","downgrade","fast","locked","legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","legacy-0.6.64","rollback-0.6.64","notice-0.6.10","notice-0.6.61","notice-0.6.64","legacy-failure")][string]$Case,
   [Parameter(Mandatory)][string]$Setup
 )
 $ErrorActionPreference = "Stop"
@@ -42,6 +42,8 @@ if ($Case -in "legacy-0.6.10","notice-0.6.10") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP).Path
 } elseif ($Case -in "legacy-0.6.34","rollback-0.6.34") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_34).Path
+} elseif ($Case -in "legacy-0.6.64","rollback-0.6.64","notice-0.6.64") {
+  $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_64).Path
 } elseif ($Case -in "legacy-0.6.61","rollback-0.6.61","notice-0.6.61") {
   $initial = (Resolve-Path -LiteralPath $env:BAREED_LEGACY_SETUP_61).Path
 } elseif ($Case -in "legacy-0.6.60","rollback-0.6.60") {
@@ -56,7 +58,7 @@ $version = (Get-Content "$App\.bareed-version").Trim()
 
 try {
 switch ($Case) {
-  { $_ -in "legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","notice-0.6.10","notice-0.6.61","legacy-failure" } {
+  { $_ -in "legacy-0.6.10","legacy-0.6.33","legacy-0.6.34","rollback-0.6.34","legacy-0.6.57","rollback-0.6.57","legacy-0.6.60","rollback-0.6.60","legacy-0.6.61","rollback-0.6.61","legacy-0.6.64","rollback-0.6.64","notice-0.6.10","notice-0.6.61","notice-0.6.64","legacy-failure" } {
     $modern = $Case -eq "legacy-failure"
     $rollback = $Case -like "rollback-*"
     $failure = $modern -or $rollback
@@ -74,7 +76,7 @@ switch ($Case) {
     [IO.File]::WriteAllText("$App\old-install", "legacy")
     if ($notice) { [IO.File]::WriteAllText("$App\README.md", "my notes") }
     $original = (Get-FileHash "$App\Bareed.exe").Hash
-    if ($installed -eq "0.6.61" -and !(Test-Path "$H\Local\Programs\Bareed\.bareed-files-$($original.ToLowerInvariant())")) { throw "Missing released Bareed receipt" }
+    if ($installed -in "0.6.61","0.6.64" -and !(Test-Path "$H\Local\Programs\Bareed\.bareed-files-$($original.ToLowerInvariant())")) { throw "Missing released Bareed receipt" }
     $old = Start-Iso "$App\Bareed.exe" ""
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path "$H\Local\Bareed\Desktop\mail.rocks\CURRENT")) {
@@ -91,7 +93,7 @@ switch ($Case) {
     Register-ObjectEvent -InputObject $watch -EventName Created -SourceIdentifier $createdId | Out-Null
     $watch.EnableRaisingEvents = $true
     # 0.6.10..0.6.34 pass only --update; 0.6.57 and later pass --update <lang> <theme> <sha256:size>.
-    $arguments = if ($Case -in "legacy-0.6.57","legacy-0.6.60","legacy-0.6.61","notice-0.6.61") { $update } else { "--update" }
+    $arguments = if ($Case -in "legacy-0.6.57","legacy-0.6.60","legacy-0.6.61","notice-0.6.61","legacy-0.6.64","notice-0.6.64") { $update } else { "--update" }
     $previous = Join-Path $reasonDir ".bareed-previous"
     if ($rollback) {
       # Reproduce an interrupted swap, then fail before the worker starts.

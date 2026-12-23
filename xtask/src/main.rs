@@ -627,18 +627,29 @@ fi
             }
         }
         let require_all_legacy = env::var_os("CI").is_some();
-        for (old, var) in [
+        let mut releases = vec![
             ("0.6.33", "BAREED_LEGACY_SETUP"),
             ("0.6.34", "BAREED_LEGACY_SETUP_34"),
             ("0.6.10", "BAREED_LEGACY_SETUP_10"),
             ("0.6.57", "BAREED_LEGACY_SETUP_57"),
             ("0.6.60", "BAREED_LEGACY_SETUP_60"),
             ("0.6.61", "BAREED_LEGACY_SETUP_61"),
-        ] {
-            if require_all_legacy || env::var_os(var).is_some() || old == "0.6.33" {
-                legacy_upgrade(&setup, target, &version, old, var)?;
+            ("0.6.64", "BAREED_LEGACY_SETUP_64"),
+        ];
+        releases.retain(|(old, var)| require_all_legacy || env::var_os(var).is_some() || *old == "0.6.33");
+        // Two at a time: each has a home of its own and mostly waits.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run = || -> std::result::Result<(), String> {
+            while let Some((old, var)) = releases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                legacy_upgrade(&setup, target, &version, old, var).map_err(|e| format!("Updating {old}: {e}"))?;
             }
-        }
+            Ok(())
+        };
+        thread::scope(|s| {
+            let other = s.spawn(run);
+            let mine = run();
+            mine.and(other.join().unwrap_or_else(|_| Err("An upgrade test panicked".into())))
+        })?;
     }
     println!("setup installed {version} twice");
     Ok(())
@@ -705,7 +716,7 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let relative = if mac { "Contents/MacOS/Bareed" } else { "Bareed" };
     let original = sha256(&current.join(relative))?;
     let receipt = base.join(format!(".bareed-files-{original}"));
-    let receipted = !mac && old == "0.6.61" && legacy.is_some();
+    let receipted = !mac && matches!(old, "0.6.61" | "0.6.64") && legacy.is_some();
     if receipted && !receipt.is_file() {
         return Err("Missing released Bareed receipt".into());
     }
@@ -1566,7 +1577,7 @@ mod tests {
             assert_eq!(args, vec!["--update"], "{old}");
             assert!(unlink, "{old} drops staged TempPath after spawn");
         }
-        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61"] {
+        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64"] {
             let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
             assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
             assert!(!unlink, "{modern} keeps staged setup for digest verification");
