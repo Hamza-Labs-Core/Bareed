@@ -1,11 +1,13 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { Keys } from "keys.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -837,13 +839,13 @@ component FilePane inherits Rectangle {
             if (e.modifiers.control && (e.text == "+" || e.text == "=")) { root.action("zoom-in"); return accept; }
             if (e.modifiers.control && e.text == "-") { root.action("zoom-out"); return accept; }
             if (e.modifiers.control && e.text == "0") { root.action("fit"); return accept; }
-            if (e.modifiers.control && (e.text == "f" || e.text == "F")) { root.show-find(); return accept; }
-            if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+            if (e.modifiers.control && Keys.latin(e.text) == "f") { root.show-find(); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "c") {
                 if (root.view.selected) { root.action("copy-text"); return accept; }
                 return reject;
             }
-            if (e.modifiers.control && (e.text == "p" || e.text == "P")) { root.action("print"); return accept; }
-            if (e.modifiers.control && (e.text == "s" || e.text == "S")) { root.action("save"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "p") { root.action("print"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "s") { root.action("save"); return accept; }
             if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return reject; }
             if (root.view.state != "ready") { return reject; }
             if (root.view.grid) {
@@ -1772,7 +1774,7 @@ export component Desktop inherits Window {
                 "Mail sort:date", "Mail sort:from", "Mail sort:to", "Mail sort:subject",
                 "Mail sort:size", "Mail sort:importance", "Mail sort:flagged",
                 "Mail sort:category", "Mail sort:attachments", "Mail sort:read",
-                "Mail sort:desc", "Mail sort:asc"
+                "Mail sort:desc", "Mail sort:asc", "Mail sort:every"
             ];
         }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
@@ -1878,7 +1880,7 @@ export component Desktop inherits Window {
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
         if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
-        if (menu-name == "Mail sort") { return item == "Mail sort:desc"; }
+        if (menu-name == "Mail sort") { return item == "Mail sort:desc" || item == "Mail sort:every"; }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -1908,6 +1910,7 @@ export component Desktop inherits Window {
         if (name == "Mail sort:desc") {
             return root.mail-sort-field == "date" ? @tr("Newest on top") : @tr("Descending");
         }
+        if (name == "Mail sort:every") { return @tr("Use this order in every folder"); }
         if (name == "Mail sort:asc") {
             return root.mail-sort-field == "date" ? @tr("Oldest on top") : @tr("Ascending");
         }
@@ -2683,7 +2686,7 @@ export component Desktop inherits Window {
         // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
         // Down turn the page; Esc lets go of the rules picked together.
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
-            if e.text == "a" || e.text == "A" || e.text == "\u{0634}" { root.cmd("Select all rules"); return accept; }
+            if Keys.latin(e.text) == "a" { root.cmd("Select all rules"); return accept; }
             if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
             if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
         }
@@ -2749,8 +2752,8 @@ export component Desktop inherits Window {
         // One selection covers the whole message, so its keys are here and
         // not in a text input: every other key still reaches the list.
         if (e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && root.form == "" && !root.help-open && !root.cat-manage-open) {
-            if (root.mail-chosen && (e.text == "c" || e.text == "C" || e.text == "\u{0624}")) { root.mail-command("Copy"); return accept; }
-            if (root.mail-active && (e.text == "a" || e.text == "A" || e.text == "\u{0634}")) { root.mail-command("Select all message text"); return accept; }
+            if (root.mail-chosen && Keys.latin(e.text) == "c") { root.mail-command("Copy"); return accept; }
+            if (root.mail-active && Keys.latin(e.text) == "a") { root.mail-command("Select all message text"); return accept; }
         }
         if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }

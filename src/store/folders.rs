@@ -1116,7 +1116,8 @@ impl Store {
                 tx.put(rk, self.pack(&note))?;
             }
         }
-        Ok(())
+        // 6. The order of each folder's list
+        self.move_mail_sorts_in_tx(tx, account, &move_map)
     }
 
     /// Journaled, crash-resumable folder relocation: updates cached messages,
