@@ -56,6 +56,7 @@ mod tray;
 mod unix;
 mod update;
 mod vault;
+#[cfg(windows)]
 mod verified_file;
 mod viewer_pane;
 mod viewers;
