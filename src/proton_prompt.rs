@@ -28,11 +28,11 @@ pub fn ask(kind: &str, url: &str) -> Result<Zeroizing<String>> {
     }
     #[cfg(not(test))]
     {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         // Tao exits the prompt process without running destructors. Keep ownership
         // here so WebView2 has released the profile before we remove it.
         let profile = (kind == "captcha").then(tempfile::tempdir).transpose()?;
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut child = maktab_kit::update::command_without_console(std::env::current_exe()?)
             .arg("--proton-prompt")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
