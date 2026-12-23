@@ -85,3 +85,92 @@ fn the_account_form_is_all_arabic() {
         assert_ne!(crate::i18n::tr(label), label, "not translated");
     }
 }
+
+/// The titles stored under `account`, and whether tasks are done.
+fn stored(s: &Store, account: &str, kind: &str) -> Vec<Value> {
+    let Ok(rows) = s.items(account, kind, "", 0, &|| false) else { panic!() };
+    rows.into_iter().map(|r| s.record(account, kind, &r.id).unwrap()).collect()
+}
+
+#[test]
+fn changes_to_an_item_made_here_stay_here() {
+    let (_dir, s, account) = connected_later();
+    make(&s, &account, "tasks", json!({"title":"Call the bank","due":"","done":false}));
+    let tasks = listed(&s, &account, "tasks");
+    assert_eq!(tasks.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Call the bank", "Buy paper"]);
+    let id = tasks[1].0.clone();
+    // The opened item keeps the id it has in the list.
+    let q = |id: &str| s.listed_record(&account, "tasks", id).unwrap();
+    assert_eq!((q(&id)["id"].as_str().unwrap(), q(&id)["title"].as_str().unwrap()), (id.as_str(), "Buy paper"));
+    make(&s, &account, "tasks", json!({"id":id,"title":"Buy paper","keepDue":true,"done":true}));
+    let here = stored(&s, LOCAL, "tasks");
+    assert_eq!((here.len(), here[0]["status"].as_str()), (1, Some("completed")));
+    assert!(!here[0]["id"].as_str().unwrap().starts_with('@'));
+    let theirs = stored(&s, &account, "tasks");
+    assert_eq!((theirs.len(), theirs[0]["status"].as_str()), (1, Some("notStarted")));
+
+    let person = listed(&s, &account, "people").remove(0).0;
+    crate::jobs::execute(&s, &account, json!({"op":"remove-item","kind":"people","id":person})).unwrap();
+    assert!(stored(&s, LOCAL, "people").is_empty());
+    assert_eq!(stored(&s, LOCAL, "tasks").len(), 1);
+
+    let day = events(&s, &account).remove(0).1;
+    crate::jobs::execute(&s, &account, json!({"op":"event-categories","body":{"id":day,"type":"categorize","value":"Health"}})).unwrap();
+    assert_eq!(stored(&s, LOCAL, "calendar")[0]["categories"], json!(["Health"]));
+    assert!(stored(&s, &account, "calendar").is_empty());
+}
+
+#[test]
+fn a_new_event_can_be_kept_on_this_computer() {
+    let (_dir, s, account) = connected_later();
+    let mut e = event("Gym");
+    e["calendar"] = json!(crate::store::local::CALENDAR);
+    make(&s, &account, "calendar", e);
+    assert_eq!(stored(&s, LOCAL, "calendar").len(), 2);
+    assert!(stored(&s, &account, "calendar").is_empty());
+}
+
+#[test]
+fn pages_run_on_from_the_mailbox_to_this_computer() {
+    let (_dir, s, account) = connected_later();
+    for i in 0..130 {
+        s.save_item(&account, "tasks", json!({"id":format!("t{i:03}"),"title":format!("Task {i}")})).unwrap();
+    }
+    let mut seen = vec![];
+    for page in 0.. {
+        let rows = s.listed_items(&account, "tasks", "", page, &|| false).unwrap();
+        let more = rows.len() > crate::store::PAGE;
+        seen.extend(rows.into_iter().take(crate::store::PAGE).map(|r| r.title));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!((seen.len(), seen.last().map(String::as_str)), (131, Some("Buy paper")));
+    let found = s.listed_items(&account, "tasks", "paper", 0, &|| false).unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn this_computers_calendar_hides_and_reminds_on_its_own() {
+    use crate::reminders::Backend;
+    let (_dir, s, account) = connected_later();
+    let run = |account: &str, op: &str, body: Value| {
+        crate::jobs::execute(&s, account, json!({"op":op,"body":body})).unwrap();
+    };
+    let here = crate::store::local::CALENDAR;
+    let listed = |account: &str| range(&s, account).calendars.into_iter().map(|c| (c.id, c.shown, c.reminds)).collect::<Vec<_>>();
+    let due = || Backend::reminders(&s, LOCAL).unwrap().len();
+    assert_eq!(listed(&account), [(here.to_owned(), true, true)]);
+    assert_eq!(due(), 1);
+    run(&account, "calendar-visibility", json!({"id":here,"shown":false}));
+    assert!(events(&s, &account).is_empty());
+    assert_eq!((listed(&account), due()), (vec![(here.to_owned(), false, true)], 1));
+    run(&account, "calendar-reminders", json!({"id":here,"on":false}));
+    assert_eq!((listed(&account), due()), (vec![(here.to_owned(), false, false)], 0));
+    // Without the mailbox the choice can still be taken back.
+    run(&account, "remove-account", json!({}));
+    assert_eq!(events(&s, LOCAL).len(), 1);
+    assert_eq!(listed(LOCAL), [(here.to_owned(), true, false)]);
+    run(LOCAL, "calendar-reminders", json!({"id":here,"on":true}));
+    assert_eq!((listed(LOCAL), due()), (vec![], 1));
+}
