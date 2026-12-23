@@ -452,7 +452,7 @@ fn setup(target: &str, test: bool) -> Result {
     if test {
         // Run tests AFTER the shipped setup binary is copied to `dist/`,
         // enabling Slint debug info ONLY for test-time ElementHandle checks.
-        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup"]);
+        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup", "-p", "maktab-install"]);
         t.arg("--manifest-path")
             .arg(&kit_manifest)
             .arg("--target-dir")
@@ -781,6 +781,13 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
         desktop.clone()
     };
     let wanted = fs::read(&custom)?;
+    let launcher = base.join(".bareed-recover");
+    if !mac && old == "0.6.65" {
+        // As after an update that stopped right after the swap: the menu entry
+        // still starts the old program. Setup must renew it without a word.
+        fs::remove_file(&launcher)?;
+        fs::copy(&old_image, &launcher)?;
+    }
     let mut update = start_update(setup, h, &data, version, &log)?;
     let start = Instant::now();
     let notice = loop {
@@ -815,6 +822,9 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
             }
             if fs::read(&desktop)? != wanted {
                 return Err("Setup changed the user's menu entry".into());
+            }
+            if sha256(&launcher)? != sha256(&current.join(relative))? {
+                return Err("The menu entry still starts the old version".into());
             }
         }
         #[cfg(target_os = "linux")]
