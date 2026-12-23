@@ -635,6 +635,7 @@ fi
             ("0.6.60", "BAREED_LEGACY_SETUP_60"),
             ("0.6.61", "BAREED_LEGACY_SETUP_61"),
             ("0.6.64", "BAREED_LEGACY_SETUP_64"),
+            ("0.6.65", "BAREED_LEGACY_SETUP_65"),
         ];
         releases.retain(|(old, var)| require_all_legacy || env::var_os(var).is_some() || *old == "0.6.33");
         // Two at a time: each has a home of its own and mostly waits.
@@ -719,6 +720,10 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     let receipted = !mac && matches!(old, "0.6.61" | "0.6.64") && legacy.is_some();
     if receipted && !receipt.is_file() {
         return Err("Missing released Bareed receipt".into());
+    }
+    // The first release whose own setup records its files.
+    if !mac && old == "0.6.65" && legacy.is_some() && !current.join(".maktab-manifest").is_file() {
+        return Err("Missing released file record".into());
     }
     if !mac { fs::write(current.join("personal-note.txt"), b"keep this note")?; }
     let old_image = base.join(".bareed-previous").join(relative);
@@ -1577,7 +1582,7 @@ mod tests {
             assert_eq!(args, vec!["--update"], "{old}");
             assert!(unlink, "{old} drops staged TempPath after spawn");
         }
-        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64"] {
+        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64", "0.6.65"] {
             let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
             assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
             assert!(!unlink, "{modern} keeps staged setup for digest verification");
