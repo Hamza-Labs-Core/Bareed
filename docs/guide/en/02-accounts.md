@@ -1,0 +1,72 @@
+# Accounts
+
+To open the **Accounts** view, choose **Settings**, then **Manage accounts**.
+
+## Add an account
+
+1. Choose **Add account** in **Settings** or in the **Accounts** view. When no account is connected, the button is also in the Mail view.
+2. Type your email address.
+3. Choose **Continue**.
+
+What happens next depends on the address:
+
+- **Outlook.com and Microsoft 365.** Sign in with Microsoft in your browser. A work or school account may need approval from its administrator.
+- **Proton.** Enter your Proton username and password. If Proton needs more, such as an authenticator code, Bareed asks for it.
+- **Gmail.** Choose **Sign in with Google**, or **Use an app password instead**.
+- **Other addresses.** Bareed looks up the settings for the address, then asks for your password. It names the servers that will receive the password. Check them before you connect.
+
+Some providers, such as iCloud and Yahoo, need an app password instead of your usual one. The form says so.
+
+### Advanced setup
+
+Choose **Advanced setup** to pick the **Account type** yourself: Microsoft, Google, IMAP / SMTP, Proton Mail Bridge or Proton Mail. If your address has your own domain and the mail is with Google or Proton, use this.
+
+For IMAP / SMTP, the form has:
+
+- **Email**, **Password** and **Your name**. Your name is what people see next to your address.
+- **Server settings** adds **Username**, **Incoming (IMAP) server**, **IMAP port**, **IMAP security**, **Outgoing (SMTP) server**, **SMTP port**, **SMTP security** and **CardDAV address book URL (optional)**.
+- **Connect** adds the account. **Back** returns to the first step.
+
+For Proton Mail Bridge, Bridge must be running on the same computer. Use the password that Bridge shows, and the certificate file you export from it.
+
+Bareed never sends your password to a server without encryption.
+
+## Manage accounts
+
+In the **Accounts** view, choose an account. You then have:
+
+- **Reconnect** signs in to the account again when the sign-in has expired.
+- **Sender name** sets the name on your mail, and an optional reply-to address. Microsoft and Proton accounts send under the name set with the provider.
+- **Aliases** adds other addresses that belong to you, so Bareed knows your own mail.
+- **Signature** sets a signature in plain text. Choose **Add to new messages** and **Add to replies and forwards**.
+- **Automatic replies** turns on replies while you are away. This needs a Microsoft account.
+- **Junk email** edits the blocked and safe senders of the account. See [Privacy and blocked content](09-privacy-and-blocked-content.md).
+- **Remove account** removes the account from Bareed. Bareed asks first. Read the next part before you do.
+
+### What you lose when you remove an account
+
+**Remove account** deletes everything Bareed keeps for that account on this computer. Mail on the server stays. These exist only on this computer, so they are gone for good:
+
+- Bareed rules and signatures.
+- Drafts, and messages waiting in the **Outbox**. Only drafts you saved in a Proton account are also on the server.
+- Scheduled messages of accounts that are not Microsoft accounts.
+- Changes that have not reached the server yet.
+- Events, contacts and tasks of accounts that are not Microsoft accounts.
+
+To fix a sign-in, use **Reconnect** instead. It deletes nothing.
+
+After you remove a Proton account, also end Bareed's session in your Proton account settings.
+
+## Reconnect an account
+
+Choose the account, then **Reconnect**.
+
+- For Microsoft accounts, and Google accounts added with Google sign-in, sign in again in your browser.
+- For other accounts, enter the password again. The server settings are kept.
+
+## When sign-in fails
+
+- Bareed waits up to 10 minutes for you to finish signing in in the browser. After that, start again.
+- You can also choose **Add account** and enter the same address. The mailbox, its local mail and its rules stay as they were.
+- For Gmail, you can use an app password. An account added that way cannot show or change Gmail filters.
+- If Proton asks you to prove you are human, a verification page opens in a small window.
