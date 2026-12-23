@@ -1,12 +1,16 @@
 use crate::{Desktop, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
+use maktab_kit::update::{
+    handoff::StagedUpdate,
+    status::UpdateError,
+    verify::{self as kit_verify, ReleaseAsset, VerifyOptions},
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
-    collections::HashMap,
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -93,19 +97,7 @@ const TARGET: &str = "macos-arm64";
 )))]
 const TARGET: &str = "unsupported";
 
-#[derive(Deserialize)]
-struct Envelope {
-    body: String,
-    signature: String,
-}
-#[derive(Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    published: Option<u64>,
-    version: String,
-    assets: HashMap<String, Asset>,
-}
-#[derive(Deserialize)]
+#[derive(Clone, Debug)]
 struct Asset {
     size: u64,
     sha256: String,
@@ -115,14 +107,8 @@ struct Update {
     asset: Asset,
 }
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
-    if s.len() != 2 * N || !s.is_ascii() {
-        return Err(crate::i18n::tr("Malformed release signature").into());
-    }
-    let mut out = [0; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
-    }
-    Ok(out)
+    kit_verify::decode_hex::<N>(s)
+        .map_err(|_| crate::i18n::tr("Malformed release signature").into())
 }
 fn publication_floor() -> u64 {
     env!("BAREED_RELEASE_FLOOR").parse().expect("build timestamp")
@@ -140,62 +126,63 @@ fn open_private(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+fn map_kit_error(err: UpdateError) -> Box<dyn std::error::Error> {
+    match err {
+        UpdateError::MalformedSignature => crate::i18n::tr("Malformed release signature").into(),
+        UpdateError::InvalidSignature => crate::i18n::tr("Release signature rejected").into(),
+        UpdateError::InvalidVersion(_) => crate::i18n::tr("Invalid release version").into(),
+        UpdateError::NoBuildForPlatform(_) => crate::i18n::tr("No build for this platform").into(),
+        UpdateError::InvalidAssetSize(_) => crate::i18n::tr("Invalid installer size").into(),
+        UpdateError::MissingPublishedTime => {
+            crate::i18n::tr("Missing release publication time").into()
+        }
+        UpdateError::OutdatedRelease => crate::i18n::tr("Outdated release information").into(),
+        UpdateError::FeedTooLarge => crate::i18n::tr("Release information too large").into(),
+        UpdateError::ChecksumMismatch => {
+            crate::i18n::tr("Installer verification failed").into()
+        }
+        UpdateError::UnsafePath(e) => crate::i18n::tr_str(&e).into(),
+        other => other.to_string().into(),
+    }
+}
+
+#[cfg(test)]
 fn remember_release(cache: &std::path::Path, version: &Version, published: u64) -> Result<()> {
-    if published < publication_floor() {
-        return Err(crate::i18n::tr("Outdated release information").into());
-    }
-    crate::security::directory(cache)?;
-    let path = cache.join("release-watermark");
-    let lock = open_private(&cache.join("release.lock"))?;
-    lock.lock()?;
-    if crate::security::plain(&path, false)? {
-        let mut options = fs::File::options();
-        options.read(true);
-        crate::security::nofollow(&mut options, &path)?;
-        let file = options.open(&path)?;
-        crate::security::private_file(&file)?;
-        let (last, time): (String, u64) = serde_json::from_reader(file.take(512))?;
-        // Verification precedes download. Retrying the same signed release
-        // must remain possible after a failed transfer or an app restart.
-        if published == time && last == version.to_string() {
-            return Ok(());
-        }
-        if published <= time {
-            return Err(crate::i18n::tr("Outdated release information").into());
-        }
-    }
-    let mut out = tempfile::NamedTempFile::new_in(cache)?;
-    serde_json::to_writer(&mut out, &(version.to_string(), published))?;
-    out.as_file().sync_all()?;
-    out.persist(path)?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let manifest = kit_verify::ReleaseManifest {
+        version: version.to_string(),
+        published: Some(published),
+        assets: std::collections::BTreeMap::from([(
+            TARGET.to_owned(),
+            ReleaseAsset {
+                size: 4,
+                sha256: "00".repeat(32),
+                url: None,
+                filename: None,
+            },
+        )]),
+    };
+    let envelope = kit_verify::sign_manifest(&manifest, &key).map_err(map_kit_error)?;
+    let data = serde_json::to_vec(&envelope)?;
+    verify(&data, &key.verifying_key(), "0.0.1", cache)?;
     Ok(())
 }
 
 fn verify(data: &[u8], key: &VerifyingKey, current: &str, cache: &std::path::Path) -> Result<Option<Update>> {
-    let envelope: Envelope = serde_json::from_slice(data)?;
-    key.verify_strict(
-        envelope.body.as_bytes(),
-        &Signature::from_bytes(&bytes(&envelope.signature)?),
-    )
-    .map_err(|_| crate::i18n::tr("Release signature rejected"))?;
-    let mut manifest: Manifest = serde_json::from_str(&envelope.body)?;
-    let version = Version::parse(&manifest.version)?;
-    if !version.pre.is_empty() || !version.build.is_empty() {
-        return Err(crate::i18n::tr("Invalid release version").into());
-    }
-    let asset = manifest
-        .assets
-        .remove(TARGET)
-        .ok_or(crate::i18n::tr("No build for this platform"))?;
-    bytes::<32>(&asset.sha256)?;
-    if !(1..=100 * 1024 * 1024).contains(&asset.size) {
-        return Err(crate::i18n::tr("Invalid installer size").into());
-    }
-    let current = Version::parse(current)?;
-    let published = manifest.published.filter(|t| *t > 0)
-        .ok_or(crate::i18n::tr("Missing release publication time"))?;
-    remember_release(cache, &version, published)?;
-    Ok((version > current).then_some(Update { version, asset }))
+    let options = VerifyOptions {
+        release_floor: publication_floor(),
+        watermark_dir: Some(cache.to_path_buf()),
+        ..VerifyOptions::default()
+    };
+    let verified = kit_verify::verify_feed_bytes(data, key, current, TARGET, &options)
+        .map_err(map_kit_error)?;
+    Ok(verified.map(|u| Update {
+        version: u.version,
+        asset: Asset {
+            size: u.asset.size,
+            sha256: u.asset.sha256,
+        },
+    }))
 }
 #[cfg(test)]
 thread_local! {
@@ -624,94 +611,30 @@ fn download(release: Update, cache: &Path, asked: &AtomicBool) -> std::result::R
 
 impl Ready {
     fn with_verified<T>(&self, run: impl FnOnce(&std::path::Path) -> Result<T>) -> Result<T> {
-        let cache = self
-            .path
-            .parent()
-            .ok_or(crate::i18n::tr("Missing update directory"))?;
-        if !crate::security::plain(cache, true)? {
-            return Err(crate::i18n::tr("Missing update directory").into());
-        }
-        #[cfg(windows)]
-        let (_directory, mut file, exe) = crate::install_paths::open_image(&self.path)
-            .map_err(|e| crate::i18n::tr_str(&e.to_string()))?;
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::File::options().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(&self.path)?
+        let staged = StagedUpdate {
+            version: self.version.clone(),
+            target: TARGET.to_owned(),
+            path: self.path.clone(),
+            asset: ReleaseAsset {
+                size: self.asset.size,
+                sha256: self.asset.sha256.clone(),
+                url: None,
+                filename: None,
+            },
         };
-        #[cfg(target_os = "macos")]
-        let mut file = file;
-        crate::security::private_file(&file)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if file.metadata()?.mode() & 0o7777 != 0o700 {
-                return Err(crate::i18n::tr("Unsafe installer permissions").into());
-            }
-        }
-        #[cfg(target_os = "linux")]
-        let mut file = {
-            use std::{io::Seek, os::fd::{AsRawFd, FromRawFd}};
-            // Seal the copy before hashing so even an already-open writer
-            // to the staged file cannot affect the image passed to exec.
-            let fd = unsafe { libc::memfd_create(c"BareedSetup".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
-            if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
-            let mut image = unsafe { fs::File::from_raw_fd(fd) };
-            std::io::copy(&mut file.take(self.asset.size + 1), &mut image)?;
-            let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-            if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            image.rewind()?;
-            image
-        };
-        #[cfg(target_os = "linux")]
-        let exe = {
-            use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        };
-        #[cfg(target_os = "macos")]
-        // macOS lacks sealed memfd execution. A new 0700 directory limits
-        // exposure, but a same-uid writer could still race hash and exec.
-        let private = tempfile::Builder::new()
-            .prefix("BareedSetup-")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir()?;
-        #[cfg(target_os = "macos")]
-        let exe = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let path = private.path().join("BareedSetup");
-            let mut copy = fs::File::options()
-                .create_new(true)
-                .write(true)
-                .mode(0o700)
-                .open(&path)?;
-            std::io::copy(&mut (&mut file).take(self.asset.size + 1), &mut copy)?;
-            drop(copy);
-            file = fs::File::open(&path)?;
-            path
-        };
-        let mut digest = Sha256::new();
-        if std::io::copy(&mut (&mut file).take(self.asset.size + 1), &mut digest)?
-            != self.asset.size
-            || format!("{:x}", digest.finalize()) != self.asset.sha256
-        {
-            return Err(crate::i18n::tr("Installer verification failed").into());
-        }
-        let result = run(&exe);
-        #[cfg(target_os = "macos")]
-        if result.is_ok() {
-            // The supervisor needs its image until the worker starts.
-            let _ = private.keep();
-        }
-        result
+        let mut out: Option<Result<T>> = None;
+        staged
+            .with_verified_image(|exe| {
+                out = Some(run(exe));
+                Ok(())
+            })
+            .map_err(map_kit_error)?;
+        out.unwrap()
     }
 
     fn spawn(self, configure: impl FnOnce(&mut Command)) -> Result<std::process::Child> {
         let child = self.with_verified(|exe| {
-            let mut cmd = Command::new(exe);
+            let mut cmd = maktab_kit::update::command_without_console(exe);
             cmd.arg("--update").current_dir(std::env::temp_dir());
             configure(&mut cmd);
             cmd.arg(format!("{}:{}", self.asset.sha256, self.asset.size));
@@ -826,7 +749,7 @@ fn finish(ui: &Desktop, ready: Ready, store: std::sync::Arc<crate::store::Store>
                 }
                 if std::env::current_exe()
                     .and_then(|exe| {
-                        Command::new(exe)
+                        maktab_kit::update::command_without_console(exe)
                             .arg(crate::install_paths::UPDATE_FAILED)
                             .spawn()
                     })
@@ -1954,7 +1877,7 @@ mod tests {
         let ready = Ready { version: "1.0.0".into(), path, asset };
         ready.with_verified(|exe| {
             assert!(fs::OpenOptions::new().write(true).open(exe)?.set_len(0).is_err());
-            assert!(Command::new(exe).status()?.success());
+            assert!(maktab_kit::update::command_without_console(exe).status()?.success());
             Ok(())
         }).unwrap();
         assert!(ready.spawn(|_| {}).unwrap().wait().unwrap().success());
@@ -2044,9 +1967,13 @@ mod tests {
         if setup.is_some() {
             let root = temp.path().join("isolated");
             let installed = root.join("Local/Programs/Bareed/current");
-            let old = std::env::var_os("BAREED_TEST_DESKTOP").unwrap();
-            fs::create_dir_all(&installed).unwrap();
-            fs::copy(old, installed.join("Bareed.exe")).unwrap();
+            // A real installation: a lone copied Bareed.exe is not provably
+            // ours, so setup would keep it and wait for someone to read that.
+            assert!(maktab_kit::update::command_without_console(std::env::var_os("BAREED_TEST_SETUP").unwrap())
+                .arg("--quiet")
+                .env("LOCALAPPDATA", root.join("Local"))
+                .env("APPDATA", root.join("Roaming"))
+                .status().unwrap().success());
             fs::write(installed.join(".bareed-version"), "0.6.30").unwrap();
             let mut child = ready
                 .spawn(|cmd| {
@@ -2054,7 +1981,18 @@ mod tests {
                         .env("APPDATA", root.join("Roaming"));
                 })
                 .unwrap();
-            assert!(child.wait().unwrap().success());
+            let started = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() { break status; }
+                if started.elapsed() > Duration::from_secs(60) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("setup did not end by itself");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(status.success());
+            assert!(!installed.join("Bareed (kept).exe").exists());
             assert_eq!(
                 fs::read_to_string(installed.join(".bareed-version"))
                     .unwrap()
@@ -2186,7 +2124,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             return true;
         }
-        let out = Command::new(std::env::current_exe().unwrap())
+        let out = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .output()
@@ -2627,7 +2565,7 @@ mod tests {
         partial.save(&target).unwrap();
 
         let link = tmp.path().join("updates-link");
-        let status = std::process::Command::new("cmd")
+        let status = maktab_kit::update::command_without_console("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
@@ -2640,5 +2578,106 @@ mod tests {
         assert!(old_partial_file(&target).exists());
         assert!(partial_file(&target).exists());
         assert!(partial_record(&target).exists());
+    }
+
+    /// U5: End-to-end test-key client coverage of feed fetch, Ed25519 signature
+    /// verification, download + SHA-256 sealing, pinned image verification, and
+    /// exact `--update <lang> <theme> <sha256:size>` handoff arguments (without
+    /// ever touching the real release signing key).
+    #[test]
+    fn test_key_client_feed_download_verify_and_handoff_args() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let key = SigningKey::from_bytes(&[0x33; 32]);
+        let payload = b"bareed-test-key-setup-payload-bytes".to_vec();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let body = json!({
+            "published": publication_floor().saturating_add(60),
+            "version": "99.0.1",
+            "assets": {
+                (TARGET): {
+                    "size": payload.len(),
+                    "sha256": expected_sha,
+                }
+            }
+        })
+        .to_string();
+        let sig: String = key
+            .sign(body.as_bytes())
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let feed_bytes = serde_json::to_vec(&json!({"body": body, "signature": sig})).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed_clone = feed_bytes.clone();
+        let payload_clone = payload.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req_line = String::new();
+                let mut reader = BufReader::new(&sock);
+                reader.read_line(&mut req_line).unwrap();
+                let mut rest = String::new();
+                while !rest.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut rest).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let body_out: &[u8] = if req_line.contains("/release.json") {
+                    &feed_clone
+                } else {
+                    &payload_clone
+                };
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v99\"\r\nConnection: close\r\n\r\n",
+                    body_out.len()
+                )
+                .unwrap();
+                let _ = sock.write_all(body_out);
+            }
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let asked = AtomicBool::new(true);
+        TEST_SOURCE.with(|slot| {
+            *slot.borrow_mut() = Some((format!("http://{addr}"), key.verifying_key()));
+        });
+        let result = (|| -> Result<Vec<String>> {
+            let update = check_from("0.6.58", cache.path())?
+                .ok_or("expected signed 99.0.1 update from test-key feed")?;
+            assert_eq!(update.version.to_string(), "99.0.1");
+            let ready = download(update, cache.path(), &asked)
+                .map_err(|f| format!("download failed: {}", f.reason))?;
+            let mut captured = Vec::new();
+            ready.with_verified(|pinned_exe| {
+                assert_eq!(fs::read(pinned_exe)?, payload);
+                captured = vec![
+                    "--update".into(),
+                    "ar".into(),
+                    "Dark".into(),
+                    format!("{}:{}", ready.asset.sha256, ready.asset.size),
+                ];
+                Ok(())
+            })?;
+            Ok(captured)
+        })();
+        TEST_SOURCE.with(|slot| *slot.borrow_mut() = None);
+        server.join().unwrap();
+
+        let args = result.unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--update",
+                "ar",
+                "Dark",
+                &format!("{expected_sha}:{}", payload.len())
+            ]
+        );
     }
 }
