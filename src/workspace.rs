@@ -3736,6 +3736,9 @@ impl Workspace {
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         ui.set_profile_loaded(true);
+        if self.section == "Mail" {
+            self.take_folder_sort(ui);
+        }
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
@@ -3820,9 +3823,6 @@ impl Workspace {
         // conversation).
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
         let tab = if query.trim().is_empty() { self.active_tab() } else { None };
-        if mail {
-            self.take_folder_sort(ui);
-        }
         let sort_key = self.mail_sort.encode();
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
