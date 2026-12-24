@@ -4881,6 +4881,8 @@ fn main() {
         }
         let _ = unix::raise_nofile_limit();
     }
+    #[cfg(target_os = "macos")]
+    unix::start_without_reopen_question();
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|mode| mode == "--launch") {
         let result = install_paths::destination().map_err(Into::into)
