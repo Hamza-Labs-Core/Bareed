@@ -225,7 +225,7 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
     assert!(v.ui.get_body_blocks().row_count() > 0);
 }
 
-fn calendar_week(v: &mut View, rtl: bool) {
+pub(super) fn calendar_week(v: &mut View, rtl: bool) {
     let monday = NaiveDate::from_ymd_opt(2026, 5, 11).unwrap();
     let first = calendar::week_start(monday);
     let studio = if rtl { "المرسم" } else { "Studio" };

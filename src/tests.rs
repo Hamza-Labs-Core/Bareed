@@ -2099,18 +2099,18 @@ fn editing_attendees_keeps_optional_and_resource_people_as_they_were() {
 }
 
 #[test]
-fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidden_calendars() {
+fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_silent_calendars() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let tmp = tempfile::tempdir().unwrap();
     let s = Arc::new(Store::open(tmp.path()).unwrap());
     let here = crate::calendar::LOCAL;
     let account = outlook_account(&s, "http://127.0.0.1:9");
-    // Due now, but in a calendar switched off: no reminder.
-    s.save_item(&account, "calendar", json!({"id":"party","subject":"Hidden party","calendarId":"fam","isReminderOn":true,"reminderMinutesBeforeStart":15,
+    // Due now, but in a calendar with its reminders off: no reminder.
+    s.save_item(&account, "calendar", json!({"id":"party","subject":"Silent party","calendarId":"fam","isReminderOn":true,"reminderMinutesBeforeStart":15,
         "start":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"},
         "end":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(65)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"}}))
     .unwrap();
-    s.show_calendar(&account, "fam", false).unwrap();
+    s.remind_of_calendar(&account, "fam", false).unwrap();
     let add = |title: &str| {
         let start = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:00Z").to_string();
         let end = (chrono::Utc::now() + chrono::Duration::minutes(70)).format("%Y-%m-%dT%H:%M:00Z").to_string();
@@ -2142,9 +2142,10 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
-    // Switching the calendar back on reminds for it.
-    s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
+    // Switching its reminders back on reminds for it, hidden as it is.
+    s.show_calendar(&account, "fam", false).unwrap();
+    s.remind_of_calendar(&account, "fam", true).unwrap();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Silent party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
@@ -2234,13 +2235,15 @@ fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_w
     assert_eq!((val(&second, "/calendarId"), val(&second, "/calendarName")), ("only".into(), "Calendar".into()));
     assert_eq!(writes(&log)[0].1, "/v1.0/me/calendars/only/events");
     assert!(!log.lock().unwrap().iter().any(|r| call_of(r).1 == "/v1.0/me/calendar"), "the stored list was enough");
-    // Switching that calendar off hides the event's reminder.
+    // Hiding that calendar keeps its reminders; they have a switch of their own.
     let reminders = |s: &Store| {
-        let hidden = s.hidden_calendars(&id).unwrap();
-        crate::reminders::account_reminders(&chrono::Utc, &id, &s.events(&id).unwrap(), &hidden).into_iter().map(|d| d.subject).collect::<Vec<_>>()
+        let silent = s.silent_calendars(&id).unwrap();
+        crate::reminders::account_reminders(&chrono::Utc, &id, &s.events(&id).unwrap(), &silent).into_iter().map(|d| d.subject).collect::<Vec<_>>()
     };
     assert!(reminders(&s).contains(&"Second".to_owned()));
     s.show_calendar(&id, "only", false).unwrap();
+    assert!(reminders(&s).contains(&"Second".to_owned()));
+    jobs::execute(&s, &id, json!({"op":"calendar-reminders","body":{"id":"only","on":false}})).unwrap();
     assert!(!reminders(&s).contains(&"Second".to_owned()));
     assert_eq!(crate::jobs::default_calendar(&[json!({"id":"a","canEdit":true}), json!({"id":"b","canEdit":true,"isDefaultCalendar":true})]), "b");
     assert_eq!(crate::jobs::default_calendar(&[json!({"id":"a","canEdit":true}), json!({"id":"b","canEdit":true})]), "", "no way to tell");

@@ -8,11 +8,12 @@ use super::*;
 use slint::ComponentHandle;
 use std::path::Path;
 
+mod local_items;
 mod signing;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, signing::draw];
+const FEATURES: &[Shoot] = &[list, local_items::draw, signing::draw];
 
 #[test]
 fn feature_shots() {
