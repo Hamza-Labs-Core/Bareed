@@ -55,8 +55,13 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     let before = rows();
     assert!(before > 0);
 
-    // The other app. The Kit's watch does this in a running Bareed.
-    shared.change(&look(Theme::Dark, Language::Arabic)).unwrap();
+    // The other app writes its whole file, as the Kit does, with choices that
+    // Bareed does not use. The Kit's watch looks again in a running Bareed.
+    let file = shared.folder().join("settings.json");
+    let new = shared.folder().join("settings.json.new");
+    let written = json!({"version":1,"language":"arabic","theme":"dark","dark_page":"slate","dark_pages":true});
+    std::fs::write(&new, written.to_string()).unwrap();
+    std::fs::rename(&new, &file).unwrap();
     settings::refresh();
     assert!(ui.get_dark());
     assert_eq!(ui.get_theme_mode(), "Dark");
@@ -91,6 +96,9 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     // The other way round, from Bareed's own Settings.
     crate::share(&ui, Choices { theme: Some(Theme::Light), ..Choices::default() });
     assert!(!ui.get_dark());
-    assert_eq!(shared.read().unwrap(), look(Theme::Light, Language::Arabic));
+    let mut expected = written;
+    expected["theme"] = json!("light");
+    let now: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(now, expected, "only the theme changes");
     crate::STATE.with(|s| s.borrow_mut().take());
 }
