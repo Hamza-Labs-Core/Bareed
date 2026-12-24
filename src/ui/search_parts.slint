@@ -91,6 +91,30 @@ component AddressLine inherits Rectangle {
     }
 }
 
+// A person's name and address in one line.
+component PersonLine inherits Rectangle {
+    in property <SearchHint> person;
+    line := Rectangle {
+        x: 0px; width: parent.width; height: parent.height;
+        property <bool> bare: root.person.detail == "";
+        // Anyone can write any name, however long: the address keeps its
+        // place, up to most of the line, and its domain nearly all of it.
+        property <length> kept: max(min(address.preferred-width, (self.width - 8px) * 0.6), min(address.least, self.width - 48px)) + 8px;
+        name := Label {
+            x: Dir.rtl ? parent.width - self.width : 0px;
+            width: line.bare ? 0px : min(self.preferred-width, parent.width - line.kept); height: parent.height;
+            visible: !line.bare;
+            text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
+        }
+        address := AddressLine {
+            x: Dir.rtl ? 0px : parent.width - self.width;
+            width: line.bare ? parent.width : max(0px, parent.width - name.width - 8px); height: parent.height;
+            local: root.person.local; domain: root.person.domain;
+            ink: line.bare ? Colors.ink : Colors.muted; size: line.bare ? 13px : 11.5px;
+        }
+    }
+}
+
 // A person the search may mean, above the mail found. A click, Enter or Space
 // shows the mail from and to them.
 export component PersonFound inherits FocusScope {
@@ -118,24 +142,9 @@ export component PersonFound inherits FocusScope {
             x: Dir.rtl ? parent.width - 24px : 8px; y: 9px; width: 16px; height: 16px;
             source: Icons.people; colorize: Colors.muted; accessible-role: none;
         }
-        line := Rectangle {
+        PersonLine {
             x: Dir.rtl ? 8px : 32px; width: parent.width - 40px; height: parent.height;
-            property <bool> bare: root.person.detail == "";
-            // Anyone can write any name, however long: the address keeps its
-            // place, up to most of the line, and its domain nearly all of it.
-            property <length> kept: max(min(address.preferred-width, (self.width - 8px) * 0.6), min(address.least, self.width - 48px)) + 8px;
-            name := Label {
-                x: Dir.rtl ? parent.width - self.width : 0px;
-                width: line.bare ? 0px : min(self.preferred-width, parent.width - line.kept); height: parent.height;
-                visible: !line.bare;
-                text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
-            }
-            address := AddressLine {
-                x: Dir.rtl ? 0px : parent.width - self.width;
-                width: line.bare ? parent.width : max(0px, parent.width - name.width - 8px); height: parent.height;
-                local: root.person.local; domain: root.person.domain;
-                ink: line.bare ? Colors.ink : Colors.muted; size: line.bare ? 13px : 11.5px;
-            }
+            person: root.person;
         }
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }
@@ -348,7 +357,11 @@ export component SearchHints inherits Rectangle {
                 : item.kind == "forget" ? Icons.clear : Icons.rules;
             colorize: Colors.muted;
         }
-        FlexboxLayout {
+        if item.kind == "person": PersonLine {
+            x: Dir.rtl ? 30px : 32px; width: parent.width - 62px; height: parent.height;
+            person: item;
+        }
+        if item.kind != "person": FlexboxLayout {
             x: Dir.rtl ? 30px : 32px; width: parent.width - 62px; height: parent.height;
             flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
             Label { text: item.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: item.detail == "" ? 1 : 0; min-width: 40px; }

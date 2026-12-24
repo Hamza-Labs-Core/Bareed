@@ -309,13 +309,27 @@ fn a_long_name_leaves_the_address_of_a_person_in_view() {
         v.ui.global::<crate::Dir>().set_rtl(rtl);
         slint::platform::update_timers_and_animations();
         let one = |id: &str| i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
-        let [line, name, address] = ["PersonFound::line", "PersonFound::name", "PersonFound::address"].map(one);
+        let [line, name, address] = ["PersonLine::line", "PersonLine::name", "PersonLine::address"].map(one);
         let (w, n, a) = (line.size().width, name.size().width, address.size().width);
         assert!(a >= 120. && n > 30. && n + a <= w, "{w}: name {n}, address {a}");
         let (first, last) = if rtl { (&address, &name) } else { (&name, &address) };
         assert!(first.absolute_position().x + first.size().width <= last.absolute_position().x);
     }
     v.ui.hide().unwrap();
+}
+
+fn focus_search_box(v: &View) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    if !v.ui.get_search_focused() {
+        let search = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::search-input").next().unwrap();
+        let (at, size) = (search.absolute_position(), search.size());
+        let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        slint::platform::update_timers_and_animations();
+    }
+    assert!(v.ui.get_search_focused());
 }
 
 #[test]
@@ -339,8 +353,18 @@ fn the_domain_of_a_person_is_never_cut_away() {
             v.store.ingest(&id, "l", mail, &[]).unwrap();
             v.ui.show().unwrap();
             v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
-            find(&mut v, "All folders", "evil");
-            for rtl in [false, true] {
+            // Above the results, and among the suggestions under the search box.
+            for (place, rtl) in [("result", false), ("result", true), ("suggestion", false), ("suggestion", true)] {
+                if place == "result" {
+                    find(&mut v, "All folders", "evil");
+                } else {
+                    find(&mut v, "All folders", "");
+                    v.ui.set_search("evil".into());
+                    focus_search_box(&v);
+                    let people = vec![(name.to_owned(), address.clone())];
+                    v.w.hint_people(&id, "evil", people, &v.ui);
+                    assert_eq!(v.ui.get_search_hints().row_count(), 1);
+                }
                 v.ui.set_rtl(rtl);
                 v.ui.global::<crate::Dir>().set_rtl(rtl);
                 slint::platform::update_timers_and_animations();
@@ -348,7 +372,7 @@ fn the_domain_of_a_person_is_never_cut_away() {
                     let e = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
                     (e.absolute_position().x, e.absolute_position().x + e.size().width)
                 };
-                let [line, tail, domain] = ["PersonFound::line", "AddressLine::tail", "AddressLine::whole"].map(one);
+                let [line, tail, domain] = ["PersonLine::line", "AddressLine::tail", "AddressLine::whole"].map(one);
                 let near = |a: f32, b: f32| (a - b).abs() < 1.;
                 assert!(tail.0 >= line.0 - 1. && tail.1 <= line.1 + 1., "{address}: {tail:?} in {line:?}");
                 assert!(near(domain.1, tail.1), "{address}: its end shows: {domain:?} in {tail:?}");
