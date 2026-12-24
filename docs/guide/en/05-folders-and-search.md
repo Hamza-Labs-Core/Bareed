@@ -54,7 +54,7 @@ Choose **Search filters** above the list for more:
 - **Search in**: **This folder** or **All folders**.
 - **Received**: **Any time**, **Today**, **Last 7 days**, **Last 30 days**, **This year** or **Custom dates**.
 - **Unread**, **Flagged** and **Attachments** show only that mail.
-- **Important** shows mail sent with high importance. **To me** shows mail with your address in To.
+- **Important** shows mail sent with high importance. **To me** shows mail with your address in To, or another address of the same account.
 - Fields for the sender, a recipient, the subject, the folder, the category, and the first and last day.
 
 Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear filters**.
@@ -68,7 +68,7 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | Term | Finds mail where ... |
 | --- | --- |
 | `from:` | the sender matches |
-| `to:` | a To recipient matches |
+| `to:` | a To recipient matches. `to:me` is any address of this account |
 | `cc:` | a Cc recipient matches |
 | `subject:` | the subject matches |
 | `body:` | the body matches |
@@ -79,6 +79,8 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | `is:important` | it was sent with high importance |
 | `folder:` | it is in the folder with that name |
 | `before:` and `after:` | it arrived before, or on and after, a date such as `2026-12-01` |
+
+A complete address, such as `from:ann@example.com`, finds only that address. A part of one finds every address with it.
 
 Put words in double quotes to find them together, such as `subject:"quarterly report"`.
 

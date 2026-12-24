@@ -140,3 +140,17 @@ fn suggestions_offer_earlier_searches_people_and_filters() {
     v.store.save_recent_searches("a", &[]).unwrap();
     assert!(v.store.recent_searches("a").unwrap().is_empty());
 }
+
+#[test]
+fn to_me_is_any_address_of_the_account() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = parity_view();
+    v.w.filter_choice("To me", &v.ui).unwrap();
+    assert_eq!(v.ui.get_search(), "to:me");
+    assert!(v.ui.get_filter_to_me());
+    let chips: Vec<String> = v.ui.get_filter_chips().iter().map(|c| crate::bidi::strip_bidi_controls(&c.text)).collect();
+    assert_eq!(chips, ["To me"]);
+    v.w.filter_choice("To me", &v.ui).unwrap();
+    assert_eq!(v.ui.get_search(), "");
+    assert!(!v.ui.get_filter_to_me());
+}

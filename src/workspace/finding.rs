@@ -60,8 +60,7 @@ impl Workspace {
         ui.set_filter_first_day(search::field(query, "after").into());
         ui.set_filter_last_day(search::last_day(query).into());
         ui.set_filter_important(search::asks(query, "is", "important"));
-        let me = &self.current().email;
-        ui.set_filter_to_me(!me.is_empty() && search::field(query, "to").eq_ignore_ascii_case(me));
+        ui.set_filter_to_me(search::asks(query, "to", search::ME));
 
         let folders = self.search_folders();
         let wanted = search::field(query, "folder");
@@ -100,7 +99,7 @@ impl Workspace {
             // One of the two is chosen instead of a folder by name.
             search::set_field(&query, "folder", "")
         } else if choice == "To me" {
-            let me = if ui.get_filter_to_me() { "" } else { &self.current().email };
+            let me = if ui.get_filter_to_me() { "" } else { search::ME };
             search::set_field(&query, "to", me)
         } else if let Some(rest) = choice.strip_prefix("Folder:") {
             let folders = self.search_folders();

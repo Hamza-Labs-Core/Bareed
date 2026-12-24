@@ -6,6 +6,8 @@
 //! Parsing is cheap and pure; the store runs the parsed filter on the reader
 //! thread (see `Store::search_mail`). The filter row in the list pane edits
 //! the query text with `apply`, so typed and clicked filters are one query.
+mod address;
+pub use address::{is_among, is_from};
 use crate::i18n;
 use chrono::{Datelike, NaiveDate};
 
@@ -78,6 +80,10 @@ pub struct Filter {
     pub from: Vec<String>,
     /// Each must appear in a To recipient's name or address.
     pub to: Vec<String>,
+    /// `to:me`: one of the mailbox's own addresses is a To recipient.
+    pub to_me: bool,
+    /// The mailbox's own addresses, normalized; the search fills them in.
+    pub own: Vec<String>,
     /// Each must appear in a Cc recipient's name or address.
     pub cc: Vec<String>,
     /// Each must appear in the subject.
@@ -211,6 +217,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
                 f.raw_indexed.push(t.raw_value);
                 f.from.push(t.value);
             }
+            "to" if t.value == ME => f.to_me = true,
             "to" => f.to.push(t.value),
             "cc" => f.cc.push(t.value),
             "subject" => {
@@ -253,6 +260,8 @@ pub struct Shown {
     pub attachment: bool,
     pub date: String,
 }
+/// `to:me`: any address of the mailbox.
+pub const ME: &str = "me";
 pub const DATES: &[&str] = &["Any time", "Today", "Last 7 days", "Last 30 days", "This year"];
 fn date_start(choice: &str, today: NaiveDate) -> Option<NaiveDate> {
     match choice {
@@ -388,6 +397,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
             let typed = t.typed();
             let text = match (t.key.as_str(), t.value.as_str()) {
                 ("from", _) => i18n::tr1("From: {}", &typed),
+                ("to", ME) => i18n::tr("To me").to_owned(),
                 ("to", _) => i18n::tr1("To: {}", &typed),
                 ("cc", _) => i18n::tr1("Cc: {}", &typed),
                 ("subject", _) => i18n::tr1("Subject: {}", &typed),
