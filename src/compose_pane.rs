@@ -1169,7 +1169,11 @@ impl DraftSession {
         let Some(next) = self.accounts.get(idx).cloned() else {
             return false;
         };
-        if next.id == self.account || is_account_removing(&next.id) {
+        if next.id == self.account {
+            return false;
+        }
+        if is_account_removing(&next.id) {
+            self.status = i18n::tr("This account is being removed, so the message stays with the one it had.").to_owned();
             return false;
         }
         if self.signature_follows() {
@@ -3183,6 +3187,9 @@ fn handle_switch_account(id: u64, idx: usize) {
         }
         refresh_session(id);
         request_visible_avatars_now(None);
+    } else {
+        // The reason, when there is one, is in the draft's status.
+        refresh_session(id);
     }
 }
 
@@ -4535,6 +4542,7 @@ pub(crate) fn pop_out_session(id: u64) {
         win.set_dark(ui.get_dark());
         win.set_rtl(ui.get_rtl());
     }
+    crate::drop_down::install(&win.global::<crate::DropDownKeys>());
 
     win.on_action(move |name, arg| handle_action(id, name.as_str(), arg.as_str()));
     win.on_switch_account(move |idx| {
