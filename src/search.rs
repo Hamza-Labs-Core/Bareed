@@ -394,7 +394,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
         .enumerate()
         .filter(|(_, t)| !t.value.is_empty())
         .map(|(at, t)| {
-            let typed = t.typed();
+            let typed = crate::bidi::strip_bidi_controls(&t.typed());
             let text = match (t.key.as_str(), t.value.as_str()) {
                 ("from", _) => i18n::tr1("From: {}", &typed),
                 ("to", ME) => i18n::tr("To me").to_owned(),

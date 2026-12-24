@@ -21,6 +21,12 @@ pub enum Hint {
     Forget,
 }
 
+/// A chip stands on its own among the others. `search::chips` has already taken
+/// the marks out of what was typed; the ones around a day are its own and stay.
+fn chip_text(text: &str) -> String {
+    format!("{}{text}{}", crate::bidi::FSI, crate::bidi::PDI)
+}
+
 impl Workspace {
     /// The mailbox's folders by the name a search calls them: the name shown,
     /// or the full path when two folders have the same one.
@@ -46,7 +52,7 @@ impl Workspace {
         let chips: Vec<FilterChip> = if self.section == "Mail" {
             search::chips(query)
                 .into_iter()
-                .map(|(at, text)| FilterChip { at: at as i32, text: crate::bidi::safe_identity(&text).into() })
+                .map(|(at, text)| FilterChip { at: at as i32, text: chip_text(&text).into() })
                 .collect()
         } else {
             vec![]
