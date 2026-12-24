@@ -87,6 +87,7 @@ fn the_card_says_how_it_repeats_who_else_is_asked_and_what_to_watch_for() {
         let card = series("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;COUNT=5");
         assert!(card.zone.contains("Every 2 weeks: Tuesday, Thursday, 5 times"), "{card:?}");
         assert!(card.people.contains("Guest 6") && card.people.contains("and 2 more") && !card.people.contains("me@x.test"), "{card:?}");
+        assert_eq!(crate::bidi::first_strong_dir(&card.people), crate::bidi::TextDir::Ltr, "{card:?}");
         assert!(card.warning.contains("not by the organizer") && !card.warning.contains("repeats"), "{card:?}");
         assert!(series("FREQ=MONTHLY;BYDAY=2TU").zone.contains("Every month: the second Tuesday"));
         assert!(series("FREQ=MONTHLY;BYMONTHDAY=1,15").warning.contains("Only its first date"));
@@ -94,6 +95,7 @@ fn the_card_says_how_it_repeats_who_else_is_asked_and_what_to_watch_for() {
     let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
     let card = series("FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR");
     assert!(card.zone.contains("كل شهرين: يوم الجمعة الأخير"), "{card:?}");
+    assert_eq!(crate::bidi::first_strong_dir(&card.people), crate::bidi::TextDir::Rtl, "{card:?}");
     // The hours stay one piece that reads from the earlier to the later.
     assert!(card.when.contains('\u{2066}') && card.when.contains(" – "), "{card:?}");
 }
@@ -105,4 +107,6 @@ fn the_card_speaks_arabic() {
     let card = v.ui.get_meeting();
     assert!(card.shown && card.conflict.contains("متفرغ"), "{card:?}");
     assert!(card.organizer.contains("ann@x.test"));
+    // The name comes first, on the right.
+    assert_eq!(crate::bidi::first_strong_dir(&card.organizer), crate::bidi::TextDir::Rtl);
 }

@@ -81,6 +81,16 @@ fn repeats(m: &Value) -> Option<String> {
     Some(text)
 }
 
+/// A line of the card that may begin with a name or a time standing on its own.
+/// Those say nothing about the direction of the line, so it starts with a mark
+/// that does: without it, an Arabic line would run from left to right.
+fn line(text: String) -> String {
+    match text.is_empty() {
+        true => text,
+        false => format!("{}{text}", if crate::i18n::is_rtl() { '\u{200F}' } else { '\u{200E}' }),
+    }
+}
+
 /// The card for a message that carries a meeting; an empty one for any other.
 pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
     use crate::i18n::{tr, tr1, tr_n, tr_n_fmt};
@@ -187,11 +197,11 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
     crate::MeetingInfo {
         shown: true,
         when: when.into(),
-        zone: lines.join("   ·   ").into(),
+        zone: line(lines.join("   ·   ")).into(),
         warning: warnings.join(" ").into(),
-        people: people.into(),
+        people: line(people).into(),
         place: safe(&val(m, "/location/displayName")).into(),
-        organizer: if address.is_empty() { Default::default() } else { crate::bidi::format_person(&name, &address, crate::i18n::is_rtl()).into() },
+        organizer: if address.is_empty() { Default::default() } else { line(crate::bidi::format_person(&name, &address, crate::i18n::is_rtl())).into() },
         note: note.into(),
         conflict: conflict.into(),
         can_propose: invitation && m["silent"].is_null() && !past && m["allowNewTimeProposals"] != false && m["repeats"] != true,
