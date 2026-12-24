@@ -36,7 +36,7 @@ fn the_form_scrolls_by_a_bar_that_covers_no_field_in_either_direction() {
         let (from, to) = sides(&bar);
         assert!(if rtl { to <= left } else { from >= right }, "rtl {rtl}: the bar at {from}..{to} beside {left}..{right}");
         // The wheel over the bar moves the fields.
-        let name = v.ui.get_fields().row_data(0).unwrap().name;
+        let name = v.ui.get_fields().row_data(0).unwrap().label;
         let first = || {
             ElementHandle::find_by_accessible_label(&v.ui, &name).next().expect("the first field").absolute_position().y
         };
@@ -117,7 +117,7 @@ fn a_form_that_gets_shorter_comes_back_into_view() {
     v.ui.window().set_size(slint::PhysicalSize::new(900, 520));
     dressed(&v, false, false);
     let form = || ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll").next().expect("the form");
-    let name = v.ui.get_fields().row_data(0).unwrap().name;
+    let name = v.ui.get_fields().row_data(0).unwrap().label;
     // How far below the top of the form its first field is.
     let first = || {
         let field = ElementHandle::find_by_accessible_label(&v.ui, &name).next().expect("the first field");
