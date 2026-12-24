@@ -365,10 +365,14 @@ export component InfoBar inherits Rectangle {
 
 export struct KeyChangeRow { recipient: string, detail: string }
 
+// `local` and `domain` are the two parts of the address, the second from the
+// @ on.
 export struct RecipientChip {
     field-index: int,
     name: string,
     address: string,
+    local: string,
+    domain: string,
     invalid: bool,
     avatar-photo: image,
     has-avatar-photo: bool,
@@ -490,7 +494,7 @@ export component RecipientChipBar inherits FlexboxLayout {
         accessible-item-index: i;
         accessible-item-count: root.chips.length;
         height: 26px;
-        width: min(root.max-chip-width, rc-lbl.preferred-width + 60px);
+        width: min(root.max-chip-width, rc-text.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: chip.invalid ? #d1343822 : Colors.chip;
@@ -525,14 +529,27 @@ export component RecipientChipBar inherits FlexboxLayout {
                 bg: chip.invalid ? #d13438 : chip.avatar-bg;
                 fg: chip.invalid ? #ffffff : chip.avatar-fg;
             }
-            rc-lbl := Text {
-                text: chip.name != "" ? chip.name : chip.address;
-                color: chip.invalid ? #d13438 : Colors.chip-ink;
-                font-size: 11.5px;
-                vertical-alignment: center;
-                overflow: elide;
-                max-width: 178px;
-                horizontal-stretch: 1;
+            rc-text := Rectangle {
+                property <bool> bare: chip.name == "" || chip.name == chip.address;
+                preferred-width: self.bare ? rc-address.preferred-width : rc-lbl.preferred-width;
+                // What the picture, the button and the space around them leave.
+                width: max(0px, min(178px, rc-chip.width - 57px));
+                height: rc-lbl.preferred-height;
+                rc-lbl := Text {
+                    width: parent.width; height: parent.height;
+                    visible: !rc-text.bare;
+                    text: chip.name;
+                    color: chip.invalid ? #d13438 : Colors.chip-ink;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                rc-address := AddressLine {
+                    width: parent.width; height: parent.height;
+                    visible: rc-text.bare;
+                    local: chip.local; domain: chip.domain;
+                    ink: chip.invalid ? #d13438 : Colors.chip-ink; size: 11.5px;
+                }
             }
             ChipRemoveButton {
                 label: @tr("Remove {}", chip.address);

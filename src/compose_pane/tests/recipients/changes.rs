@@ -357,6 +357,38 @@ fn a_long_address_among_the_suggestions_always_shows_its_domain() {
 }
 
 #[test]
+fn a_long_address_on_a_recipient_always_shows_its_domain() {
+    let _lock = lock_ui_test();
+    let addresses = [
+        ("ann@evil-domain.test".to_owned(), true),
+        (format!("ann.{}@evil-domain.test", "security.bank.example.team".repeat(2)), true),
+        // The end of a domain is what counts.
+        (format!("ann@{}evil-domain.test", "security.bank.example.".repeat(4)), false),
+    ];
+    for rtl in [false, true] {
+        let mut whole = None;
+        for (address, fits) in &addresses {
+            let d = Draft::to(address, rtl);
+            let one = |id: &str| ElementHandle::find_by_element_id(&d.win, id).next().unwrap();
+            let sides = |e: &ElementHandle| (e.absolute_position().x, e.absolute_position().x + e.size().width);
+            let chip = one("RecipientChipBar::rc-chip");
+            assert_eq!(chip.accessible_label().as_deref(), Some(address.as_str()), "read out whole");
+            let (chip, text) = (sides(&chip), sides(&one("RecipientChipBar::rc-text")));
+            let (tail, domain) = (sides(&one("AddressLine::tail")), sides(&one("AddressLine::whole")));
+            let near = |a: f32, b: f32| (a - b).abs() < 1.;
+            assert!(chip.1 - chip.0 <= 240. && text.0 > chip.0 && text.1 < chip.1, "{address}: {text:?} in {chip:?}");
+            assert!(tail.0 >= text.0 - 1. && tail.1 <= text.1 + 1., "{address}: {tail:?} in {text:?}");
+            assert!(near(domain.1, tail.1), "{address}: its end shows: {domain:?} in {tail:?}");
+            assert_eq!(near(domain.0, tail.0), *fits, "{address}: {domain:?} in {tail:?}");
+            if *fits {
+                let width = tail.1 - tail.0;
+                assert!(width > 50. && near(*whole.get_or_insert(width), width), "{address}: {width}");
+            }
+        }
+    }
+}
+
+#[test]
 fn suggestions_stay_with_their_draft_in_the_pane() {
     let _lock = lock_ui_test();
     slint::platform::set_platform(Box::new(Headless)).ok();
