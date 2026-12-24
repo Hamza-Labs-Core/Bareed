@@ -22,9 +22,10 @@ fn filters(lang: crate::i18n::Lang, dark: bool) -> (crate::i18n::test_support::S
 }
 fn combo(v: &View, label: &str) -> Element {
     let label = crate::i18n::tr_str(label);
-    Element::find_by_accessible_label(&v.ui, &label)
-        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
-        .unwrap_or_else(|| panic!("no drop-down {label}"))
+    // Its own statement: the search borrows the label until its end.
+    let found = Element::find_by_accessible_label(&v.ui, &label)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox));
+    found.unwrap_or_else(|| panic!("no drop-down {label}"))
 }
 fn key(v: &View, key: Key) {
     let text: slint::SharedString = key.into();
