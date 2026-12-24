@@ -4105,7 +4105,7 @@ impl Workspace {
                 .zip(names)
                 .map(|(c, name)| {
                     let (tint, tinted) = source_tint(&range.calendars, &c.id);
-                    CalSource { id: c.id.clone().into(), name: name.into(), tint, tinted, shown: c.shown }
+                    CalSource { id: c.id.clone().into(), name: name.into(), tint, tinted, shown: c.shown, reminds: c.reminds }
                 })
                 .collect(),
         ));
@@ -4675,6 +4675,22 @@ impl Workspace {
         }
         self.draw_calendar(ui);
         Ok(Some(json!({"op":"calendar-visibility","body":{"id":id,"shown":shown}})))
+    }
+    /// Switches a calendar's reminders on or off, shown or not.
+    pub fn toggle_calendar_reminders(&mut self, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if !self.cal_range_matches() {
+            return Ok(None);
+        }
+        let Some(c) = self.cal_range.as_mut().and_then(|r| r.calendars.iter_mut().find(|c| c.id == id)) else {
+            return Ok(None);
+        };
+        c.reminds = !c.reminds;
+        let on = c.reminds;
+        if let Some(mc) = self.month.as_mut().and_then(|m| m.calendars.iter_mut().find(|c| c.id == id)) {
+            mc.reminds = on;
+        }
+        self.draw_calendar(ui);
+        Ok(Some(json!({"op":"calendar-reminders","body":{"id":id,"on":on}})))
     }
     pub fn pick_event(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if !self.cal_range_matches() {
@@ -15333,7 +15349,7 @@ mod event_form_tests {
     #[test]
     fn calendars_with_the_same_name_stay_apart_in_the_picker() {
         let source = |id: &str, name: &str| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, can_edit: true, default: false,
+            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit: true, default: false,
         };
         let writable = [source("a", "Work"), source("b", "Calendar"), source("c", "Work"), source("d", "Work 2"), source("e", "work")];
         let labels = crate::calendar::labels(&writable);
@@ -15348,7 +15364,7 @@ mod event_form_tests {
     #[test]
     fn the_picker_and_the_sidebar_give_each_calendar_the_same_label() {
         let source = |id: &str, name: &str, can_edit: bool| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, can_edit, default: false,
+            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit, default: false,
         };
         // A read-only "Work" first: labelled alone, the writable one would be
         // "Work" in the picker but "Work 2" in the sidebar.
@@ -15892,6 +15908,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod folder_pane;
+    mod feature_shots;
     mod website_shots;
     mod kit_shots;
     mod list_parity;

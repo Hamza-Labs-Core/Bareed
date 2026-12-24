@@ -52,7 +52,7 @@ export struct CalBlock { id: string, date: string, title: string, time: string, 
 export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
-export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
+export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool, reminds: bool }
 // One positioned piece of a laid out message. Rust computes every
 // rectangle. Nothing here decides where anything goes.
 // kind: 0 painted box, 1 plain text, 2 rich text, 3 picture, 5 the underline
@@ -2126,6 +2126,7 @@ export component Desktop inherits Window {
     callback respond-held-invite(string, string);
     in property <string> cal-empty-agenda: @tr("No events scheduled.");
     callback toggle-calendar(string);
+    callback toggle-calendar-reminders(string);
     callback set-calendar-view(string);
     callback pick-calendar-event(string, string);
     callback create-event-at(int, int);
@@ -3844,7 +3845,12 @@ export component Desktop inherits Window {
                             Label { text:@tr("Calendars"); font-size:12px; font-weight:600; color:Colors.muted; height:22px; }
                             ScrollView { vertical-stretch:1; content-width:self.width;
                                 VerticalLayout { alignment:start; spacing:2px;
-                                    for c in root.cal-sources: Rectangle { height:28px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
+                                    for c in root.cal-sources: Rectangle { height:28px;
+                                        // Reminders have a switch of their own: hiding a calendar only hides it.
+                                        ToolbarToggle { x: Dir.rtl ? 0px : parent.width - self.width; width:28px; height:28px; command:"Reminders";
+                                            name: @tr("Reminders from {}", c.name); hint: @tr("Reminders from {}", c.name);
+                                            selected: c.reminds; trigger => { root.toggle-calendar-reminders(c.id); } }
+                                        Rectangle { x: Dir.rtl ? 30px : 0px; width: parent.width - 30px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:8px;
                                             Rectangle { width:14px; height:14px; border-radius:3px; border-width:1.5px;
                                                 border-color: c.tinted ? c.tint : Colors.accent;
@@ -3854,6 +3860,7 @@ export component Desktop inherits Window {
                                         accessible-role:checkbox; accessible-checkable:true; accessible-checked:c.shown; accessible-label:c.name;
                                         accessible-action-default => { root.toggle-calendar(c.id); }
                                         sh := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-calendar(c.id); } }
+                                        }
                                     }
                                 }
                             }

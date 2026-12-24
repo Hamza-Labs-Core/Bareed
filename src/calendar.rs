@@ -31,14 +31,17 @@ pub struct Source {
     pub name: String,
     pub color: Option<(u8, u8, u8)>,
     pub shown: bool,
+    /// Its events remind, whether the calendar is shown or not.
+    pub reminds: bool,
     pub can_edit: bool,
     pub default: bool,
 }
 impl Source {
-    pub fn from(v: &Value, hidden: &std::collections::HashSet<String>) -> Self {
+    pub fn from(v: &Value, hidden: &std::collections::HashSet<String>, silent: &std::collections::HashSet<String>) -> Self {
         let id = val(v, "/id");
         Self {
             shown: !hidden.contains(&id),
+            reminds: !silent.contains(&id),
             id,
             name: val(v, "/name"),
             color: color(&val(v, "/color"), &val(v, "/hexColor")),

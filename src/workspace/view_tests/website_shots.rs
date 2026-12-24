@@ -12,7 +12,7 @@ fn size(window: &slint::Window, scale_factor: f32) {
     window.set_size(slint::LogicalSize::new(1440., 900.));
 }
 
-fn save(window: &slint::Window, out: &Path, name: &str) {
+pub(super) fn save(window: &slint::Window, out: &Path, name: &str) {
     for _ in 0..3 {
         slint::platform::update_timers_and_animations();
         window.take_snapshot().unwrap();
@@ -225,7 +225,7 @@ fn inbox(v: &mut View, rtl: bool, dark: bool) {
     assert!(v.ui.get_body_blocks().row_count() > 0);
 }
 
-fn calendar_week(v: &mut View, rtl: bool) {
+pub(super) fn calendar_week(v: &mut View, rtl: bool) {
     let monday = NaiveDate::from_ymd_opt(2026, 5, 11).unwrap();
     let first = calendar::week_start(monday);
     let studio = if rtl { "المرسم" } else { "Studio" };
@@ -436,6 +436,36 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
     compose::uninstall_for_test();
 }
 
+/// The mailbox of the pictures, in the language in use, with its letters listed.
+pub(super) fn mailbox(rtl: bool, dark: bool, scale: f32) -> View {
+    let mut v = View::new(true, &[]);
+    let folders: Vec<_> = [
+        ("inbox", "Inbox", "الوارد"),
+        ("drafts", "Drafts", "المسودات"),
+        ("sent", "Sent", "المرسلة"),
+        ("archive", "Archive", "الأرشيف"),
+        ("junk", "Junk", "البريد العشوائي"),
+        ("trash", "Trash", "المحذوفات"),
+        ("", "Exhibition", "المعرض"),
+        ("", "Suppliers", "المورّدون"),
+    ]
+    .into_iter()
+    .map(|(role, id, ar)| json!({"id":id,"role":role,"name":if rtl { ar } else { id }}))
+    .collect();
+    v.store
+        .save_config(
+            "a",
+            &json!({"id":"a","provider":"imap","email":EMAIL,"folders":folders}),
+        )
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    v.ui.show().unwrap();
+    size(v.ui.window(), scale);
+    dressed(&v, dark, rtl);
+    inbox(&mut v, rtl, dark);
+    v
+}
+
 #[test]
 fn website_shots() {
     let Some(out) = std::env::var_os("BAREED_WEBSITE_SHOTS") else {
@@ -457,31 +487,7 @@ fn website_shots() {
             crate::i18n::Lang::En
         };
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);
-        let mut v = View::new(true, &[]);
-        let folders: Vec<_> = [
-            ("inbox", "Inbox", "الوارد"),
-            ("drafts", "Drafts", "المسودات"),
-            ("sent", "Sent", "المرسلة"),
-            ("archive", "Archive", "الأرشيف"),
-            ("junk", "Junk", "البريد العشوائي"),
-            ("trash", "Trash", "المحذوفات"),
-            ("", "Exhibition", "المعرض"),
-            ("", "Suppliers", "المورّدون"),
-        ]
-        .into_iter()
-        .map(|(role, id, ar)| json!({"id":id,"role":role,"name":if rtl { ar } else { id }}))
-        .collect();
-        v.store
-            .save_config(
-                "a",
-                &json!({"id":"a","provider":"imap","email":EMAIL,"folders":folders}),
-            )
-            .unwrap();
-        v.w.accounts = v.store.accounts().unwrap();
-        v.ui.show().unwrap();
-        size(v.ui.window(), 1.);
-        dressed(&v, dark, rtl);
-        inbox(&mut v, rtl, dark);
+        let mut v = mailbox(rtl, dark, 1.);
         save(v.ui.window(), &out, &format!("inbox-{theme}"));
         size(v.ui.window(), 2.);
         save(v.ui.window(), &out, &format!("inbox-{theme}"));
