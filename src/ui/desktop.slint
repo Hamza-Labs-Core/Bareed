@@ -5534,6 +5534,7 @@ export component Desktop inherits Window {
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
                                 for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;checkable:true;checked:root.theme-mode==choice;trigger=>{root.theme(choice);}}
                             }
+                            Text { text: @tr("Applies to all Maktab apps."); color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
                                 Label{text:@tr("Adapt message colors in the dark theme");color:Colors.body;}
                                 Action{text:@tr("Off");primary:!root.adapt-mail;checkable:true;checked:!root.adapt-mail;
@@ -5678,7 +5679,7 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
                                 proxy-input := LineEdit {
-                                    horizontal-stretch: 1;
+                                    enabled: !Modal.open; horizontal-stretch: 1;
                                     text <=> root.picture-proxy;
                                     placeholder-text: @tr("Proxy URL (empty to turn off)");
                                     horizontal-alignment: left;
@@ -5852,6 +5853,7 @@ export component Desktop inherits Window {
                                 Action{text:@tr("English");primary:root.language-mode=="en";checkable:true;checked:root.language-mode=="en";trigger=>{root.language("en");}}
                                 Action{text:"العربية";primary:root.language-mode=="ar";checkable:true;checked:root.language-mode=="ar";trigger=>{root.language("ar");}}
                             }
+                            Text { text: @tr("Applies to all Maktab apps."); color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
                                 Label{text:@tr("Hijri dates (Umm al-Qura)");color:Colors.body;}
                                 Action{text:@tr("Off");primary:!root.hijri-dates;checkable:true;checked:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
@@ -5863,13 +5865,13 @@ export component Desktop inherits Window {
                         Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
                                 Label { text:@tr("Font"); color:Colors.body; }
-                                DropDown { width: 170px; height: 30px; enabled: !root.writing-plain;
+                                DropDown { width: 170px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
                                     value: root.writing-font == "" ? @tr("Default") : root.writing-font;
                                     label: @tr("Font");
                                     picked(at, v) => { root.change-writing("font", at == 0 ? "" : v); } }
                                 Label { text:@tr("Font size"); color:Colors.body; }
-                                DropDown { width: 80px; height: 30px; enabled: !root.writing-plain;
+                                DropDown { width: 80px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
                                     value: root.writing-size > 0 ? "" + root.writing-size : "14";
                                     label: @tr("Font size");

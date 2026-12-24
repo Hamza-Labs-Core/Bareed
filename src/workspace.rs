@@ -16098,6 +16098,7 @@ mod view_tests {
     mod folder_pane;
     mod drop_down;
     mod feature_shots;
+    mod shared_look;
     mod website_shots;
     mod picking;
     mod kit_shots;
@@ -28294,8 +28295,22 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, WindowEvent, update_timers_and_animations},
+            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
         };
+        // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
+        // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down
+        // while it is still out of view, and Slint gives the focus back only to what is in view.
+        struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);
+        impl slint::platform::Platform for Paced {
+            fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Headless.create_window_adapter()
+            }
+            fn duration_since_start(&self) -> std::time::Duration {
+                self.0.get()
+            }
+        }
+        let clock = std::rc::Rc::new(std::cell::Cell::new(std::time::Duration::from_secs(1)));
+        let _ = slint::platform::set_platform(Box::new(Paced(clock.clone())));
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         let mut v = View::new(false, &[]);
         crate::i18n::apply_ui_lang(&v.ui);
@@ -28328,6 +28343,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let press = |ui: &Desktop, text: slint::SharedString| {
             ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            // Faster than anyone types.
+            clock.set(clock.get() + std::time::Duration::from_millis(30));
             update_timers_and_animations();
             let _ = ui.window().take_snapshot();
         };
