@@ -6,6 +6,7 @@ use crate::search::parse;
 use crate::viewers::Refusal;
 use base64::Engine as _;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 fn file(name: &str, text: &str) -> Value {
     json!({"name":name,"contentBytes":base64::engine::general_purpose::STANDARD.encode(text)})

@@ -2204,7 +2204,8 @@ fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]
 }
 
 impl Remote {
-    /// A file opened over pipes that are already there.
+    /// A file opened over pipes that are already there, for the tests.
+    #[cfg(test)]
     pub fn open(pipes: Pipes, options: Options, kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
         let limits = options.limits;
         let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;

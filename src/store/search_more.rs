@@ -26,6 +26,7 @@ impl Missing {
             reading: self.reading || other.reading,
         }
     }
+    #[cfg(test)]
     pub fn any(self) -> bool {
         self != Self::default()
     }
