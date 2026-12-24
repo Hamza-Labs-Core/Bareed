@@ -3355,8 +3355,8 @@ export component Desktop inherits Window {
                             }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
-                            FilterField { label:@tr("First day, like 2026-01-31"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
-                            FilterField { label:@tr("Last day, like 2026-01-31"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
+                            FilterField { label:@tr("First day, like 2026-01-31"); short:@tr("First day"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
+                            FilterField { label:@tr("Last day, like 2026-01-31"); short:@tr("Last day"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
                         }
                         if root.filter-chips.length > 0: FlexboxLayout {
                             flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
