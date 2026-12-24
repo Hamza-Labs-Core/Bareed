@@ -14,6 +14,17 @@ const MESSAGE_FILES: usize = 20;
 /// How often the files of a message are tried. Only a try that failed for the
 /// file's own sake counts, never one that ended as Bareed was closed.
 const TRIES: u8 = 2;
+/// How long after one try the next may be: whatever kept the computer busy is
+/// likely over by then.
+const AGAIN: i64 = 4 * 60 * 60 * 1_000_000;
+/// How often Bareed may end without a word while the files of a message are
+/// read, before they are left out: they may bring the whole computer down.
+const UNFINISHED: u8 = 3;
+/// The message whose files are being read now, for the next start to find
+/// when this one ends without a word.
+const READING: &str = "file-text-reading";
+/// Set once `earlier_version_watch` was laid out.
+const WATCH: &str = "file-text-watch";
 /// How many of the messages that wait are put in order in one go.
 const NEXT: usize = 20;
 /// Summaries looked at in one go for mail stored by an earlier version.
@@ -35,6 +46,14 @@ pub struct Waiting {
     failed: u8,
 }
 
+/// The text of one file.
+pub struct FileText {
+    pub name: String,
+    pub text: String,
+    /// The file has more than this.
+    pub more: bool,
+}
+
 impl Waiting {
     /// Whether files that took too long are read once more, later.
     pub fn may_try_again(&self) -> bool {
@@ -54,12 +73,40 @@ fn readable_files(msg: &Value) -> impl Iterator<Item = &Value> {
     files.iter().filter(|f| readable(f)).take(MESSAGE_FILES)
 }
 
-/// What `filequeue` keeps of a message: the tries that failed, and when it
-/// was received, as the newest mail is read first.
-fn queued(failed: u8, received: i64) -> [u8; 9] {
-    let mut value = [failed; 9];
-    value[1..].copy_from_slice(&received.max(0).to_be_bytes());
+/// What `filequeue` keeps of a message: the tries that failed; when it was
+/// received, as the newest mail is read first; how often its reading was left
+/// unfinished; and before when it is not tried again.
+const QUEUED: usize = 18;
+const LEFT: usize = 9;
+
+fn queued(failed: u8, received: i64) -> [u8; QUEUED] {
+    let mut value = [0; QUEUED];
+    value[0] = failed;
+    value[1..LEFT].copy_from_slice(&received.max(0).to_be_bytes());
     value
+}
+
+fn stamp(value: &[u8], at: usize) -> i64 {
+    value.get(at..at + 8).and_then(|v| v.try_into().ok()).map_or(0, i64::from_be_bytes)
+}
+
+/// Whether a message that waits is to wait longer. A clock set back does not
+/// make that any longer than `AGAIN`.
+fn is_for_later(value: &[u8], now: i64) -> bool {
+    (1..=AGAIN).contains(&stamp(value, LEFT + 1).saturating_sub(now))
+}
+
+/// How much of each file is kept when all of them have only `room`: as much
+/// for each, and what the short ones leave goes to the long ones.
+fn shares(lengths: &[usize], room: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|n| lengths[*n]);
+    let (mut out, mut left) = (vec![0; lengths.len()], room);
+    for (done, n) in order.into_iter().enumerate() {
+        out[n] = lengths[n].min(left / (lengths.len() - done));
+        left -= out[n];
+    }
+    out
 }
 
 /// The words a search looks for, without the ones it leaves out.
@@ -70,9 +117,34 @@ fn wanted(filter: &crate::search::Filter, out: &mut Vec<String>) {
     }
 }
 
+/// Where the first of `words` is in `text`. Looked for a part at a time, as
+/// telling the exact place in a long text takes far longer than finding out
+/// whether it is there.
+fn first(text: &str, words: &[String]) -> Option<usize> {
+    // The parts overlap by more than a word with every mark it can have.
+    let overlap = words.iter().map(|w| w.chars().count()).max()? * 4 + 64;
+    let step = (overlap * 2).max(4096);
+    let mut from = 0;
+    loop {
+        let rest = &text[from..];
+        let end = rest.char_indices().nth(step).map_or(rest.len(), |(at, _)| at);
+        let part = &rest[..end];
+        let plain = crate::search::normalize(part);
+        if words.iter().any(|w| plain.contains(w.as_str())) {
+            if let Some(range) = crate::search::marks::found(part, words).first() {
+                return Some(from + range.start);
+            }
+        }
+        if end == rest.len() {
+            return None;
+        }
+        from += part.char_indices().rev().nth(overlap).map_or(end, |(at, _)| at);
+    }
+}
+
 /// The part of `text` around the first of `words`, in one line.
 fn around(text: &str, words: &[String]) -> Option<String> {
-    let at = crate::search::marks::found(text, words).first()?.start;
+    let at = first(text, words)?;
     let mut start = text[..at].char_indices().rev().take(BEFORE).last().map_or(at, |(i, _)| i);
     if start > 0 {
         // From the start of a word, when there is one before the match.
@@ -139,9 +211,10 @@ impl Store {
     }
 
     /// Whether the files of a message are read for the search at all: nobody
-    /// asked for those in Junk, of suspicious mail or from a blocked sender.
-    /// They wait again once the message is moved out or marked as not junk,
-    /// as that writes it, or the sender is let through again.
+    /// asked for those in Junk, of suspicious mail or from a blocked sender,
+    /// and whether mail is suspicious is not known before its headers are.
+    /// They wait again once the message is moved out, marked as not junk or
+    /// judged, as that writes it, or the sender is let through again.
     fn files_may_be_read(&self, account: &str, msg: &Value) -> Result<bool> {
         let mut ctx = WriteBatchCtx::default();
         let meta = self.account_meta(&mut ctx, account);
@@ -149,7 +222,7 @@ impl Store {
         if meta.is_junk_folder(&folder) || crate::pictures::record_is_hard_junk(msg, "", meta.receiving_provider) {
             return Ok(false);
         }
-        let (suspicious, _, _) = Self::classify_mail_policy(
+        let (suspicious, judged, _) = Self::classify_mail_policy(
             account,
             msg,
             false,
@@ -160,7 +233,7 @@ impl Store {
             meta.own_tenant.as_ref(),
             &meta.own_addresses,
         );
-        Ok(!suspicious && !self.is_blocked_sender(account, &address)?)
+        Ok(judged && !suspicious && !self.is_blocked_sender(account, &address)?)
     }
 
     /// A sender is no longer blocked: the mailbox is gone through once more
@@ -244,6 +317,7 @@ impl Store {
         account: &str,
         filter: &crate::search::Filter,
         entry: &mut Entry,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         let mut words = vec![];
         wanted(filter, &mut words);
@@ -252,7 +326,12 @@ impl Store {
         if words.is_empty() {
             return Ok(());
         }
+        let forms: Vec<String> = words.iter().map(|w| crate::search::in_files(w)).collect();
+        words.extend(forms.into_iter().filter(|w| !w.is_empty()));
         for (name, text) in self.file_texts(get, account, &entry.id)? {
+            if cancelled() {
+                break;
+            }
             if let Some(part) = around(&text, &words) {
                 entry.preview = crate::i18n::tr2("In {}: {}", &crate::bidi::safe_identity(&name), &part);
                 break;
@@ -285,6 +364,72 @@ impl Store {
         if self.files_unable.swap(unable, Ordering::AcqRel) != unable {
             self.revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// A key that an earlier version takes for the index entry of a deleted
+    /// message, and deletes when it starts.
+    pub(super) fn earlier_version_watch() -> Vec<u8> {
+        key(&["searchb", "", "", "", ""])
+    }
+
+    /// Mail that came while an earlier version was used again has files that
+    /// nobody queued. When one was, the mail is gone through once more.
+    pub(super) fn notice_earlier_version(&self) -> Result<()> {
+        let (watch, laid) = (Self::earlier_version_watch(), key(&["settings", WATCH]));
+        let was_laid = self.db.get(&laid)?.is_some();
+        if was_laid && self.db.get(&watch)?.is_some() {
+            return Ok(());
+        }
+        let tx = self.tx();
+        if was_laid {
+            tx.delete(key(&["settings", OLDER]))?;
+        }
+        tx.put(watch, b"")?;
+        tx.put(laid, b"")?;
+        Ok(tx.commit()?)
+    }
+
+    /// Notes that the files of a message are being read, on the disk before
+    /// the first is opened: they may stop the computer.
+    pub fn reading_begins(&self, (account, id): &(String, String)) -> Result<()> {
+        let tx = self.synced_tx();
+        tx.put(key(&["settings", READING]), key(&[account.as_str(), id.as_str()]))?;
+        Ok(tx.commit()?)
+    }
+
+    /// The reading ended, however it did, or Bareed is closing.
+    pub fn reading_ended(&self) -> Result<()> {
+        Ok(self.db.delete(key(&["settings", READING]))?)
+    }
+
+    /// Counts a reading that never ended, because Bareed or the computer went
+    /// down with it. After several, the files are left out as unreadable.
+    pub fn note_unfinished_reading(&self) -> Result<()> {
+        let place = key(&["settings", READING]);
+        let Some(at) = self.db.get(&place)? else { return Ok(()) };
+        let parts = split_key(&at);
+        let [account, id] = parts.as_slice() else { return self.reading_ended() };
+        let (account, id) = (String::from_utf8_lossy(account), String::from_utf8_lossy(id));
+        let queue = key(&["filequeue", &account, &id]);
+        self.retrying(|| {
+            let tx = self.tx();
+            let msg = tx.get_for_update(Self::record_key(&account, "Mail", &id), true)?.and_then(|b| self.unpack(&b).ok());
+            if let Some(mut value) = tx.get_for_update(&queue, true)? {
+                value.resize(QUEUED, 0);
+                value[LEFT] = value[LEFT].saturating_add(1);
+                if value[LEFT] < UNFINISHED {
+                    tx.put(&queue, value)?;
+                } else {
+                    if let Some(mark) = msg.as_ref().and_then(|m| self.file_mark(m)) {
+                        tx.put(key(&["filemark", &account, &id]), [&[0u8][..], mark.as_bytes()].concat())?;
+                        tx.delete(key(&["filetext", &account, &id]))?;
+                    }
+                    tx.delete(&queue)?;
+                }
+            }
+            tx.delete(&place)?;
+            Ok(tx.commit()?)
+        })
     }
 
     /// Queues mail with files that an earlier version stored, a part at a
@@ -347,16 +492,20 @@ impl Store {
     }
 
     /// Some of the messages whose files wait to be read, past those in
-    /// `skip`: the newest, as mailbox and ID.
+    /// `skip` and those to be tried later: the newest, as mailbox and ID.
     pub fn newest_waiting_files(&self, skip: &std::collections::HashSet<(String, String)>) -> Result<Vec<(String, String)>> {
         let mut newest: Vec<(i64, (String, String))> = vec![];
         let sort = |newest: &mut Vec<(i64, (String, String))>| {
             newest.sort_by(|a, b| b.0.cmp(&a.0));
             newest.truncate(NEXT);
         };
+        let now = chrono::Utc::now().timestamp_micros();
         for row in self.rows(key(&["filequeue"])) {
             let (k, value) = row?;
-            let received = value.get(1..9).and_then(|v| v.try_into().ok()).map_or(0, i64::from_be_bytes);
+            let received = stamp(&value, 1);
+            if is_for_later(&value, now) {
+                continue;
+            }
             if newest.len() >= NEXT && newest[..NEXT].iter().all(|n| n.0 >= received) {
                 continue;
             }
@@ -406,13 +555,16 @@ impl Store {
         }
     }
 
-    /// Reading the files failed, and is tried again later.
+    /// Reading the files failed, and is tried again hours later.
     pub fn files_failed(&self, waiting: &Waiting) -> Result<()> {
         let queue = key(&["filequeue", &waiting.account, &waiting.id]);
         self.retrying(|| {
             let tx = self.tx();
             if let Some(mut value) = tx.get_for_update(&queue, true)?.filter(|v| !v.is_empty()) {
+                value.resize(QUEUED, 0);
                 value[0] = waiting.failed + 1;
+                let again = chrono::Utc::now().timestamp_micros() + AGAIN;
+                value[LEFT + 1..].copy_from_slice(&again.to_be_bytes());
                 tx.put(&queue, value)?;
             }
             Ok(tx.commit()?)
@@ -421,25 +573,31 @@ impl Store {
 
     /// Keeps the text of a message's files and adds it to the index, unless
     /// the message or its files changed meanwhile: then they wait again.
-    pub fn keep_file_text(&self, waiting: &Waiting, texts: &[(String, String)]) -> Result<()> {
+    pub fn keep_file_text(&self, waiting: &Waiting, texts: &[FileText]) -> Result<()> {
         let (account, id) = (waiting.account.as_str(), waiting.id.as_str());
-        let mut room = MESSAGE_TEXT;
-        let mut files = vec![];
-        for (name, text) in texts {
-            let mut end = text.len().min(room);
+        let lengths: Vec<usize> = texts.iter().map(|f| f.text.len()).collect();
+        let (mut files, mut kept) = (vec![], vec![]);
+        for (FileText { name, text, more }, mut end) in texts.iter().zip(shares(&lengths, MESSAGE_TEXT)) {
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            room -= end;
             if end > 0 {
-                files.push(json!({"name":name,"text":&text[..end]}));
+                kept.push(&text[..end]);
+                files.push(json!({"name":name,"text":&text[..end],"more":*more || end < text.len()}));
             }
         }
+        let kept = kept.join("\n");
         let mark = [&[u8::from(!files.is_empty())][..], waiting.mark.as_bytes()].concat();
         let packed = (!files.is_empty()).then(|| self.pack(&json!({"files":files})));
         let base = crate::body_index::base_hmac(&self.search_key);
         let lock = crate::jobs::account_lock(&self.root, account);
         let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+        // Made before the message is locked, as it takes long for long files.
+        let before = if packed.is_some() { self.mail_record(account, id)? } else { None };
+        let ready = before.map(|msg| {
+            let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), Default::default());
+            (msg["body"].clone(), msg["html"].clone(), bloom)
+        });
         self.retrying(|| {
             let tx = self.tx();
             let msg = tx.get_for_update(Self::record_key(account, "Mail", id), true)?.map(|b| self.unpack(&b)).transpose()?;
@@ -460,8 +618,11 @@ impl Store {
                 tx.put(key(&["filetext", account, id]), packed)?;
                 if let Some(brief) = tx.get(key(&["brief", account, id]))? {
                     let tag = crate::body_index::brief_fingerprint(&brief);
-                    let text = self.indexed_file_text(&tx, account, id, &msg)?;
-                    let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, text.as_deref(), tag);
+                    let same = ready.as_ref().filter(|(body, html, _)| *body == msg["body"] && *html == msg["html"]);
+                    let bloom = same.and_then(|(_, _, bloom)| crate::body_index::retag(bloom.clone(), tag));
+                    let bloom = bloom.unwrap_or_else(|| {
+                        crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), tag)
+                    });
                     for k in self.body_search_keys(account, id, &msg) {
                         tx.put(k, &bloom)?;
                     }

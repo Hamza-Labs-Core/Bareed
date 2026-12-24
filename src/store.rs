@@ -1220,7 +1220,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
 mod file_text;
-pub use file_text::Waiting;
+pub use file_text::{FileText, Waiting};
 mod folders;
 pub mod local;
 mod mail_sorts;
@@ -5555,6 +5555,7 @@ impl Store {
         }
         let list_prefix = key(&["list"]);
         let searchb_prefix = key(&["searchb"]);
+        let watch = Self::earlier_version_watch();
         let mut list_opts = ReadOptions::default();
         list_opts.set_iterate_range(rocksdb::PrefixRange(list_prefix.as_slice()));
         let mut sb_opts = ReadOptions::default();
@@ -5577,7 +5578,7 @@ impl Store {
             -> Result<Option<(Box<[u8]>, Box<[u8]>)>> {
             while let Some(res) = it.next() {
                 let (k, v) = res?;
-                if k.len() > searchb_prefix.len() {
+                if k.len() > searchb_prefix.len() && k[..] != watch[..] {
                     return Ok(Some((k, v)));
                 }
             }
@@ -5654,6 +5655,7 @@ impl Store {
         drop(list_it);
         drop(sb_it);
         drop(snap);
+        self.notice_earlier_version()?;
 
         let mut changed = false;
         if !orphans.is_empty() {
@@ -8490,25 +8492,28 @@ impl Store {
         if out.is_empty() && !filter.words.is_empty() {
             // Pick the free word with the smallest `search2` posting count (breaking ties
             // by most trigrams so the Bloom filter has the lowest false-positive rate).
-            let mut best_word: Option<(Vec<u8>, usize, Vec<String>)> = None;
+            let mut best_word: Option<(Vec<u8>, usize, Vec<String>, Vec<String>)> = None;
             for term in &filter.words {
                 let tris = crate::body_index::query_trigrams(term);
-                if tris.is_empty() {
+                // The word may be written otherwise in the text of files.
+                let form = crate::search::in_files(term);
+                let in_files = if form == *term { vec![] } else { crate::body_index::query_trigrams(&form) };
+                if tris.is_empty() || form != *term && in_files.is_empty() {
                     continue;
                 }
                 let toks = self.tokens(term);
                 let (p2, n2) = self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
                 let better = match &best_word {
                     None => true,
-                    Some((_, cur_n, cur_tris)) => {
+                    Some((_, cur_n, cur_tris, _)) => {
                         n2 < *cur_n || (n2 == *cur_n && tris.len() > cur_tris.len())
                     }
                 };
                 if better {
-                    best_word = Some((p2, n2, tris));
+                    best_word = Some((p2, n2, tris, in_files));
                 }
             }
-            if let Some((p2, n2, tris)) = best_word {
+            if let Some((p2, n2, tris, in_files)) = best_word {
                 if n2 > 0 {
                     out.push(CandidateSource::Prefix(p2));
                 }
@@ -8516,6 +8521,12 @@ impl Store {
                     prefix: key(&["searchb", account, folder]),
                     trigrams: tris,
                 });
+                if !in_files.is_empty() {
+                    out.push(CandidateSource::BodyBloom {
+                        prefix: key(&["searchb", account, folder]),
+                        trigrams: in_files,
+                    });
+                }
             }
         }
         if out.is_empty() {
@@ -9159,7 +9170,10 @@ impl Store {
             }
         }
         for entry in &mut out {
-            self.show_file_found(&stored, account, filter, entry)?;
+            if cancelled() {
+                return Ok((vec![], Missing::default()));
+            }
+            self.show_file_found(&stored, account, filter, entry, cancelled)?;
         }
         Ok((out, missing))
     }
@@ -9299,6 +9313,12 @@ impl Store {
             let in_brief = |w: &String| {
                 title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
             };
+            let in_files = |files: &[String], w: &String| {
+                files.iter().any(|t| t.contains(w)) || !files.is_empty() && {
+                    let form = crate::search::in_files(w);
+                    !form.is_empty() && form != *w && files.iter().any(|t| t.contains(&form))
+                }
+            };
             let mut brief_words_ok = f.words.iter().all(in_brief);
             let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
             // The words inside the message's files, which are read before the
@@ -9307,7 +9327,7 @@ impl Store {
             if !brief_words_ok && !pending_purge {
                 files = (look.files)(&val(v, "/id"))?.iter().map(|(_, text)| crate::search::normalize(text)).collect();
                 brief_words_ok =
-                    !files.is_empty() && f.words.iter().all(|w| in_brief(w) || files.iter().any(|t| t.contains(w)));
+                    !files.is_empty() && f.words.iter().all(|w| in_brief(w) || in_files(&files, w));
             }
             if !(brief_words_ok && brief_body_ok) {
                 if pending_purge {
@@ -9328,7 +9348,7 @@ impl Store {
                                 || sender.contains(w)
                                 || address.contains(w)
                                 || body.contains(w)
-                                || files.iter().any(|t| t.contains(w))
+                                || in_files(&files, w)
                         }) && f.body.iter().all(|w| body.contains(w));
                     }
                 }

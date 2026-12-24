@@ -612,11 +612,16 @@ fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
         compose_pane::note("a command of the app was still running");
         return false;
     }
-    compose_pane::keep_for_shutdown(
+    let kept = compose_pane::keep_for_shutdown(
         left,
         || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
         || tell_compose_done(ui),
-    )
+    );
+    // The thread that reads files may not come to say so itself.
+    if let Some(store) = DB.with(|db| db.borrow().clone()) {
+        let _ = store.reading_ended();
+    }
+    kept
 }
 /// Shows how the user likes to write in Settings, and uses it from now on.
 fn show_writing(ui: &Desktop, w: signature::Writing) {

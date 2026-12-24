@@ -10,7 +10,7 @@ use super::{
     raster, Engine, Facts, Frame, Kind, Mark, Refusal, Spot, Target, View, FIND_LIMIT, MAX_BYTES, MAX_PIXELS,
     TEXT_LIMIT, TEXT_TIMEOUT,
 };
-use super::reading::Words;
+use super::reading::{Rest, Words};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -181,7 +181,7 @@ fn find(file: &dyn Text, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, b
 }
 
 /// All the words of a file, page after page.
-fn read(file: &dyn Text, cancel: &AtomicBool) -> (String, bool) {
+fn read(file: &dyn Text, cancel: &AtomicBool) -> (String, Rest) {
     let mut words = Words::new(cancel);
     for page in 0..file.pages() {
         match file.text(page, cancel) {
@@ -252,7 +252,7 @@ impl Engine for Document {
         find(self, query, cancel)
     }
 
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         Ok(read(self, cancel))
     }
 }
@@ -317,7 +317,7 @@ impl Engine for Slides {
     }
 
     /// What is written on the slides, and their notes.
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         let mut words = Words::new(cancel);
         'slides: for at in 0..self.deck.len() {
             let Some(slide) = self.deck.slide(at) else {
@@ -380,7 +380,7 @@ impl Engine for Drawing {
     }
 
     /// The names of the pages, and what is written on them.
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         let mut words = Words::new(cancel);
         for page in &self.document.pages {
             if !words.add(&page.name) || !drawn_words(&page.items, 0, &mut words) {
@@ -480,7 +480,7 @@ impl Engine for Pdf {
         find(self, query, cancel)
     }
 
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         Ok(read(self, cancel))
     }
 }
@@ -653,7 +653,7 @@ impl Engine for Sheets {
     }
 
     /// The names of the sheets, and their cells as they are shown.
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         let mut words = Words::new(cancel);
         'sheets: for sheet in &self.book.sheets {
             if !words.add(&sheet.name) {

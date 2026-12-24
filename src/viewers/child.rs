@@ -15,7 +15,7 @@ use super::{
     Engine, Facts, Frame, Kind, Mark, Opener, Refusal, Spot, Target, View, DRAW_TIMEOUT, FIND_LIMIT, MAX_BYTES,
     MAX_PIXELS, OPEN_TIMEOUT, TEXT_LIMIT, TEXT_TIMEOUT,
 };
-use super::reading::{READ_LIMIT, READ_TIMEOUT};
+use super::reading::{Rest, READ_LIMIT, READ_TIMEOUT};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -511,9 +511,9 @@ fn answer(
         WORDS => {
             let engine = engine.as_ref()?;
             match catch_unwind(AssertUnwindSafe(|| engine.words(cancel))).unwrap_or(Err(Refusal::Unreadable)) {
-                Ok((text, more)) => {
+                Ok((text, rest)) => {
                     out.flag(true);
-                    out.flag(more || text.len() > READ_LIMIT);
+                    out.u8(rest.cut_if(text.len() > READ_LIMIT).code());
                     out.bytes(clipped(&text, READ_LIMIT).as_bytes());
                 }
                 Err(refusal) => {
@@ -1233,6 +1233,9 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     }
     unsafe {
         command.pre_exec(move || {
+            // What it reads is not written to disk when it crashes.
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
             #[cfg(target_os = "linux")]
             {
                 // It ends when Bareed does, also when Bareed is killed;
@@ -2339,12 +2342,12 @@ impl Engine for Remote {
         read.or_else(|| self.distrust().ok()).unwrap_or_default()
     }
 
-    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
         let answer = self.ask(Out::new(WORDS), READ_TIMEOUT + GRACE, Some(cancel))?;
         let mut input = In(&answer[1..]);
         match input.flag() {
-            Some(true) => match (input.flag(), input.text()) {
-                (Some(more), Some(text)) => Ok((clipped(text, READ_LIMIT).to_owned(), more || text.len() > READ_LIMIT)),
+            Some(true) => match (input.u8().and_then(Rest::of), input.text()) {
+                (Some(rest), Some(text)) => Ok((clipped(text, READ_LIMIT).to_owned(), rest.cut_if(text.len() > READ_LIMIT))),
                 _ => self.distrust(),
             },
             Some(false) => Err(get_refusal(&mut input).unwrap_or(Refusal::Unreadable)),

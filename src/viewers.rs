@@ -534,10 +534,10 @@ pub trait Engine {
     fn find(&self, _query: &str, _cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
         (Vec::new(), false)
     }
-    /// All the words of the file, for the search, and whether there are more
-    /// than it gives. See [`reading`].
-    fn words(&self, _cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
-        Ok((String::new(), false))
+    /// All the words of the file, for the search, and what they lack. See
+    /// [`reading`].
+    fn words(&self, _cancel: &AtomicBool) -> Result<(String, reading::Rest), Refusal> {
+        Ok((String::new(), reading::Rest::All))
     }
 }
 
@@ -650,6 +650,11 @@ static ENGINES: OnceLock<Room> = OnceLock::new();
 
 fn engines_room() -> &'static Room {
     ENGINES.get_or_init(|| Room::new(memory_limit(child::physical_memory()), Duration::from_secs(2)))
+}
+
+/// Whether a file is being shown or printed now.
+pub fn any_open() -> bool {
+    engines_room().busy()
 }
 
 impl Room {

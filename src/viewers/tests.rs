@@ -1360,7 +1360,7 @@ fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
         let kind = detect(name, &bytes).unwrap();
         let closed = Arc::new(AtomicBool::new(false));
         let opener = child::opener(child::Options::new(closed.clone()));
-        let (text, more) = reading::read_words_with(opener, closed, kind, name, bytes, &|| false)
+        let (text, rest) = reading::read_words_with(opener, closed, kind, name, bytes, &|| false)
             .unwrap_or_else(|refusal| panic!("{name} was not read: {refusal:?}"));
         let words: &[&str] = match name {
             // A picture of a page has no words to read.
@@ -1377,7 +1377,7 @@ fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
             assert!(text.contains(word), "{name} has no {word}: {text:?}");
         }
         assert!(!text.contains(['\n', '\r', '\t']) && !text.contains("  "), "{name}: {text:?}");
-        assert!(!more, "{name}");
+        assert_eq!(rest, reading::Rest::All, "{name}");
     }
 }
 
@@ -1388,16 +1388,86 @@ fn words_are_gathered_in_one_line_and_within_limits() {
     assert!(words.add("  one\n two\u{0}") && words.add("three"));
     // Arabic letters as a PDF draws them, and two Latin letters drawn as one.
     assert!(words.add("\u{fe91}\u{feae}\u{fef3}\u{feaa} o\u{fb03}ce"));
-    assert_eq!(words.done(), ("one two three بريد office".into(), false));
+    assert_eq!(words.done(), ("one two three بريد office".into(), reading::Rest::All));
     let mut words = reading::Words::new(&go);
     assert!(!words.add(&"é".repeat(reading::READ_LIMIT)));
     assert!(!words.add("more"));
-    let (text, more) = words.done();
-    assert!(more && text.len() <= reading::READ_LIMIT && text.len() > reading::READ_LIMIT - 4);
+    let (text, rest) = words.done();
+    assert!(rest == reading::Rest::Cut && text.len() <= reading::READ_LIMIT && text.len() > reading::READ_LIMIT - 4);
     let stopped = AtomicBool::new(true);
     let mut words = reading::Words::new(&stopped);
     assert!(!words.add("late"));
-    assert_eq!(words.done(), (String::new(), true));
+    assert_eq!(words.done(), (String::new(), reading::Rest::Late));
+    // What comes after a page that cannot be read is still read.
+    let mut words = reading::Words::new(&go);
+    assert!(words.add("one"));
+    words.missed();
+    assert!(words.add("three"));
+    assert_eq!(words.done(), ("one three".into(), reading::Rest::Cut));
+}
+
+/// Nobody asked it to stop: it is a try of that file, and not a sign that
+/// Bareed is busy or closing, which would hold up all the others.
+#[test]
+fn an_engine_that_says_it_was_cancelled_unasked_has_failed_on_the_file() {
+    struct Quitter;
+    impl Engine for Quitter {
+        fn facts(&self) -> Facts {
+            Facts::default()
+        }
+        fn draw(&mut self, _: &View, _: &AtomicBool) -> Result<Frame, Refusal> {
+            Err(Refusal::Cancelled)
+        }
+        fn words(&self, _: &AtomicBool) -> Result<(String, reading::Rest), Refusal> {
+            Err(Refusal::Cancelled)
+        }
+    }
+    let openers: [Opener; 2] = [Box::new(|_, _, _| Err(Refusal::Cancelled)), Box::new(|_, _, _| Ok(Box::new(Quitter) as Box<dyn Engine>))];
+    for opener in openers {
+        let read = reading::read_words_with(opener, Arc::new(AtomicBool::new(false)), Kind::Pdf, "a.pdf", vec![], &|| false);
+        assert_eq!(read, Err(Refusal::TooSlow));
+    }
+}
+
+/// Reads a file whose process never ends by itself, until `stop` says so
+/// after a second, and sees that process gone.
+fn read_until(stop: &dyn Fn() -> bool) {
+    let gone = Arc::new(AtomicBool::new(false));
+    let options = child::Options {
+        limits: patient(),
+        mode: "fake",
+        gone: gone.clone(),
+        ..child::Options::new(Arc::new(AtomicBool::new(false)))
+    };
+    let started = Instant::now();
+    let read = reading::read_words_in(options, Kind::Pdf, "hang.pdf", b"%PDF-".to_vec(), &|| {
+        started.elapsed() > Duration::from_secs(1) && stop()
+    });
+    assert_eq!(read, Err(Refusal::Cancelled));
+    ends(&gone);
+}
+
+#[test]
+fn the_end_of_the_session_ends_the_process_that_reads_a_file() {
+    read_until(&|| {
+        crate::file_search::make_way();
+        crate::file_search::making_way()
+    });
+}
+
+#[test]
+fn reading_words_gives_way_to_a_file_that_is_shown() {
+    static ROOM: Room = Room::new(100, Duration::ZERO);
+    let shown = std::cell::RefCell::new(None);
+    read_until(&|| {
+        shown.borrow_mut().get_or_insert_with(|| ROOM.enter(1).expect("there is room"));
+        ROOM.busy()
+    });
+    // The room of the app itself: nothing is begun at all.
+    let _shown = engines_room().enter(1).expect("there is room");
+    assert!(any_open());
+    let read = reading::read_words(Kind::Pdf, "a.pdf", b"%PDF-".to_vec(), &|| false);
+    assert_eq!(read, Err(Refusal::Busy));
 }
 
 #[test]

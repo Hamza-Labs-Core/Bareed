@@ -7,11 +7,13 @@
 //! scrolls, rests after each file as long as the work on it took, and its
 //! process gives way to every other program. The newest mail comes first. A
 //! file that hangs, or that its process ends on, is left out for good after
-//! its second try; closing Bareed meanwhile is no try (see
+//! its second try, hours after the first: what is slow on a busy computer may
+//! not be later. Closing Bareed meanwhile is no try (see
 //! `store::file_text`). At the end of the session it stops at once, so that
 //! open drafts have the time to themselves (see `make_way`).
 use crate::holders::Holder;
-use crate::store::{Store, Waiting};
+use crate::store::{FileText, Store, Waiting};
+use crate::viewers::reading::Rest;
 use crate::viewers::{Kind, Refusal};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -21,7 +23,7 @@ use std::sync::{OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// How a file is read: `viewers::reading::read_words`, or a test's own way.
-type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Result<(String, bool), Refusal>;
+type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Result<(String, Rest), Refusal>;
 
 /// How long to wait before looking for new files, and after a time when
 /// none could be read.
@@ -67,7 +69,7 @@ pub fn make_way() {
     MAKE_WAY.store(until.as_millis() as u64, Ordering::Relaxed);
 }
 
-fn making_way() -> bool {
+pub fn making_way() -> bool {
     begun().elapsed() < Duration::from_millis(MAKE_WAY.load(Ordering::Relaxed))
 }
 
@@ -75,10 +77,10 @@ fn making_way() -> bool {
 /// start, that is the file's or the system's fault only if Bareed is not told
 /// to stop within `wait`.
 fn settled(
-    read: Result<(String, bool), Refusal>,
+    read: Result<(String, Rest), Refusal>,
     stopped: &dyn Fn() -> bool,
     wait: Duration,
-) -> Result<(String, bool), Refusal> {
+) -> Result<(String, Rest), Refusal> {
     if matches!(read, Err(Refusal::TooSlow | Refusal::Unsealed)) {
         let since = Instant::now();
         loop {
@@ -125,10 +127,15 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
         }
         begun_work.set(Instant::now());
     };
+    if let Some(db) = store.upgrade() {
+        if let Err(error) = db.note_unfinished_reading() {
+            tracing::warn!("a file whose reading never ended could not be noted: {error}");
+        }
+    }
     let mut later = LATER;
     loop {
         begun_work.set(Instant::now());
-        let pause = match round(&|| store.upgrade(), &read, &quiet, cancelled) {
+        let pause = match round_beside(&|| store.upgrade(), &read, &quiet, &crate::viewers::any_open, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
                 later = LATER;
@@ -158,11 +165,12 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
 /// Reads everything that waits now. The store is held only between files,
 /// never while one is read, so that closing Bareed waits for none; `store`
 /// says None once it is closed. `quiet` returns when it is time for the
-/// next file.
-pub fn round<S: Deref<Target = Store>>(
+/// next file, and `busy` tells that a file is being shown, which goes first.
+pub fn round_beside<S: Deref<Target = Store>>(
     store: &dyn Fn() -> Option<S>,
     read: Read,
     quiet: &dyn Fn(),
+    busy: &dyn Fn() -> bool,
     cancelled: &dyn Fn() -> bool,
 ) -> crate::Result<Round> {
     let mut skip = HashSet::new();
@@ -173,6 +181,10 @@ pub fn round<S: Deref<Target = Store>>(
         quiet();
         if cancelled() {
             break Round::Closed;
+        }
+        // Asked before a message is taken out with all its files.
+        if busy() {
+            break Round::Later;
         }
         let Some(db) = store() else { break Round::Closed };
         let hold = db.holders.hold(Holder::SearchIndex);
@@ -186,6 +198,9 @@ pub fn round<S: Deref<Target = Store>>(
         }
         let Some(place) = next.pop() else { break Round::Done };
         let waiting = db.waiting_files(&place)?;
+        if waiting.is_some() {
+            db.reading_begins(&place)?;
+        }
         drop((hold, db));
         let Some(mut waiting) = waiting else { continue };
         // Asked again before each further file: None once Bareed closes.
@@ -194,7 +209,11 @@ pub fn round<S: Deref<Target = Store>>(
             let _hold = db.holders.hold(Holder::SearchIndex);
             db.files_still_wanted(waiting).map(Some)
         };
-        let found = read_files(&mut waiting, read, quiet, cancelled, &wanted)?;
+        let found = read_files(&mut waiting, read, quiet, cancelled, &wanted);
+        if let Some(db) = store() {
+            db.reading_ended()?;
+        }
+        let found = found?;
         // Moved to Junk, blocked or deleted meanwhile. That is no try; the
         // store takes it off the queue when it is looked at again.
         if found.unwanted {
@@ -230,9 +249,21 @@ pub fn round<S: Deref<Target = Store>>(
     Ok(ended)
 }
 
+/// As [`round_beside`], with no file being shown.
+#[cfg(test)]
+pub fn round<S: Deref<Target = Store>>(
+    store: &dyn Fn() -> Option<S>,
+    read: Read,
+    quiet: &dyn Fn(),
+    cancelled: &dyn Fn() -> bool,
+) -> crate::Result<Round> {
+    round_beside(store, read, quiet, &|| false, cancelled)
+}
+
 struct Found {
-    texts: Vec<(String, String)>,
-    /// A file took too long, or its process ended before it answered.
+    texts: Vec<FileText>,
+    /// A file took too long, was read only in part for want of time, or its
+    /// process ended before it answered.
     slow: bool,
     /// The files are not to be read any more.
     unwanted: bool,
@@ -272,7 +303,10 @@ fn read_files(
         // Its contents may not be what its name says.
         let Ok(kind) = crate::viewers::detect(&name, &bytes) else { continue };
         match read(kind, &name, bytes) {
-            Ok((text, _)) => found.texts.push((name, text)),
+            Ok((text, rest)) => {
+                found.slow |= rest == Rest::Late;
+                found.texts.push(FileText { name, text, more: rest != Rest::All });
+            }
             Err(Refusal::Busy | Refusal::Cancelled) => found.ended = Some(Round::Later),
             Err(Refusal::Unsealed) => found.ended = Some(Round::Unable),
             Err(Refusal::TooSlow) => found.slow = true,
@@ -316,7 +350,7 @@ mod tests {
         let later = || asked.replace(asked.get() + 1) == 2;
         assert_eq!(settled(Err(Refusal::TooSlow), &later, never), Err(Refusal::Cancelled));
         // What was read, or said by the engine, stands.
-        assert_eq!(settled(Ok(("words".into(), false)), &making_way, never), Ok(("words".into(), false)));
+        assert_eq!(settled(Ok(("words".into(), Rest::All)), &making_way, never), Ok(("words".into(), Rest::All)));
         assert_eq!(settled(Err(Refusal::Unreadable), &making_way, never), Err(Refusal::Unreadable));
     }
 }
