@@ -2,6 +2,7 @@
 //! (`ComposePane` inline inside `Desktop` AND popped-out `ComposeWindow`),
 //! covering all P1/P2/P3 review findings and main-compose parity capabilities.
 
+mod empty_clicks;
 mod recipients;
 mod signing;
 
