@@ -28,19 +28,17 @@ fn chip_text(text: &str) -> String {
 }
 
 fn person_row(name: &str, address: &str) -> SearchHint {
-    let plain = crate::bidi::strip_bidi_controls(address);
-    let same = crate::bidi::strip_bidi_controls(name).trim() == plain.trim();
+    let same = crate::bidi::strip_bidi_controls(name).trim() == crate::bidi::strip_bidi_controls(address).trim();
+    let (local, domain) = crate::bidi::address_parts(address);
     let address = crate::bidi::safe_address(address);
     let name = crate::bidi::safe_identity(name);
     let (text, detail) = if name.is_empty() || same { (address, String::new()) } else { (name, address) };
-    // From the last @ on is where the mail really comes from.
-    let (local, domain) = plain.split_at(plain.rfind('@').unwrap_or(plain.len()));
     SearchHint {
         kind: "person".into(),
         text: text.into(),
         detail: detail.into(),
-        local: crate::bidi::safe_address(local).into(),
-        domain: crate::bidi::safe_address(domain).into(),
+        local: local.into(),
+        domain: domain.into(),
     }
 }
 

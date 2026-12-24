@@ -1,7 +1,7 @@
 // The parts of searching mail: the chips of the filters on, and the
 // suggestions under the search box.
 import { LineEdit } from "std-widgets.slint";
-import { Colors, Dir, Label, Modal } from "widgets.slint";
+import { AddressLine, Colors, Dir, Label, Modal } from "widgets.slint";
 import { Icons } from "@maktab_kit/kit.slint";
 import { ScrollView } from "scroller.slint";
 
@@ -56,39 +56,6 @@ export component FilterChipButton inherits FocusScope {
         }
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.remove(); } }
-}
-
-// An address that is shortened before the @, never after it: the domain tells
-// who really writes. One too long for the whole line shows its end.
-component AddressLine inherits Rectangle {
-    in property <string> local;
-    in property <string> domain;
-    in property <color> ink;
-    in property <length> size;
-    // The room it takes with nothing left of the part before the @.
-    out property <length> least: whole.preferred-width + (root.local == "" ? 0px : dots.preferred-width);
-    property <bool> cut: whole.preferred-width > root.width;
-    preferred-width: front.preferred-width + whole.preferred-width;
-    clip: true;
-    front := Label {
-        x: Dir.rtl ? parent.width - self.width - tail.width : 0px;
-        width: root.cut ? 0px : min(self.preferred-width, root.width - tail.width); height: parent.height;
-        visible: !root.cut;
-        text: root.local; color: root.ink; font-size: root.size; overflow: elide; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
-    }
-    dots := Label {
-        x: 0px; height: parent.height; visible: root.cut;
-        text: "…"; color: root.ink; font-size: root.size; vertical-alignment: center; accessible-role: none;
-    }
-    tail := Rectangle {
-        x: Dir.rtl || root.cut ? parent.width - self.width : front.width;
-        width: root.cut ? max(0px, root.width - dots.preferred-width) : whole.preferred-width; height: parent.height;
-        clip: true;
-        whole := Label {
-            x: parent.width - self.width; width: self.preferred-width; height: parent.height;
-            text: root.domain; color: root.ink; font-size: root.size; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
-        }
-    }
 }
 
 // A person's name and address in one line.
