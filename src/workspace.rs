@@ -13916,6 +13916,7 @@ pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String
 /// without replacing the open model, moving keyboard focus or losing scroll.
 pub fn install_ribbon_menus(ui: &Desktop) {
     use slint::ComponentHandle;
+    crate::drop_down::install(&ui.global::<crate::DropDownKeys>());
     let weak = ui.as_weak();
     let search_ui = ui.as_weak();
     let mut_search = std::cell::RefCell::new((String::new(), String::new(), std::time::Instant::now()));
@@ -16062,6 +16063,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod folder_pane;
+    mod drop_down;
     mod feature_shots;
     mod website_shots;
     mod picking;

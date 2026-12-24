@@ -470,6 +470,7 @@ pub(super) fn mailbox(rtl: bool, dark: bool, scale: f32) -> View {
     v.ui.show().unwrap();
     size(v.ui.window(), scale);
     dressed(&v, dark, rtl);
+    v.ui.set_theme_mode(if dark { "Dark" } else { "Light" }.into());
     inbox(&mut v, rtl, dark);
     v
 }

@@ -19,8 +19,12 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     // One that repeats, with people and a sender who isn't the organizer.
     let guests = if theme.starts_with("ar") { ["نور السعدي", "سامي حداد"] } else { ["Noor Vance", "Theo Marsh"] };
     let more = format!("RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=6\r\nATTENDEE;CN={}:mailto:noor@example.com\r\nATTENDEE;CN={}:mailto:theo@example.com\r\n", guests[0], guests[1]);
-    for (id, from, more) in [("series", "office@example.com", more.as_str()), ("invite", "photos@example.com", "")] {
-        let file = file(more);
+    let next = (chrono::Utc::now().date_naive() + chrono::Duration::days(4)).format("%Y%m%d");
+    for (id, from, more) in [("series", "office@example.com", more.as_str()), ("dates", "photos@example.com", ""), ("invite", "photos@example.com", "")] {
+        let mut file = file(more);
+        if id == "dates" {
+            file = file.replace(&format!("DTEND:{day}"), &format!("DTEND:{next}"));
+        }
         let mut mail = message(title, who, "2026-05-12T19:30:00Z", &format!("<{id}@example.com>"), "");
         mail["from"]["emailAddress"]["address"] = json!(from);
         mail["body"]["content"] = json!(text);
@@ -34,7 +38,7 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
         v.w.pick(at, &v.ui).unwrap();
         v.run(Lane::Detail);
         assert!(v.ui.get_meeting().shown);
-        save(v.ui.window(), out, &format!("{}-{theme}", if id == "series" { "invitation-series" } else { "invitation" }));
+        save(v.ui.window(), out, &format!("{}-{theme}", match id { "series" => "invitation-series", "dates" => "invitation-dates", _ => "invitation" }));
     }
     v.command("Propose new time").unwrap();
     assert_eq!(v.ui.get_form(), "Propose new time");
