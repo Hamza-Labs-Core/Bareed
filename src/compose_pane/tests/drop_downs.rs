@@ -130,6 +130,8 @@ fn after_a_pick_with_the_mouse_typing_goes_on_in_the_message() {
     .iter()
     .enumerate()
     {
+        // Later than a double click, which would select the last word typed.
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(500));
         win.click_in("Message body");
         open_list(&win, label);
         pick(&win, choice);
