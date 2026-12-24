@@ -1820,6 +1820,9 @@ msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد
 msgid "Words inside attachments are not found: this computer does not let Bareed open files safely."
 msgstr "لا يشمل البحث الكلمات داخل المرفقات: لا يتيح هذا الجهاز لبريد فتح الملفات بأمان."
 
+msgid "Some attachments are not searched: Bareed could not check yet whether their messages are suspicious. It checks when the mailbox syncs, or when you open a Microsoft or Proton message."
+msgstr "لا يشمل البحث بعض المرفقات: لم يتمكن بريد بعد من التحقق هل رسائلها مريبة. ويتحقق عند مزامنة صندوق البريد، أو عندما تفتح رسالة من مايكروسوفت أو Proton."
+
 msgid "In {}: {}"
 msgstr "في {}: {}"
 

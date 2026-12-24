@@ -181,6 +181,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filemark",
     "filequeue",
     "filetext",
+    "fileunjudged",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -1220,7 +1221,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
 mod file_text;
-pub use file_text::{FileText, Waiting};
+pub use file_text::{FileText, Waiting, WaitingFile};
 mod folders;
 pub mod local;
 mod mail_sorts;
@@ -1259,6 +1260,8 @@ pub struct Store {
     body_audit_done: AtomicBool,
     /// Attachments cannot be read safely on this computer; see `file_text`.
     files_unable: AtomicBool,
+    /// This start noted that a file is being read; see `file_text`.
+    reading_noted: Mutex<bool>,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
@@ -2028,6 +2031,7 @@ impl Store {
             search_body_ready: AtomicBool::new(false),
             body_audit_done: AtomicBool::new(false),
             files_unable: AtomicBool::new(false),
+            reading_noted: Mutex::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
@@ -2121,6 +2125,7 @@ impl Store {
                 search_body_ready,
                 body_audit_done,
                 files_unable,
+                reading_noted,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -2203,6 +2208,7 @@ impl Store {
                 search_body_ready,
                 body_audit_done,
                 files_unable,
+                reading_noted,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -8777,11 +8783,12 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let (reading, unreadable) = if filter.searches_words() { self.files_missing(account) } else { (false, false) };
+        let (reading, unreadable, unjudged) = if filter.searches_words() { self.files_missing(account) } else { Default::default() };
         let mut missing = Missing {
             indexing: !body_ready && filter.searches_body(),
             reading,
             unreadable,
+            unjudged,
             ..Default::default()
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };

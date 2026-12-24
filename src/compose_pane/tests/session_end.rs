@@ -57,6 +57,28 @@ fn open_drafts_are_in_the_store_when_the_session_ends() {
     assert_eq!(store.items("sample", "drafts", "", 0, &|| false).unwrap().len(), 2);
 }
 
+/// Which file is being read for the search is noted on the disk. The end of
+/// the session takes that back, also in the middle of a command.
+#[test]
+fn a_file_read_as_the_session_ends_is_not_blamed_for_it() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let _store = OpenStore::new(store.clone());
+    let ui = desktop();
+    let read = || store.reading_begins(&("a".into(), "1".into()), &crate::file_search::making_way);
+    // As if an earlier test had not ended the session a moment ago.
+    assert!(store.reading_begins(&("a".into(), "1".into()), &|| false).unwrap());
+    let in_a_command = crate::STATE.with(|state| {
+        let _command = state.borrow_mut();
+        crate::keep_drafts_now(&ui, Duration::from_secs(10))
+    });
+    assert!(!in_a_command && !store.is_reading_noted());
+    // The reader comes a moment later: it begins nothing any more.
+    assert!(!read().unwrap() && !store.is_reading_noted());
+}
+
 /// The whole app in a program of its own, ended by the signal of a shutdown.
 /// Only the CI step that sets `BAREED_SESSION_END` runs it: it needs a display.
 #[cfg(target_os = "linux")]

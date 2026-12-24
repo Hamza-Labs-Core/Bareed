@@ -16,10 +16,13 @@ pub struct Missing {
     pub reading: bool,
     /// The text of files cannot be read safely on this computer.
     pub unreadable: bool,
+    /// The headers of messages with files are not here, so their files are
+    /// not opened.
+    pub unjudged: bool,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false, unreadable: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false, unreadable: false };
+    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
+    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false, unreadable: false, unjudged: false };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
@@ -27,6 +30,7 @@ impl Missing {
             files: self.files || other.files,
             reading: self.reading || other.reading,
             unreadable: self.unreadable || other.unreadable,
+            unjudged: self.unjudged || other.unjudged,
         }
     }
     #[cfg(test)]

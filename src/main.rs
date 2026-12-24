@@ -605,6 +605,11 @@ fn tell_compose_done(ui: &Desktop) {
 /// once. Whether nothing is missing when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
     file_search::make_way();
+    // The thread that reads files may not come to say so itself. After
+    // `make_way` it begins no other.
+    if let Some(store) = DB.with(|db| db.try_borrow().ok().and_then(|db| db.clone())) {
+        let _ = store.reading_ended();
+    }
     // In the middle of a command, the last automatic save is what is left.
     // To wait does not help: that command is further down on this same thread, and goes on
     // only after this returns. Windows asks a second time.
@@ -612,16 +617,11 @@ fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
         compose_pane::note("a command of the app was still running");
         return false;
     }
-    let kept = compose_pane::keep_for_shutdown(
+    compose_pane::keep_for_shutdown(
         left,
         || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
         || tell_compose_done(ui),
-    );
-    // The thread that reads files may not come to say so itself.
-    if let Some(store) = DB.with(|db| db.borrow().clone()) {
-        let _ = store.reading_ended();
-    }
-    kept
+    )
 }
 /// Shows how the user likes to write in Settings, and uses it from now on.
 fn show_writing(ui: &Desktop, w: signature::Writing) {

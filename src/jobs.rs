@@ -4124,6 +4124,12 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Err(crate::i18n::tr("The provider returned an incomplete attachment list.").into());
     };
     crate::attachments::ensure_ids(&mut files);
+    // Files are read for the search only once it is known whether their
+    // message is suspicious. Asked for now, whether contact photos are shown
+    // or not. Without an answer the files stay, and the search says so.
+    if Store::has_readable_files(&files) && policy_headers_locked(s, account, id, None, None, false).is_err() {
+        tracing::info!("the headers of a message were not fetched with its files");
+    }
     let count = files.len();
     let skipped = match found.get_mut("skipped").map(Value::take) {
         Some(Value::Array(s)) => s,

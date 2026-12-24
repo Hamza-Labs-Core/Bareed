@@ -1188,16 +1188,19 @@ impl Workspace {
         }
     }
     /// Spawns asynchronous policy-header enrichment for the currently open Mail
-    /// detail when contact photos are enabled, no picture job is running, and the
+    /// detail when contact photos are enabled or its files wait for it, no picture job is running, and the
     /// Microsoft/Proton message still lacks current policy evidence. In-flight
     /// deduplication is enforced by `POLICY_INFLIGHT` in `pictures.rs` keyed by
     /// `(store_ptr, account, id, detail_generation)` so its RAII slot always releases.
     fn maybe_spawn_detail_policy_enrichment(&self, ui: &Desktop) -> bool {
-        if !self.show_contact_photos
-            || self.kind() != "Mail"
-            || !self.selected.is_object()
-            || self.selected_id.is_empty()
-        {
+        if self.kind() != "Mail" || !self.selected.is_object() || self.selected_id.is_empty() {
+            return false;
+        }
+        // Its files are read for the search once its headers are here.
+        let for_files = || {
+            self.avatars.as_ref().is_some_and(|a| a.store().files_await_headers(&self.current().id, &self.selected_id))
+        };
+        if !self.show_contact_photos && !for_files() {
             return false;
         }
         let acct = self.current().id.clone();
@@ -6682,7 +6685,8 @@ impl Workspace {
             if !same_body {
                 self.reading_verdict_known = !(has_picture_job || needs_enrichment);
                 // When photos are the only reason to enrich (no picture job), only fetch
-                // extra Graph/Proton headers when `show_contact_photos` is enabled.
+                // extra Graph/Proton headers when `show_contact_photos` is enabled, or files
+                // wait to be read for the search.
                 let _ = self.maybe_spawn_detail_policy_enrichment(ui);
             }
             let record_susp = self.record_is_suspicious(&self.selected);

@@ -12,7 +12,7 @@
 //! `store::file_text`). At the end of the session it stops at once, so that
 //! open drafts have the time to themselves (see `make_way`).
 use crate::holders::Holder;
-use crate::store::{FileText, Store, Waiting};
+use crate::store::{FileText, Store, Waiting, WaitingFile};
 use crate::viewers::reading::Rest;
 use crate::viewers::{Kind, Refusal};
 use std::cell::Cell;
@@ -23,7 +23,8 @@ use std::sync::{OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// How a file is read: `viewers::reading::read_words`, or a test's own way.
-type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Result<(String, Rest), Refusal>;
+type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Words;
+type Words = Result<(String, Rest), Refusal>;
 
 /// How long to wait before looking for new files, and after a time when
 /// none could be read.
@@ -135,7 +136,8 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
     let mut later = LATER;
     loop {
         begun_work.set(Instant::now());
-        let pause = match round_beside(&|| store.upgrade(), &read, &quiet, &crate::viewers::any_open, cancelled) {
+        let busy = || crate::viewers::any_open() || making_way();
+        let pause = match round_beside(&|| store.upgrade(), &read, &quiet, &busy, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
                 later = LATER;
@@ -165,7 +167,8 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
 /// Reads everything that waits now. The store is held only between files,
 /// never while one is read, so that closing Bareed waits for none; `store`
 /// says None once it is closed. `quiet` returns when it is time for the
-/// next file, and `busy` tells that a file is being shown, which goes first.
+/// next file, and `busy` tells that a file is being shown, which goes first,
+/// or that the session is about to end.
 pub fn round_beside<S: Deref<Target = Store>>(
     store: &dyn Fn() -> Option<S>,
     read: Read,
@@ -198,9 +201,6 @@ pub fn round_beside<S: Deref<Target = Store>>(
         }
         let Some(place) = next.pop() else { break Round::Done };
         let waiting = db.waiting_files(&place)?;
-        if waiting.is_some() {
-            db.reading_begins(&place)?;
-        }
         drop((hold, db));
         let Some(mut waiting) = waiting else { continue };
         // Asked again before each further file: None once Bareed closes.
@@ -209,11 +209,23 @@ pub fn round_beside<S: Deref<Target = Store>>(
             let _hold = db.holders.hold(Holder::SearchIndex);
             db.files_still_wanted(waiting).map(Some)
         };
-        let found = read_files(&mut waiting, read, quiet, cancelled, &wanted);
-        if let Some(db) = store() {
-            db.reading_ended()?;
-        }
-        let found = found?;
+        // Noted only while the file is with its reader, not between two: what
+        // ends Bareed then is not the file's doing.
+        let noted = |kind: Kind, name: &str, bytes: Vec<u8>| -> crate::Result<Words> {
+            let Some(db) = store() else { return Ok(Err(Refusal::Cancelled)) };
+            let hold = db.holders.hold(Holder::SearchIndex);
+            if !db.reading_begins(&place, &|| cancelled() || busy())? {
+                return Ok(Err(Refusal::Cancelled));
+            }
+            drop((hold, db));
+            let read = read(kind, name, bytes);
+            if let Some(db) = store() {
+                let _hold = db.holders.hold(Holder::SearchIndex);
+                db.reading_ended()?;
+            }
+            Ok(read)
+        };
+        let found = read_files(&mut waiting, &noted, quiet, cancelled, &wanted)?;
         // Moved to Junk, blocked or deleted meanwhile. That is no try; the
         // store takes it off the queue when it is looked at again.
         if found.unwanted {
@@ -230,16 +242,13 @@ pub fn round_beside<S: Deref<Target = Store>>(
         if !found.texts.is_empty() {
             db.set_files_unable(false);
         }
-        if found.slow && waiting.may_try_again() {
-            db.files_failed(&waiting)?;
-            skip.insert(place);
-            continue;
-        }
-        db.keep_file_text(&waiting, &found.texts)?;
+        // What was read is kept at once; only the slow files are tried again.
+        let again: &[usize] = if waiting.may_try_again() { &found.slow } else { &[] };
+        db.keep_file_text(&waiting, &found.texts, again)?;
         // One whose files changed while they were read waits again; it is
         // left for the next round.
         skip.insert(place);
-        kept += 1;
+        kept += usize::from(again.is_empty() || !found.texts.is_empty());
     };
     if kept > 0 {
         if let Some(db) = store() {
@@ -262,24 +271,25 @@ pub fn round<S: Deref<Target = Store>>(
 
 struct Found {
     texts: Vec<FileText>,
-    /// A file took too long, was read only in part for want of time, or its
-    /// process ended before it answered.
-    slow: bool,
+    /// The places of the files that took too long, were read only in part for
+    /// want of time, or whose process ended before it answered.
+    slow: Vec<usize>,
     /// The files are not to be read any more.
     unwanted: bool,
     /// Why the files were not read to the end.
     ended: Option<Round>,
 }
 
+/// `read` fails only when the store does.
 fn read_files(
     waiting: &mut Waiting,
-    read: Read,
+    read: &dyn Fn(Kind, &str, Vec<u8>) -> crate::Result<Words>,
     quiet: &dyn Fn(),
     cancelled: &dyn Fn() -> bool,
     wanted: &dyn Fn(&Waiting) -> crate::Result<Option<bool>>,
 ) -> crate::Result<Found> {
-    let mut found = Found { texts: vec![], slow: false, unwanted: false, ended: None };
-    for (n, (name, bytes)) in std::mem::take(&mut waiting.files).into_iter().enumerate() {
+    let mut found = Found { texts: vec![], slow: vec![], unwanted: false, ended: None };
+    for (n, WaitingFile { at, name, bytes }) in std::mem::take(&mut waiting.files).into_iter().enumerate() {
         if n > 0 {
             quiet();
         }
@@ -302,14 +312,16 @@ fn read_files(
         }
         // Its contents may not be what its name says.
         let Ok(kind) = crate::viewers::detect(&name, &bytes) else { continue };
-        match read(kind, &name, bytes) {
+        match read(kind, &name, bytes)? {
             Ok((text, rest)) => {
-                found.slow |= rest == Rest::Late;
-                found.texts.push(FileText { name, text, more: rest != Rest::All });
+                if rest == Rest::Late {
+                    found.slow.push(at);
+                }
+                found.texts.push(FileText { at, name, text, more: rest != Rest::All });
             }
             Err(Refusal::Busy | Refusal::Cancelled) => found.ended = Some(Round::Later),
             Err(Refusal::Unsealed) => found.ended = Some(Round::Unable),
-            Err(Refusal::TooSlow) => found.slow = true,
+            Err(Refusal::TooSlow) => found.slow.push(at),
             // Damaged, locked with a password or too much for the engine:
             // it has no words to find, and is not tried again.
             Err(_) => {}
@@ -333,6 +345,27 @@ mod tests {
         let since = Instant::now();
         run(&Weak::new(), &|| true);
         assert!(since.elapsed() < QUIET);
+    }
+
+    #[test]
+    fn a_reading_that_never_ended_is_counted_as_soon_as_reading_begins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = ("a".to_owned(), "1".to_owned());
+        let db = Store::open(tmp.path()).unwrap();
+        db.ingest("a", "1", serde_json::json!({"folder":"Inbox","subject":"Plans","receivedDateTime":"2026-03-01T09:00:00Z",
+            "policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION,"attachments":[{"name":"a.txt","contentBytes":"aGk="}],
+            "from":{"emailAddress":{"address":"ann@x.test"}},"body":{"content":"See"}}), &[]).unwrap();
+        assert!(db.reading_begins(&place, &|| false).unwrap());
+        drop(db);
+        let db = std::sync::Arc::new(Store::open(tmp.path()).unwrap());
+        // This start ends before it reads anything: the note is not its own.
+        db.reading_ended().unwrap();
+        assert!(db.is_reading_noted());
+        assert_eq!(db.unfinished_readings("a", "1"), 0);
+        run(&std::sync::Arc::downgrade(&db), &|| true);
+        assert_eq!((db.unfinished_readings("a", "1"), db.is_reading_noted()), (1, false));
+        run(&std::sync::Arc::downgrade(&db), &|| true);
+        assert_eq!(db.unfinished_readings("a", "1"), 1);
     }
 
     #[test]

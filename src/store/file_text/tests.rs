@@ -172,8 +172,9 @@ fn a_file_that_cannot_be_read_is_not_tried_for_ever() {
     // Not the file's fault: nothing is decided about it.
     assert_eq!((go(Refusal::Busy), go(Refusal::Unsealed)), (Round::Later, Round::Unable));
     assert_eq!(kept(&s, "1"), [false, false, true]);
-    // Too slow: once again, then what could be read is kept.
-    assert_eq!((go(Refusal::TooSlow), kept(&s, "1")), (Round::Done, [false, false, true]));
+    // Too slow: once again. What could be read is kept and found meanwhile.
+    assert_eq!((go(Refusal::TooSlow), kept(&s, "1")), (Round::Done, [true, true, true]));
+    assert_eq!(ids(&s, "zeppelin"), ["1"]);
     // Not in the same busy spell, though.
     let once = *tried.borrow();
     assert_eq!((go(Refusal::TooSlow), *tried.borrow()), (Round::Done, once));
@@ -379,7 +380,7 @@ fn text_already_read_is_searched_like_the_body_after_a_move_or_a_block() {
     change(&s, "1", |m| m["folder"] = json!("Inbox"));
     same("back");
     // Nothing is read a second time.
-    let none = |_: Kind, _: &str, _: Vec<u8>| -> std::result::Result<(String, bool), Refusal> { panic!("read again") };
+    let none = |_: Kind, _: &str, _: Vec<u8>| -> std::result::Result<(String, Rest), Refusal> { panic!("read again") };
     assert_eq!(round(&|| Some(&*s), &none, &|| (), &|| false).unwrap(), Round::Done);
     assert_eq!(ids(&s, "zeppelin"), ["1"]);
 }
@@ -508,7 +509,8 @@ fn a_file_cut_off_by_the_time_is_read_again_and_then_kept_as_far_as_it_was() {
         let read = |_: Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), rest));
         round(&|| Some(&*s), &read, &|| (), &|| false).unwrap()
     };
-    assert_eq!((go(Rest::Late), kept(&s, "1")), (Round::Done, [false, false, true]));
+    assert_eq!((go(Rest::Late), kept(&s, "1")), (Round::Done, [true, true, true]));
+    assert!(find(&s, "zeppelin").1, "it is said to be on its way");
     hours_later(&s);
     assert_eq!((go(Rest::Late), kept(&s, "1")), (Round::Done, [true, true, false]));
     assert_eq!((ids(&s, "zeppelin"), kept_texts(&s, "1")), (vec!["1".to_owned()], vec![("a.txt".to_owned(), 8, true)]));
@@ -631,13 +633,13 @@ fn a_file_that_brings_bareed_down_again_and_again_is_left_out() {
     // Closed as usual in the middle of it, more often than is allowed: the
     // reading or the window says so.
     for _ in 0..UNFINISHED * 2 {
-        s.reading_begins(&place).unwrap();
+        assert!(s.reading_begins(&place, &|| false).unwrap());
         s.reading_ended().unwrap();
         s = restart(s);
     }
     assert_eq!(kept(&s, "1"), [false, false, true]);
     for n in 1..=UNFINISHED {
-        s.reading_begins(&place).unwrap();
+        assert!(s.reading_begins(&place, &|| false).unwrap());
         s = restart(s);
         assert_eq!(kept(&s, "1"), if n < UNFINISHED { [false, false, true] } else { [true, false, false] }, "{n}");
         // Another start without a reading counts nothing.
@@ -649,6 +651,116 @@ fn a_file_that_brings_bareed_down_again_and_again_is_left_out() {
     assert_eq!(ids(&s, "airplane"), ["1"]);
     // A round leaves nothing behind.
     assert!(s.db.get(key(&["settings", READING])).unwrap().is_none());
+}
+
+#[test]
+fn only_the_slow_file_of_a_message_is_read_again() {
+    let (tmp, mut s) = with_junk();
+    let files = [file("a.txt", "zeppelin"), file("b.txt", "airplane"), file("c.txt", "balloon")];
+    put(&s, "1", message("Plans", "See", &files));
+    let read = RefCell::new(vec![]);
+    let go = |s: &Arc<Store>, slow: bool| {
+        let answer = |_: Kind, name: &str, bytes: Vec<u8>| {
+            read.borrow_mut().push(name.to_owned());
+            if slow && name == "b.txt" { Err(Refusal::TooSlow) } else { Ok((String::from_utf8(bytes).unwrap(), Rest::All)) }
+        };
+        assert_eq!(round(&|| Some(&**s), &answer, &|| (), &|| false).unwrap(), Round::Done);
+        read.take()
+    };
+    assert_eq!(go(&s, true), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!((ids(&s, "zeppelin"), ids(&s, "balloon"), ids(&s, "airplane")), (vec!["1".to_owned()], vec!["1".to_owned()], vec![]));
+    // It waits on through a change of the message, a move to Junk and back,
+    // and another start.
+    change(&s, "1", |m| m["isRead"] = json!(true));
+    assert_eq!((kept(&s, "1"), ids(&s, "zeppelin")), ([true, true, true], vec!["1".to_owned()]));
+    assert!(go(&s, true).is_empty(), "not in the same busy spell");
+    change(&s, "1", |m| m["isJunk"] = json!(true));
+    assert_eq!(kept(&s, "1"), [true, true, false]);
+    change(&s, "1", |m| m["isJunk"] = json!(false));
+    assert_eq!(kept(&s, "1"), [true, true, true]);
+    drop(s);
+    s = Arc::new(Store::open(tmp.path()).unwrap());
+    hours_later(&s);
+    assert_eq!(go(&s, false), ["b.txt"]);
+    assert_eq!(kept(&s, "1"), [true, true, false]);
+    for word in ["zeppelin", "airplane", "balloon"] {
+        assert_eq!(ids(&s, word), ["1"], "{word}");
+    }
+    assert_eq!(kept_texts(&s, "1").into_iter().map(|k| k.0).collect::<Vec<_>>(), ["a.txt", "b.txt", "c.txt"]);
+    assert!(go(&s, false).is_empty());
+    // A slow file that then brings Bareed down does not cost the others.
+    put(&s, "2", message("Other", "See", &files));
+    go(&s, true);
+    for _ in 0..UNFINISHED {
+        assert!(s.reading_begins(&("a".into(), "2".into()), &|| false).unwrap());
+        s.note_unfinished_reading().unwrap();
+    }
+    assert_eq!((kept(&s, "2"), ids(&s, "balloon")), ([true, true, false], vec!["1".to_owned(), "2".to_owned()]));
+}
+
+#[test]
+fn a_file_is_noted_only_while_it_is_read() {
+    let (_tmp, s) = store();
+    put(&s, "1", message("Plans", "See", &[file("a.txt", "zeppelin"), file("b.txt", "airplane")]));
+    let seen = RefCell::new(vec![]);
+    let read = |_: Kind, _: &str, bytes: Vec<u8>| {
+        seen.borrow_mut().push(s.is_reading_noted());
+        Ok((String::from_utf8(bytes).unwrap(), Rest::All))
+    };
+    let quiet = || assert!(!s.is_reading_noted(), "nothing is read while it rests");
+    round(&|| Some(&*s), &read, &quiet, &|| false).unwrap();
+    assert_eq!((seen.take(), s.is_reading_noted()), (vec![true, true], false));
+    // The session ended just before: nothing is noted after that.
+    assert!(!s.reading_begins(&("a".into(), "1".into()), &|| true).unwrap());
+    assert!(!s.is_reading_noted());
+}
+
+#[test]
+fn files_that_wait_for_headers_are_told_about_until_they_need_not() {
+    let (_tmp, s) = with_junk();
+    let unjudged = |id: &str| {
+        let mut m = message("Plans", "See", &[file("a.txt", "zeppelin")]);
+        m.as_object_mut().unwrap().remove("policyEvidenceVersion");
+        put(&s, id, m);
+    };
+    let told = || {
+        let missing = s.search_mail_sorted("a", &Scope::All, &parse("zeppelin").unwrap(), 0, 0, Default::default(), &|| false).unwrap().1;
+        assert!(!missing.unreadable);
+        (missing.reading, missing.unjudged)
+    };
+    unjudged("1");
+    assert_eq!(told(), (false, true));
+    assert!(s.files_await_headers("a", "1") && !s.files_await_headers("a", "2"));
+    // The headers came.
+    s.cache_policy_headers("a", "1", "r1", &json!({"policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION})).unwrap();
+    assert_eq!(told(), (true, false));
+    read(&s);
+    assert_eq!((told(), ids(&s, "zeppelin")), ((false, false), vec!["1".to_owned()]));
+    // It moved to Junk, lost its files, or was deleted.
+    unjudged("2");
+    change(&s, "2", |m| m["folder"] = json!("Unwanted"));
+    assert_eq!(told(), (false, false));
+    change(&s, "2", |m| m["folder"] = json!("Inbox"));
+    assert_eq!(told(), (false, true));
+    s.set_attachments("a", "2", "r2", json!([]), json!([])).unwrap();
+    assert_eq!(told(), (false, false));
+    unjudged("3");
+    s.erase_mail_for_test("a", "3").unwrap();
+    assert_eq!(told(), (false, false));
+    // Its sender was blocked, and let through again.
+    unjudged("4");
+    s.set_blocked_sender("a", "ann@x.test", true).unwrap();
+    read(&s);
+    assert_eq!(told(), (false, false));
+    s.set_blocked_sender("a", "ann@x.test", false).unwrap();
+    read(&s);
+    assert_eq!(told(), (false, true));
+    // Mail of an earlier version is found out in the same way.
+    s.db.delete(key(&["fileunjudged", "a", "4"])).unwrap();
+    s.db.delete(key(&["settings", OLDER])).unwrap();
+    read(&s);
+    assert_eq!(told(), (false, true));
+    assert!(ACCOUNT_FAMILIES.contains(&"fileunjudged"));
 }
 
 #[test]

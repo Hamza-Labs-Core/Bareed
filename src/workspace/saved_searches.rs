@@ -18,6 +18,7 @@ pub(crate) fn show_missing(missing: crate::store::Missing, ui: &Desktop) {
     ui.set_search_files_unknown(missing.files);
     ui.set_search_files_unread(missing.reading);
     ui.set_search_files_unreadable(missing.unreadable);
+    ui.set_search_files_unjudged(missing.unjudged);
 }
 
 impl Workspace {

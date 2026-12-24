@@ -4,7 +4,9 @@
 //! background thread has read them (see `file_search`). Their text is then
 //! kept, encrypted, in `filetext`, and joins the message's own index entry.
 //! `filemark` tells which files were read, so that new ones are read again,
-//! and whether they had any words.
+//! and whether they had any words. A message whose headers are not here yet
+//! is noted in `fileunjudged` instead: its files are not opened before Bareed
+//! knows whether it is suspicious.
 use super::*;
 use crate::viewers::Kind;
 
@@ -35,19 +37,48 @@ const OLDER: &str = "file-text-queued";
 const BEFORE: usize = 32;
 const SHOWN: usize = 160;
 
+/// What the first byte of a `filemark` says: the files had no words, they
+/// had some, or they had some and a slow one of them is tried once more.
+const NO_WORDS: u8 = 0;
+const WORDS: u8 = 1;
+const SOME_WORDS: u8 = 2;
+
+fn has_words(mark: &[u8]) -> bool {
+    matches!(mark.first(), Some(&(WORDS | SOME_WORDS)))
+}
+
+/// Whether the files of a message are read for the search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Read,
+    Leave,
+    /// Whether it is suspicious is not known before its headers are here.
+    Unjudged,
+}
+
 /// A message whose files are to be read.
 pub struct Waiting {
     pub account: String,
     pub id: String,
     mark: String,
-    /// The name and contents of each.
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: Vec<WaitingFile>,
+    /// What an earlier try read of its other files.
+    done: Vec<FileText>,
     /// The tries that failed before this one.
     failed: u8,
 }
 
+pub struct WaitingFile {
+    /// Its place among the files of the message that can be read.
+    pub at: usize,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
 /// The text of one file.
 pub struct FileText {
+    /// As in [`WaitingFile`].
+    pub at: usize,
     pub name: String,
     pub text: String,
     /// The file has more than this.
@@ -83,6 +114,15 @@ fn queued(failed: u8, received: i64) -> [u8; QUEUED] {
     let mut value = [0; QUEUED];
     value[0] = failed;
     value[1..LEFT].copy_from_slice(&received.max(0).to_be_bytes());
+    value
+}
+
+/// The same after one more try that failed: it waits for hours.
+fn queued_again(mut value: Vec<u8>, waiting: &Waiting) -> Vec<u8> {
+    value.resize(QUEUED, 0);
+    value[0] = waiting.failed + 1;
+    let again = chrono::Utc::now().timestamp_micros() + AGAIN;
+    value[LEFT + 1..].copy_from_slice(&again.to_be_bytes());
     value
 }
 
@@ -180,34 +220,44 @@ impl Store {
     /// no longer has is deleted. The message's record is locked by the caller.
     pub(super) fn indexed_file_text(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<String>> {
         let kept = tx.get(key(&["filemark", account, id]))?;
+        let unjudged = key(&["fileunjudged", account, id]);
+        let was_unjudged = tx.get(&unjudged)?.is_some();
         let Some(mark) = self.file_mark(msg) else {
-            if kept.is_some() {
+            if kept.is_some() || was_unjudged {
                 self.drop_file_text(tx, account, id)?;
             }
             return Ok(None);
         };
-        if let Some((has_text, _)) = kept.as_deref().and_then(<[u8]>::split_first).filter(|(_, m)| *m == mark.as_bytes()) {
-            if *has_text == 0 {
+        let mut text = None;
+        if let Some((state, _)) = kept.as_deref().and_then(<[u8]>::split_first).filter(|(_, m)| *m == mark.as_bytes()) {
+            if *state == NO_WORDS {
                 return Ok(None);
             }
             // Text that cannot be read any more is read from the files again.
             if let Some(files) = tx.get(key(&["filetext", account, id]))?.and_then(|b| self.unpack(&b).ok()) {
-                return Ok(Some(Self::texts_of(&files).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")));
+                text = Some(Self::texts_of(&files).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n"));
+            }
+            if *state == WORDS && text.is_some() {
+                return Ok(text);
             }
         }
-        if kept.is_some() {
+        if kept.is_some() && text.is_none() {
             self.drop_file_text(tx, account, id)?;
         }
         let queue = key(&["filequeue", account, id]);
         let waits = tx.get(&queue)?.is_some();
-        if !self.files_may_be_read(account, msg)? {
-            if waits {
-                tx.delete(queue)?;
-            }
-        } else if !waits {
+        let verdict = self.files_verdict(account, msg)?;
+        if verdict == Verdict::Read && !waits {
             tx.put(queue, queued(0, received_micros(msg)))?;
+        } else if verdict != Verdict::Read && waits {
+            tx.delete(queue)?;
         }
-        Ok(None)
+        if verdict == Verdict::Unjudged {
+            tx.put(unjudged, b"")?;
+        } else if was_unjudged {
+            tx.delete(unjudged)?;
+        }
+        Ok(text)
     }
 
     /// Whether the files of a message are read for the search at all: nobody
@@ -215,12 +265,12 @@ impl Store {
     /// and whether mail is suspicious is not known before its headers are.
     /// They wait again once the message is moved out, marked as not junk or
     /// judged, as that writes it, or the sender is let through again.
-    fn files_may_be_read(&self, account: &str, msg: &Value) -> Result<bool> {
+    fn files_verdict(&self, account: &str, msg: &Value) -> Result<Verdict> {
         let mut ctx = WriteBatchCtx::default();
         let meta = self.account_meta(&mut ctx, account);
         let (folder, address) = (val(msg, "/folder"), val(msg, "/from/emailAddress/address"));
         if meta.is_junk_folder(&folder) || crate::pictures::record_is_hard_junk(msg, "", meta.receiving_provider) {
-            return Ok(false);
+            return Ok(Verdict::Leave);
         }
         let (suspicious, judged, _) = Self::classify_mail_policy(
             account,
@@ -233,12 +283,57 @@ impl Store {
             meta.own_tenant.as_ref(),
             &meta.own_addresses,
         );
-        Ok(judged && !suspicious && !self.is_blocked_sender(account, &address)?)
+        if self.is_blocked_sender(account, &address)? {
+            return Ok(Verdict::Leave);
+        }
+        Ok(if !judged {
+            Verdict::Unjudged
+        } else if suspicious {
+            Verdict::Leave
+        } else {
+            Verdict::Read
+        })
+    }
+
+    /// Whether any of these files, once kept, would be read for the search.
+    pub fn has_readable_files(files: &[Value]) -> bool {
+        files.iter().any(readable)
+    }
+
+    /// Whether files of a message wait for its headers, or may do so.
+    pub fn files_await_headers(&self, account: &str, id: &str) -> bool {
+        ["fileunjudged", "filequeue"].into_iter().any(|ns| matches!(self.db.get(key(&[ns, account, id])), Ok(Some(_))))
+    }
+
+    /// Senders were blocked: messages that waited for their headers are
+    /// looked at again, as those of a blocked sender wait for nothing.
+    fn queue_unjudged_files(&self, account: &str) -> Result<()> {
+        for row in self.rows(key(&["fileunjudged", account])) {
+            let (k, _) = row?;
+            let parts = split_key(&k);
+            let [_, _, id] = parts.as_slice() else { continue };
+            let id = String::from_utf8_lossy(id);
+            self.retrying(|| {
+                let tx = self.tx();
+                let msg = tx.get_for_update(Self::record_key(account, "Mail", &id), true)?.and_then(|b| self.unpack(&b).ok());
+                if tx.get_for_update(&k, true)?.is_some() {
+                    tx.delete(&k)?;
+                    if let Some(msg) = msg {
+                        tx.put(key(&["filequeue", account, &id]), queued(0, received_micros(&msg)))?;
+                    }
+                }
+                Ok(tx.commit()?)
+            })?;
+        }
+        Ok(())
     }
 
     /// A sender is no longer blocked: the mailbox is gone through once more
     /// for files that were passed over.
     pub(super) fn queue_files_let_through(&self, account: &str, old: &crate::junk::Senders, new: &crate::junk::Senders) -> Result<()> {
+        if new.blocked.iter().any(|b| !old.blocked.contains(b)) || old.safe.iter().any(|a| !new.safe.contains(a)) {
+            self.queue_unjudged_files(account)?;
+        }
         let freed = old.blocked.iter().any(|b| !new.blocked.contains(b))
             || new.safe.iter().any(|a| !old.safe.contains(a) && old.is_blocked(a));
         if !freed {
@@ -275,12 +370,16 @@ impl Store {
         {
             return Ok(None);
         }
+        // Whether a slow file is still to be tried is decided with the text.
+        if tx.get(key(&["filemark", account, id]))?.is_some_and(|m| m.first() == Some(&SOME_WORDS)) {
+            return Ok(None);
+        }
         let Some(k) = self.body_search_keys(account, id, old).into_iter().next() else { return Ok(None) };
         Ok(tx.get(k)?.filter(|bloom| crate::body_index::covers_files(bloom)))
     }
 
     pub(super) fn drop_file_text(&self, tx: &Tx, account: &str, id: &str) -> Result<()> {
-        for ns in ["filemark", "filetext", "filequeue"] {
+        for ns in ["filemark", "filetext", "filequeue", "fileunjudged"] {
             tx.delete(key(&[ns, account, id]))?;
         }
         Ok(())
@@ -288,7 +387,7 @@ impl Store {
 
     /// Whether the index entry of a message must say it covers its files.
     pub(super) fn has_file_text(&self, tx: &Tx, account: &str, id: &str) -> Result<bool> {
-        Ok(tx.get(key(&["filemark", account, id]))?.is_some_and(|m| m.first() == Some(&1)))
+        Ok(tx.get(key(&["filemark", account, id]))?.is_some_and(|m| has_words(&m)))
     }
 
     fn texts_of(stored: &Value) -> Vec<(String, String)> {
@@ -302,7 +401,7 @@ impl Store {
         account: &str,
         id: &str,
     ) -> Result<Vec<(String, String)>> {
-        if get(key(&["filemark", account, id]))?.is_none_or(|m| m.first() != Some(&1)) {
+        if get(key(&["filemark", account, id]))?.is_none_or(|m| !has_words(&m)) {
             return Ok(vec![]);
         }
         let stored = get(key(&["filetext", account, id]))?.and_then(|b| self.unpack(&b).ok());
@@ -351,11 +450,13 @@ impl Store {
     }
 
     /// Whether a search in the mailbox lacks the text of some files: those
-    /// not read yet, or those that cannot be read safely on this computer.
-    pub(super) fn files_missing(&self, account: &str) -> (bool, bool) {
+    /// not read yet, those that cannot be read safely on this computer, or
+    /// those of messages whose headers are not here.
+    pub(super) fn files_missing(&self, account: &str) -> (bool, bool, bool) {
         let waiting = self.files_waiting(account);
         let unable = self.files_unable.load(Ordering::Acquire);
-        (waiting && !unable, waiting && unable)
+        let unjudged = self.rows(key(&["fileunjudged", account])).next().is_some();
+        (waiting && !unable, waiting && unable, unjudged)
     }
 
     /// Whether files can be read at all: the process that does has to be shut
@@ -389,26 +490,56 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// Notes that the files of a message are being read, on the disk before
-    /// the first is opened: they may stop the computer.
-    pub fn reading_begins(&self, (account, id): &(String, String)) -> Result<()> {
+    /// Notes that a file of a message is being read, on the disk before it is
+    /// opened: it may stop the computer. False, and nothing is noted, when
+    /// `stopped`: asked under the lock that `reading_ended` takes, so that no
+    /// note is made after the end of the session cleared it.
+    ///
+    /// One write to the disk for each file: starting the process that reads
+    /// it takes longer, and the reader rests after each as long as both took.
+    pub fn reading_begins(&self, (account, id): &(String, String), stopped: &dyn Fn() -> bool) -> Result<bool> {
+        let mut noted = self.reading_noted.lock().unwrap_or_else(|e| e.into_inner());
+        if stopped() {
+            return Ok(false);
+        }
+        *noted = true;
         let tx = self.synced_tx();
         tx.put(key(&["settings", READING]), key(&[account.as_str(), id.as_str()]))?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        Ok(true)
     }
 
-    /// The reading ended, however it did, or Bareed is closing.
+    /// The reading ended, however it did, or Bareed is closing. A note that
+    /// is not of this start stays for `note_unfinished_reading`.
     pub fn reading_ended(&self) -> Result<()> {
-        Ok(self.db.delete(key(&["settings", READING]))?)
+        let mut noted = self.reading_noted.lock().unwrap_or_else(|e| e.into_inner());
+        if *noted {
+            self.db.delete(key(&["settings", READING]))?;
+            *noted = false;
+        }
+        Ok(())
+    }
+
+    /// Whether a file is noted as being read.
+    #[cfg(test)]
+    pub fn is_reading_noted(&self) -> bool {
+        self.db.get(key(&["settings", READING])).unwrap().is_some()
+    }
+
+    /// How often the reading of a message that waits was left unfinished.
+    #[cfg(test)]
+    pub fn unfinished_readings(&self, account: &str, id: &str) -> u8 {
+        self.db.get(key(&["filequeue", account, id])).unwrap().map_or(0, |v| v.get(LEFT).copied().unwrap_or(0))
     }
 
     /// Counts a reading that never ended, because Bareed or the computer went
-    /// down with it. After several, the files are left out as unreadable.
+    /// down with it. After several, the files are left out as unreadable, but
+    /// for those whose text was kept before.
     pub fn note_unfinished_reading(&self) -> Result<()> {
         let place = key(&["settings", READING]);
         let Some(at) = self.db.get(&place)? else { return Ok(()) };
         let parts = split_key(&at);
-        let [account, id] = parts.as_slice() else { return self.reading_ended() };
+        let [account, id] = parts.as_slice() else { return Ok(self.db.delete(place)?) };
         let (account, id) = (String::from_utf8_lossy(account), String::from_utf8_lossy(id));
         let queue = key(&["filequeue", &account, &id]);
         self.retrying(|| {
@@ -421,8 +552,13 @@ impl Store {
                     tx.put(&queue, value)?;
                 } else {
                     if let Some(mark) = msg.as_ref().and_then(|m| self.file_mark(m)) {
-                        tx.put(key(&["filemark", &account, &id]), [&[0u8][..], mark.as_bytes()].concat())?;
-                        tx.delete(key(&["filetext", &account, &id]))?;
+                        let place = key(&["filemark", &account, &id]);
+                        let some = [&[SOME_WORDS][..], mark.as_bytes()].concat();
+                        let state = if tx.get(&place)?.is_some_and(|m| *m == *some) { WORDS } else { NO_WORDS };
+                        tx.put(place, [&[state][..], mark.as_bytes()].concat())?;
+                        if state == NO_WORDS {
+                            tx.delete(key(&["filetext", &account, &id]))?;
+                        }
                     }
                     tx.delete(&queue)?;
                 }
@@ -456,7 +592,7 @@ impl Store {
             let [_, account, id] = parts.as_slice() else { continue };
             // A summary that cannot tell is looked into with its message.
             let brief = self.unpack(&bytes).unwrap_or(Value::Null);
-            if brief["attach"] == false || brief["suspicious"] == true {
+            if brief["attach"] == false || (brief["suspicious"] == true && brief["verdictKnown"] == true) {
                 continue;
             }
             let received = DateTime::parse_from_rfc3339(&val(&brief, "/date")).map_or(0, |d| d.timestamp_micros());
@@ -465,7 +601,7 @@ impl Store {
                 let tx = self.tx();
                 // Locked, so that a message deleted meanwhile is not queued.
                 if tx.get_for_update(Self::record_key(&account, "Mail", &id), true)?.is_some()
-                    && tx.get(key(&["filemark", &account, &id]))?.is_none()
+                    && tx.get(key(&["filemark", &account, &id]))?.is_none_or(|m| m.first() == Some(&SOME_WORDS))
                     && tx.get(key(&["filequeue", &account, &id]))?.is_none()
                 {
                     tx.put(key(&["filequeue", &account, &id]), queued(0, received))?;
@@ -524,25 +660,51 @@ impl Store {
     /// The files of a message that waits. None when it does not any more.
     pub fn waiting_files(&self, (account, id): &(String, String)) -> Result<Option<Waiting>> {
         let k = key(&["filequeue", account, id]);
+        let unjudged = key(&["fileunjudged", account, id]);
         let found = self.retrying(|| {
             let tx = self.tx();
             let msg = tx.get_for_update(Self::record_key(account, "Mail", id), true)?.and_then(|b| self.unpack(&b).ok());
             let Some(value) = tx.get_for_update(&k, true)? else { return Ok(None) };
             let mark = msg.as_ref().and_then(|m| self.file_mark(m));
             let read = tx.get(key(&["filemark", account, id]))?;
+            let mut verdict = Verdict::Leave;
             if let (Some(msg), Some(mark)) = (msg, mark) {
-                if read.as_deref().and_then(|m| m.get(1..)) != Some(mark.as_bytes()) && self.files_may_be_read(account, &msg)? {
-                    return Ok(Some((msg, mark, value.first().copied().unwrap_or(0))));
+                let state = read.as_deref().and_then(<[u8]>::split_first).filter(|(_, m)| *m == mark.as_bytes()).map(|(s, _)| *s);
+                if state.is_none_or(|s| s == SOME_WORDS) {
+                    verdict = self.files_verdict(account, &msg)?;
+                }
+                if verdict == Verdict::Read {
+                    let stored = match state {
+                        Some(_) => tx.get(key(&["filetext", account, id]))?.and_then(|b| self.unpack(&b).ok()),
+                        None => None,
+                    };
+                    return Ok(Some((msg, mark, stored, value.first().copied().unwrap_or(0))));
                 }
             }
-            // It is gone, it has no such files, they were read or are not to be.
+            // It is gone, it has no such files, they were read or are not to
+            // be, or not before its headers are here.
             tx.delete(&k)?;
+            if verdict == Verdict::Unjudged {
+                tx.put(&unjudged, b"")?;
+            } else {
+                tx.delete(&unjudged)?;
+            }
             tx.commit()?;
             Ok(None)
         })?;
-        Ok(found.map(|(msg, mark, failed)| {
-            let files = readable_files(&msg).filter_map(|file| crate::attachments::decode(file).ok()).collect();
-            Waiting { account: account.clone(), id: id.clone(), mark, files, failed }
+        Ok(found.map(|(msg, mark, stored, failed)| {
+            let place = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+            // Only the slow ones, when the others were read before.
+            let again: Option<Vec<usize>> = stored.as_ref().map(|s| s["again"].as_array().into_iter().flatten().filter_map(place).collect());
+            let files = readable_files(&msg)
+                .enumerate()
+                .filter(|(at, _)| again.as_ref().is_none_or(|again| again.contains(at)))
+                .filter_map(|(at, file)| crate::attachments::decode(file).ok().map(|(name, bytes)| WaitingFile { at, name, bytes }))
+                .collect();
+            let done = stored.iter().flat_map(|s| s["files"].as_array().into_iter().flatten()).filter_map(|f| {
+                Some(FileText { at: place(&f["at"])?, name: val(f, "/name"), text: val(f, "/text"), more: f["more"] == true })
+            });
+            Waiting { account: account.clone(), id: id.clone(), mark, files, done: done.collect(), failed }
         }))
     }
 
@@ -550,45 +712,54 @@ impl Store {
     /// Junk, be deleted or have its sender blocked between two of them.
     pub fn files_still_wanted(&self, waiting: &Waiting) -> Result<bool> {
         match self.mail_record(&waiting.account, &waiting.id)? {
-            Some(msg) => self.files_may_be_read(&waiting.account, &msg),
+            Some(msg) => Ok(self.files_verdict(&waiting.account, &msg)? == Verdict::Read),
             None => Ok(false),
         }
     }
 
-    /// Reading the files failed, and is tried again hours later.
-    pub fn files_failed(&self, waiting: &Waiting) -> Result<()> {
+    /// Reading the files gave nothing, and is tried again hours later.
+    fn files_failed(&self, waiting: &Waiting) -> Result<()> {
         let queue = key(&["filequeue", &waiting.account, &waiting.id]);
         self.retrying(|| {
             let tx = self.tx();
-            if let Some(mut value) = tx.get_for_update(&queue, true)?.filter(|v| !v.is_empty()) {
-                value.resize(QUEUED, 0);
-                value[0] = waiting.failed + 1;
-                let again = chrono::Utc::now().timestamp_micros() + AGAIN;
-                value[LEFT + 1..].copy_from_slice(&again.to_be_bytes());
-                tx.put(&queue, value)?;
+            if let Some(value) = tx.get_for_update(&queue, true)?.filter(|v| !v.is_empty()) {
+                tx.put(&queue, queued_again(value, waiting))?;
             }
             Ok(tx.commit()?)
         })
     }
 
     /// Keeps the text of a message's files and adds it to the index, unless
-    /// the message or its files changed meanwhile: then they wait again.
-    pub fn keep_file_text(&self, waiting: &Waiting, texts: &[FileText]) -> Result<()> {
+    /// the message or its files changed meanwhile: then they wait again. The
+    /// files at the places in `again` were too slow, and only they are read
+    /// once more, hours later.
+    pub fn keep_file_text(&self, waiting: &Waiting, texts: &[FileText], again: &[usize]) -> Result<()> {
         let (account, id) = (waiting.account.as_str(), waiting.id.as_str());
+        let earlier = waiting.done.iter().filter(|d| texts.iter().all(|t| t.at != d.at));
+        let mut texts: Vec<&FileText> = texts.iter().chain(earlier).collect();
+        texts.sort_by_key(|f| f.at);
         let lengths: Vec<usize> = texts.iter().map(|f| f.text.len()).collect();
         let (mut files, mut kept) = (vec![], vec![]);
-        for (FileText { name, text, more }, mut end) in texts.iter().zip(shares(&lengths, MESSAGE_TEXT)) {
+        for (FileText { at, name, text, more }, mut end) in texts.iter().copied().zip(shares(&lengths, MESSAGE_TEXT)) {
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
             if end > 0 {
                 kept.push(&text[..end]);
-                files.push(json!({"name":name,"text":&text[..end],"more":*more || end < text.len()}));
+                files.push(json!({"at":at,"name":name,"text":&text[..end],"more":*more || end < text.len()}));
             }
         }
+        if files.is_empty() && !again.is_empty() {
+            return self.files_failed(waiting);
+        }
         let kept = kept.join("\n");
-        let mark = [&[u8::from(!files.is_empty())][..], waiting.mark.as_bytes()].concat();
-        let packed = (!files.is_empty()).then(|| self.pack(&json!({"files":files})));
+        let state = match (files.is_empty(), again.is_empty()) {
+            (true, _) => NO_WORDS,
+            (false, true) => WORDS,
+            (false, false) => SOME_WORDS,
+        };
+        let mark = [&[state][..], waiting.mark.as_bytes()].concat();
+        let packed = (!files.is_empty()).then(|| self.pack(&json!({"files":files,"again":again})));
         let base = crate::body_index::base_hmac(&self.search_key);
         let lock = crate::jobs::account_lock(&self.root, account);
         let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
@@ -613,7 +784,12 @@ impl Store {
                 return Ok(tx.commit()?);
             }
             tx.put(key(&["filemark", account, id]), &mark)?;
-            tx.delete(key(&["filequeue", account, id]))?;
+            let queue = key(&["filequeue", account, id]);
+            if again.is_empty() {
+                tx.delete(queue)?;
+            } else if let Some(value) = tx.get_for_update(&queue, true)? {
+                tx.put(queue, queued_again(value, waiting))?;
+            }
             if let Some(packed) = &packed {
                 tx.put(key(&["filetext", account, id]), packed)?;
                 if let Some(brief) = tx.get(key(&["brief", account, id]))? {
@@ -642,8 +818,10 @@ impl Store {
     /// Deletes file text whose message an earlier version deleted. `known`
     /// tells whether a message, by the end of its keys, is still there.
     pub(super) fn drop_lost_file_text(&self, known: &dyn Fn(&[u8]) -> bool) -> Result<()> {
-        let prefix = key(&["filemark"]);
-        for row in self.rows(prefix.clone()) {
+        for (prefix, row) in ["filemark", "fileunjudged"].into_iter().flat_map(|ns| {
+            let prefix = key(&[ns]);
+            self.rows(prefix.clone()).map(move |row| (prefix.clone(), row))
+        }) {
             let (k, _) = row?;
             if known(&k[prefix.len()..]) {
                 continue;

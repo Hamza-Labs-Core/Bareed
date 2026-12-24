@@ -715,6 +715,11 @@ fn shut_in() -> bool {
         if !fenced {
             wall_in();
         }
+        // No core dump, also where the system hands one to a program of its
+        // own, for which the limit set in `spawn` says nothing. Nobody looks
+        // into this process through /proc either. After the walls, which are
+        // put up through a namespace; the filter lets no one undo it.
+        libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
         filter_calls(!fenced)
     }
 }
@@ -1233,7 +1238,8 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     }
     unsafe {
         command.pre_exec(move || {
-            // What it reads is not written to disk when it crashes.
+            // What it reads is not written to disk when it crashes. On Linux
+            // see `shut_in` too.
             let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             libc::setrlimit(libc::RLIMIT_CORE, &none);
             #[cfg(target_os = "linux")]

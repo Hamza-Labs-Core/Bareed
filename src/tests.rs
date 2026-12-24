@@ -1483,6 +1483,44 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     );
 }
 
+/// Contact photos are off, so nothing else asks for the message's headers.
+#[test]
+fn downloaded_outlook_files_are_searched_without_contact_photos() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-1/attachments" | "/v1.0/me/messages/remote-2/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"contract.txt","size":8}]})),
+        ("GET", "/v1.0/me/messages/remote-1/attachments/a" | "/v1.0/me/messages/remote-2/attachments/a") =>
+            (200, json!({"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="})),
+        ("GET", "/v1.0/me/messages/remote-1") => (200, json!({"id":"remote-1","internetMessageHeaders":[]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.set_show_contact_photos(false).unwrap();
+    let id = outlook_account(&s, &url);
+    let found = || {
+        let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
+        crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
+        let query = crate::search::parse("zeppelin").unwrap();
+        let (rows, missing) = s.search_mail_sorted(&id, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
+        (rows.into_iter().map(|r| r.id).collect::<Vec<_>>(), missing.unjudged)
+    };
+    for (local, remote) in [("m1", "remote-1"), ("m2", "remote-2")] {
+        let mut m = mail("Contract");
+        m["hasAttachments"] = json!(true);
+        m["remote"] = json!(remote);
+        s.ingest(&id, local, m, &[]).unwrap();
+    }
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    assert_eq!(found(), (vec!["m1".to_owned()], false));
+    // The headers do not come: the files are here, and the search says so.
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m2"})).unwrap();
+    assert!(s.record(&id, "Mail", "m2").unwrap()["attachments"].is_array());
+    assert_eq!(found(), (vec!["m1".to_owned()], true));
+    // No photo is asked for.
+    assert!(log.lock().unwrap().iter().all(|call| !format!("{call:?}").contains("photo")));
+}
+
 #[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {

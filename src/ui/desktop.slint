@@ -2550,6 +2550,8 @@ export component Desktop inherits Window {
     // Files whose text Bareed has not read yet.
     in property <bool> search-files-unread;
     in property <bool> search-files-unreadable;
+    // Files that are not opened, as the headers of their messages are not here.
+    in property <bool> search-files-unjudged;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -3596,8 +3598,8 @@ export component Desktop inherits Window {
                     if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
-                    if (root.search-files-unread || root.search-files-unreadable) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : @tr("Words inside attachments are not found: this computer does not let Bareed open files safely."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    if (root.search-files-unread || root.search-files-unreadable || root.search-files-unjudged) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : root.search-files-unreadable ? @tr("Words inside attachments are not found: this computer does not let Bareed open files safely.") : @tr("Some attachments are not searched: Bareed could not check yet whether their messages are suspicious. It checks when the mailbox syncs, or when you open a Microsoft or Proton message."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }

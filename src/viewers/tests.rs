@@ -1381,6 +1381,52 @@ fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
     }
 }
 
+/// A PDF with a page for each of `pages`: what its content stream says, and
+/// whether it claims to be compressed.
+fn pdf_of(pages: &[(&[u8], bool)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len()).map(|n| format!("{} 0 R", 4 + n * 2)).collect();
+    let mut objects = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        format!("<</Type/Pages/Kids[{}]/Count {}>>", kids.join(" "), pages.len()).into_bytes(),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_vec(),
+    ];
+    for (n, (content, packed)) in pages.iter().enumerate() {
+        objects.push(
+            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>", 5 + n * 2).into_bytes(),
+        );
+        let filter = if *packed { "/Filter/FlateDecode" } else { "" };
+        let head = format!("<</Length {}{filter}>>\nstream\n", content.len());
+        objects.push([head.as_bytes(), *content, &b"\nendstream"[..]].concat());
+    }
+    let (mut out, mut places) = (b"%PDF-1.7\n".to_vec(), vec![]);
+    for (n, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.extend(format!("{} 0 obj\n", n + 1).into_bytes());
+        out.extend(object);
+        out.extend(b"\nendobj\n");
+    }
+    let table = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for place in places {
+        out.extend(format!("{place:010} 00000 n \n").into_bytes());
+    }
+    out.extend(format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n", objects.len() + 1).into_bytes());
+    out
+}
+
+#[test]
+fn a_broken_page_of_a_pdf_does_not_cost_the_others_their_words() {
+    let bytes = pdf_of(&[
+        (&b"BT /F1 24 Tf 20 100 Td (Zeppelin) Tj ET"[..], false),
+        (&b"this is not what a compressed page looks like"[..], true),
+        (&b"BT /F1 24 Tf 20 100 Td (Airplane) Tj ET"[..], false),
+    ]);
+    let options = child::Options { limits: patient(), ..child::Options::new(Arc::new(AtomicBool::new(false))) };
+    let (text, _) = reading::read_words_in(options, Kind::Pdf, "a.pdf", bytes, &|| false).expect("the file is read");
+    assert!(text.contains("Zeppelin") && text.contains("Airplane"), "{text:?}");
+    assert!(!text.contains("compressed"), "{text:?}");
+}
+
 #[test]
 fn words_are_gathered_in_one_line_and_within_limits() {
     let go = AtomicBool::new(false);
