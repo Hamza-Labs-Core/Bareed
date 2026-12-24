@@ -754,6 +754,18 @@ export component ComposePane inherits Rectangle {
         body-keys.focus();
     }
 
+    // One of the fields has the keyboard, not a button.
+    property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
+        || root.subject-focused
+        || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
+
+    // Back from the question about unsaved changes. Its buttons go away, so
+    // the keyboard goes to the text unless a field still has it.
+    function keep-editing() {
+        if (!root.in-a-field) { root.focus-body(); }
+        root.action("discard-cancel", "");
+    }
+
     // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule) and Ctrl+S (Save draft)
     // across both pane and pop-out.
     pane-keys := FocusScope {
@@ -785,6 +797,14 @@ export component ComposePane inherits Rectangle {
                 }
                 return reject;
             }
+            if (root.view.discard-confirm) {
+                if (e.text == Key.Escape) {
+                    if (!e.repeat) { root.keep-editing(); }
+                    return accept;
+                }
+                // A key held down never answers the question.
+                if (e.repeat && !root.in-a-field && (e.text == Key.Return || e.text == " ")) { return accept; }
+            }
             if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
                 if (!root.view.busy) {
                     root.action(root.view.scheduling ? "schedule" : "send", "");
@@ -808,9 +828,7 @@ export component ComposePane inherits Rectangle {
         width: parent.width;
         height: parent.height;
         clicked => {
-            if (!root.editor-focused && root.focused-recipient < 0
-                && !root.subject-focused
-                && !(root.view.link-open && root.link-focused) && !(root.view.scheduling && root.schedule-focused)) {
+            if (!root.in-a-field) {
                 root.focus-body();
             }
         }
@@ -988,9 +1006,10 @@ export component ComposePane inherits Rectangle {
                     font-size: 12.5px;
                     horizontal-stretch: 1;
                 }
-                Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
-                Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
-                Action { text: @tr("Discard"); primary: true; height: 26px; trigger => { root.action("discard-confirm", ""); } }
+                // The same order as in all Maktab apps: save, go on, lose.
+                Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); primary: true; height: 26px; trigger => { root.action("discard-save", ""); } }
+                Action { text: @tr("Keep editing"); height: 26px; trigger => { root.keep-editing(); } }
+                Action { text: @tr("Discard"); height: 26px; trigger => { root.action("discard-confirm", ""); } }
             }
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
         }

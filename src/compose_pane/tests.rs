@@ -6,6 +6,7 @@ mod drop_downs;
 mod empty_clicks;
 mod recipients;
 mod signing;
+mod unsaved_question;
 
 use super::*;
 use crate::avatar::{self, AvatarLoader, AvatarPolicy, AuthorshipVerdict, ResolvedAvatar};
