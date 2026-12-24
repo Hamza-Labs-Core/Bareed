@@ -50,7 +50,7 @@ i-slint-common = { version = "=1.19.1", features = ["markdown"] }
 # The chrome, setup and updater Bareed shares with the other Maktab apps.
 # Of the native window half (feature `winit`) only `session` is used, for the end
 # of the session: src/snap.rs keeps Snap Layouts.
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.39", default-features = false, features = ["settings", "update", "winit"] }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.41", default-features = false, features = ["settings", "update", "winit"] }
 raw-window-handle = "0.6"
 # The Maktab engines that draw attachments in the reading pane (src/viewers.rs):
 # only their GUI-free `core` and CPU `render` crates, never their Slint
