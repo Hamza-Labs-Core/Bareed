@@ -821,6 +821,7 @@ impl Workspace {
         for list in [self.favorite_folders.get_mut(account), self.folder_sort.get_mut(account)].into_iter().flatten() {
             list.iter_mut().for_each(renamed);
         }
+        self.move_folder_sorts(account, &v["renamed"]);
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
         *self.folder_tree.borrow_mut() = None;
         // Until the accounts are read again, so no refresh drops the new names.

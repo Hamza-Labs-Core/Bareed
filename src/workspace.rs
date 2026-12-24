@@ -474,6 +474,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
+mod sorting;
 mod rules_view;
 mod rules_import;
 mod rules_link;
@@ -873,8 +874,14 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
-    /// Active message list sort field and direction (default Date Desc).
+    /// The order of the message list shown.
     pub mail_sort: crate::list_sort::MailSort,
+    /// The order of a folder without one of its own.
+    pub default_mail_sort: crate::list_sort::MailSort,
+    /// The folders with an order of their own, by account.
+    pub folder_mail_sorts: std::collections::HashMap<String, crate::store::FolderSorts>,
+    /// An order to save off the UI thread.
+    pub sort_save: Option<String>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -1059,6 +1066,9 @@ impl Workspace {
             folder_tree: Default::default(),
             pending_deferred_job: None,
             mail_sort: crate::list_sort::MailSort::default(),
+            default_mail_sort: crate::list_sort::MailSort::default(),
+            folder_mail_sorts: Default::default(),
+            sort_save: None,
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3726,6 +3736,9 @@ impl Workspace {
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         ui.set_profile_loaded(true);
+        if self.section == "Mail" {
+            self.take_folder_sort(ui);
+        }
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
@@ -5596,29 +5609,6 @@ impl Workspace {
             _ => return Ok(None),
         };
         Ok(Some(target.job(source, change)))
-    }
-
-    /// Applies a message list sort choice (e.g. `"Mail sort:from"`, `"Mail sort:asc"`),
-    /// updates UI properties, and refreshes the list.
-    pub fn set_mail_sort(&mut self, choice: &str, ui: &Desktop) -> Result<bool> {
-        let Some(next) = self.mail_sort.apply(choice) else {
-            return Ok(false);
-        };
-        self.apply_mail_sort(next, ui)?;
-        Ok(true)
-    }
-
-    /// Installs a persisted or chosen [`crate::list_sort::MailSort`] and refreshes if in Mail,
-    /// preserving any active multi-selection by message identity.
-    pub fn apply_mail_sort(&mut self, sort: crate::list_sort::MailSort, ui: &Desktop) -> Result<()> {
-        let changed = self.mail_sort != sort;
-        self.mail_sort = sort;
-        ui.set_mail_sort_field(sort.field.as_str().into());
-        ui.set_mail_sort_dir(sort.dir.as_str().into());
-        if changed && self.section == "Mail" {
-            self.refresh(ui)?;
-        }
-        Ok(())
     }
 
     /// A click on a list row. A conversation's row also shows or hides its
@@ -14000,12 +13990,9 @@ fn key_tip(name: &str) -> &'static str {
         _ => "",
     }
 }
-/// The letter on a typed key, also when the keyboard is set to Arabic.
+/// The letter on a typed key, whatever the keyboard language.
 fn latin_key(text: &str) -> String {
-    const ARABIC: [(&str, &str); 19] = [("ى", "N"), ("ي", "D"), ("ث", "E"), ("ت", "J"), ("ص", "W"), ("ة", "M"),
-        ("ق", "R"), ("ش", "A"), ("ب", "F"), ("ع", "U"), ("ل", "G"), ("ه", "I"), ("ئ", "Z"), ("ؤ", "C"), ("ض", "Q"),
-        ("م", "L"), ("ح", "P"), ("لا", "B"), ("غ", "Y")];
-    ARABIC.iter().find(|(key, _)| *key == text).map_or_else(|| text.to_uppercase(), |(_, letter)| (*letter).into())
+    crate::keyboard_layout::normalize_shortcut_key(text).to_uppercase()
 }
 
 fn sender_actions(items: &mut Vec<&'static str>, virtual_folder: bool) {
@@ -15912,6 +15899,7 @@ mod view_tests {
     mod website_shots;
     mod kit_shots;
     mod list_parity;
+    mod sorting;
     mod outbox;
     mod rules_copy;
     mod rules_link;

@@ -197,6 +197,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "junk-version",
     "label",
     "list",
+    "mail-sorts",
     "members",
     "msgid",
     "organizer-version",
@@ -1187,7 +1188,9 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 }
 mod folders;
 pub mod local;
+mod mail_sorts;
 mod ribbon;
+pub use mail_sorts::FolderSorts;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
 /// still saving its Sent copy.
