@@ -103,8 +103,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           BRANCH="release/$TAG-feed"
-          git fetch -q origin main
-          git checkout -q -B "$BRANCH" origin/main
+          # Main may have moved since the checkout above, and the website files
+          # are changed already. Stops if main offers a newer version.
+          bash packaging/feed-branch.sh "$BRANCH" "$VERSION"
           cp "$RUNNER_TEMP/release.json" website/release.json
           cargo xtask site "$VERSION"
           cargo xtask verify-feed

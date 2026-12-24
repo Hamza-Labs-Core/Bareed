@@ -89,6 +89,9 @@ jobs:
           # up to 3.7 GB, pushed the caches of all others out.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p xtask
+      - name: Test how a release prepares its website update
+        if: runner.os == 'Linux'
+        run: bash packaging/feed-branch-test.sh
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
       # harmless: xtask checks its SHA-512 and fetches it again.
