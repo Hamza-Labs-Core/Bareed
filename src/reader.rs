@@ -435,7 +435,7 @@ fn read_selected(
             thread,
         } => {
             let mut interim = None;
-            let mut record = store.record(&account, &kind, &id)?;
+            let mut record = store.listed_record(&account, &kind, &id)?;
             // A rule is shown with the versions kept beside it.
             if kind == "Rules" {
                 let versions = store.rule_versions(&account, &id)?;
@@ -853,7 +853,7 @@ fn read_selected(
                     }
                     all_rules
                 }
-                k => store.items(&account, k, &query, page, &cancelled)?,
+                k => store.listed_items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,

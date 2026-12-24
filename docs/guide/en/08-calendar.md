@@ -2,7 +2,7 @@
 
 Open **Calendar** with <kbd>Ctrl+2</kbd>.
 
-Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. With any other account, or without an account, events are only on this computer. Removing the account deletes them. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
+Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. With any other account, or without an account, events are only on this computer. Removing the account deletes the events made in it. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
 
 ## Change the view
 
@@ -15,7 +15,11 @@ Bareed syncs the calendar of Microsoft accounts, from about 4 months back to abo
 
 ## Show or hide a calendar
 
-Under **Calendars**, click a calendar to show or hide its events. A hidden calendar also gives no reminders.
+Under **Calendars**, click a calendar to show or hide its events. A hidden calendar still reminds you of its events.
+
+The clock button beside a calendar turns its reminders on or off. Calendars you had hidden before version 0.6.67 start with their reminders off.
+
+**On this computer** holds the events you made without an account. They stay in view beside the account's events, and only on this computer. With a Microsoft account, you can add another one there: choose it as the **Calendar** of a new event.
 
 ## Add an event
 

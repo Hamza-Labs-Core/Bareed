@@ -9,10 +9,11 @@ use slint::ComponentHandle;
 use std::path::Path;
 
 mod inviting;
+mod local_items;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, inviting::draw];
+const FEATURES: &[Shoot] = &[list, local_items::draw, inviting::draw];
 
 #[test]
 fn feature_shots() {
