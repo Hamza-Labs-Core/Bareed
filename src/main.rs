@@ -4683,7 +4683,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
     maktab_kit::session::install(&ui, keep_drafts_now, |ui| {
+        // The Outbox has a question of its own.
         ui.get_form() == workspace::UNSAVED_DRAFTS
+            || ui.get_form() == "Exit Bareed?"
             || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
     });
     let ran = slint::run_event_loop();
