@@ -12630,6 +12630,14 @@ impl Store {
         self.db.put(key(&["settings", "theme"]), v.as_bytes())?;
         Ok(())
     }
+    /// What the shared Maktab settings said when Bareed last agreed with them.
+    pub fn shared_seen(&self) -> Result<Option<String>> {
+        Ok(self.db.get(key(&["settings", "shared-seen"]))?.and_then(|s| String::from_utf8(s).ok()))
+    }
+    pub fn set_shared_seen(&self, v: &str) -> Result<()> {
+        self.db.put(key(&["settings", "shared-seen"]), v.as_bytes())?;
+        Ok(())
+    }
     pub fn language(&self) -> Result<String> {
         let raw = self
             .db

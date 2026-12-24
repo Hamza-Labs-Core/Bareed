@@ -15896,6 +15896,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 mod view_tests {
     mod folder_pane;
     mod feature_shots;
+    mod shared_look;
     mod website_shots;
     mod kit_shots;
     mod list_parity;

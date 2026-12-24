@@ -1150,11 +1150,14 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     Ok(())
 }
 
-/// Start the built app on an empty profile and check it opens its mailbox and keeps running.
+/// Start the built app on an empty profile and check it opens its mailbox and
+/// keeps running, and that it follows the theme another Maktab app chose.
 fn smoke() -> Result {
     let profile = tempfile::tempdir()?;
+    let shared = tempfile::tempdir()?;
     let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
-    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path()).spawn()?;
+    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path())
+        .env("MAKTAB_SETTINGS_DIR", shared.path()).spawn()?;
     let current = profile.path().join("mail.rocks/CURRENT");
     let start = Instant::now();
     let result = loop {
@@ -1165,7 +1168,7 @@ fn smoke() -> Result {
             thread::sleep(Duration::from_secs(2));
             break match child.try_wait()? {
                 Some(s) => Err(format!("Bareed exited after opening its mailbox with {s}")),
-                None => Ok(()),
+                None => follows_theme(shared.path(), profile.path()),
             };
         }
         if start.elapsed() > Duration::from_secs(60) {
@@ -1177,6 +1180,25 @@ fn smoke() -> Result {
     let _ = child.wait();
     result?;
     println!("smoke test passed");
+    Ok(())
+}
+
+/// Bareed notes the theme it shows in `theme.txt`.
+fn follows_theme(shared: &Path, profile: &Path) -> std::result::Result<(), String> {
+    for (word, shown) in [("dark", "Dark"), ("light", "Light")] {
+        let new = shared.join("test.tmp");
+        fs::write(&new, format!("{{\"version\":1,\"theme\":\"{word}\"}}"))
+            .and_then(|()| fs::rename(&new, shared.join("settings.json")))
+            .map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        while fs::read_to_string(profile.join("theme.txt")).ok().as_deref() != Some(shown) {
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(format!("Bareed did not follow the shared {word} theme within 2 seconds"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!("followed the shared {word} theme after {} ms", start.elapsed().as_millis());
+    }
     Ok(())
 }
 

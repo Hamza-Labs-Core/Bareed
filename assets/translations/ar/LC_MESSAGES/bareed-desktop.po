@@ -907,6 +907,12 @@ msgstr "إزالة الحساب"
 msgid "Appearance"
 msgstr "المظهر"
 
+msgid "Applies to all Maktab apps."
+msgstr "ينطبق على كل تطبيقات مكتب."
+
+msgid "This choice could not be saved for the other Maktab apps. It applies in Bareed."
+msgstr "تعذّر حفظ هذا الاختيار لتطبيقات مكتب الأخرى. وهو مطبّق في بريد."
+
 msgid "Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting."
 msgstr "اختر مظهر بريد. يتطابق خيار «اتباع النظام» مع إعداد Windows أو macOS أو Linux."
 
