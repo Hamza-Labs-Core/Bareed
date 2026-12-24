@@ -1802,6 +1802,15 @@ msgstr "جارٍ مزامنة {}… {} رسالة"
 msgid "Results may be incomplete while indexing"
 msgstr "قد تكون النتائج غير مكتملة أثناء الفهرسة"
 
+msgid "Results may be incomplete: the size of some messages is not known yet."
+msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرسائل غير معروف بعد."
+
+msgid "Results may be incomplete: the attachments of some messages are not listed yet."
+msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
+
+msgid "The search \"{}\" is saved again."
+msgstr "عاد البحث «{}» إلى عمليات البحث المحفوظة."
+
 # --- Operation Status & Automatic Replies Availability ---
 msgid "Scheduled with Microsoft."
 msgstr "تمت الجدولة مع Microsoft."
@@ -8021,6 +8030,78 @@ msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
 
 msgid "Remove the Cc and Bcc recipients to hide these fields."
 msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
+
+msgid "or"
+msgstr "أو"
+
+msgid "and"
+msgstr "و"
+
+msgid "Bcc: {}"
+msgstr "نسخة مخفية: {}"
+
+msgid "From or to: {}"
+msgstr "من أو إلى: {}"
+
+msgid "File name: {}"
+msgstr "اسم الملف: {}"
+
+msgid "Size: {}"
+msgstr "الحجم: {}"
+
+msgid "Received: {}"
+msgstr "تاريخ الاستلام: {}"
+
+msgid "Not {}"
+msgstr "ليس {}"
+
+msgid "folder: can't be combined with OR or NOT."
+msgstr "لا يمكن الجمع بين folder: و OR أو NOT."
+
+msgid "size: takes a size like size:>5mb, size:<100kb or size:1mb..5mb, not \"{}\"."
+msgstr "يأخذ size: حجمًا مثل size:>5mb أو size:<100kb أو size:1mb..5mb، وليس \"{}\"."
+
+msgid "Unread mail"
+msgstr "البريد غير المقروء"
+
+msgid "Large mail"
+msgstr "الرسائل الكبيرة"
+
+msgid "Save search"
+msgstr "حفظ البحث"
+
+msgid "Rename search"
+msgstr "إعادة تسمية البحث"
+
+msgid "Delete search"
+msgstr "حذف البحث"
+
+msgid "All mailboxes"
+msgstr "كل صناديق البريد"
+
+msgid "With subfolders"
+msgstr "مع المجلدات الفرعية"
+
+msgid "Saved searches"
+msgstr "عمليات البحث المحفوظة"
+
+msgid "Name the search."
+msgstr "اكتب اسمًا للبحث."
+
+msgid "Another search has this name."
+msgstr "يوجد بحث آخر بهذا الاسم."
+
+msgid "The folder of this search is no longer there."
+msgstr "لم يعد مجلد هذا البحث موجودًا."
+
+msgid "The search \"{}\" is no longer saved."
+msgstr "لم يعد البحث \"{}\" محفوظًا."
+
+msgid "This message is in another mailbox. Open it first."
+msgstr "هذه الرسالة في صندوق بريد آخر. افتحها أولًا."
+
+msgid "There is already a saved search with this name."
+msgstr "يوجد بحث محفوظ بهذا الاسم من قبل."
 
 msgid "New messages"
 msgstr "الرسائل الجديدة"

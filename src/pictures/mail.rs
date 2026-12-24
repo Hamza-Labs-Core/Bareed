@@ -876,6 +876,8 @@ struct Screen {
     /// not lay it out a second time.
     laid: Option<(i32, f32, f32, Rc<engine::Page>, f32)>,
     chosen: Option<Chosen>,
+    /// The words of the search shown, marked in the message.
+    sought: Vec<String>,
     /// The last press of the button, whatever was under it.
     down: Option<Down>,
     /// The message the pointer last worked in. Zero: none.
@@ -986,6 +988,7 @@ thread_local! {
         map: None,
         laid: None,
         chosen: None,
+        sought: Vec::new(),
         down: None,
         active: 0,
         menu_link: String::new(),
@@ -1305,6 +1308,7 @@ pub(crate) fn resize(ui: &crate::Desktop, width: f32) -> bool {
         shift(ui, drift(old, new));
     }
     mark(ui);
+    sought(ui);
     // The link the keyboard is on has moved with its line. It was in view
     // and stays in view.
     if let (Some(rect), true) = (ring(ui, false), seen) {
@@ -1736,6 +1740,40 @@ fn mark(ui: &crate::Desktop) {
     }
     ui.set_mail_marks_doc(doc);
     ui.set_mail_marks(ModelRc::from(Rc::new(VecModel::from(marks))));
+}
+
+/// Mark these words of a search in the message; none takes the marks away.
+pub(crate) fn seek(ui: &crate::Desktop, words: &[String]) {
+    let changed = SCREEN.with(|screen| {
+        let mut screen = screen.borrow_mut();
+        let changed = screen.sought != words;
+        if changed {
+            screen.sought = words.to_vec();
+        }
+        changed
+    });
+    if changed {
+        sought(ui);
+    }
+}
+
+fn sought(ui: &crate::Desktop) {
+    let words = SCREEN.with(|screen| screen.borrow().sought.clone());
+    let doc = if words.is_empty() { None } else { ui.get_body_blocks().iter().map(|row| row.doc).find(|doc| *doc > 0) };
+    let marks: Vec<crate::MailMark> = doc
+        .and_then(mapped)
+        .map(|(map, fit)| {
+            map.found(&words)
+                .into_iter()
+                .map(|m| crate::MailMark { x: m[0] * fit, y: m[1] * fit, w: m[2] * fit, h: m[3] * fit })
+                .collect()
+        })
+        .unwrap_or_default();
+    if marks.is_empty() && ui.get_mail_found().row_count() == 0 {
+        return;
+    }
+    ui.set_mail_found_doc(doc.unwrap_or(0));
+    ui.set_mail_found(ModelRc::from(Rc::new(VecModel::from(marks))));
 }
 
 /// Scroll the pane by this much with its next update. Asked twice before
@@ -2277,6 +2315,7 @@ pub(crate) fn carry(ui: &crate::Desktop, new: &[crate::BodyBlock]) {
         }
     });
     mark(ui);
+    sought(ui);
     if !keeping {
         unring(ui);
     } else if let (Some(rect), true) = (ring(ui, false), seen) {
@@ -2333,6 +2372,7 @@ pub(crate) fn keep_room(ui: &crate::Desktop, keep: bool) {
     }
     shift(ui, moved);
     mark(ui);
+    sought(ui);
     if let (Some(rect), Some(true)) = (ring(ui, false), seen) {
         reveal(ui, rect);
     }

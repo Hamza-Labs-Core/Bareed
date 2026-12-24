@@ -1595,6 +1595,9 @@ fn workers(
                                 w.cleanup_choices(&v, &ui);
                             }
                             ui.set_show_undo(v["undoable"] == true);
+                            if v["undoable"] == true {
+                                w.deleted_search = None;
+                            }
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
                             let status = if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
@@ -2302,9 +2305,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let focused = store.focused_inbox()?;
             let recent_searches: std::collections::HashMap<_, _> =
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.recent_searches(&a.id).ok()?))).collect();
+            let saved_searches: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.saved_searches(&a.id).ok()?))).collect();
             let folder_mail_sorts: std::collections::HashMap<_, _> =
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
-            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches));
+            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
@@ -2371,7 +2376,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     sync,
                     conversations,
                     focused,
-                    (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches)),
+                    (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
                     show_contact_photos,
                     language,
                     hijri,
@@ -2505,7 +2510,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 w.search_index_ready(&ui);
                             });
                             if !handled {
-                                ui.set_search_incomplete(false);
+                                workspace::show_missing(Default::default(), &ui);
                             }
                         }
                     });
@@ -2613,6 +2618,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
                                         .and_then(|(acct, list)| settings_store.save_recent_searches(&acct, &list))
+                                } else if let Some(rest) = mode.strip_prefix("saved-searches:") {
+                                    serde_json::from_str::<(String, Vec<store::SavedSearch>)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, list)| settings_store.save_searches(&acct, &list))
                                 } else if let Some(rest) = mode.strip_prefix("folder-mail-sort:") {
                                     serde_json::from_str::<(String, String, String)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
@@ -2789,6 +2798,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.cal_view = cal_view;
                         w.mail_sort = mail_sort;
                         w.recent_searches = recent_searches;
+                        w.saved_searches = saved_searches;
                         w.default_mail_sort = mail_sort;
                         w.folder_mail_sorts = folder_mail_sorts;
                         w.hijri_dates = hijri;
@@ -3820,6 +3830,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     nav!(on_select_folder, pick_folder);
     nav!(on_select_favorite_folder, pick_favorite_folder);
+    nav!(on_select_saved_search, open_saved_search);
     ui.on_toggle_favorite_folder({
         let weak = ui.as_weak();
         let theme_tx = theme_tx.clone();
@@ -4387,7 +4398,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
                     with_state(|w| {
-                        for saved in w.recents_save.drain(..) {
+                        for saved in w.recents_save.drain(..).chain(w.searches_save.drain(..)) {
                             let _ = recents_tx.send(saved);
                         }
                         if ui.get_form().is_empty() && version.replace(revision) != revision {

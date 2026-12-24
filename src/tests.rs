@@ -9204,6 +9204,12 @@ fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep
     ));
     assert!(!crate::provider::graph::is_replay_safe("POST", "/$batch", Some(&json!({"requests":[]}))));
 
+    assert!(crate::provider::graph::is_replay_safe(
+        "POST",
+        "/$batch",
+        Some(&json!({"requests":[{"id":"0","method":"GET","url":"/me/messages/1"}]}))
+    ));
+
     // 2. Live fixture: non-idempotent POST (event create, meeting accept) must NEVER retry on 429;
     //    GET and PATCH DO retry on 429 with Retry-After: 0.
     let event_post_calls = Arc::new(AtomicUsize::new(0));

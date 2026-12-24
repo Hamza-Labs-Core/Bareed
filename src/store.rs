@@ -64,6 +64,7 @@ fn query_needs_unmigrated_scan(filter: &crate::search::Filter) -> bool {
                     )
             }) || crate::search::normalize(term) != term.to_lowercase()
         })
+        || filter.nested().any(query_needs_unmigrated_scan)
 }
 
 /// Outcome of acknowledging one queued mail change in [`Store::ack_with_folder_outcome`].
@@ -206,6 +207,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "pending-message",
     "queued",
     "recent-searches",
+    "saved-searches",
     "recheck",
     "record",
     "refby",
@@ -224,6 +226,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "searchb",
     "sequence",
     "signature",
+    "sizeless",
+    "sizes-queued",
     "pictures",
     "pictures-blocked",
     "proton-key-pins",
@@ -437,9 +441,22 @@ fn list_stamp(msg: &Value) -> i64 {
 pub enum Scope {
     /// One folder; "@star" is every flagged message.
     Folder(String),
+    /// Several folders.
+    Folders(Vec<String>),
     Label(String),
+    /// A label and those below it.
+    Labels(Vec<String>),
     /// Every folder of the account.
     All,
+}
+impl Scope {
+    fn labels(&self) -> Option<&[String]> {
+        match self {
+            Scope::Label(label) => Some(std::slice::from_ref(label)),
+            Scope::Labels(labels) => Some(labels),
+            _ => None,
+        }
+    }
 }
 fn received_micros(msg: &Value) -> i64 {
     DateTime::parse_from_rfc3339(&val(msg, "/receivedDateTime"))
@@ -774,6 +791,10 @@ pub struct Entry {
     /// The message's physical folder when known (populated in mail lists,
     /// virtual views, and cross-folder searches; empty in single-folder searches).
     pub folder: String,
+    /// The mailbox of a search result that is not in the one shown; empty for
+    /// every other row. Such a row's `id` is not a message ID, so nothing but
+    /// opening it can act on it (see `reader::search`).
+    pub mailbox: String,
     /// True on a conversation summary row whose messages come from more than one
     /// distinct sender (so a single verified checkmark never implies every
     /// participant in the thread is verified).
@@ -816,7 +837,7 @@ pub struct Entry {
 /// A row's place in a date-ordered mail index: its key's encoded (date, id)
 /// tail. A next page starts after it, so mail arriving or leaving while
 /// paging neither repeats nor skips a row.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor(Vec<u8>);
 /// Where a page of mail starts.
 #[derive(Clone, Copy, Debug)]
@@ -1199,6 +1220,11 @@ mod folders;
 pub mod local;
 mod mail_sorts;
 mod recents;
+pub use recents::SavedSearch;
+mod search_more;
+mod sizes;
+use search_more::Told;
+pub use search_more::Missing;
 mod ribbon;
 pub(crate) use ribbon::PickedIn;
 pub use mail_sorts::FolderSorts;
@@ -4330,6 +4356,7 @@ impl Store {
             importance.as_str()
         });
         brief["size"] = json!(crate::body_index::estimate_size(msg));
+        brief["sized"] = json!(crate::body_index::knows_size(msg));
         brief["folder"] = json!(folder);
         if let Some(woke) = msg["wokeAt"].as_i64() {
             brief["wokeAt"] = json!(woke);
@@ -5432,6 +5459,7 @@ impl Store {
                 if needs_brief {
                     if brief.get("size").is_none() {
                         brief["size"] = json!(crate::body_index::estimate_size(msg));
+                        brief["sized"] = json!(crate::body_index::knows_size(msg));
                     }
                     if brief.get("importance").is_none() {
                         let imp = val(msg, "/importance");
@@ -7467,6 +7495,15 @@ impl Store {
         for k in keys {
             tx.put(k, &summary_key)?;
         }
+        // A size the server has not told yet is asked for after a sync.
+        if meta.provider.as_deref() == Some("outlook") {
+            let unsized_key = key(&["sizeless", account, id]);
+            if brief["sized"] == false && !val(msg, "/remote").is_empty() {
+                tx.put(unsized_key, b"")?;
+            } else {
+                tx.delete(unsized_key)?;
+            }
+        }
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let base = crate::body_index::base_hmac(&self.search_key);
@@ -8269,9 +8306,9 @@ impl Store {
         page: usize,
         sort: crate::list_sort::MailSort,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Vec<Entry>, bool)> {
+    ) -> Result<(Vec<Entry>, Missing)> {
         if sort.is_default() {
-            return self.search_mail_checked(account, scope, filter, start, cancelled);
+            return self.search_mail_impl(account, scope, filter, start.into(), None, cancelled);
         }
         self.search_mail_impl(account, scope, filter, Start::Page(0), Some((page, sort)), cancelled)
     }
@@ -8334,17 +8371,25 @@ impl Store {
     ) -> Option<(Vec<u8>, usize)> {
         let mut best = key(&["list", account, folder]);
         let mut smallest = usize::MAX;
-        for token in tokens.iter().take(128) {
-            if cancelled() {
-                return None;
+        // When every part of the text is in many messages, count further: the
+        // rarest part may still be in far fewer than the one counted first.
+        for cap in [16, 1024] {
+            smallest = usize::MAX;
+            for token in tokens.iter().take(128) {
+                if cancelled() {
+                    return None;
+                }
+                let prefix = key(&[ns, account, folder, token]);
+                let n = self.rows(prefix.clone()).take(smallest.min(cap)).count();
+                if n < smallest {
+                    smallest = n;
+                    best = prefix;
+                }
+                if n == 0 {
+                    break;
+                }
             }
-            let prefix = key(&[ns, account, folder, token]);
-            let n = self.rows(prefix.clone()).take(smallest.min(16)).count();
-            if n < smallest {
-                smallest = n;
-                best = prefix;
-            }
-            if n == 0 {
+            if smallest < cap {
                 break;
             }
         }
@@ -8438,6 +8483,15 @@ impl Store {
         if out.is_empty() {
             if let Some((p, _)) = best_header {
                 out.push(CandidateSource::Prefix(p));
+            } else if let Some(group) = filter.any.first() {
+                // Either of several: what each of them could be.
+                for one in group {
+                    let mut tokens = BTreeSet::new();
+                    for term in one.legacy_indexed_terms() {
+                        tokens.extend(self.legacy_tokens(term));
+                    }
+                    out.extend(self.candidates_for_filter(account, folder, one, &tokens, cancelled)?);
+                }
             } else {
                 out.push(CandidateSource::Prefix(key(&["list", account, folder])));
             }
@@ -8476,7 +8530,8 @@ impl Store {
         start: impl Into<Start<'c>>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Entry>, bool)> {
-        self.search_mail_impl(account, scope, filter, start.into(), None, cancelled)
+        let (rows, missing) = self.search_mail_impl(account, scope, filter, start.into(), None, cancelled)?;
+        Ok((rows, missing.indexing))
     }
     fn search_mail_impl<'c>(
         &self,
@@ -8486,16 +8541,20 @@ impl Store {
         start: Start<'c>,
         sorted: Option<(usize, crate::list_sort::MailSort)>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Vec<Entry>, bool)> {
+    ) -> Result<(Vec<Entry>, Missing)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mine;
-        let filter = if filter.to_me && filter.own.is_empty() {
-            let own = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
-            mine = crate::search::Filter { own, ..filter.clone() };
+        let filter = if filter.asks_for_me() && filter.own.is_empty() {
+            let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
+            let mut asked = filter.clone();
+            asked.sent_from(&own);
+            mine = asked;
             &mine
         } else {
             filter
         };
+        // Summaries of an earlier version do not say that a size is a guess.
+        let guesses = filter.asks_for_size() && self.try_config(account)?.is_some_and(|c| c["provider"] == "outlook");
         let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
         let body_ready = self.search_body_ready.load(Ordering::Acquire);
         let mut legacy_tokens = BTreeSet::new();
@@ -8506,7 +8565,11 @@ impl Store {
         }
         let mut sources: Vec<CandidateSource> = vec![];
         match scope {
-            Scope::Label(label) => sources.push(CandidateSource::Prefix(key(&["label", account, label]))),
+            Scope::Label(_) | Scope::Labels(_) => {
+                for label in scope.labels().unwrap_or_default() {
+                    sources.push(CandidateSource::Prefix(key(&["label", account, label])));
+                }
+            }
             Scope::Folder(f) if f == "@star" => {
                 sources.push(CandidateSource::Prefix(key(&["list", account, "@star"])));
             }
@@ -8515,19 +8578,23 @@ impl Store {
             }
             Scope::Folder(f) => match self.candidates_for_filter(account, f, filter, &legacy_tokens, cancelled) {
                 Some(ps) => sources.extend(ps),
-                None => return Ok((vec![], false)),
+                None => return Ok((vec![], Missing::default())),
             },
-            Scope::All => {
-                for f in self.mail_folders(account, cancelled)? {
+            Scope::All | Scope::Folders(_) => {
+                let folders = match scope {
+                    Scope::Folders(fs) => fs.clone(),
+                    _ => self.mail_folders(account, cancelled)?,
+                };
+                for f in folders {
                     match self.candidates_for_filter(account, &f, filter, &legacy_tokens, cancelled) {
                         Some(ps) => sources.extend(ps),
-                        None => return Ok((vec![], false)),
+                        None => return Ok((vec![], Missing::default())),
                     }
                 }
             }
         }
         if cancelled() {
-            return Ok((vec![], false));
+            return Ok((vec![], Missing::default()));
         }
         // The first instant of each day in this computer's time zone.
         let zone = crate::zones::local();
@@ -8554,7 +8621,7 @@ impl Store {
             }
             for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts) {
                 if cancelled() {
-                    return Ok((vec![], false));
+                    return Ok((vec![], Missing::default()));
                 }
                 let (k, _) = row?;
                 if let [_, _, sort, id] = split_key(&k).as_slice() {
@@ -8570,7 +8637,7 @@ impl Store {
         let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
         for source in sources {
             if cancelled() {
-                return Ok((vec![], false));
+                return Ok((vec![], Missing::default()));
             }
             let prefix = match &source {
                 CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => p.clone(),
@@ -8661,7 +8728,7 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let mut incomplete = !body_ready && filter.searches_body();
+        let mut missing = Missing { indexing: !body_ready && filter.searches_body(), ..Default::default() };
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -8676,7 +8743,7 @@ impl Store {
                 }
                 for row in snapshot.iterator_opt(IteratorMode::From(&wp, Direction::Forward), wopts) {
                     if cancelled() {
-                        return Ok((vec![], false));
+                        return Ok((vec![], Missing::default()));
                     }
                     let (wk, _) = row?;
                     if let [_, _, sort_b, id_b] = split_key(&wk).as_slice() {
@@ -8705,7 +8772,7 @@ impl Store {
             let mut deferred: Vec<(Vec<u8>, Box<[u8]>, Box<[u8]>)> = Vec::new();
             for row in snapshot.iterator_opt(IteratorMode::From(&reindex_prefix, Direction::Forward), opts) {
                 if cancelled() {
-                    return Ok((vec![], false));
+                    return Ok((vec![], Missing::default()));
                 }
                 let (k, _) = row?;
                 let parts = split_key(&k);
@@ -8729,15 +8796,29 @@ impl Store {
                     Ok(self.unpack(&bytes).ok())
                 };
                 let in_scope = match scope {
-                    Scope::Label(label) => {
+                    Scope::Label(_) | Scope::Labels(_) => {
                         if let Some(m) = read_full()? {
                             sort = sort_key(list_stamp(&m));
                         }
-                        snapshot.get(key(&["label", account, label, &sort, &id]))?.is_some()
+                        let mut found = false;
+                        for label in scope.labels().unwrap_or_default() {
+                            found |= snapshot.get(key(&["label", account, label, &sort, &id]))?.is_some();
+                        }
+                        found
                     }
                     Scope::Folder(f) if f == "@star" => v["flagged"] == true,
                     Scope::All if filter.flagged => v["flagged"] == true,
                     Scope::All => true,
+                    Scope::Folders(fs) => {
+                        let mut folder = val(&v, "/folder");
+                        if folder.is_empty() {
+                            if let Some(m) = read_full()? {
+                                sort = sort_key(list_stamp(&m));
+                                folder = val(&m, "/folder");
+                            }
+                        }
+                        fs.contains(&folder)
+                    }
                     Scope::Folder(f) => {
                         let folder = val(&v, "/folder");
                         if !folder.is_empty() && folder == *f {
@@ -8784,7 +8865,7 @@ impl Store {
             // folds) also check only the un-migrated summaries past the v2
             // checkpoint, bounded in both item count and time. Pure ASCII
             // queries stay on the fast v1 index path above.
-            let needs_remainder = !matches!(scope, Scope::Label(_))
+            let needs_remainder = scope.labels().is_none()
                 && !matches!(scope, Scope::Folder(f) if f == "@star")
                 && !(matches!(scope, Scope::All) && filter.flagged)
                 && query_needs_unmigrated_scan(filter);
@@ -8821,14 +8902,14 @@ impl Store {
                         // mail first during a long backfill.
                         for row in snapshot.iterator_opt(IteratorMode::End, opts) {
                             if cancelled() {
-                                return Ok((vec![], false));
+                                return Ok((vec![], Missing::default()));
                             }
                             let (k, bytes) = row?;
                             if checkpoint.as_deref() == Some(&*k) {
                                 continue;
                             }
                             if scanned >= max_items || (scanned > 0 && started.elapsed() >= UNMIGRATED_SCAN_MAX_TIME) {
-                                incomplete = true;
+                                missing.indexing = true;
                                 break;
                             }
                             scanned += 1;
@@ -8841,12 +8922,13 @@ impl Store {
                             }
                             let folder_ok = match scope {
                                 Scope::All => true,
+                                Scope::Folders(fs) => v["folder"].is_null() || fs.contains(&val(&v, "/folder")),
                                 Scope::Folder(f) => {
                                     val(&v, "/folder") == *f
                                         || v["folder"].is_null()
                                         || matches!(f.as_str(), "5" | "10" | "7" | "8")
                                 }
-                                Scope::Label(_) => false,
+                                Scope::Label(_) | Scope::Labels(_) => false,
                             };
                             if !folder_ok {
                                 continue;
@@ -8856,10 +8938,19 @@ impl Store {
                                     .get(Self::record_key(account, "Mail", mid))?
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
-                            if !self.matches(filter, &v, from, until, &whole)? {
+                            // One that can't be told is counted below.
+                            let look = search_more::Look { whole: &whole, guesses };
+                            if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
                             let mut sort = brief_sort(&v, &id);
+                            if let (Scope::Folders(fs), true) = (scope, v["folder"].is_null()) {
+                                let Some(m) = whole(&id)? else { continue };
+                                sort = sort_key(list_stamp(&m));
+                                if !fs.contains(&val(&m, "/folder")) {
+                                    continue;
+                                }
+                            }
                             if let Scope::Folder(f) = scope {
                                 if val(&v, "/folder") != *f {
                                     let Some(m) = whole(&id)? else { continue };
@@ -8941,7 +9032,8 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            if !self.matches(filter, &v, from, until, &whole)? {
+            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, guesses })?;
+            if told == Told::No {
                 continue;
             }
             let categories = self.brief_categories(&snapshot, account, &v)?;
@@ -8951,9 +9043,13 @@ impl Store {
             }) {
                 continue;
             }
+            if let Told::Unknown(why) = told {
+                missing = missing.with(why);
+                continue;
+            }
             let mut resolved_folder = val(&v, "/folder");
-            let need_folder = *scope == Scope::All
-                || matches!(scope, Scope::Label(_))
+            let need_folder = matches!(scope, Scope::All | Scope::Folders(_))
+                || scope.labels().is_some()
                 || matches!(scope, Scope::Folder(f) if f == "@star")
                 || matches!(scope, Scope::Folder(f) if !resolved_folder.is_empty() && resolved_folder != *f);
             if need_folder {
@@ -8997,13 +9093,13 @@ impl Store {
         }
         if let Some((page, sort_spec)) = sorted {
             if cancelled() {
-                return Ok((vec![], false));
+                return Ok((vec![], Missing::default()));
             }
             let page_skip = page.saturating_mul(PAGE);
             let winners = select_sorted_page(&mut sorted_hits, page_skip, PAGE + 1, sort_spec, |x| &x.0);
             for (_, ptr, resolved_folder, categories) in winners {
                 if cancelled() {
-                    return Ok((vec![], false));
+                    return Ok((vec![], Missing::default()));
                 }
                 let Some(bytes) = snapshot.get(&ptr)? else {
                     continue;
@@ -9016,7 +9112,7 @@ impl Store {
                 }
             }
         }
-        Ok((out, incomplete))
+        Ok((out, missing))
     }
     /// Unread counts for the Focused and Other tabs of `folder` (usually Inbox).
     #[cfg(test)]
@@ -9093,9 +9189,22 @@ impl Store {
     /// Whether the message summarized by `v` passes every part of `f`.
     /// Summaries stored before search kept recipients and attachments are
     /// checked against the whole message.
-    /// `whole` reads a message by ID (None when it is gone): such a summary
-    /// does not match.
+    /// `look.whole` reads a message by ID (None when it is gone): such a
+    /// summary does not match.
     fn matches(
+        &self,
+        f: &crate::search::Filter,
+        v: &Value,
+        from: Option<i64>,
+        until: Option<i64>,
+        look: &search_more::Look,
+    ) -> Result<Told> {
+        if !self.matches_terms(f, v, from, until, look.whole)? {
+            return Ok(Told::No);
+        }
+        search_more::sizes_and_names(f, v, look)?.and(|| self.matches_groups(f, v, look))
+    }
+    fn matches_terms(
         &self,
         f: &crate::search::Filter,
         v: &Value,
