@@ -1194,6 +1194,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
 mod folders;
+pub mod local;
 mod ribbon;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
@@ -2063,6 +2064,7 @@ impl Store {
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
         store.migrate_all_sweep_rules()?;
+        store.keep_hidden_calendars_silent()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -9302,7 +9304,8 @@ impl Store {
                 .then_with(|| a.id.cmp(&b.id))
         });
         let mut month=crate::calendar::month(date,query,visible.into_iter())?;
-        month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        let silent=self.silent_calendars(account)?;
+        month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden,&silent)).collect();
         month.held_invites = held_invites;
         Ok(month)
     }
@@ -9342,11 +9345,27 @@ impl Store {
                 .then_with(|| a.start_raw.cmp(&b.start_raw))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        // Events made on this computer stay in view beside the mailbox's.
+        let here = self.events_here(account)?;
+        let silent_here = self.silent_calendars(crate::calendar::LOCAL)?.contains(local::CALENDAR);
+        let hidden_here = hidden.contains(local::CALENDAR);
+        // Without a mailbox there is no list of calendars to choose from, but
+        // a choice made earlier can still be taken back.
+        let list_here = !here.is_empty() || account == crate::calendar::LOCAL && (silent_here || hidden_here);
+        if !hidden_here {
+            visible.extend(here.into_iter().map(Ok));
+        } else if account == crate::calendar::LOCAL {
+            visible.clear();
+        }
         let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
+        let silent = self.silent_calendars(account)?;
         range.calendars = calendars
             .iter()
-            .map(|c| crate::calendar::Source::from(c, &hidden))
+            .map(|c| crate::calendar::Source::from(c, &hidden, &silent))
             .collect();
+        if list_here {
+            range.calendars.push(self.calendar_here(!hidden_here, !silent_here));
+        }
         range.held_invites = held_invites;
         Ok(range)
     }
@@ -11176,13 +11195,25 @@ impl Store {
                 .take(PAGE + 1)
                 .collect());
         }
+        self.items_of(&[account], kind, query, page, cancelled)
+    }
+    /// One list of the items of several accounts, one account after the other.
+    fn items_of(
+        &self,
+        accounts: &[&str],
+        kind: &str,
+        query: &str,
+        page: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
         let mut out = vec![];
         let mut skip = page * PAGE;
         let query = crate::search::normalize(query);
         let scheduled = kind == "scheduled";
         let waiting = kind == "waiting";
         let kind = if scheduled || waiting { "drafts" } else { kind };
-        for hit in self.rows(key(&["record", account, kind])) {
+        let rows = accounts.iter().flat_map(|a| self.rows(key(&["record", a, kind])).map(move |hit| (*a, hit)));
+        for (owner, hit) in rows {
             if cancelled() {
                 break;
             }
@@ -11219,7 +11250,7 @@ impl Store {
                 (String::new(), String::new())
             };
             out.push(Entry {
-                id: val(&v, "/id"),
+                id: Self::entry_id(owner, accounts[0], val(&v, "/id")),
                 title,
                 subtitle,
                 address,

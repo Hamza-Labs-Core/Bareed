@@ -4198,6 +4198,7 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 }
 
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let (account, req) = crate::store::local::route(account, req);
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
         return run(s, account, req);
@@ -5697,6 +5698,7 @@ pub(crate) fn run_with_clock(
             Ok(true)
         })?,
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
+        "calendar-reminders" => s.remind_of_calendar(account, &required(b, "/id")?, b["on"] != false)?,
         "rsvp" => return respond(s, account, b),
         "categories-sync" => {
             if account != crate::calendar::LOCAL {
