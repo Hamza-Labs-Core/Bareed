@@ -197,7 +197,7 @@ jobs:
         if: always() && env.SIGN == 'true'
         shell: pwsh
         run: ./packaging/simplysign.ps1 disconnect
-      - name: Fetch pinned Bareed 0.6.10, 0.6.33, 0.6.34, 0.6.57, 0.6.60, 0.6.61 and 0.6.64 installers
+      - name: Fetch pinned Bareed 0.6.10, 0.6.33, 0.6.34, 0.6.57, 0.6.60, 0.6.61, 0.6.64 and 0.6.65 installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -260,6 +260,14 @@ jobs:
                 'linux-x64'   = '1da8d1292bba2e54d83f39f42bed36175a97a15aac27fc4c2dc6a122328f7d04'
               }
             }
+            '0.6.65' = @{
+              var = 'BAREED_LEGACY_SETUP_65'
+              digests = @{
+                'windows-x64' = '012c53ada0bc80ea3a6339b8ed73e5f495f14220fbdbdb5d612e8b38432348ac'
+                'macos-arm64' = '03c9e159e1a0b3c92a59c43c00d21bf9a2965b918f66d1cd6e214a789dd8cb02'
+                'linux-x64'   = '3eae728846e117de54a9b187a01b9545b098676d71047cf072c937717131f509'
+              }
+            }
           }
           $suffix = if ($IsWindows) { '.exe' } else { '' }
           # Side by side; the checks below catch a download that failed.
@@ -300,7 +308,7 @@ jobs:
           security create-keychain -p "$password" "$keychain"
           trap cleanup EXIT
           security unlock-keychain -p "$password" "$keychain"
-          for version in 0.6.10 0.6.33 0.6.34 0.6.57 0.6.60 0.6.61 0.6.64; do
+          for version in 0.6.10 0.6.33 0.6.34 0.6.57 0.6.60 0.6.61 0.6.64 0.6.65; do
             (
               export HOME="$BAREED_TEST_MAC_HOME/$version"
               mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"
@@ -334,7 +342,7 @@ jobs:
           # Keep every test install's Settings > Apps entry under a throwaway key.
           $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
           $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$testKey"
-          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','legacy-0.6.64','rollback-0.6.64','notice-0.6.10','notice-0.6.61','notice-0.6.64','legacy-failure','upgrade','downgrade','fast') {
+          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','legacy-0.6.64','rollback-0.6.64','legacy-0.6.65','rollback-0.6.65','notice-0.6.10','notice-0.6.61','notice-0.6.64','notice-0.6.65','legacy-failure','upgrade','downgrade','fast') {
             & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
           }
           $ended = $locked.WaitForExit(180000)
