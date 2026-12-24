@@ -290,6 +290,9 @@ fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
+/// The form that asks about unsaved drafts when Bareed closes. The window
+/// knows it by this name as well.
+pub(crate) const UNSAVED_DRAFTS: &str = "Unsaved drafts";
 const JUNK_BLOCKED: &str = "Blocked senders (one per line or comma-separated)";
 const JUNK_SAFE: &str = "Safe senders (one per line or comma-separated)";
 const EXPANDED_OCCURRENCE_MSG: &str =
@@ -852,6 +855,8 @@ pub struct Workspace {
     /// Snapshot of dirty compose sessions `(session_id, edit_gen)` captured when
     /// the "Exit Bareed?" dialog opened so edits in a pop-out are caught before exit (N12).
     exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
+    /// The draft in whose own window Quit was chosen: Keep editing goes back there.
+    pub exit_asked_in: Option<u64>,
     /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
     pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
@@ -1127,6 +1132,7 @@ impl Workspace {
             contact_photo_picking: false,
             compose_recipients: ComposeRecipientState::default(),
             exit_unsaved_snapshot: None,
+            exit_asked_in: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
             viewport_top: 0.0,
@@ -8878,6 +8884,9 @@ impl Workspace {
                     return Ok(None);
                 }
             }
+            let kept_drafts = ui.get_form() == UNSAVED_DRAFTS;
+            let own_window = kept_drafts && crate::compose_pane::back_to_own_window(self.exit_asked_in.take());
+            ui.set_back_to_draft(kept_drafts && !own_window);
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
@@ -9298,41 +9307,18 @@ impl Workspace {
                 return Ok(Some(self.draft_base.clone()));
             }
             "Exit Bareed?" => {
-                if action == "Save draft" {
-                    return Ok(Some(json!({"op":"exit-save-drafts"})));
-                }
                 if action != "Exit" {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
                 }
-                // N12: recheck compose sessions right before final exit, since a pop-out
-                // can be edited while the main window's exit prompt is open.
-                if crate::compose_pane::check_close_safety(None)
-                    == crate::compose_pane::CloseSafety::ActiveWork
-                {
-                    crate::compose_pane::surface_dirty_draft(None);
-                    return Err(crate::i18n::tr(
-                        "Wait for open drafts to finish saving or sending before closing Bareed.",
-                    )
-                    .into());
-                }
-                let current_fp = crate::compose_pane::dirty_fingerprint();
-                let expected_fp = self.exit_unsaved_snapshot.as_deref().unwrap_or(&[]);
-                if !current_fp.is_empty() && current_fp != expected_fp {
-                    self.exit_unsaved_snapshot = Some(current_fp);
-                    crate::compose_pane::surface_dirty_draft(None);
-                    self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
-                    return Err(crate::i18n::tr(
-                        "You have unsaved drafts. Save them before closing Bareed?",
-                    )
-                    .into());
-                }
-                let allow_unsaved = !current_fp.is_empty();
-                let req = if allow_unsaved {
-                    json!({"op":"exit-app","allowUnsavedDrafts":true})
-                } else {
-                    json!({"op":"exit-app"})
+                return self.exit_now(ui);
+            }
+            UNSAVED_DRAFTS => {
+                return match action {
+                    "Save draft" | "Save" => Ok(Some(json!({"op":"exit-save-drafts"}))),
+                    "Keep editing" => self.submit("Cancel", ui),
+                    "Discard" => self.exit_now(ui),
+                    _ => Ok(None),
                 };
-                return Ok(Some(req));
             }
             "Signature" | signatures::DELETE => return self.submit_signatures(action, ui),
             "Junk email" => {
@@ -10210,12 +10196,54 @@ impl Workspace {
         if !ui.get_form().is_empty() {
             return false;
         }
-        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
-        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Save draft", "Exit"]);
-        ui.set_status(
-            crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into(),
-        );
+        self.ask_about_unsaved_drafts(ui);
         true
+    }
+    /// The same question as in every Maktab app: save, go on, lose.
+    fn ask_about_unsaved_drafts(&mut self, ui: &Desktop) {
+        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
+        let (drafts, signatures) = crate::compose_pane::unsaved_counts();
+        // An open list would stay on top of the question.
+        crate::drop_down::close_lists(ui.window());
+        let save = if drafts == 0 { "Save" } else { "Save draft" };
+        self.dialog(ui, UNSAVED_DRAFTS, vec![], None, &[save, "Keep editing", "Discard"]);
+        let title = if drafts == 0 {
+            crate::i18n::tr("Save your signature before closing Bareed?").to_owned()
+        } else {
+            crate::i18n::tr_n(
+                "Save {} draft before closing Bareed?",
+                "Save {} drafts before closing Bareed?",
+                (drafts + signatures) as i64,
+            )
+        };
+        ui.set_form_title(title.into());
+        ui.set_status(crate::i18n::tr("Unsaved changes will be lost if you discard them.").into());
+        ui.set_form_focus_target(save.into());
+        ui.set_form_focus_tick(self.form_version as i32);
+    }
+    /// Closes Bareed, unless a draft changed after the question was asked: a
+    /// draft in its own window can be written in meanwhile. One that was saved
+    /// by itself since then is no reason to ask again.
+    fn exit_now(&mut self, ui: &Desktop) -> Result<Option<Value>> {
+        if crate::compose_pane::check_close_safety(None) == crate::compose_pane::CloseSafety::ActiveWork {
+            crate::compose_pane::surface_dirty_draft(None);
+            return Err(crate::i18n::tr(
+                "Wait for open drafts to finish saving or sending before closing Bareed.",
+            )
+            .into());
+        }
+        let unsaved = crate::compose_pane::dirty_fingerprint();
+        let asked = self.exit_unsaved_snapshot.as_deref().unwrap_or(&[]);
+        if unsaved.iter().any(|draft| !asked.contains(draft)) {
+            crate::compose_pane::surface_dirty_draft(None);
+            self.ask_about_unsaved_drafts(ui);
+            return Err(crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into());
+        }
+        Ok(Some(if unsaved.is_empty() {
+            json!({"op":"exit-app"})
+        } else {
+            json!({"op":"exit-app","allowUnsavedDrafts":true})
+        }))
     }
     /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
     /// Outlook does. Returns whether the question is now showing.
@@ -14010,14 +14038,7 @@ pub fn install_ribbon_menus(ui: &Desktop) {
         };
         set_ribbon_hidden(&ui, &hidden);
     });
-    ui.on_key_tip(|name| key_tip(&name).into());
-    let tips_ui = ui.as_weak();
-    ui.on_key_tip_typed(move |text| {
-        let Some(ui) = tips_ui.upgrade() else { return Default::default() };
-        let typed = latin_key(&text);
-        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
-            .find(|name| key_tip(name) == typed).unwrap_or_default()
-    });
+    ribbon_letters(ui);
     ui.on_menu_items(move |name| {
         let Some(ui) = weak.upgrade() else { return ModelRc::default() };
         match name.as_str() {
@@ -14111,6 +14132,18 @@ pub(crate) fn set_ribbon_hidden(ui: &Desktop, hidden: &str) {
 }
 pub(crate) fn ribbon_hidden(ui: &Desktop) -> String {
     ui.get_ribbon_hidden().iter().map(String::from).collect::<Vec<_>>().join(",")
+}
+/// The letters on the ribbon's buttons, and what each presses.
+pub(crate) fn ribbon_letters(ui: &Desktop) {
+    ui.on_key_tip(|name| key_tip(&name).into());
+    ui.on_fits_a_draft(|name| crate::shortcuts::fits_a_draft(&name));
+    let weak = ui.as_weak();
+    ui.on_key_tip_typed(move |text| {
+        let Some(ui) = weak.upgrade() else { return Default::default() };
+        let typed = latin_key(&text);
+        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
+            .find(|name| key_tip(name) == typed).unwrap_or_default()
+    });
 }
 /// The key tip of a ribbon command, as Alt or F10 shows it.
 fn key_tip(name: &str) -> &'static str {
