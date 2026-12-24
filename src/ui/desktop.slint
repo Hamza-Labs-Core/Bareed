@@ -2,7 +2,7 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
-import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, PersonFound, SavedSearchRow, MarkedLine } from "search_parts.slint";
+import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, PersonFound, SavedSearchRow, MarkedLine, ServerMail, ServerResults } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
 import { DropDown } from "dropdown.slint";
@@ -12,7 +12,7 @@ import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, Comp
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
-export { FilterChip, SearchHint } from "search_parts.slint";
+export { FilterChip, SearchHint, ServerMail } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { DropDownLook, DropDownKeys } from "dropdown.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
@@ -2481,6 +2481,11 @@ export component Desktop inherits Window {
     in property <bool> search-files-unread;
     // The people a search may mean, shown above the mail found.
     in property <[SearchHint]> search-people;
+    // Mail that is still only on the server: "offer", "partial", "searching",
+    // "done" or "failed", what to say about it, and what was found there.
+    in property <string> server-search;
+    in property <string> server-note;
+    in property <[ServerMail]> server-mail;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -3509,6 +3514,15 @@ export component Desktop inherits Window {
                         Label { text: @tr("People"); font-size:11.5px; font-weight:600; color:Colors.muted; height:22px; vertical-alignment:center; horizontal-alignment:Dir.start;
                             accessible-label: @tr("People found: {}", root.search-people.length); accessible-live-region: polite; }
                         for one[i] in root.search-people: PersonFound { person: one; pick => { root.search-hint("person", i); shortcuts.focus(); } }
+                    }
+                    if root.server-search != "" && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:6px; padding-right:6px; padding-top:4px; padding-bottom:4px; spacing:4px; vertical-stretch:0;
+                        HorizontalLayout { padding-left:6px; padding-right:6px;
+                            Label { text: root.server-note; font-size:11.5px; color:Colors.muted; wrap:word-wrap; horizontal-alignment:Dir.start; accessible-role:text; accessible-label:root.server-note; accessible-live-region:polite; }
+                        }
+                        if root.server-search == "offer" || root.server-search == "failed": FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; height:28px;
+                            Action { text: root.server-search == "failed" ? @tr("Search the server again") : @tr("Search on the server"); height:28px; trigger => { root.search-hint("server", 0); } }
+                        }
+                        if root.server-mail.length > 0: ServerResults { mails: root.server-mail; open(i) => { root.search-hint("server-mail", i); } }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }

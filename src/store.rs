@@ -193,6 +193,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-relocate",
     "folder-target",
     "folder-tokens",
+    "folder-whole",
     "from",
     "from-ready",
     "focused-reindex",
@@ -1232,6 +1233,7 @@ mod sizes;
 use search_more::Told;
 pub use search_more::Missing;
 mod ribbon;
+mod whole;
 pub(crate) use ribbon::PickedIn;
 pub use mail_sorts::FolderSorts;
 
@@ -3878,6 +3880,7 @@ impl Store {
                     for f in config["folders"].as_array().into_iter().flatten() {
                         if !f["id"].as_str().is_some_and(|id| ids.contains(id)) {
                             tx.delete(key(&["folder-coverage", account, &val(f, "/id")]))?;
+                            tx.delete(key(&["folder-whole", account, &val(f, "/id")]))?;
                         }
                     }
                     // Prune deleted/renamed non-virtual folder IDs from persisted favorites atomically

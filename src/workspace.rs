@@ -483,6 +483,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 pub mod finding;
+mod on_server;
 mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
@@ -892,9 +893,11 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
-    /// The latest searches of each account, newest first.
     /// The people above the mail found, by name and address.
     people_found: Vec<(String, String)>,
+    /// What a search on the mail server found.
+    on_server: on_server::OnServer,
+    /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
     pub recents_save: Vec<String>,
@@ -1105,6 +1108,7 @@ impl Workspace {
             folder_tree: Default::default(),
             pending_deferred_job: None,
             people_found: vec![],
+            on_server: Default::default(),
             recent_searches: Default::default(),
             recents_save: vec![],
             saved_searches: Default::default(),
@@ -5172,6 +5176,7 @@ impl Workspace {
             .position(|e| e.id == self.row_id && e.child == self.row_child)
             .or_else(|| self.entries.iter().position(|e| e.id == self.row_id));
         if let Some(idx) = found {
+            self.on_server.opened.clear();
             self.reconcile_extra_rows(ui);
             self.auto_read_keep = None;
             if let Some(consent) = self.retained_detail_replay.take() {
@@ -5184,6 +5189,9 @@ impl Workspace {
                 self.show_multi_status(ui);
             }
             return res;
+        }
+        if self.keep_server_message(ui) {
+            return Ok(());
         }
         // In a multi-page Mail view, if the anchor moved off-page (e.g. after changing sort),
         // preserve the full multi-selection by identity instead of dropping off-page items.
@@ -5719,6 +5727,7 @@ impl Workspace {
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         // Opening a result is a search worth keeping.
         self.remember_search(ui);
+        self.on_server.opened.clear();
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         if self.elsewhere(i) {
@@ -5859,6 +5868,7 @@ impl Workspace {
         }
         ui.set_search_error("".into());
         show_missing(missing, ui);
+        self.show_on_server(missing, ui);
         self.show_people(people, ui);
         self.present(entries, accounts, local, unread, ui)
     }
@@ -5893,6 +5903,7 @@ impl Workspace {
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
         show_missing(Default::default(), ui);
+        self.show_on_server(Default::default(), ui);
         self.show_people(vec![], ui);
         self.clear_thread(ui);
         self.loading.detail_settled();

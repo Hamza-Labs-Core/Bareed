@@ -3,6 +3,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Colors, Dir, Label, Modal } from "widgets.slint";
 import { Icons } from "@maktab_kit/kit.slint";
+import { ScrollView } from "scroller.slint";
 
 // A filter that is on: `at` is its place in the query.
 export struct FilterChip { at: int, text: string }
@@ -90,6 +91,78 @@ export component PersonFound inherits FocusScope {
         }
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }
+}
+
+// A message that is only on the mail server.
+export struct ServerMail { sender: string, subject: string, when: string, place: string, unread: bool }
+
+// The messages a search found on the mail server, a few of them at a time.
+// The arrow keys go through them; a click, Enter or Space opens one.
+export component ServerResults inherits FocusScope {
+    in property <[ServerMail]> mails;
+    callback open(int);
+    property <int> at;
+    property <length> row: 46px;
+    height: min(4.5 * root.row, root.mails.length * root.row);
+    enabled: !Modal.open;
+    changed mails => { root.at = 0; scroll.content-y = 0px; }
+    pure function name(one: ServerMail) -> string {
+        return (one.unread ? @tr("Unread") + ", " : "") + one.sender + ", " + one.subject + ", " + one.when + ", " + one.place;
+    }
+    function go(to: int) {
+        root.at = max(0, min(root.mails.length - 1, to));
+        if (root.at * root.row + scroll.content-y < 0px) {
+            scroll.content-y = -root.at * root.row;
+        } else if ((root.at + 1) * root.row + scroll.content-y > root.height) {
+            scroll.content-y = root.height - (root.at + 1) * root.row;
+        }
+    }
+    accessible-role: list;
+    accessible-label: @tr("Mail found on the server");
+    accessible-item-count: root.mails.length;
+    key-pressed(e) => {
+        if (e.text == Key.DownArrow) { root.go(root.at + 1); return accept; }
+        if (e.text == Key.UpArrow) { root.go(root.at - 1); return accept; }
+        if (e.text == Key.Home) { root.go(0); return accept; }
+        if (e.text == Key.End) { root.go(root.mails.length - 1); return accept; }
+        if (e.text == Key.Return || e.text == " ") { root.open(root.at); return accept; }
+        return reject;
+    }
+    // Says the row the arrow keys reach.
+    Rectangle {
+        width: 0px; height: 0px; clip: true;
+        accessible-role: text; accessible-live-region: polite;
+        accessible-label: root.has-focus && root.at < root.mails.length ? root.name(root.mails[root.at]) : "";
+    }
+    scroll := ScrollView {
+        width: root.width; height: root.height; content-width: self.width;
+        content-height: root.mails.length * root.row;
+        for one[i] in root.mails: Rectangle {
+            x: 0px; y: i * root.row; width: root.width; height: root.row;
+            border-radius: 6px;
+            background: hit.has-hover ? Colors.hover : transparent;
+            border-width: root.has-focus && root.at == i ? 2px : 0px;
+            border-color: Colors.accent;
+            accessible-role: list-item;
+            accessible-label: root.name(one);
+            accessible-item-index: i;
+            accessible-item-selected: root.has-focus && root.at == i;
+            accessible-action-default => { root.open(i); }
+            FlexboxLayout {
+                x: 6px; y: 4px; width: parent.width - 12px; height: 19px;
+                flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
+                Label { text: one.sender; color: Colors.ink; font-weight: one.unread ? 600 : 400; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: 1; min-width: 40px; accessible-role: none; }
+                Label { text: one.when; color: Colors.muted; font-size: 11.5px; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
+            }
+            FlexboxLayout {
+                x: 6px; y: 23px; width: parent.width - 12px; height: 19px;
+                flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
+                Label { text: one.subject; color: Colors.body; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: 1; min-width: 40px; accessible-role: none; }
+                Label { text: one.place; color: Colors.muted; font-size: 11.5px; overflow: elide; max-width: root.width / 2; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
+            }
+            hit := TouchArea { mouse-cursor: pointer; clicked => { root.focus(); root.at = i; root.open(i); } }
+        }
+    }
 }
 
 // A field of the filter panel. Enter, or leaving it, applies what it says.

@@ -371,7 +371,7 @@ fn mutates(op:&str) -> bool {
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
-        | "folder-properties")
+        | "folder-properties" | "server-search" | "server-open")
 }
 
 struct Pending;
@@ -457,7 +457,7 @@ impl WorkQueues {
         if !sends && (work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "selection" | "undo-mail" | "sweep" | "cleanup-folder" | "run-rule-now" | "ignore-conversation" | "run-step"))) {
             return self.toggles.try_send(work).is_ok();
         }
-        if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
+        if matches!(work.request["op"].as_str(), Some("message-source" | "message-details" | "server-search" | "server-open")) {
             return self.inspect.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
@@ -662,6 +662,27 @@ fn look_up_people(w: &mut Workspace, ui: &Desktop) {
             };
         }
     });
+}
+
+/// Has a worker search the mail server, or fetch a message found there.
+fn ask_server(queue: &WorkQueues, w: &mut Workspace, ui: &Desktop, asked: Option<(String, Value)>) {
+    let Some((account, request)) = asked else { return };
+    let work = Work {
+        pending: None,
+        sign_in: None,
+        account: account.clone(),
+        view: w.view_version,
+        form: w.form_version,
+        request: request.clone(),
+        category_toggle: None,
+        _files: vec![],
+    };
+    if !queue.submit(work, "") {
+        let busy = i18n::tr("Background workers are busy. Try again shortly.").to_owned();
+        if let Err(e) = w.server_answered(&account, &request, Err(busy), ui) {
+            ui.set_status(e.to_string().into());
+        }
+    }
 }
 
 fn workspace_available(ui: &Desktop) -> bool {
@@ -1097,6 +1118,7 @@ fn workers(
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
                 .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
+            let asked_server = matches!(op.as_str(), "server-search" | "server-open").then(|| work.request.clone());
             let server_op = (op == "server-rules").then(|| {
                 let kind = store::val(&work.request, "/change/kind");
                 let before = &work.request["change"]["before"];
@@ -1133,6 +1155,9 @@ fn workers(
             // (due timers, pending draft writes) are always released.
             let mut source = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if op == "server-search" {
+                    return jobs::server_search::search(&store, &work.request);
+                }
                 if op == "message-source" {
                     source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
                     return Ok(Value::Null);
@@ -1191,6 +1216,12 @@ fn workers(
                             if let Err(error) = result {
                                 ui.set_status(error.into());
                             }
+                        }
+                        return;
+                    }
+                    if let Some(asked) = &asked_server {
+                        if let Err(e) = w.server_answered(&account, asked, result, &ui) {
+                            ui.set_status(e.to_string().into());
                         }
                         return;
                     }
@@ -2274,7 +2305,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let (toggles, toggle_rx) = mpsc::sync_channel::<Work>(16);
     // Browser waits never occupy mail workers or queue behind a long sync.
     let (sign_in, sign_in_rx) = mpsc::sync_channel::<Work>(16);
-    let (inspect, inspect_rx) = mpsc::sync_channel::<Work>(2);
+    let (inspect, inspect_rx) = mpsc::sync_channel::<Work>(4);
     let send = WorkQueues { local, provider, toggles, sign_in, inspect };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel();
@@ -2710,7 +2741,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 workers(renames.clone(), store.clone(), sign_in_rx, ui.as_weak(), 1);
                 workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
-                workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1);
+                workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 2);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 let bimi_ui = ui.as_weak();
@@ -4358,6 +4389,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_search_hint({
         let weak = ui.as_weak();
         let recents_tx = theme_tx.clone();
+        let queue = send.clone();
         move |what, i| {
             let Some(ui) = weak.upgrade() else { return };
             if !workspace_available(&ui) {
@@ -4374,6 +4406,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     if let Err(e) = w.pick_person(i.max(0) as usize, &ui) {
                         ui.set_status(e.to_string().into());
                     }
+                }
+                "server" => {
+                    let asked = w.search_on_server(&ui);
+                    ask_server(&queue, w, &ui, asked);
+                }
+                "server-mail" => {
+                    let asked = w.open_from_server(i.max(0) as usize, &ui);
+                    ask_server(&queue, w, &ui, asked);
                 }
                 "forget" => w.forget_hint(i.max(0) as usize, &ui),
                 "used" => {

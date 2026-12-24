@@ -17,6 +17,7 @@ use chrono::{Datelike, NaiveDate};
 
 mod grammar;
 pub mod marks;
+pub mod server;
 
 /// Normalizes a category name for search matching: applies Unicode case folding
 /// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization

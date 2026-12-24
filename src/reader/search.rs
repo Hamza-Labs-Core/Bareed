@@ -98,6 +98,42 @@ fn one(
     let mut filter = filter.clone();
     let own: Vec<String> = store.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
     filter.sent_from(&own);
+    let Some((scope, named)) = place(store, mailbox, account, ask, &filter)? else { return Ok(None) };
+    let (mut rows, missing) = store.search_mail_sorted(account, &scope, &filter, start, page, sort, cancelled)?;
+    // What is still on the server only is missing, too.
+    let partial = !unfinished_in(store, account, &scope)?.is_empty();
+    let server = partial && mailbox.is_some_and(|a| crate::jobs::server_search::searchable(&a.provider));
+    let missing = missing.with(Missing { partial, server, ..Default::default() });
+    if let Some(folder) = named {
+        for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
+            row.folder = folder.clone();
+        }
+    }
+    if ask.reach != Reach::Folder {
+        // Name each result's folder in a search of several.
+        let names = mailbox.map(|a| a.folders.as_slice()).unwrap_or_default();
+        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
+            let name = match names.iter().find(|f| f.0 == row.folder) {
+                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
+                // Waiting for the server's Snoozed folder.
+                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
+                None => row.folder.clone(),
+            };
+            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
+        }
+    }
+    Ok(Some((rows, missing)))
+}
+
+/// Where a search looks in a mailbox, and the folder when the query names it;
+/// None when the mailbox has no folder of that name.
+fn place(
+    store: &Store,
+    mailbox: Option<&Account>,
+    account: &str,
+    ask: &Ask,
+    filter: &crate::search::Filter,
+) -> Result<Option<(Scope, Option<String>)>> {
     // A folder named in the query is searched whatever is shown.
     let named = match &filter.folder {
         Some(name) => match mailbox.and_then(|a| crate::search::folder_named(&a.folders, name)) {
@@ -124,24 +160,27 @@ fn one(
         }
         (None, _) => Scope::Folder(shown),
     };
-    let (mut rows, missing) = store.search_mail_sorted(account, &scope, &filter, start, page, sort, cancelled)?;
-    if let Some(folder) = named {
-        for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
-            row.folder = folder.clone();
-        }
+    Ok(Some((scope, named)))
+}
+
+/// The folders of a scope that are not downloaded whole. A label and a view
+/// such as Starred show mail of any folder.
+fn unfinished_in(store: &Store, account: &str, scope: &Scope) -> Result<Vec<String>> {
+    let mut left = store.unfinished_folders(account)?;
+    match scope {
+        Scope::Folder(id) if !id.starts_with('@') => left.retain(|f| f == id),
+        Scope::Folders(ids) => left.retain(|f| ids.contains(f)),
+        _ => {}
     }
-    if ask.reach != Reach::Folder {
-        // Name each result's folder in a search of several.
-        let names = mailbox.map(|a| a.folders.as_slice()).unwrap_or_default();
-        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
-            let name = match names.iter().find(|f| f.0 == row.folder) {
-                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
-                // Waiting for the server's Snoozed folder.
-                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
-                None => row.folder.clone(),
-            };
-            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
-        }
+    Ok(left)
+}
+
+/// The folders a search has to look for on the server.
+pub fn unfinished(store: &Store, accounts: &[Account], account: &str, ask: &Ask) -> Result<Vec<String>> {
+    let filter = crate::search::parse(ask.query)?;
+    let mailbox = accounts.iter().find(|a| a.id == account);
+    match place(store, mailbox, account, ask, &filter)? {
+        Some((scope, _)) => unfinished_in(store, account, &scope),
+        None => Ok(vec![]),
     }
-    Ok(Some((rows, missing)))
 }

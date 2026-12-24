@@ -1077,6 +1077,11 @@ impl Store {
                 tx.put(new_cov, raw)?;
                 tx.delete(old_cov)?;
             }
+            let old_whole = key(&["folder-whole", account, old]);
+            if tx.get_for_update(&old_whole, true)?.is_some() {
+                tx.put(key(&["folder-whole", account, new]), b"")?;
+                tx.delete(old_whole)?;
+            }
         }
         if move_map.is_empty() {
             return Ok(());
@@ -1287,6 +1292,7 @@ impl Store {
                             if let Some(fid) = f["id"].as_str() {
                                 if !ids.contains(fid) && !moved_from.contains(fid) {
                                     tx.delete(key(&["folder-coverage", account, fid]))?;
+                                    tx.delete(key(&["folder-whole", account, fid]))?;
                                 }
                             }
                         }

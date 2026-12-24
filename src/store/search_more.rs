@@ -14,16 +14,24 @@ pub struct Missing {
     pub files: bool,
     /// The text of some files has not been read yet.
     pub reading: bool,
+    /// Some folders are not downloaded whole yet.
+    pub partial: bool,
+    /// The mail server can be asked for what they lack.
+    pub server: bool,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false };
+    const NONE: Self =
+        Self { indexing: false, sizes: false, files: false, reading: false, partial: false, server: false };
+    const SIZES: Self = Self { sizes: true, ..Self::NONE };
+    const FILES: Self = Self { files: true, ..Self::NONE };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
             sizes: self.sizes || other.sizes,
             files: self.files || other.files,
             reading: self.reading || other.reading,
+            partial: self.partial || other.partial,
+            server: self.server || other.server,
         }
     }
     pub fn any(self) -> bool {

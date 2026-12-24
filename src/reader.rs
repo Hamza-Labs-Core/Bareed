@@ -813,6 +813,7 @@ fn read_selected(
                     let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
                     let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
                     missing = why;
+                    crate::jobs::server_search::look_again(store)?;
                     if page == 0 && !cancelled() {
                         people = store.people_found(&account, &query, &rows)?;
                     }
