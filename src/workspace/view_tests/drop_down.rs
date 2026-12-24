@@ -9,9 +9,9 @@ fn filters(lang: crate::i18n::Lang, dark: bool) -> (crate::i18n::test_support::S
     let guard = crate::i18n::test_support::ScopedLang::new(lang);
     let mail = message("Summer cover", "Otis", "2026-05-12T09:00:00Z", "<a@example.com>", "");
     let mut v = View::new(false, &[("a", mail)]);
-    dressed(&v, dark, lang == crate::i18n::Lang::Ar);
-    v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
     v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
+    dressed(&v, dark, lang == crate::i18n::Lang::Ar);
     v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
     v.run(Lane::Detail);
     settled(&v);
@@ -109,7 +109,8 @@ fn keys_open_the_list_and_change_the_choice() {
 fn the_outline_can_be_seen_in_both_themes() {
     let (_lang, v) = filters(crate::i18n::Lang::En, false);
     for dark in [false, true] {
-        v.ui.set_dark(dark);
+        dressed(&v, dark, false);
+        assert_eq!(v.ui.global::<crate::Colors>().get_dark(), dark);
         let outline = v.ui.global::<crate::DropDownLook>().get_outline();
         let colors = v.ui.global::<crate::Colors>();
         for panel in [colors.get_paper(), colors.get_list(), colors.get_sidebar(), colors.get_toolbar()] {
@@ -140,9 +141,9 @@ fn the_zoom_bar_is_dark_in_the_dark_theme() {
 fn settings_say_which_theme_and_language_are_chosen() {
     let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = View::new(false, &[]);
-    dressed(&v, false, false);
-    v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
     v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1440, 1400));
+    dressed(&v, false, false);
     v.command("Settings").unwrap();
     v.run(Lane::List);
     for mode in ["System", "Light", "Dark"] {
