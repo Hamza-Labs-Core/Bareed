@@ -102,8 +102,8 @@ export component ServerResults inherits FocusScope {
     in property <[ServerMail]> mails;
     callback open(int);
     property <int> at;
-    property <length> row: 46px;
-    height: min(4.5 * root.row, root.mails.length * root.row);
+    property <length> line-height: 46px;
+    height: min(4.5 * root.line-height, root.mails.length * root.line-height);
     enabled: !Modal.open;
     changed mails => { root.at = 0; scroll.content-y = 0px; }
     pure function name(one: ServerMail) -> string {
@@ -111,10 +111,10 @@ export component ServerResults inherits FocusScope {
     }
     function go(to: int) {
         root.at = max(0, min(root.mails.length - 1, to));
-        if (root.at * root.row + scroll.content-y < 0px) {
-            scroll.content-y = -root.at * root.row;
-        } else if ((root.at + 1) * root.row + scroll.content-y > root.height) {
-            scroll.content-y = root.height - (root.at + 1) * root.row;
+        if (root.at * root.line-height + scroll.content-y < 0px) {
+            scroll.content-y = -root.at * root.line-height;
+        } else if ((root.at + 1) * root.line-height + scroll.content-y > root.height) {
+            scroll.content-y = root.height - (root.at + 1) * root.line-height;
         }
     }
     accessible-role: list;
@@ -136,9 +136,9 @@ export component ServerResults inherits FocusScope {
     }
     scroll := ScrollView {
         width: root.width; height: root.height; content-width: self.width;
-        content-height: root.mails.length * root.row;
+        content-height: root.mails.length * root.line-height;
         for one[i] in root.mails: Rectangle {
-            x: 0px; y: i * root.row; width: root.width; height: root.row;
+            x: 0px; y: i * root.line-height; width: root.width; height: root.line-height;
             border-radius: 6px;
             background: hit.has-hover ? Colors.hover : transparent;
             border-width: root.has-focus && root.at == i ? 2px : 0px;
@@ -146,6 +146,7 @@ export component ServerResults inherits FocusScope {
             accessible-role: list-item;
             accessible-label: root.name(one);
             accessible-item-index: i;
+            accessible-item-selectable: true;
             accessible-item-selected: root.has-focus && root.at == i;
             accessible-action-default => { root.open(i); }
             FlexboxLayout {
