@@ -350,6 +350,22 @@ impl DraftLifecycle {
         true
     }
 
+    /// Save-and-close was asked for while a save is still running, as on a slow
+    /// drive: the draft closes after it. False when no such save is running.
+    pub fn close_after_running_save(&mut self) -> bool {
+        match &mut self.io {
+            DraftIoState::Saving {
+                queued_send: None,
+                close_after_save,
+                ..
+            } => {
+                *close_after_save = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Requests Send or Schedule. If a save (manual OR automatic) is already in
     /// flight, queues the send behind it and freezes edits immediately.
     pub fn request_send(
@@ -384,6 +400,7 @@ impl DraftLifecycle {
     pub fn finish_save(&mut self, succeeded: bool, attaching: usize) -> (Vec<String>, SaveCompletion) {
         let prev = std::mem::take(&mut self.io);
         let DraftIoState::Saving {
+            autosave,
             edit_gen,
             new_file_ids,
             queued_send,
@@ -408,7 +425,9 @@ impl DraftLifecycle {
             if attaching > 0 {
                 return (new_file_ids, SaveCompletion::WaitAttachThenClose);
             }
-            if self.edit_gen != edit_gen {
+            // An automatic save is not the one the user asked for: only that
+            // one also goes to Proton.
+            if self.edit_gen != edit_gen || autosave {
                 return (new_file_ids, SaveCompletion::SaveAgainAndClose);
             }
             return (new_file_ids, SaveCompletion::CloseSession);
@@ -1623,7 +1642,7 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                 #[cfg(not(windows))]
                 let live_drag = false;
                 let inside = with_session(id, |s| {
-                    if s.is_frozen() {
+                    if s.is_frozen() || s.discard_confirm {
                         s.drop_hover = false;
                         return false;
                     }
@@ -2713,6 +2732,9 @@ fn trigger_save(id: u64, close_after_save: bool) {
             return None;
         }
         if s.lifecycle.has_active_io() {
+            if close_after_save && s.lifecycle.close_after_running_save() {
+                s.discard_confirm = false;
+            }
             return None;
         }
         if s.doc.is_composing() {
@@ -4258,7 +4280,8 @@ fn paste_from_clipboard(id: u64, plain_only: bool) {
 
 fn handle_dropped_file(id: u64, path: PathBuf) {
     let Some((in_body, plain_text, used, count)) = with_session(id, |s| {
-        if s.is_frozen() {
+        // Nothing changes behind the question about unsaved changes.
+        if s.is_frozen() || s.discard_confirm {
             return None;
         }
         s.attaching += 1;

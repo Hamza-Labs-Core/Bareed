@@ -987,7 +987,7 @@ export component ComposePane inherits Rectangle {
         }
 
         // Discard confirmation bar (never silently lose text).
-        if root.view.discard-confirm: Rectangle {
+        if root.view.discard-confirm: question := Rectangle {
             background: Colors.chip;
             height: 40px;
             FlexboxLayout {
@@ -1011,6 +1011,18 @@ export component ComposePane inherits Rectangle {
                 Action { text: @tr("Keep editing"); height: 26px; trigger => { root.keep-editing(); } }
                 Action { text: @tr("Discard"); height: 26px; trigger => { root.action("discard-confirm", ""); } }
             }
+            // The second click of a double-click must not answer a question
+            // nobody has read. The keys work at once. The same for the question
+            // about another message.
+            property <bool> readable;
+            property <int> asked-about: root.view.session-id;
+            changed asked-about => { question.readable = false; }
+            Timer {
+                interval: 500ms;
+                running: !question.readable;
+                triggered => { question.readable = true; }
+            }
+            TouchArea { enabled: !question.readable; }
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
         }
 
