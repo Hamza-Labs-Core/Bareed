@@ -357,6 +357,8 @@ fn a_click_on_a_button_beside_a_draft_leaves_the_keyboard_with_the_draft() {
     let _lock = lock_ui_test();
     ensure_headless_slint();
     let ui = desktop();
+    // As the app does when it starts: the names of the buttons below carry their keys.
+    ui.global::<crate::Toolbar>().set_mac(cfg!(target_os = "macos"));
     let (_guard, _jobs, _) = install_controlled_host(&ui);
     let ran = listening(&ui);
     let cmds = a_mail_behind(&ui);
@@ -454,6 +456,8 @@ fn the_calendar_has_its_keys_while_a_draft_is_open() {
     let _lock = lock_ui_test();
     ensure_headless_slint();
     let ui = desktop();
+    // As the app does when it starts: the names of the buttons below carry their keys.
+    ui.global::<crate::Toolbar>().set_mac(cfg!(target_os = "macos"));
     let (_guard, _jobs, _) = install_controlled_host(&ui);
     let ran = listening(&ui);
     ui.set_has_account(true);
