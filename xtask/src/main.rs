@@ -1385,6 +1385,7 @@ fn write_notices(check: bool) -> Result {
     let packages = notices::shipped(&notices::metadata()?, &names)?;
     let mut bad = notices::violations(&packages);
     bad.extend(notices::missing_bundled(&packages));
+    bad.extend(notices::missing_texts(&packages));
     if !bad.is_empty() {
         return Err(format!(
             "Dependencies Bareed (MPL-2.0) cannot ship as they are:\n  {}",
@@ -1434,6 +1435,11 @@ fn bundled_extras() -> Result<Vec<(String, String, String)>> {
             "Alexandria font (Maktab-Kit, ui/fonts/Alexandria-UI.ttf)".into(),
             "OFL-1.1".into(),
             fs::read_to_string("assets/fonts/Alexandria-OFL.txt")?,
+        ),
+        (
+            "Cantarell font for window frames, on Linux only (sctk-adwaita, src/title/Cantarell-Regular.ttf)".into(),
+            "OFL-1.1".into(),
+            fs::read_to_string("assets/fonts/Cantarell-OFL.txt")?,
         ),
         (
             "free-email-domains list (assets/free-email-domains.txt)".into(),

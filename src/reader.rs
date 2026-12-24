@@ -32,6 +32,9 @@ pub enum Query {
         after: Option<crate::store::Cursor>,
         /// Active message-list sort field and direction.
         sort: crate::list_sort::MailSort,
+        /// The messages picked, each with its folder: the answer names those
+        /// that left the list since.
+        picked: Vec<(String, String)>,
     },
     Detail {
         account: String,
@@ -71,7 +74,8 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
+    /// Last, the picked messages no longer in the list.
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool, Vec<String>),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     PeekDetail(String, Value),
     EditDraft(Value),
@@ -306,7 +310,8 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, local, unread, incomplete))) => {
+        (_, Ok(Data::List(entries, accounts, local, unread, incomplete, gone))) => {
+            w.drop_gone(generation, &gone);
             w.present_list(generation, entries, accounts, local, unread, incomplete, ui)
         }
         (_, Ok(Data::Month(account, month, accounts, local))) => {
@@ -756,6 +761,7 @@ fn read_selected(
             all_folders,
             after,
             sort,
+            picked,
         } => {
             let start = match &after {
                 Some(cursor) => crate::store::Start::After(cursor),
@@ -854,7 +860,10 @@ fn read_selected(
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
             };
-            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, search_incomplete))
+            // A search of all folders lists more than the folder shown.
+            let view = if all_folders && !query.trim().is_empty() { "" } else { &folder };
+            let gone = store.left_the_list(&account, view, &picked)?;
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, search_incomplete, gone))
         }
     }
 }
@@ -912,9 +921,9 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     let list = Query::List {
         account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
-        sort: crate::list_sort::MailSort::default(),
+        sort: crate::list_sort::MailSort::default(), picked: vec![],
     };
-    let Data::List(_, _, local, _, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
+    let Data::List(_, _, local, ..) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
     assert_eq!(local[0].name, "Work");
     // A refused restore can remove the master while both confirmations are open.
     w.start_edit_category(&local[0].id, &ui);

@@ -25,13 +25,15 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     let row = v.w.entries.iter().position(|e| e.id == "m1").expect("the message is listed");
     v.w.pick(row, &v.ui).unwrap();
     while v.run(Lane::List) || v.run(Lane::Detail) {}
+    let other = v.w.entries.iter().position(|e| e.id == "m2").unwrap();
+    v.w.pick_with(other, true, false, &v.ui).unwrap();
+    while v.run(Lane::List) || v.run(Lane::Detail) {}
     let open = v.w.selected_id().to_owned();
     assert_eq!(open, "m1");
     v.ui.set_search("typed, not searched yet".into());
     v.ui.set_form("New rule".into());
 
     let View { _tmp, store, ui, w, .. } = v;
-    let _store = store;
     crate::STATE.with(|s| *s.borrow_mut() = Some(w));
     settings::start_in(Some(shared.clone()), Choices::default());
     let weak = ui.as_weak();
@@ -41,6 +43,8 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     });
     let rows = || crate::STATE.with(|s| s.borrow().as_ref().unwrap().entries.len());
     let selected = || crate::STATE.with(|s| s.borrow().as_ref().unwrap().selected_id().to_owned());
+    let picked = || crate::STATE.with(|s| s.borrow().as_ref().unwrap().selected_count());
+    assert_eq!(picked(), 2);
     // A BAREED_LANG of the machine must not decide this test.
     let overridden = crate::i18n::select_language_pref(None, "ar").2.is_some();
     crate::RETRANSLATE.set(false);
@@ -65,7 +69,18 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
         ui.set_form("".into());
         crate::retranslate_when_free(&ui);
         assert!(!crate::RETRANSLATE.get());
+        crate::STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let w = s.as_mut().unwrap();
+            for lane in [Lane::List, Lane::Detail, Lane::List, Lane::Detail] {
+                let Some((generation, q)) = w.reader.take(lane) else { continue };
+                let result = crate::reader::read(&store, q, generation, &mut None, || false).map_err(|e| e.to_string());
+                crate::reader::answer(w, &ui, lane, generation, result);
+            }
+        });
+        assert_eq!(rows(), before, "the list is drawn again");
         assert_eq!(selected(), open, "the open message stays open");
+        assert_eq!(picked(), 2, "both messages stay picked");
         assert_eq!(ui.get_search(), "typed, not searched yet");
     }
 
