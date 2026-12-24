@@ -82,10 +82,36 @@ pub fn arabic_to_latin(text: &str) -> Option<&'static str> {
     })
 }
 
-/// Normalizes a key press text for shortcut lookup: maps Arabic keyboard keys
-/// to their lowercase Latin equivalent, otherwise lowercases the input.
+thread_local! {
+    /// The Latin letter or digit of the key being pressed (see `physical_key`).
+    static PRESSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes the key being pressed; `None` for other keys and once it is let go.
+pub fn set_pressed(latin: Option<&'static str>) {
+    PRESSED.set(latin);
+}
+
+/// Whether `text` is letters or digits of a script other than Latin, such as
+/// Cyrillic, Greek, Hebrew, Persian or Thai. Accented Latin letters are not:
+/// the letters of those keyboards are where their users expect them.
+fn other_script(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            c.is_alphanumeric()
+                && c >= '\u{0370}'
+                && !matches!(c, '\u{1E00}'..='\u{1EFF}' | '\u{2C60}'..='\u{2C7F}' | '\u{A720}'..='\u{A7FF}'
+                    | '\u{E000}'..='\u{F8FF}' | '\u{FB00}'..='\u{FB06}' | '\u{FF21}'..='\u{FF5A}')
+        })
+}
+
+/// Normalizes a key press text for shortcut lookup: letters and digits of
+/// other scripts become the lowercase Latin letter or digit of the same key,
+/// everything else is lowercased.
 pub fn normalize_shortcut_key(text: &str) -> String {
-    if let Some(latin) = arabic_to_latin(text) {
+    if let Some(latin) = PRESSED.get().filter(|_| other_script(text)) {
+        latin.to_owned()
+    } else if let Some(latin) = arabic_to_latin(text) {
         latin.to_owned()
     } else {
         text.to_lowercase()
@@ -127,6 +153,33 @@ mod tests {
         assert_eq!(normalize_shortcut_key("R"), "r");
         assert_eq!(normalize_shortcut_key("+"), "+");
         assert_eq!(normalize_shortcut_key("-"), "-");
+    }
+
+    #[test]
+    fn shortcuts_follow_the_key_in_every_keyboard_language() {
+        let mail = crate::shortcuts::Context { mode: "Mail", ..Default::default() };
+        let press = |text| crate::shortcuts::command(crate::shortcuts::Press { text, ctrl: true, shift: false, alt: false }, &mail);
+        // Russian, Greek, Hebrew and Persian texts of the N, R and 1 keys.
+        for (key, texts, want) in [
+            ("n", ["\u{0442}", "\u{03BD}", "\u{05DE}", "\u{062F}"], "Compose"),
+            ("r", ["\u{043A}", "\u{03C1}", "\u{05E8}", "\u{0642}"], "Reply"),
+            ("1", ["\u{06F1}", "\u{0967}", "\u{0E51}", "\u{0661}"], "Mail"),
+        ] {
+            set_pressed(Some(key));
+            for text in texts {
+                assert_eq!(press(text), Some(want), "{text} on the {key} key");
+            }
+        }
+        // Latin letters stay what they are, wherever they are on the keyboard:
+        // here a French A on the English Q key.
+        set_pressed(Some("q"));
+        assert_eq!(press("a"), Some("Select all"));
+        assert_eq!(normalize_shortcut_key("\u{00E9}"), "\u{00E9}");
+        assert_eq!(normalize_shortcut_key("\u{1EBF}"), "\u{1EBF}");
+        assert_eq!(normalize_shortcut_key("\u{F700}"), "\u{F700}", "keys without a letter are left alone");
+        // Nothing is held on to once the key is up.
+        set_pressed(None);
+        assert_eq!(press("\u{0442}"), None);
     }
 
     #[test]

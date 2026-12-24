@@ -28,11 +28,52 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers copies the server just made, by what it calls them, so Undo
+    /// moves them to Trash. Nothing is recorded, and `false` returned, when a
+    /// copy is not here as a message of its own (it may be an `original`),
+    /// or the mailbox has no Trash to move it to.
+    pub fn record_copy_undo(&self, account: &str, folder: &str, remotes: &[String], originals: &[String]) -> Result<bool> {
+        let config = self.config(account)?;
+        let trash = config["folders"].as_array().into_iter().flatten()
+            .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default();
+        if trash.is_empty() || trash == folder { return Ok(false); }
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = Vec::with_capacity(remotes.len());
+        for remote in remotes {
+            let Some(id) = self.remote_id(account, remote)? else { return Ok(false) };
+            if originals.contains(&id) || self.record(account, "Mail", &id)?["folder"] != folder { return Ok(false); }
+            ids.push(id);
+        }
+        Self::sort_mail_ids_by_key(account, &mut ids);
+        ids.dedup();
+        if ids.is_empty() { return Ok(false); }
+        let edits = ids.into_iter().map(|id| UndoEdit {
+            id, field: "folder", expected: json!(folder), inverse: json!({"type":"move","value":trash}),
+        }).collect();
+        UndoGroup { order: undo_order(), edits, rule: None, previous_rule: None, server: None, folder: None }.record(&mut stack);
+        Ok(true)
+    }
+
+    /// Notes a copy Undo can't take back: the next Undo says so.
+    pub fn record_final_copy(&self, account: &str) {
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        UndoGroup::final_copy().record(&mut stack);
+    }
+
     pub fn run_quick_step(&self, account: &str, id: &str, step: &Value) -> Result<bool> {
         self.run_ordered_step(account, id, step, undo_order())
     }
 
     pub(crate) fn run_ordered_step(&self, account: &str, id: &str, step: &Value, order: u64) -> Result<bool> {
+        self.run_step_on(account, &[id.to_owned()], None, step, order).map(|(_, recorded)| recorded)
+    }
+
+    /// A quick step on several messages, undone as one change. With `picked`,
+    /// messages no longer in the folder they were picked in are left alone.
+    /// Gives how many it took, and whether Undo can put them back.
+    pub(crate) fn run_step_on(&self, account: &str, ids: &[String], picked: Option<&PickedIn>, step: &Value, order: u64) -> Result<(usize, bool)> {
         let mut actions = vec![];
         match val(step, "/first").as_str() {
             "Mark read" => actions.push(json!({"type":"mark read"})),
@@ -50,7 +91,29 @@ impl Store {
             if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unknown.").into()); }
             action["originalFolder"] = json!(folder);
         }
-        self.edit_mail(account, None, &[id.to_owned()], &action, None, order).map(|(_, recorded)| recorded)
+        self.edit_mail_with_folders(account, picked.map(|p| (p.folder.as_str(), "")), picked.and_then(|p| p.folders.as_ref()),
+            ids, &action, None, order)
+    }
+}
+
+/// Where the messages of a selection were when they were picked: all in one
+/// folder, or each in its own.
+pub(crate) struct PickedIn {
+    pub folder: String,
+    pub folders: Option<std::collections::HashMap<String, String>>,
+}
+impl PickedIn {
+    /// As a job of several messages carries it.
+    pub fn of(body: &Value) -> Self {
+        let folders = body["folders"].as_object().map(|m| {
+            m.iter().filter_map(|(id, f)| f.as_str().filter(|f| !f.is_empty()).map(|f| (id.clone(), f.to_owned()))).collect()
+        });
+        Self { folder: val(body, "/folder"), folders }
+    }
+    /// Whether the message `id`, as it is now, is still there to act on.
+    pub fn still_holds(&self, id: &str, message: &Value) -> bool {
+        let folder = self.folders.as_ref().and_then(|m| m.get(id)).unwrap_or(&self.folder);
+        !folder.is_empty() && message["folder"] == folder.as_str() && !message["pendingPurge"].is_string()
     }
 }
 

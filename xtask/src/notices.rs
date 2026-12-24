@@ -220,7 +220,75 @@ pub const BUNDLED: &[(&str, &[&str])] = &[
     ("librocksdb-sys", &["rocksdb/LICENSE.Apache", "rocksdb/LICENSE.leveldb", "snappy/COPYING"]),
     ("lz4-sys", &["liblz4/LICENSE", "liblz4/lib/LICENSE"]),
     ("aws-lc-sys", &["aws-lc/LICENSE"]),
+    // winit uses KDE's blur.xml on Linux; the bindings are generated from it.
+    ("wayland-protocols-plasma", &["plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt"]),
 ];
+
+/// Licence texts for the crates whose published package has none: the crates (a
+/// `*` at the end stands for the rest of the name), the files in
+/// `xtask/licenses`, and where the texts come from. The first entry that fits is used.
+pub const BY_HAND: &[(&[&str], &[&str], &str)] = &[
+    (&["accesskit_winit"], &["accesskit-APACHE.txt"], "https://github.com/AccessKit/accesskit"),
+    (&["accesskit", "accesskit_*"], &["accesskit-MIT.txt", "accesskit-chromium.txt"], "https://github.com/AccessKit/accesskit"),
+    (&["alloc-stdlib"], &["alloc-stdlib.txt"], "https://github.com/dropbox/rust-alloc-no-stdlib"),
+    (&["betteroffice-*"], &["betteroffice.txt"], "https://github.com/openooxml/betteroffice"),
+    (&["block2", "dispatch2", "objc-sys", "objc2", "objc2-*"], &["objc2.txt"], "https://github.com/madsmtm/objc2"),
+    (&["clipboard-win"], &["clipboard-win.txt"], "https://github.com/DoumanAsh/clipboard-win"),
+    (&["dispatch"], &["dispatch.txt"], "no licence file upstream; Cargo.toml names MIT and the author"),
+    (&["dlopen2"], &["dlopen2.txt"], "https://github.com/OpenByteDev/dlopen2"),
+    (&["hyphenation_commons"], &["hyphenation.txt"], "https://github.com/tapeinosyne/hyphenation"),
+    (&["libappindicator-sys"], &["libappindicator.txt"], "https://github.com/tauri-apps/libappindicator-rs"),
+    (&["lyon_*"], &["lyon.txt"], "https://github.com/nical/lyon"),
+    (&["mac-notification-sys"], &["mac-notification-sys.txt"], "https://github.com/h4llow3En/mac-notification-sys"),
+    (&["taffy"], &["taffy.txt"], "https://github.com/DioxusLabs/taffy"),
+    (&["unicode-casefold"], &["unicode-casefold.txt"], "no licence file upstream; Cargo.toml names MIT and the author"),
+    (&["webview2-com", "webview2-com-sys"], &["webview2.txt"], "https://github.com/wravery/webview2-rs"),
+    // The viewers' engines, under the same MPL-2.0 as Bareed.
+    (
+        &["jadawel-*", "nosos-*", "rosoom-*", "shara2e7-*", "wathaeq-*"],
+        &["../../LICENSE"],
+        "https://github.com/Hamza-Labs-Core",
+    ),
+];
+
+/// The texts in `BY_HAND` for a crate.
+fn by_hand(name: &str) -> Vec<PathBuf> {
+    let fits = |pattern: &&str| pattern.strip_suffix('*').map_or(*pattern == name, |start| name.starts_with(start));
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("licenses");
+    BY_HAND
+        .iter()
+        .find(|(crates, ..)| crates.iter().any(fits))
+        .map(|(_, files, _)| files.iter().map(|f| folder.join(f)).collect())
+        .unwrap_or_default()
+}
+
+/// The licence files to print for a package: its own, or the ones added by hand.
+/// A file that only names a licence, or a broken link to one, is no text.
+fn texts(p: &Package) -> Vec<PathBuf> {
+    let mut files = licence_files(p);
+    let length: usize = files.iter().filter_map(|f| fs::read(f).ok()).map(|t| t.trim_ascii().len()).sum();
+    if length < 400 {
+        files.extend(by_hand(&p.name));
+    }
+    files
+}
+
+/// Every package without a licence text.
+pub fn missing_texts(packages: &[Package]) -> Vec<String> {
+    packages
+        .iter()
+        .filter(|p| {
+            let length: usize = texts(p).iter().filter_map(|f| fs::read(f).ok()).map(|t| t.trim_ascii().len()).sum();
+            length < 400
+        })
+        .map(|p| {
+            format!(
+                "{} {} ({}) has no licence text: add it from {} to xtask/licenses and to BY_HAND in xtask/src/notices.rs",
+                p.name, p.version, p.license, p.repository
+            )
+        })
+        .collect()
+}
 
 /// Notices that bundled C and C++ code carries only in a source file's header
 /// comment, not in a licence file: (crate, file, first line, last line). The
@@ -236,6 +304,7 @@ pub const EXCERPTS: &[(&str, &str, &str, &str)] = &[
     ("librocksdb-sys", "rocksdb/util/xxph3.h", "Copyright (C) 2012-2016, Yann Collet.", "POSSIBILITY OF SUCH DAMAGE"),
     ("librocksdb-sys", "rocksdb/util/xxph3.h", "Copyright (C) 2019-present, Yann Collet.", "POSSIBILITY OF SUCH DAMAGE"),
     ("librocksdb-sys", "rocksdb/util/crc32c.cc", "Copyright 2016 Ferry Toth", "<davejwatson@fb.com>"),
+    ("wayland-protocols-plasma", "plasma-wayland-protocols/src/protocols/blur.xml", "2015 Martin Gr", "LGPL-2.1-or-later"),
     ("librocksdb-sys", "snappy/snappy-c.cc", "Copyright 2011 Martin Gieseking", "POSSIBILITY OF SUCH DAMAGE"),
 ];
 
@@ -374,24 +443,19 @@ pub fn render(packages: &[Package], extra: &[(String, String, String)]) -> Resul
             out.push_str(&format!("Source: {}\n", p.repository));
         }
         out.push_str("================================================================\n");
-        let files = licence_files(p);
+        let files = texts(p);
         let notes = excerpts(p);
-        if files.is_empty() && notes.is_empty() {
-            // The crate's package carries no licence file: its Cargo.toml licence
-            // applies, and the standard texts appear with other packages here.
-            out.push_str(&format!(
-                "\nThe published package has no licence file. It is licensed {} as declared in\nits Cargo.toml; the standard text of each of those licences appears with other\npackages in this file, and the copyright notice is in its source repository.\n",
-                p.license
-            ));
-            continue;
-        }
         for f in files {
             let raw = fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
             let text = clean(&String::from_utf8_lossy(&raw));
             if text.is_empty() {
                 continue;
             }
-            let name = f.strip_prefix(&p.dir).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            let name = match f.strip_prefix(&p.dir) {
+                Ok(inside) => inside.to_string_lossy().replace('\\', "/"),
+                // Added by hand: the package has none.
+                Err(_) => "License".to_owned(),
+            };
             match printed.get(&text) {
                 Some(first) => out.push_str(&format!("\n{name}: the same text as {first} above.\n")),
                 None => {
@@ -487,6 +551,41 @@ mod tests {
     }
 
     #[test]
+    fn a_package_without_a_licence_text_fails_unless_it_was_added_by_hand() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (none, link, own) = (folder("none"), folder("link"), folder("own"));
+        // What a broken link to the licence looks like in a package.
+        fs::write(link.join("LICENSE"), "../LICENSE").unwrap();
+        fs::write(own.join("LICENSE"), "Permission is granted. ".repeat(30)).unwrap();
+        let packages = [
+            package(&none, "gamma", "Zlib"),
+            package(&link, "delta", "MIT"),
+            package(&own, "alpha", "MIT"),
+            package(&none, "accesskit_unix", "MIT OR Apache-2.0"),
+            package(&none, "accesskit_winit", "Apache-2.0"),
+            package(&none, "nosos-core", "MPL-2.0"),
+        ];
+        let bad = missing_texts(&packages);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].starts_with("gamma 1.0.0 (Zlib)") && bad[1].starts_with("delta 1.0.0 (MIT)"));
+        let text = render(&packages[3..], &[]).unwrap();
+        assert!(text.contains("the AccessKit authors") && text.contains("The Chromium Authors"));
+        assert!(text.contains("Apache License") && text.contains("Mozilla Public License Version 2.0"));
+        // Every file named by hand is there and is a whole text.
+        for (crates, files, _) in BY_HAND {
+            for f in *files {
+                let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("licenses").join(f);
+                assert!(fs::read(&path).unwrap().len() >= 400, "{crates:?}: {f}");
+            }
+        }
+    }
+
+    #[test]
     fn source_notices_are_copied_without_comment_markers() {
         let source = "// Copyright (c) Facebook\n/*\n * xxHash\n * Copyright (C) 2012-2021 Yann Collet\n *\n * BSD 2-Clause License\n *    * Redistributions ...\n *   - xxHash source repository: https://github.com/Cyan4973/xxHash\n */\nint x;\n";
         let got = excerpt(source, "Copyright (C) 2012-2021 Yann Collet", "xxHash source repository").unwrap();
@@ -534,12 +633,9 @@ mod tests {
         fs::write(b.join("build.rs"), "fn main() {}").unwrap();
         fs::write(slint.join("LICENSES").join("GPL-3.0-only.txt"), "GPL text").unwrap();
         fs::write(slint.join("LICENSES").join(format!("{SLINT_ROYALTY_FREE}.md")), "Royalty-free text").unwrap();
-        let empty = root.path().join("empty");
-        fs::create_dir_all(&empty).unwrap();
         let packages = vec![
             package(&a, "alpha", "MIT"),
             package(&b, "beta", "MIT"),
-            package(&empty, "gamma", "Zlib"),
             package(&slint, "slint", "GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0"),
         ];
         let font = ("A font".to_owned(), "OFL-1.1".to_owned(), "Font licence".to_owned());
@@ -549,7 +645,6 @@ mod tests {
         assert!(text.contains("LICENSE-MIT: the same text as alpha 1.0.0 above."));
         assert!(text.contains("Royalty-free text") && !text.contains("GPL text"));
         assert!(text.contains("A font\nLicense: OFL-1.1") && text.contains("Font licence"));
-        assert!(text.contains("gamma 1.0.0\nLicense: Zlib") && text.contains("has no licence file"));
         assert!(!text.contains('\r') && !text.contains("fn main"));
         assert!(same(&text, &text.replace('\n', "\r\n")));
     }

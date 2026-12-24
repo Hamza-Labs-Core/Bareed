@@ -1,0 +1,6 @@
+// The Latin letter or digit of a typed key, in lower case, whatever the
+// keyboard language, for shortcuts read here.
+export global Keys {
+    pure callback latin(string) -> string;
+    latin(text) => { return text.to-lowercase(); }
+}

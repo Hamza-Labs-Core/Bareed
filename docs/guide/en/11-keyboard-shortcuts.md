@@ -2,7 +2,7 @@
 
 On a Mac, use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>. Where a Mac uses different keys, the table gives them.
 
-Shortcuts for messages do not work while you type in a text box. Shortcuts work with an Arabic keyboard layout too.
+Shortcuts for messages do not work while you type in a text box. Shortcuts work whatever language the keyboard is set to.
 
 Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 
@@ -12,7 +12,7 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 | --- | --- |
 | <kbd>F1</kbd> or `?` | Keyboard shortcuts |
 | <kbd>Ctrl+E</kbd> or <kbd>F3</kbd> | Search. On a Mac also <kbd>Cmd+Alt+F</kbd> |
-| <kbd>Esc</kbd> | Close the dialog, or leave the search |
+| <kbd>Esc</kbd> | Close the dialog, clear the selection, or leave the search |
 | <kbd>F5</kbd> or <kbd>F9</kbd> | Sync now. On a Mac also <kbd>Cmd+K</kbd> |
 | <kbd>Ctrl+1</kbd>, <kbd>Ctrl+2</kbd>, <kbd>Ctrl+3</kbd>, <kbd>Ctrl+4</kbd> | Mail, Calendar, People, Tasks |
 | <kbd>Ctrl+N</kbd> | New message. In the other views: a new event, contact, task or rule |

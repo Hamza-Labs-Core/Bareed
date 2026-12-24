@@ -8,14 +8,14 @@ Click a folder in the folder pane. The number next to it is its unread mail.
 
 - **Conversations** switches between one row per conversation and one row per message.
 - The Focused Inbox switch splits the Inbox into **Focused** and **Other**. Choose **Turn off Focused Inbox** to see one list again.
-- **Sort messages** sorts by **Date**, **From**, **To**, **Subject**, **Size**, **Importance**, **Flagged**, **Category**, **Attachments** or **Unread**, in either direction.
+- **Sort messages** sorts by **Date**, **From**, **To**, **Subject**, **Size**, **Importance**, **Flagged**, **Category**, **Attachments** or **Unread**, in either direction. Each folder keeps its own order. **Use in every folder** gives all of them the order you see.
 - **Refresh** syncs now.
 
 Click a row to read it. Clicking a conversation also shows its messages under it.
 
 Point at a row for quick buttons that delete, flag or pin the message, or mark it as read or unread.
 
-Hold <kbd>Ctrl</kbd> and click to pick several messages, or hold <kbd>Shift</kbd> and click to pick a range. The ribbon then acts on all of them.
+To pick several messages, tick the check box that shows when you point at a row. You can also hold <kbd>Ctrl</kbd> and click, or hold <kbd>Shift</kbd> and click to pick a range. The ribbon then acts on all of them. Press <kbd>Esc</kbd> to clear the selection.
 
 ## Act on a message
 
