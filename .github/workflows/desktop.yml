@@ -124,6 +124,19 @@ jobs:
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      # The app in a program of its own, ended by the signal of a shutdown just after
+      # something was written in a draft. Another program then looks for the draft.
+      - name: End the session with an open draft
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        env:
+          BAREED_SESSION_END: test
+        run: |
+          log="$RUNNER_TEMP/session-end.log"
+          dbus-run-session -- xvfb-run -a cargo test --release --locked --bin bareed-desktop \
+            a_signal_ends_bareed_with_an_open_draft -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -q 'the draft was in the mailbox after a shutdown' "$log"
       - name: Render website pictures at 1440x900 and 2x scale
         if: runner.os == 'Linux'
         env:

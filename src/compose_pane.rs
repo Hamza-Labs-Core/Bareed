@@ -60,6 +60,9 @@ use std::time::{Duration, Instant};
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum idle pause after the last edit before autosave writes.
 const AUTOSAVE_IDLE: Duration = Duration::from_secs(3);
+/// Someone who types without such a pause is not left unsaved for longer than this,
+/// and the time to the next check: a crash takes about 15 seconds of typing at most.
+const AUTOSAVE_LIMIT: Duration = Duration::from_secs(10);
 /// Idle debounce window before queuing a background document spellcheck.
 const SPELL_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -592,6 +595,8 @@ pub struct DraftSession {
     pub pending_send_after_attach: Option<PendingSend>,
     pub lifecycle: DraftLifecycle,
     pub last_edit: Instant,
+    /// Since when there are changes that no save has taken along.
+    unsaved_since: Option<Instant>,
     pub autosave_note: String,
     pub status: String,
     pub scheduling: bool,
@@ -732,6 +737,7 @@ impl DraftSession {
             pending_send_after_attach: None,
             lifecycle: DraftLifecycle::default(),
             last_edit: Instant::now(),
+            unsaved_since: None,
             autosave_note: String::new(),
             status: init.initial_status,
             scheduling: false,
@@ -821,14 +827,19 @@ impl DraftSession {
         }
     }
 
-    /// True if discarding this draft would lose user input or attachments (including
-    /// files currently being read/attached off-thread, Q5).
-    pub fn would_lose_content(&self) -> bool {
-        if self.lifecycle.is_dirty()
+    /// True if something of the user is not stored yet: a change, a file that is still
+    /// read, or what a running job or an open question about a key is about.
+    fn has_unsaved_work(&self) -> bool {
+        self.lifecycle.is_dirty()
             || self.lifecycle.has_active_io()
             || self.attaching > 0
             || self.key_change.is_some()
-        {
+    }
+
+    /// True if discarding this draft would lose user input or attachments (including
+    /// files currently being read/attached off-thread, Q5).
+    pub fn would_lose_content(&self) -> bool {
+        if self.has_unsaved_work() {
             return true;
         }
         if self.draft_id.is_some() || self.is_signature() {
@@ -845,8 +856,12 @@ impl DraftSession {
     }
 
     pub fn mark_dirty(&mut self) {
+        let now = Instant::now();
+        if self.unsaved_since.is_none() || !self.lifecycle.is_dirty() {
+            self.unsaved_since = Some(now);
+        }
         self.lifecycle.mark_edited();
-        self.last_edit = Instant::now();
+        self.last_edit = now;
         self.autosave_note = i18n::tr("Unsaved changes").to_owned();
         self.discard_confirm = false;
     }
@@ -1985,7 +2000,10 @@ fn finish_compositions() -> bool {
             match session.doc.ime_finish() {
                 Ok(true) => {
                     session.sync_inline_pictures();
+                    // An open question about unsaved changes stays open.
+                    let asked = session.discard_confirm;
                     session.mark_dirty();
+                    session.discard_confirm = asked;
                     finished.push((session.id, session.window.as_ref().map(|w| w.clone_strong())));
                 }
                 Ok(false) => {}
@@ -2027,11 +2045,12 @@ fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
         for session in list.iter_mut() {
             let state = (session.id, session.lifecycle.edit_gen);
             // A signature is in use as soon as it is saved: only its author saves it.
-            // A draft that waits for an answer about a key is not touched either.
+            // A draft that waits for an answer about a key is not touched either, and
+            // a reply or forward that nobody wrote in is no draft yet.
             if session.is_signature()
                 || session.key_change.is_some()
                 || session.lifecycle.has_active_io()
-                || !session.would_lose_content()
+                || !session.lifecycle.is_dirty()
                 || tried.contains(&state)
             {
                 continue;
@@ -2046,6 +2065,7 @@ fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
                 new_file_ids,
                 false,
             ) {
+                session.unsaved_since = None;
                 jobs.push((session.id, session.account.clone(), req, session.held_files()));
             }
         }
@@ -2077,7 +2097,9 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
         hear();
         // A draft that was being saved may have newer changes.
         let started = save_unsaved_now(&mut tried);
-        if !busy && started == 0 {
+        // To hear of a save can start the next job: a Send that waited for it, or the
+        // last save before a draft closes.
+        if !busy && started == 0 && !any_job_open() {
             break;
         }
         if start.elapsed() >= left {
@@ -2085,7 +2107,12 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    fits && check_close_safety(None) == CloseSafety::Safe
+    fits && !SESSIONS.with(|s| s.borrow().iter().any(DraftSession::has_unsaved_work))
+}
+
+/// Whether a draft has a job whose end it has not heard of.
+fn any_job_open() -> bool {
+    SESSIONS.with(|s| s.borrow().iter().any(|d| d.lifecycle.has_active_io()))
 }
 
 /// True if any open draft has unsaved changes that would be lost on app exit.
@@ -2816,7 +2843,8 @@ pub(crate) fn tick_autosave() {
                     session.discard_confirm,
                     session.doc.is_composing(),
                 )
-                && session.last_edit.elapsed() >= AUTOSAVE_IDLE
+                && (session.last_edit.elapsed() >= AUTOSAVE_IDLE
+                    || session.unsaved_since.is_some_and(|since| since.elapsed() >= AUTOSAVE_LIMIT))
             {
                 // N3: always reconcile inline picture references before every attachment plan.
                 session.sync_inline_pictures();
@@ -2828,6 +2856,7 @@ pub(crate) fn tick_autosave() {
                     new_file_ids,
                     false,
                 ) {
+                    session.unsaved_since = None;
                     session.autosave_note = i18n::tr("Saving…").to_owned();
                     jobs.push((
                         session.id,
@@ -2957,6 +2986,7 @@ fn trigger_save(id: u64, close_after_save: bool) {
         ) {
             return None;
         }
+        s.unsaved_since = None;
         s.autosave_note = i18n::tr("Saving…").to_owned();
         s.discard_confirm = false;
         Some((s.account.clone(), req, s.held_files()))

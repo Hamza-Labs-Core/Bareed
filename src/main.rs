@@ -483,6 +483,55 @@ fn compose_done() -> std::sync::MutexGuard<'static, std::collections::VecDeque<C
 }
 /// The window has gone, and the last save of the drafts is over: nobody hears of a job now.
 static NOBODY_HEARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Runs each job of a draft on a thread of its own, and tells the window when it ended.
+fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
+    let weak = ui.as_weak();
+    Rc::new(move |session_id, account, mut req, files, autosave| {
+        let Some(store) = DB.with(|db| db.borrow().clone()) else {
+            compose_pane::on_job_done(
+                session_id,
+                req["op"].as_str().unwrap_or("draft"),
+                autosave,
+                Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
+            );
+            return;
+        };
+        let op = req["op"].as_str().unwrap_or("draft").to_owned();
+        if op == "send" && req["body"]["afterReply"].is_object() {
+            req["replyOrder"] = json!(store::undo_order());
+        }
+        // Include compose writes in main's pending-write accounting (Pending + writes_pending).
+        let pending_guard = Pending::new();
+        with_state(|w| w.writes_pending += 1);
+        let weak = weak.clone();
+        let running = ComposeRunning::new();
+        std::thread::spawn(move || {
+            let _held = files;
+            let _hold = store.holders.hold(holders::Holder::BackgroundTask);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs::execute(&store, &account, req)
+            }))
+            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
+            .map_err(|e| e.to_string());
+            compose_done().push_back(ComposeDone {
+                session_id,
+                op,
+                account,
+                autosave,
+                result,
+                pending: pending_guard,
+            });
+            drop(running);
+            // Usually told by the event loop. At the end of the session it
+            // stands still or is over, and `keep_drafts_now` tells it instead.
+            if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err()
+                && NOBODY_HEARS.load(std::sync::atomic::Ordering::Acquire)
+            {
+                compose_done().clear();
+            }
+        });
+    })
+}
 /// Tells the window about the jobs of drafts that ended, in their order.
 fn tell_compose_done(ui: &Desktop) {
     loop {
@@ -3500,54 +3549,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     viewer_pane::install(&ui, send.clone());
     ui.global::<Keys>().on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
     compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
-        run_job: {
-            let weak = ui.as_weak();
-            Rc::new(move |session_id, account, mut req, files, autosave| {
-                let Some(store) = DB.with(|db| db.borrow().clone()) else {
-                    compose_pane::on_job_done(
-                        session_id,
-                        req["op"].as_str().unwrap_or("draft"),
-                        autosave,
-                        Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
-                    );
-                    return;
-                };
-                let op = req["op"].as_str().unwrap_or("draft").to_owned();
-                if op == "send" && req["body"]["afterReply"].is_object() {
-                    req["replyOrder"] = json!(store::undo_order());
-                }
-                // Include compose writes in main's pending-write accounting (Pending + writes_pending).
-                let pending_guard = Pending::new();
-                with_state(|w| w.writes_pending += 1);
-                let weak = weak.clone();
-                let running = ComposeRunning::new();
-                std::thread::spawn(move || {
-                    let _held = files;
-                    let _hold = store.holders.hold(holders::Holder::BackgroundTask);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        jobs::execute(&store, &account, req)
-                    }))
-                    .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
-                    .map_err(|e| e.to_string());
-                    compose_done().push_back(ComposeDone {
-                        session_id,
-                        op,
-                        account,
-                        autosave,
-                        result,
-                        pending: pending_guard,
-                    });
-                    drop(running);
-                    // Usually told by the event loop. At the end of the session it
-                    // stands still or is over, and `keep_drafts_now` tells it instead.
-                    if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err()
-                        && NOBODY_HEARS.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        compose_done().clear();
-                    }
-                });
-            })
-        },
+        run_job: compose_runner(&ui),
         submit_autocomplete: Rc::new(move |session_id, acct, field, query| {
             LAST_COMPOSE_AC_SESSION.with(|c| c.set(Some(session_id)));
             AUTOCOMPLETE.with(|c| c.borrow().as_ref().map(|worker| worker.submit(acct, field, query)))
@@ -4770,7 +4772,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
     });
     let ran = slint::run_event_loop();
-    // The window can end by itself, for example when the desktop takes the display away.
+    // The window can end by itself, for example when a Wayland desktop takes the display
+    // away. On X11 its library ends the app at once, and nothing after this line runs.
     // Every way out of the app closes the drafts first, so what is open here is not saved.
     keep_drafts_now(&ui, Duration::from_secs(10));
     NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
