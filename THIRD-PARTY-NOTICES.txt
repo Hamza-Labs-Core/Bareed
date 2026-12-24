@@ -11944,7 +11944,7 @@ License: CC0-1.0 OR MIT-0 OR Apache-2.0
 Source: https://gitlab.com/kornelski/dunce
 ================================================================
 
-LICENSE: the same text as allocator-api2 0.2.22 above.
+LICENSE: the same text as constant_time_eq 0.6.2 above.
 
 
 ================================================================
@@ -23868,7 +23868,7 @@ Source: https://github.com/Lokathor/tinyvec
 
 LICENSE-APACHE.md: the same text as as-raw-xcb-connection 1.0.1 above.
 
-LICENSE-MIT.md: the same text as ammonia 4.2.7 above.
+LICENSE-MIT.md: the same text as ctor 0.10.1 above.
 
 LICENSE-ZLIB.md: the same text as bytemuck 1.25.2 above.
 
