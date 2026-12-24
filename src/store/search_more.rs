@@ -34,6 +34,7 @@ impl Missing {
             server: self.server || other.server,
         }
     }
+    #[cfg(test)]
     pub fn any(self) -> bool {
         self != Self::default()
     }

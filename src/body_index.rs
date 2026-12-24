@@ -364,7 +364,7 @@ pub fn encode_bloom(
 }
 
 /// True if `record` is a valid current-version Bloom record (including the empty marker).
-#[inline]
+#[cfg(test)]
 pub fn is_current_bloom(record: &[u8]) -> bool {
     bloom_brief_tag(record).is_some()
 }

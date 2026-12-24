@@ -2762,6 +2762,7 @@ impl RichDocument {
 
 /// Known-safe compose font families allowed in outgoing HTML styles and `<font face>`.
 pub const SAFE_FONT_FAMILIES: &[&str] = &[
+    "Alexandria",
     "Segoe UI",
     "Arial",
     "Calibri",
