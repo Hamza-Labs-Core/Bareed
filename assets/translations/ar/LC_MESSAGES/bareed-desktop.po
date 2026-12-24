@@ -203,6 +203,78 @@ msgstr "هذا العام"
 msgid "Custom dates"
 msgstr "تواريخ مخصصة"
 
+msgid "Any category"
+msgstr "أي فئة"
+
+msgid "Clear recent searches"
+msgstr "مسح عمليات البحث الأخيرة"
+
+msgid "Remove filter {}"
+msgstr "إزالة عامل التصفية {}"
+
+msgid "Search suggestions"
+msgstr "اقتراحات البحث"
+
+msgid "Forget this search"
+msgstr "نسيان هذا البحث"
+
+msgid "Important"
+msgstr "مهمة"
+
+msgid "To me"
+msgstr "مرسلة إليّ"
+
+msgid "Clear filters"
+msgstr "مسح عوامل التصفية"
+
+msgid "Clear all filters"
+msgstr "مسح كل عوامل التصفية"
+
+msgid "Find mail from this sender"
+msgstr "البحث عن رسائل هذا المرسِل"
+
+msgid "Find related messages"
+msgstr "البحث عن الرسائل ذات الصلة"
+
+msgid "To: {}"
+msgstr "إلى: {}"
+
+msgid "Cc: {}"
+msgstr "نسخة إلى: {}"
+
+msgid "Subject: {}"
+msgstr "الموضوع: {}"
+
+msgid "In the text: {}"
+msgstr "في النص: {}"
+
+msgid "Category: {}"
+msgstr "الفئة: {}"
+
+msgid "Folder: {}"
+msgstr "المجلد: {}"
+
+msgid "From day: {}"
+msgstr "من يوم: {}"
+
+msgid "To day: {}"
+msgstr "إلى يوم: {}"
+
+msgid "First day"
+msgstr "أول يوم"
+
+msgid "Last day"
+msgstr "آخر يوم"
+
+msgid "First day, like 2026-01-31"
+msgstr "أول يوم، مثل 2026-01-31"
+
+msgid "Last day, like 2026-01-31"
+msgstr "آخر يوم، مثل 2026-01-31"
+
+msgid "There is no folder named \"{}\"."
+msgstr "لا يوجد مجلد باسم \"{}\"."
+
 msgid "Received"
 msgstr "تاريخ الاستلام"
 
@@ -262,8 +334,8 @@ msgstr "يتطلب {0}: تاريخاً صحيحاً بصيغة YYYY-MM-DD مثل
 msgid "has: takes has:attachment, not \"{}\"."
 msgstr "يقبل المعامل has: القيمة has:attachment فقط، وليس \"{}\"."
 
-msgid "is: takes is:unread, is:read or is:flagged, not \"{}\"."
-msgstr "يقبل المعامل is: القيم is:unread أو is:read أو is:flagged فقط، وليس \"{}\"."
+msgid "is: takes is:unread, is:read, is:flagged or is:important, not \"{}\"."
+msgstr "يقبل is: القيم is:unread أو is:read أو is:flagged أو is:important، وليس \"{}\"."
 
 msgid "No day is both on or after {} and before {}."
 msgstr "لا يوجد يوم يقع في أو بعد {} وقبل {} في آنٍ واحد."

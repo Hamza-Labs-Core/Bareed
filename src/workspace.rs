@@ -482,6 +482,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
+pub mod finding;
 mod sorting;
 mod rules_view;
 mod rules_import;
@@ -885,6 +886,12 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
+    /// The latest searches of each account, newest first.
+    pub recent_searches: std::collections::HashMap<String, Vec<String>>,
+    /// Recent searches to save off the UI thread.
+    pub recents_save: Vec<String>,
+    /// The rows shown under the search box.
+    hints: Vec<finding::Hint>,
     /// The order of the message list shown.
     pub mail_sort: crate::list_sort::MailSort,
     /// The order of a folder without one of its own.
@@ -1077,6 +1084,9 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            recent_searches: Default::default(),
+            recents_save: vec![],
+            hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
             default_mail_sort: crate::list_sort::MailSort::default(),
             folder_mail_sorts: Default::default(),
@@ -3791,6 +3801,7 @@ impl Workspace {
         ui.set_filter_flagged(shown.flagged);
         ui.set_filter_attachment(shown.attachment);
         ui.set_filter_date(shown.date.into());
+        self.show_filters(&query, ui);
         if self.section == "Calendar" {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
@@ -3831,7 +3842,7 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let all_folders = mail && ui.get_search_scope() == "All folders";
+        let all_folders = mail && crate::search::crosses_folders(&ui.get_search_scope(), &query);
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
@@ -5472,6 +5483,12 @@ impl Workspace {
         }
         // Group 5
         if !multi {
+            if !row_addr.is_empty() {
+                items.push(finding::FROM_SENDER);
+            }
+            if !crate::store::topic(&row.title).0.is_empty() {
+                items.push(finding::RELATED);
+            }
             items.push("Print");
             items.push("View message source");
         }
@@ -5485,6 +5502,10 @@ impl Workspace {
         }
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
+        }
+        if matches!(action, finding::FROM_SENDER | finding::RELATED) {
+            self.find_related(i, action, ui)?;
+            return Ok(None);
         }
         self.reconcile_extra_rows(ui);
         let was_selected = self.is_row_selected(i);
@@ -5635,6 +5656,8 @@ impl Workspace {
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        // Opening a result is a search worth keeping.
+        self.remember_search(ui);
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         let Some(row) = self.entries.get(i).cloned() else {
@@ -8156,7 +8179,7 @@ impl Workspace {
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let all_folders_search =
-                    ui.get_search_scope() == "All folders" && !ui.get_search().trim().is_empty();
+                    !ui.get_search().trim().is_empty() && crate::search::crosses_folders(&ui.get_search_scope(), &ui.get_search());
                 let source = if target.cross_folder {
                     ""
                 } else if action == "Archive" && self.folder == "@star" && !all_folders_search {
@@ -15944,6 +15967,7 @@ mod view_tests {
     mod website_shots;
     mod picking;
     mod kit_shots;
+    mod finding;
     mod list_parity;
     mod sorting;
     mod outbox;
@@ -16077,6 +16101,8 @@ mod view_tests {
                 "Junk",
                 "Block sender",
                 "Report phishing",
+                "Find from sender",
+                "Find related",
                 "Print",
                 "View message source"
             ]

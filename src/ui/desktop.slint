@@ -1,6 +1,7 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints } from "search_parts.slint";
 import { PickBox } from "list_parts.slint";
 import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
@@ -8,6 +9,7 @@ import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, Comp
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
@@ -1398,6 +1400,8 @@ export component Desktop inherits Window {
         if (item == "Copy to") { return @tr("Copy to..."); }
         if (item == "Create rule from this message") { return @tr("Create rule"); }
         if (item == "Unblock sender") { return @tr("Unblock sender"); }
+        if (item == "Find from sender") { return @tr("Find mail from this sender"); }
+        if (item == "Find related") { return @tr("Find related messages"); }
         if (item == "Snooze") { return @tr("Snooze"); }
         if (item == "Unsnooze") { return @tr("Unsnooze"); }
         if (item == "Junk") { return @tr("row" => "Junk"); }
@@ -1421,6 +1425,8 @@ export component Desktop inherits Window {
         if (item == "Block sender") { return Icons.block-sender; }
         if (item == "Unblock sender") { return Icons.not-junk; }
         if (item == "Report phishing") { return Icons.phishing; }
+        if (item == "Find from sender") { return Icons.people; }
+        if (item == "Find related") { return Icons.threads; }
         if (item == "View message source") { return Icons.source; }
         if (item == "Delete permanently") { return Icons.trash; }
         return Toolbar.lookup(item).icon;
@@ -2386,6 +2392,20 @@ export component Desktop inherits Window {
         if (key == "Custom dates") { return @tr("Custom dates"); }
         return @tr("Any time");
     }
+    in property <[FilterChip]> filter-chips;
+    in property <string> filter-from; in property <string> filter-to; in property <string> filter-subject;
+    in property <string> filter-first-day; in property <string> filter-last-day;
+    in property <[string]> filter-folders; in property <int> filter-folder;
+    in property <[string]> filter-categories; in property <int> filter-category;
+    in property <bool> filter-important; in property <bool> filter-to-me;
+    // Suggestions under the search box: "show", "pick", "forget", "used" or "hide", and the row.
+    in property <[SearchHint]> search-hints;
+    callback search-hint(string, int);
+    out property <bool> search-focused <=> search-input.has-focus;
+    property <int> hint-at: -1;
+    property <bool> hints-open: root.mode == "Mail" && search-input.has-focus && root.search-hints.length > 0;
+    changed search-hints => { root.hint-at = -1; }
+    changed search-focused => { root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
@@ -2650,6 +2670,11 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
+    function pick-hint(i: int) {
+        root.search-hint("pick", i);
+        search-input.focus();
+        search-input.set-selection-offsets(1000000, 1000000);
+    }
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
@@ -2658,6 +2683,16 @@ export component Desktop inherits Window {
                 return accept;
             }
             if (e.text == Key.Control && root.drag-kind == "row") { root.drag-copy = true; }
+            if (root.mode == "Mail" && search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) {
+                if (root.hints-open) {
+                    if (e.text == Key.DownArrow) { root.hint-at = root.hint-at + 1 >= root.search-hints.length ? 0 : root.hint-at + 1; return accept; }
+                    if (e.text == Key.UpArrow) { root.hint-at = root.hint-at <= 0 ? root.search-hints.length - 1 : root.hint-at - 1; return accept; }
+                    if (e.text == Key.Escape) { root.search-hint("hide", 0); return accept; }
+                    if (e.text == Key.Delete && root.hint-at >= 0 && root.search-hints[root.hint-at].kind == "recent") { root.search-hint("forget", root.hint-at); return accept; }
+                    if (e.text == Key.Return && root.hint-at >= 0) { root.pick-hint(root.hint-at); return accept; }
+                }
+                if (e.text == Key.Return) { root.search-hint("used", 0); return accept; }
+            }
             return reject;
         }
         // The links of a message are left when the focus goes elsewhere. When
@@ -3295,7 +3330,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-search-scope(root.search-scope);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     root.search-scope = self.current-index == 1 ? "All folders" : "This folder";
                                     root.search-filter(root.search-scope);
@@ -3309,7 +3344,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-filter-date(root.filter-date);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                accessible-label: @tr("Received"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     if (self.current-index < 5) {
                                         root.search-filter(
@@ -3330,9 +3365,45 @@ export component Desktop inherits Window {
                             Action { text:@tr("Attachments"); height:28px; primary:root.filter-attachment;
                                 hint:root.filter-attachment ? @tr("With attachments only, on. Show all") : @tr("Show mail with attachments only"); trigger=>{ root.search-filter("Attachments"); } }
                         }
-                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
-                            for name in ["From","To","Subject"]: Action { text:root.tr-action(name) + ":"; height:28px; hint:@tr("Search by {}", root.tr-action(name).to-lowercase());
-                                trigger=>{ root.search-filter(name); search-input.focus(); search-input.set-selection-offsets(1000000, 1000000); } }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
+                            Action { text:@tr("Important"); height:28px; primary:root.filter-important;
+                                hint:@tr("Important"); trigger=>{ root.search-filter("Important"); } }
+                            Action { text:@tr("To me"); height:28px; primary:root.filter-to-me;
+                                hint:@tr("To me"); trigger=>{ root.search-filter("To me"); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
+                            FilterField { label:@tr("From"); value:root.filter-from; set(v)=>{ root.search-filter("Set:from:" + v); } }
+                            FilterField { label:@tr("To"); value:root.filter-to; set(v)=>{ root.search-filter("Set:to:" + v); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px;
+                            FilterField { label:@tr("Subject"); value:root.filter-subject; set(v)=>{ root.search-filter("Set:subject:" + v); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
+                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
+                                accessible-label: @tr("Folder");
+                                model: root.filter-folders;
+                                property <int> shown: root.filter-folder;
+                                current-index: self.shown;
+                                changed shown => { self.current-index = self.shown; }
+                                selected(_) => { root.search-filter("Folder:" + self.current-index); }
+                            }
+                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
+                                accessible-label: @tr("Category");
+                                model: root.filter-categories;
+                                property <int> shown: root.filter-category;
+                                current-index: self.shown;
+                                changed shown => { self.current-index = self.shown; }
+                                selected(_) => { root.search-filter("Category:" + self.current-index); }
+                            }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
+                            FilterField { label:@tr("First day, like 2026-01-31"); short:@tr("First day"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
+                            FilterField { label:@tr("Last day, like 2026-01-31"); short:@tr("Last day"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
+                        }
+                        if root.filter-chips.length > 0: FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
+                            for chip in root.filter-chips: FilterChipButton { text: chip.text; remove => { root.search-filter("Remove:" + chip.at); } }
+                            if root.filter-chips.length > 1: Action { text: @tr("Clear filters"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
@@ -7833,6 +7904,15 @@ export component Desktop inherits Window {
         }
     }
 
+    if root.hints-open: SearchHints {
+        x: max(4px, min(root.width - self.width - 4px, search-input.absolute-position.x));
+        y: search-input.absolute-position.y + search-input.height + 3px;
+        width: max(320px, search-input.width);
+        items: root.search-hints;
+        current: root.hint-at;
+        pick(i) => { root.pick-hint(i); }
+        forget(i) => { root.search-hint("forget", i); search-input.focus(); }
+    }
     // The tip of the link the keyboard is on would lie over the menu of
     // that link. It is not shown while the menu is, wherever it is put
     // meanwhile, and is back when the menu is gone.
