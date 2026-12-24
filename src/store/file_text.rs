@@ -397,6 +397,15 @@ impl Store {
         }))
     }
 
+    /// Whether the files of a message being read may still be: it can move to
+    /// Junk, be deleted or have its sender blocked between two of them.
+    pub fn files_still_wanted(&self, waiting: &Waiting) -> Result<bool> {
+        match self.mail_record(&waiting.account, &waiting.id)? {
+            Some(msg) => self.files_may_be_read(&waiting.account, &msg),
+            None => Ok(false),
+        }
+    }
+
     /// Reading the files failed, and is tried again later.
     pub fn files_failed(&self, waiting: &Waiting) -> Result<()> {
         let queue = key(&["filequeue", &waiting.account, &waiting.id]);
