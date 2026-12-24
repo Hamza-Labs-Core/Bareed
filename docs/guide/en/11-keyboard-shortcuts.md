@@ -41,7 +41,7 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 | <kbd>Ctrl+Space</kbd> | Add the row to the selection, or take it out |
 | <kbd>Ctrl</kbd> + `+`, `-`, `0` | Zoom the message in, out, or reset |
 | <kbd>Shift+F10</kbd> | Open the menu of the message |
-| <kbd>Alt</kbd> or <kbd>F10</kbd> | Show the ribbon letters. Not on a Mac |
+| <kbd>Alt</kbd> or <kbd>F10</kbd> | Show the ribbon letters. Not on a Mac. While you write a message, only the letters for a new message, a reply, a forward and printing work |
 
 ## In a new message
 

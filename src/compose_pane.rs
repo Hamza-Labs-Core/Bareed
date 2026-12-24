@@ -1609,6 +1609,13 @@ pub fn uninstall_for_test() {
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
         crate::physical_key::note(event);
+        // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
+        // The ribbon letters that shows must not wait for the user to come back.
+        if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false)) {
+            if let Some(ui) = main_ui() {
+                ui.set_key_tips(false);
+            }
+        }
         let target_id = match session_override {
             Some(id) => Some(id),
             None => {

@@ -1545,7 +1545,21 @@ export component Desktop inherits Window {
     // A menu taken away with its view or by a form gives the keys back too.
     // The draft in the pane keeps them when no menu was open: a message that goes
     // away behind it empties the menus too, and typing must go on.
-    property <bool> draft-shown: root.compose-view.open && root.mode != "Settings";
+    // Settings and Calendar have no place for the pane.
+    property <bool> draft-shown: root.compose-view.open && root.mode != "Settings" && root.mode != "Calendar";
+    // The draft that had the keyboard when such a view covered it. It gets it back,
+    // in the same field; until then the keys are for that view.
+    property <int> draft-waits: -1;
+    property <int> compose-last-field;
+    changed draft-shown => {
+        if (root.draft-shown) {
+            if (root.draft-waits == root.compose-view.session-id && root.compose-focus-ask == "") { root.compose-focus-ask = "back"; }
+            root.draft-waits = -1;
+        } else if (root.compose-view.open && root.draft-last) {
+            root.draft-waits = root.compose-view.session-id;
+            if (root.mode == "Calendar") { shortcuts.focus(); }
+        }
+    }
     // The draft had the keyboard last, not the list or the search box. The keys
     // of the list do nothing then, wherever the keyboard is.
     property <bool> draft-last;
@@ -1805,6 +1819,10 @@ export component Desktop inherits Window {
     property <int> key-tip-tick;
     pure callback key-tip(string) -> string;
     callback key-tip-typed(string) -> string;
+    // While a draft is being written, the letters press only the buttons that
+    // leave the mail behind it alone.
+    pure callback fits-a-draft(string) -> bool;
+    pure function key-tip-works(name: string) -> bool { return !root.keys-in-draft || root.fits-a-draft(name); }
     // Detail reads temporarily clear tools even though the list still has a selection.
     property <bool> nothing-picked: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose");
     public pure function command-enabled(name: string) -> bool {
@@ -2802,6 +2820,8 @@ export component Desktop inherits Window {
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
+            // Alt with another key is not Alt on its own, whoever uses that key.
+            if (e.text != Key.Alt) { root.key-tips-armed = false; }
             // The ribbon letters are on screen: a letter is for them, also
             // when the keyboard is in the draft.
             if (root.key-tips) {
@@ -2810,7 +2830,7 @@ export component Desktop inherits Window {
                 root.key-tips = false;
                 if (e.text != Key.Escape && e.text != Key.Alt && e.text != Key.F10) {
                     root.key-tip-command = root.key-tip-typed(e.text);
-                    root.key-tip-tick += 1;
+                    if (root.key-tip-works(root.key-tip-command)) { root.key-tip-tick += 1; }
                 }
                 return accept;
             }
@@ -3091,7 +3111,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.key-tips: KeyTip { text: root.key-tip(name); opacity: main.enabled ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
+                            if root.key-tips: KeyTip { text: root.key-tip(name); opacity: main.enabled && root.key-tip-works(name) ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
                         }
                     }
                 }
@@ -3102,7 +3122,7 @@ export component Desktop inherits Window {
                     trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); }
                     property <int> tip-tick: root.key-tip-tick;
                     changed tip-tick => { if (root.key-tip-command == "More" && self.enabled) { self.focus(); self.trigger(); } }
-                    if root.key-tips: KeyTip { text: root.key-tip("More"); opacity: more.enabled ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
+                    if root.key-tips: KeyTip { text: root.key-tip("More"); opacity: more.enabled && root.key-tip-works("More") ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
                 }
             }
         }
@@ -5911,6 +5931,7 @@ export component Desktop inherits Window {
                     focus-ask <=> root.compose-focus-ask;
                     may-take-keys: !root.modal-open;
                     writing <=> root.draft-last;
+                    last-kept <=> root.compose-last-field;
                     tabs: root.compose-tabs;
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;

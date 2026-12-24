@@ -797,6 +797,9 @@ export component ComposePane inherits Rectangle {
     // Back in the main window from its question about all drafts: to the field
     // last written in, numbered as above.
     property <int> last-field: -1;
+    // The same, one higher, for the pane made when the window shows it again.
+    in-out property <int> last-kept;
+    changed last-field => { root.last-kept = root.last-field + 1; }
     changed editor-focused => { if (root.editor-focused) { root.last-field = -1; } }
     changed subject-focused => { if (root.subject-focused) { root.last-field = 3; } }
     changed focused-recipient => { if (root.focused-recipient >= 0) { root.last-field = root.focused-recipient; } }
@@ -807,26 +810,30 @@ export component ComposePane inherits Rectangle {
     }
 
     // Set by the program when a draft is opened or its tab is chosen: "to" for
-    // a new message or a forward, "text", or "last" for where it was written in before. It
-    // waits for a dialog or a menu to close.
+    // a new message or a forward, "text", or "last" for where it was written in before
+    // ("back" when the pane was away since). It waits for a dialog or a menu to close.
     in-out property <string> focus-ask;
     in property <bool> may-take-keys: true;
     // This pane had the keyboard after the list and the search box did.
     in-out property <bool> writing;
-    property <bool> to-wanted;
+    // A field of addresses that gets the keyboard as soon as it is made.
+    property <int> wanted-field: -1;
     property <string> focus-due: root.may-take-keys ? root.focus-ask : "";
     changed focus-due => { root.take-keys(); }
     changed in-a-field => { if (root.in-a-field) { root.writing = true; } }
     function take-keys() {
         if (root.focus-due == "") { return; }
-        let field = root.focus-ask == "to" ? 0 : root.focus-ask == "last" ? root.last-field : -1;
+        let field = root.focus-ask == "to" ? 0 : root.focus-ask == "last" ? root.last-field
+            : root.focus-ask == "back" ? root.last-kept - 1 : -1;
         root.focus-ask = "";
         root.last-field = field;
         root.writing = true;
         // A question in the pane takes the keyboard itself.
         if (root.asking || root.view.key-change-open) { return; }
-        if (field == 0) { root.to-wanted = true; }
+        if (field == 0 || ((field == 1 || field == 2) && root.view.show-cc-bcc)) { root.wanted-field = field; }
         root.focus-field(field);
+        // Nor can the subject.
+        if (field == 3) { root.subject-focused = true; }
         if (field < 0) {
             // In a pane made just now the text can't tell by itself.
             root.editor-focused = true;
@@ -1280,13 +1287,13 @@ export component ComposePane inherits Rectangle {
                         chips: root.to-chips;
                         field-index: 0;
                         focus-seq: root.to-focus-seq;
-                        init => { if (root.to-wanted) { self.take-keys(); } }
+                        init => { if (root.wanted-field == 0) { self.take-keys(); } }
                         busy: root.locked;
                         value: root.view.to;
                         max-field-height: root.max-recipients-height;
                         placeholder: @tr("Recipients");
                         focused(active) => {
-                            if (active) { root.focused-recipient = 0; root.to-wanted = false; }
+                            if (active) { root.focused-recipient = 0; root.wanted-field = -1; }
                             else if (root.focused-recipient == 0) { root.focused-recipient = -1; }
                             root.recipient-focus(0, active);
                         }
@@ -1318,11 +1325,12 @@ export component ComposePane inherits Rectangle {
                         chips: root.cc-chips;
                         field-index: 1;
                         focus-seq: root.cc-focus-seq;
+                        init => { if (root.wanted-field == 1) { self.take-keys(); } }
                         busy: root.locked;
                         value: root.view.cc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) { root.focused-recipient = 1; }
+                            if (active) { root.focused-recipient = 1; root.wanted-field = -1; }
                             else if (root.focused-recipient == 1) { root.focused-recipient = -1; }
                             root.recipient-focus(1, active);
                         }
@@ -1348,11 +1356,12 @@ export component ComposePane inherits Rectangle {
                         chips: root.bcc-chips;
                         field-index: 2;
                         focus-seq: root.bcc-focus-seq;
+                        init => { if (root.wanted-field == 2) { self.take-keys(); } }
                         busy: root.locked;
                         value: root.view.bcc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) { root.focused-recipient = 2; }
+                            if (active) { root.focused-recipient = 2; root.wanted-field = -1; }
                             else if (root.focused-recipient == 2) { root.focused-recipient = -1; }
                             root.recipient-focus(2, active);
                         }

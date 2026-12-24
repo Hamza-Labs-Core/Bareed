@@ -272,6 +272,136 @@ fn a_menu_or_a_dialog_gives_the_keyboard_back_to_the_field() {
     no_mail_command(&ui, &ran, "after a menu and a dialog");
 }
 
+/// A mail in the list, and the buttons that work on it. What they run is noted.
+fn a_mail_behind(ui: &Desktop) -> Ran {
+    ui.set_has_account(true);
+    ui.set_rows(crate::workspace::model(vec![crate::Row {
+        title: "Trip".into(),
+        subtitle: "Ann".into(),
+        mailbox: -1,
+        ..Default::default()
+    }]));
+    ui.set_tools(crate::workspace::strings(&["Reply", "Trash", "Archive"]));
+    ui.on_menu_items(|_| crate::workspace::strings(&["Inbox", "Move"]));
+    crate::workspace::ribbon_letters(ui);
+    let cmds = Ran::default();
+    let noted = cmds.clone();
+    ui.on_cmd(move |name| noted.borrow_mut().push(name.to_string()));
+    cmds
+}
+
+// A Mac has no ribbon letters.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_ribbon_letters_leave_the_mail_behind_a_draft_alone() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    let cmds = a_mail_behind(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    // Trash, Archive, Move, star, Undo and More.
+    for letter in ["d", "e", "m", "g", "b", "y"] {
+        press(&ui, Key::Alt);
+        assert!(ui.get_key_tips(), "{letter}");
+        press(&ui, letter);
+        assert!(!ui.get_key_tips(), "{letter}");
+        assert!(cmds.borrow().is_empty(), "{letter}: {:?}", cmds.borrow());
+        assert_eq!(ui.get_flyout().row_count(), 0, "{letter}");
+    }
+    // The draft still has the keyboard, and no letter got into it.
+    assert_eq!(body(id), "Hello");
+    ui.type_text("x");
+    assert_eq!(body(id), "xHello");
+    // An answer leaves the mail as it is.
+    press(&ui, Key::Alt);
+    press(&ui, "r");
+    assert_eq!(*cmds.borrow(), ["Reply"]);
+    // In the list the same letters work as before.
+    ui.click_in("Ann Trip");
+    press(&ui, Key::Alt);
+    press(&ui, "d");
+    assert_eq!(*cmds.borrow(), ["Reply", "Trash"]);
+    assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn alt_with_a_letter_the_draft_uses_shows_no_ribbon_letters() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    let cmds = a_mail_behind(&ui);
+    open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Alt.into(),
+    });
+    press(&ui, "s");
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Alt.into(),
+    });
+    update_timers_and_animations();
+    assert!(!ui.get_key_tips());
+    press(&ui, "d");
+    assert!(cmds.borrow().is_empty(), "{:?}", cmds.borrow());
+    assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+}
+
+#[test]
+fn the_calendar_has_its_keys_while_a_draft_is_open() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    ui.set_has_account(true);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.click_in("Subject");
+    press(&ui, Key::End);
+    ui.type_text("x");
+    assert_eq!(subject(id), "Lunchx");
+
+    // With Ctrl+2: nobody clicked.
+    ui.set_mode("Calendar".into());
+    wait();
+    press(&ui, Key::RightArrow);
+    assert_eq!(*ran.borrow(), ["Next day"]);
+    // With its button.
+    let name = if cfg!(target_os = "macos") {
+        "Calendar (Cmd+2)"
+    } else {
+        "Calendar (Ctrl+2)"
+    };
+    ui.click_in(name);
+    press(&ui, Key::RightArrow);
+    assert_eq!(ran.borrow().len(), 2, "{:?}", ran.borrow());
+    // After a dialog.
+    ui.set_form("Move".into());
+    wait();
+    ui.set_form("".into());
+    wait();
+    press(&ui, Key::RightArrow);
+    assert_eq!(*ran.borrow(), ["Next day", "Next day", "Next day"]);
+    assert_eq!((subject(id), body(id)), ("Lunchx".into(), "Hello".into()));
+
+    // Back at the mail, the draft goes on in the same field.
+    ran.borrow_mut().clear();
+    ui.set_mode("Mail".into());
+    wait();
+    ui.named("Subject");
+    wait();
+    press(&ui, Key::End);
+    ui.type_text("y");
+    assert_eq!(subject(id), "Lunchxy", "text {:?}", body(id));
+    no_mail_command(&ui, &ran, "back from the calendar");
+}
+
 #[test]
 fn a_click_in_the_list_beside_a_draft_brings_its_keys_back() {
     let _lock = lock_ui_test();
