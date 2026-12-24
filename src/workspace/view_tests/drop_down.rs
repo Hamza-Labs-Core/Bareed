@@ -27,11 +27,41 @@ fn combo(v: &View, label: &str) -> Element {
         .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox));
     found.unwrap_or_else(|| panic!("no drop-down {label}"))
 }
-fn key(v: &View, key: Key) {
+fn key(v: &View, key: impl Into<slint::SharedString>) {
     let text: slint::SharedString = key.into();
     v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     v.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
     settled(v);
+}
+/// The key is still held down.
+fn held(v: &View, key: impl Into<slint::SharedString>) {
+    v.ui.window().dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+    settled(v);
+}
+/// What a screen reader is told in the open list.
+fn marked(v: &View) -> String {
+    let list: Vec<_> = Element::find_by_element_id(&v.ui, "DropDown::list-keys").collect();
+    assert_eq!(list.len(), 1, "open lists");
+    assert_eq!(list[0].accessible_role(), Some(AccessibleRole::ListItem));
+    list[0].accessible_label().unwrap().to_string()
+}
+fn is_open(v: &View, label: &str) -> bool {
+    combo(v, label).accessible_expanded() == Some(true)
+}
+fn shown(v: &View, label: &str) -> String {
+    combo(v, label).accessible_value().unwrap().to_string()
+}
+fn click_on(v: &View, e: &Element) {
+    let (p, s) = (e.absolute_position(), e.size());
+    click(v, slint::LogicalPosition::new(p.x + 20., p.y + s.height / 2.));
+    settled(v);
+}
+/// The searches asked for from now on.
+fn asked(v: &View) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let to = asked.clone();
+    v.ui.on_search_filter(move |choice| to.borrow_mut().push(choice.to_string()));
+    asked
 }
 fn contrast(a: slint::Color, b: slint::Color) -> f64 {
     let lum = |c: slint::Color| {
@@ -66,9 +96,7 @@ fn the_arrow_is_at_the_end_of_the_reading_direction() {
 #[test]
 fn keys_open_the_list_and_change_the_choice() {
     let (_lang, v) = filters(crate::i18n::Lang::En, false);
-    let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let to = asked.clone();
-    v.ui.on_search_filter(move |choice| to.borrow_mut().push(choice.to_string()));
+    let asked = asked(&v);
     let field = combo(&v, "Received");
     assert_eq!(field.accessible_value().as_deref(), Some("Any time"));
     assert_eq!(field.accessible_expanded(), Some(false));
@@ -88,10 +116,14 @@ fn keys_open_the_list_and_change_the_choice() {
     assert_eq!(asked.borrow().as_slice(), ["Today"]);
     assert_eq!(combo(&v, "Received").accessible_value().as_deref(), Some("Today"));
 
-    // Open, they do too, and Enter closes the list.
+    // Open, they only move the highlight; Enter closes the list and picks it.
     key(&v, Key::Return);
-    assert_eq!(combo(&v, "Received").accessible_expanded(), Some(true));
+    assert!(is_open(&v, "Received"));
+    assert_eq!(marked(&v), "Today");
     key(&v, Key::DownArrow);
+    assert_eq!(marked(&v), "Last 7 days");
+    assert_eq!(asked.borrow().as_slice(), ["Today"], "nothing is picked yet");
+    assert_eq!(shown(&v, "Received"), "Today");
     key(&v, Key::Return);
     assert_eq!(asked.borrow().as_slice(), ["Today", "Last 7 days"]);
     assert_eq!(combo(&v, "Received").accessible_expanded(), Some(false));
@@ -102,6 +134,146 @@ fn keys_open_the_list_and_change_the_choice() {
     assert_eq!(combo(&v, "Received").accessible_value().as_deref(), Some("This year"));
     key(&v, Key::UpArrow);
     assert_eq!(asked.borrow().last().map(String::as_str), Some("Last 30 days"));
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn escape_and_a_click_beside_the_list_pick_nothing() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    click_on(&v, &combo(&v, "Received"));
+    key(&v, Key::DownArrow);
+    assert_eq!(marked(&v), "Today");
+    key(&v, Key::Escape);
+    assert!(!is_open(&v, "Received"));
+    // Opened again, the highlight is on the choice made.
+    key(&v, " ");
+    assert_eq!(marked(&v), "Any time");
+    key(&v, Key::DownArrow);
+    click(&v, slint::LogicalPosition::new(1400., 860.));
+    settled(&v);
+    assert!(!is_open(&v, "Received"));
+    assert_eq!(shown(&v, "Received"), "Any time");
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn a_choice_is_picked_with_the_mouse_and_once() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    click_on(&v, &combo(&v, "Received"));
+    let row = Element::find_by_element_id(&v.ui, "DropDown::row")
+        .find(|r| r.accessible_label().as_deref() == Some("Last 7 days")).expect("the choice");
+    click_on(&v, &row);
+    assert!(!is_open(&v, "Received"));
+    assert_eq!(asked.borrow().as_slice(), ["Last 7 days"]);
+    assert_eq!(shown(&v, "Received"), "Last 7 days");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn tab_picks_and_goes_to_the_field_after_or_before() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    click_on(&v, &combo(&v, "Search in"));
+    key(&v, Key::DownArrow);
+    key(&v, Key::Tab);
+    assert!(!is_open(&v, "Search in"));
+    assert_eq!(asked.borrow().as_slice(), ["With subfolders"]);
+    // The next field has the keyboard.
+    key(&v, Key::F4);
+    assert!(is_open(&v, "Received") && !is_open(&v, "Search in"));
+    key(&v, Key::DownArrow);
+    key(&v, Key::Backtab);
+    assert_eq!(asked.borrow().as_slice(), ["With subfolders", "Today"]);
+    key(&v, Key::F4);
+    assert!(is_open(&v, "Search in") && !is_open(&v, "Received"));
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn letters_home_and_end_move_the_highlight() {
+    use crate::i18n::Lang;
+    // Any time, Today, Last 7 days, Last 30 days, This year.
+    for (lang, typed) in [
+        (Lang::En, [("t", 1), ("T", 4), ("t", 1), ("l", 2), ("l", 3), ("z", 3)]),
+        (Lang::Ar, [("ا", 1), ("ا", 2), ("أ", 3), ("ه", 4), ("ف", 0), ("ظ", 0)]),
+    ] {
+        let (_lang, v) = filters(lang, false);
+        let asked = asked(&v);
+        let choices: Vec<_> = ["Any time", "Today", "Last 7 days", "Last 30 days", "This year"]
+            .iter().map(|c| crate::i18n::tr_str(c)).collect();
+        click_on(&v, &combo(&v, "Received"));
+        for (letter, place) in typed {
+            key(&v, letter);
+            assert_eq!(marked(&v), *choices[place], "after {letter}");
+        }
+        key(&v, Key::End);
+        assert_eq!(marked(&v), *choices[4]);
+        key(&v, Key::DownArrow);
+        assert_eq!(marked(&v), *choices[4]);
+        key(&v, Key::Home);
+        assert_eq!(marked(&v), *choices[0]);
+        assert!(asked.borrow().is_empty());
+        key(&v, Key::Escape);
+        // Closed, a letter picks at once, as the arrows do.
+        key(&v, typed[0].0);
+        assert_eq!(asked.borrow().as_slice(), ["Today"]);
+        v.ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn a_key_held_down_opens_the_list_once_and_alt_with_down_closes_it() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    click_on(&v, &combo(&v, "Received"));
+    key(&v, Key::Escape);
+    for opener in [slint::SharedString::from(Key::Return), " ".into()] {
+        key(&v, opener.clone());
+        for _ in 0..3 {
+            held(&v, opener.clone());
+            assert!(is_open(&v, "Received"));
+        }
+        key(&v, Key::Escape);
+        held(&v, opener);
+        assert!(!is_open(&v, "Received"));
+    }
+    assert!(asked.borrow().is_empty());
+
+    let alt: slint::SharedString = Key::Alt.into();
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: alt.clone() });
+    key(&v, Key::DownArrow);
+    assert!(is_open(&v, "Received"));
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: alt.clone() });
+    key(&v, Key::DownArrow);
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: alt.clone() });
+    key(&v, Key::DownArrow);
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: alt });
+    assert!(!is_open(&v, "Received"));
+    assert_eq!(asked.borrow().as_slice(), ["Today"]);
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn a_finger_barely_moving_on_a_touchpad_changes_nothing() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    click_on(&v, &combo(&v, "Received"));
+    key(&v, Key::Escape);
+    let at = combo(&v, "Received").absolute_position();
+    let scroll = |delta_y: f32| {
+        let position = slint::LogicalPosition::new(at.x + 20., at.y + 10.);
+        v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y });
+        settled(&v);
+    };
+    for delta in [-1., 2., -2.] {
+        scroll(delta);
+    }
+    assert!(asked.borrow().is_empty());
+    scroll(-10.);
+    assert_eq!(asked.borrow().as_slice(), ["Today"]);
     v.ui.hide().unwrap();
 }
 

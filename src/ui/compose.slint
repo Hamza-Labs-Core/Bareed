@@ -657,6 +657,13 @@ export component ComposePane inherits Rectangle {
     property <bool> caret-blink: true;
     property <bool> editor-focused: false;
     property <int> focused-recipient: -1;
+    // Enter in a drop-down's list gave the keyboard to the text: while it is
+    // still held down, it types nothing there.
+    property <bool> key-still-down: false;
+    function back-to-text() {
+        root.key-still-down = true;
+        root.focus-body();
+    }
     // Whether one of the other fields is being typed in.
     property <bool> subject-focused: false;
     property <bool> schedule-focused: false;
@@ -794,12 +801,14 @@ export component ComposePane inherits Rectangle {
         }
 
     // Clicks that no control takes end here. A field being typed in keeps the
-    // keyboard; from anywhere else it goes to the text.
+    // keyboard; from anywhere else it goes to the text. Told when the button
+    // comes up: by then the fields have said which of them has the keyboard,
+    // also when the click was the one that brought the window back.
     TouchArea {
         width: parent.width;
         height: parent.height;
-        pointer-event(e) => {
-            if (e.kind == PointerEventKind.down && !root.editor-focused && root.focused-recipient < 0
+        clicked => {
+            if (!root.editor-focused && root.focused-recipient < 0
                 && !root.subject-focused
                 && !(root.view.link-open && root.link-focused) && !(root.view.scheduling && root.schedule-focused)) {
                 root.focus-body();
@@ -1070,7 +1079,11 @@ export component ComposePane inherits Rectangle {
                         model: root.account-choices;
                         index: root.view.account-index;
                         label: @tr("From account");
-                        picked(at, _) => { if (!root.view.busy) { root.switch-account(at); } }
+                        picked(at, _) => {
+                            if (!root.view.busy) { root.switch-account(at); }
+                            // The message may stay with the account it had.
+                            self.follow();
+                        }
                     }
                 }
                 if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
@@ -1235,7 +1248,8 @@ export component ComposePane inherits Rectangle {
                         model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
                         value: root.view.fmt.font-family == "" ? @tr("Default") : root.view.fmt.font-family;
                         label: @tr("Font");
-                        picked(_, v) => { root.action("font", v == @tr("Default") ? "" : v); body-keys.focus(); }
+                        picked(_, v) => { root.action("font", v == @tr("Default") ? "" : v); }
+                        done => { root.back-to-text(); }
                     }
                     DropDown {
                         width: 62px;
@@ -1244,7 +1258,8 @@ export component ComposePane inherits Rectangle {
                         model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
                         value: root.view.fmt.font-size > 0 ? ("" + root.view.fmt.font-size) : "14";
                         label: @tr("Font size");
-                        picked(_, v) => { root.action("size", v); body-keys.focus(); }
+                        picked(_, v) => { root.action("size", v); }
+                        done => { root.back-to-text(); }
                     }
                     FormatButton {
                         label-text: "A-";
@@ -1457,9 +1472,9 @@ export component ComposePane inherits Rectangle {
                                     : at == 2 ? "ar"
                                     : at == 3 ? "off"
                                     : "auto");
-                                body-keys.focus();
                             }
                         }
+                        done => { root.back-to-text(); }
                     }
                 }
 
@@ -1607,6 +1622,8 @@ export component ComposePane inherits Rectangle {
                             root.editor-focus-changed(self.has-focus);
                         }
                         key-pressed(e) => {
+                            if (e.repeat && root.key-still-down) { return accept; }
+                            root.key-still-down = false;
                             root.caret-blink = true;
                             if (root.key-pressed(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt)) {
                                 return accept;

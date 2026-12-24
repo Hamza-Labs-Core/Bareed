@@ -12,6 +12,13 @@ export global DropDownLook {
     out property <int> rows: 8;
 }
 
+export global DropDownKeys {
+    // The place of the next choice after `from` that starts with a typed
+    // letter, going round at the end, or -1. Set by drop_down.rs.
+    pure callback jump([string], int, string) -> int;
+    jump(choices, from, typed) => { return -1; }
+}
+
 // `value` is the choice shown and `index` its place, when that is known; the
 // two are only read. A pick is told by `picked` and shown at once.
 export component DropDown inherits Rectangle {
@@ -23,12 +30,23 @@ export component DropDown inherits Rectangle {
     in property <string> description;
     out property <bool> has-focus: keys.has-focus || root.open;
     callback picked(int, string);
+    // The list was left with a pick, and not by Tab: a toolbar gives the
+    // keyboard back to the text here.
+    callback done();
 
     property <string> shown: root.value;
     property <int> at: root.index;
+    // The choice highlighted in the open list; only leaving the list picks it.
+    property <int> mark: -1;
     property <bool> open: list.is-open;
     changed value => { root.shown = root.value; }
     changed index => { root.at = root.index; }
+
+    // Shows `value` again, for a pick that was refused.
+    public function follow() {
+        root.shown = root.value;
+        root.at = root.index;
+    }
 
     function choose(i: int) {
         if (root.enabled && i >= 0 && i < root.model.length) {
@@ -41,14 +59,30 @@ export component DropDown inherits Rectangle {
         let next = clamp(root.at + by, 0, root.model.length - 1);
         if (next != root.at) { root.choose(next); }
     }
-    // The arrows change the choice, open or closed.
-    function key(e: KeyEvent) -> bool {
-        if (e.modifiers.alt || (e.text != Key.UpArrow && e.text != Key.DownArrow)) { return false; }
-        root.step(e.text == Key.UpArrow ? -1 : 1);
-        return true;
+    // Closed first: closing gives the keyboard back to this box, and `picked`
+    // or `done` may then pass it on.
+    function finish(i: int, back: bool) {
+        let made = root.enabled && i >= 0 && i < root.model.length;
+        list.close();
+        root.choose(i);
+        if (made && back) { root.done(); }
     }
     function drop() {
-        if (root.enabled && root.model.length > 0) { list.show(); }
+        if (root.enabled && root.model.length > 0) {
+            // Where the keyboard returns to, also when a screen reader opened it.
+            keys.focus();
+            root.mark = root.at;
+            list.show();
+        }
+    }
+    // Enter, Space, F4 and Alt with an arrow open the list, and close it.
+    pure function opens(e: KeyEvent) -> bool {
+        return e.text == Key.Return || e.text == " " || e.text == Key.F4
+            || (e.modifiers.alt && (e.text == Key.DownArrow || e.text == Key.UpArrow));
+    }
+    pure function lettered(e: KeyEvent, from: int) -> int {
+        if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return -1; }
+        return DropDownKeys.jump(root.model, from, e.text);
     }
 
     min-width: 60px;
@@ -91,13 +125,20 @@ export component DropDown inherits Rectangle {
     keys := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
-            if (root.key(e)) { return accept; }
-            if (e.text == Key.Return || e.text == " " || e.text == Key.F4
-                || (e.text == Key.DownArrow && e.modifiers.alt)) {
-                root.drop();
+            // A key held down would open and close the list over and over.
+            if (root.opens(e)) {
+                if (!e.repeat) { root.drop(); }
                 return accept;
             }
-            return reject;
+            // Closed, the arrows and letters change the choice at once.
+            if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                root.step(e.text == Key.UpArrow ? -1 : 1);
+                return accept;
+            }
+            let next = root.lettered(e, root.at);
+            if (next < 0) { return reject; }
+            if (next != root.at) { root.choose(next); }
+            return accept;
         }
     }
     Text {
@@ -124,10 +165,11 @@ export component DropDown inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { keys.focus(); root.drop(); }
-        // The wheel changes the choice only of the box in use.
+        clicked => { root.drop(); }
+        // The wheel changes the choice only of the box in use, and not for a
+        // finger that barely moves on a touchpad.
         scroll-event(e) => {
-            if (!keys.has-focus || e.delta-y == 0px) { return reject; }
+            if (!keys.has-focus || abs(e.delta-y) <= 2px) { return reject; }
             root.step(e.delta-y > 0px ? -1 : 1);
             return accept;
         }
@@ -141,65 +183,94 @@ export component DropDown inherits Rectangle {
         close-policy: close-on-click-outside;
         forward-focus: list-keys;
         list-keys := FocusScope {
+            // A screen reader reads the highlighted choice as it moves.
+            accessible-role: list-item;
+            accessible-label: root.mark >= 0 && root.mark < root.model.length ? root.model[root.mark] : root.label;
+            accessible-item-selectable: true;
+            accessible-item-selected: root.mark == root.at;
+            accessible-item-index: max(0, root.mark);
             key-pressed(e) => {
-                if (e.text == Key.Return || e.text == " " || e.text == Key.Escape || e.text == Key.F4 || e.text == Key.Tab) {
+                if (e.text == Key.Escape) {
                     list.close();
                     return accept;
                 }
-                root.key(e);
+                // Not taken: the window goes on to the next field, or the one before.
+                if (e.text == Key.Tab || e.text == Key.Backtab) {
+                    root.finish(root.mark, false);
+                    return reject;
+                }
+                if (root.opens(e)) {
+                    if (!e.repeat) { root.finish(root.mark, true); }
+                    return accept;
+                }
+                let last = root.model.length - 1;
+                if (e.text == Key.UpArrow) {
+                    root.mark = max(0, root.mark - 1);
+                } else if (e.text == Key.DownArrow) {
+                    root.mark = min(last, root.mark + 1);
+                } else if (e.text == Key.Home) {
+                    root.mark = 0;
+                } else if (e.text == Key.End) {
+                    root.mark = last;
+                } else {
+                    let next = root.lettered(e, root.mark);
+                    if (next >= 0) { root.mark = next; }
+                }
                 return accept;
             }
-            Rectangle {
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: DropDownLook.outline;
-                background: Colors.paper;
-                pane := ScrollView {
-                    x: 4px;
-                    y: 4px;
-                    width: parent.width - 8px;
-                    height: parent.height - 8px;
-                    content-width: self.width;
-                    property <int> at: root.at;
-                    // Keeps the choice in view.
-                    function reveal() {
-                        let top = max(0, self.at) * DropDownLook.row;
-                        if (top < -self.content-y) {
-                            self.content-y = -top;
-                        } else if (top + DropDownLook.row > self.height - self.content-y) {
-                            self.content-y = self.height - top - DropDownLook.row;
-                        }
+        }
+        // Beside the part with the keyboard, not in it, so that a screen
+        // reader finds the choices on their own.
+        Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: DropDownLook.outline;
+            background: Colors.paper;
+            pane := ScrollView {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                content-width: self.width;
+                property <int> at: root.mark;
+                // Keeps the highlighted choice in view.
+                function reveal() {
+                    let top = max(0, self.at) * DropDownLook.row;
+                    if (top < -self.content-y) {
+                        self.content-y = -top;
+                    } else if (top + DropDownLook.row > self.height - self.content-y) {
+                        self.content-y = self.height - top - DropDownLook.row;
                     }
-                    init => { self.reveal(); }
-                    changed at => { self.reveal(); }
-                    VerticalLayout {
-                        alignment: start;
-                        for choice[i] in root.model: Rectangle {
-                            height: DropDownLook.row;
-                            border-radius: 4px;
-                            background: i == root.at ? Colors.chip : row-hit.has-hover ? Colors.hover : transparent;
-                            accessible-role: list-item;
-                            accessible-label: choice;
-                            accessible-item-selectable: true;
-                            accessible-item-selected: i == root.at;
-                            accessible-item-index: i;
-                            accessible-action-default => { root.choose(i); list.close(); }
-                            Text {
-                                x: 8px;
-                                width: max(0px, parent.width - 16px);
-                                height: parent.height;
-                                text: choice;
-                                color: i == root.at ? Colors.chip-ink : Colors.ink;
-                                font-size: 13px;
-                                overflow: elide;
-                                horizontal-alignment: Dir.start;
-                                vertical-alignment: center;
-                                accessible-role: none;
-                            }
-                            row-hit := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.choose(i); list.close(); }
-                            }
+                }
+                init => { self.reveal(); }
+                changed at => { self.reveal(); }
+                VerticalLayout {
+                    alignment: start;
+                    for choice[i] in root.model: row := Rectangle {
+                        height: DropDownLook.row;
+                        border-radius: 4px;
+                        background: i == root.mark ? Colors.chip : row-hit.has-hover ? Colors.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: choice;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: i == root.at;
+                        accessible-item-index: i;
+                        accessible-action-default => { root.finish(i, true); }
+                        Text {
+                            x: 8px;
+                            width: max(0px, parent.width - 16px);
+                            height: parent.height;
+                            text: choice;
+                            color: i == root.mark ? Colors.chip-ink : Colors.ink;
+                            font-size: 13px;
+                            overflow: elide;
+                            horizontal-alignment: Dir.start;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        row-hit := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.finish(i, true); }
                         }
                     }
                 }
