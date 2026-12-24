@@ -718,8 +718,11 @@ fn shut_in() -> bool {
         // No core dump, also where the system hands one to a program of its
         // own, for which the limit set in `spawn` says nothing. Nobody looks
         // into this process through /proc either. After the walls, which are
-        // put up through a namespace; the filter lets no one undo it.
-        libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
+        // put up through a namespace; the filter lets no one undo it. A test
+        // leaves this out, to see that the walls of another hold without it.
+        if !told("dumpable") {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
+        }
         filter_calls(!fenced)
     }
 }

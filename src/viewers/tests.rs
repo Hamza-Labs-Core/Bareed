@@ -1691,10 +1691,11 @@ fn closing_a_file_kills_its_engine_process_at_once() {
 }
 
 /// One engine process holds something; a second, taken over by its file,
-/// goes after it and after what other programs share.
+/// goes after it and after what other programs share. The first is one that
+/// others may look into, so that only the walls of the second stop it.
 fn reaches_nothing(mode: &'static str) {
     let bait = reach::Bait::new();
-    let (holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let (holder, held, _) = separate("fake-dumpable", "holder.pdf", b"%PDF-", quick(), patient());
     let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
     let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
     let (_session, heard, gone) = separate(mode, "reach.pdf", aim.write().as_bytes(), quick(), patient());
@@ -1709,11 +1710,12 @@ fn reaches_nothing(mode: &'static str) {
 }
 
 /// The tries work where nothing stops them, so that none working in an
-/// engine process means it was stopped.
+/// engine process means it was stopped. They are aimed at the same kind of
+/// process as in `reaches_nothing`.
 #[test]
 fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     let bait = reach::Bait::new();
-    let (_holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let (_holder, held, _) = separate("fake-dumpable", "holder.pdf", b"%PDF-", quick(), patient());
     let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
     let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
     // On Windows the walls are put up by the process that starts the engine
@@ -1739,6 +1741,24 @@ fn what_an_engine_process_tries_works_where_nothing_stops_it() {
     ];
     for one in expected {
         assert!(worked.iter().any(|done| done == one), "{one} did not work even here: {worked:?}");
+    }
+}
+
+/// An engine process as Bareed starts it is closed in /proc, also to a
+/// process of the same person's that nothing stops.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_other_program_looks_into_an_engine_process() {
+    let bait = reach::Bait::new();
+    let (_holder, held, _) = separate("fake", "holder.pdf", b"%PDF-", quick(), patient());
+    let Event::Opened(facts) = next(&held) else { panic!("the holder did not open") };
+    let aim = bait.aim(facts.tabs[0].parse().unwrap(), facts.tabs[1].parse().unwrap());
+    let (_loose, heard, _) = separate("fake-loose", "reach.pdf", aim.write().as_bytes(), quick(), patient());
+    let Event::Opened(Facts { tabs: worked, .. }) = next(&heard) else { panic!("the engine process did not live to tell") };
+    // That it runs can be seen, so it was there to be looked into.
+    assert!(worked.iter().any(|done| done == "a look at another process"), "{worked:?}");
+    for one in ["where another works", "what another is", "what another has open"] {
+        assert!(worked.iter().all(|done| done != one), "{one} worked: {worked:?}");
     }
 }
 
