@@ -847,7 +847,7 @@ fn read_selected(
                 _ => (0, 0),
             };
             // A search of more folders lists more than the folder shown.
-            let view = if reach != search::Reach::Folder && !query.trim().is_empty() { "" } else { &folder };
+            let view = if reach != crate::search::Reach::Folder && !query.trim().is_empty() { "" } else { &folder };
             let gone = store.left_the_list(&account, view, &picked)?;
             Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, missing, gone))
         }
