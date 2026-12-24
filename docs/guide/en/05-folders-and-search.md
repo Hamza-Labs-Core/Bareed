@@ -96,10 +96,11 @@ Bareed marks what it found in the results and in the open message. Messages with
 
 Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, PDFs, drawings, web pages, saved messages and text files. The result shows the name of the file and the words around the match.
 
-- Bareed reads the files on this computer, in the background, a while after they arrive. Their text is stored encrypted with your mail and never leaves the computer.
+- Bareed reads the files on this computer, in the background, a while after they arrive. The newest mail comes first. Their text is stored encrypted with your mail, is deleted with the message and never leaves the computer.
+- Bareed doesn't open files in Junk, in suspicious messages or from blocked senders for the search. It reads them once you move the message out, mark it as not junk or unblock the sender.
 - Microsoft and Proton attachments that you have not downloaded yet can't be read. Open the message and download them first.
 - Pictures, scanned pages, files with a password and the older .doc, .xls and .ppt files are not read. From a very long file, only the first part is.
-- Until every file has been read, a note above the results says that some mail may be missing.
+- Until every file has been read, a note above the results says that some mail may be missing. If this computer doesn't let Bareed open files safely, the note says that instead.
 - `body:` and `subject:` don't look inside attachments. `filename:` looks for the name of one.
 
 ### Search every mailbox

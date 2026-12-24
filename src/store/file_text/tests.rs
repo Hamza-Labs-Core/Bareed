@@ -181,20 +181,156 @@ fn a_file_that_cannot_be_read_is_not_tried_for_ever() {
 }
 
 #[test]
-fn a_file_that_takes_bareed_down_is_left_out_for_good() {
+fn closing_bareed_in_the_middle_of_a_file_is_no_try() {
     let (tmp, mut s) = store();
-    put(&s, "1", message("Plans", "See", &[file("a.txt", "bad")]));
-    put(&s, "2", message("Plans", "See", &[file("a.txt", "zeppelin")]));
-    // Bareed is gone in the middle of the file, at two starts.
-    for _ in 0..TRIES {
-        assert_eq!(s.next_waiting_files(&Default::default()).unwrap().unwrap().id, "1");
+    put(&s, "1", message("Plans", "See", &[file("a.txt", "zeppelin"), file("b.txt", "airplane")]));
+    for n in 0..TRIES * 2 {
+        // Ended at once, as when the computer is switched off, or closed
+        // while a file is read.
+        let place = s.newest_waiting_files(&Default::default()).unwrap().remove(0);
+        assert!(s.waiting_files(&place).unwrap().unwrap().may_try_again(), "{n}");
+        let closing = std::cell::Cell::new(false);
+        let read = |_: Kind, _: &str, _: Vec<u8>| {
+            closing.set(true);
+            Err(Refusal::Cancelled)
+        };
+        assert_eq!(round(&|| Some(&*s), &read, &|| (), &|| closing.get()).unwrap(), Round::Closed);
         drop(s);
         s = Arc::new(Store::open(tmp.path()).unwrap());
     }
-    assert_eq!(s.next_waiting_files(&Default::default()).unwrap().unwrap().id, "2");
-    assert_eq!(kept(&s, "1"), [true, false, false]);
     assert_eq!(read(&s), Round::Done);
-    assert_eq!(ids(&s, "zeppelin"), ["2"]);
+    assert_eq!((ids(&s, "zeppelin"), ids(&s, "airplane")), (vec!["1".to_owned()], vec!["1".to_owned()]));
+}
+
+#[test]
+fn the_newest_mail_is_read_first_and_each_file_waits_for_a_quiet_moment() {
+    let (_tmp, s) = store();
+    for n in 10..60 {
+        let mut m = message("Plans", "See", &[file(&format!("{n}.txt"), "zeppelin"), file("b.txt", "airplane")]);
+        // Stored in another order than they came.
+        m["receivedDateTime"] = json!(format!("2026-03-01T09:{:02}:00Z", (n * 7) % 60));
+        put(&s, &n.to_string(), m);
+    }
+    let (order, asked) = (RefCell::new(vec![]), RefCell::new(0));
+    let note = |_: Kind, name: &str, bytes: Vec<u8>| {
+        order.borrow_mut().push((name.to_owned(), *asked.borrow()));
+        Ok((String::from_utf8(bytes).unwrap(), false))
+    };
+    round(&|| Some(&*s), &note, &|| *asked.borrow_mut() += 1, &|| false).unwrap();
+    let order = order.into_inner();
+    let times: Vec<u32> = order.iter().filter(|o| o.0 != "b.txt").map(|o| (o.0[..2].parse::<u32>().unwrap() * 7) % 60).collect();
+    assert_eq!(times.len(), 50);
+    assert!(times.windows(2).all(|w| w[0] >= w[1]), "{times:?}");
+    assert!(order.windows(2).all(|w| w[0].1 < w[1].1), "it asks before every file: {order:?}");
+}
+
+#[test]
+fn the_text_goes_with_a_message_however_it_is_deleted() {
+    let (_tmp, s) = store();
+    for id in ["1", "2", "3", "4"] {
+        put(&s, id, message("Plans", "See", &[file("a.txt", "zeppelin")]));
+    }
+    read(&s);
+    assert_eq!(kept(&s, "1"), [true, true, false]);
+    // Gone on the server, no longer listed there, deleted with its folder.
+    s.remove_remote("a", "Inbox", "r1").unwrap();
+    s.prune("a", "Inbox", &["r3".to_owned(), "r4".to_owned()].into()).unwrap();
+    s.erase_mail_for_test("a", "3").unwrap();
+    for id in ["1", "2", "3"] {
+        assert!(s.mail_record("a", id).unwrap().is_none(), "{id}");
+        assert_eq!(kept(&s, id), [false; 3], "{id}");
+    }
+    assert_eq!(ids(&s, "zeppelin"), ["4"]);
+    // One that still waited leaves nothing in the queue.
+    put(&s, "5", message("Plans", "See", &[file("a.txt", "zeppelin")]));
+    s.remove_remote("a", "Inbox", "r5").unwrap();
+    assert_eq!(kept(&s, "5"), [false; 3]);
+}
+
+fn change(s: &Store, id: &str, to: impl Fn(&mut Value)) {
+    let old = s.mail_record("a", id).unwrap().unwrap();
+    let mut new = old.clone();
+    to(&mut new);
+    let tx = s.tx();
+    s.write_mail(&tx, "a", id, Some(&old), &new).unwrap();
+    s.commit(tx).unwrap();
+}
+
+#[test]
+fn files_of_junk_suspicious_and_blocked_mail_are_not_opened() {
+    let (_tmp, s) = store();
+    s.save_config("a", &json!({"id":"a","email":"me@y.test","provider":"imap","folders":[
+        {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Unwanted","name":"Unwanted","role":"junk"}]})).unwrap();
+    s.set_blocked_sender("a", "eve@z.test", true).unwrap();
+    let with = |folder: &str, from: &str, junk: bool| {
+        let mut m = message("Plans", "See", &[file("a.txt", "zeppelin")]);
+        m["folder"] = json!(folder);
+        m["from"]["emailAddress"]["address"] = json!(from);
+        m["isJunk"] = json!(junk);
+        m
+    };
+    put(&s, "1", with("Unwanted", "ann@x.test", false));
+    put(&s, "2", with("Inbox", "ann@x.test", true));
+    put(&s, "3", with("Inbox", "eve@z.test", false));
+    put(&s, "4", with("Inbox", "ann@x.test", false));
+    let opened = RefCell::new(0);
+    let go = || {
+        let count = |_: Kind, _: &str, bytes: Vec<u8>| {
+            *opened.borrow_mut() += 1;
+            Ok((String::from_utf8(bytes).unwrap(), false))
+        };
+        assert_eq!(round(&|| Some(&*s), &count, &|| (), &|| false).unwrap(), Round::Done);
+        opened.take()
+    };
+    assert_eq!((go(), ids(&s, "zeppelin")), (1, vec!["4".to_owned()]));
+    assert!(!find(&s, "zeppelin").1, "nothing is said to be on its way");
+    for id in ["1", "2", "3"] {
+        assert_eq!(kept(&s, id), [false; 3], "{id}");
+    }
+    // Moved out, marked as not junk, and the sender let through again.
+    change(&s, "1", |m| m["folder"] = json!("Inbox"));
+    assert_eq!((go(), ids(&s, "zeppelin")), (1, vec!["1".to_owned(), "4".to_owned()]));
+    change(&s, "2", |m| m["notJunkOverride"] = json!(true));
+    assert_eq!((go(), ids(&s, "zeppelin").len()), (1, 3));
+    s.set_blocked_sender("a", "eve@z.test", false).unwrap();
+    assert_eq!((go(), ids(&s, "zeppelin").len()), (1, 4));
+    // It moved to Junk, or its sender was blocked, while it waited.
+    put(&s, "5", with("Inbox", "ann@x.test", false));
+    put(&s, "6", with("Inbox", "bob@z.test", false));
+    change(&s, "5", |m| m["folder"] = json!("Unwanted"));
+    s.set_blocked_sender("a", "bob@z.test", true).unwrap();
+    assert_eq!(go(), 0);
+    assert_eq!((kept(&s, "5"), kept(&s, "6")), ([false; 3], [false; 3]));
+}
+
+#[test]
+fn the_note_about_files_is_right_for_every_mailbox() {
+    let (_tmp, s) = store();
+    let missing = |account: &str| {
+        let found = s.search_mail_sorted(account, &Scope::All, &parse("zeppelin").unwrap(), 0, 0, Default::default(), &|| false);
+        let missing = found.unwrap().1;
+        (missing.reading, missing.unreadable)
+    };
+    assert_eq!(missing("a"), (false, false));
+    put(&s, "1", message("Plans", "See", &[file("a.txt", "zeppelin")]));
+    s.ingest("b", "1", message("Plans", "See", &[file("a.txt", "zeppelin")]), &[]).unwrap();
+    // As an earlier version leaves them: nothing queued, and the second
+    // mailbox not come to yet.
+    for account in ["a", "b"] {
+        s.db.delete(key(&["filequeue", account, "1"])).unwrap();
+    }
+    let place = key(&["settings", OLDER]);
+    s.db.delete(&place).unwrap();
+    assert_eq!((missing("a"), missing("b")), ((true, false), (true, false)));
+    s.db.put(&place, key(&["brief", "b"])).unwrap();
+    assert_eq!((missing("a"), missing("b")), ((false, false), (true, false)));
+    s.db.delete(&place).unwrap();
+    // The process that reads files cannot be shut in here: that is said.
+    let unsealed = |_: Kind, _: &str, _: Vec<u8>| Err(Refusal::Unsealed);
+    assert_eq!(round(&|| Some(&*s), &unsealed, &|| (), &|| false).unwrap(), Round::Unable);
+    assert_eq!((missing("a"), missing("b")), ((false, true), (false, true)));
+    read(&s);
+    assert_eq!((missing("a"), missing("b")), ((false, false), (false, false)));
 }
 
 #[test]
@@ -233,6 +369,7 @@ fn mail_of_an_earlier_version_is_read_and_what_it_left_is_repaired() {
     for n in (0..many).step_by(250) {
         s.db.delete(key(&["filequeue", "a", &format!("{n:05}")])).unwrap();
     }
+    s.db.delete(key(&["settings", OLDER])).unwrap();
     assert!(ids(&s, "zeppelin").is_empty());
     assert_eq!(read(&s), Round::Done);
     assert_eq!(ids(&s, "zeppelin"), ["00000", "00250", "00500"]);

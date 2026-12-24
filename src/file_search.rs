@@ -5,8 +5,9 @@
 //!
 //! It is not to be noticed: it stops while the person types, clicks or
 //! scrolls, rests after each file as long as the file took, and its process
-//! gives way to every other program. A file that hangs or crashes is left
-//! out for good after its second try (see `Store::next_waiting_files`).
+//! gives way to every other program. The newest mail comes first. A file that
+//! hangs is left out for good after its second try; closing Bareed meanwhile
+//! is no try (see `store::file_text`).
 use crate::holders::Holder;
 use crate::store::{Store, Waiting};
 use crate::viewers::{Kind, Refusal};
@@ -29,8 +30,6 @@ const LATEST: Duration = Duration::from_secs(30 * 60);
 const QUIET: Duration = Duration::from_secs(3);
 /// The longest rest after a file.
 const REST: Duration = Duration::from_secs(10);
-/// Closing Bareed sooner than this into a message says nothing about it.
-const LONG: Duration = Duration::from_secs(10);
 
 /// When the person last did something, in milliseconds since `begun`.
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -110,7 +109,7 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
 /// Reads everything that waits now. The store is held only between files,
 /// never while one is read, so that closing Bareed waits for none; `store`
 /// says None once it is closed. `quiet` returns when it is time for the
-/// next message.
+/// next file.
 pub fn round<S: Deref<Target = Store>>(
     store: &dyn Fn() -> Option<S>,
     read: Read,
@@ -119,6 +118,8 @@ pub fn round<S: Deref<Target = Store>>(
 ) -> crate::Result<Round> {
     let mut skip = HashSet::new();
     let mut kept = 0usize;
+    // The next to read, the newest at the end.
+    let mut next = vec![];
     let ended = loop {
         quiet();
         if cancelled() {
@@ -126,29 +127,32 @@ pub fn round<S: Deref<Target = Store>>(
         }
         let Some(db) = store() else { break Round::Closed };
         let hold = db.holders.hold(Holder::SearchIndex);
-        let queued = db.queue_older_files()?;
-        let waiting = db.next_waiting_files(&skip)?;
-        drop((hold, db));
-        let Some(mut waiting) = waiting else {
-            if queued {
-                break Round::Done;
-            }
+        // First all that an earlier version stored, to begin with the newest.
+        if !db.queue_older_files()? {
             continue;
-        };
-        let place = (waiting.account.clone(), waiting.id.clone());
-        let since = Instant::now();
-        let found = read_files(&mut waiting, read);
+        }
+        if next.is_empty() {
+            next = db.newest_waiting_files(&skip)?;
+            next.reverse();
+        }
+        let Some(place) = next.pop() else { break Round::Done };
+        let waiting = db.waiting_files(&place)?;
+        drop((hold, db));
+        let Some(mut waiting) = waiting else { continue };
+        let found = read_files(&mut waiting, read, quiet, cancelled);
         let Some(db) = store() else { break Round::Closed };
         let _hold = db.holders.hold(Holder::SearchIndex);
         if let Some(ended) = found.ended {
-            let closing = cancelled();
-            // The try does not count, unless the file seems to hang.
-            if !found.slow && !(closing && since.elapsed() > LONG) {
-                db.files_not_tried(&waiting)?;
+            if ended == Round::Unable {
+                db.set_files_unable(true);
             }
-            break if closing { Round::Closed } else { ended };
+            break if cancelled() { Round::Closed } else { ended };
+        }
+        if !found.texts.is_empty() {
+            db.set_files_unable(false);
         }
         if found.slow && waiting.may_try_again() {
+            db.files_failed(&waiting)?;
             skip.insert(place);
             continue;
         }
@@ -174,9 +178,16 @@ struct Found {
     ended: Option<Round>,
 }
 
-fn read_files(waiting: &mut Waiting, read: Read) -> Found {
+fn read_files(waiting: &mut Waiting, read: Read, quiet: &dyn Fn(), cancelled: &dyn Fn() -> bool) -> Found {
     let mut found = Found { texts: vec![], slow: false, ended: None };
-    for (name, bytes) in std::mem::take(&mut waiting.files) {
+    for (n, (name, bytes)) in std::mem::take(&mut waiting.files).into_iter().enumerate() {
+        if n > 0 {
+            quiet();
+        }
+        if cancelled() {
+            found.ended = Some(Round::Closed);
+            break;
+        }
         // Its contents may not be what its name says.
         let Ok(kind) = crate::viewers::detect(&name, &bytes) else { continue };
         match read(kind, &name, bytes) {
