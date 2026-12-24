@@ -312,7 +312,7 @@ pub fn decoded_size(b64: &str) -> u64 {
 /// "12 KB", "3.4 MB": how Outlook shows sizes.
 pub fn size_label(bytes: u64) -> String {
     match bytes {
-        b if b < 1024 => format!("{b} bytes"),
+        b if b < 1024 => crate::i18n::tr1("{} bytes", &b),
         b if b < 1 << 20 => format!("{} KB", b.div_ceil(1024)),
         b => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
     }
@@ -923,6 +923,12 @@ mod tests {
         for data in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0u8; 1000]] {
             assert_eq!(decoded_size(&B64.encode(data)), data.len() as u64);
         }
+        {
+            use crate::i18n::{test_support::ScopedLang, Lang};
+            let _ar = ScopedLang::new(Lang::Ar);
+            assert_eq!(size_label(10), "10 بايت");
+        }
+        let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         assert_eq!(size_label(10), "10 bytes");
         assert_eq!(size_label(2048), "2 KB");
         assert_eq!(size_label(5 << 20), "5.0 MB");

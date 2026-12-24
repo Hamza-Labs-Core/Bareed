@@ -102,3 +102,59 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     assert_eq!(now, expected, "only the theme changes");
     crate::STATE.with(|s| s.borrow_mut().take());
 }
+
+/// The choices in Settings write the shared file, and show what another app chose.
+#[test]
+fn the_choices_in_settings_are_the_shared_ones() {
+    use i_slint_backend_testing::ElementHandle as Element;
+    use slint::ComponentHandle;
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Shared::at(dir.path().join("Shared"));
+    shared.change(&look(Theme::Light, Language::English)).unwrap();
+    let mut v = View::new(false, &[]);
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1440, 1400));
+    v.command("Settings").unwrap();
+    v.run(Lane::List);
+    settled(&v);
+    settings::start_in(Some(shared.clone()), Choices::default());
+    let weak = v.ui.as_weak();
+    settings::follow(move |look| {
+        crate::show_look(&weak.upgrade().unwrap(), look, None);
+        true
+    });
+    let (weak, store) = (v.ui.as_weak(), shared.clone());
+    v.ui.on_theme(move |mode| {
+        let theme = Some(crate::shared_look::theme(&mode));
+        crate::share(&weak.unwrap(), Some(&store), Choices { theme, ..Choices::default() });
+    });
+    let (weak, store) = (v.ui.as_weak(), shared.clone());
+    v.ui.on_language(move |pref| {
+        let language = Some(crate::shared_look::language(&pref));
+        crate::share(&weak.unwrap(), Some(&store), Choices { language, ..Choices::default() });
+    });
+    let button = |label: &str| Element::find_by_accessible_label(&v.ui, label).next().unwrap_or_else(|| panic!("no {label}"));
+    let checked = |label: &str| {
+        settled(&v);
+        button(label).accessible_checked() == Some(true)
+    };
+    assert!(checked("Light") && checked("English"));
+
+    button("Dark").invoke_accessible_default_action();
+    assert_eq!(shared.read().unwrap(), look(Theme::Dark, Language::English));
+    assert!(checked("Dark") && !checked("Light"));
+
+    // Another app chooses. Its Arabic comes last: it renames the buttons.
+    shared.change(&look(Theme::Light, Language::English)).unwrap();
+    settings::refresh();
+    assert!(checked("Light") && !checked("Dark"));
+    shared.change(&look(Theme::Light, Language::Arabic)).unwrap();
+    settings::refresh();
+    assert!(checked("العربية"));
+    // Back again, from Bareed.
+    button("English").invoke_accessible_default_action();
+    assert_eq!(shared.read().unwrap(), look(Theme::Light, Language::English));
+    assert!(checked("English") && !checked("العربية"));
+    v.ui.hide().unwrap();
+}

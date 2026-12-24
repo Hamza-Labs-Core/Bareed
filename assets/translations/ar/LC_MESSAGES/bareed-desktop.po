@@ -7893,6 +7893,9 @@ msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أ
 msgid "Wait for open drafts to finish saving or sending before removing this account."
 msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إزالة هذا الحساب."
 
+msgid "This account is being removed, so the message stays with the one it had."
+msgstr "تجري إزالة هذا الحساب، لذلك تبقى الرسالة على حسابها السابق."
+
 msgid "Save or discard open drafts for this account before removing it."
 msgstr "احفظ المسودات المفتوحة لهذا الحساب أو تجاهلها قبل إزالته."
 

@@ -8,7 +8,7 @@ use slint::platform::{update_timers_and_animations, PointerEventButton, WindowEv
 use slint::LogicalPosition;
 
 /// The window a message is written in, either of the two.
-trait Writing: ElementRoot + ComponentHandle + Sized {
+pub(super) trait Writing: ElementRoot + ComponentHandle + Sized {
     fn named(&self, label: &str) -> ElementHandle {
         // The widest: a field, not the word in front of it.
         ElementHandle::find_by_accessible_label(self, label)
@@ -19,6 +19,8 @@ trait Writing: ElementRoot + ComponentHandle + Sized {
         let button = PointerEventButton::Left;
         self.window().dispatch_event(WindowEvent::PointerMoved { position });
         self.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        // The program goes on between the two, as it does with a real mouse.
+        update_timers_and_animations();
         self.window().dispatch_event(WindowEvent::PointerReleased { position, button });
         update_timers_and_animations();
     }
@@ -55,7 +57,7 @@ trait Writing: ElementRoot + ComponentHandle + Sized {
 impl Writing for Desktop {}
 impl Writing for ComposeWindow {}
 
-fn draft() -> DraftInit {
+pub(super) fn draft() -> DraftInit {
     DraftInit {
         to: "bob@example.test".into(),
         subject: "Lunch".into(),
@@ -63,10 +65,10 @@ fn draft() -> DraftInit {
         ..sample_init("a1", "imap")
     }
 }
-fn body(id: u64) -> String {
+pub(super) fn body(id: u64) -> String {
     with_session(id, |s| s.doc.to_plain_text()).unwrap()
 }
-fn desktop() -> Desktop {
+pub(super) fn desktop() -> Desktop {
     let ui = Desktop::new().unwrap();
     ui.set_profile_loaded(true);
     ui.window().set_size(slint::PhysicalSize::new(1600, 900));
@@ -156,4 +158,62 @@ fn a_click_on_an_empty_place_leaves_the_subject_and_takes_the_keys_from_the_mail
     ui.type_text("k");
     assert_eq!(ui.get_search(), "w");
     assert!(body(id).contains('k'), "{:?}", body(id));
+}
+
+/// The window is left while a field is typed in; the click that brings it back
+/// falls on an empty place.
+#[test]
+fn coming_back_to_the_window_with_a_click_leaves_the_keys_to_the_field() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    win.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    win.click_in("Subject");
+    for place in win.empty_places() {
+        win.window().dispatch_event(WindowEvent::WindowActiveChanged(false));
+        update_timers_and_animations();
+        // The click comes right after, before anything else is done.
+        win.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        win.click(place);
+        win.type_text("x");
+    }
+    let subject = with_session(id, |s| s.subject.clone()).unwrap();
+    assert_eq!(subject.matches('x').count(), 2, "{subject:?}");
+    assert_eq!(body(id), "Hello");
+}
+
+#[test]
+fn a_click_on_an_empty_place_leaves_the_other_fields_the_keyboard() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    type Typed = fn(&DraftSession) -> String;
+    let fields: [(&str, &str, Typed); 3] = [
+        ("To", "", |s| s.recipient_inputs[0].clone()),
+        ("Link address", "toggle-link", |s| s.link_url.clone()),
+        ("Custom date and time (YYYY-MM-DD HH:MM)", "toggle-schedule", |s| s.schedule_custom.clone()),
+    ];
+    for (label, opened_by, typed) in fields {
+        let id = open_draft(draft(), None);
+        if !opened_by.is_empty() {
+            handle_action(id, opened_by, "");
+            update_timers_and_animations();
+        }
+        ui.click_in(label);
+        for place in ui.empty_places() {
+            for _ in 0..2 {
+                ui.click(place);
+                ui.type_text("q");
+            }
+        }
+        let typed = with_session(id, |s| typed(s)).unwrap();
+        assert_eq!(typed.matches('q').count(), 4, "{label}: {typed:?}");
+        assert_eq!(body(id), "Hello", "{label}");
+    }
 }

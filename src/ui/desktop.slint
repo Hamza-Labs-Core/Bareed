@@ -1,10 +1,11 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
-import { LineEdit, TextEdit, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
+import { DropDown } from "dropdown.slint";
 import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
@@ -13,6 +14,7 @@ import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, Sta
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
 export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
+export { DropDownLook, DropDownKeys } from "dropdown.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 export { MeetingInfo } from "meeting_card.slint";
 
@@ -3409,37 +3411,33 @@ export component Desktop inherits Window {
                     if root.mode=="Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout {
                         padding:6px; spacing:4px; vertical-stretch:0;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
-                            ComboBox {
+                            DropDown {
                                 enabled: !Modal.open;
                                 model: root.account-names.length > 1
                                     ? [@tr("This folder"), @tr("With subfolders"), @tr("All folders"), @tr("All mailboxes")]
                                     : [@tr("This folder"), @tr("With subfolders"), @tr("All folders")];
-                                property <string> shown-value: root.tr-search-scope(root.search-scope);
-                                current-value: self.shown-value;
-                                changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Search in"); horizontal-stretch: 1; min-width: 60px;
-                                selected(_) => {
-                                    root.search-scope = self.current-index == 1 ? "With subfolders" : self.current-index == 2 ? "All folders"
-                                        : self.current-index == 3 ? "All mailboxes" : "This folder";
+                                value: root.tr-search-scope(root.search-scope);
+                                label: @tr("Search in");
+                                picked(at, _) => {
+                                    root.search-scope = at == 1 ? "With subfolders" : at == 2 ? "All folders"
+                                        : at == 3 ? "All mailboxes" : "This folder";
                                     root.search-filter(root.search-scope);
                                 }
                             }
-                            ComboBox {
+                            DropDown {
                                 enabled: !Modal.open;
                                 model: root.filter-date == "Custom dates"
                                     ? [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year"), @tr("Custom dates")]
                                     : [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
-                                property <string> shown-value: root.tr-filter-date(root.filter-date);
-                                current-value: self.shown-value;
-                                changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Received"); horizontal-stretch: 1; min-width: 60px;
-                                selected(_) => {
-                                    if (self.current-index < 5) {
+                                value: root.tr-filter-date(root.filter-date);
+                                label: @tr("Received");
+                                picked(at, _) => {
+                                    if (at < 5) {
                                         root.search-filter(
-                                            self.current-index == 1 ? "Today" :
-                                            self.current-index == 2 ? "Last 7 days" :
-                                            self.current-index == 3 ? "Last 30 days" :
-                                            self.current-index == 4 ? "This year" : "Any time"
+                                            at == 1 ? "Today" :
+                                            at == 2 ? "Last 7 days" :
+                                            at == 3 ? "Last 30 days" :
+                                            at == 4 ? "This year" : "Any time"
                                         );
                                     }
                                 }
@@ -3467,21 +3465,17 @@ export component Desktop inherits Window {
                             FilterField { label:@tr("Subject"); value:root.filter-subject; set(v)=>{ root.search-filter("Set:subject:" + v); } }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
-                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
-                                accessible-label: @tr("Folder");
+                            DropDown { enabled: !Modal.open;
+                                label: @tr("Folder");
                                 model: root.filter-folders;
-                                property <int> shown: root.filter-folder;
-                                current-index: self.shown;
-                                changed shown => { self.current-index = self.shown; }
-                                selected(_) => { root.search-filter("Folder:" + self.current-index); }
+                                index: root.filter-folder;
+                                picked(at, _) => { root.search-filter("Folder:" + at); }
                             }
-                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
-                                accessible-label: @tr("Category");
+                            DropDown { enabled: !Modal.open;
+                                label: @tr("Category");
                                 model: root.filter-categories;
-                                property <int> shown: root.filter-category;
-                                current-index: self.shown;
-                                changed shown => { self.current-index = self.shown; }
-                                selected(_) => { root.search-filter("Category:" + self.current-index); }
+                                index: root.filter-category;
+                                picked(at, _) => { root.search-filter("Category:" + at); }
                             }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
@@ -4586,14 +4580,12 @@ export component Desktop inherits Window {
                                             root.menu-top = self.absolute-position.y + self.height + 4px;
                                         } }
                                     Label { text: @tr("Per page"); color: Colors.muted; font-size: 12px; }
-                                    ComboBox {
+                                    DropDown {
                                         enabled: !Modal.open; width: 80px; height: 30px;
                                         model: ["50", "100", "250"];
-                                        property <string> shown-value: root.rule-page-size;
-                                        current-value: self.shown-value;
-                                        changed shown-value => { self.current-value = self.shown-value; }
-                                        accessible-label: @tr("Rules per page");
-                                        selected(v) => { root.cmd("Rules page size:" + v); }
+                                        value: root.rule-page-size;
+                                        label: @tr("Rules per page");
+                                        picked(_, v) => { root.cmd("Rules page size:" + v); }
                                     }
                                     if root.rule-marked > 1: Rectangle { width: marked-count.preferred-width + 16px; height: 22px; border-radius: 11px; background: Colors.chip;
                                         marked-count := Text { text: @tr("{} selected", root.rule-marked); font-size: 11.5px; font-weight: 600; color: Colors.chip-ink;
@@ -5445,7 +5437,7 @@ export component Desktop inherits Window {
                         Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Appearance"); note:@tr("Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
-                                for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                                for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;checkable:true;checked:root.theme-mode==choice;trigger=>{root.theme(choice);}}
                             }
                             Text { text: @tr("Applies to all Maktab apps."); color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
@@ -5466,7 +5458,7 @@ export component Desktop inherits Window {
                         Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Sync"); note:@tr("How often Bareed checks your mailboxes for new mail in the background. Refresh always syncs right away.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
-                                for n in [1,5,15,0]: Action{text:n==0?@tr("Manually"):n==1?@tr("Every minute"):@tr("Every {} minutes", n);primary:root.sync-minutes==n;trigger=>{root.sync-every(n);}}
+                                for n in [1,5,15,0]: Action{text:n==0?@tr("Manually"):n==1?@tr("Every minute"):@tr("Every {} minutes", n);primary:root.sync-minutes==n;checkable:true;checked:root.sync-minutes==n;trigger=>{root.sync-every(n);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -5762,15 +5754,15 @@ export component Desktop inherits Window {
                         Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Language"); note:@tr("Choose Bareed's display language and optional Hijri dates on the calendar. Follow system matches your operating system language.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
-                                Action{text:@tr("Follow system");primary:root.language-mode=="system";trigger=>{root.language("system");}}
-                                Action{text:@tr("English");primary:root.language-mode=="en";trigger=>{root.language("en");}}
-                                Action{text:"العربية";primary:root.language-mode=="ar";trigger=>{root.language("ar");}}
+                                Action{text:@tr("Follow system");primary:root.language-mode=="system";checkable:true;checked:root.language-mode=="system";trigger=>{root.language("system");}}
+                                Action{text:@tr("English");primary:root.language-mode=="en";checkable:true;checked:root.language-mode=="en";trigger=>{root.language("en");}}
+                                Action{text:"العربية";primary:root.language-mode=="ar";checkable:true;checked:root.language-mode=="ar";trigger=>{root.language("ar");}}
                             }
                             Text { text: @tr("Applies to all Maktab apps."); color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
                                 Label{text:@tr("Hijri dates (Umm al-Qura)");color:Colors.body;}
-                                Action{text:@tr("Off");primary:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
-                                Action{text:@tr("On");primary:root.hijri-dates;trigger=>{root.toggle-hijri(true);}}
+                                Action{text:@tr("Off");primary:!root.hijri-dates;checkable:true;checked:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
+                                Action{text:@tr("On");primary:root.hijri-dates;checkable:true;checked:root.hijri-dates;trigger=>{root.toggle-hijri(true);}}
                             }
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
@@ -5778,17 +5770,17 @@ export component Desktop inherits Window {
                         Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
                                 Label { text:@tr("Font"); color:Colors.body; }
-                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain && !Modal.open;
+                                DropDown { width: 170px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
-                                    current-value: root.writing-font == "" ? @tr("Default") : root.writing-font;
-                                    accessible-label: @tr("Font");
-                                    selected(v) => { root.change-writing("font", self.current-index == 0 ? "" : v); } }
+                                    value: root.writing-font == "" ? @tr("Default") : root.writing-font;
+                                    label: @tr("Font");
+                                    picked(at, v) => { root.change-writing("font", at == 0 ? "" : v); } }
                                 Label { text:@tr("Font size"); color:Colors.body; }
-                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain && !Modal.open;
+                                DropDown { width: 80px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
-                                    current-value: root.writing-size > 0 ? "" + root.writing-size : "14";
-                                    accessible-label: @tr("Font size");
-                                    selected(v) => { root.change-writing("size", v == "14" ? "0" : v); } }
+                                    value: root.writing-size > 0 ? "" + root.writing-size : "14";
+                                    label: @tr("Font size");
+                                    picked(_, v) => { root.change-writing("size", v == "14" ? "0" : v); } }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
                                 Label { text:@tr("Message format"); color:Colors.body; }
@@ -6817,17 +6809,12 @@ export component Desktop inherits Window {
                                 toggle => { root.open-combo-id = root.open-combo-id == ("field-" + i) ? "" : ("field-" + i); }
                                 close => { root.close-picker(); }
                             }
-                            if field.choices.length>0 && !field.editable-choices && !(root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): Rectangle {
-                                preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
-                                picker := ComboBox {
-                                width:parent.width;
+                            if field.choices.length>0 && !field.editable-choices && !(root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): DropDown {
                                 enabled: !form-modal.conflict-locked;
                                 model: field.choices;
-                                accessible-label: field.label;
-                                accessible-description: is-err ? root.rule-error : "";
-                                property <string> shown-value: field.value;
-                                current-value: self.shown-value;
-                                changed shown-value => { self.current-value = self.shown-value; }
+                                label: field.label;
+                                description: is-err ? root.rule-error : "";
+                                value: field.value;
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
@@ -6836,21 +6823,10 @@ export component Desktop inherits Window {
                                 }
                                 changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus-pending && !form-modal.conflict-locked) { root.rule-error-focus-pending = false; self.focus(); } }
-                                selected(s) => {
+                                picked(at, s) => {
                                     if (!form-modal.conflict-locked) {
-                                        root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
-                                            ? field.choice-keys[self.current-index]
-                                            : s);
+                                        root.change-field(i, at < field.choice-keys.length ? field.choice-keys[at] : s);
                                     }
-                                }
-                                }
-                                // Keep the native combo's popup, focus, keyboard and accessibility.
-                                if root.mode=="Rules" || root.rtl: Rectangle {
-                                    x:2px;y:2px;width:parent.width - 4px;height:parent.height - 4px;
-                                    background:Colors.paper;
-                                    opacity: form-modal.conflict-locked ? 0.55 : 1;
-                                    Image {x:root.rtl ? 8px : parent.width - 22px;width:14px;height:14px;source:Icons.drop;colorize:Colors.muted;}
-                                    Label {x:root.rtl ? 28px : 9px;width:parent.width - 37px;text:picker.current-value;color:form-modal.conflict-locked ? Colors.muted : Colors.ink;horizontal-alignment:root.rtl ? right : left;overflow:elide;}
                                 }
                             }
                         }

@@ -6,6 +6,12 @@ use chrono::{DateTime, Utc};
 pub(super) const PROPOSE: &str = "Propose new time";
 pub(super) const REMOVE: &str = "Remove from calendar";
 
+/// "10:00 – 11:00", each hour a piece of its own: an Arabic line then has the
+/// earlier one on the right, where reading starts.
+fn hours(from: &str, to: &str) -> String {
+    format!("{} – {}", crate::bidi::isolate_ltr(from), crate::bidi::isolate_ltr(to))
+}
+
 /// The local times of a meeting as text: the day once when it ends the same day.
 fn span(meeting: &Value) -> Option<(DateTime<Local>, DateTime<Local>, String)> {
     use crate::i18n::{format_short_weekday_date, tr1, tr2};
@@ -24,12 +30,11 @@ fn span(meeting: &Value) -> Option<(DateTime<Local>, DateTime<Local>, String)> {
     let (start, end) = calendar::instants(&Utc, meeting)?;
     let (start, end) = (start.with_timezone(&Local), end.with_timezone(&Local));
     let clock = |t: &DateTime<Local>| t.format("%H:%M").to_string();
-    // "10:00 – 11:00" is one piece that reads left to right in Arabic too;
-    // whole dates are pieces of their own.
+    // Whole dates are pieces of their own, as the hours are.
     let comma = crate::i18n::tr(", ");
     let day = |t: &DateTime<Local>| format_short_weekday_date(t.date_naive());
     let text = if start.date_naive() == end.date_naive() {
-        format!("{}{comma}{}", day(&start), crate::bidi::isolate_ltr(&format!("{} – {}", clock(&start), clock(&end))))
+        format!("{}{comma}{}", day(&start), hours(&clock(&start), &clock(&end)))
     } else {
         let one = |t: &DateTime<Local>| crate::bidi::isolate_auto(&format!("{}{comma}{}", day(t), clock(t)));
         format!("{} – {}", one(&start), one(&end))
@@ -138,8 +143,8 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
         let there = |t: DateTime<Local>| crate::zones::wall_clock(t.with_timezone(&Utc), &zone);
         if let (Some(a), Some(b)) = (there(start), there(end)) {
             if a != start.naive_local() {
-                let times = format!("{} – {}", a.format("%H:%M"), b.format("%H:%M"));
-                lines.push(format!("{} ({})", crate::bidi::isolate_ltr(&times), if zone.starts_with('<') { tr("the organizer's time").to_owned() } else { crate::bidi::isolate_ltr(&zone.replace('_', " ")) }));
+                let times = hours(&a.format("%H:%M").to_string(), &b.format("%H:%M").to_string());
+                lines.push(format!("{times} ({})", if zone.starts_with('<') { tr("the organizer's time").to_owned() } else { crate::bidi::isolate_ltr(&zone.replace('_', " ")) }));
             }
         }
     }
@@ -196,7 +201,7 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
     let (name, address) = (val(m, "/organizer/emailAddress/name"), val(m, "/organizer/emailAddress/address"));
     crate::MeetingInfo {
         shown: true,
-        when: when.into(),
+        when: line(when).into(),
         zone: line(lines.join("   ·   ")).into(),
         warning: warnings.join(" ").into(),
         people: line(people).into(),
