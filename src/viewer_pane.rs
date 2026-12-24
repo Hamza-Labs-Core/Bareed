@@ -12,6 +12,7 @@
 use crate::viewers::{self, Event, Facts, Frame, Kind, Leaf, Mark, Refusal, Session, View};
 use crate::{attachments, i18n, spool, store, Desktop, FileMark, FilePage, FileView, FileWindow, SaveChoice, WorkQueues};
 use serde_json::{json, Value};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -1058,6 +1059,11 @@ fn close(id: u32) {
 fn pop_out(id: u32) {
     let Some(source) = with_surface(id, |s| s.source.clone()) else { return };
     let Ok(window) = FileWindow::new() else { return };
+    window.global::<crate::Keys>().on_latin(|text| crate::keyboard_layout::normalize_shortcut_key(&text).into());
+    window.window().on_winit_window_event(|_, event| {
+        crate::physical_key::note(event);
+        slint::winit_030::EventResult::Propagate
+    });
     close(id);
     let id = next() as u32;
     window.on_action(move |name| action(id, name.as_str()));

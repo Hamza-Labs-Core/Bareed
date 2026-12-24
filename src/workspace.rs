@@ -338,6 +338,14 @@ pub(crate) fn invitation_candidate(v: &Value, in_inbox: bool) -> bool {
     let calendar_file = text.contains(".ics") || text.contains("text/calendar") || text.contains("begin:vcalendar");
     calendar_file || (in_inbox && kind.is_empty() && MEETING_HINTS.iter().any(|h| text.contains(h)))
 }
+/// The two ways to reply, the one people chose in Settings first.
+fn reply_actions() -> [&'static str; 2] {
+    if crate::compose_pane::signing::writing().reply_all {
+        ["Reply all", "Reply"]
+    } else {
+        ["Reply", "Reply all"]
+    }
+}
 /// What Refresh asks for: an organizer view of an Outlook mailbox re-reads
 /// that collection (for the calendar, every calendar); elsewhere mail syncs.
 fn refresh_request(section: &str, provider: &str) -> Value {
@@ -475,11 +483,14 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 pub mod finding;
+mod sorting;
 mod rules_view;
 mod rules_import;
 mod rules_link;
+pub(crate) mod signatures;
 pub(crate) mod sweep;
 pub(crate) mod folders;
+mod selecting;
 pub use folders::FolderOutcome;
 pub(crate) use server::{op_label as server_rule_op_label, LiveCheck, ServerRuleOp};
 /// Snapshot of an open compose editor paused behind the Proton recipient
@@ -867,9 +878,10 @@ pub struct Workspace {
     /// Keyboard range/cursor index for Shift+Up/Down and Ctrl+Up/Down/Space
     /// multi-selection in Mail.
     range_head: Option<(String, bool)>,
-    /// The messages of a list row being dragged, the message a Ctrl drop
-    /// copies, and the folder they were in.
-    row_drag: Option<(ListTarget, String, String)>,
+    /// The check boxes are on every row: the last pick was with one.
+    checks: bool,
+    /// The messages being dragged from the list.
+    row_drag: Option<selecting::RowDrag>,
     /// The folder tree of the account shown, and what it was built from.
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
@@ -880,8 +892,14 @@ pub struct Workspace {
     pub recents_save: Vec<String>,
     /// The rows shown under the search box.
     hints: Vec<finding::Hint>,
-    /// Active message list sort field and direction (default Date Desc).
+    /// The order of the message list shown.
     pub mail_sort: crate::list_sort::MailSort,
+    /// The order of a folder without one of its own.
+    pub default_mail_sort: crate::list_sort::MailSort,
+    /// The folders with an order of their own, by account.
+    pub folder_mail_sorts: std::collections::HashMap<String, crate::store::FolderSorts>,
+    /// An order to save off the UI thread.
+    pub sort_save: Option<String>,
 }
 
 /// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
@@ -1062,6 +1080,7 @@ impl Workspace {
             anchor_off_page: false,
             selection_view: String::new(),
             range_head: None,
+            checks: false,
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
@@ -1069,6 +1088,9 @@ impl Workspace {
             recents_save: vec![],
             hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
+            default_mail_sort: crate::list_sort::MailSort::default(),
+            folder_mail_sorts: Default::default(),
+            sort_save: None,
             avatar_cache: Default::default(),
             reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
@@ -3165,6 +3187,8 @@ impl Workspace {
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
+        self.checks = false;
+        ui.set_list_checks(false);
         self.selection_view.clear();
         self.range_head = None;
         ui.set_row_multi(ModelRc::default());
@@ -3736,6 +3760,9 @@ impl Workspace {
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         ui.set_profile_loaded(true);
+        if self.section == "Mail" {
+            self.take_folder_sort(ui);
+        }
         let acc = self.current();
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
@@ -3851,6 +3878,7 @@ impl Workspace {
             self.cursor_view = base.clone();
         }
         let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
+        let picked = if mail { self.picked_messages() } else { vec![] };
         let job = crate::reader::Query::List {
             account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
@@ -3867,6 +3895,7 @@ impl Workspace {
             all_folders,
             after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
             sort: self.mail_sort,
+            picked,
         };
         let token = self.reader.request(job);
         self.loading.list_asked(token, view);
@@ -4448,13 +4477,18 @@ impl Workspace {
         // while keeping `selected`, `detail_account`, `selected_id`, and any
         // finished `picture_version` intact so neither the toolbar nor rendered
         // pictures flash away between list, detail, and picture deliveries.
+        // The rows are read again; what is picked, and how much of it is on
+        // this page, is known from the ones there now.
+        self.snapshot_selected_meta();
+        let summary = self.selection_summary_text();
         self.entries.clear();
         self.retranslating_detail = true;
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
-        ui.set_selection_summary(self.selection_summary_text().into());
-        self.refresh(ui)
+        let read = self.refresh(ui);
+        ui.set_selection_summary(summary.into());
+        read
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
     pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {
@@ -5388,8 +5422,7 @@ impl Workspace {
         let mut items = Vec::with_capacity(20);
         // Group 0
         if !multi {
-            items.push("Reply");
-            items.push("Reply all");
+            items.extend(reply_actions());
         }
         items.push("Forward");
         // Group 1
@@ -5400,7 +5433,7 @@ impl Workspace {
         }
         items.push("Archive");
         items.push("Move");
-        if !multi && !self.destinations("Copy to").is_empty() {
+        if !self.destinations("Copy to").is_empty() {
             items.push("Copy to");
         }
         // Group 2
@@ -5489,7 +5522,8 @@ impl Workspace {
                 | "View message source"
         );
         let needs_detail = preserve_open
-            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently" | "Copy to"));
+            || (!multi_forward && matches!(action, "Reply" | "Reply all" | "Forward" | "Delete permanently"))
+            || (!multi_active && action == "Copy to");
         tracing::debug!(needs_detail, preserve_open, "Dispatching message menu action");
         self.open_intent = None;
         let preserve_multi = multi_active && !needs_detail;
@@ -5617,29 +5651,6 @@ impl Workspace {
             _ => return Ok(None),
         };
         Ok(Some(target.job(source, change)))
-    }
-
-    /// Applies a message list sort choice (e.g. `"Mail sort:from"`, `"Mail sort:asc"`),
-    /// updates UI properties, and refreshes the list.
-    pub fn set_mail_sort(&mut self, choice: &str, ui: &Desktop) -> Result<bool> {
-        let Some(next) = self.mail_sort.apply(choice) else {
-            return Ok(false);
-        };
-        self.apply_mail_sort(next, ui)?;
-        Ok(true)
-    }
-
-    /// Installs a persisted or chosen [`crate::list_sort::MailSort`] and refreshes if in Mail,
-    /// preserving any active multi-selection by message identity.
-    pub fn apply_mail_sort(&mut self, sort: crate::list_sort::MailSort, ui: &Desktop) -> Result<()> {
-        let changed = self.mail_sort != sort;
-        self.mail_sort = sort;
-        ui.set_mail_sort_field(sort.field.as_str().into());
-        ui.set_mail_sort_dir(sort.dir.as_str().into());
-        if changed && self.section == "Mail" {
-            self.refresh(ui)?;
-        }
-        Ok(())
     }
 
     /// A click on a list row. A conversation's row also shows or hides its
@@ -6702,11 +6713,14 @@ impl Workspace {
         // A Bareed rule's commands follow its link and its versions.
         let can_reorder_local = self.section == "Rules" && self.server.view.sort == "Run order";
         let rule_tools = rules_link::tools(&self.selected, can_reorder_local);
+        let [first, second] = reply_actions();
+        let mail_tools = [first, second, "Forward", "Categorize", "Archive", "Trash"];
+        let junk_tools = [first, second, "Forward", "Not junk", "Trash"];
         sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
-            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash"],
-            ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
+            ("Mail", true) if self.in_junk() => &junk_tools,
+            ("Mail", true) => &mail_tools,
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
                 &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
@@ -7711,6 +7725,14 @@ impl Workspace {
             self.set_mail_sort(action, ui)?;
             return Ok(None);
         }
+        if action == "Clear selection" && self.section == "Mail" {
+            // The message shown stays shown, and picked alone.
+            ui.set_mail_active(false);
+            self.clear_extra_rows(ui);
+            self.sync_ribbon(ui);
+            self.show_multi_status(ui);
+            return Ok(None);
+        }
         if action == "Select all" && self.section == "Mail" {
             ui.set_mail_active(false);
             if self.entries.is_empty() {
@@ -7739,7 +7761,9 @@ impl Workspace {
             return self.reconnect_picked(ui);
         }
         if let Some(step_id) = action.strip_prefix("Quick step ") {
-            if let Some(wait) = self.loading.wait("Reply") {
+            self.reconcile_extra_rows(ui);
+            let several = !self.extra_rows.is_empty();
+            if let Some(wait) = self.loading.wait("Reply").filter(|_| !several) {
                 self.ask_again(ui)?;
                 return Err(wait.into());
             }
@@ -7747,9 +7771,12 @@ impl Workspace {
                 self.sync_ribbon(ui);
                 return Err(crate::i18n::tr("Quick steps changed. Choose the step again.").into());
             };
-            if self.selected_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+            if !several && self.selected_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
             if !self.destinations("Quick step").iter().any(|f| f.0 == step["destination"]) {
                 return Err(crate::i18n::tr("Quick step destination is unavailable. Choose a new folder in Manage quick steps.").into());
+            }
+            if several {
+                return self.step_on_selection(&step, ui);
             }
             if step["first"] == "Reply" {
                 let folder = val(&self.selected, "/folder");
@@ -8177,7 +8204,9 @@ impl Workspace {
                     _ => json!({"type":"move","value":self.role("trash").ok_or(crate::i18n::tr("This mailbox has no matching destination folder"))?}),
                 };
                 if change["lookupInbox"] == true {
-                    return Ok(Some(json!({"op":"archive-inbox","messages":target.messages})));
+                    let mut job = if target.selection { target.scope(source) } else { json!({"messages":target.messages}) };
+                    job["op"] = json!("archive-inbox");
+                    return Ok(Some(job));
                 }
                 return Ok(Some(target.job(source, change)));
             }
@@ -8254,6 +8283,7 @@ impl Workspace {
                 return Err(crate::i18n::tr("Disable or delete this Ignore rule and create a new one from Mail.").into());
             }
             "Ignore conversation" => {
+                if self.row_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 let trash = self.role("trash").ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?;
                 self.dialog(ui, action, vec![], None, &["Cancel", "Ignore"]);
                 self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
@@ -8287,7 +8317,9 @@ impl Workspace {
                 return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                if action == "Copy to" {
+                if let Some(copied) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
+                    self.draft_base = copied;
+                } else if action == "Copy to" {
                     if id.is_empty() || v["pendingPurge"].is_string() { return Err(crate::i18n::tr("Select an available message first.").into()); }
                     self.draft_base = json!({"id":id});
                 }
@@ -8336,9 +8368,19 @@ impl Workspace {
                     return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                 }
                 if crate::compose_pane::is_installed() {
-                    let body = signed_body("Compose", "", self.current());
                     let mut draft_base = json!({"attachedMessage": id});
                     draft_base["quoted"] = json!(false);
+                    let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
+                    let mut files = vec![crate::compose_pane::SessionFile {
+                        id: "original-eml".into(),
+                        name: "Original message.eml".into(),
+                        size: 0,
+                        kind: crate::compose_pane::AttachmentKind::Regular,
+                        picked: None,
+                        raw_bytes: None,
+                        preview: None,
+                    }];
+                    files.extend(signed.files);
                     let status_note = crate::i18n::tr("The attached .eml is rebuilt from the saved message when you send or save.").to_owned();
                     let accounts = self.compose_account_choices();
                     crate::compose_pane::open_draft(
@@ -8354,20 +8396,12 @@ impl Workspace {
                             cc: String::new(),
                             bcc: String::new(),
                             subject: format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                            body,
+                            body: signed.body,
                             has_quote: false,
                             quote_summary: String::new(),
                             delivery_note: String::new(),
                             initial_status: status_note.clone(),
-                            files: vec![crate::compose_pane::SessionFile {
-                                id: "original-eml".into(),
-                                name: "Original message.eml".into(),
-                                size: 0,
-                                kind: crate::compose_pane::AttachmentKind::Regular,
-                                picked: None,
-                                raw_bytes: None,
-                                preview: None,
-                            }],
+                            files,
                             default_rtl: crate::i18n::is_rtl(),
                             prefilled_init: ComposePrefilledInit::None,
                             receiving_provider: self.receiving_provider(),
@@ -8872,6 +8906,11 @@ impl Workspace {
             "Copy to" | "Move" | "Run on folder" => {
                 let target = self.destination_id(&form, &f(0))?;
                 if form == "Copy to" {
+                    if self.draft_base["messages"].is_array() {
+                        let mut body = self.draft_base.clone();
+                        body["value"] = json!(target);
+                        return Ok(Some(json!({"op":"copy-message","body":body})));
+                    }
                     let id = val(&self.draft_base, "/id");
                     if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
@@ -9200,11 +9239,7 @@ impl Workspace {
                 };
                 return Ok(Some(req));
             }
-            "Signature" => {
-                let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
-                return Ok(Some(json!({"op":"signature","account":self.settings_account,
-                    "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
-            }
+            "Signature" | signatures::DELETE => return self.submit_signatures(action, ui),
             "Junk email" => {
                 if self.junk_saving.contains(&self.settings_account) {
                     return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
@@ -10019,21 +10054,7 @@ impl Workspace {
             self.show_junk_page(&acc.email, &acc.provider, ui);
             return Ok(None);
         }
-        let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
-        let sig = &acc.signature;
-        self.dialog(
-            ui,
-            "Signature",
-            vec![
-                choose("Add to new messages", &yes_no(sig.new_messages)),
-                choose("Add to replies and forwards", &yes_no(sig.replies)),
-            ],
-            Some(sig.text.clone()),
-            &["Cancel", "Save"],
-        );
-        self.settings_account = acc.id.clone();
-        ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
-        ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
+        self.show_signatures(&acc, ui);
         Ok(None)
     }
     /// Bareed is closing while the message in the open form is being sent.
@@ -10724,7 +10745,13 @@ impl Workspace {
         if let Some((ref step, _)) = pending_step {
             self.draft_base["afterReply"] = step.clone();
         }
-        let body = signed_body(action, &body, self.current());
+        let account = self.current().clone();
+        let signed = crate::compose_pane::is_installed()
+            .then(|| signatures::sign(action, &body, &account, &mut self.draft_base));
+        let (body, signature_files) = match signed {
+            Some(signed) => (signed.body, signed.files),
+            None => (signed_body(action, &body, &account), vec![]),
+        };
         if action == "Edit" {
             // Q3/R3: never silently truncate a stored draft (>10,000 paragraphs or >4 MiB);
             // refuse with a clear message and leave the stored draft untouched.
@@ -10767,7 +10794,7 @@ impl Workspace {
                 }
             }
             let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
-            let files = if matches!(action, "Forward" | "Edit") {
+            let mut files: Vec<crate::compose_pane::SessionFile> = if matches!(action, "Forward" | "Edit") {
                 v["attachmentList"]
                     .as_array()
                     .into_iter()
@@ -10798,6 +10825,7 @@ impl Workspace {
             } else {
                 vec![]
             };
+            files.extend(signature_files);
             let accounts = self.compose_account_choices();
             let can_switch = action == "Compose" && accounts.len() > 1;
             crate::compose_pane::open_draft(
@@ -12641,17 +12669,8 @@ impl Workspace {
                 if target != anchor {
                     self.pick_with(target, true, false, ui)?;
                     self.announce_selection_cursor(target, ui);
-                } else if let Some((next_id, next_child)) = self.extra_rows.first().cloned() {
-                    if let Some(next_idx) = self
-                        .entries
-                        .iter()
-                        .position(|e| e.id == next_id && e.child == next_child)
-                    {
-                        self.extra_rows.remove(0);
-                        self.open_row(next_idx, ui)?;
-                        self.reconcile_extra_rows(ui);
-                        self.sync_ribbon(ui);
-                    }
+                } else {
+                    self.unpick_shown_row(ui)?;
                 }
             }
             c if crate::shortcuts::step(Some(0), 1, c).is_some() => {
@@ -12922,7 +12941,10 @@ impl Workspace {
         ui: &Desktop,
     ) -> Result<()> {
         if crate::compose_pane::is_installed() {
-            let body = signed_body("Compose", "", self.current());
+            let mut draft_base = draft_base;
+            // Only messages forwarded as files are opened this way.
+            let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
+            let body = signed.body;
             let accounts = self.compose_account_choices();
             let session_files = files
                 .into_iter()
@@ -12935,6 +12957,7 @@ impl Workspace {
                     raw_bytes: None,
                     preview: None,
                 })
+                .chain(signed.files)
                 .collect();
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
@@ -13088,16 +13111,6 @@ impl Workspace {
             self.extra_rows.len()
         }
     }
-    /// Count of selected rows whose identities are currently not on `self.entries`.
-    fn off_page_selected_count(&self) -> usize {
-        if self.section != "Mail" {
-            return 0;
-        }
-        self.extra_rows
-            .iter()
-            .filter(|(id, child)| !self.entries.iter().any(|e| e.id == *id && e.child == *child))
-            .count()
-    }
     /// Persistent banner text shown above the Mail list whenever multiple rows
     /// are selected or any selected row lives off the current page (cannot be
     /// overwritten by transient status messages).
@@ -13105,12 +13118,12 @@ impl Workspace {
         if self.section != "Mail" {
             return String::new();
         }
-        let total = self.selected_count();
-        let off_page = self.off_page_selected_count();
+        let rows = self.selected_count();
+        let (total, off_page) = self.selected_messages();
         if off_page > 0 {
             crate::i18n::tr_fmt("{} selected, {} not on this page", &[&total, &off_page])
-        } else if total > 1 {
-            crate::i18n::tr_n("{} item selected.", "{} items selected.", total as i64)
+        } else if rows > 1 || (self.checks && rows == 1) {
+            crate::i18n::tr_n("{} message selected.", "{} messages selected.", total as i64)
         } else {
             String::new()
         }
@@ -13120,10 +13133,10 @@ impl Workspace {
     fn show_multi_status(&self, ui: &Desktop) {
         let text = self.selection_summary_text();
         ui.set_selection_summary(text.as_str().into());
-        let n = self.selected_count();
         ui.set_status(
-            if n > 1 {
-                crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64)
+            if self.section == "Mail" && self.selected_count() > 1 {
+                let n = self.selected_messages().0;
+                crate::i18n::tr_n("{} message selected.", "{} messages selected.", n as i64)
             } else {
                 String::new()
             }
@@ -13140,7 +13153,10 @@ impl Workspace {
         new_range_head: Option<usize>,
         ui: &Desktop,
     ) {
-        let had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        let mut had = !self.extra_rows.is_empty() || self.anchor_off_page;
+        if new_extra.is_empty() {
+            had |= std::mem::take(&mut self.checks);
+        }
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
@@ -13155,6 +13171,7 @@ impl Workspace {
             self.sync_multi(ui);
         } else {
             ui.set_selection_summary("".into());
+            ui.set_list_checks(false);
             self.sync_selection_cursor(ui);
         }
     }
@@ -13339,8 +13356,10 @@ impl Workspace {
             }
             self.set_range_head(i);
             self.reconcile_extra_rows(ui);
-        } else {
+        } else if self.extra_rows.is_empty() {
             self.reconcile_extra_rows(ui);
+        } else {
+            return self.unpick_shown_row(ui);
         }
         self.sync_ribbon(ui);
         self.show_multi_status(ui);
@@ -13353,6 +13372,8 @@ impl Workspace {
             ui.set_row_multi(model(flags));
         }
         ui.set_ribbon_multi(self.selected_count() > 1);
+        ui.set_list_checks(self.checks || self.selected_count() > 1);
+        ui.set_all_checked(!self.entries.is_empty() && (0..self.entries.len()).all(|i| self.is_row_selected(i)));
         ui.set_selection_summary(self.selection_summary_text().into());
         self.sync_selection_cursor(ui);
     }
@@ -13716,14 +13737,7 @@ fn picked_calendar(base: &Value, picked: &str) -> Option<String> {
 /// "Reply all", "Forward" or "Edit" of a draft), signed with the signature of
 /// `account`, the mailbox the message is written from.
 fn signed_body(action: &str, body: &str, account: &Account) -> String {
-    use crate::signature::{place, Compose};
-    let kind = match action {
-        "Edit" => Compose::Draft,
-        "Reply" | "Reply all" => Compose::Reply,
-        "Forward" => Compose::Forward,
-        _ => Compose::New,
-    };
-    place(kind, body, &account.signature)
+    crate::signature::place(signatures::compose_kind(action), body, &account.signature)
 }
 const AUTO_START: &str = "Start (YYYY-MM-DD HH:MM)";
 const AUTO_END: &str = "End (YYYY-MM-DD HH:MM)";
@@ -14023,12 +14037,9 @@ fn key_tip(name: &str) -> &'static str {
         _ => "",
     }
 }
-/// The letter on a typed key, also when the keyboard is set to Arabic.
+/// The letter on a typed key, whatever the keyboard language.
 fn latin_key(text: &str) -> String {
-    const ARABIC: [(&str, &str); 19] = [("ى", "N"), ("ي", "D"), ("ث", "E"), ("ت", "J"), ("ص", "W"), ("ة", "M"),
-        ("ق", "R"), ("ش", "A"), ("ب", "F"), ("ع", "U"), ("ل", "G"), ("ه", "I"), ("ئ", "Z"), ("ؤ", "C"), ("ض", "Q"),
-        ("م", "L"), ("ح", "P"), ("لا", "B"), ("غ", "Y")];
-    ARABIC.iter().find(|(key, _)| *key == text).map_or_else(|| text.to_uppercase(), |(_, letter)| (*letter).into())
+    crate::keyboard_layout::normalize_shortcut_key(text).to_uppercase()
 }
 
 fn sender_actions(items: &mut Vec<&'static str>, virtual_folder: bool) {
@@ -14632,17 +14643,24 @@ struct ListTarget {
     message_folders: std::collections::BTreeMap<String, String>,
 }
 impl ListTarget {
+    /// The messages and where they were picked, for a job on several: one
+    /// that has moved since is left alone.
+    fn scope(&self, folder: &str) -> Value {
+        if self.cross_folder {
+            let mut body = json!({"folder":"","messages":self.messages});
+            if !self.message_folders.is_empty() {
+                body["folders"] = json!(self.message_folders);
+            }
+            body
+        } else {
+            json!({"folder":folder,"messages":self.messages})
+        }
+    }
     fn job(&self, folder: &str, change: Value) -> Value {
         if self.selection {
-            if self.cross_folder {
-                let mut body = json!({"folder":"","messages":self.messages,"action":change});
-                if !self.message_folders.is_empty() {
-                    body["folders"] = json!(self.message_folders);
-                }
-                json!({"op":"selection","body":body})
-            } else {
-                json!({"op":"selection","body":{"folder":folder,"messages":self.messages,"action":change}})
-            }
+            let mut body = self.scope(folder);
+            body["action"] = change;
+            json!({"op":"selection","body":body})
         } else if self.conversation.is_empty() {
             json!({"op":"mail","id":self.messages[0],"body":change})
         } else {
@@ -14835,6 +14853,8 @@ struct Loading {
     /// The detail to show comes with the list read on its way (a
     /// conversation's row was picked, whose messages it lists).
     detail_awaits_list: bool,
+    /// Details asked for before this token are of items no longer picked.
+    detail_void: u64,
     /// The search box was edited and the new search not asked for yet.
     edited: bool,
     /// A read was answered while a dialog was open, and not shown.
@@ -14850,6 +14870,10 @@ impl Loading {
     /// Whether `token` is older than the latest list read currently awaited.
     fn list_is_stale(&self, token: u64) -> bool {
         matches!(self.list, Some((asked, _)) if token < asked)
+    }
+    /// Whether the answer to the list read `token` is one to show.
+    fn awaits_list(&self, token: u64) -> bool {
+        !matches!(&self.list, Some((asked, _)) if token < *asked)
     }
     /// The list read `token` arrived; true when the view waited on it (an
     /// older one is superseded by a newer read).
@@ -14871,6 +14895,14 @@ impl Loading {
         self.detail_awaits_list = false;
         self.detail_dropped = false;
     }
+    /// The detail on its way is for an item no longer picked: it is not
+    /// shown when it arrives.
+    fn detail_called_off(&mut self) {
+        if let Some(asked) = self.detail {
+            self.detail_void = asked + 1;
+        }
+        self.detail_settled();
+    }
     /// The item shown is no longer the one picked; its detail is asked for
     /// once the list on its way arrives.
     fn detail_after_list(&mut self) {
@@ -14884,7 +14916,7 @@ impl Loading {
         self.detail_dropped = false;
     }
     fn detail_done(&mut self, token: u64) -> bool {
-        if self.detail.is_some_and(|asked| token < asked) {
+        if token < self.detail_void || self.detail.is_some_and(|asked| token < asked) {
             return false;
         }
         self.detail = None;
@@ -15558,7 +15590,7 @@ mod account_settings_tests {
 
     fn account(id: &str, text: &str, new_messages: bool, replies: bool) -> Account {
         Account { id: id.into(), email: format!("{id}@x.test"), provider: "outlook".into(),
-                  signature: Signature { text: text.into(), new_messages, replies }, ..Default::default() }
+                  signature: Signature { text: text.into(), new_messages, replies, ..Default::default() }, ..Default::default() }
     }
 
     #[test]
@@ -15933,14 +15965,17 @@ mod view_tests {
     mod folder_pane;
     mod feature_shots;
     mod website_shots;
+    mod picking;
     mod kit_shots;
     mod finding;
     mod list_parity;
+    mod sorting;
     mod outbox;
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
     mod selection;
+    mod signatures;
     mod sweep_and_rules;
     use super::*;
     use slint::ComponentHandle;
@@ -28168,7 +28203,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
@@ -28240,7 +28275,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
@@ -32367,6 +32402,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 typing,
                 searching: false,
                 help: false,
+                selecting: false,
                 mac: false,
             };
             let press = crate::shortcuts::Press { text: &text, ctrl, shift, alt };
@@ -32924,6 +32960,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(

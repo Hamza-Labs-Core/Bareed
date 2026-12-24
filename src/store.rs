@@ -197,6 +197,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "junk-version",
     "label",
     "list",
+    "mail-sorts",
     "members",
     "msgid",
     "organizer-version",
@@ -1177,6 +1178,14 @@ impl UndoGroup {
         stack.insert(index, self);
         if stack.len() > 32 { stack.pop_front(); }
     }
+    /// A copy that can't be undone. It holds its place, so Undo says so
+    /// instead of taking back the change before it unasked.
+    fn final_copy() -> Self {
+        Self { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: None, folder: None }
+    }
+    fn is_final_copy(&self) -> bool {
+        self.edits.is_empty() && self.rule.is_none() && self.server.is_none() && self.folder.is_none()
+    }
 }
 type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<UndoGroup>>>;
 pub(crate) fn physical_folder(role: &str, virtual_folder: bool) -> bool {
@@ -1188,8 +1197,11 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 }
 mod folders;
 pub mod local;
+mod mail_sorts;
 mod recents;
 mod ribbon;
+pub(crate) use ribbon::PickedIn;
+pub use mail_sorts::FolderSorts;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
 /// still saving its Sent copy.
@@ -6895,6 +6907,27 @@ impl Store {
         self.edit_mail_with_folders(account, Some((folder, "")), message_folders, ids, action, None, undo_order())
     }
 
+    /// Of the messages `picked` in the list of `view`, those no longer there:
+    /// moved, deleted, or not flagged or snoozed any more. Each comes with
+    /// the folder it was in.
+    pub fn left_the_list(&self, account: &str, view: &str, picked: &[(String, String)]) -> Result<Vec<String>> {
+        let mut gone = vec![];
+        for (id, folder) in picked {
+            let here = self.record_if_present(account, "Mail", id)?.is_some_and(|m| {
+                !m["pendingPurge"].is_string()
+                    && match view {
+                        "@snoozed" => m["wakeAt"].is_number(),
+                        "@star" => m["flagged"] == true && m["folder"] == folder.as_str(),
+                        _ => m["folder"] == folder.as_str(),
+                    }
+            });
+            if !here {
+                gone.push(id.clone());
+            }
+        }
+        Ok(gone)
+    }
+
     fn history(&self, account: &str) -> MailHistory {
         self.mail_history.lock().unwrap_or_else(|e| e.into_inner())
             .entry(account.to_owned()).or_default().clone()
@@ -7040,6 +7073,14 @@ impl Store {
     pub fn undo_mail_and_server(&self, account: &str) -> Result<(usize, Option<Value>)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        if stack.back().is_some_and(UndoGroup::is_final_copy) {
+            stack.pop_back();
+            return Err(if stack.is_empty() {
+                crate::i18n::tr("The last copy can't be undone.")
+            } else {
+                crate::i18n::tr("The last copy can't be undone. Undo again to take back the change before it.")
+            }.into());
+        }
         let group = stack.back().ok_or(crate::i18n::tr("Nothing to undo."))?;
         let changes = &group.edits;
         let server = group.server.clone();
@@ -11516,7 +11557,6 @@ impl Store {
         self.picture_permission_raw(account, crate::junk::RawSender::new(sender), change)
     }
     /// An account's signature, kept encrypted like its other settings.
-    #[cfg(test)]
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
         match self.db.get(key(&["signature", account]))? {
             Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
@@ -12667,6 +12707,15 @@ impl Store {
     }
     pub fn set_adapt_mail(&self, on: bool) -> Result<()> {
         self.db.put(key(&["settings", "adapt-mail"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    /// How people like to write: font, format, reply audience and window.
+    pub fn writing(&self) -> Result<crate::signature::Writing> {
+        let raw = self.db.get(key(&["settings", "writing"]))?.unwrap_or_default();
+        Ok(crate::signature::Writing::parse(&String::from_utf8_lossy(&raw)))
+    }
+    pub fn set_writing(&self, writing: &crate::signature::Writing) -> Result<()> {
+        self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
         Ok(())
     }
     pub fn auto_read(&self) -> Result<bool> {

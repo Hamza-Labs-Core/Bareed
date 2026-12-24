@@ -820,6 +820,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
+                ("UID", "COPY") if !rest.contains("1:*") && !s.omit_copyuid => {
+                    let uid: u32 = rest.split(' ').find_map(|word| word.parse().ok()).unwrap_or(0);
+                    c.say(&format!("* OK [COPYUID 99 {uid} {}] copied", uid + 100));
+                }
                 ("UID", "MOVE") => {
                     let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
                     s.moves.push(target.clone());
