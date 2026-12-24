@@ -305,6 +305,65 @@ fn files_of_junk_suspicious_and_blocked_mail_are_not_opened() {
     assert_eq!((kept(&s, "5"), kept(&s, "6")), ([false; 3], [false; 3]));
 }
 
+fn with_junk() -> (tempfile::TempDir, Arc<Store>) {
+    let (tmp, s) = store();
+    s.save_config("a", &json!({"id":"a","email":"me@y.test","provider":"imap","folders":[
+        {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Unwanted","name":"Unwanted","role":"junk"}]})).unwrap();
+    (tmp, s)
+}
+
+#[test]
+fn a_message_moved_away_between_two_files_has_no_more_of_them_opened() {
+    for how in ["junk", "blocked", "deleted"] {
+        let (_tmp, s) = with_junk();
+        put(&s, "1", message("Plans", "See", &[file("a.txt", "zeppelin"), file("b.txt", "airplane")]));
+        let opened = RefCell::new(vec![]);
+        let meanwhile = |_: Kind, name: &str, bytes: Vec<u8>| {
+            opened.borrow_mut().push(name.to_owned());
+            match how {
+                "junk" => change(&s, "1", |m| m["folder"] = json!("Unwanted")),
+                "blocked" => assert!(s.set_blocked_sender("a", "ann@x.test", true).unwrap()),
+                _ => s.erase_mail_for_test("a", "1").unwrap(),
+            }
+            Ok((String::from_utf8(bytes).unwrap(), false))
+        };
+        assert_eq!(round(&|| Some(&*s), &meanwhile, &|| (), &|| false).unwrap(), Round::Done, "{how}");
+        assert_eq!((opened.take(), kept(&s, "1")), (vec!["a.txt".to_owned()], [false; 3]), "{how}");
+        // Let through again: both are read, and that was no try.
+        match how {
+            "junk" => change(&s, "1", |m| m["folder"] = json!("Inbox")),
+            "blocked" => assert!(!s.set_blocked_sender("a", "ann@x.test", false).unwrap()),
+            _ => continue,
+        }
+        while !s.queue_older_files().unwrap() {}
+        assert_eq!(s.waiting_files(&("a".into(), "1".into())).unwrap().unwrap().failed, 0, "{how}");
+        read(&s);
+        assert_eq!((ids(&s, "zeppelin"), ids(&s, "airplane")), (vec!["1".to_owned()], vec!["1".to_owned()]), "{how}");
+    }
+}
+
+#[test]
+fn text_already_read_is_searched_like_the_body_after_a_move_or_a_block() {
+    let (_tmp, s) = with_junk();
+    put(&s, "1", message("Plans", "See the harbour", &[file("a.txt", "zeppelin")]));
+    read(&s);
+    let same = |when: &str| {
+        assert_eq!(kept(&s, "1"), [true, true, false], "{when}");
+        assert_eq!(ids(&s, "zeppelin"), ids(&s, "harbour"), "{when}");
+    };
+    s.set_blocked_sender("a", "ann@x.test", true).unwrap();
+    same("blocked");
+    assert_eq!(ids(&s, "zeppelin"), ["1"]);
+    change(&s, "1", |m| m["folder"] = json!("Unwanted"));
+    same("in Junk");
+    change(&s, "1", |m| m["folder"] = json!("Inbox"));
+    same("back");
+    // Nothing is read a second time.
+    let none = |_: Kind, _: &str, _: Vec<u8>| -> std::result::Result<(String, bool), Refusal> { panic!("read again") };
+    assert_eq!(round(&|| Some(&*s), &none, &|| (), &|| false).unwrap(), Round::Done);
+    assert_eq!(ids(&s, "zeppelin"), ["1"]);
+}
+
 #[test]
 fn the_note_about_files_is_right_for_every_mailbox() {
     let (_tmp, s) = store();
