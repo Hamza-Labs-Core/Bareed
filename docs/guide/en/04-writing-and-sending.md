@@ -6,7 +6,7 @@ Press <kbd>Ctrl+N</kbd>, or choose **New mail**.
 
 ## Fill in the message
 
-- **From** is the account you send from. You can change it while you write. The signature changes with it, as long as you have not edited it.
+- **From** is the account you send from. You can change it while you write. The signature changes with it, as long as you have not edited or removed it.
 - Type names or addresses in **To**. Choose **Cc/Bcc** to show **Cc** and **Bcc**.
 - Type the **Subject**.
 - Write the **Message body**.
@@ -38,7 +38,7 @@ Each account can have several signatures, with formatting and pictures.
 
 Open **Signature** again to choose the signature for **New messages** and the one for **Replies and forwards**. Choose **No signature** for none. **Edit or delete** picks the signature that **Edit** and **Delete** work on.
 
-While you write, the **Signature** button changes the signature of that message or removes it. The rest of your text stays.
+While you write, the **Signature** button changes the signature of that message or removes it. The rest of your text stays. If you changed the signature inside the message, Bareed selects what would be replaced; choose again to replace it.
 
 The pictures of one signature can be 1 MB together. In a plain text message the signature is text only.
 

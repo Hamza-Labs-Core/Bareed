@@ -603,6 +603,11 @@ pub struct DraftSession {
     pub initial_body: String,
     /// The paragraphs the message opened with.
     pub initial_blocks: Vec<Block>,
+    /// The user wants this message without the signature of its account.
+    pub unsigned: bool,
+    /// The document and selection for which replacing a changed signature was
+    /// asked: choosing again without touching either is the answer.
+    pub replace_asked: Option<(u64, DocSelection)>,
     pub picture_sizes: HashMap<String, (u32, u32)>,
 }
 
@@ -736,6 +741,8 @@ impl DraftSession {
             drag_anchor: None,
             initial_body: init.body,
             initial_blocks,
+            unsigned: false,
+            replace_asked: None,
             picture_sizes,
         };
         s.ensure_layout(600.0);
@@ -1166,11 +1173,14 @@ impl DraftSession {
             return false;
         }
         if self.signature_follows() {
-            let signature = next.signature.chosen(signature::Compose::New);
+            let signature = next.signature.chosen(self.signed_as());
             if let Err(msg) = self.put_signature(signature.as_ref()) {
                 self.status = i18n::tr(msg).to_owned();
                 return false;
             }
+        } else {
+            // Nor does the account after this one bring its own.
+            self.unsigned = true;
         }
         self.account = next.id;
         self.account_gen = self.account_gen.wrapping_add(1);
@@ -2940,9 +2950,10 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             "signature" => {
                 let saved = s.signatures();
                 let pick = arg.parse::<usize>().ok().filter(|n| *n <= saved.len());
-                if let Some(n) = pick {
-                    if let Err(why) = s.put_signature(n.checked_sub(1).map(|i| &saved[i])) {
-                        s.status = i18n::tr(why).to_owned();
+                if let Some(n) = pick.filter(|_| !s.asks_to_replace_signature()) {
+                    match s.put_signature(n.checked_sub(1).map(|i| &saved[i])) {
+                        Ok(()) => s.unsigned = n == 0,
+                        Err(why) => s.status = i18n::tr(why).to_owned(),
                     }
                     need_spell = true;
                 }

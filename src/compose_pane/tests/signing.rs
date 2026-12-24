@@ -107,6 +107,10 @@ fn a_signature_written_over_or_taken_away_stays_that_way() {
     let id = open_draft(start(Compose::New), None);
     handle_action(id, "signature", "0");
     assert_eq!(text(id).trim(), "");
+    // Before typing too, and through an account without one.
+    handle_switch_account(id, 1);
+    handle_switch_account(id, 0);
+    assert_eq!(text(id).trim(), "");
     handle_key_pressed(id, "H", false, false, false);
     handle_switch_account(id, 1);
     assert_eq!(text(id).trim(), "H", "no signature was wanted");
@@ -120,6 +124,60 @@ fn a_signature_written_over_or_taken_away_stays_that_way() {
     let before = text(id);
     handle_switch_account(id, 1);
     assert_eq!(text(id), before);
+}
+
+#[test]
+fn a_signature_changed_in_the_message_is_replaced_only_when_chosen_twice() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _, _) = install_controlled_host(&ui);
+    let id = open_draft(start(Compose::Reply), None);
+    let edit = |id: u64| {
+        with_session(id, |s| {
+            s.doc.move_doc_end(false);
+            s.doc.insert_text(" edited");
+            s.mark_dirty();
+        });
+        text(id)
+    };
+    let status = |id: u64| with_session(id, |s| s.status.clone()).unwrap();
+    let before = edit(id);
+    assert_eq!(before, "\n\n-- \nSam edited");
+    handle_action(id, "signature", "2");
+    assert_eq!(text(id), before, "it asks first");
+    assert!(status(id).contains("Choose again"), "{}", status(id));
+    assert_eq!(with_session(id, |s| s.doc.selection.anchor).unwrap(), DocPos::new(2, 0));
+    handle_action(id, "signature", "2");
+    assert_eq!(text(id), "\n\n-- \nSam", "one signature");
+    assert_eq!(status(id), "");
+    handle_action(id, "undo", "");
+    assert_eq!(text(id), before, "one step back");
+
+    // Anything done in between asks anew; then none is left.
+    handle_action(id, "signature", "0");
+    let before = edit(id);
+    handle_action(id, "signature", "0");
+    assert_eq!(text(id), before);
+    handle_action(id, "signature", "0");
+    assert_eq!(text(id).trim(), "");
+    handle_action(id, "signature", "2");
+    assert_eq!(text(id).matches("-- \n").count(), 1);
+}
+
+#[test]
+fn mail_forwarded_as_a_file_has_the_signature_for_forwards() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _, _) = install_controlled_host(&ui);
+    let mut init = start(Compose::Forward);
+    init.draft_base["attachedMessage"] = json!("m1");
+    init.accounts[1].signature = signatures();
+    let id = open_draft(init, None);
+    assert_eq!(text(id), "\n\n-- \nSam");
+    handle_switch_account(id, 1);
+    assert_eq!(text(id), "\n\n-- \nSam", "the short one there too");
 }
 
 #[test]

@@ -8310,7 +8310,7 @@ impl Workspace {
                 if crate::compose_pane::is_installed() {
                     let mut draft_base = json!({"attachedMessage": id});
                     draft_base["quoted"] = json!(false);
-                    let signed = signatures::sign("Compose", "", self.current(), &mut draft_base);
+                    let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
                     let mut files = vec![crate::compose_pane::SessionFile {
                         id: "original-eml".into(),
                         name: "Original message.eml".into(),
@@ -12886,7 +12886,8 @@ impl Workspace {
     ) -> Result<()> {
         if crate::compose_pane::is_installed() {
             let mut draft_base = draft_base;
-            let signed = signatures::sign("Compose", "", self.current(), &mut draft_base);
+            // Only messages forwarded as files are opened this way.
+            let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
             let body = signed.body;
             let accounts = self.compose_account_choices();
             let session_files = files

@@ -7959,6 +7959,9 @@ msgstr "اكتب التوقيع أولًا."
 msgid "There are too many signatures. Delete one first."
 msgstr "عدد التواقيع كبير جدًا. احذف واحدًا أولًا."
 
+msgid "The signature was changed in this message. Choose again to replace the selected text."
+msgstr "عُدِّل التوقيع في هذه الرسالة. اختر مرة أخرى لاستبدال النص المحدد."
+
 msgid "The pictures of a signature can be 1 MB together at most."
 msgstr "يمكن أن تبلغ صور التوقيع معًا 1 ميغابايت على الأكثر."
 

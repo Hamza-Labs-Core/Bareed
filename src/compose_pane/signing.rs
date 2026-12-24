@@ -126,6 +126,32 @@ impl DraftSession {
             .filter_map(|b| self.doc.find_blocks(&b))
             .max_by_key(|r| (r.start, r.len()))
     }
+    /// Where a signature stands that is none of the accounts' any more: from
+    /// its "-- " line to the end. Quoted text is not in this document.
+    fn changed_signature_at(&self) -> Option<Range<usize>> {
+        let blocks = self.doc.blocks();
+        let start = blocks.iter().rposition(|b| b.text.trim_end() == SEPARATOR.trim_end())?;
+        Some(start..blocks.len())
+    }
+    /// Before a signature changed in the message is replaced: selects what
+    /// would go, and says that choosing again replaces it.
+    pub(super) fn asks_to_replace_signature(&mut self) -> bool {
+        let asked = self.replace_asked.take();
+        if self.signature_at().is_some() {
+            return false;
+        }
+        let Some(range) = self.changed_signature_at() else { return false };
+        if asked == Some((self.doc.revision(), self.doc.selection)) {
+            self.status.clear();
+            return false;
+        }
+        let last = range.end - 1;
+        let end = self.doc.blocks()[last].text.len();
+        self.doc.set_selection(DocSelection { anchor: DocPos::new(range.start, 0), focus: DocPos::new(last, end) });
+        self.replace_asked = Some((self.doc.revision(), self.doc.selection));
+        self.status = i18n::tr("The signature was changed in this message. Choose again to replace the selected text.").to_owned();
+        true
+    }
     /// Nothing was written or formatted since the message was opened.
     pub(super) fn untouched(&self) -> bool {
         same(self.doc.blocks(), &self.initial_blocks)
@@ -134,7 +160,7 @@ impl DraftSession {
     /// if it has none, or takes the signature away. Changes nothing on an error.
     pub(super) fn put_signature(&mut self, saved: Option<&Saved>) -> std::result::Result<(), &'static str> {
         let untouched = self.untouched();
-        let at = self.signature_at();
+        let at = self.signature_at().or_else(|| self.changed_signature_at());
         // Text alone shows no pictures, and brings none along.
         let (blocks, files) = match saved {
             Some(s) => own_pictures(&s.pictures, blocks_of(s, self.doc.plain_text_mode)),
@@ -192,15 +218,27 @@ impl DraftSession {
         }
         Ok(())
     }
+    /// Which of an account's signatures this message has. Replies keep their
+    /// account, so only mail forwarded as files is not new here.
+    pub(super) fn signed_as(&self) -> Compose {
+        let forwards = ["attachedMessage", "attachedMessages"].iter().any(|k| !self.draft_base[*k].is_null());
+        if forwards { Compose::Forward } else { Compose::New }
+    }
     /// The signature for the account `next`, when the message is to change with
     /// it: not when the user took the signature away or wrote over it.
     pub(super) fn signature_follows(&self) -> bool {
+        if self.signature_at().is_some() {
+            return true;
+        }
+        if self.unsigned || self.changed_signature_at().is_some() {
+            return false;
+        }
         let had = self
             .accounts
             .iter()
             .find(|a| a.id == self.account)
-            .is_some_and(|a| a.signature.chosen(Compose::New).is_some());
-        !had || self.untouched() || self.signature_at().is_some()
+            .is_some_and(|a| a.signature.chosen(self.signed_as()).is_some());
+        !had || self.untouched()
     }
 
     /// The request that saves this signature.
