@@ -7498,6 +7498,12 @@ msgstr "الأحدث في الأعلى"
 msgid "Oldest on top"
 msgstr "الأقدم في الأعلى"
 
+msgid "Use in every folder"
+msgstr "تطبيقه على كل المجلدات"
+
+msgid "Every folder now uses this order."
+msgstr "أصبح هذا الترتيب مستخدمًا في كل المجلدات."
+
 msgid "Descending"
 msgstr "تنازلي"
 

@@ -8,7 +8,7 @@ Click a folder in the folder pane. The number next to it is its unread mail.
 
 - **Conversations** switches between one row per conversation and one row per message.
 - The Focused Inbox switch splits the Inbox into **Focused** and **Other**. Choose **Turn off Focused Inbox** to see one list again.
-- **Sort messages** sorts by **Date**, **From**, **To**, **Subject**, **Size**, **Importance**, **Flagged**, **Category**, **Attachments** or **Unread**, in either direction.
+- **Sort messages** sorts by **Date**, **From**, **To**, **Subject**, **Size**, **Importance**, **Flagged**, **Category**, **Attachments** or **Unread**, in either direction. Each folder keeps its own order. **Use in every folder** gives all of them the order you see.
 - **Refresh** syncs now.
 
 Click a row to read it. Clicking a conversation also shows its messages under it.

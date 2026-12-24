@@ -10,10 +10,11 @@ use std::path::Path;
 
 mod local_items;
 mod picking;
+mod sorting;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, local_items::draw, picking::draw];
+const FEATURES: &[Shoot] = &[list, local_items::draw, sorting::draw, picking::draw];
 
 #[test]
 fn feature_shots() {

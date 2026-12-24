@@ -2,7 +2,7 @@
 
 On a Mac, use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>. Where a Mac uses different keys, the table gives them.
 
-Shortcuts for messages do not work while you type in a text box. Shortcuts work with an Arabic keyboard layout too.
+Shortcuts for messages do not work while you type in a text box. Shortcuts work whatever language the keyboard is set to.
 
 Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 
