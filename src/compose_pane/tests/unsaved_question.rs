@@ -484,6 +484,20 @@ fn drafts_are_saved_at_once_when_the_session_ends() {
     assert_eq!(jobs.borrow().len(), 2);
 }
 
+/// The last save, after the event loop, must not bring back what was given up.
+#[test]
+fn a_discarded_draft_is_not_saved_at_the_end() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Given up");
+    close_all();
+    assert!(session_ends(&jobs, stored));
+    assert!(jobs.borrow().is_empty());
+}
+
 #[test]
 fn what_was_written_during_a_save_is_saved_when_the_session_ends() {
     let _lock = lock_ui_test();

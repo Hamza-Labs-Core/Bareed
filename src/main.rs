@@ -413,6 +413,8 @@ static COMPOSE_DONE: Mutex<std::collections::VecDeque<ComposeDone>> =
 fn compose_done() -> std::sync::MutexGuard<'static, std::collections::VecDeque<ComposeDone>> {
     COMPOSE_DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+/// The window has gone, and the last save of the drafts is over: nobody hears of a job now.
+static NOBODY_HEARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Tells the window about the jobs of drafts that ended, in their order.
 fn tell_compose_done(ui: &Desktop) {
     loop {
@@ -3463,8 +3465,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     });
                     drop(running);
                     // Usually told by the event loop. At the end of the session it
-                    // stands still, and `keep_drafts_now` tells it instead.
-                    if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err() {
+                    // stands still or is over, and `keep_drafts_now` tells it instead.
+                    if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err()
+                        && NOBODY_HEARS.load(std::sync::atomic::Ordering::Acquire)
+                    {
                         compose_done().clear();
                     }
                 });
@@ -4689,6 +4693,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
     });
     let ran = slint::run_event_loop();
+    // The window can end by itself, for example when the desktop takes the display away.
+    // Every way out of the app closes the drafts first, so what is open here is not saved.
+    keep_drafts_now(&ui, Duration::from_secs(10));
+    NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
+    compose_done().clear();
     viewer_pane::close_all();
     compose_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
