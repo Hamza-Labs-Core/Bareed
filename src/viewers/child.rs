@@ -1026,11 +1026,13 @@ pub struct Options {
     pub gone: Arc<AtomicBool>,
     /// Which engines the process the tests start should have.
     pub mode: &'static str,
+    /// Work nobody waits for: the process gives way to everything else.
+    pub background: bool,
 }
 
 impl Options {
     pub fn new(closed: Arc<AtomicBool>) -> Options {
-        Options { limits: Limits::default(), closed, gone: Arc::new(AtomicBool::new(false)), mode: "real" }
+        Options { limits: Limits::default(), closed, gone: Arc::new(AtomicBool::new(false)), mode: "real", background: false }
     }
 }
 
@@ -1038,6 +1040,9 @@ impl Options {
 pub fn opener(options: Options) -> Opener {
     Box::new(move |kind, name, bytes| {
         let pipes = start(options.mode)?;
+        if let Some(process) = pipes.process.as_ref().filter(|_| options.background) {
+            process.give_way();
+        }
         let limits = options.limits;
         let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;
         let again = Again { options: options.clone(), kind, name: name.to_owned(), bytes, left: std::cell::Cell::new(1) };
@@ -1139,6 +1144,18 @@ pub struct Process {
 }
 
 impl Process {
+    /// Lets every other program have the processor first. One that cannot
+    /// be told so works as usual.
+    fn give_way(&self) {
+        #[cfg(unix)]
+        unsafe {
+            // It leads a group of its own, so this reaches all its threads.
+            libc::setpriority(libc::PRIO_PGRP, self.child.id(), 10);
+        }
+        #[cfg(windows)]
+        jail::give_way(&self.handle);
+    }
+
     /// Ends it now, and anything it started, and waits until it is gone.
     fn end(&mut self) {
         #[cfg(target_os = "macos")]
@@ -1347,7 +1364,7 @@ mod jail {
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList,
-        OpenProcess, OpenProcessToken, ResumeThread,
+        OpenProcess, OpenProcessToken, ResumeThread, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
         TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES,
@@ -1768,6 +1785,12 @@ mod jail {
                 return None;
             }
             Some(job)
+        }
+    }
+
+    pub fn give_way(process: &OwnedHandle) {
+        unsafe {
+            SetPriorityClass(process.as_raw_handle(), BELOW_NORMAL_PRIORITY_CLASS);
         }
     }
 

@@ -2,12 +2,19 @@
 //! time, so that the search finds them. See `store::file_text` for what is
 //! kept and `viewers::reading` for how a file is read. Only files already on
 //! this computer are read: nothing is downloaded for it.
+//!
+//! It is not to be noticed: it stops while the person types, clicks or
+//! scrolls, rests after each file as long as the file took, and its process
+//! gives way to every other program. A file that hangs or crashes is left
+//! out for good after its second try (see `Store::next_waiting_files`).
 use crate::holders::Holder;
 use crate::store::{Store, Waiting};
 use crate::viewers::{Kind, Refusal};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// How a file is read: `viewers::reading::read_words`, or a test's own way.
@@ -18,6 +25,29 @@ type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Result<(String, bool), Refusa
 const LOOK: Duration = Duration::from_secs(5);
 const LATER: Duration = Duration::from_secs(60);
 const LATEST: Duration = Duration::from_secs(30 * 60);
+/// How long the person must have done nothing in Bareed.
+const QUIET: Duration = Duration::from_secs(3);
+/// The longest rest after a file.
+const REST: Duration = Duration::from_secs(10);
+/// Closing Bareed sooner than this into a message says nothing about it.
+const LONG: Duration = Duration::from_secs(10);
+
+/// When the person last did something, in milliseconds since `begun`.
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+fn begun() -> Instant {
+    static BEGUN: OnceLock<Instant> = OnceLock::new();
+    *BEGUN.get_or_init(Instant::now)
+}
+
+/// The person typed, clicked or scrolled in one of Bareed's windows.
+pub fn person_is_active() {
+    ACTIVE.store(begun().elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+fn person_is_quiet() -> bool {
+    begun().elapsed().saturating_sub(Duration::from_millis(ACTIVE.load(Ordering::Relaxed))) >= QUIET
+}
 
 /// How a round of reading ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +65,22 @@ pub enum Round {
 /// Reads what waits until `cancelled`. Runs on the indexing thread, which
 /// has nothing else left to do.
 pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
+    let took = Cell::new(Duration::ZERO);
     let read = |kind: Kind, name: &str, bytes: Vec<u8>| {
-        crate::viewers::reading::read_words(kind, name, bytes, cancelled)
+        let since = Instant::now();
+        let words = crate::viewers::reading::read_words(kind, name, bytes, cancelled);
+        took.set(took.get() + since.elapsed());
+        words
+    };
+    let quiet = || {
+        let (since, rest) = (Instant::now(), took.take().min(REST));
+        while !cancelled() && (since.elapsed() < rest || !person_is_quiet()) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     };
     let mut later = LATER;
     loop {
-        let pause = match round(&|| store.upgrade(), &read, cancelled) {
+        let pause = match round(&|| store.upgrade(), &read, &quiet, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
                 later = LATER;
@@ -69,11 +109,18 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
 
 /// Reads everything that waits now. The store is held only between files,
 /// never while one is read, so that closing Bareed waits for none; `store`
-/// says None once it is closed.
-pub fn round<S: Deref<Target = Store>>(store: &dyn Fn() -> Option<S>, read: Read, cancelled: &dyn Fn() -> bool) -> crate::Result<Round> {
+/// says None once it is closed. `quiet` returns when it is time for the
+/// next message.
+pub fn round<S: Deref<Target = Store>>(
+    store: &dyn Fn() -> Option<S>,
+    read: Read,
+    quiet: &dyn Fn(),
+    cancelled: &dyn Fn() -> bool,
+) -> crate::Result<Round> {
     let mut skip = HashSet::new();
     let mut kept = 0usize;
     let ended = loop {
+        quiet();
         if cancelled() {
             break Round::Closed;
         }
@@ -89,13 +136,19 @@ pub fn round<S: Deref<Target = Store>>(store: &dyn Fn() -> Option<S>, read: Read
             continue;
         };
         let place = (waiting.account.clone(), waiting.id.clone());
-        let found = match read_files(&mut waiting, read) {
-            Ok(found) => found,
-            Err(ended) => break if cancelled() { Round::Closed } else { ended },
-        };
+        let since = Instant::now();
+        let found = read_files(&mut waiting, read);
         let Some(db) = store() else { break Round::Closed };
         let _hold = db.holders.hold(Holder::SearchIndex);
-        if found.slow && db.try_files_again(&waiting)? {
+        if let Some(ended) = found.ended {
+            let closing = cancelled();
+            // The try does not count, unless the file seems to hang.
+            if !found.slow && !(closing && since.elapsed() > LONG) {
+                db.files_not_tried(&waiting)?;
+            }
+            break if closing { Round::Closed } else { ended };
+        }
+        if found.slow && waiting.may_try_again() {
             skip.insert(place);
             continue;
         }
@@ -117,22 +170,42 @@ struct Found {
     texts: Vec<(String, String)>,
     /// A file took too long.
     slow: bool,
+    /// Why the files were not read to the end.
+    ended: Option<Round>,
 }
 
-fn read_files(waiting: &mut Waiting, read: Read) -> Result<Found, Round> {
-    let mut found = Found { texts: vec![], slow: false };
+fn read_files(waiting: &mut Waiting, read: Read) -> Found {
+    let mut found = Found { texts: vec![], slow: false, ended: None };
     for (name, bytes) in std::mem::take(&mut waiting.files) {
         // Its contents may not be what its name says.
         let Ok(kind) = crate::viewers::detect(&name, &bytes) else { continue };
         match read(kind, &name, bytes) {
             Ok((text, _)) => found.texts.push((name, text)),
-            Err(Refusal::Busy | Refusal::Cancelled) => return Err(Round::Later),
-            Err(Refusal::Unsealed) => return Err(Round::Unable),
+            Err(Refusal::Busy | Refusal::Cancelled) => found.ended = Some(Round::Later),
+            Err(Refusal::Unsealed) => found.ended = Some(Round::Unable),
             Err(Refusal::TooSlow) => found.slow = true,
             // Damaged, locked with a password or too much for the engine:
             // it has no words to find, and is not tried again.
             Err(_) => {}
         }
+        if found.ended.is_some() {
+            break;
+        }
     }
-    Ok(found)
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_waits_until_the_person_is_quiet() {
+        person_is_active();
+        assert!(!person_is_quiet());
+        // Closing does not wait for that.
+        let since = Instant::now();
+        run(&Weak::new(), &|| true);
+        assert!(since.elapsed() < QUIET);
+    }
 }

@@ -11,8 +11,9 @@ use crate::viewers::Kind;
 /// The most text kept from the files of one message, and the most files read.
 pub const MESSAGE_TEXT: usize = 1 << 20;
 const MESSAGE_FILES: usize = 20;
-/// How often a message whose files took too long is tried.
-const TRIES: u8 = 3;
+/// How often the files of a message are tried. Each try is counted before it
+/// begins, so that a file that takes Bareed down with it counts as well.
+const TRIES: u8 = 2;
 /// Summaries looked at in one go for mail stored by an earlier version.
 const OLDER_AT_ONCE: usize = 500;
 /// The text of a result's preview line before the word found, and in all.
@@ -26,6 +27,15 @@ pub struct Waiting {
     mark: String,
     /// The name and contents of each.
     pub files: Vec<(String, Vec<u8>)>,
+    /// This try, from 1.
+    tried: u8,
+}
+
+impl Waiting {
+    /// Whether files that took too long are read once more, later.
+    pub fn may_try_again(&self) -> bool {
+        self.tried < TRIES
+    }
 }
 
 /// Whether a file is here and of a kind that has words.
@@ -231,6 +241,7 @@ impl Store {
     }
 
     /// The next message whose files wait to be read, past those in `skip`.
+    /// One that was tried often enough without an end is left out for good.
     pub fn next_waiting_files(&self, skip: &std::collections::HashSet<(String, String)>) -> Result<Option<Waiting>> {
         for row in self.rows(key(&["filequeue"])) {
             let (k, _) = row?;
@@ -247,7 +258,16 @@ impl Store {
                 let read = tx.get(key(&["filemark", &account, &id]))?;
                 match (msg, mark) {
                     (Some(msg), Some(mark)) if read.as_deref().and_then(|m| m.get(1..)) != Some(mark.as_bytes()) => {
-                        Ok(Some((msg, mark)))
+                        let tried = tx.get(&k)?.and_then(|n| n.first().copied()).unwrap_or(0) + 1;
+                        if tried > TRIES {
+                            tx.put(key(&["filemark", &account, &id]), [&[0u8][..], mark.as_bytes()].concat())?;
+                            tx.delete(&k)?;
+                            tx.commit()?;
+                            return Ok(None);
+                        }
+                        tx.put(&k, [tried])?;
+                        tx.commit()?;
+                        Ok(Some((msg, mark, tried)))
                     }
                     // It is gone, it has no such files, or they were read.
                     _ => {
@@ -257,26 +277,22 @@ impl Store {
                     }
                 }
             })?;
-            let Some((msg, mark)) = found else { continue };
+            let Some((msg, mark, tried)) = found else { continue };
             let files = readable_files(&msg).filter_map(|file| crate::attachments::decode(file).ok()).collect();
-            return Ok(Some(Waiting { account, id, mark, files }));
+            return Ok(Some(Waiting { account, id, mark, files, tried }));
         }
         Ok(None)
     }
 
-    /// Files that took too long are read again later, a few times. False
-    /// when they were tried often enough.
-    pub fn try_files_again(&self, waiting: &Waiting) -> Result<bool> {
+    /// Something else came first: this try does not count.
+    pub fn files_not_tried(&self, waiting: &Waiting) -> Result<()> {
         let queue = key(&["filequeue", &waiting.account, &waiting.id]);
         self.retrying(|| {
             let tx = self.tx();
-            let tried = tx.get_for_update(&queue, true)?.and_then(|n| n.first().copied()).unwrap_or(0) + 1;
-            if tried >= TRIES {
-                return Ok(false);
+            if tx.get_for_update(&queue, true)?.is_some() {
+                tx.put(&queue, [waiting.tried - 1])?;
             }
-            tx.put(&queue, [tried])?;
-            tx.commit()?;
-            Ok(true)
+            Ok(tx.commit()?)
         })
     }
 
@@ -309,7 +325,11 @@ impl Store {
                 return Ok(tx.commit()?);
             };
             if self.file_mark(&msg).as_deref() != Some(waiting.mark.as_str()) {
-                return Ok(());
+                // Nothing was wrong with the files: the tries start again.
+                if tx.get_for_update(key(&["filequeue", account, id]), true)?.is_some() {
+                    tx.put(key(&["filequeue", account, id]), [0u8])?;
+                }
+                return Ok(tx.commit()?);
             }
             tx.put(key(&["filemark", account, id]), &mark)?;
             tx.delete(key(&["filequeue", account, id]))?;

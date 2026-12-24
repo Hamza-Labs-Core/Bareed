@@ -67,9 +67,10 @@ impl<'a> Words<'a> {
 }
 
 /// The words of a file, and whether it has more than these. Waits its turn:
-/// [`Refusal::Busy`] while a file is being shown or printed, so that the
-/// reader never waits for the search. `cancelled` is asked all along, and
-/// ends the engine process. Call it off the UI thread.
+/// [`Refusal::Busy`] while a file is being shown or printed, and
+/// [`Refusal::Cancelled`] once one is opened meanwhile, so that the reader
+/// never waits for the search. `cancelled` is asked all along, and ends the
+/// engine process. Call it off the UI thread.
 pub fn read_words(
     kind: Kind,
     name: &str,
@@ -80,7 +81,8 @@ pub fn read_words(
         return Err(Refusal::Busy);
     }
     let closed = Arc::new(AtomicBool::new(false));
-    read_words_with(child::opener(child::Options::new(closed.clone())), closed, kind, name, bytes, cancelled)
+    let options = child::Options { background: true, ..child::Options::new(closed.clone()) };
+    read_words_with(child::opener(options), closed, kind, name, bytes, &|| cancelled() || engines_room().busy())
 }
 
 /// As [`read_words`], with the engine given. `closed` ends it.
