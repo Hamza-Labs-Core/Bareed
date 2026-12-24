@@ -1280,7 +1280,9 @@ fn clicks_under_the_folders_leave_the_keys_to_the_folder_pane() {
     let keys = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let log = keys.clone();
     v.ui.on_folder_key(move |t, k| log.borrow_mut().push(format!("{t} {k}")));
-    v.ui.on_folder_context(|_| ModelRc::default());
+    v.ui.on_folder_context(|_| {
+        ModelRc::new(VecModel::from(vec![FolderAction { id: "Rename".into(), text: "Rename".into(), enabled: true, ..Default::default() }]))
+    });
     v.ui.on_select_folder(|_| {});
     shown(&v);
     let click = |position, button| {
@@ -1299,8 +1301,13 @@ fn clicks_under_the_folders_leave_the_keys_to_the_folder_pane() {
     let (projects, next) = (at(&v, "Projects"), at(&v, "Projects/2026"));
     for clicks in 0..4 {
         keys.borrow_mut().clear();
-        // Right-click: the pane has the keys, on this folder.
+        // A right-click opens the menu; closed, it leaves the keys to the
+        // pane, on this folder.
         click(row(&v, "Projects"), PointerEventButton::Right);
+        assert_eq!(v.ui.get_folder_menu().row_count(), 1);
+        press_keys(&v, &[Key::Escape.into()]);
+        update_timers_and_animations();
+        assert_eq!(v.ui.get_folder_menu().row_count(), 0);
         for _ in 0..clicks {
             click(empty, PointerEventButton::Left);
         }
