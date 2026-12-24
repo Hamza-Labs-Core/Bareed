@@ -49,7 +49,11 @@ impl Filter {
     pub fn nested(&self) -> impl Iterator<Item = &Filter> {
         self.any.iter().flatten().chain(&self.not)
     }
-    /// Says which addresses are the mailbox's own, in lower case.
+    /// Whether `to:me` is asked for, also in an `OR` or left out.
+    pub fn asks_for_me(&self) -> bool {
+        self.to_me || self.nested().any(Filter::asks_for_me)
+    }
+    /// Says which addresses are the mailbox's own, normalized.
     pub fn sent_from(&mut self, own: &[String]) {
         self.own = own.to_vec();
         for f in self.any.iter_mut().flatten().chain(&mut self.not) {

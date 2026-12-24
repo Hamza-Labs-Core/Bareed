@@ -1239,3 +1239,24 @@ fn or_not_sizes_files_and_hidden_recipients() {
     seen.dedup();
     assert_eq!(seen.len(), 120);
 }
+
+#[test]
+fn a_whole_address_and_to_me_match_exactly() {
+    let (_tmp, s) = mailbox();
+    s.save_config("a", &json!({"id":"a","provider":"imap","email":"me@x.test","aliases":["Sales@x.test"],"folders":[]})).unwrap();
+    let to = |own: &str| json!([{"emailAddress":{"name":"","address":own}}]);
+    for (id, from, address) in [("j", "Joann", "me@x.test"), ("k", "Kim", "sales@x.test"), ("l", "Leo", "presales@x.test")] {
+        let mut m = message("Inbox", "Hello", from, "Bo", "2026-04-01T12:00:00Z", true, false, false);
+        m["toRecipients"] = to(address);
+        m["ccRecipients"] = to("joann@x.test");
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    let all = Scope::All;
+    assert_eq!(ids(&s, &all, "from:ann@x.test"), ["1", "3"], "not joann@x.test");
+    assert_eq!(ids(&s, &all, "from:joann@x.test"), ["j"]);
+    assert_eq!(ids(&s, &all, "to:sales@x.test"), ["k"]);
+    assert!(ids(&s, &all, "cc:ann@x.test").is_empty());
+    let mut mine = ids(&s, &all, "to:me");
+    mine.sort();
+    assert_eq!(mine, ["j", "k"], "the other address of the account too, and no part of one");
+}
