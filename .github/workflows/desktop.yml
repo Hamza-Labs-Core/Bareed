@@ -101,7 +101,8 @@ jobs:
         run: cargo rustc --release --locked --lib --features fuzz-lib -- --emit=metadata
       # Run the ordinary suite without a password service. Only the isolated
       # vault tests and the release smoke test need the system store.
-      - if: runner.os == 'Linux'
+      - id: linux-tests
+        if: runner.os == 'Linux'
         run: |
           BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
@@ -126,8 +127,10 @@ jobs:
           cargo xtask smoke
       # The app in a program of its own, ended by the signal of a shutdown just after
       # something was written in a draft. Another program then looks for the draft.
+      # This and the pictures below also run after a failed test above: they do not
+      # depend on it, and one run then shows all that is wrong. The job stays failed.
       - name: End the session with an open draft
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
         timeout-minutes: 10
         env:
           BAREED_SESSION_END: test
@@ -138,7 +141,8 @@ jobs:
           cat "$log"
           grep -q 'the draft was in the mailbox after a shutdown' "$log"
       - name: Render website pictures at 1440x900 and 2x scale
-        if: runner.os == 'Linux'
+        id: website-pictures
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
         env:
           BAREED_WEBSITE_SHOTS: ${{ runner.temp }}/website
         run: |
@@ -153,14 +157,15 @@ jobs:
             done
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.website-pictures.outcome == 'success' }}
         with:
           name: bareed-website
           path: ${{ runner.temp }}/website/*.png
           if-no-files-found: error
       # What a pull request changed on screen, for its review.
       - name: Render feature pictures at 2x scale
-        if: runner.os == 'Linux'
+        id: feature-pictures
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
         env:
           BAREED_FEATURE_SHOTS: ${{ runner.temp }}/features
         run: |
@@ -169,7 +174,7 @@ jobs:
             cargo test --release --locked -j 2 --bin bareed-desktop feature_shots -- --test-threads=1
           '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.feature-pictures.outcome == 'success' }}
         with:
           name: bareed-features
           path: ${{ runner.temp }}/features/*.png

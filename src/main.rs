@@ -545,16 +545,18 @@ fn failure_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
         return "local storage refused it";
     }
     let text = error.to_string();
-    [
+    for known in [
         "Account not found",
         "Draft no longer exists.",
         store::STALE_DRAFT,
         "Malformed draft.",
         "Background task failed unexpectedly.",
-    ]
-    .into_iter()
-    .find(|known| text == i18n::tr_str(known))
-    .unwrap_or("another reason, which the window shows")
+    ] {
+        if text == i18n::tr_str(known) {
+            return known;
+        }
+    }
+    "another reason, which the window shows"
 }
 #[test]
 fn the_log_tells_why_a_draft_was_not_saved_and_nothing_private() {
