@@ -63,6 +63,9 @@ const AUTOSAVE_IDLE: Duration = Duration::from_secs(3);
 /// Someone who types without such a pause is not left unsaved for longer than this,
 /// and the time to the next check: a crash takes about 15 seconds of typing at most.
 const AUTOSAVE_LIMIT: Duration = Duration::from_secs(10);
+/// The same for a draft with more than `LARGE_FILES` attached: each save writes them all again.
+const AUTOSAVE_LIMIT_LARGE: Duration = Duration::from_secs(55);
+const LARGE_FILES: u64 = 5 << 20;
 /// Idle debounce window before queuing a background document spellcheck.
 const SPELL_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -553,6 +556,9 @@ pub struct DraftSession {
     pub provider: String,
     pub accounts: Vec<ComposeAccountChoice>,
     pub can_switch_account: bool,
+    /// The draft was opened with a choice of accounts. Their row keeps its height when
+    /// the choice ends, so that the text does not move under someone who types.
+    from_row: bool,
     pub draft_id: Option<String>,
     pub draft_base: Value,
     pub committed_recipients: [Vec<String>; 3],
@@ -597,6 +603,8 @@ pub struct DraftSession {
     pub last_edit: Instant,
     /// Since when there are changes that no save has taken along.
     unsaved_since: Option<Instant>,
+    /// A save was due while the input method had an unfinished word: it follows the word.
+    save_after_word: bool,
     pub autosave_note: String,
     pub status: String,
     pub scheduling: bool,
@@ -697,6 +705,7 @@ impl DraftSession {
             provider: init.provider,
             accounts: init.accounts,
             can_switch_account: init.can_switch_account,
+            from_row: init.can_switch_account,
             draft_id: init.draft_id,
             draft_base: init.draft_base,
             committed_recipients: [to_c, cc_c, bcc_c],
@@ -738,6 +747,7 @@ impl DraftSession {
             lifecycle: DraftLifecycle::default(),
             last_edit: Instant::now(),
             unsaved_since: None,
+            save_after_word: false,
             autosave_note: String::new(),
             status: init.initial_status,
             scheduling: false,
@@ -864,6 +874,44 @@ impl DraftSession {
         self.last_edit = now;
         self.autosave_note = i18n::tr("Unsaved changes").to_owned();
         self.discard_confirm = false;
+    }
+
+    /// A save has just taken all changes along.
+    fn changes_taken(&mut self) {
+        self.unsaved_since = None;
+        self.save_after_word = false;
+    }
+
+    /// Whether it is time to save by itself: after a pause, or when changes have waited long.
+    fn autosave_due(&self) -> bool {
+        let limit = if self.bytes > LARGE_FILES { AUTOSAVE_LIMIT_LARGE } else { AUTOSAVE_LIMIT };
+        self.last_edit.elapsed() >= AUTOSAVE_IDLE
+            || self.unsaved_since.is_some_and(|since| since.elapsed() >= limit)
+    }
+
+    /// Begins an automatic save, unless the draft waits for something else.
+    fn begin_autosave(&mut self) -> Option<(u64, String, Value, Vec<Arc<Picked>>)> {
+        if self.key_change.is_some()
+            || self.is_signature()
+            || self.pending_close_after_attach
+            || self.pending_send_after_attach.is_some()
+            || !self.lifecycle.can_start_autosave(self.attaching, self.discard_confirm, false)
+        {
+            return None;
+        }
+        if self.doc.is_composing() {
+            self.save_after_word = true;
+            return None;
+        }
+        // N3: always reconcile inline picture references before every attachment plan.
+        self.sync_inline_pictures();
+        let (req, new_file_ids) = self.build_job("draft", true, None);
+        if !self.lifecycle.begin_save(true, self.account.clone(), self.account_gen, new_file_ids, false) {
+            return None;
+        }
+        self.changes_taken();
+        self.autosave_note = i18n::tr("Saving…").to_owned();
+        Some((self.id, self.account.clone(), req, self.held_files()))
     }
 
     pub fn held_files(&self) -> Vec<Arc<Picked>> {
@@ -1762,22 +1810,7 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Commit(text) => {
-                        let committed_ok = with_session(id, |s| match s.doc.try_ime_commit(text) {
-                            Ok(()) => {
-                                s.sync_inline_pictures();
-                                s.mark_dirty();
-                                true
-                            }
-                            Err(e) => {
-                                s.status = i18n::tr(e).to_owned();
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                        refresh_session(id);
-                        if committed_ok {
-                            queue_spell_debounced(id);
-                        }
+                        ime_committed(id, text);
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Disabled => {
@@ -1791,6 +1824,33 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
             _ => EventResult::Propagate,
         }
     });
+}
+
+/// The input method has finished a word. A save that waited for it follows at once: the
+/// next word may have begun before the next look at the drafts.
+fn ime_committed(id: u64, text: &str) {
+    let save_now = with_session(id, |s| match s.doc.try_ime_commit(text) {
+        Ok(()) => {
+            s.sync_inline_pictures();
+            s.mark_dirty();
+            Some(std::mem::take(&mut s.save_after_word))
+        }
+        Err(e) => {
+            s.status = i18n::tr(e).to_owned();
+            None
+        }
+    })
+    .flatten();
+    refresh_session(id);
+    if save_now.is_some() {
+        queue_spell_debounced(id);
+    }
+    if save_now == Some(true) {
+        if let Some((id, account, req, files)) = with_session(id, |s| s.begin_autosave()).flatten() {
+            refresh_session(id);
+            run_job(id, account, req, files, true);
+        }
+    }
 }
 
 /// Opens a new draft inline in the reading pane (keeping any existing drafts open as tabs).
@@ -2065,7 +2125,7 @@ fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
                 new_file_ids,
                 false,
             ) {
-                session.unsaved_since = None;
+                session.changes_taken();
                 jobs.push((session.id, session.account.clone(), req, session.held_files()));
             }
         }
@@ -2832,42 +2892,7 @@ fn remove_session(id: u64) {
 pub(crate) fn tick_autosave() {
     let candidates: Vec<(u64, String, Value, Vec<Arc<Picked>>)> = SESSIONS.with(|s| {
         let mut list = s.borrow_mut();
-        let mut jobs = Vec::new();
-        for session in list.iter_mut() {
-            if session.key_change.is_none()
-                && !session.is_signature()
-                && !session.pending_close_after_attach
-                && session.pending_send_after_attach.is_none()
-                && session.lifecycle.can_start_autosave(
-                    session.attaching,
-                    session.discard_confirm,
-                    session.doc.is_composing(),
-                )
-                && (session.last_edit.elapsed() >= AUTOSAVE_IDLE
-                    || session.unsaved_since.is_some_and(|since| since.elapsed() >= AUTOSAVE_LIMIT))
-            {
-                // N3: always reconcile inline picture references before every attachment plan.
-                session.sync_inline_pictures();
-                let (req, new_file_ids) = session.build_job("draft", true, None);
-                if session.lifecycle.begin_save(
-                    true,
-                    session.account.clone(),
-                    session.account_gen,
-                    new_file_ids,
-                    false,
-                ) {
-                    session.unsaved_since = None;
-                    session.autosave_note = i18n::tr("Saving…").to_owned();
-                    jobs.push((
-                        session.id,
-                        session.account.clone(),
-                        req,
-                        session.held_files(),
-                    ));
-                }
-            }
-        }
-        jobs
+        list.iter_mut().filter(|s| s.autosave_due()).filter_map(DraftSession::begin_autosave).collect()
     });
 
     for (id, account, req, files) in candidates {
@@ -2986,7 +3011,7 @@ fn trigger_save(id: u64, close_after_save: bool) {
         ) {
             return None;
         }
-        s.unsaved_since = None;
+        s.changes_taken();
         s.autosave_note = i18n::tr("Saving…").to_owned();
         s.discard_confirm = false;
         Some((s.account.clone(), req, s.held_files()))
@@ -5300,6 +5325,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             can_switch_account: s.can_switch_account
                 && s.draft_id.is_none()
                 && !s.lifecycle.has_active_io(),
+            from_row: s.from_row,
             account_index,
             to: s.recipient_inputs[0].as_str().into(),
             cc: s.recipient_inputs[1].as_str().into(),

@@ -6,7 +6,7 @@ Press <kbd>Ctrl+N</kbd>, or choose **New mail**.
 
 ## Fill in the message
 
-- **From** is the account you send from. You can change it while you write. The signature changes with it, as long as you have not edited or removed it.
+- **From** is the account you send from. Choose it first: you can change it in a new message until Bareed saves the draft for the first time, a few seconds after you start writing. The signature changes with it, as long as you have not edited or removed it.
 - Type names or addresses in **To**. Choose **Cc/Bcc** to show **Cc** and **Bcc**.
 - Type the **Subject**.
 - Write the **Message body**.
@@ -82,7 +82,7 @@ Microsoft accounts send on time even when Bareed is closed. With other accounts,
 
 ## Drafts
 
-- Bareed saves a draft by itself a few seconds after you stop typing, and about every 15 seconds while you keep typing. To save at once, press <kbd>Ctrl+S</kbd> or choose **Save draft**.
+- Bareed saves a draft by itself a few seconds after you stop typing, and about every 15 seconds while you keep typing (about every minute if more than 5 MB of files are attached). To save at once, press <kbd>Ctrl+S</kbd> or choose **Save draft**.
 - Drafts are in the **Drafts** folder, on this computer. You do not see them on your phone or on another computer. In a Proton account, a draft you save yourself is also saved with Proton.
 - Open drafts are next to your mail, each in its own tab. **Pop out to window** gives a draft its own window. **Dock in reading pane** brings it back.
 - A reply opens with the cursor at the top of the text, a new message or a forward with the cursor in **To**. While you write, no key deletes, archives or moves the mail in the list.

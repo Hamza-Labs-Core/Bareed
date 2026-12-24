@@ -211,6 +211,16 @@ fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
     status(c)
 }
 
+/// The tests can give the key of a mailbox to a program they start. A program for people
+/// must not know that way: its key comes from the system only.
+fn no_test_key(program: &[u8]) -> Result {
+    let name = b"BAREED_TEST_MAILBOX_KEY";
+    if program.windows(name.len()).any(|part| part == name) {
+        return Err("the built program reads BAREED_TEST_MAILBOX_KEY: it was built for tests".into());
+    }
+    Ok(())
+}
+
 /// Bundle target/release/bareed-desktop the way each platform expects.
 fn package(target: &str) -> Result {
     let version = version()?;
@@ -218,6 +228,7 @@ fn package(target: &str) -> Result {
     let dir = Path::new("dist").join(&name);
     fs::create_dir_all(&dir)?;
     let built = format!("target/release/bareed-desktop{}", exe(target));
+    no_test_key(&fs::read(&built).map_err(|e| format!("{built}: {e}"))?)?;
     let assets = match target {
         "macos-arm64" => {
             let contents = dir.join("Bareed.app/Contents");
@@ -1753,6 +1764,16 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_takes_the_key_of_the_tests_is_not_packaged() {
+        assert!(no_test_key(b"").is_ok());
+        assert!(no_test_key(b"\0BAREED_TEST_MAILBOX\0_KEY").is_ok());
+        assert!(no_test_key(b"\x7fELF\0BAREED_TEST_MAILBOX_KEY\0").is_err());
+        // The name is the one the tests use.
+        let vault = include_str!("../../src/vault.rs");
+        assert!(no_test_key(vault.as_bytes()).is_err());
+    }
 
     #[test]
     fn versions_and_hex_round_trip() {

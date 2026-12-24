@@ -950,3 +950,197 @@ fn a_draft_that_cannot_be_saved_is_missing_when_the_session_ends() {
     assert_eq!(with_session(id, |s| s.subject.clone()).unwrap(), "Kept here");
     assert!(has_unsaved_drafts());
 }
+
+/// The composition the input method has in the field with the keyboard, or its end.
+fn compose_in_field<W: Writing>(w: &W, unfinished: &str, finished: &str) {
+    use i_slint_core::input::{InternalKeyEvent, KeyEventType};
+    let mut e = InternalKeyEvent::default();
+    e.event_type = if finished.is_empty() { KeyEventType::UpdateComposition } else { KeyEventType::CommitComposition };
+    e.preedit_text = unfinished.into();
+    e.key_event.text = finished.into();
+    w.window().dispatch_event(WindowEvent::internal(e));
+    update_timers_and_animations();
+}
+
+/// The unfinished word in the field that has the keyboard.
+fn unfinished<W: Writing>(w: &W) -> String {
+    let field = i_slint_core::window::WindowInner::from_pub(w.window()).focus_item.borrow().upgrade();
+    let input = field.and_then(|item| item.downcast::<i_slint_core::items::TextInput>());
+    input.expect("a field has the keyboard").as_pin_ref().preedit_text().to_string()
+}
+
+/// With the first save the account cannot be changed any more. The fields and the text
+/// stay where they are, as someone may be typing.
+fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    jobs.borrow_mut().clear();
+    w.click_in("Message body");
+    w.type_text("qz");
+    let places = || ["To", "Subject", "Message body"].map(|label| w.named(label).absolute_position().y);
+    let before = places();
+    assert!(with_session(id, |s| s.can_switch_account && s.draft_id.is_none()).unwrap());
+    left_alone(id);
+    tick_autosave();
+    update_timers_and_animations();
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(places(), before, "while it is saved");
+    on_job_done(id, "draft", true, stored(&json!({})));
+    update_timers_and_animations();
+    assert!(!with_session(id, |s| s.can_switch_account).unwrap());
+    assert_eq!(places(), before, "after it");
+}
+
+#[test]
+fn the_text_does_not_move_when_the_first_save_begins() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    nothing_moves_with_the_first_save(&ui, id, &jobs);
+    remove_session(id);
+
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    update_timers_and_animations();
+    nothing_moves_with_the_first_save(&win, id, &jobs);
+}
+
+/// Each save writes the attached files again, so with large ones fewer are made while
+/// someone types. The save after a pause comes as soon as ever.
+#[test]
+fn large_files_are_saved_less_often_while_typing_goes_on() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let unsaved_for = |id: u64, seconds: u64| {
+        handle_field_edited(id, "subject", &format!("After {seconds} seconds"));
+        with_session(id, |s| s.unsaved_since = Some(Instant::now() - Duration::from_secs(seconds)));
+        tick_autosave();
+    };
+    for (size, large) in [(LARGE_FILES, false), (LARGE_FILES + 1, true)] {
+        jobs.borrow_mut().clear();
+        let id = open_draft(draft(), None);
+        let file = Arc::new(Picked { id: "f1".into(), name: "a.txt".into(), bytes: vec![b'a'; size as usize] });
+        with_session(id, |s| s.attaching += 1);
+        finish_files_attach(id, vec![file], vec![]);
+        assert_eq!(with_session(id, |s| s.bytes), Some(size));
+
+        unsaved_for(id, 20);
+        assert_eq!(jobs.borrow().len(), usize::from(!large), "{size} bytes");
+        if large {
+            unsaved_for(id, 50);
+            assert!(jobs.borrow().is_empty());
+            unsaved_for(id, 56);
+            assert_eq!(jobs.borrow().len(), 1);
+        }
+        on_job_done(id, "draft", true, stored(&json!({})));
+
+        handle_field_edited(id, "subject", "A pause");
+        tick_autosave();
+        assert_eq!(jobs.borrow().len(), 1);
+        left_alone(id);
+        tick_autosave();
+        assert_eq!(jobs.borrow().len(), 2);
+        on_job_done(id, "draft", true, stored(&json!({})));
+    }
+}
+
+/// With an input method one word follows the other, and every look at the drafts can
+/// fall into one of them.
+#[test]
+fn a_save_that_waited_for_a_word_follows_it_at_once() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    let word = |text: &str| with_session(id, |s| s.doc.ime_preedit(text, None));
+    with_session(id, |s| s.doc.move_doc_end(false));
+    handle_field_edited(id, "subject", "Words");
+
+    // Nothing was due: the word is no reason to save.
+    word(" one");
+    tick_autosave();
+    ime_committed(id, " one");
+    assert!(jobs.borrow().is_empty());
+
+    unsaved_for_long(id);
+    word(" tw");
+    tick_autosave();
+    assert!(jobs.borrow().is_empty());
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap());
+    // The input method takes the unfinished word away just before it hands over the word.
+    word("");
+    ime_committed(id, " two");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert!(jobs.borrow()[0].4, "an automatic save");
+    assert_eq!(jobs.borrow()[0].2["body"]["body"], "Hello one two");
+    word(" thr");
+    on_job_done(id, "draft", true, stored(&json!({})));
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap(), "the next word goes on");
+
+    // It was one save, not one after every word.
+    ime_committed(id, " three");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(body(id), "Hello one two three");
+
+    // A word that was given up leaves the save to the next look.
+    unsaved_for_long(id);
+    word(" fo");
+    tick_autosave();
+    word("");
+    assert_eq!(jobs.borrow().len(), 1);
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 2);
+    on_job_done(id, "draft", true, stored(&json!({})));
+    ime_committed(id, " four");
+    assert_eq!(jobs.borrow().len(), 2);
+}
+
+/// The subject and the addresses are fields of their own, with their own unfinished word.
+fn a_word_in_a_field_is_left_alone<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    for (label, at) in [("Subject", 0), ("To", 1)] {
+        jobs.borrow_mut().clear();
+        w.click_in(label);
+        w.type_text("q");
+        compose_in_field(w, "سار", "");
+        assert_eq!(unfinished(w), "سار", "{label}");
+        unsaved_for_long(id);
+        tick_autosave();
+        update_timers_and_animations();
+        assert_eq!(jobs.borrow().len(), 1, "{label}");
+        assert_eq!(unfinished(w), "سار", "{label}, while it is saved");
+        on_job_done(id, "draft", true, stored(&json!({})));
+        update_timers_and_animations();
+        assert_eq!(unfinished(w), "سار", "{label}, after it");
+        compose_in_field(w, "", "سارة");
+        w.type_text("k");
+        assert_eq!(unfinished(w), "", "{label}");
+        let typed = with_session(id, |s| [s.subject.clone(), s.recipient_inputs[0].clone()][at].clone()).unwrap();
+        assert_eq!(typed.matches("qسارةk").count(), 1, "{label}: {typed:?}");
+        assert_eq!(typed.matches("سار").count(), 1, "{label}: {typed:?}");
+    }
+    assert_eq!(body(id), "Hello");
+}
+
+#[test]
+fn a_save_leaves_the_unfinished_word_of_a_field_alone_in_both_windows() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    a_word_in_a_field_is_left_alone(&ui, id, &jobs);
+    remove_session(id);
+
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    a_word_in_a_field_is_left_alone(&win, id, &jobs);
+}

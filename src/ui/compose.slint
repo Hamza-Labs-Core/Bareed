@@ -105,6 +105,8 @@ export struct ComposeView {
     title: string,
     account-label: string,
     can-switch-account: bool,
+    // The account could be chosen when the draft was opened: its row keeps its height.
+    from-row: bool,
     account-index: int,
     to: string,
     cc: string,
@@ -1273,7 +1275,17 @@ export component ComposePane inherits Rectangle {
                         done => { root.back-to-text(); }
                     }
                 }
-                if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
+                // As high as the choice of the account it takes the place of when a save
+                // begins: someone may be typing below.
+                if root.view.from-row && !root.view.can-switch-account && root.account-choices.length > 1: Label {
+                    text: @tr("From: {}", root.view.account-label);
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                    height: 30px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if (root.view.from-row ? root.account-choices.length <= 1 : !root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
                     text: root.view.signature ? @tr("Signature for {}", root.view.account-label) : @tr("From: {}", root.view.account-label);
                     color: Colors.muted;
                     font-size: 11.5px;
