@@ -74,6 +74,11 @@ fn to_the_end(v: &View, e: &ElementHandle) {
     let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
     v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
     v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -20_000. });
+    // The wheel moves the content over 180 ms.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        slint::platform::update_timers_and_animations();
+    }
     settled(v);
 }
 
