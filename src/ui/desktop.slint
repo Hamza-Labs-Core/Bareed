@@ -1049,6 +1049,20 @@ export component FileWindow inherits Window {
     callback viewport(length, length);
     callback find(string);
     callback resized(length, length);
+    // The app menu of macOS. Without one, Slint adds its own, and its Quit
+    // asks nothing.
+    in property <bool> app-menu;
+    callback ask-to-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: @tr("Bareed");
+            MenuItem {
+                title: @tr("Quit Bareed");
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
     title: root.view.name;
     preferred-width: 920px; preferred-height: 760px;
     min-width: 420px; min-height: 320px;
@@ -1071,6 +1085,20 @@ export component FileWindow inherits Window {
 }
 
 export component Desktop inherits Window {
+    // The app menu of macOS. Without one, Slint adds its own, and its Quit
+    // asks nothing.
+    in property <bool> app-menu;
+    callback ask-to-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: @tr("Bareed");
+            MenuItem {
+                title: @tr("Quit Bareed");
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
     out property <MaximizeBounds> maximize-bounds: {
@@ -2510,6 +2538,9 @@ export component Desktop inherits Window {
         }
     }
     changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
+    // Keep editing goes back to writing: the draft in the pane gets the keys.
+    in-out property <bool> back-to-draft;
+    property <int> compose-focus-tick: 0;
     changed form => {
         if (flyout.length > 0) { flyout = []; }
         if (root.mail-menu.length > 0) { root.mail-menu = []; }
@@ -2525,6 +2556,10 @@ export component Desktop inherits Window {
             Modal.pending-restore = "";
         } else {
             shortcuts.focus();
+            if (root.back-to-draft) {
+                root.back-to-draft = false;
+                root.compose-focus-tick += 1;
+            }
             if (Modal.opener != "") {
                 Modal.pending-restore = Modal.opener;
                 Modal.opener = "";
@@ -2640,6 +2675,7 @@ export component Desktop inherits Window {
         if (id == "Discard") { return @tr("Discard"); }
         if (id == "Save") { return @tr("Save"); }
         if (id == "Save draft") { return @tr("Save draft"); }
+        if (id == "Keep editing") { return @tr("Keep editing"); }
         if (id == "Send later") { return @tr("Send later"); }
         if (id == "Send") { return @tr("Send"); }
         if (id == "Schedule") { return @tr("Schedule"); }
@@ -5847,6 +5883,7 @@ export component Desktop inherits Window {
                 if root.compose-view.open && root.mode != "Settings": ComposePane {
                     x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 5px;
                     view: root.compose-view;
+                    focus-tick: root.compose-focus-tick;
                     tabs: root.compose-tabs;
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;
@@ -6368,6 +6405,17 @@ export component Desktop inherits Window {
         property <int> generation: root.dialog-generation;
         changed generation => { if (root.form-focus-target == "") { self.focus(); } }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
+        // The second click of a double-click must not answer the question
+        // about unsaved drafts before anybody has read it.
+        property <bool> unsaved-question: root.form == "Unsaved drafts";
+        property <bool> readable;
+        property <int> asked: root.dialog-generation;
+        changed asked => { form-modal.readable = false; }
+        Timer {
+            interval: 500ms;
+            running: form-modal.unsaved-question && !form-modal.readable;
+            triggered => { form-modal.readable = true; }
+        }
         capture-key-pressed(e) => {
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
                 if (e.text == Key.Escape) {
@@ -6394,6 +6442,11 @@ export component Desktop inherits Window {
                         }
                     }
                 }
+            }
+            // A key held down never answers, and Ctrl+Enter is no answer.
+            if (form-modal.unsaved-question && (e.text == Key.Return || e.text == " " || e.text == Key.Escape)
+                && (e.repeat || e.modifiers.control || e.modifiers.alt)) {
+                return accept;
             }
             if (e.text == Key.Return && e.modifiers.control) {
                 root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
@@ -7776,7 +7829,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (form-modal.unsaved-question && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }

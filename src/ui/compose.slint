@@ -754,6 +754,31 @@ export component ComposePane inherits Rectangle {
         body-keys.focus();
     }
 
+    // One of the fields has the keyboard, not a button.
+    property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
+        || root.subject-focused
+        || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
+
+    // The question about unsaved changes takes the keyboard, so nothing typed
+    // reaches the message behind it. Its buttons go away with it: whoever had
+    // the keyboard before gets it back, however the question was answered.
+    // 0 to 2 are the recipients, 3 the subject, -1 the text.
+    property <int> asked-from: -1;
+    property <int> question-focus: 0;
+    property <bool> asking: root.view.discard-confirm;
+    changed asking => { if (!root.asking) { root.back-from-question(); } }
+    function back-from-question() {
+        if (root.asked-from == 0) { root.to-focus-seq += 1; }
+        else if (root.asked-from == 1 && root.view.show-cc-bcc) { root.cc-focus-seq += 1; }
+        else if (root.asked-from == 2 && root.view.show-cc-bcc) { root.bcc-focus-seq += 1; }
+        else if (root.asked-from == 3) { subject-line.focus(); }
+        else { root.focus-body(); }
+        root.asked-from = -1;
+    }
+    // Back in the main window from its question about all drafts.
+    in property <int> focus-tick;
+    changed focus-tick => { root.focus-body(); }
+
     // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule) and Ctrl+S (Save draft)
     // across both pane and pop-out.
     pane-keys := FocusScope {
@@ -785,6 +810,25 @@ export component ComposePane inherits Rectangle {
                 }
                 return reject;
             }
+            if (root.view.discard-confirm) {
+                if (e.text == Key.Escape) {
+                    if (!e.repeat) { root.action("discard-cancel", ""); }
+                    return accept;
+                }
+                if (e.text == Key.Tab || e.text == Key.Backtab) {
+                    // After a click into a field behind it: back to the question.
+                    if (root.in-a-field) { root.question-focus += 1; return accept; }
+                    return reject;
+                }
+                // Enter and Space press the button that has the keyboard, but a
+                // key held down never answers. Nothing else does anything: it
+                // would write in the message, save it or send it.
+                if ((e.text == Key.Return || e.text == " ") && !e.repeat && !root.in-a-field
+                    && !e.modifiers.control && !e.modifiers.alt) {
+                    return reject;
+                }
+                return accept;
+            }
             if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
                 if (!root.view.busy) {
                     root.action(root.view.scheduling ? "schedule" : "send", "");
@@ -808,9 +852,7 @@ export component ComposePane inherits Rectangle {
         width: parent.width;
         height: parent.height;
         clicked => {
-            if (!root.editor-focused && root.focused-recipient < 0
-                && !root.subject-focused
-                && !(root.view.link-open && root.link-focused) && !(root.view.scheduling && root.schedule-focused)) {
+            if (!root.in-a-field) {
                 root.focus-body();
             }
         }
@@ -969,7 +1011,7 @@ export component ComposePane inherits Rectangle {
         }
 
         // Discard confirmation bar (never silently lose text).
-        if root.view.discard-confirm: Rectangle {
+        if root.view.discard-confirm: question := Rectangle {
             background: Colors.chip;
             height: 40px;
             FlexboxLayout {
@@ -988,10 +1030,33 @@ export component ComposePane inherits Rectangle {
                     font-size: 12.5px;
                     horizontal-stretch: 1;
                 }
+                // The same order as in all Maktab apps: save, go on, lose.
+                save-first := Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); primary: true; height: 26px; trigger => { root.action("discard-save", ""); } }
                 Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
-                Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
-                Action { text: @tr("Discard"); primary: true; height: 26px; trigger => { root.action("discard-confirm", ""); } }
+                Action { text: @tr("Discard"); height: 26px; trigger => { root.action("discard-confirm", ""); } }
             }
+            // The second click of a double-click must not answer a question
+            // nobody has read. The keys work at once. The same for the question
+            // about another message.
+            property <bool> readable;
+            property <int> asked-about: root.view.session-id;
+            changed asked-about => {
+                question.readable = false;
+                root.asked-from = -1;
+                save-first.focus();
+            }
+            property <int> focus-asked: root.question-focus;
+            changed focus-asked => { save-first.focus(); }
+            init => {
+                root.asked-from = root.subject-focused ? 3 : root.focused-recipient;
+                save-first.focus();
+            }
+            Timer {
+                interval: 500ms;
+                running: !question.readable;
+                triggered => { question.readable = true; }
+            }
+            TouchArea { enabled: !question.readable; }
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
         }
 
@@ -1193,7 +1258,7 @@ export component ComposePane inherits Rectangle {
                 FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
                     Label { text: root.view.signature ? @tr("Name") : @tr("Subject"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    LineEdit {
+                    subject-line := LineEdit {
                         horizontal-stretch: 1;
                         horizontal-alignment: Dir.start;
                         read-only: root.view.busy;
@@ -2067,6 +2132,21 @@ export component ComposeWindow inherits Window {
     callback editor-set-selection(int, int);
     callback remove-file(string);
     callback apply-spell(string);
+
+    // The app menu of macOS. Without one, Slint adds its own, and its Quit
+    // asks nothing.
+    in property <bool> app-menu;
+    callback ask-to-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: @tr("Bareed");
+            MenuItem {
+                title: @tr("Quit Bareed");
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
 
     title: root.view.title != "" ? root.view.title : @tr("New message");
     preferred-width: 820px;

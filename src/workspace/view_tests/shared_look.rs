@@ -1,5 +1,6 @@
 //! Another Maktab app changes the language or the theme while Bareed is open.
 use super::*;
+use slint::Model;
 use maktab_kit::{
     settings,
     shared::{Choices, Language, Store as Shared, Theme},
@@ -157,4 +158,30 @@ fn the_choices_in_settings_are_the_shared_ones() {
     assert_eq!(shared.read().unwrap(), look(Theme::Light, Language::English));
     assert!(checked("English") && !checked("العربية"));
     v.ui.hide().unwrap();
+}
+
+/// The question about unsaved drafts stays as it was asked while another app
+/// changes the look, and Keep editing still goes back to the draft.
+#[test]
+fn a_change_in_another_app_leaves_the_unsaved_question_open() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = View::new(false, &[]);
+    assert!(v.w.confirm_exit_with_unsaved_drafts(&v.ui));
+    let (title, actions) = (v.ui.get_form_title(), v.ui.get_form_actions().iter().collect::<Vec<_>>());
+    assert_eq!(v.ui.get_form(), UNSAVED_DRAFTS);
+    crate::RETRANSLATE.set(false);
+    let look = settings::Look { dark: true, rtl: true, page: 1, language: Language::Arabic, theme: Theme::Dark, saved: true };
+    crate::show_look(&v.ui, &look, None);
+    assert!(v.ui.get_dark());
+    assert_eq!(v.ui.get_form(), UNSAVED_DRAFTS);
+    assert_eq!(v.ui.get_form_title(), title);
+    assert_eq!(v.ui.get_form_actions().iter().collect::<Vec<_>>(), actions);
+    // Settings behind the question take no choice, and the list waits.
+    assert!(!crate::workspace_available(&v.ui));
+    if crate::i18n::select_language_pref(None, "ar").2.is_none() {
+        assert!(crate::RETRANSLATE.get());
+    }
+    v.w.submit("Keep editing", &v.ui).unwrap();
+    assert_eq!(v.ui.get_form(), "");
+    assert!(crate::workspace_available(&v.ui));
 }
