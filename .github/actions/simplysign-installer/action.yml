@@ -1,16 +1,9 @@
 name: SimplySign installer
 description: >
-  Takes the installer of SimplySign Desktop from the Actions cache, when it is not
-  there yet. certum-cache.yml keeps it there on main; here it is only read. It
-  installs nothing and gets no secrets: packaging/simplysign.ps1 checks the
-  installer again right before it installs it.
-inputs:
-  prepare:
-    description: >
-      Also check it, and download it when it is not in the cache. For the start of
-      the job. When it fails, the job goes on, and signing tries again.
-    required: false
-    default: 'false'
+  Takes the installer of SimplySign Desktop from the Actions cache.
+  certum-cache.yml keeps it there on main; here it is only read. It installs
+  nothing and gets no secrets: packaging/simplysign.ps1 checks the installer
+  again right before it installs it, and downloads it when there is none.
 runs:
   using: composite
   steps:
@@ -18,42 +11,37 @@ runs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        # The first call of the job remembers the scripts, and the later one
-        # compares with that: the build runs in between.
-        $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
-        if ($env:BAREED_SIGN_SCRIPTS -and $scripts -ne $env:BAREED_SIGN_SCRIPTS) { throw 'The signing scripts are not what they were at the start of the job' }
-        "BAREED_SIGN_SCRIPTS=$scripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-        "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-        ./packaging/simplysign.ps1 locate
+        $packaging = (Resolve-Path "$env:GITHUB_ACTION_PATH/../../../packaging").Path
+        $scripts = (Get-ChildItem $packaging -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        "packaging=$packaging", "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        & "$packaging/simplysign.ps1" locate
+    # The entry is unpacked into a folder of its own, and only the installer is
+    # taken from there.
     - name: Take the installer from the cache
       if: steps.place.outputs.needed == 'true'
       continue-on-error: true
       env:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+        TAR_OPTIONS: ${{ steps.place.outputs.tar-options }}
+        LC_ALL: C
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.place.outputs.folder }}
         key: ${{ steps.place.outputs.key }}
         restore-keys: ${{ steps.place.outputs.key }}-
-    # A cache is unpacked with full paths, so an altered entry could write other
-    # files of this runner too. This sees a change to the signing scripts, and to
-    # nothing else.
-    - name: Check that the cache did not change the signing scripts
+    # Compared with an output of the first step, which later steps cannot change.
+    # It sees a change to the files in packaging since then. It does not see one
+    # from before, nor one to this action or to any other file of the runner.
+    - name: Take only the installer, and check that the scripts are unchanged
       if: steps.place.outputs.needed == 'true'
       shell: pwsh
       env:
+        PACKAGING: ${{ steps.place.outputs.packaging }}
         SCRIPTS: ${{ steps.place.outputs.scripts }}
+        UNPACKED: ${{ steps.place.outputs.unpacked }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        $scripts = (Get-ChildItem $env:PACKAGING -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
         if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The signing scripts are not what they were before the cache was restored' }
-    - name: Have the installer ready
-      if: inputs.prepare == 'true'
-      shell: pwsh
-      run: |
-        try {
-          ./packaging/simplysign.ps1 fetch -Minutes 3
-          if ($env:BAREED_INSTALLER_FROM -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache, so Certum had to answer. See the Certum cache workflow' }
-        } catch { Write-Host "::warning::The SimplySign installer is neither in the cache nor to be had from Certum now. Signing tries again. $($_.Exception.Message)" }
-        # Or the step would fail with what curl ended with.
-        $global:LASTEXITCODE = 0
+        try { & "$env:PACKAGING/simplysign.ps1" take (Join-Path $env:GITHUB_WORKSPACE $env:UNPACKED) }
+        catch { Write-Host "::warning::The SimplySign installer could not be taken from the cache: $($_.Exception.Message)" }

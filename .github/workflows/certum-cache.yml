@@ -15,7 +15,7 @@ on:
   # Without saving, when what it runs has changed.
   pull_request:
     paths:
-      - packaging/simplysign*.ps1
+      - packaging/simplysign*
       - .github/actions/simplysign-installer/**
       - .github/workflows/certum-cache.yml
   workflow_dispatch:
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   keep:
     name: Keep the SimplySign installer
-    # The same as in the Desktop workflow: a cache is found only by the same system.
+    # The same as in the Release workflow: a cache is found only by the same system.
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -45,10 +45,17 @@ jobs:
         continue-on-error: true
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+          TAR_OPTIONS: ${{ steps.place.outputs.tar-options }}
+          LC_ALL: C
         with:
           path: ${{ steps.place.outputs.folder }}
           key: ${{ steps.place.outputs.key }}
           restore-keys: ${{ steps.place.outputs.key }}-
+      - continue-on-error: true
+        shell: pwsh
+        env:
+          UNPACKED: ${{ steps.place.outputs.unpacked }}
+        run: ./packaging/simplysign.ps1 take (Join-Path $env:GITHUB_WORKSPACE $env:UNPACKED)
       - id: fetch
         shell: pwsh
         run: ./packaging/simplysign.ps1 fetch

@@ -58,7 +58,7 @@ jobs:
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
       # harmless: xtask checks its SHA-512 and fetches it again.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/notices-cache
           key: notices-cache-${{ hashFiles('xtask/src/nuget.rs') }}

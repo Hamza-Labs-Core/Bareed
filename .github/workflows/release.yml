@@ -7,11 +7,12 @@ name: Release
 # Re-running a failed run is safe: an already published release is reused
 # as is, so the signed feed always describes the files people download.
 #
-# The Windows app and setup are Authenticode-signed with the Certum
-# certificate during the build, before the checksums and the feed are made;
-# if signing fails, the release fails. Running this workflow by hand
-# (publish: false) is a dry run: it builds and signs the chosen branch and
-# keeps the signed files as workflow artifacts, without releasing anything.
+# The Windows app and setup are built without the signing secrets and signed with
+# the Certum certificate in a job that builds nothing and starts nothing that was
+# built. Another job then installs and updates them on a clean runner. All of that
+# comes before the checksums and the feed; if any of it fails, the release fails.
+# Running this workflow by hand (publish: false) is a dry run: it builds, signs and
+# tests the chosen branch and collects the files, without releasing anything.
 on:
   push:
     tags: ['v*']
@@ -23,72 +24,282 @@ on:
         default: false
 permissions:
   contents: read
+# A release only reads caches; main fills them.
+cache-mode: read
 concurrency:
   group: bareed-release
   cancel-in-progress: false
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        name: Check the version, and that a tag is on main and matches it
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::No version in Cargo.toml (got '$version')"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "::error::Tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::Tag $GITHUB_REF_NAME is not on main"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Two calls, so that signing waits only for Windows.
   build:
     uses: ./.github/workflows/desktop.yml
     with:
-      sign: true
-    secrets:
+      release: true
+      only: unix
+    secrets: &google
       BAREED_GOOGLE_CLIENT_ID: ${{ secrets.BAREED_GOOGLE_CLIENT_ID }}
       BAREED_GOOGLE_CLIENT_SECRET: ${{ secrets.BAREED_GOOGLE_CLIENT_SECRET }}
-      CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-      CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
+
+  build-windows:
+    uses: ./.github/workflows/desktop.yml
+    with:
+      release: true
+      only: windows
+    secrets: *google
+
+  # The only job with the signing secrets. It takes the built files as data: it
+  # builds nothing, restores no build cache, and starts nothing that was built.
+  sign:
+    needs: [check, build-windows]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      # Not a secret: it is in each signature.
+      thumbprint: ${{ steps.signed.outputs.thumbprint }}
+      sha256: ${{ steps.signed.outputs.sha256 }}
+    env:
+      SETUP: BareedSetup-${{ needs.check.outputs.version }}-windows-x64.exe
+    steps:
+      # Before the checkout, so that nothing in it can replace the signing scripts.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: dist
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - name: Take the SimplySign installer from the cache
+        uses: ./source/.github/actions/simplysign-installer
+      - name: Install SimplySign Desktop for Authenticode signing
+        shell: pwsh
+        run: ./source/packaging/simplysign.ps1 install
+      - name: Log in to SimplySign and find the Certum certificate
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
+        run: ./source/packaging/simplysign.ps1 connect
+      - name: Sign the app and the uninstaller
+        shell: pwsh
+        run: ./source/packaging/simplysign.ps1 sign dist/app/Bareed.exe dist/app/BareedUninstall.exe
+      - name: Put the signed app into the setup
+        shell: pwsh
+        run: |
+          python -I source/packaging/swap-app.py dist/setup.exe dist/payload.tgz dist/app "dist/out/$env:SETUP"
+          if ($LASTEXITCODE) { throw 'Putting the signed app into the setup failed' }
+      - name: Sign the setup, and check all signatures and timestamps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./source/packaging/simplysign.ps1 sign "dist/out/$env:SETUP"
+          ./source/packaging/simplysign.ps1 verify dist/app/Bareed.exe dist/app/BareedUninstall.exe "dist/out/$env:SETUP"
+      - name: Close SimplySign
+        if: always()
+        shell: pwsh
+        run: if (Test-Path source/packaging/simplysign.ps1) { ./source/packaging/simplysign.ps1 disconnect }
+      - id: signed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash -LiteralPath "dist/out/$env:SETUP" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash", "thumbprint=$env:BAREED_SIGN_THUMBPRINT" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/out/*
+          if-no-files-found: error
+
+  # On a clean runner without secrets, as on a user's computer.
+  test:
+    needs: [check, sign]
+    runs-on: windows-2025
+    timeout-minutes: 40
+    outputs:
+      published: ${{ steps.published.outputs.sha256 }}
+    env:
+      SETUP: BareedSetup-${{ needs.check.outputs.version }}-windows-x64.exe
+      SIGNED: ${{ needs.sign.outputs.sha256 }}
+      BAREED_SIGN_THUMBPRINT: ${{ needs.sign.outputs.thumbprint }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: dist
+      - name: Check the signature and hash of the setup, and the signatures of what it installs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $PWD "dist/$env:SETUP"
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $env:SIGNED) { throw 'This is not the setup that was signed' }
+          ./packaging/simplysign.ps1 verify $setup
+          $folder = Join-Path $env:RUNNER_TEMP 'signed'
+          $env:LOCALAPPDATA = Join-Path $folder 'Local'
+          $env:APPDATA = Join-Path $folder 'Roaming'
+          $env:BAREED_TEST_REGISTRY_ROOT = 'HKCU\Software\BareedTest-signed'
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA, $env:APPDATA | Out-Null
+          $install = Start-Process $setup -ArgumentList '--quiet' -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "The setup ended with $($install.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/Bareed/current'
+          ./packaging/simplysign.ps1 verify (Join-Path $app 'Bareed.exe') (Join-Path $app 'BareedUninstall.exe')
+      - name: Fetch the pinned setups of released versions
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: windows-x64
+        run: ./packaging/legacy-setups.ps1
+      - name: Install twice, update a running copy and uninstall
+        run: cargo xtask test-setup windows-x64
+      - name: Windows one-click updates
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./packaging/update-cases.ps1 -Setup "dist/$env:SETUP"
+      # When all jobs run again after the release was published, its files stay. Its
+      # setup has another hash then, so its signature is checked here.
+      - id: published
+        name: Check the setup of a release that is there already
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $there = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { throw 'Could not list the releases' }
+          if ($there -notcontains $env:GITHUB_REF_NAME) { Write-Host 'Not published yet'; exit 0 }
+          gh release download $env:GITHUB_REF_NAME --pattern $env:SETUP --dir published
+          if ($LASTEXITCODE) { throw 'Could not download the published setup' }
+          ./packaging/simplysign.ps1 verify "published/$env:SETUP"
+          "sha256=$((Get-FileHash -LiteralPath "published/$env:SETUP" -Algorithm SHA256).Hash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
   publish:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+    name: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) && 'publish' || 'collect the files (dry run)' }}
+    needs: [check, build, sign, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
+      VERSION: ${{ needs.check.outputs.version }}
       TAG: ${{ github.ref_name }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      # The token is not kept here: only the steps that need it get it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Only this tag could read it.
-          save-if: false
-      - name: Check the tag is on main and matches its Cargo.toml
-        run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          test "$(git show "$GITHUB_SHA:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)" = "${TAG#v}"
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      # The run has other artifacts too, so the three are named.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist/release
-          merge-multiple: true
+          name: windows-x64
+          path: dist/parts/windows-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64
+          path: dist/parts/linux-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+          path: dist/parts/macos-arm64
       - name: Reuse the files of a release published by an earlier attempt
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            rm -rf dist/release && mkdir -p dist/release
-            gh release download "$TAG" --dir dist/release --pattern 'BareedSetup-*'
+            rm -rf dist/parts
+            get() { gh release download "$TAG" --dir "dist/parts/$1" --pattern "BareedSetup-$VERSION-$1$2"; }
+            get windows-x64 .exe
+            for platform in linux-x64 macos-arm64; do get "$platform" ""; get "$platform" .tar.gz; done
             echo "PUBLISHED=1" >> "$GITHUB_ENV"
           fi
-      - run: cargo xtask sums dist/release
-      - name: Sign the update feed and check it with the website links
+      # Installed copies update with the plain setups, the website links to the
+      # archives. Nothing else belongs into a release.
+      - name: Take exactly the release files
+        env:
+          SIGNED: ${{ needs.sign.outputs.sha256 }}
+          EARLIER: ${{ needs.test.outputs.published }}
+        run: |
+          mkdir -p dist/release
+          take() {
+            local platform=$1 found expected
+            shift
+            expected=$(printf 'f %s\n' "$@" | LC_ALL=C sort)
+            found=$(find "dist/parts/$platform" -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort)
+            [[ "$found" == "$expected" ]] || { echo "::error::Not the files of $platform: $found"; exit 1; }
+            mv "dist/parts/$platform"/* dist/release/
+          }
+          setup=BareedSetup-$VERSION
+          take windows-x64 "$setup-windows-x64.exe"
+          take linux-x64 "$setup-linux-x64" "$setup-linux-x64.tar.gz"
+          take macos-arm64 "$setup-macos-arm64" "$setup-macos-arm64.tar.gz"
+          # The signatures of the file with this hash were checked on Windows.
+          hash=$(sha256sum < "dist/release/$setup-windows-x64.exe" | cut -d' ' -f1)
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          if [[ "$hash" != "$SIGNED" && ! ( "${PUBLISHED:-}" == 1 && "$hash" == "$EARLIER" ) ]]; then
+            echo "::error::The Windows setup is not the one that was signed and tested"; exit 1
+          fi
+      # Without the key, the token or the files of a cache.
+      - name: Build xtask
+        run: cargo build --locked -p xtask
+      - name: Write SHA256SUMS.txt
+        run: |
+          target/debug/xtask sums dist/release
+          { echo '### Release files'; echo '```'; cat dist/release/SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign the update feed
+        if: env.PUBLISH == 'true'
         env:
           BAREED_RELEASE_KEY: ${{ secrets.BAREED_RELEASE_KEY }}
+        run: target/debug/xtask sign dist/release
+      - name: Check the feed with the website links
+        if: env.PUBLISH == 'true'
         run: |
-          cargo xtask sign dist/release
           cp website/release.json "$RUNNER_TEMP/release.json"
-          cargo xtask site "$VERSION"
-          cargo xtask verify-feed
+          target/debug/xtask site "$VERSION"
+          target/debug/xtask verify-feed
       - name: Publish the GitHub release
-        if: env.PUBLISHED != '1'
+        if: env.PUBLISH == 'true' && env.PUBLISHED != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           notes="packaging/notes/$TAG.md"
           if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
           gh release create "$TAG" --verify-tag --title "Bareed $VERSION" "$@" dist/release/*
       - name: Push the feed and links to a branch for review
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         # main is protected: changes land only through a PR with green checks.
         # The release pushes its website update to release/<tag>-feed; whoever
         # tagged the release opens the PR (the Actions token may not open PRs
@@ -96,12 +307,13 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
           BRANCH="release/$TAG-feed"
           git fetch -q origin main
           git checkout -q -B "$BRANCH" origin/main
           cp "$RUNNER_TEMP/release.json" website/release.json
-          cargo xtask site "$VERSION"
-          cargo xtask verify-feed
+          target/debug/xtask site "$VERSION"
+          target/debug/xtask verify-feed
           git add website/release.json website/index.html website/ar/index.html
           if git diff --cached --quiet; then
             echo "main already points at $VERSION" | tee -a "$GITHUB_STEP_SUMMARY"

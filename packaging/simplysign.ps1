@@ -3,11 +3,13 @@
 # Windows runners: never on a maintainer's machine.
 #
 #   simplysign.ps1 locate      say where the installer is kept and its cache key
+#   simplysign.ps1 take FOLDER take the installer out of the unpacked cache entry
 #   simplysign.ps1 fetch       have the checked installer there, from the cache or
 #                              from Certum, without installing it
 #   simplysign.ps1 install     install the pinned SimplySign Desktop, find signtool
 #   simplysign.ps1 connect     log in with CERTUM_USERNAME + CERTUM_TOTP_SECRET and
-#                              export BAREED_SIGN_THUMBPRINT for `cargo xtask setup`
+#                              export BAREED_SIGN_THUMBPRINT
+#   simplysign.ps1 sign F..    sign each file, timestamped
 #   simplysign.ps1 verify F..  check each file has a valid signature by that
 #                              certificate and an RFC 3161 timestamp
 #   simplysign.ps1 disconnect  close SimplySign Desktop
@@ -18,7 +20,7 @@
 # that this script computes from the TOTP seed of the SimplySign mobile app.
 # Neither secret nor any code is ever printed; each is masked before use.
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'fetch', 'install', 'connect', 'verify', 'disconnect')][string]$Action,
+    [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'take', 'fetch', 'install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
     [Parameter(ValueFromRemainingArguments)][string[]]$Files,
     # The most that getting the installer may take.
     [double]$Minutes = 10
@@ -36,6 +38,7 @@ $MsiFile = Join-Path $MsiFolder "SimplySignDesktop-$Version.msi"
 $MsiPauses = 15, 30, 45, 60, 90
 $Exe = Join-Path $env:ProgramFiles 'Certum\SimplySign Desktop\SimplySignDesktop.exe'
 $CodeSigning = '1.3.6.1.5.5.7.3.3'
+$TimestampUrl = 'http://time.certum.pl'
 
 . (Join-Path $PSScriptRoot 'simplysign-installer.ps1')
 
@@ -51,20 +54,43 @@ function Set-Env([string]$Name, [string]$Value) {
 function Get-MsiPlace {
     Set-Output folder $MsiFolder
     Set-Output key "simplysign-$Version-$($MsiSha256.ToLowerInvariant())"
-    # Not when it is installed already, or a good file is there from the start of
-    # the job. Another file goes, so that the cache is asked before Certum.
+    # Not when it is installed already, or a good file is there from an earlier
+    # step. Another file goes, so that the cache is asked before Certum.
     $needed = -not (Test-Path -LiteralPath $Exe)
     if ($needed -and (Test-Path -LiteralPath $MsiFile)) {
         $fault = Get-FolderFault $MsiFile $MsiSha256 $MsiSigner
         if ($fault) {
-            Write-Host "::warning::The installer from the start of the job is not used: $fault"
+            Write-Host "::warning::The installer that is there already is not used: $fault"
             Remove-Item -LiteralPath $MsiFolder -Recurse -Force -ErrorAction SilentlyContinue
         } else { $needed = $false }
+    }
+    # Everything in the entry goes into one new folder, whatever its path in the
+    # entry is. The action for caches unpacks with the tar of Git, which reads
+    # these options from TAR_OPTIONS. LC_ALL must be C with them: elsewhere the dot
+    # does not match every byte. Another tar does not read them, so without that
+    # one the installer comes from Certum.
+    $folder = "simplysign-cache-$([guid]::NewGuid().ToString('N'))"
+    Set-Output unpacked $folder
+    Set-Output tar-options "--transform=s,.*[/\\:],, --transform=s,^,$folder/,"
+    if ($needed -and -not (Test-Path -LiteralPath "$env:ProgramFiles\Git\usr\bin\tar.exe")) {
+        Write-Host '::warning::This runner has no tar of Git, so the SimplySign installer does not come from the cache'
+        $needed = $false
     }
     Set-Output needed $(if ($needed) { 'true' } else { 'false' })
 }
 
-# The installer, checked just now, wherever it came from.
+# Only the installer is taken from there. It is checked like any other.
+function Move-Msi([string]$Unpacked) {
+    if (-not (Test-Path -LiteralPath $Unpacked)) { return }
+    $file = Join-Path $Unpacked (Split-Path $MsiFile -Leaf)
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        New-Item -ItemType Directory -Path $MsiFolder -Force | Out-Null
+        Move-Item -LiteralPath $file -Destination $MsiFile -Force
+    }
+    Remove-Item -LiteralPath $Unpacked -Recurse -Force
+}
+
+# The installer, checked just now, wherever it came from: 'cache' or 'download'.
 function Get-Msi {
     $source = Get-Installer $MsiFile $MsiSha256 $MsiSigner {
         param($to, $seconds)
@@ -74,20 +100,24 @@ function Get-Msi {
             --connect-timeout 30 --speed-limit 1 --speed-time 60 --max-time $seconds --output $to $Msi
         if ($LASTEXITCODE) { throw "curl ended with $LASTEXITCODE" }
     } $MsiPauses $Minutes
-    # A file that is there from the start of the job came from where it says then.
-    $from = if ($source -eq 'cache' -and $env:BAREED_INSTALLER_FROM) { "$env:BAREED_INSTALLER_FROM, at the start of the job" } else { $source }
-    Write-Host "SimplySign Desktop $Version installer: $from; hash and signature checked"
+    Write-Host "SimplySign Desktop $Version installer: $source; hash and signature checked"
     Set-Output source $source
-    if (-not $env:BAREED_INSTALLER_FROM) { Set-Env BAREED_INSTALLER_FROM $source }
-    $MsiFile
+    $source
+}
+
+function Set-SignTool {
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if (-not $signtool) { throw 'signtool.exe from the Windows SDK is not on this runner' }
+    Set-Env BAREED_SIGNTOOL $signtool.FullName
 }
 
 function Install-SimplySign {
     if (-not (Test-Path -LiteralPath $Exe)) {
-        $file = Get-Msi
-        $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$file`"", '/qn', '/norestart', 'ALLUSERS=1', 'REBOOT=ReallySuppress') -PassThru -Wait
+        if ((Get-Msi) -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache, so Certum had to answer. See the Certum cache workflow' }
+        $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$MsiFile`"", '/qn', '/norestart', 'ALLUSERS=1', 'REBOOT=ReallySuppress') -PassThru -Wait
         if ($p.ExitCode -notin 0, 3010) { throw "SimplySign Desktop installation failed (msiexec exit code $($p.ExitCode))" }
-        Remove-Item -LiteralPath $file -Force
+        Remove-Item -LiteralPath $MsiFile -Force
     }
     if (-not (Test-Path -LiteralPath $Exe)) { throw "SimplySign Desktop is missing after installation: $Exe" }
 
@@ -102,11 +132,8 @@ function Install-SimplySign {
     }
     foreach ($name in $settings.Keys) { New-ItemProperty -Path $key -Name $name -Value $settings[$name] -PropertyType DWord -Force | Out-Null }
 
-    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-    if (-not $signtool) { throw 'signtool.exe from the Windows SDK is not on this runner' }
-    Set-Env BAREED_SIGNTOOL $signtool.FullName
-    Write-Host "SimplySign Desktop $Version installed; signtool $($signtool.FullName)"
+    Set-SignTool
+    Write-Host "SimplySign Desktop $Version installed; signtool $env:BAREED_SIGNTOOL"
 }
 
 # RFC 6238. SimplySign codes are HMAC-SHA256, 6 digits, 30 seconds, unless an
@@ -252,10 +279,31 @@ function Connect-SimplySign {
     Set-Env BAREED_SIGN_THUMBPRINT $cert.Thumbprint
 }
 
+function Invoke-Sign([string[]]$Paths) {
+    $thumbprint = "$env:BAREED_SIGN_THUMBPRINT"
+    if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw 'BAREED_SIGN_THUMBPRINT is not set: run "simplysign.ps1 connect" first' }
+    if (-not $Paths) { throw 'Nothing to sign' }
+    foreach ($path in $Paths) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "No file to sign at $path" }
+        # The timestamp server and the cloud key are remote: retry a few times.
+        for ($attempt = 1; ; $attempt++) {
+            & $env:BAREED_SIGNTOOL sign /sha1 $thumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d Bareed /du https://bareed.hamzalabs.dev $path
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -ge 4) { throw "signtool could not sign $path" }
+            Write-Host "Signing $path failed (attempt $attempt); retrying"
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+        & $env:BAREED_SIGNTOOL verify /pa /tw $path
+        if ($LASTEXITCODE) { throw "signtool verify failed for $path" }
+    }
+}
+
 function Test-Signed([string[]]$Paths) {
     $thumbprint = "$env:BAREED_SIGN_THUMBPRINT"
     if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw 'BAREED_SIGN_THUMBPRINT is not set' }
     if (-not $Paths) { throw 'Nothing to verify' }
+    # A job that only checks has no SimplySign, and needs none.
+    if (-not $env:BAREED_SIGNTOOL) { Set-SignTool }
     $rows = @()
     foreach ($path in $Paths) {
         & $env:BAREED_SIGNTOOL verify /pa /v $path
@@ -276,9 +324,11 @@ function Test-Signed([string[]]$Paths) {
 
 switch ($Action) {
     'locate' { Get-MsiPlace }
+    'take' { Move-Msi $Files[0] }
     'fetch' { Get-Msi | Out-Null }
     'install' { Install-SimplySign }
     'connect' { Connect-SimplySign }
+    'sign' { Invoke-Sign $Files }
     'verify' { Test-Signed $Files }
     'disconnect' {
         if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe -ArgumentList '/close' -ErrorAction SilentlyContinue | Out-Null; Start-Sleep -Seconds 3 }

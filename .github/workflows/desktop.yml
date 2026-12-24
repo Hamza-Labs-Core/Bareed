@@ -1,24 +1,22 @@
 name: Desktop
 on:
   workflow_dispatch:
-    inputs:
-      sign:
-        description: Sign the Windows app and setup with the Certum certificate (dry run; uploads the signed exes)
-        type: boolean
-        default: false
+  # The Release workflow builds with this too, and signs in a job of its own. No
+  # signing secret comes here.
   workflow_call:
     inputs:
-      sign:
+      release:
+        description: Keep the Windows build as the artifact unsigned-windows, for signing
         type: boolean
         default: false
+      only:
+        description: windows, or unix for the others; all when empty
+        type: string
+        default: ''
     secrets:
       BAREED_GOOGLE_CLIENT_ID:
         required: false
       BAREED_GOOGLE_CLIENT_SECRET:
-        required: false
-      CERTUM_USERNAME:
-        required: false
-      CERTUM_TOTP_SECRET:
         required: false
   pull_request:
   push:
@@ -31,13 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-2025
-            platform: windows-x64
-          - os: ubuntu-24.04
-            platform: linux-x64
-          - os: macos-15
-            platform: macos-arm64
+        # In a release Windows is a call of its own, so that signing does not wait
+        # for the others.
+        include: >-
+          ${{ fromJSON(
+          inputs.only == 'windows' && '[{"os":"windows-2025","platform":"windows-x64"}]' ||
+          inputs.only == 'unix' && '[{"os":"ubuntu-24.04","platform":"linux-x64"},{"os":"macos-15","platform":"macos-arm64"}]' ||
+          '[{"os":"windows-2025","platform":"windows-x64"},{"os":"ubuntu-24.04","platform":"linux-x64"},{"os":"macos-15","platform":"macos-arm64"}]'
+          ) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
@@ -45,26 +44,11 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
-      # Only tagged releases build Sign in with Google in. Branch and pull
-      # request builds leave it out, so they show the app password route.
-      BAREED_GOOGLE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_ID || '' }}
-      BAREED_GOOGLE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_SECRET || '' }}
-      # Authenticode signing of the Windows app and setup: tag releases (the
-      # Release workflow passes sign: true) and manual dry runs only, never
-      # pull requests or pushes to main.
-      SIGN: ${{ matrix.platform == 'windows-x64' && inputs.sign == true && github.event_name != 'pull_request' }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Before the long build, and before other caches are restored: by the time of
-      # signing, GitHub may have deleted the entry.
-      - name: Have the SimplySign installer ready
-        if: env.SIGN == 'true'
-        uses: ./.github/actions/simplysign-installer
-        with:
-          prepare: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - if: runner.os == 'Linux'
         run: |
@@ -82,7 +66,8 @@ jobs:
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
       # harmless: xtask checks its SHA-512 and fetches it again.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: notices
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/notices-cache
           key: notices-cache-${{ hashFiles('xtask/src/nuget.rs') }}
@@ -90,7 +75,25 @@ jobs:
       # THIRD-PARTY-NOTICES.txt must match Cargo.lock, and every shipped
       # dependency's licence must be on the MPL-compatible allowlist.
       - run: cargo xtask notices --check
-      - run: cargo build --release --locked
+      # Only main saves: the entry of a pull request serves nobody else.
+      - if: github.ref == 'refs/heads/main' && steps.notices.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/notices-cache
+          key: notices-cache-${{ hashFiles('xtask/src/nuget.rs') }}
+      # Only tagged releases build Sign in with Google in. Branch and pull request
+      # builds leave it out, so they show the app password route. No other step
+      # has these values.
+      - name: Build Bareed
+        env:
+          BAREED_GOOGLE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_ID || '' }}
+          BAREED_GOOGLE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_SECRET || '' }}
+        run: |
+          cargo build --release --locked
+          app=target/release/bareed-desktop
+          if [ "$RUNNER_OS" = Windows ]; then app=$app.exe; fi
+          mkdir "$RUNNER_TEMP/built"
+          cp "$app" "$RUNNER_TEMP/built/"
       # The nightly fuzz targets build this library, which lists the app's
       # modules a second time. Compile it here so a new module cannot break them.
       - if: runner.os == 'Linux'
@@ -157,27 +160,28 @@ jobs:
           name: bareed-features
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
+      # A later step that built the app again would have left the values above out.
+      - name: Check that the app is still the one built above
+        run: |
+          app=$(ls "$RUNNER_TEMP/built")
+          cmp "$RUNNER_TEMP/built/$app" "target/release/$app"
       - run: cargo xtask package ${{ matrix.platform }}
-      # When it could not be had at the start of the job.
-      - name: Take the SimplySign installer from the cache
-        if: env.SIGN == 'true'
-        uses: ./.github/actions/simplysign-installer
-      - name: Install SimplySign Desktop for Authenticode signing
-        if: env.SIGN == 'true'
-        shell: pwsh
-        run: ./packaging/simplysign.ps1 install
-      - name: Log in to SimplySign and find the Certum certificate
-        if: env.SIGN == 'true'
-        shell: pwsh
-        timeout-minutes: 8
-        env:
-          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-          CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
-        run: ./packaging/simplysign.ps1 connect
-      # With BAREED_SIGN_THUMBPRINT set (Windows signing runs only), this signs
-      # Bareed.exe before embedding it in the setup, then the setup itself.
       - run: cargo xtask setup ${{ matrix.platform }} --test
         timeout-minutes: 45
+      # What the signing job gets: the setup, the app folder's archive inside it,
+      # and the two programs that are signed before they go into the setup.
+      - name: Put the files for signing together
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p dist/unsigned/app
+          cp dist/BareedSetup-*-windows-x64.exe dist/unsigned/setup.exe
+          cp dist/windows-x64.tgz dist/unsigned/payload.tgz
+          cp dist/Bareed-*-windows-x64/Bareed.exe dist/Bareed-*-windows-x64/BareedUninstall.exe dist/unsigned/app/
+      # As a release does it after signing the app, so that each run tests it. The
+      # tests below get this setup. 64 KB have to stay free for the signatures.
+      - name: Exchange the app in the setup
+        if: runner.os == 'Windows'
+        run: python -I packaging/swap-app.py dist/unsigned/setup.exe dist/unsigned/payload.tgz dist/unsigned/app dist/BareedSetup-*-windows-x64.exe 65536
       # The update feed and installed clients refuse a setup over 100 MiB
       # (xtask MAX_SETUP, src/update.rs): fail here, with margin, rather than
       # at release time.
@@ -194,110 +198,12 @@ jobs:
             "- $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
             if ($s.Length -gt $limit) { throw "$($s.Name) is over $($limit / 1MB) MiB" }
           }
-      - name: Verify the Authenticode signatures and timestamps
-        if: env.SIGN == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $setup = @(Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe')
-          if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
-          # The app as the setup embeds it, not just the copy next to it.
-          $embedded = Join-Path $env:RUNNER_TEMP 'payload'
-          New-Item -ItemType Directory -Force $embedded | Out-Null
-          tar -xzf dist/windows-x64.tgz -C $embedded app/Bareed.exe app/BareedUninstall.exe
-          if ($LASTEXITCODE) { throw 'Could not read the setup payload' }
-          ./packaging/simplysign.ps1 verify (Join-Path $embedded 'app\Bareed.exe') (Join-Path $embedded 'app\BareedUninstall.exe') $setup[0].FullName
-      - name: Close SimplySign
-        if: always() && env.SIGN == 'true'
-        shell: pwsh
-        run: ./packaging/simplysign.ps1 disconnect
-      - name: Fetch pinned Bareed 0.6.10, 0.6.33, 0.6.34, 0.6.57, 0.6.60, 0.6.61, 0.6.64 and 0.6.65 installers
+      - name: Fetch the pinned setups of released versions
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
-        run: |
-          $releases = @{
-            '0.6.10' = @{
-              var = 'BAREED_LEGACY_SETUP_10'
-              digests = @{
-                'windows-x64' = 'a1495b0677f9715498269dbfb162486c4e94d56cddb03e5940ec7b848827e439'
-                'macos-arm64' = 'ee25879883fe85095cab8e84aaa64142187dd41dc52d7f6eb74862e3b5d324c2'
-                'linux-x64'   = 'd1ce5d1add7e31d3f533ef4753bc8bba92cc3103dff233d6471ecac1e17692c6'
-              }
-            }
-            '0.6.33' = @{
-              var = 'BAREED_LEGACY_SETUP'
-              digests = @{
-                'windows-x64' = '3d020f7cc433e96bc8466e6815f15bf50e134092de1a6cdbab0bdb437a81e61f'
-                'macos-arm64' = '8e5d50c3d6d7ee24a43bb339fbf4ab419f17a369969ee3f6eb474622c0ce279a'
-                'linux-x64'   = '99a0b7e96cad0d7dadc3da021549b09819c31d650319cbbbd40908e92a49a458'
-              }
-            }
-            '0.6.34' = @{
-              var = 'BAREED_LEGACY_SETUP_34'
-              digests = @{
-                'windows-x64' = 'd99fdc8617bc7ca9b9e04a9a26aba86fc5ecb2f5596db472c5767a63d3065352'
-                'macos-arm64' = '662c903e0c959f042e3eac31aaa6129daa5408e92d4059fecf1c76aa0ded6375'
-                'linux-x64'   = 'd43a911bd060c9e4b832ab7ef726c77b42f514ea3fb4119b9331c15ee182eae0'
-              }
-            }
-            '0.6.57' = @{
-              var = 'BAREED_LEGACY_SETUP_57'
-              digests = @{
-                'windows-x64' = 'e9ce8f35dc65e64ac001ebabfa39fe3567c2671fa500330e897134486c24c6ca'
-                'macos-arm64' = 'ae32c65e218a0445f98a47a74f93f45d68ef545b387b92a6b5e69d6512e3150e'
-                'linux-x64'   = 'd3a2e29dc307d9bebf32021006f37cbc9ec340b438993cff69314f43c907c719'
-              }
-            }
-            '0.6.60' = @{
-              var = 'BAREED_LEGACY_SETUP_60'
-              digests = @{
-                'windows-x64' = 'c7537eafb2456627ea56b1eee34b77b82456595512c1cf267e599e3e94ee0ccc'
-                'macos-arm64' = 'e6feaee63da9030fef8207860ff963fdc28c49de7bf44a02947b1c4f55157c0f'
-                'linux-x64'   = '6a58e47662fa2e0638a913e12be6ef7fd80c783677a1d8326380b7d7a2d35184'
-              }
-            }
-            '0.6.61' = @{
-              var = 'BAREED_LEGACY_SETUP_61'
-              digests = @{
-                'windows-x64' = 'ce5a0f7a79ac03d7837e72a344b191ec4539700283c9ba9ed18dafbb5c7be314'
-                'macos-arm64' = '5a2e3073cd2d0411e5e5aeb15c6fe7e26742bafdb18d2b2592ad31826afa8189'
-                'linux-x64'   = 'e506149b804aabad334900dbcbab756794ed49649ab645a9612f9d7abcccbc25'
-              }
-            }
-            '0.6.64' = @{
-              var = 'BAREED_LEGACY_SETUP_64'
-              digests = @{
-                'windows-x64' = '5dffb1271b916692c3835f63795c71496370bbeee6dcf9695e2b96325a0fa728'
-                'macos-arm64' = 'c8fa6833347204063acca15469af1d9e0b0f4b947c6ca05c9d85fd501c4c85b1'
-                'linux-x64'   = '1da8d1292bba2e54d83f39f42bed36175a97a15aac27fc4c2dc6a122328f7d04'
-              }
-            }
-            '0.6.65' = @{
-              var = 'BAREED_LEGACY_SETUP_65'
-              digests = @{
-                'windows-x64' = '012c53ada0bc80ea3a6339b8ed73e5f495f14220fbdbdb5d612e8b38432348ac'
-                'macos-arm64' = '03c9e159e1a0b3c92a59c43c00d21bf9a2965b918f66d1cd6e214a789dd8cb02'
-                'linux-x64'   = '3eae728846e117de54a9b187a01b9545b098676d71047cf072c937717131f509'
-              }
-            }
-          }
-          $suffix = if ($IsWindows) { '.exe' } else { '' }
-          # Side by side; the checks below catch a download that failed.
-          $releases.Keys | ForEach-Object -ThrottleLimit 4 -Parallel {
-            gh release download "v$_" --repo Hamza-Labs-Core/Bareed --pattern "BareedSetup-$_-$env:PLATFORM$using:suffix" --dir $env:RUNNER_TEMP --clobber
-          }
-          foreach ($version in $releases.Keys) {
-            $entry = $releases[$version]
-            $legacy = Join-Path $env:RUNNER_TEMP "BareedSetup-$version-$env:PLATFORM$suffix"
-            $hash = $entry.digests[$env:PLATFORM]
-            if (!$hash -or !(Test-Path $legacy) -or (Get-FileHash $legacy).Hash -ne $hash) {
-              throw "Could not verify the released $version installer"
-            }
-            if (!$IsWindows) { chmod 700 $legacy }
-            "$($entry.var)=$legacy" >> $env:GITHUB_ENV
-          }
+        run: ./packaging/legacy-setups.ps1
       - if: runner.os == 'Linux'
         run: |
           dbus-run-session -- bash -ec '
@@ -337,7 +243,13 @@ jobs:
           cargo xtask test-setup macos-arm64
       - if: runner.os == 'Windows'
         run: cargo xtask test-setup ${{ matrix.platform }}
-      - name: Windows one-click updates and recovery
+      # A release does this with the signed setup, in the job after signing.
+      - name: Windows one-click updates
+        if: runner.os == 'Windows' && inputs.release != true
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./packaging/update-cases.ps1 -Setup (Get-ChildItem dist -Filter 'BareedSetup-*-windows-x64.exe').FullName
+      - name: Windows update from a feed, and recovery
         if: runner.os == 'Windows'
         shell: pwsh
         # Also compiles the Kit's setup tests for the recovery check.
@@ -348,20 +260,9 @@ jobs:
           if ($setup.Count -ne 1) { throw 'Expected one Windows installer' }
           $env:BAREED_TEST_SETUP = $setup[0].FullName
           $env:BAREED_TEST_VERSION = $setup[0].BaseName -replace '^BareedSetup-', '' -replace '-windows-x64$', ''
-          # This case mostly waits, so it runs beside the others. It has its own
-          # folder and, started before the key below is set, its own registry key.
-          $lockedLog = Join-Path $env:RUNNER_TEMP 'locked.txt'
-          $locked = Start-Process pwsh -ArgumentList '-NoProfile','-File','packaging/update-e2e.ps1','-Case','locked','-Setup',"`"$env:BAREED_TEST_SETUP`"" -NoNewWindow -PassThru -RedirectStandardOutput $lockedLog -RedirectStandardError "$lockedLog.err"
-          $null = $locked.Handle # keeps the exit code
           # Keep every test install's Settings > Apps entry under a throwaway key.
           $testKey = "Software\BareedTest-$([guid]::NewGuid().ToString('N'))"
           $env:BAREED_TEST_REGISTRY_ROOT = "HKCU\$testKey"
-          foreach ($case in 'legacy-0.6.10','legacy-0.6.33','legacy-0.6.34','rollback-0.6.34','legacy-0.6.57','rollback-0.6.57','legacy-0.6.60','rollback-0.6.60','legacy-0.6.61','rollback-0.6.61','legacy-0.6.64','rollback-0.6.64','legacy-0.6.65','rollback-0.6.65','notice-0.6.10','notice-0.6.61','notice-0.6.64','notice-0.6.65','legacy-failure','upgrade','downgrade','fast') {
-            & ./packaging/update-e2e.ps1 -Case $case -Setup $env:BAREED_TEST_SETUP
-          }
-          $ended = $locked.WaitForExit(180000)
-          Get-Content $lockedLog, "$lockedLog.err"
-          if (!$ended -or $locked.ExitCode -ne 0) { throw "The locked case failed (ended: $ended)" }
           $homeDir = Join-Path ([IO.Path]::GetTempPath()) "bareed-ci-$([guid]::NewGuid())"
           $env:LOCALAPPDATA = Join-Path $homeDir 'Local'
           $env:APPDATA = Join-Path $homeDir 'Roaming'
@@ -399,15 +300,16 @@ jobs:
             } | ForEach-Object { [void]$_.CloseMainWindow() }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'Windows' || inputs.release != true
         with:
           name: ${{ matrix.platform }}
           path: dist/BareedSetup-*
           if-no-files-found: error
-      # A signing dry run also keeps the signed app for inspection. Tag
-      # releases skip this, so the release publishes only the setup files.
-      - if: env.SIGN == 'true' && !startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Not a release file: the release takes three other artifacts by name.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows' && inputs.release == true
         with:
-          name: signed-app-windows-x64
-          path: dist/Bareed-*-windows-x64/Bareed.exe
+          name: unsigned-windows
+          path: dist/unsigned
           if-no-files-found: error
+          retention-days: 3
