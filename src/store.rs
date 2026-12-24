@@ -8513,7 +8513,7 @@ impl Store {
             filter
         };
         // Summaries of an earlier version do not say that a size is a guess.
-        let guesses = filter.asks_for_size() && self.config(account)?["provider"] == "outlook";
+        let guesses = filter.asks_for_size() && self.try_config(account)?.is_some_and(|c| c["provider"] == "outlook");
         let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
         let body_ready = self.search_body_ready.load(Ordering::Acquire);
         let mut legacy_tokens = BTreeSet::new();
