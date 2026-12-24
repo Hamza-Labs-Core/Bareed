@@ -3845,6 +3845,7 @@ impl Workspace {
             self.cursor_view = base.clone();
         }
         let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
+        let picked = if mail { self.picked_messages() } else { vec![] };
         let job = crate::reader::Query::List {
             account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
@@ -3861,6 +3862,7 @@ impl Workspace {
             all_folders,
             after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
             sort: self.mail_sort,
+            picked,
         };
         let token = self.reader.request(job);
         self.loading.list_asked(token, view);
@@ -8173,7 +8175,9 @@ impl Workspace {
                     _ => json!({"type":"move","value":self.role("trash").ok_or(crate::i18n::tr("This mailbox has no matching destination folder"))?}),
                 };
                 if change["lookupInbox"] == true {
-                    return Ok(Some(json!({"op":"archive-inbox","messages":target.messages})));
+                    let mut job = if target.selection { target.scope(source) } else { json!({"messages":target.messages}) };
+                    job["op"] = json!("archive-inbox");
+                    return Ok(Some(job));
                 }
                 return Ok(Some(target.job(source, change)));
             }
@@ -8284,8 +8288,8 @@ impl Workspace {
                 return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                if let Some(messages) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
-                    self.draft_base = json!({"messages":messages});
+                if let Some(copied) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
+                    self.draft_base = copied;
                 } else if action == "Copy to" {
                     if id.is_empty() || v["pendingPurge"].is_string() { return Err(crate::i18n::tr("Select an available message first.").into()); }
                     self.draft_base = json!({"id":id});
@@ -8871,8 +8875,10 @@ impl Workspace {
             "Copy to" | "Move" | "Run on folder" => {
                 let target = self.destination_id(&form, &f(0))?;
                 if form == "Copy to" {
-                    if let Some(messages) = self.draft_base["messages"].as_array() {
-                        return Ok(Some(json!({"op":"copy-message","body":{"messages":messages,"value":target}})));
+                    if self.draft_base["messages"].is_array() {
+                        let mut body = self.draft_base.clone();
+                        body["value"] = json!(target);
+                        return Ok(Some(json!({"op":"copy-message","body":body})));
                     }
                     let id = val(&self.draft_base, "/id");
                     if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
@@ -14623,17 +14629,24 @@ struct ListTarget {
     message_folders: std::collections::BTreeMap<String, String>,
 }
 impl ListTarget {
+    /// The messages and where they were picked, for a job on several: one
+    /// that has moved since is left alone.
+    fn scope(&self, folder: &str) -> Value {
+        if self.cross_folder {
+            let mut body = json!({"folder":"","messages":self.messages});
+            if !self.message_folders.is_empty() {
+                body["folders"] = json!(self.message_folders);
+            }
+            body
+        } else {
+            json!({"folder":folder,"messages":self.messages})
+        }
+    }
     fn job(&self, folder: &str, change: Value) -> Value {
         if self.selection {
-            if self.cross_folder {
-                let mut body = json!({"folder":"","messages":self.messages,"action":change});
-                if !self.message_folders.is_empty() {
-                    body["folders"] = json!(self.message_folders);
-                }
-                json!({"op":"selection","body":body})
-            } else {
-                json!({"op":"selection","body":{"folder":folder,"messages":self.messages,"action":change}})
-            }
+            let mut body = self.scope(folder);
+            body["action"] = change;
+            json!({"op":"selection","body":body})
         } else if self.conversation.is_empty() {
             json!({"op":"mail","id":self.messages[0],"body":change})
         } else {
@@ -14843,6 +14856,10 @@ impl Loading {
     /// Whether `token` is older than the latest list read currently awaited.
     fn list_is_stale(&self, token: u64) -> bool {
         matches!(self.list, Some((asked, _)) if token < asked)
+    }
+    /// Whether the answer to the list read `token` is one to show.
+    fn awaits_list(&self, token: u64) -> bool {
+        !matches!(&self.list, Some((asked, _)) if token < *asked)
     }
     /// The list read `token` arrived; true when the view waited on it (an
     /// older one is superseded by a newer read).

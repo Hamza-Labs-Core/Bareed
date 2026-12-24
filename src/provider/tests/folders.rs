@@ -352,8 +352,12 @@ fn copying_messages_names_each_copy_and_passes_over_the_ones_gone() {
         assert!(events.last().unwrap()["stopped"].is_null());
     }
     let (config, _) = imap_server(&listed, false);
-    let (_, result) = run_with(json!({"op":"copy-message","remotes":[gone],"destination":"Projects","config":config}), &[]);
-    assert!(result.is_err(), "nothing was copied");
+    // All of them gone is no failure: there may be more to copy after these.
+    let (events, result) = run_with(json!({"op":"copy-message","remotes":[gone],"destination":"Projects","config":config}), &[]);
+    result.unwrap();
+    let last = events.last().unwrap();
+    assert_eq!((&last["copied"], &last["tried"], &last["stopped"]), (&json!([]), &json!(1), &Value::Null));
+    assert!(last["gone"].as_str().is_some_and(|why| !why.is_empty()), "{last}");
 }
 
 #[test]

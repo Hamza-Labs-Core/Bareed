@@ -426,7 +426,8 @@ impl Graph {
     /// Copies one message; returns what the copy is called.
     pub fn copy_message(&self, remote: &str, destination: &str) -> Result<String> {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
-            Some(&json!({"destinationId":destination})))?;
+            Some(&json!({"destinationId":destination})))
+            .map_err(|e| if missing_item(e.as_ref()) { super::Gone(e.to_string()).into() } else { e })?;
         match result["id"].as_str() {
             Some(id) if !id.is_empty() => Ok(id.to_owned()),
             _ => Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into()),

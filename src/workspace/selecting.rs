@@ -72,18 +72,56 @@ impl Workspace {
         Ok(())
     }
 
+    /// Every message the picked rows stand for, with the folder it was in: a
+    /// list read finds those that left. Only for a selection of several; one
+    /// row alone is followed by the list itself.
+    pub(super) fn picked_messages(&mut self) -> Vec<(String, String)> {
+        if self.extra_rows.is_empty() {
+            return vec![];
+        }
+        self.snapshot_selected_meta();
+        self.selected_meta.values()
+            .flat_map(|row| {
+                let folder = if row.folder.is_empty() { &self.folder } else { &row.folder };
+                row.members.iter().map(move |id| (id.clone(), folder.clone()))
+            })
+            .collect()
+    }
+
+    /// Takes the messages that left the list out of the selection, so no
+    /// command follows them to where they are now. On this page the new rows
+    /// say what is left; rows of other pages are known only from this.
+    pub fn drop_gone(&mut self, token: u64, gone: &[String]) {
+        if gone.is_empty() || !self.loading.awaits_list(token) {
+            return;
+        }
+        self.snapshot_selected_meta();
+        self.selected_meta.retain(|_, row| {
+            row.members.retain(|id| !gone.contains(id));
+            !row.members.is_empty() && !gone.contains(&row.id)
+        });
+        let left = &self.selected_meta;
+        self.extra_rows.retain(|row| left.contains_key(row));
+        // What is shown on this page is read again; a gone row must not be
+        // remembered from it.
+        self.entries.retain_mut(|e| {
+            e.members.retain(|id| !gone.contains(id));
+            !gone.contains(&e.id)
+        });
+    }
+
     /// The messages "Copy to" copies when they are more than the one the
     /// reading pane shows: every picked row's, or a whole conversation's.
-    pub(super) fn copied_messages(&mut self, ui: &Desktop) -> Option<Vec<String>> {
+    pub(super) fn copied_messages(&mut self, ui: &Desktop) -> Option<Value> {
         self.reconcile_extra_rows(ui);
         let target = self.list_target()?;
         // Of a selection on other pages nothing is shown here, so even one
         // message of it is not the one the reading pane had.
         if self.anchor_off_page {
-            return Some(target.messages);
+            return Some(target.scope(&self.target_source(&target)));
         }
         let several = target.selection || (!target.conversation.is_empty() && self.focus.is_empty());
-        (several && target.messages.len() > 1).then_some(target.messages)
+        (several && target.messages.len() > 1).then(|| target.scope(&self.target_source(&target)))
     }
 
     /// Runs a quick step on every picked message. A step that starts with a
@@ -98,7 +136,9 @@ impl Workspace {
         }
         let target = self.list_target().ok_or(crate::i18n::tr("Select a message first."))?;
         let mut step = step.clone();
-        step["messages"] = json!(target.messages);
+        for (key, value) in target.scope(&self.target_source(&target)).as_object().into_iter().flatten() {
+            step[key] = value.clone();
+        }
         Ok(Some(json!({"op":"run-step","body":step})))
     }
 
@@ -191,8 +231,12 @@ impl Workspace {
         drag.target.messages = drag.away_from(&dest);
         if copy {
             return Ok(Some(match &drag.target.messages[..] {
-                [one] => json!({"op":"copy-message","id":one,"body":{"value":dest}}),
-                all => json!({"op":"copy-message","body":{"messages":all,"value":dest}}),
+                [one] if !drag.target.selection => json!({"op":"copy-message","id":one,"body":{"value":dest}}),
+                _ => {
+                    let mut body = drag.target.scope(&drag.folder);
+                    body["value"] = json!(dest);
+                    json!({"op":"copy-message","body":body})
+                }
             }));
         }
         Ok(Some(drag.target.job(&drag.folder, move_action(self.current(), &dest))))

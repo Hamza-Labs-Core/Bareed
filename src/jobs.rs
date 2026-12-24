@@ -4138,10 +4138,12 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let mut transport = None;
     let mut covered = 0;
     let mut lookup_failed = false;
+    // Rows picked together say where they were: one moved since stays there.
+    let picked = req["folder"].is_string().then(|| crate::store::PickedIn::of(req));
     for id in req["messages"].as_array().ok_or(crate::i18n::tr("Select a message first."))? {
         let id = id.as_str().ok_or(crate::i18n::tr("Invalid selection"))?;
         let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
-        if msg["pendingPurge"].is_string() {
+        if msg["pendingPurge"].is_string() || picked.as_ref().is_some_and(|p| !p.still_holds(id, &msg)) {
             continue;
         }
         if msg["folder"] == inbox {
@@ -4358,7 +4360,10 @@ pub(crate) fn run_with_clock(
             let recorded = match b["messages"].as_array() {
                 Some(list) => {
                     let ids: Vec<String> = list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
-                    s.run_step_on(account, &ids, b, crate::store::undo_order())?
+                    let picked = crate::store::PickedIn::of(b);
+                    let (count, recorded) = s.run_step_on(account, &ids, Some(&picked), b, crate::store::undo_order())?;
+                    return Ok(json!({"ok":true,"messages":count,"undoable":recorded,
+                        "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", count as i64)}));
                 }
                 None => s.run_quick_step(account, &id, b)?,
             };
@@ -4662,11 +4667,11 @@ pub(crate) fn run_with_clock(
             return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
-            let ids: Vec<String> = match b["messages"].as_array() {
-                Some(list) => list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(),
-                None => vec![id.clone()],
+            let (ids, picked) = match b["messages"].as_array() {
+                Some(list) => (list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(), Some(crate::store::PickedIn::of(b))),
+                None => (vec![id.clone()], None),
             };
-            return copy::copy_messages(s, account, &ids, &required(b, "/value")?, now);
+            return copy::copy_messages(s, account, &ids, picked.as_ref(), &required(b, "/value")?, now);
         }
         "report-phishing" => {
             let config = s.config(account)?;
@@ -4834,21 +4839,11 @@ pub(crate) fn run_with_clock(
         // physical folders in All folders search / virtual views).
         "selection" => {
             let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
-            let folder = val(b, "/folder");
-            let message_folders: Option<std::collections::HashMap<String, String>> =
-                b["folders"].as_object().map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| {
-                            v.as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| (k.clone(), s.to_owned()))
-                        })
-                        .collect()
-                });
+            let picked = crate::store::PickedIn::of(b);
             let (covered, recorded) = s.selection_action(
                 account,
-                &folder,
-                message_folders.as_ref(),
+                &picked.folder,
+                picked.folders.as_ref(),
                 &ids,
                 &b["action"],
             )?;

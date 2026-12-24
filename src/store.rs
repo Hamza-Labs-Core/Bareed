@@ -1196,6 +1196,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 mod folders;
 pub mod local;
 mod ribbon;
+pub(crate) use ribbon::PickedIn;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
 /// still saving its Sent copy.
@@ -6899,6 +6900,27 @@ impl Store {
             return Err(crate::i18n::tr("Select an item first.").into());
         }
         self.edit_mail_with_folders(account, Some((folder, "")), message_folders, ids, action, None, undo_order())
+    }
+
+    /// Of the messages `picked` in the list of `view`, those no longer there:
+    /// moved, deleted, or not flagged or snoozed any more. Each comes with
+    /// the folder it was in.
+    pub fn left_the_list(&self, account: &str, view: &str, picked: &[(String, String)]) -> Result<Vec<String>> {
+        let mut gone = vec![];
+        for (id, folder) in picked {
+            let here = self.record_if_present(account, "Mail", id)?.is_some_and(|m| {
+                !m["pendingPurge"].is_string()
+                    && match view {
+                        "@snoozed" => m["wakeAt"].is_number(),
+                        "@star" => m["flagged"] == true && m["folder"] == folder.as_str(),
+                        _ => m["folder"] == folder.as_str(),
+                    }
+            });
+            if !here {
+                gone.push(id.clone());
+            }
+        }
+        Ok(gone)
     }
 
     fn history(&self, account: &str) -> MailHistory {

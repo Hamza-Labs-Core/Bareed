@@ -67,11 +67,13 @@ impl Store {
     }
 
     pub(crate) fn run_ordered_step(&self, account: &str, id: &str, step: &Value, order: u64) -> Result<bool> {
-        self.run_step_on(account, &[id.to_owned()], step, order)
+        self.run_step_on(account, &[id.to_owned()], None, step, order).map(|(_, recorded)| recorded)
     }
 
-    /// A quick step on several messages, undone as one change.
-    pub(crate) fn run_step_on(&self, account: &str, ids: &[String], step: &Value, order: u64) -> Result<bool> {
+    /// A quick step on several messages, undone as one change. With `picked`,
+    /// messages no longer in the folder they were picked in are left alone.
+    /// Gives how many it took, and whether Undo can put them back.
+    pub(crate) fn run_step_on(&self, account: &str, ids: &[String], picked: Option<&PickedIn>, step: &Value, order: u64) -> Result<(usize, bool)> {
         let mut actions = vec![];
         match val(step, "/first").as_str() {
             "Mark read" => actions.push(json!({"type":"mark read"})),
@@ -89,7 +91,29 @@ impl Store {
             if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unknown.").into()); }
             action["originalFolder"] = json!(folder);
         }
-        self.edit_mail(account, None, ids, &action, None, order).map(|(_, recorded)| recorded)
+        self.edit_mail_with_folders(account, picked.map(|p| (p.folder.as_str(), "")), picked.and_then(|p| p.folders.as_ref()),
+            ids, &action, None, order)
+    }
+}
+
+/// Where the messages of a selection were when they were picked: all in one
+/// folder, or each in its own.
+pub(crate) struct PickedIn {
+    pub folder: String,
+    pub folders: Option<std::collections::HashMap<String, String>>,
+}
+impl PickedIn {
+    /// As a job of several messages carries it.
+    pub fn of(body: &Value) -> Self {
+        let folders = body["folders"].as_object().map(|m| {
+            m.iter().filter_map(|(id, f)| f.as_str().filter(|f| !f.is_empty()).map(|f| (id.clone(), f.to_owned()))).collect()
+        });
+        Self { folder: val(body, "/folder"), folders }
+    }
+    /// Whether the message `id`, as it is now, is still there to act on.
+    pub fn still_holds(&self, id: &str, message: &Value) -> bool {
+        let folder = self.folders.as_ref().and_then(|m| m.get(id)).unwrap_or(&self.folder);
+        !folder.is_empty() && message["folder"] == folder.as_str() && !message["pendingPurge"].is_string()
     }
 }
 

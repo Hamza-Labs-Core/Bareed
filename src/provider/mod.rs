@@ -82,7 +82,7 @@ impl std::fmt::Display for Gone {
 }
 impl std::error::Error for Gone {}
 /// Copies the messages `remotes` one by one. A message gone from the server is
-/// passed over; any other failure stops, and says why beside what was copied
+/// passed over, and `gone` says why; any other failure stops, and says why beside what was copied
 /// until then, so nothing is copied twice by trying it all again. A failure
 /// before the first copy is an error. After `COPY_TURN` the rest is left for
 /// another call, and `tried` says where to go on: the caller stops waiting
@@ -98,7 +98,7 @@ fn copy_each(data: &Value, turn: std::time::Duration, mut one: impl FnMut(&str) 
         tried += 1;
         match one(remote) {
             Ok(copy) => copied.push(copy),
-            Err(e) if e.downcast_ref::<Gone>().is_some() => gone = Some(e),
+            Err(e) if e.downcast_ref::<Gone>().is_some() => gone = Some(crate::i18n::tr_str(&e.to_string())),
             Err(e) if copied.is_empty() => return Err(e),
             Err(e) => {
                 stopped = json!(crate::i18n::tr_str(&e.to_string()));
@@ -106,10 +106,7 @@ fn copy_each(data: &Value, turn: std::time::Duration, mut one: impl FnMut(&str) 
             }
         }
     }
-    match gone {
-        Some(e) if copied.is_empty() && tried == remotes.len() => Err(e),
-        _ => Ok(json!({"copied":copied,"stopped":stopped,"tried":tried})),
-    }
+    Ok(json!({"copied":copied,"stopped":stopped,"tried":tried,"gone":gone}))
 }
 /// How long one call copies messages: well under the caller's wait.
 const COPY_TURN: std::time::Duration = std::time::Duration::from_secs(60);

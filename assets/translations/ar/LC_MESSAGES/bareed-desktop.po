@@ -7965,8 +7965,8 @@ msgstr "تحديد رسائل أكثر أو أقل"
 msgid "Go to a message and select it with the others"
 msgstr "الانتقال إلى رسالة وتحديدها مع الأخرى"
 
-msgid "The others are no longer on the server."
-msgstr "لم تعد الرسائل الأخرى موجودة على الخادم."
+msgid "The others were moved or deleted."
+msgstr "أما الرسائل الأخرى فقد نُقلت أو حُذفت."
 
 msgid "Copied {} of {} messages."
 msgstr "نُسخت {} من أصل {} من الرسائل."

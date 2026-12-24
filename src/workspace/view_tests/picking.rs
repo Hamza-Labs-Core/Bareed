@@ -141,7 +141,7 @@ fn a_selection_is_copied_from_the_menu_and_by_dragging_with_ctrl() {
     v.w.pick(0, &v.ui).unwrap();
     v.run(Lane::Detail);
     v.w.pick_with(1, true, false, &v.ui).unwrap();
-    let copy = json!({"op":"copy-message","body":{"messages":["a","b"],"value":"Trash"}});
+    let copy = json!({"op":"copy-message","body":{"folder":"Inbox","messages":["a","b"],"value":"Trash"}});
     v.w.begin_row_drag(0, &v.ui);
     v.w.drag_over(&trash, true, &v.ui);
     assert!(v.ui.get_drop_text().starts_with("Copy 2 messages to "), "{}", v.ui.get_drop_text());
@@ -213,6 +213,98 @@ fn the_box_takes_the_pointer_in_both_directions() {
         assert_eq!(*log.borrow(), ["tick 1 false", "open 1"], "rtl {rtl}");
         v.ui.hide().unwrap();
     }
+}
+
+/// More messages than one page holds, the newest (m64) first.
+fn long_list() -> View {
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let owned: Vec<(String, Value)> = (0..65usize)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            (format!("m{i:02}"), message(&format!("Item {i:02}"), "Ann", &at, &format!("<m{i}@x>"), ""))
+        })
+        .collect();
+    let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    let mut v = View::new(false, &refs);
+    v.w.accounts[0].provider = "imap".into();
+    v.w.accounts[0].quick_steps = vec![json!({"id":"file","name":"File","first":"Mark read","destination":"Archive"})];
+    assert!(v.ui.get_has_next());
+    v
+}
+fn again(v: &mut View) {
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    v.run(Lane::Detail);
+}
+
+#[test]
+fn mail_deleted_together_leaves_the_selection_and_is_never_moved_again() {
+    let _l = english();
+    for more in [false, true] {
+        let mut v = long_list();
+        v.w.pick(0, &v.ui).unwrap();
+        v.w.pick_with(1, true, false, &v.ui).unwrap();
+        let job = v.command("Trash").unwrap().unwrap();
+        run_job(&v, job);
+        again(&mut v);
+        assert_eq!(v.rows()[0], "m62");
+        assert_eq!(v.ui.get_selection_summary(), "", "nothing is picked but the row shown");
+        v.w.tick_row(0, false, &v.ui).unwrap();
+        if more {
+            v.w.tick_row(1, false, &v.ui).unwrap();
+        }
+        assert_eq!(v.ui.get_selection_summary(), if more { "2 messages selected." } else { "1 message selected." });
+        v.command("Copy to").unwrap();
+        assert!(!["m64", "m63"].iter().any(|id| v.w.draft_base.to_string().contains(id)), "{}", v.w.draft_base);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let job = v.command("Quick step file").unwrap().unwrap();
+        run_job(&v, job);
+        assert_eq!(["m64", "m63", "m62"].map(|id| folder_of(&v, id)), ["Trash", "Trash", "Archive"]);
+        assert_eq!(folder_of(&v, "m61"), if more { "Archive" } else { "Inbox" });
+    }
+}
+
+/// The list is not read again yet, or never was: a job on several messages
+/// says where they were, and leaves alone what is elsewhere by now.
+#[test]
+fn a_command_on_several_leaves_alone_what_moved_since_they_were_picked() {
+    let _l = english();
+    for action in ["Quick step file", "Archive", "Mark read", "Flag today", "Junk", "Pin"] {
+        let mut v = long_list();
+        let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"},
+            {"id":"Archive","name":"Archive","role":"archive"},{"id":"Spam","name":"Spam","role":"junk"}]);
+        v.store.change_folders("a", Some(&folders), None).unwrap();
+        let steps = std::mem::take(&mut v.w.accounts[0].quick_steps);
+        v.w.accounts = v.store.accounts().unwrap();
+        v.w.accounts[0].quick_steps = steps;
+        v.w.pick(0, &v.ui).unwrap();
+        v.w.pick_with(1, true, false, &v.ui).unwrap();
+        let job = v.command(action).unwrap_or_else(|e| panic!("{action}: {e}")).unwrap();
+        v.store.mail_action("a", "m64", json!({"type":"move","value":"Trash"})).unwrap();
+        let before = v.store.record("a", "Mail", "m64").unwrap();
+        assert_eq!(run_job(&v, job)["messages"], 1, "{action}");
+        assert_eq!(v.store.record("a", "Mail", "m64").unwrap(), before, "{action} changed the message in Trash");
+    }
+}
+
+#[test]
+fn a_picked_message_moved_elsewhere_leaves_the_selection_and_the_rest_stay() {
+    let _l = english();
+    let mut v = long_list();
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(1, true, false, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_summary(), "3 messages selected.");
+    // Moved on another computer, say.
+    v.store.mail_action("a", "m63", json!({"type":"move","value":"Trash"})).unwrap();
+    again(&mut v);
+    assert_eq!(v.ui.get_selection_summary(), "2 messages selected.");
+    assert_eq!(ticked(&v), ["m64", "m62"]);
+    // The one shown goes: the other stays picked and is shown.
+    v.store.mail_action("a", "m64", json!({"type":"move","value":"Trash"})).unwrap();
+    again(&mut v);
+    assert_eq!(ticked(&v), ["m62"]);
+    assert_eq!(v.w.selected_messages(), (1, 0));
 }
 
 /// The message shown is unticked while the other one picked is on another
