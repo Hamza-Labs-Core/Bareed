@@ -5913,13 +5913,13 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"categories":saved}));
         }
         "signature" => {
-            let signature = crate::signature::Signature {
-                text: crate::signature::Signature::clean(&val(b, "/text")),
-                new_messages: b["newMessages"] != false,
-                replies: b["replies"] != false,
-            };
+            // One at a time: two windows may save a signature each.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut signature = s.signature(account)?;
+            let id = signature.change(b)?;
             s.set_signature(account, &signature)?;
-            return Ok(json!({"ok":true,"signature":signature}));
+            return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
         "sender-identity" => {
             let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;

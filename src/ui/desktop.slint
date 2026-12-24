@@ -1276,6 +1276,13 @@ export component Desktop inherits Window {
     callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
     // The dark theme adapts the colours of messages made for a light page.
+    // How new messages and replies start. An empty font and a size of 0 are the editor's own.
+    in property <string> writing-font;
+    in property <int> writing-size;
+    in property <bool> writing-plain;
+    in property <bool> writing-reply-all;
+    in property <bool> writing-own-window;
+    callback change-writing(string, string);
     in-out property <bool> auto-read: true;
     callback toggle-auto-read(bool);
     callback dialog-drag(bool);
@@ -2066,6 +2073,7 @@ export component Desktop inherits Window {
     in property <[string]> compose-account-choices;
     in property <[string]> compose-schedule-preset-labels;
     in property <[string]> compose-spell-lang-labels;
+    in property <[string]> compose-signature-choices;
     in property <[RecipientChip]> compose-to-chips;
     in property <[RecipientChip]> compose-cc-chips;
     in property <[RecipientChip]> compose-bcc-chips;
@@ -2524,6 +2532,7 @@ export component Desktop inherits Window {
         if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
+        if (id == "New signature") { return @tr("New signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
         if (id == "New") { return @tr("New"); }
@@ -5611,6 +5620,44 @@ export component Desktop inherits Window {
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
+                                Label { text:@tr("Font"); color:Colors.body; }
+                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain;
+                                    model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
+                                    current-value: root.writing-font == "" ? @tr("Default") : root.writing-font;
+                                    accessible-label: @tr("Font");
+                                    selected(v) => { root.change-writing("font", self.current-index == 0 ? "" : v); } }
+                                Label { text:@tr("Font size"); color:Colors.body; }
+                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain;
+                                    model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
+                                    current-value: root.writing-size > 0 ? "" + root.writing-size : "14";
+                                    accessible-label: @tr("Font size");
+                                    selected(v) => { root.change-writing("size", v == "14" ? "0" : v); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Message format"); color:Colors.body; }
+                                Action { text:@tr("Formatted"); primary:!root.writing-plain; checkable:true; checked:!root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "0"); } }
+                                Action { text:@tr("Plain text"); primary:root.writing-plain; checkable:true; checked:root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("First way to reply"); color:Colors.body; }
+                                Action { text:@tr("Reply"); primary:!root.writing-reply-all; checkable:true; checked:!root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "0"); } }
+                                Action { text:@tr("Reply all"); primary:root.writing-reply-all; checkable:true; checked:root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Write in"); color:Colors.body; }
+                                Action { text:@tr("Reading pane"); primary:!root.writing-own-window; checkable:true; checked:!root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "0"); } }
+                                Action { text:@tr("A separate window"); primary:root.writing-own-window; checkable:true; checked:root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "1"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
                             FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
                                 Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
@@ -5657,6 +5704,7 @@ export component Desktop inherits Window {
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;
                     spell-lang-labels: root.compose-spell-lang-labels;
+                    signature-choices: root.compose-signature-choices;
                     to-chips: root.compose-to-chips;
                     cc-chips: root.compose-cc-chips;
                     bcc-chips: root.compose-bcc-chips;

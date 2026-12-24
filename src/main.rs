@@ -445,6 +445,28 @@ impl Drop for Pending {
         PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
+/// Shows how the user likes to write in Settings, and uses it from now on.
+fn show_writing(ui: &Desktop, w: signature::Writing) {
+    ui.set_writing_font(w.font.as_str().into());
+    ui.set_writing_size(i32::from(w.size));
+    ui.set_writing_plain(w.plain);
+    ui.set_writing_reply_all(w.reply_all);
+    ui.set_writing_own_window(w.own_window);
+    compose_pane::signing::set_writing(w);
+}
+/// `writing` with the one setting the Settings page changed.
+fn changed_writing(mut writing: signature::Writing, key: &str, value: &str) -> signature::Writing {
+    let on = value == "1";
+    match key {
+        "font" => writing.font = value.to_owned(),
+        "size" => writing.size = value.parse().unwrap_or(0),
+        "plain" => writing.plain = on,
+        "reply-all" => writing.reply_all = on,
+        "own-window" => writing.own_window = on,
+        _ => {}
+    }
+    signature::Writing::parse(&serde_json::to_string(&writing).unwrap_or_default())
+}
 fn pending_writes() -> bool {
     PENDING.load(std::sync::atomic::Ordering::Acquire) != 0
         || STATE.with(|c| c.borrow().as_ref().is_some_and(|w| w.writes_pending != 0))
@@ -1709,6 +1731,7 @@ fn workers(
                                         _ => i18n::tr("Meeting accepted.").to_owned(),
                                     },
                                     "calendar-visibility" | "calendar-reminders" => String::new(),
+                                    "signature" if v["removed"] == true => i18n::tr("Signature deleted.").to_owned(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
@@ -2345,6 +2368,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
             let auto_read = store.auto_read()?;
+            let writing = store.writing()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
             let mut favorite_folders = std::collections::HashMap::new();
@@ -2379,7 +2403,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    (favorite_folders, folder_sort),
+                    (favorite_folders, folder_sort, writing),
                 ),
             ))
         });
@@ -2413,7 +2437,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    (favorite_folders, folder_sort),
+                    (favorite_folders, folder_sort, writing),
                 ),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
@@ -2437,6 +2461,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
                 ui.set_auto_read(auto_read);
+                show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
                 ui.set_picture_proxy(picture_proxy.into());
@@ -2602,6 +2627,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_hijri_dates(on == "1")
                                 } else if let Some(on) = mode.strip_prefix("auto-read:") {
                                     settings_store.set_auto_read(on == "1")
+                                } else if let Some(v) = mode.strip_prefix("writing:") {
+                                    settings_store.set_writing(&signature::Writing::parse(v))
                                 } else if let Some(on) = mode.strip_prefix("adapt-mail:") {
                                     settings_store.set_adapt_mail(on == "1")
                                 } else if let Some(rest) = mode.strip_prefix("contact-photos:") {
@@ -2856,6 +2883,22 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     ui.on_dialog_drag(|active| tracing::trace!(active, "Dialog drag changed"));
+    ui.on_change_writing({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |key, value| {
+            let Some(ui) = weak.upgrade().filter(workspace_available) else { return };
+            let writing = changed_writing(compose_pane::signing::writing(), &key, &value);
+            let _ = theme_tx.send(format!("writing:{}", serde_json::to_string(&writing).unwrap_or_default()));
+            show_writing(&ui, writing);
+            with_state(|w| {
+                // The toolbar offers the chosen way to reply first.
+                if let Err(e) = w.writing_changed(&ui) {
+                    ui.set_status(e.to_string().into());
+                }
+            });
+        }
+    });
     ui.on_toggle_auto_read({
         let theme_tx = theme_tx.clone();
         let weak = ui.as_weak();
@@ -3318,6 +3361,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let pending_guard = Pending::new();
                 with_state(|w| w.writes_pending += 1);
                 let weak = weak.clone();
+                let owner = account.clone();
                 std::thread::spawn(move || {
                     let _held = files;
                     let _hold = store.holders.hold(holders::Holder::BackgroundTask);
@@ -3339,6 +3383,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     v["revision"].as_u64(),
                                 ) {
                                     w.draft_written(id, rev);
+                                }
+                                if op == "signature" {
+                                    w.account_setting_saved(&owner, &op, v, &ui);
                                 }
                             }
                             if op == "send" || !autosave {
