@@ -25,6 +25,7 @@ mod junk;
 mod keyboard_layout;
 mod list_sort;
 mod lookalike;
+mod physical_key;
 mod pictures;
 mod print;
 mod privacy;
@@ -1788,6 +1789,7 @@ pub(crate) fn handle_shortcut(
         form: &form,
         typing,
         searching: !search.is_empty(),
+        selecting: ui.get_list_checks(),
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
@@ -2284,7 +2286,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
-            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, store.mail_sort()?);
+            let folder_mail_sorts: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
+            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts));
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
@@ -2351,7 +2355,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     sync,
                     conversations,
                     focused,
-                    (cal_view, ribbon_hidden, mail_zoom, mail_sort),
+                    (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts)),
                     show_contact_photos,
                     language,
                     hijri,
@@ -2544,7 +2548,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                         .map_err(|_| i18n::tr("Unsupported zoom level").into())
                                         .and_then(|pct| settings_store.set_mail_zoom(pct))
                                 } else if let Some(v) = mode.strip_prefix("mail-sort:") {
-                                    settings_store.set_mail_sort(list_sort::MailSort::parse(v))
+                                    settings_store.set_mail_sort_everywhere(list_sort::MailSort::parse(v))
                                 } else if let Some(v) = mode.strip_prefix("language:") {
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
@@ -2589,6 +2593,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
                                         .and_then(|(acct, ids)| settings_store.save_favorite_folders(&acct, &ids))
+                                } else if let Some(rest) = mode.strip_prefix("folder-mail-sort:") {
+                                    serde_json::from_str::<(String, String, String)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, folder, sort)| {
+                                            settings_store.save_folder_mail_sort(&acct, &folder, list_sort::MailSort::parse(&sort))
+                                        })
                                 } else if let Some(rest) = mode.strip_prefix("folder-sort:") {
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
@@ -2746,6 +2756,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
                         w.mail_sort = mail_sort;
+                        w.default_mail_sort = mail_sort;
+                        w.folder_mail_sorts = folder_mail_sorts;
                         w.hijri_dates = hijri;
                         w.favorite_folders = favorite_folders;
                         for acct in &w.accounts {
@@ -3266,6 +3278,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     viewer_pane::install(&ui, send.clone());
+    ui.global::<Keys>().on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
     compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
         run_job: {
             let weak = ui.as_weak();
@@ -3703,8 +3716,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| {
                     if workspace_available(&ui) {
                         let result = w.command(&s, &ui);
-                        if s.starts_with("Mail sort:") {
-                            let _ = theme_tx.send(format!("mail-sort:{}", w.mail_sort.encode()));
+                        if let Some(saved) = w.sort_save.take() {
+                            let _ = theme_tx.send(saved);
                         }
                         dispatch(&send, w, &ui, result);
                     }
@@ -3757,6 +3770,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         }
                     })
                 }
+            }
+        }
+    });
+    ui.on_tick_row({
+        let weak = ui.as_weak();
+        move |i, shift| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    if let Err(e) = w.tick_row(i.max(0) as usize, shift, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
             }
         }
     });
@@ -3869,6 +3894,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |row| {
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| w.begin_row_drag(row.max(0) as usize, &ui));
+            }
+        }
+    });
+    ui.on_row_drag_over({
+        let weak = ui.as_weak();
+        move |onto, copy| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.drag_over(&onto, copy, &ui));
             }
         }
     });

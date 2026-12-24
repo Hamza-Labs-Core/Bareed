@@ -26,6 +26,8 @@ pub struct Context<'a> {
     pub typing: bool,
     /// The search box holds a query.
     pub searching: bool,
+    /// Several list rows are picked, or their check boxes are on.
+    pub selecting: bool,
     /// The shortcuts list is open.
     pub help: bool,
     pub mac: bool,
@@ -119,6 +121,10 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         }
         let enter = is(p.text, Key::Return) && p.ctrl && !p.alt && !p.shift;
         return (enter && c.form == COMPOSE).then_some("Send");
+    }
+    // A selection goes before the search it was made in.
+    if escape && c.selecting && !c.typing && c.mode == "Mail" {
+        return Some("Clear selection");
     }
     if escape && (c.typing || c.searching) {
         return Some("Clear search");
@@ -305,6 +311,8 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), tr("Move to folder")),
         (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, tr("Flag or unflag")),
         (k("Ctrl+A"), tr("Select all messages in the list")),
+        (k("Shift+↑ ↓"), tr("Select more or fewer messages")),
+        (k("Ctrl+↑ ↓, Ctrl+Space"), tr("Go to a message and select it with the others")),
         (k("Ctrl++ / Ctrl+- / Ctrl+0"), tr("Zoom reading pane in, out, or reset")),
         (k("Ctrl+Enter"), tr("Send (in a new message)")),
         (k("Ctrl+S"), tr("Save draft (in compose)")),
@@ -314,7 +322,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k("Ctrl+[ / ]"), tr("Decrease or increase font size (in compose)")),
         (k("Ctrl+L / E / R"), tr("Align left, center, right (in compose)")),
         (k("Ctrl+Space"), tr("Clear formatting (in compose)")),
-        ("Esc".into(), tr("Close the dialog, or leave search")),
+        ("Esc".into(), tr("Close the dialog, clear the selection, or leave search")),
         ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),

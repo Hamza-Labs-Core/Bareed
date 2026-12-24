@@ -1,0 +1,49 @@
+// Parts of the message list.
+import { Colors, Modal, Dir, Tips } from "widgets.slint";
+
+// A check box drawn as Bareed's others are. `some`: a few of what it stands
+// for are picked, not all.
+export component PickBox inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> some;
+    // Not seen, it still takes the pointer: resting on its place shows it.
+    in property <bool> shown: true;
+    in property <string> label;
+    out property <bool> has-hover: hit.has-hover;
+    // With Shift held.
+    callback toggled(bool);
+    callback context(length, length);
+    width: 18px; height: 18px;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.label;
+    accessible-action-default => { if (!Modal.open) { root.toggled(false); } }
+    Rectangle {
+        opacity: root.shown ? 1 : 0;
+        border-radius: 4px;
+        border-width: 1.5px;
+        border-color: root.checked || root.some || hit.has-hover ? Colors.accent : Colors.muted;
+        background: root.checked || root.some ? Colors.accent : Colors.paper;
+        Text {
+            text: root.checked ? "✓" : root.some ? "–" : "";
+            color: Colors.dark ? #1d1633 : white;
+            font-size: 12px; font-weight: 700;
+            horizontal-alignment: center; vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    hit := TouchArea {
+        // A little larger than what is drawn.
+        x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px;
+        mouse-cursor: pointer;
+        property <bool> shift;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { self.shift = e.modifiers.shift; }
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        clicked => { Tips.dismiss(); root.toggled(self.shift); }
+    }
+}

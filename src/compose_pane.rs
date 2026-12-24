@@ -1572,6 +1572,7 @@ pub fn uninstall_for_test() {
 /// `ComposeWindow` (`session_override == Some(id)`).
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
+        crate::physical_key::note(event);
         let target_id = match session_override {
             Some(id) => Some(id),
             None => {
