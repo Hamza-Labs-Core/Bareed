@@ -3288,7 +3288,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-search-scope(root.search-scope);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     root.search-scope = self.current-index == 1 ? "All folders" : "This folder";
                                     root.search-filter(root.search-scope);
@@ -3302,7 +3302,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-filter-date(root.filter-date);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                accessible-label: @tr("Received"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     if (self.current-index < 5) {
                                         root.search-filter(

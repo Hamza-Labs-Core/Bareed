@@ -154,3 +154,26 @@ fn to_me_is_any_address_of_the_account() {
     assert_eq!(v.ui.get_search(), "");
     assert!(!v.ui.get_filter_to_me());
 }
+
+/// Both lists of the filter row are as wide as the pane allows, not wider.
+#[test]
+fn the_filter_lists_stay_inside_the_list_pane() {
+    use i_slint_backend_testing::ElementHandle;
+    for rtl in [false, true] {
+        let _l = crate::i18n::test_support::ScopedLang::new(if rtl { crate::i18n::Lang::Ar } else { crate::i18n::Lang::En });
+        let v = View::new(false, &[("a", message("First", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.ui.set_search_scope("All folders".into());
+        v.ui.set_search("First".into());
+        v.ui.show().unwrap();
+        v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
+        dressed(&v, false, rtl);
+        let sides = |e: ElementHandle| (e.absolute_position().x, e.absolute_position().x + e.size().width);
+        let (left, right) = sides(ElementHandle::find_by_element_id(&v.ui, "Desktop::list-scroll").next().expect("the list"));
+        for name in ["Search in", "Received"] {
+            let label = crate::i18n::tr_str(name);
+            let (from, to) = sides(ElementHandle::find_by_accessible_label(&v.ui, &label).next().unwrap_or_else(|| panic!("no {name}")));
+            assert!(from >= left && to <= right, "rtl {rtl}: {name} at {from}..{to} in {left}..{right}");
+        }
+        v.ui.hide().unwrap();
+    }
+}
