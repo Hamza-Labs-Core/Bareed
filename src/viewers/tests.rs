@@ -1293,7 +1293,7 @@ fn separate(
 ) -> (Session, mpsc::Receiver<Event>, Arc<AtomicBool>) {
     let closed = Arc::new(AtomicBool::new(false));
     let gone = Arc::new(AtomicBool::new(false));
-    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode });
+    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode, background: false });
     let (events, heard) = mpsc::channel();
     let events = Mutex::new(events);
     let kind = Kind::of_name(name).expect("a name Bareed shows");
