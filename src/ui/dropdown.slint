@@ -30,14 +30,18 @@ export component DropDown inherits Rectangle {
     in property <string> description;
     out property <bool> has-focus: keys.has-focus || root.open;
     callback picked(int, string);
-    // The list was left with a pick, and not by Tab: a toolbar gives the
-    // keyboard back to the text here.
+    // The list was closed with Enter or a click, not left with Escape or Tab:
+    // beside a text, the keyboard goes back to it here.
     callback done();
 
     property <string> shown: root.value;
     property <int> at: root.index;
     // The choice highlighted in the open list; only leaving the list picks it.
     property <int> mark: -1;
+    property <bool> moved: false;
+    // The place of the choice shown, or -1 when it is not one of the list,
+    // like a text size that came with pasted text.
+    property <int> place: root.at >= 0 && root.at < root.model.length && root.model[root.at] == root.shown ? root.at : -1;
     property <bool> open: list.is-open;
     changed value => { root.shown = root.value; }
     changed index => { root.at = root.index; }
@@ -56,8 +60,8 @@ export component DropDown inherits Rectangle {
         }
     }
     function step(by: int) {
-        let next = clamp(root.at + by, 0, root.model.length - 1);
-        if (next != root.at) { root.choose(next); }
+        let next = clamp(root.place + by, 0, root.model.length - 1);
+        if (next != root.place) { root.choose(next); }
     }
     // Closed first: closing gives the keyboard back to this box, and `picked`
     // or `done` may then pass it on.
@@ -67,11 +71,28 @@ export component DropDown inherits Rectangle {
         root.choose(i);
         if (made && back) { root.done(); }
     }
+    // With the keys. A highlight that was not moved is no pick: a selection in
+    // several fonts keeps them.
+    function leave(back: bool) {
+        if (root.moved) {
+            root.finish(root.mark, back);
+        } else {
+            list.close();
+            if (back) { root.done(); }
+        }
+    }
+    function highlight(i: int) {
+        if (i != root.mark) {
+            root.mark = i;
+            root.moved = true;
+        }
+    }
     function drop() {
         if (root.enabled && root.model.length > 0) {
             // Where the keyboard returns to, also when a screen reader opened it.
             keys.focus();
-            root.mark = root.at;
+            root.mark = root.place;
+            root.moved = false;
             list.show();
         }
     }
@@ -79,10 +100,6 @@ export component DropDown inherits Rectangle {
     pure function opens(e: KeyEvent) -> bool {
         return e.text == Key.Return || e.text == " " || e.text == Key.F4
             || (e.modifiers.alt && (e.text == Key.DownArrow || e.text == Key.UpArrow));
-    }
-    pure function lettered(e: KeyEvent, from: int) -> int {
-        if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return -1; }
-        return DropDownKeys.jump(root.model, from, e.text);
     }
 
     min-width: 60px;
@@ -130,15 +147,15 @@ export component DropDown inherits Rectangle {
                 if (!e.repeat) { root.drop(); }
                 return accept;
             }
-            // Closed, the arrows and letters change the choice at once.
+            // Escape closed the list and is still held down: not the dialog too.
+            if (e.text == Key.Escape && e.repeat) { return accept; }
+            // Closed, the arrows change the choice at once. Letters do not:
+            // someone may believe to be typing in the text.
             if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
                 root.step(e.text == Key.UpArrow ? -1 : 1);
                 return accept;
             }
-            let next = root.lettered(e, root.at);
-            if (next < 0) { return reject; }
-            if (next != root.at) { root.choose(next); }
-            return accept;
+            return reject;
         }
     }
     Text {
@@ -187,7 +204,7 @@ export component DropDown inherits Rectangle {
             accessible-role: list-item;
             accessible-label: root.mark >= 0 && root.mark < root.model.length ? root.model[root.mark] : root.label;
             accessible-item-selectable: true;
-            accessible-item-selected: root.mark == root.at;
+            accessible-item-selected: root.mark >= 0 && root.mark == root.place;
             accessible-item-index: max(0, root.mark);
             key-pressed(e) => {
                 if (e.text == Key.Escape) {
@@ -196,25 +213,25 @@ export component DropDown inherits Rectangle {
                 }
                 // Not taken: the window goes on to the next field, or the one before.
                 if (e.text == Key.Tab || e.text == Key.Backtab) {
-                    root.finish(root.mark, false);
+                    root.leave(false);
                     return reject;
                 }
                 if (root.opens(e)) {
-                    if (!e.repeat) { root.finish(root.mark, true); }
+                    if (!e.repeat) { root.leave(true); }
                     return accept;
                 }
                 let last = root.model.length - 1;
                 if (e.text == Key.UpArrow) {
-                    root.mark = max(0, root.mark - 1);
+                    root.highlight(max(0, root.mark - 1));
                 } else if (e.text == Key.DownArrow) {
-                    root.mark = min(last, root.mark + 1);
+                    root.highlight(min(last, root.mark + 1));
                 } else if (e.text == Key.Home) {
-                    root.mark = 0;
+                    root.highlight(0);
                 } else if (e.text == Key.End) {
-                    root.mark = last;
-                } else {
-                    let next = root.lettered(e, root.mark);
-                    if (next >= 0) { root.mark = next; }
+                    root.highlight(last);
+                } else if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
+                    let next = DropDownKeys.jump(root.model, root.mark, e.text);
+                    if (next >= 0) { root.highlight(next); }
                 }
                 return accept;
             }
@@ -253,7 +270,7 @@ export component DropDown inherits Rectangle {
                         accessible-role: list-item;
                         accessible-label: choice;
                         accessible-item-selectable: true;
-                        accessible-item-selected: i == root.at;
+                        accessible-item-selected: i == root.place;
                         accessible-item-index: i;
                         accessible-action-default => { root.finish(i, true); }
                         Text {

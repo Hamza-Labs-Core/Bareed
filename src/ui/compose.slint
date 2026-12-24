@@ -1084,6 +1084,7 @@ export component ComposePane inherits Rectangle {
                             // The message may stay with the account it had.
                             self.follow();
                         }
+                        done => { root.back-to-text(); }
                     }
                 }
                 if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {

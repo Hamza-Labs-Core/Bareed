@@ -217,9 +217,10 @@ fn letters_home_and_end_move_the_highlight() {
         assert_eq!(marked(&v), *choices[0]);
         assert!(asked.borrow().is_empty());
         key(&v, Key::Escape);
-        // Closed, a letter picks at once, as the arrows do.
+        // Closed, a letter does nothing.
         key(&v, typed[0].0);
-        assert_eq!(asked.borrow().as_slice(), ["Today"]);
+        assert!(asked.borrow().is_empty());
+        assert_eq!(shown(&v, "Received"), choices[0]);
         v.ui.hide().unwrap();
     }
 }
@@ -253,6 +254,57 @@ fn a_key_held_down_opens_the_list_once_and_alt_with_down_closes_it() {
     v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: alt });
     assert!(!is_open(&v, "Received"));
     assert_eq!(asked.borrow().as_slice(), ["Today"]);
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn a_list_left_without_moving_the_highlight_asks_for_nothing() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let asked = asked(&v);
+    for closer in [Key::Return.into(), slint::SharedString::from(" "), Key::Tab.into()] {
+        click_on(&v, &combo(&v, "Received"));
+        key(&v, closer);
+        assert!(!is_open(&v, "Received"));
+    }
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    // A click says which one is wanted, also the one there is.
+    click_on(&v, &combo(&v, "Received"));
+    let row = Element::find_by_element_id(&v.ui, "DropDown::row")
+        .find(|r| r.accessible_label().as_deref() == Some("Any time")).expect("the choice");
+    click_on(&v, &row);
+    assert_eq!(asked.borrow().as_slice(), ["Any time"]);
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn escape_held_down_closes_the_list_and_not_the_dialog() {
+    let (_lang, v) = filters(crate::i18n::Lang::En, false);
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let to = sent.clone();
+    v.ui.on_submit(move |action| to.borrow_mut().push(action.to_string()));
+    v.ui.set_form("Rename folder".into());
+    v.ui.set_fields(model(vec![crate::Field {
+        label: "Colour".into(),
+        value: "Red".into(),
+        choices: model(vec!["Red".into(), "Blue".into()]),
+        ..Default::default()
+    }]));
+    settled(&v);
+    click_on(&v, &combo(&v, "Colour"));
+    assert!(is_open(&v, "Colour"));
+    key(&v, Key::DownArrow);
+    v.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    settled(&v);
+    for _ in 0..3 {
+        held(&v, Key::Escape);
+    }
+    v.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    assert!(!is_open(&v, "Colour"));
+    assert_eq!(shown(&v, "Colour"), "Red");
+    assert!(sent.borrow().is_empty());
+    // Pressed again, it is for the dialog.
+    key(&v, Key::Escape);
+    assert_eq!(sent.borrow().as_slice(), ["Cancel"]);
     v.ui.hide().unwrap();
 }
 

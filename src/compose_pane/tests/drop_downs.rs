@@ -232,9 +232,157 @@ fn a_refused_account_is_not_shown_as_chosen() {
     assert!(begin_account_removal("a1"));
     choose(&label(0));
     finish_account_removal("a1", false);
+    let status = with_session(id, |s| s.status.clone()).unwrap();
+    assert!(status.contains("being removed"), "{status:?}");
     assert_eq!(account(id), "acct2");
     assert_eq!(
         combo(&ui, "From account").accessible_value().as_deref(),
         Some(label(1).as_str())
     );
+}
+
+#[test]
+fn typing_after_a_pick_goes_to_the_message_and_not_to_another_account() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    crate::drop_down::install(&ui.global::<crate::DropDownKeys>());
+    let id = open_draft(draft(), None);
+    let (first, second) = with_session(id, |s| {
+        // The letters typed below start the name of the first one.
+        s.accounts[0].label = "home@example.test".into();
+        s.static_models_rev += 1;
+        (s.accounts[0].label.clone(), s.accounts[1].label.clone())
+    })
+    .unwrap();
+    refresh_session(id);
+    update_timers_and_animations();
+    let account = |id: u64| with_session(id, |s| s.account.clone()).unwrap();
+    open_list(&ui, "From account");
+    click_on(&ui, &row(&ui, &second));
+    ui.type_text("h m ");
+    assert_eq!(account(id), "acct2");
+    assert!(body(id).contains("h m "), "{:?}", body(id));
+
+    // Opened and left with Escape, the box has the keyboard: still nothing changes.
+    open_list(&ui, "From account");
+    press(&ui, Key::Escape);
+    ui.type_text("h");
+    assert_eq!(account(id), "acct2");
+    let shown = combo(&ui, "From account").accessible_value();
+    assert_eq!(shown.as_deref(), Some(second.as_str()));
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_size_that_is_not_in_the_list_stays_until_one_is_chosen() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    for closer in [Key::Return, Key::Tab] {
+        let (id, win) = window(700);
+        win.click_in("Message body");
+        with_session(id, |s| {
+            s.doc.select_all();
+            s.doc.set_font_size(Some(11));
+        });
+        refresh_session(id);
+        update_timers_and_animations();
+        assert_eq!(
+            combo(&win, "Font size").accessible_value().as_deref(),
+            Some("11")
+        );
+        let before = with_session(id, |s| s.doc.revision()).unwrap();
+        open_list(&win, "Font size");
+        let keys: Vec<_> = ElementHandle::find_by_element_id(&win, "DropDown::list-keys").collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            keys[0].accessible_label().as_deref(),
+            Some("Font size"),
+            "nothing is highlighted"
+        );
+        assert_eq!(keys[0].accessible_item_selected(), Some(false));
+        press(&win, closer);
+        assert_eq!(combo(&win, "Font size").accessible_expanded(), Some(false));
+        assert_eq!(size(id), 11);
+        assert_eq!(with_session(id, |s| s.doc.revision()).unwrap(), before);
+        // The first arrow down starts at the top.
+        open_list(&win, "Font size");
+        press(&win, Key::DownArrow);
+        press(&win, Key::Return);
+        assert_eq!(size(id), 10);
+        assert_eq!(body(id), "Hello");
+    }
+}
+
+#[test]
+fn a_selection_in_two_fonts_keeps_them_when_nothing_is_chosen() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let fonts = |id: u64| {
+        with_session(id, |s| {
+            let spans = s.doc.blocks()[0].spans.iter();
+            spans
+                .filter_map(|span| span.style.font_family.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    for closer in [SharedString::from(Key::Return), " ".into(), Key::Tab.into()] {
+        let (id, win) = window(700);
+        win.click_in("Message body");
+        with_session(id, |s| {
+            for (from, to, font) in [(0, 2, "Arial"), (2, 5, "Georgia")] {
+                s.doc.set_selection(DocSelection {
+                    anchor: DocPos::new(0, from),
+                    focus: DocPos::new(0, to),
+                });
+                s.doc.set_font_family(Some(font.to_owned()));
+            }
+            s.doc.select_all();
+        });
+        refresh_session(id);
+        update_timers_and_animations();
+        assert_eq!(fonts(id), ["Arial", "Georgia"]);
+        open_list(&win, "Font");
+        press(&win, closer);
+        assert_eq!(fonts(id), ["Arial", "Georgia"]);
+        assert_eq!(body(id), "Hello");
+    }
+}
+
+#[test]
+fn size_and_language_are_picked_with_the_keys_and_a_font_from_an_arabic_keyboard() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let (id, win) = window(700);
+    win.click_in("Message body");
+    win.with_control("a");
+    // The key of "g" writes "\u{644}" on an Arabic keyboard.
+    for (label, typed) in [
+        ("Font", SharedString::from("\u{644}")),
+        ("Font size", Key::DownArrow.into()),
+        ("Proofing language", Key::DownArrow.into()),
+    ] {
+        open_list(&win, label);
+        press(&win, typed);
+        press(&win, Key::Return);
+        assert_eq!(
+            combo(&win, label).accessible_expanded(),
+            Some(false),
+            "{label}"
+        );
+        assert_eq!(body(id), "Hello", "{label}");
+    }
+    assert_eq!((font(id).as_str(), size(id)), ("Georgia", 16));
+    assert_eq!(with_session(id, |s| s.spell_lang.as_key()).unwrap(), "en");
+    // The selected text has the keyboard again.
+    win.type_text("Bye");
+    assert_eq!(body(id), "Bye");
 }

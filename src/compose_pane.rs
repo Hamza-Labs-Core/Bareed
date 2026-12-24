@@ -1169,7 +1169,11 @@ impl DraftSession {
         let Some(next) = self.accounts.get(idx).cloned() else {
             return false;
         };
-        if next.id == self.account || is_account_removing(&next.id) {
+        if next.id == self.account {
+            return false;
+        }
+        if is_account_removing(&next.id) {
+            self.status = i18n::tr("This account is being removed, so the message stays with the one it had.").to_owned();
             return false;
         }
         if self.signature_follows() {
