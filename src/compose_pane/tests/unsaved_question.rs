@@ -566,7 +566,7 @@ fn keep_editing_instead_of_closing_bareed_goes_back_to_where_it_was() {
     wait();
     ui.type_text("qz");
     let subject = with_session(id, |s| s.subject.clone()).unwrap();
-    assert!(subject.contains("qz"), "{subject:?}");
+    assert!(subject.contains("qz"), "{subject:?}, text {:?}", body(id));
     assert_eq!(body(id), "Hello");
 
     // A list of the main window does not stay on top of the question.
@@ -593,6 +593,35 @@ fn keep_editing_instead_of_closing_bareed_goes_back_to_where_it_was() {
     ws.submit("Keep editing", &ui).unwrap();
     assert!(!ui.get_back_to_draft());
     assert_eq!(ws.exit_asked_in, None);
+}
+
+/// The message behind the draft goes away, deleted on a phone, or its mailbox gets
+/// another name: no menu was open, so the draft keeps the keyboard.
+#[test]
+fn typing_goes_on_in_the_draft_when_the_message_behind_it_goes_away() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    let menu = |items: &[&str]| crate::workspace::strings(items);
+    ui.set_tools(menu(&["Reply"]));
+    ui.set_mail_menu(menu(&[]));
+    update_timers_and_animations();
+    ui.click_in("Subject");
+    ui.type_text("q");
+    ui.set_tools(menu(&[]));
+    ui.type_text("z");
+    wait();
+    ui.type_text("j");
+    ui.set_flyout(menu(&[]));
+    ui.set_mail_menu(menu(&[]));
+    ui.set_account_name("me@example.test".into());
+    wait();
+    ui.type_text("x");
+    let subject = with_session(id, |s| s.subject.clone()).unwrap();
+    assert!(subject.contains("qzjx"), "{subject:?}, text {:?}", body(id));
+    assert_eq!(body(id), "Hello");
 }
 
 /// Cmd+Q on macOS ends in `ask-to-quit`, from the app menu of any window.
