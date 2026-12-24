@@ -3848,7 +3848,7 @@ export component Desktop inherits Window {
                                     for c in root.cal-sources: Rectangle { height:28px;
                                         // Reminders have a switch of their own: hiding a calendar only hides it.
                                         ToolbarToggle { x: Dir.rtl ? 0px : parent.width - self.width; width:28px; height:28px; command:"Reminders";
-                                            name: @tr("Reminders from {}", c.name); hint: c.reminds ? @tr("Reminders on") : @tr("Reminders off");
+                                            name: @tr("Reminders from {}", c.name); hint: @tr("Reminders from {}", c.name);
                                             selected: c.reminds; trigger => { root.toggle-calendar-reminders(c.id); } }
                                         Rectangle { x: Dir.rtl ? 30px : 0px; width: parent.width - 30px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:8px;

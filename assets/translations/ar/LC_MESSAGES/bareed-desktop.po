@@ -1248,12 +1248,6 @@ msgstr "التذكيرات"
 msgid "Reminders from {}"
 msgstr "تذكيرات {}"
 
-msgid "Reminders on"
-msgstr "التذكيرات مفعّلة"
-
-msgid "Reminders off"
-msgstr "التذكيرات متوقفة"
-
 msgid "IMAP port"
 msgstr "منفذ IMAP"
 

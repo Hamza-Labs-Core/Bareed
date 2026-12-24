@@ -2056,6 +2056,7 @@ impl Store {
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
         store.migrate_all_sweep_rules()?;
+        store.keep_hidden_calendars_silent()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).

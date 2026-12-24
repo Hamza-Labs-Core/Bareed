@@ -94,6 +94,29 @@ impl Store {
         if owner == LOCAL && shown != LOCAL { format!("{MARK}{id}") } else { id }
     }
 
+    /// Before reminders had a switch of their own, a hidden calendar did not
+    /// remind. Once, the calendars hidden then have their reminders switched
+    /// off, so none starts to remind by itself after an update.
+    pub(super) fn keep_hidden_calendars_silent(&self) -> Result<()> {
+        let done = key(&["settings", "calendar-reminders-apart"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(());
+        }
+        for row in self.rows(key(&["calendars"])) {
+            let (k, hidden) = row?;
+            let parts = split_key(&k);
+            if parts.len() != 3 || parts[2] != b"hidden" {
+                continue;
+            }
+            let silent = key(&["calendars", &String::from_utf8_lossy(parts[1]), "silent"]);
+            if self.db.get(&silent)?.is_none() {
+                self.db.put(silent, hidden)?;
+            }
+        }
+        self.db.put(done, b"1")?;
+        Ok(())
+    }
+
     /// The calendars whose reminders were switched off.
     pub fn silent_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         Ok(match self.db.get(key(&["calendars", account, "silent"]))? {
@@ -121,5 +144,32 @@ impl Store {
         })?;
         self.calendar.bump();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_calendar_hidden_before_the_update_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = |s: &Store, id: &str| s.show_calendar("a@example.test", id, false).unwrap();
+        let silent = |s: &Store| s.silent_calendars("a@example.test").unwrap().into_iter().collect::<Vec<_>>();
+        {
+            let s = Store::open(dir.path()).unwrap();
+            hidden(&s, "old");
+            assert!(silent(&s).is_empty());
+            // As a profile of the version before.
+            s.db.delete(key(&["settings", "calendar-reminders-apart"])).unwrap();
+        }
+        {
+            let s = Store::open(dir.path()).unwrap();
+            assert_eq!(silent(&s), ["old"]);
+            // From here on, hiding is only hiding, and the choice is the person's.
+            hidden(&s, "new");
+            s.remind_of_calendar("a@example.test", "old", true).unwrap();
+        }
+        assert!(silent(&Store::open(dir.path()).unwrap()).is_empty());
     }
 }
