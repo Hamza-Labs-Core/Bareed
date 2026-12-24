@@ -181,6 +181,7 @@ fn apply_theme(ui: &Desktop, mode: &str) {
     window_theme::apply(ui.window(), ui.get_dark());
     #[cfg(unix)]
     unix::sync_theme(ui);
+    viewer_pane::sync_look();
 }
 fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
@@ -212,6 +213,7 @@ fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
     i18n::apply_ui_lang(ui);
     compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
     compose_pane::refresh_language();
+    viewer_pane::sync_look();
     ui.set_color_presets(workspace::color_presets());
     set_shortcut_help(ui);
     update::refresh_status(ui);
@@ -223,7 +225,11 @@ fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
 /// under an editor or a dialog the list waits until that is closed.
 fn show_look(ui: &Desktop, look: &maktab_kit::settings::Look, cli_lang: Option<&str>) {
     let mode = shared_look::theme_mode(look.theme);
-    if ui.get_theme_mode() != mode {
+    // The Kit's watch asks the system for its theme: its answer counts.
+    if look.theme == maktab_kit::shared::Theme::System {
+        SYSTEM_DARK.with(|c| c.set(look.dark));
+    }
+    if ui.get_theme_mode() != mode || ui.get_dark() != is_dark(mode) {
         apply_theme(ui, mode);
     }
     let (pref, next, overridden) = i18n::select_language_pref(cli_lang, shared_look::language_pref(look.language));
@@ -273,8 +279,8 @@ fn follow_look(ui: &Desktop, shared: Option<maktab_kit::shared::Store>, kept: sh
     });
 }
 /// A choice made in Bareed's Settings, for every Maktab app.
-fn share(ui: &Desktop, choice: maktab_kit::shared::Choices) {
-    if !maktab_kit::settings::change(choice) {
+fn share(ui: &Desktop, shared: Option<&maktab_kit::shared::Store>, choice: maktab_kit::shared::Choices) {
+    if !shared_look::choose(shared, choice) {
         ui.set_status(i18n::tr("This choice could not be saved for the other Maktab apps. It applies in Bareed.").into());
     }
 }
@@ -2280,6 +2286,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         .join("Desktop");
     let (root, custom, cli_lang, update_failed) = launch_options(root, args)?;
     let shared = shared_look::store(custom);
+    let (shared_for_theme, shared_for_language) = (shared.clone(), shared.clone());
     let chosen = shared.as_ref().and_then(|s| s.read().ok()).unwrap_or_default();
     let pref = chosen.language.map_or("system", shared_look::language_pref);
     i18n::set_lang(i18n::resolve_lang_with_pref(cli_lang.as_deref(), pref));
@@ -3147,11 +3154,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_theme({
         let weak = ui.as_weak();
+        let shared = shared_for_theme;
         move |s| {
             let _owner = &look_tx;
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
-                share(&ui, maktab_kit::shared::Choices { theme: Some(shared_look::theme(&s)), ..Default::default() });
+                share(&ui, shared.as_ref(), maktab_kit::shared::Choices { theme: Some(shared_look::theme(&s)), ..Default::default() });
             }
         }
     });
@@ -3287,11 +3295,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_language({
         let weak = ui.as_weak();
+        let shared = shared_for_language;
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 let (pref, _, override_src) = i18n::select_language_pref(cli_lang_for_cb.as_deref(), &s);
-                share(&ui, maktab_kit::shared::Choices { language: Some(shared_look::language(pref)), ..Default::default() });
+                share(&ui, shared.as_ref(), maktab_kit::shared::Choices { language: Some(shared_look::language(pref)), ..Default::default() });
                 if let Some(src) = override_src {
                     ui.set_status(
                         i18n::tr1("Saved language preference. {} overrides the language for this session.", &src).into(),

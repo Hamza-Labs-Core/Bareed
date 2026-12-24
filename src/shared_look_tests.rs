@@ -75,6 +75,31 @@ fn removed_shared_settings_are_not_brought_back() {
 }
 
 #[test]
+fn a_choice_after_the_shared_file_was_deleted_keeps_the_other_choice() {
+    let (_dir, store) = shared();
+    store.change(&chosen(Some(Theme::Dark), Some(Language::Arabic))).unwrap();
+    begin(&store, &kept("Dark", "ar", Some("Dark|ar")));
+    std::fs::remove_file(store.folder().join("settings.json")).unwrap();
+    settings::refresh();
+    assert!(choose(Some(&store), chosen(Some(Theme::Light), None)));
+    assert_eq!(store.read().unwrap(), chosen(Some(Theme::Light), Some(Language::Arabic)));
+    let look = settings::look().unwrap();
+    assert_eq!((look.theme, look.language), (Theme::Light, Language::Arabic));
+    // The same for a new language.
+    std::fs::remove_file(store.folder().join("settings.json")).unwrap();
+    assert!(choose(Some(&store), chosen(None, Some(Language::English))));
+    assert_eq!(store.read().unwrap(), chosen(Some(Theme::Light), Some(Language::English)));
+}
+
+#[test]
+fn a_first_choice_writes_only_itself() {
+    let (_dir, store) = shared();
+    begin(&store, &kept("System", "system", None));
+    assert!(choose(Some(&store), chosen(Some(Theme::Light), None)));
+    assert_eq!(store.read().unwrap(), chosen(Some(Theme::Light), None));
+}
+
+#[test]
 fn unusable_shared_settings_leave_bareed_with_its_own() {
     for known in [None, Some("Light|en")] {
         // The Kit keeps its state for each thread.

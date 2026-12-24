@@ -110,6 +110,19 @@ pub fn hand_over(shared: Option<&Store>, kept: &Kept) {
     }
 }
 
+/// A choice made in Bareed's Settings. When the shared file was deleted while
+/// Bareed is open, the other choice Bareed shows goes with it: alone in a new
+/// file, this one would send the other back to the system's.
+pub fn choose(shared: Option<&Store>, choice: Choices) -> bool {
+    let gone = shared.is_some_and(|s| matches!(s.read(), Err(NotRead::Missing)));
+    let shown = settings::look().filter(|_| gone).map_or(Choices::default(), |look| Choices {
+        theme: Some(look.theme).filter(|t| *t != Theme::System),
+        language: Some(look.language).filter(|l| *l != Language::System),
+        ..Choices::default()
+    });
+    settings::change(choice.or(shown))
+}
+
 /// What to keep as `seen`, when the shared settings say what Bareed shows.
 pub fn seen(shared: Option<&Store>, look: &Look) -> Option<String> {
     let file = read(shared?)?;

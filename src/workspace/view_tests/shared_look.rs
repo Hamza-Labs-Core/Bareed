@@ -94,7 +94,7 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     }
 
     // The other way round, from Bareed's own Settings.
-    crate::share(&ui, Choices { theme: Some(Theme::Light), ..Choices::default() });
+    crate::share(&ui, Some(&shared), Choices { theme: Some(Theme::Light), ..Choices::default() });
     assert!(!ui.get_dark());
     let mut expected = written;
     expected["theme"] = json!("light");

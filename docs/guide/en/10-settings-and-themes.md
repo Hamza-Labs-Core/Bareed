@@ -7,7 +7,7 @@ Choose **Settings** at the bottom of the side rail.
 - **Follow system** matches your Windows, macOS or Linux setting.
 - **Light** and **Dark** choose one appearance.
 
-The choice applies to all Maktab apps on this computer: Bareed, Nosos, Jadawel and Rosoom. Change it in one, and the others follow within a second or two, also while they are open.
+The choice applies to all Maktab apps that use the shared Settings on this computer. Change it in one, and the others follow within a second or two, also while they are open.
 
 ### Adapt message colors in the dark theme
 
@@ -20,7 +20,7 @@ In the reading pane, a bar lets you switch for one message with **Show original 
 
 ## Language
 
-- **Follow system**, **English** or **العربية**. This choice also applies to all Maktab apps.
+- **Follow system**, **English** or **العربية**. This choice also applies to all Maktab apps that use the shared Settings.
 - In Arabic the whole window reads right to left, and the calendar week starts on Sunday.
 - **Hijri dates (Umm al-Qura)**: **On** or **Off** shows or hides Hijri dates on the calendar.
 
