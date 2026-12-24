@@ -58,6 +58,13 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Before the long build, and before other caches are restored: by the time of
+      # signing, GitHub may have deleted the entry.
+      - name: Have the SimplySign installer ready
+        if: env.SIGN == 'true'
+        uses: ./.github/actions/simplysign-installer
+        with:
+          prepare: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - if: runner.os == 'Linux'
         run: |
@@ -68,6 +75,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          # A pull request or a tag starts from the cache of main anyway. Its own,
+          # up to 3.7 GB, pushed the caches of all others out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p xtask
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
@@ -148,39 +158,10 @@ jobs:
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
-      # Kept by certum-cache.yml on main, and only read here. The installer itself is
-      # checked before it is installed, and downloaded when there is none.
-      - name: Find the place of the SimplySign installer
-        id: simplysign
+      # When it could not be had at the start of the job.
+      - name: Take the SimplySign installer from the cache
         if: env.SIGN == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          ./packaging/simplysign.ps1 locate
-          $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
-          "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Take the installer from the cache
-        if: env.SIGN == 'true'
-        continue-on-error: true
-        env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.simplysign.outputs.folder }}
-          key: ${{ steps.simplysign.outputs.key }}
-          restore-keys: ${{ steps.simplysign.outputs.key }}-
-      # A cache is unpacked with full paths, so an altered entry could write other
-      # files of this runner too. This sees a change to the signing scripts, and to
-      # nothing else.
-      - name: Check that the cache did not change the signing scripts
-        if: env.SIGN == 'true'
-        shell: pwsh
-        env:
-          SCRIPTS: ${{ steps.simplysign.outputs.scripts }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
-          if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The signing scripts are not what they were before the cache was restored' }
+        uses: ./.github/actions/simplysign-installer
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'
         shell: pwsh

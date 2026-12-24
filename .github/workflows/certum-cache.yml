@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - packaging/simplysign*.ps1
+      - .github/actions/simplysign-installer/**
       - .github/workflows/certum-cache.yml
   workflow_dispatch:
 permissions:
