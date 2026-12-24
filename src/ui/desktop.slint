@@ -3155,6 +3155,12 @@ export component Desktop inherits Window {
                             }
                             return reject;
                         }
+                    // Behind the folders: a click on an empty place gives the pane the
+                    // keyboard, and a second one doesn't take it away again.
+                    TouchArea {
+                        width: parent.width; height: parent.height;
+                        pointer-event(e) => { if (e.kind == PointerEventKind.down) { fkeys.focus(); } }
+                    }
                     // While dragging near an end of the pane, its folders scroll by.
                     Timer {
                         interval: 40ms;
