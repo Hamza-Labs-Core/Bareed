@@ -736,6 +736,21 @@ fn files_that_wait_for_headers_are_told_about_until_they_need_not() {
     assert_eq!(told(), (true, false));
     read(&s);
     assert_eq!((told(), ids(&s, "zeppelin")), ((false, false), vec!["1".to_owned()]));
+    // Asked for in vain, they are asked for again a day later, also after
+    // the message was written meanwhile. A clock set back changes nothing.
+    unjudged("5");
+    assert_eq!(s.unjudged_mail("a", 9).unwrap(), ["5"]);
+    s.headers_did_not_come("a", "5").unwrap();
+    change(&s, "5", |m| m["isRead"] = json!(true));
+    assert!(s.unjudged_mail("a", 9).unwrap().is_empty());
+    let now = chrono::Utc::now().timestamp_micros();
+    for asked in [now - ASK_AGAIN, now + ASK_AGAIN] {
+        s.db.put(key(&["fileunjudged", "a", "5"]), asked.to_be_bytes()).unwrap();
+        assert_eq!(s.unjudged_mail("a", 9).unwrap(), ["5"]);
+    }
+    s.erase_mail_for_test("a", "5").unwrap();
+    s.headers_did_not_come("a", "5").unwrap();
+    assert_eq!(told(), (false, false));
     // It moved to Junk, lost its files, or was deleted.
     unjudged("2");
     change(&s, "2", |m| m["folder"] = json!("Unwanted"));

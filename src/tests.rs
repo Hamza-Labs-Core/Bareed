@@ -1521,6 +1521,83 @@ fn downloaded_outlook_files_are_searched_without_contact_photos() {
     assert!(log.lock().unwrap().iter().all(|call| !format!("{call:?}").contains("photo")));
 }
 
+/// The headers may never come, or Bareed may close before they do.
+#[test]
+fn downloaded_outlook_files_are_kept_before_the_headers_are_asked_for() {
+    let place = Arc::new(std::sync::OnceLock::<(std::sync::Weak<Store>, String)>::new());
+    let kept = Arc::new(std::sync::Mutex::new(vec![]));
+    let (asked, seen) = (place.clone(), kept.clone());
+    let (url, _log) = graph_fixture(move |method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"contract.txt","size":8}]})),
+        ("GET", "/v1.0/me/messages/remote-1/attachments/a") =>
+            (200, json!({"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="})),
+        ("GET", "/v1.0/me/messages/remote-1") => {
+            let (store, account) = asked.get().unwrap();
+            let msg = store.upgrade().unwrap().record(account, "Mail", "m1").unwrap();
+            seen.lock().unwrap().push(val(&msg, "/attachments/0/name"));
+            graph_error(404, "ErrorItemNotFound")
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let id = outlook_account(&s, &url);
+    place.set((Arc::downgrade(&s), id.clone())).unwrap();
+    let mut m = mail("Contract");
+    m["hasAttachments"] = json!(true);
+    m["remote"] = json!("remote-1");
+    s.ingest(&id, "m1", m, &[]).unwrap();
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    assert_eq!(*kept.lock().unwrap(), ["contract.txt"]);
+}
+
+/// Files downloaded with an earlier version, whose messages nobody opens.
+#[test]
+fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
+    let remotes: Vec<String> = (10..22).map(|n| format!("g{n}")).collect();
+    let (url, log) = graph_mailbox(
+        remotes.iter().map(|id| graph_mail(id)).collect(),
+        |_| vec![],
+        |method, id, _, _| match method {
+            "GET" if id != "g10" => (200, json!({"id":id,"internetMessageHeaders":[]})),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, &url);
+    // The messages whose headers one more sync asks for.
+    let sync = || -> Vec<String> {
+        log.lock().unwrap().clear();
+        jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
+        let calls: Vec<Call> = log.lock().unwrap().iter().map(call_of).collect();
+        calls
+            .into_iter()
+            .filter(|c| c.0 == "GET" && c.2.contains("internetMessageHeaders"))
+            .filter_map(|c| c.1.strip_prefix("/v1.0/me/messages/").map(str::to_owned))
+            .collect()
+    };
+    assert!(sync().is_empty(), "no files wait");
+    for remote in &remotes {
+        let local = s.remote_id(&account, remote).unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, remote, files, json!([])).unwrap();
+    }
+    let mut asked = sync();
+    assert_eq!(asked.len(), 10);
+    asked.extend(sync());
+    asked.sort();
+    assert_eq!(asked, remotes);
+    // The one that did not come is not asked for again at once.
+    assert!(sync().is_empty());
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
+    crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
+    let query = crate::search::parse("zeppelin").unwrap();
+    let (rows, missing) = s.search_mail_sorted(&account, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
+    assert_eq!((rows.len(), missing.unjudged), (11, true));
+}
+
 #[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {

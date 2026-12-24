@@ -767,6 +767,17 @@ fn finish(ui: &Desktop, ready: Ready, store: std::sync::Arc<crate::store::Store>
     });
 }
 
+/// Every background part stops and lets go of the mailbox, so it can close
+/// before setup replaces Bareed. A file being read for the search is given up,
+/// which is not the file's doing: the thread that reads it may find the mailbox
+/// closed and not come to say so itself. As `UPDATING` is set, it begins no other.
+fn let_go_of_mailbox() -> Option<std::sync::Arc<crate::store::Store>> {
+    if let Some(store) = crate::DB.with(|d| d.borrow().clone()) {
+        let _ = store.reading_ended();
+    }
+    crate::stop_background()
+}
+
 fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Instant) {
     let pending = crate::pending_writes();
     let compose = crate::compose_pane::check_close_safety(None);
@@ -796,9 +807,7 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 ui.set_update_busy(false);
                 return;
             };
-            // Every background part stops and lets go of the mailbox, so
-            // it can close before setup replaces Bareed.
-            let Some(store) = crate::stop_background() else {
+            let Some(store) = let_go_of_mailbox() else {
                 blocked(ui, StatusState::Blocked);
                 return;
             };
@@ -2203,6 +2212,19 @@ mod tests {
     }
 
     #[test]
+    fn an_update_during_a_read_does_not_count_against_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        crate::DB.with(|d| *d.borrow_mut() = Some(store.clone()));
+        assert!(store.reading_begins(&("a".into(), "1".into()), &|| false).unwrap());
+        assert!(store.is_reading_noted());
+        let held = let_go_of_mailbox().expect("the window held the mailbox");
+        assert!(std::sync::Arc::ptr_eq(&held, &store));
+        assert!(!store.is_reading_noted());
+        assert!(crate::DB.with(|d| d.borrow().is_none()));
+    }
+
+    #[test]
     fn release_names_every_part_still_holding_the_mailbox() {
         use crate::holders::Holder;
         let tmp = tempfile::tempdir().unwrap();
@@ -2305,7 +2327,7 @@ mod tests {
 
         // What the Install button and restart() do.
         crate::UPDATING.store(true, Ordering::Release);
-        let store = crate::stop_background().expect("the window held the mailbox");
+        let store = let_go_of_mailbox().expect("the window held the mailbox");
         let started = std::time::Instant::now();
         let mut launched = false;
         let result = close_and_launch(store, RELEASE_WAIT, || {

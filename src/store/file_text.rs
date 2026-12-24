@@ -5,8 +5,8 @@
 //! kept, encrypted, in `filetext`, and joins the message's own index entry.
 //! `filemark` tells which files were read, so that new ones are read again,
 //! and whether they had any words. A message whose headers are not here yet
-//! is noted in `fileunjudged` instead: its files are not opened before Bareed
-//! knows whether it is suspicious.
+//! is noted in `fileunjudged` instead, with the time they were asked for in
+//! vain: its files are not opened before Bareed knows whether it is suspicious.
 use super::*;
 use crate::viewers::Kind;
 
@@ -19,6 +19,8 @@ const TRIES: u8 = 2;
 /// How long after one try the next may be: whatever kept the computer busy is
 /// likely over by then.
 const AGAIN: i64 = 4 * 60 * 60 * 1_000_000;
+/// How long after the headers of a message did not come they are asked for again.
+const ASK_AGAIN: i64 = 24 * 60 * 60 * 1_000_000;
 /// How often Bareed may end without a word while the files of a message are
 /// read, before they are left out: they may bring the whole computer down.
 const UNFINISHED: u8 = 3;
@@ -253,7 +255,9 @@ impl Store {
             tx.delete(queue)?;
         }
         if verdict == Verdict::Unjudged {
-            tx.put(unjudged, b"")?;
+            if !was_unjudged {
+                tx.put(unjudged, b"")?;
+            }
         } else if was_unjudged {
             tx.delete(unjudged)?;
         }
@@ -303,6 +307,39 @@ impl Store {
     /// Whether files of a message wait for its headers, or may do so.
     pub fn files_await_headers(&self, account: &str, id: &str) -> bool {
         ["fileunjudged", "filequeue"].into_iter().any(|ns| matches!(self.db.get(key(&[ns, account, id])), Ok(Some(_))))
+    }
+
+    /// Some of the messages whose files wait for their headers. Those for
+    /// which they lately did not come are left out.
+    pub fn unjudged_mail(&self, account: &str, limit: usize) -> Result<Vec<String>> {
+        let now = chrono::Utc::now().timestamp_micros();
+        let mut found = vec![];
+        for row in self.rows(key(&["fileunjudged", account])) {
+            let (k, value) = row?;
+            let asked = stamp(&value, 0);
+            // A clock set back makes nobody wait longer.
+            if asked > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked)) {
+                continue;
+            }
+            if let [_, _, id] = split_key(&k).as_slice() {
+                found.push((asked, String::from_utf8_lossy(id).into_owned()));
+            }
+        }
+        found.sort_by_key(|f| f.0);
+        found.truncate(limit);
+        Ok(found.into_iter().map(|f| f.1).collect())
+    }
+
+    /// The headers of a message whose files wait for them did not come.
+    pub fn headers_did_not_come(&self, account: &str, id: &str) -> Result<()> {
+        let k = key(&["fileunjudged", account, id]);
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&k, true)?.is_some() {
+                tx.put(&k, chrono::Utc::now().timestamp_micros().to_be_bytes())?;
+            }
+            Ok(tx.commit()?)
+        })
     }
 
     /// Senders were blocked: messages that waited for their headers are
