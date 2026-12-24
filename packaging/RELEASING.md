@@ -17,6 +17,8 @@ Every step is a `cargo xtask` command (`xtask/src/main.rs`); run `cargo xtask` t
 
 The Windows app (`Bareed.exe`) and the setup program are Authenticode-signed with the owner's Certum open-source code-signing certificate, timestamped by `http://time.certum.pl`. Its key lives in Certum SimplySign (cloud). `packaging/simplysign.ps1` installs a pinned SimplySign Desktop on the Windows runner, logs in with the organisation secrets `CERTUM_USERNAME` (the SimplySign account) and `CERTUM_TOTP_SECRET` (the seed of the SimplySign mobile app's one-time codes), and finds the certificate in the runner's certificate store. `cargo xtask setup windows-x64` then signs `Bareed.exe` before the setup embeds it, and signs the setup. A later step checks both signatures and timestamps. This happens before the checksums and the update feed are made, so they describe the signed files.
 
+The SimplySign installer comes from the Actions cache, which `.github/workflows/certum-cache.yml` keeps filled on main, and from `files.certum.eu` only when it is not there (6 tries over about 5 minutes). Its pinned SHA-256 and its signature are checked before every installation; a file that fails is deleted and downloaded again. When the Certum cache workflow fails, Certum did not answer: run it again before you tag.
+
 Signing runs only for tag releases and manual dry runs, never for pull requests. If login or signing fails, the release fails: it never publishes unsigned Windows files. To test signing without releasing, run the Release workflow by hand on a branch with **publish** off (or the Desktop workflow with **sign** on); the signed setup and app are kept as workflow artifacts.
 
 ## Update signing

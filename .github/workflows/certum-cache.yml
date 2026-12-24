@@ -1,0 +1,58 @@
+name: Certum cache
+# Keeps the installer of SimplySign Desktop in the Actions cache, so that a
+# release can sign while files.certum.eu does not answer. No secrets, and it
+# installs nothing: it checks the pinned hash and the signature, as the release
+# does again before it installs.
+#
+# A tag can read only its own caches and those of main, so this saves on main.
+# It runs on each push, because GitHub deletes the entries used longest ago once
+# the repository has more than 10 GB of caches.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
+  # Without saving, when what it runs has changed.
+  pull_request:
+    paths:
+      - packaging/simplysign*.ps1
+      - .github/workflows/certum-cache.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: certum-cache-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  keep:
+    name: Keep the SimplySign installer
+    # The same as in the Desktop workflow: a cache is found only by the same system.
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test how the installer is chosen and checked
+        shell: pwsh
+        run: ./packaging/simplysign-installer-test.ps1
+      - id: place
+        shell: pwsh
+        run: ./packaging/simplysign.ps1 locate
+      # This also marks the entry as used, or GitHub would delete it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}
+          restore-keys: ${{ steps.place.outputs.key }}-
+      - id: fetch
+        shell: pwsh
+        run: ./packaging/simplysign.ps1 fetch
+      # An entry cannot be replaced. With the run in its key, a new one takes the
+      # place of a damaged one: the newest is restored.
+      - if: steps.fetch.outputs.source == 'download' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

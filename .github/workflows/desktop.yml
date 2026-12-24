@@ -148,6 +148,21 @@ jobs:
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
+      # Kept by certum-cache.yml on main, and only read here. The next step checks
+      # what comes from it, and downloads the installer when there is none.
+      - name: Find the place of the SimplySign installer
+        id: simplysign
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: ./packaging/simplysign.ps1 locate
+      - name: Take the installer from the cache
+        if: env.SIGN == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.simplysign.outputs.folder }}
+          key: ${{ steps.simplysign.outputs.key }}
+          restore-keys: ${{ steps.simplysign.outputs.key }}-
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'
         shell: pwsh
