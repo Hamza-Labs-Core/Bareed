@@ -2445,10 +2445,13 @@ impl Workspace {
                         let policy = self.recipient_chip_avatar_policy(fi, &address);
                         let av = self.resolve_ui_avatar(&acct, &name, &address, &policy);
                         to_fetch.push((name.clone(), address.clone()));
+                        let (local, domain) = crate::bidi::address_parts(&address);
                         RecipientChip {
                             field_index: fi as i32,
                             name: name.into(),
                             address: address.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: av.photo.is_some(),
                             avatar_initials: av.initials.as_str().into(),
@@ -2469,10 +2472,13 @@ impl Workspace {
                             continue;
                         }
                         let av = ResolvedAvatar::initials_only("", trimmed);
+                        let (local, domain) = crate::bidi::address_parts(trimmed);
                         RecipientChip {
                             field_index: fi as i32,
                             name: "".into(),
                             address: trimmed.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: false,
                             avatar_initials: av.initials.as_str().into(),
