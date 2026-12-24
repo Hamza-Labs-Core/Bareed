@@ -542,7 +542,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
     let single = |e: &Vec<Line>| e.iter().any(|l| l.name == "RECURRENCE-ID");
     // The series itself when the file also lists its changed occurrences.
     let at = events.iter().position(|e| !single(e)).unwrap_or(0);
-    let lines = (at < events.len()).then(|| events.swap_remove(at))?;
+    let lines = (at < events.len()).then(|| events.remove(at))?;
     let (own, raw): (Vec<OwnZone>, Vec<Vec<String>>) = zones.into_iter().unzip();
     let mut whole = meeting(method.clone(), lines, &own, raw.into_iter().map(|l| l.join("\r\n")).collect());
     whole.changed = events

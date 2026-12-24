@@ -272,11 +272,10 @@ fn an_answer_given_offline_waits_in_the_outbox_and_is_in_the_calendar() {
     assert_eq!((done["queued"].clone(), b.count()), (json!(true), 0));
     assert_eq!(b.s.events(&b.id).unwrap().len(), 1);
     assert_eq!(b.meeting(&mail)["answered"], "accept");
-    let waiting = b.s.items(&b.id, "drafts", "", 0, &|| false).unwrap();
-    assert_eq!(waiting.len(), 1, "one answer waits");
+    assert_eq!(b.s.outbox_count(&b.id), 1, "one answer waits");
     // Answering the same again doesn't put a second one there.
     b.answer(json!({"message":mail,"response":"accept"})).unwrap();
-    assert_eq!(b.s.items(&b.id, "drafts", "", 0, &|| false).unwrap().len(), 1);
+    assert_eq!(b.s.outbox_count(&b.id), 1);
 }
 
 #[test]

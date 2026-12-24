@@ -549,7 +549,8 @@ fn login_unlock_sign_and_send() {
         })
         .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["Packages"][0].clone())
         .collect();
-    assert_eq!(pkgs.len(), 2);
+    // The two messages with a file, then the answer to a meeting.
+    assert_eq!(pkgs.len(), 3);
     assert!(pkgs[0]["BodyKey"].is_null());
     assert!(pkgs[0]["Addresses"]["test@example.test"]["AttachmentKeyPackets"]["file"].is_string());
     assert!(pkgs[1]["AttachmentKeys"]["file"]["Key"].is_string());
