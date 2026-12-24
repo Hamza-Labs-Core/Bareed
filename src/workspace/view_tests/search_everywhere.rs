@@ -236,9 +236,13 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
     find(&mut v, "All folders", "");
     find(&mut v, "All folders", "pottery");
     assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (1, false));
-    let row = v.ui.get_rows().row_data(0).unwrap();
-    assert_eq!(row.preview, "In plan.txt: pottery on Tuesday");
-    assert!(row.marked);
+    let row = |v: &View| v.ui.get_rows().row_data(0).unwrap();
+    let shown = |v: &View| crate::bidi::strip_bidi_controls(&row(v).preview).to_string();
+    // The folder is named only where more than one is searched.
+    assert_eq!(shown(&v), "In Inbox · In plan.txt: pottery on Tuesday");
+    assert!(row(&v).marked);
+    find(&mut v, "This folder", "pottery");
+    assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
 }
 
 #[test]
