@@ -311,6 +311,141 @@ fn keep_editing_goes_back_to_the_subject() {
     assert_eq!(body(id), "Hello");
 }
 
+/// The drop-down of that name, and whether its list is open.
+fn list_is_open<W: Writing>(w: &W, label: &str) -> bool {
+    let found = ElementHandle::find_by_accessible_label(w, label)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Combobox));
+    found.unwrap_or_else(|| panic!("no {label}")).accessible_expanded() == Some(true)
+}
+
+/// Enter answers with Save draft: it has the keyboard.
+fn enter_saves<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    assert!(asked(id) && jobs.borrow().is_empty());
+    tap(w, Key::Return);
+    assert!(!asked(id));
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].2["op"], "draft");
+    // The draft stays for the next part of the test.
+    on_job_done(id, "draft", false, Err("disk full".into()));
+    jobs.borrow_mut().clear();
+    update_timers_and_animations();
+}
+
+#[test]
+fn the_question_closes_an_open_list_and_keeps_the_keyboard() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Do not lose me");
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    win.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let close = || {
+        assert_eq!(
+            handle_popout_close_request(id),
+            slint::CloseRequestResponse::KeepWindowShown
+        );
+        update_timers_and_animations();
+        assert_eq!(buttons(&win).len(), 3);
+        update_timers_and_animations();
+    };
+    win.click_in("Font");
+    assert!(list_is_open(&win, "Font"));
+    close();
+    assert!(!list_is_open(&win, "Font"));
+    enter_saves(&win, id, &jobs);
+
+    // From the box, Tab goes back to the question. Its list stays closed.
+    close();
+    win.click_in("Font");
+    assert!(!list_is_open(&win, "Font"));
+    tap(&win, Key::Tab);
+    enter_saves(&win, id, &jobs);
+    // So does Enter, which is no answer then.
+    close();
+    win.click_in("Font");
+    tap(&win, Key::Return);
+    enter_saves(&win, id, &jobs);
+
+    // Tab goes round the three buttons, both ways.
+    close();
+    for _ in 0..3 {
+        tap(&win, Key::Tab);
+    }
+    enter_saves(&win, id, &jobs);
+    close();
+    tap(&win, Key::Tab);
+    tap(&win, Key::Return);
+    assert!(!asked(id) && jobs.borrow().is_empty(), "Keep editing");
+    close();
+    tap(&win, Key::Backtab);
+    tap(&win, Key::Return);
+    assert!(with_session(id, |_| ()).is_none(), "Discard");
+}
+
+#[test]
+fn the_message_stays_as_it_is_behind_the_question() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    let file = Arc::new(Picked {
+        id: "f1".into(),
+        name: "a.txt".into(),
+        bytes: b"a".to_vec(),
+    });
+    with_session(id, |s| s.attaching += 1);
+    finish_files_attach(id, vec![file], vec![]);
+    ask(id);
+    let state = || {
+        with_session(id, |s| {
+            let files: Vec<_> = s.files.iter().map(|f| f.id.clone()).collect();
+            (
+                (s.account.clone(), s.combined_recipient(0), s.subject.clone()),
+                (files, s.doc.to_plain_text(), s.lifecycle.edit_gen),
+            )
+        })
+        .unwrap()
+    };
+    let before = state();
+    assert_eq!(before.1 .0.len(), 1);
+    handle_switch_account(id, 1);
+    handle_field_edited(id, "to", "eve@example.test, ");
+    handle_field_edited(id, "subject", "Other");
+    handle_remove_recipient(id, 0, "bob@example.test");
+    handle_remove_file(id, &before.1 .0[0]);
+    with_session(id, |s| {
+        let hit = SpellHitRect {
+            block: 0,
+            start: 0,
+            end: 5,
+            word: "Hello".into(),
+            x: 0.,
+            y: 0.,
+            w: 30.,
+            h: 16.,
+        };
+        s.active_spell = Some((hit, s.doc.revision(), vec!["Help".into()]));
+    });
+    handle_apply_spell(id, "Help");
+    paste_plain_text_into_session(id, "pasted");
+    assert!(asked(id));
+    assert_eq!(state(), before);
+    // Afterwards they work again.
+    handle_action(id, "discard-cancel", "");
+    handle_apply_spell(id, "Help");
+    handle_remove_file(id, &before.1 .0[0]);
+    handle_remove_recipient(id, 0, "bob@example.test");
+    handle_switch_account(id, 1);
+    let after = state();
+    assert_eq!((after.0 .0.as_str(), after.0 .1.as_str()), ("acct2", ""));
+    assert!(after.1 .0.is_empty() && after.1 .1.starts_with("Help"));
+}
+
 fn left_alone(id: u64) {
     with_session(id, |s| s.last_edit = Instant::now() - Duration::from_secs(10));
 }
@@ -407,6 +542,57 @@ fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
     assert_eq!(ui.get_form(), crate::workspace::UNSAVED_DRAFTS);
     assert_eq!(ui.get_form_title(), "Save 1 draft before closing Bareed?");
     ws.close_form(&ui);
+}
+
+/// Keep editing on the question about closing Bareed goes back to the field, or
+/// to the message in its own window.
+#[test]
+fn keep_editing_instead_of_closing_bareed_goes_back_to_where_it_was() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.click_in("Subject");
+    ui.type_text("s");
+    assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
+    wait();
+    assert_eq!(ws.submit("Keep editing", &ui).unwrap(), None);
+    wait();
+    ui.type_text("qz");
+    let subject = with_session(id, |s| s.subject.clone()).unwrap();
+    assert!(subject.contains("qz"), "{subject:?}");
+    assert_eq!(body(id), "Hello");
+
+    // A list of the main window does not stay on top of the question.
+    ui.click_in("Font");
+    assert!(list_is_open(&ui, "Font"));
+    assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
+    wait();
+    assert!(!list_is_open(&ui, "Font"));
+    ws.submit("Keep editing", &ui).unwrap();
+    wait();
+
+    // Quit in a window of its own, with another draft in the main window.
+    let other = open_draft(draft(), None);
+    pop_out_session(other);
+    crate::wire_quit(&ui);
+    ui.window()
+        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    draft_window(other).invoke_ask_to_quit();
+    wait();
+    ws.exit_asked_in = quit_asked_in();
+    assert_eq!(ws.exit_asked_in, Some(other));
+    assert_eq!(quit_asked_in(), None, "told once");
+    assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
+    ws.submit("Keep editing", &ui).unwrap();
+    assert!(!ui.get_back_to_draft());
+    assert_eq!(ws.exit_asked_in, None);
 }
 
 /// Cmd+Q on macOS ends in `ask-to-quit`, from the app menu of any window.
