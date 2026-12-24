@@ -6,6 +6,7 @@ use crate::holders::Holder;
 use crate::store::{Store, Waiting};
 use crate::viewers::{Kind, Refusal};
 use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
     };
     let mut later = LATER;
     loop {
-        let pause = match round(store, &read, cancelled) {
+        let pause = match round(&|| store.upgrade(), &read, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
                 later = LATER;
@@ -67,15 +68,16 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
 }
 
 /// Reads everything that waits now. The store is held only between files,
-/// never while one is read, so that closing Bareed waits for none.
-pub fn round(store: &Weak<Store>, read: Read, cancelled: &dyn Fn() -> bool) -> crate::Result<Round> {
+/// never while one is read, so that closing Bareed waits for none; `store`
+/// says None once it is closed.
+pub fn round<S: Deref<Target = Store>>(store: &dyn Fn() -> Option<S>, read: Read, cancelled: &dyn Fn() -> bool) -> crate::Result<Round> {
     let mut skip = HashSet::new();
     let mut kept = 0usize;
     let ended = loop {
         if cancelled() {
             break Round::Closed;
         }
-        let Some(db) = store.upgrade() else { break Round::Closed };
+        let Some(db) = store() else { break Round::Closed };
         let hold = db.holders.hold(Holder::SearchIndex);
         let queued = db.queue_older_files()?;
         let waiting = db.next_waiting_files(&skip)?;
@@ -91,7 +93,7 @@ pub fn round(store: &Weak<Store>, read: Read, cancelled: &dyn Fn() -> bool) -> c
             Ok(found) => found,
             Err(ended) => break if cancelled() { Round::Closed } else { ended },
         };
-        let Some(db) = store.upgrade() else { break Round::Closed };
+        let Some(db) = store() else { break Round::Closed };
         let _hold = db.holders.hold(Holder::SearchIndex);
         if found.slow && db.try_files_again(&waiting)? {
             skip.insert(place);
@@ -104,7 +106,7 @@ pub fn round(store: &Weak<Store>, read: Read, cancelled: &dyn Fn() -> bool) -> c
         kept += 1;
     };
     if kept > 0 {
-        if let Some(db) = store.upgrade() {
+        if let Some(db) = store() {
             db.files_were_read();
         }
     }

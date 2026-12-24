@@ -7,7 +7,7 @@ use std::path::Path;
 /// Reads the attachments that wait, each a text file.
 fn read_files(v: &View) {
     let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
-    crate::file_search::round(&std::sync::Arc::downgrade(&v.store), &plain, &|| false).unwrap();
+    crate::file_search::round(&|| Some(&v.store), &plain, &|| false).unwrap();
 }
 
 pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {

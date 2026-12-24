@@ -27,7 +27,7 @@ fn store() -> (tempfile::TempDir, Arc<Store>) {
 /// Reads what waits, a text file being its own words.
 fn read(s: &Arc<Store>) -> Round {
     let plain = |_: Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
-    round(&Arc::downgrade(s), &plain, &|| false).unwrap()
+    round(&|| Some(&**s), &plain, &|| false).unwrap()
 }
 fn find(s: &Store, query: &str) -> (Vec<Entry>, bool) {
     let (rows, missing) = s
@@ -93,7 +93,7 @@ fn a_file_is_read_once_and_again_when_it_changes() {
         reads.borrow_mut().push(name.to_owned());
         Ok((String::from_utf8(bytes).unwrap(), false))
     };
-    let again = || round(&Arc::downgrade(&s), &count, &|| false).unwrap();
+    let again = || round(&|| Some(&*s), &count, &|| false).unwrap();
     // Moved, and written again with nothing new in its files.
     let tx = s.tx();
     let old = s.mail_record("a", "1").unwrap().unwrap();
@@ -158,7 +158,7 @@ fn a_file_that_cannot_be_read_is_not_tried_for_ever() {
             if name == "a.txt" { Err(refusal) } else { Ok((String::from_utf8(bytes).unwrap(), false)) }
         }
     };
-    let go = |refusal| round(&Arc::downgrade(&s), &answer(refusal), &|| false).unwrap();
+    let go = |refusal| round(&|| Some(&*s), &answer(refusal), &|| false).unwrap();
     // Not the file's fault: nothing is decided about it.
     assert_eq!((go(Refusal::Busy), go(Refusal::Unsealed)), (Round::Later, Round::Unable));
     assert_eq!(kept(&s, "1"), [false, false, true]);
@@ -185,7 +185,7 @@ fn a_message_that_changes_while_its_file_is_read_keeps_no_old_text() {
         s.set_attachments("a", "1", "r1", json!([file("a.txt", "airplane")]), json!([])).unwrap();
         Ok((String::from_utf8(bytes).unwrap(), false))
     };
-    round(&Arc::downgrade(&s), &swap, &|| false).unwrap();
+    round(&|| Some(&*s), &swap, &|| false).unwrap();
     assert_eq!((ids(&s, "zeppelin"), kept(&s, "1")), (vec![], [false, false, true]));
     read(&s);
     assert_eq!(ids(&s, "airplane"), ["1"]);
@@ -197,7 +197,7 @@ fn a_message_that_changes_while_its_file_is_read_keeps_no_old_text() {
         s.commit(tx).unwrap();
         Ok((String::from_utf8(bytes).unwrap(), false))
     };
-    round(&Arc::downgrade(&s), &delete, &|| false).unwrap();
+    round(&|| Some(&*s), &delete, &|| false).unwrap();
     assert_eq!(kept(&s, "2"), [false; 3]);
 }
 
