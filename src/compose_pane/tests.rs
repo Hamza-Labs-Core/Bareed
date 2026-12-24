@@ -3,6 +3,7 @@
 //! covering all P1/P2/P3 review findings and main-compose parity capabilities.
 
 mod recipients;
+mod signing;
 
 use super::*;
 use crate::avatar::{self, AvatarLoader, AvatarPolicy, AuthorshipVerdict, ResolvedAvatar};
@@ -73,8 +74,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 provider: provider.into(),
                 signature: Signature {
                     text: "Pat Primary".into(),
-                    new_messages: true,
-                    replies: true,
+                    ..Default::default()
                 },
             },
             ComposeAccountChoice {
@@ -84,8 +84,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 provider: "imap".into(),
                 signature: Signature {
                     text: "Pat Secondary".into(),
-                    new_messages: true,
-                    replies: true,
+                    ..Default::default()
                 },
             },
         ],
