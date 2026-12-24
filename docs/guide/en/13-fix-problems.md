@@ -49,7 +49,7 @@ When the server cannot be reached, your changes wait and go out at the next sync
 
 ## Reminders or rules do not run
 
-Bareed must be open for reminders, Bareed rules, and scheduled mail of accounts that are not Microsoft accounts. A hidden calendar gives no reminders.
+Bareed must be open for reminders, Bareed rules, and scheduled mail of accounts that are not Microsoft accounts. If a calendar gives no reminders, check the clock button beside it under **Calendars**.
 
 ## If nothing helps
 

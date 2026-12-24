@@ -50,12 +50,12 @@ pub fn reminder<Tz: TimeZone>(tz: &Tz, account: &str, v: &Value) -> Option<Due> 
         all_day,
     })
 }
-/// The reminders of one account's events. Calendars switched off in the
-/// calendar list never remind, as in Outlook.
-pub fn account_reminders<Tz: TimeZone>(tz: &Tz, account: &str, events: &[Value], hidden: &HashSet<String>) -> Vec<Due> {
+/// The reminders of one account's events, but for calendars whose reminders
+/// were switched off. Hiding a calendar only hides it.
+pub fn account_reminders<Tz: TimeZone>(tz: &Tz, account: &str, events: &[Value], silent: &HashSet<String>) -> Vec<Due> {
     events
         .iter()
-        .filter(|e| !hidden.contains(&val(e, "/calendarId")))
+        .filter(|e| !silent.contains(&val(e, "/calendarId")))
         .filter_map(|e| reminder(tz, account, e))
         .collect()
 }
@@ -116,7 +116,7 @@ where
 pub trait Backend: Send + Sync + 'static {
     /// Every calendar that can remind: each mailbox's and the local one.
     fn calendars(&self) -> Result<Vec<String>>;
-    /// One account's reminders, leaving out calendars switched off.
+    /// One account's reminders, leaving out calendars that do not remind.
     fn reminders(&self, account: &str) -> Result<Vec<Due>>;
     /// Reminders already shown for one account.
     fn reminded(&self, account: &str) -> Result<HashSet<String>>;
@@ -137,7 +137,12 @@ impl Backend for crate::store::Store {
             .into_iter()
             .filter(|e| !self.is_held_unknown_invite(account, e, &calendars))
             .collect();
-        Ok(account_reminders(&Local, account, &events, &self.hidden_calendars(account)?))
+        let silent = self.silent_calendars(account)?;
+        // Events kept on this computer have no calendar of their own to name.
+        if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
+            return Ok(vec![]);
+        }
+        Ok(account_reminders(&Local, account, &events, &silent))
     }
     fn reminded(&self, account: &str) -> Result<HashSet<String>> {
         crate::store::Store::reminded(self, account)
@@ -591,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn calendars_switched_off_never_remind() {
+    fn calendars_with_reminders_off_never_remind() {
         let utc = FixedOffset::east_opt(0).unwrap();
         let mut work = event("w", "2026-12-14T09:00:00", "2026-12-14T10:00:00", Some(15));
         work["calendarId"] = json!("work");
