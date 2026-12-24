@@ -1566,6 +1566,10 @@ export component Desktop inherits Window {
     // Set by the program: the draft in the pane is to get the keyboard, and where.
     in-out property <string> compose-focus-ask;
     out property <bool> keys-in-draft: root.draft-shown && (root.draft-last || root.compose-focus-ask != "");
+    // A button outside the draft, clicked while writing, leaves the keyboard with
+    // the draft (preserve-focus). So nothing goes back to that button later.
+    property <string> opener-now: Modal.opener;
+    changed opener-now => { if (root.opener-now != "" && root.keys-in-draft && root.form == "") { Modal.opener = ""; } }
     property <bool> mail-menu-was-open;
     property <bool> flyout-was-open;
     changed mail-menu => {
@@ -2533,7 +2537,7 @@ export component Desktop inherits Window {
     property <int> hint-at: -1;
     property <bool> hints-open: root.mode == "Mail" && search-input.has-focus && root.search-hints.length > 0;
     changed search-hints => { root.hint-at = -1; }
-    changed search-focused => { if (root.search-focused) { root.draft-last = false; } root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
+    changed search-focused => { if (root.search-focused) { root.draft-last = false; root.draft-waits = -1; } root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
@@ -3001,11 +3005,11 @@ export component Desktop inherits Window {
             minimize-text: @tr("Minimize"); maximize-text: @tr("Maximize or restore"); close-text: @tr("Close");
             maximize-hovered: root.maximize-hovered; maximize-pressed: root.maximize-pressed;
             chrome(action) => { root.chrome(action); }
-            if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
+            if root.has-account: Action { preserve-focus: root.keys-in-draft; text: @tr("Sync"); show-tip: true; height: 28px;
                 hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                 trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
             Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-            if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
+            if root.profile-loaded && (root.available != "" || root.update-blocked): Action { preserve-focus: root.keys-in-draft;
                 ribbon: true; width: self.ribbon-width; height: 28px;
                 icon: Icons.refresh; selected: true;
                 text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
@@ -3049,8 +3053,12 @@ export component Desktop inherits Window {
                             // What the button's own click does.
                             function press() {
                                 Tips.dismiss();
-                                main.focus();
-                                if (!Modal.open) { Modal.opener = name; Modal.pending-restore = ""; }
+                                // Not while a draft is being written: the next
+                                // space would press the button again.
+                                if (!root.keys-in-draft) {
+                                    main.focus();
+                                    if (!Modal.open) { Modal.opener = name; Modal.pending-restore = ""; }
+                                }
                                 main.trigger();
                             }
                             FlexboxLayout {
@@ -3106,7 +3114,7 @@ export component Desktop inherits Window {
                                 }
                                 clicked => {
                                     if (main.enabled) {
-                                        if (self.on-arrow) { arrow.focus(); arrow.trigger(); }
+                                        if (self.on-arrow) { if (!root.keys-in-draft) { arrow.focus(); } arrow.trigger(); }
                                         else { unit.press(); }
                                     }
                                 }
@@ -3116,12 +3124,12 @@ export component Desktop inherits Window {
                     }
                 }
                 Rectangle { width: 4px; }
-                more := IconAction { command: "More"; hint: @tr("More actions");
+                more := IconAction { preserve-focus: root.keys-in-draft; command: "More"; hint: @tr("More actions");
                     // Empty folders still offer New event and Junk email options.
                     enabled: root.rows.length > 0 || (root.tools.length > 0 && root.tools[0] == "Compose");
                     trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); }
                     property <int> tip-tick: root.key-tip-tick;
-                    changed tip-tick => { if (root.key-tip-command == "More" && self.enabled) { self.focus(); self.trigger(); } }
+                    changed tip-tick => { if (root.key-tip-command == "More" && self.enabled) { if (!root.keys-in-draft) { self.focus(); } self.trigger(); } }
                     if root.key-tips: KeyTip { text: root.key-tip("More"); opacity: more.enabled && root.key-tip-works("More") ? 1 : 0.5; x: (parent.width - self.width) / 2; y: parent.height - 13px; }
                 }
             }
@@ -3143,6 +3151,7 @@ export component Desktop inherits Window {
                     action2-hint: @tr("Turn off automatic replies");
                     action1 => { Modal.opener = ""; root.cmd("Automatic replies"); }
                     action2 => { root.cmd("Turn off automatic replies"); }
+                    preserve-focus: root.keys-in-draft;
                 }
             }
         }
@@ -3162,10 +3171,10 @@ export component Desktop inherits Window {
         if root.profile-loaded: HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
-                    Action { icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
-                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
+                    Action { preserve-focus: root.keys-in-draft; icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
+                    for name[i] in root.pages: Action { preserve-focus: root.keys-in-draft; icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
-                    Action { icon:Icons.settings; round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
+                    Action { preserve-focus: root.keys-in-draft; icon:Icons.settings; round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
                 }
             }
             if root.show-folders: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
@@ -3393,7 +3402,7 @@ export component Desktop inherits Window {
                                 height: 34px; border-radius: 6px;
                                 property <int> unread: i < root.account-unread.length ? root.account-unread[i] : 0;
                                 property <bool> active: i == root.active-account;
-                                Action {
+                                Action { preserve-focus: root.keys-in-draft;
                                     width: parent.width; height: parent.height; selected: mailbox.active;
                                     hint: @tr("Switch to {}", name); show-tip: true;
                                     description: mailbox.unread > 0 ? @tr("{}, {} unread", name, mailbox.unread) : name;
@@ -3422,14 +3431,14 @@ export component Desktop inherits Window {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
-                            if root.mode=="Mail" && root.has-account && root.search != "": Action {
+                            if root.mode=="Mail" && root.has-account && root.search != "": Action { preserve-focus: root.keys-in-draft;
                                 focus-id: "Save search"; enabled: !Modal.open; height: 28px; width: 30px;
                                 icon: Icons.starred; selected: root.saved-search-at >= 0;
                                 hint: @tr("Save search");
                                 trigger => { root.cmd("Save search"); }
                             }
                             // The results of every mailbox are in one order, by date.
-                            if root.mode=="Mail" && root.has-account && !root.searches-everywhere: Action {
+                            if root.mode=="Mail" && root.has-account && !root.searches-everywhere: Action { preserve-focus: root.keys-in-draft;
                                 focus-id: "Mail sort"; enabled: !Modal.open; height: 28px; width: 30px;
                                 icon: Icons.sort; selected: root.mail-sort-field != "date" || root.mail-sort-dir != "desc";
                                 hint: @tr("Sort messages");
@@ -3438,21 +3447,21 @@ export component Desktop inherits Window {
                                     root.menu-top = self.absolute-position.y + self.height + 4px;
                                 }
                             }
-                            if root.mode=="Mail" && root.has-account: ToolbarToggle {
+                            if root.mode=="Mail" && root.has-account: ToolbarToggle { preserve-focus: root.keys-in-draft;
                                 command: root.conversations ? "Threads" : "List";
                                 name: @tr("Conversations"); selected: root.conversations;
                                 hint: root.conversations ? @tr("Show individual messages") : @tr("Show as conversations");
                                 trigger=>{root.show-conversations(!root.conversations);} }
-                            if root.mode=="Mail" && root.has-account: ToolbarToggle {
+                            if root.mode=="Mail" && root.has-account: ToolbarToggle { preserve-focus: root.keys-in-draft;
                                 command: "Filter"; name: @tr("Search filters"); selected: root.filters-open;
                                 hint: root.filters-open ? @tr("Hide search filters") : @tr("Show search filters");
                                 trigger=>{root.filters-open = !root.filters-open;} }
-                            if root.is-inbox && root.search == "": ToolbarToggle {
+                            if root.is-inbox && root.search == "": ToolbarToggle { preserve-focus: root.keys-in-draft;
                                 command: root.focused-enabled ? "Focused" : "All mail";
                                 name: @tr("Focused Inbox"); selected: root.focused-enabled;
                                 hint: root.focused-enabled ? @tr("Turn off Focused Inbox") : @tr("Turn on Focused Inbox");
                                 trigger=>{root.toggle-focused(!root.focused-enabled);} }
-                            IconAction { command: "Refresh"; trigger=>{root.cmd("Refresh");} } }
+                            IconAction { preserve-focus: root.keys-in-draft; command: "Refresh"; trigger=>{root.cmd("Refresh");} } }
                     }
                     if root.is-inbox && root.focused-enabled && root.search == "": Rectangle { height:36px; background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left:8px; padding-right:8px; spacing:4px;
@@ -3526,17 +3535,17 @@ export component Desktop inherits Window {
                             }
                         }
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
-                            Action { text:@tr("Unread"); height:28px; primary:root.filter-unread;
+                            Action { preserve-focus: root.keys-in-draft; text:@tr("Unread"); height:28px; primary:root.filter-unread;
                                 hint:root.filter-unread ? @tr("Unread only, on. Show read mail too") : @tr("Show unread only"); trigger=>{ root.search-filter("Unread"); } }
-                            Action { text:@tr("Flagged"); height:28px; primary:root.filter-flagged;
+                            Action { preserve-focus: root.keys-in-draft; text:@tr("Flagged"); height:28px; primary:root.filter-flagged;
                                 hint:root.filter-flagged ? @tr("Flagged only, on. Show all") : @tr("Show flagged only"); trigger=>{ root.search-filter("Flagged"); } }
-                            Action { text:@tr("Attachments"); height:28px; primary:root.filter-attachment;
+                            Action { preserve-focus: root.keys-in-draft; text:@tr("Attachments"); height:28px; primary:root.filter-attachment;
                                 hint:root.filter-attachment ? @tr("With attachments only, on. Show all") : @tr("Show mail with attachments only"); trigger=>{ root.search-filter("Attachments"); } }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
-                            Action { text:@tr("Important"); height:28px; primary:root.filter-important;
+                            Action { preserve-focus: root.keys-in-draft; text:@tr("Important"); height:28px; primary:root.filter-important;
                                 hint:@tr("Important"); trigger=>{ root.search-filter("Important"); } }
-                            Action { text:@tr("To me"); height:28px; primary:root.filter-to-me;
+                            Action { preserve-focus: root.keys-in-draft; text:@tr("To me"); height:28px; primary:root.filter-to-me;
                                 hint:@tr("To me"); trigger=>{ root.search-filter("To me"); } }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
@@ -3567,7 +3576,7 @@ export component Desktop inherits Window {
                         if root.filter-chips.length > 0: FlexboxLayout {
                             flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
                             for chip in root.filter-chips: FilterChipButton { text: chip.text; remove => { root.search-filter("Remove:" + chip.at); } }
-                            if root.filter-chips.length > 1: Action { text: @tr("Clear filters"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
+                            if root.filter-chips.length > 1: Action { preserve-focus: root.keys-in-draft; text: @tr("Clear filters"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
@@ -6030,6 +6039,7 @@ export component Desktop inherits Window {
                     action1-text: root.status-action != "" ? @tr("Show") : "";
                     action1-hint: root.status-action != "" ? @tr("Show the copied rules that need a look") : "";
                     action2-text: root.status-details == "" ? "" : root.status-details-open ? @tr("Hide details") : @tr("Details");
+                    preserve-focus: root.keys-in-draft;
                     action1 => { root.cmd(root.status-action); }
                     action2 => { root.status-details-open = !root.status-details-open; }
                 }
@@ -6041,12 +6051,12 @@ export component Desktop inherits Window {
                     height: 26px;
                     spacing: 8px;
                     Label { text: root.status; color: Colors.body; horizontal-stretch: 1; }
-                    if root.status-details != "": Action {
+                    if root.status-details != "": Action { preserve-focus: root.keys-in-draft;
                         height: 24px;
                         text: root.status-details-open ? @tr("Hide details") : @tr("Details");
                         trigger => { root.status-details-open = !root.status-details-open; }
                     }
-                    if root.show-undo && root.mode == "Mail": Action {
+                    if root.show-undo && root.mode == "Mail": Action { preserve-focus: root.keys-in-draft;
                         text: @tr("Undo"); height: 26px; trigger => { root.show-undo = false; root.cmd("Undo"); }
                     }
                 }

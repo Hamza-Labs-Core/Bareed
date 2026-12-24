@@ -353,6 +353,55 @@ fn alt_with_a_letter_the_draft_uses_shows_no_ribbon_letters() {
 }
 
 #[test]
+fn a_click_on_a_button_beside_a_draft_leaves_the_keyboard_with_the_draft() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    let cmds = a_mail_behind(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.click_in("Delete (Del)");
+    assert_eq!(*cmds.borrow(), ["Trash"]);
+    ui.type_text("a b");
+    press(&ui, Key::Return);
+    assert_eq!(*cmds.borrow(), ["Trash"]);
+    assert!(body(id).contains("a b"), "{:?}", body(id));
+
+    // A button above the list, and one that opens a menu.
+    let sync = if cfg!(target_os = "macos") {
+        "Sync this mailbox now (Cmd+K)"
+    } else {
+        "Sync this mailbox now (F9)"
+    };
+    ui.click_in(sync);
+    ui.type_text("c d");
+    press(&ui, Key::Return);
+    assert_eq!(*cmds.borrow(), ["Trash", "Refresh"]);
+    assert!(body(id).contains("c d"), "{:?}", body(id));
+    ui.click_in("More actions");
+    assert!(ui.get_flyout().row_count() > 0);
+    press(&ui, Key::Escape);
+    assert_eq!(ui.get_flyout().row_count(), 0);
+    ui.type_text("e f");
+    press(&ui, Key::Return);
+    assert_eq!(ui.get_flyout().row_count(), 0);
+    assert!(body(id).contains("e f"), "{:?}", body(id));
+
+    // Printing with its letter.
+    #[cfg(not(target_os = "macos"))]
+    {
+        press(&ui, Key::Alt);
+        press(&ui, "p");
+        ui.type_text("g h");
+        assert_eq!(*cmds.borrow(), ["Trash", "Refresh", "Print"]);
+        assert!(body(id).contains("g h"), "{:?}", body(id));
+    }
+    assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+}
+
+#[test]
 fn the_calendar_has_its_keys_while_a_draft_is_open() {
     let _lock = lock_ui_test();
     ensure_headless_slint();
