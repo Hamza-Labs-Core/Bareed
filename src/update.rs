@@ -2098,6 +2098,8 @@ mod tests {
         suggestions.submit("local".into(), 0, "a".into());
         assert!(suggestions.wait_idle(Duration::from_secs(10)));
         crate::AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(suggestions));
+        let people = crate::avatar::AutocompleteWorker::new(store.clone(), Duration::ZERO, |_, _, _, _, _| {});
+        crate::SEARCH_PEOPLE.with(|c| *c.borrow_mut() = Some(people));
         let reader = crate::reader::Reader::new(store.clone(), weak);
         let mut w = crate::Workspace::new(reader, store.accounts().unwrap()).unwrap();
         w.set_bimi(Arc::new(crate::bimi::Worker::new(
@@ -2173,6 +2175,8 @@ mod tests {
         }
         drop(crate::STATE.with(|s| s.borrow_mut().take()));
         drop(crate::QUEUES.with(|q| q.borrow_mut().take()));
+        // Later than 0.6.41: the people suggested under the search box.
+        drop(crate::SEARCH_PEOPLE.with(|c| c.borrow_mut().take()));
         // Everything else lets go; recipient suggestions never does, and
         // its one handle is the "1 background tasks" 0.6.41 waited for.
         assert!(

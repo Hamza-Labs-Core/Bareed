@@ -485,9 +485,10 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
                 ("body", _) => i18n::tr1("In the text: {}", &typed),
                 ("category", _) => i18n::tr1("Category: {}", &typed),
                 ("folder", _) => i18n::tr1("Folder: {}", &typed),
-                ("after", _) => i18n::tr1("From day: {}", &typed),
+                // On its own, or an Arabic line turns the parts of a day around.
+                ("after", _) => i18n::tr1("From day: {}", &crate::bidi::isolate_ltr(&typed)),
                 ("before", day) => match date("before", day).ok().and_then(|d| d.pred_opt()) {
-                    Some(last) => i18n::tr1("To day: {}", &last),
+                    Some(last) => i18n::tr1("To day: {}", &crate::bidi::isolate_ltr(&last.to_string())),
                     None => typed.clone(),
                 },
                 ("has", "attachment" | "attachments") => i18n::tr("Has attachments").to_owned(),
@@ -638,7 +639,7 @@ mod tests {
         assert_eq!(set_field("from:bo plan from:cy", "from", " "), "plan");
         let q = "plan from:\"Ann Lee\" is:unread before:2026-04-01 is:important cc:";
         let texts: Vec<String> = chips(q).into_iter().map(|c| c.1).collect();
-        assert_eq!(texts, ["plan", "From: Ann Lee", "Unread", "To day: 2026-03-31", "Important"]);
+        assert_eq!(texts, ["plan", "From: Ann Lee", "Unread", "To day: \u{2066}2026-03-31\u{2069}", "Important"]);
         let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
         assert_eq!(apply(q, "Remove:1", today), "plan is:unread before:2026-04-01 is:important cc:");
         assert_eq!(apply(q, "Remove:99", today), q);

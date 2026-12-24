@@ -260,6 +260,12 @@ msgstr "من يوم: {}"
 msgid "To day: {}"
 msgstr "إلى يوم: {}"
 
+msgid "First day"
+msgstr "أول يوم"
+
+msgid "Last day"
+msgstr "آخر يوم"
+
 msgid "First day, like 2026-01-31"
 msgstr "أول يوم، مثل 2026-01-31"
 

@@ -30,7 +30,12 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     v.ui.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
     settled(v);
     assert!(v.ui.get_search_focused());
-    v.ui.set_search("fr".into());
+    // Typed, so the caret is where a user has it.
+    for key in ["f", "r"] {
+        v.ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+        v.ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(v.ui.get_search(), "fr");
     assert_eq!(v.w.show_hints(&v.ui).as_deref(), Some("fr"));
     let person = if theme.starts_with("ar") { "فريال السنابل" } else { "Frida Baycroft" };
     v.w.hint_people("a", "fr", vec![(person.into(), "frida@example.com".into())], &v.ui);

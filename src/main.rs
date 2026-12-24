@@ -4656,6 +4656,9 @@ fn stop_background() -> Option<Arc<store::Store>> {
     }
     let autocomplete = AUTOCOMPLETE.with(|c| c.borrow_mut().take());
     drop(autocomplete);
+    // Left running, it holds the mailbox open: an update would wait for it in
+    // vain, and at exit it could close the mailbox after main is gone.
+    drop(SEARCH_PEOPLE.with(|c| c.borrow_mut().take()));
     let workspace = STATE.with(|s| s.borrow_mut().take());
     drop(workspace);
     let queues = QUEUES.with(|q| q.borrow_mut().take());

@@ -3363,7 +3363,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-search-scope(root.search-scope);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     root.search-scope = self.current-index == 1 ? "With subfolders" : self.current-index == 2 ? "All folders"
                                         : self.current-index == 3 ? "All mailboxes" : "This folder";
@@ -3378,7 +3378,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-filter-date(root.filter-date);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                accessible-label: @tr("Received"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     if (self.current-index < 5) {
                                         root.search-filter(
@@ -3431,8 +3431,8 @@ export component Desktop inherits Window {
                             }
                         }
                         if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
-                            FilterField { label:@tr("First day, like 2026-01-31"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
-                            FilterField { label:@tr("Last day, like 2026-01-31"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
+                            FilterField { label:@tr("First day, like 2026-01-31"); short:@tr("First day"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
+                            FilterField { label:@tr("Last day, like 2026-01-31"); short:@tr("Last day"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
                         }
                         if root.filter-chips.length > 0: FlexboxLayout {
                             flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;

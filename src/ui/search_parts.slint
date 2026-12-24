@@ -58,6 +58,8 @@ export component FilterChipButton inherits FocusScope {
 // A field of the filter panel. Enter, or leaving it, applies what it says.
 export component FilterField inherits LineEdit {
     in property <string> label;
+    // What the empty field shows, when the label is too long for it.
+    in property <string> short: root.label;
     in property <string> value;
     callback set(string);
     property <string> shown: root.value;
@@ -67,7 +69,7 @@ export component FilterField inherits LineEdit {
     preferred-width: 120px;
     enabled: !Modal.open;
     horizontal-alignment: Dir.start;
-    placeholder-text: root.label;
+    placeholder-text: root.short;
     accessible-label: root.label;
     text: root.value;
     changed shown => { if (root.text != root.shown) { root.text = root.shown; } }
