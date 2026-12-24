@@ -26,6 +26,10 @@ on:
     branches: [main]
 permissions:
   contents: read
+env:
+  # Rust for every job except fuzzing. Raise it on purpose, together with the
+  # fixes the new version needs, in all workflows of this repository.
+  STABLE_RUST: "1.100.1"
 jobs:
   desktop:
     strategy:
@@ -39,7 +43,7 @@ jobs:
           - os: macos-15
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       CXXFLAGS: -g0 -O1
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -58,7 +62,16 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Before the long build, and before other caches are restored: by the time of
+      # signing, GitHub may have deleted the entry.
+      - name: Have the SimplySign installer ready
+        if: env.SIGN == 'true'
+        uses: ./.github/actions/simplysign-installer
+        with:
+          prepare: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
       # The package list sometimes hangs on a runner for half an hour: stop it
       # after three minutes and try once more.
       - if: runner.os == 'Linux'
@@ -72,7 +85,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+          # A pull request or a tag starts from the cache of main anyway. Its own,
+          # up to 3.7 GB, pushed the caches of all others out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p xtask
+      - name: Test how a release prepares its website update
+        if: runner.os == 'Linux'
+        run: bash packaging/feed-branch-test.sh
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
       # harmless: xtask checks its SHA-512 and fetches it again.
@@ -91,7 +110,8 @@ jobs:
         run: cargo rustc --release --locked --lib --features fuzz-lib -- --emit=metadata
       # Run the ordinary suite without a password service. Only the isolated
       # vault tests and the release smoke test need the system store.
-      - if: runner.os == 'Linux'
+      - id: linux-tests
+        if: runner.os == 'Linux'
         run: |
           BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded -- --test-threads=1 --nocapture
@@ -114,8 +134,24 @@ jobs:
           cargo test --release --locked searching_fifty_thousand_messages_stays_bounded -- --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      # The app in a program of its own, ended by the signal of a shutdown just after
+      # something was written in a draft. Another program then looks for the draft.
+      # This and the pictures below also run after a failed test above: they do not
+      # depend on it, and one run then shows all that is wrong. The job stays failed.
+      - name: End the session with an open draft
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          BAREED_SESSION_END: test
+        run: |
+          log="$RUNNER_TEMP/session-end.log"
+          dbus-run-session -- xvfb-run -a cargo test --release --locked --bin bareed-desktop \
+            a_signal_ends_bareed_with_an_open_draft -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -q 'the draft was in the mailbox after a shutdown' "$log"
       - name: Render website pictures at 1440x900 and 2x scale
-        if: runner.os == 'Linux'
+        id: website-pictures
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
         env:
           BAREED_WEBSITE_SHOTS: ${{ runner.temp }}/website
         run: |
@@ -130,14 +166,15 @@ jobs:
             done
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.website-pictures.outcome == 'success' }}
         with:
           name: bareed-website
           path: ${{ runner.temp }}/website/*.png
           if-no-files-found: error
       # What a pull request changed on screen, for its review.
       - name: Render feature pictures at 2x scale
-        if: runner.os == 'Linux'
+        id: feature-pictures
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux-tests.outcome != 'skipped' }}
         env:
           BAREED_FEATURE_SHOTS: ${{ runner.temp }}/features
         run: |
@@ -146,12 +183,16 @@ jobs:
             cargo test --release --locked -j 2 --bin bareed-desktop feature_shots -- --test-threads=1
           '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.feature-pictures.outcome == 'success' }}
         with:
           name: bareed-features
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
+      # When it could not be had at the start of the job.
+      - name: Take the SimplySign installer from the cache
+        if: env.SIGN == 'true'
+        uses: ./.github/actions/simplysign-installer
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'
         shell: pwsh

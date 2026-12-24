@@ -262,6 +262,17 @@ pub fn command_on_surface(p: Press, c: &Context, reading_or_menu: bool) -> Optio
     }
     Some(cmd)
 }
+/// Whether `command` may run from the keyboard while a draft beside the list
+/// has it. The commands that act on the list or its messages may not: whoever
+/// writes does not look at what they would delete, move, flag or open.
+pub fn fits_a_draft(command: &str) -> bool {
+    matches!(
+        command,
+        "Help" | "Close help" | "Search" | "Refresh" | "Zoom in" | "Zoom out" | "Reset zoom" | "Print"
+            | "Cancel" | "Send" | "Compose" | "New" | "New event" | "Reply" | "Reply all" | "Forward"
+            | "Mail" | "Calendar" | "People" | "Tasks"
+    )
+}
 /// Ctrl+N makes a new item of the kind shown, like Outlook.
 fn new_item(mode: &str) -> &'static str {
     match mode {
@@ -361,6 +372,24 @@ mod tests {
         Context { mode: "Mail", ..Default::default() }
     }
 
+    #[test]
+    fn no_command_for_the_list_fits_a_draft() {
+        for mode in ["Mail", "Drafts", "Calendar", "People", "Tasks", "Rules"] {
+            for mac in [false, true] {
+                let c = Context { mode, mac, ..Default::default() };
+                let list = [Key::Backspace, Key::Delete, Key::Insert, Key::PageUp, Key::PageDown, Key::UpArrow, Key::Return];
+                for k in list.map(key) {
+                    let command = command(press(&k, false, false), &c);
+                    assert!(command.is_none_or(|name| !fits_a_draft(name)), "{mode} {mac} {command:?}");
+                }
+                for (text, shift) in [("q", false), ("u", false), ("t", false), ("t", true), ("v", true), ("m", true), ("g", true), ("e", true), ("a", false), ("z", false)] {
+                    let command = command(press(text, true, shift), &c);
+                    assert!(command.is_none_or(|name| !fits_a_draft(name)), "{mode} {mac} Ctrl+{text} {command:?}");
+                }
+            }
+        }
+        assert!(fits_a_draft("Help") && fits_a_draft("Reply") && fits_a_draft("Search"));
+    }
     #[test]
     fn the_windows_table_matches_outlook() {
         let c = mail();

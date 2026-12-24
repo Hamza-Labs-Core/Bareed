@@ -209,6 +209,8 @@ pub(crate) fn open_memory(root: &Path) -> Result<Fernet> {
 
     static KEYS: LazyLock<Mutex<HashMap<Uuid, Zeroizing<String>>>> =
         LazyLock::new(Default::default);
+    // For a test that opens the profile again in another program.
+    let given = std::env::var("BAREED_TEST_MAILBOX_KEY").ok().map(Zeroizing::new);
     let _lock = lock(root)?;
     let path = root.join("vault");
     let id = if fresh(root)? {
@@ -221,13 +223,13 @@ pub(crate) fn open_memory(root: &Path) -> Result<Fernet> {
         file.persist_noclobber(path)?;
         KEYS.lock()
             .unwrap()
-            .insert(id, Zeroizing::new(Fernet::generate_key()));
+            .insert(id, given.clone().unwrap_or_else(|| Zeroizing::new(Fernet::generate_key())));
         id
     } else {
         Uuid::from_slice(&fs::read(path)?)?
     };
     let keys = KEYS.lock().unwrap();
-    let key = keys.get(&id).ok_or("Unknown test mailbox key")?;
+    let key = keys.get(&id).or(given.as_ref()).ok_or("Unknown test mailbox key")?;
     Fernet::new(key).ok_or_else(|| "Invalid test mailbox key".into())
 }
 

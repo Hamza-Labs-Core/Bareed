@@ -211,6 +211,16 @@ fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
     status(c)
 }
 
+/// The tests can give the key of a mailbox to a program they start. A program for people
+/// must not know that way: its key comes from the system only.
+fn no_test_key(program: &[u8]) -> Result {
+    let name = b"BAREED_TEST_MAILBOX_KEY";
+    if program.windows(name.len()).any(|part| part == name) {
+        return Err("the built program reads BAREED_TEST_MAILBOX_KEY: it was built for tests".into());
+    }
+    Ok(())
+}
+
 /// Bundle target/release/bareed-desktop the way each platform expects.
 fn package(target: &str) -> Result {
     let version = version()?;
@@ -218,6 +228,7 @@ fn package(target: &str) -> Result {
     let dir = Path::new("dist").join(&name);
     fs::create_dir_all(&dir)?;
     let built = format!("target/release/bareed-desktop{}", exe(target));
+    no_test_key(&fs::read(&built).map_err(|e| format!("{built}: {e}"))?)?;
     let assets = match target {
         "macos-arm64" => {
             let contents = dir.join("Bareed.app/Contents");
@@ -544,6 +555,8 @@ fn test_setup(target: &str) -> Result {
     if target == "windows-x64" {
         close_running_for_update(&setup, h, &app)?;
         uninstall_windows(h, &key)?;
+        #[cfg(windows)]
+        uninstall_with_data(&setup, h, &key)?;
     }
     #[cfg(unix)]
     {
@@ -1168,21 +1181,7 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     status(c)?;
-    // The uninstaller Settings > Apps started answers once the app is gone.
-    // Its worker then removes that program's own file, the install lock and
-    // the folder, in that order: the folder going is the end of the work.
-    let start = Instant::now();
-    while base.exists() && start.elapsed() < Duration::from_secs(30) {
-        thread::sleep(Duration::from_millis(100));
-    }
-    if base.exists() {
-        let entries = fs::read_dir(&base)?.map(|entry| entry.map(|e| e.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        return Err(format!("Uninstall left {} containing {entries:?}", base.display()).into());
-    }
-    if listed(key, "DisplayName").is_some() {
-        return Err("Uninstall left Bareed in Settings > Apps".into());
-    }
+    program_gone(&base, key)?;
     if h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk").exists() {
         return Err("Uninstall left the Start menu shortcut".into());
     }
@@ -1197,11 +1196,182 @@ fn uninstall_windows(h: &Path, key: &TestKey) -> Result {
     Ok(())
 }
 
-/// Start the built app on an empty profile and check it opens its mailbox and keeps running.
+/// Waits for the uninstaller's work to end, then checks nothing is left.
+fn program_gone(base: &Path, key: &TestKey) -> Result {
+    // The uninstaller Settings > Apps started answers once the app is gone.
+    // Its worker then removes that program's own file, the install lock and
+    // the folder, in that order: the folder going is the end of the work.
+    let start = Instant::now();
+    while base.exists() && start.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    if base.exists() {
+        let entries = fs::read_dir(base)?.map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        return Err(format!("Uninstall left {} containing {entries:?}", base.display()).into());
+    }
+    if listed(key, "DisplayName").is_some() {
+        return Err("Uninstall left Bareed in Settings > Apps".into());
+    }
+    Ok(())
+}
+
+/// Installs again and uninstalls through the window, with "Also delete my mail
+/// data" ticked. The mail goes; the settings shared by all Maktab apps stay.
+#[cfg(windows)]
+fn uninstall_with_data(setup: &Path, h: &Path, key: &TestKey) -> Result {
+    let in_home = |mut c: Command| {
+        c.env("LOCALAPPDATA", h.join("Local")).env("APPDATA", h.join("Roaming"));
+        c
+    };
+    let mut install = crate::helper(setup);
+    install.arg("--quiet");
+    status(in_home(install))?;
+    let base = h.join("Local/Programs/Bareed");
+    let profile = h.join("Local/Bareed/Desktop");
+    if fs::read(profile.join("keep-me")).ok().as_deref() != Some(&b"mail"[..]) {
+        return Err("No mail data to delete".into());
+    }
+    let shared = h.join("Roaming/Maktab/Shared");
+    let files = [
+        ("settings.json", r#"{"version":1,"language":"arabic","theme":"dark","dark_page":"slate","dark_pages":true}"#),
+        ("settings.json.bak", r#"{"version":1,"language":"arabic"}"#),
+        ("settings.lock", ""),
+    ];
+    fs::create_dir_all(&shared)?;
+    for (name, text) in files {
+        fs::write(shared.join(name), text)?;
+    }
+    let mut uninstall = in_home(crate::helper(base.join("current/BareedUninstall.exe"))).spawn()?;
+    let start = Instant::now();
+    let mut asked = false;
+    let ended = loop {
+        if let Some(status) = uninstall.try_wait()? {
+            break if status.success() { Ok(()) } else { Err(format!("The uninstaller ended with {status}")) };
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            let _ = crate::helper("taskkill").args(["/PID", &uninstall.id().to_string(), "/T", "/F"]).status();
+            let _ = uninstall.wait();
+            break Err(format!("The uninstaller did not finish (window seen: {asked}, mail data left: {})", profile.exists()));
+        }
+        if !asked {
+            asked = task_dialog::tick_and_uninstall(uninstall.id());
+        } else if !profile.exists() {
+            // Only its report is left, or still to come. Until then this
+            // changes nothing: the removal can no longer be cancelled.
+            task_dialog::close(uninstall.id());
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    ended?;
+    program_gone(&base, key)?;
+    if h.join("Local/Bareed").exists() {
+        return Err("Delete my data left mail data".into());
+    }
+    for (name, text) in files {
+        if fs::read(shared.join(name)).ok().as_deref() != Some(text.as_bytes()) {
+            return Err(format!("Delete my data touched the shared Maktab file {name}").into());
+        }
+    }
+    println!("BareedUninstall.exe deleted the mail data and kept the shared Maktab settings");
+    Ok(())
+}
+
+/// Answers the uninstaller's window. Only windows of the process the test
+/// started, and of those it started, are ever touched.
+#[cfg(windows)]
+mod task_dialog {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_USER,
+        },
+    };
+
+    const TDM_CLICK_BUTTON: u32 = WM_USER + 102;
+    const TDM_CLICK_VERIFICATION: u32 = WM_USER + 113;
+    /// The uninstaller's own number for its Uninstall button.
+    const UNINSTALL: usize = 100;
+
+    struct Search {
+        family: Vec<u32>,
+        found: Option<HWND>,
+    }
+
+    /// `root` and every process below it.
+    fn family(root: u32) -> Vec<u32> {
+        let mut pairs = Vec::new();
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return vec![root];
+            }
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        let mut family = vec![root];
+        let mut next = 0;
+        while let Some(&parent) = family.get(next) {
+            for &(id, above) in &pairs {
+                if above == parent && !family.contains(&id) {
+                    family.push(id);
+                }
+            }
+            next += 1;
+        }
+        family
+    }
+
+    unsafe extern "system" fn look(window: HWND, data: LPARAM) -> i32 {
+        let search = &mut *(data as *mut Search);
+        let mut owner = 0;
+        GetWindowThreadProcessId(window, &mut owner);
+        let mut class = [0u16; 16];
+        let length = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if IsWindowVisible(window) != 0 && search.family.contains(&owner)
+            && String::from_utf16_lossy(&class[..length]) == "#32770"
+        {
+            search.found = Some(window);
+            return 0;
+        }
+        1
+    }
+
+    fn window(root: u32) -> Option<HWND> {
+        let mut search = Search { family: family(root), found: None };
+        unsafe { EnumWindows(Some(look), &mut search as *mut Search as LPARAM) };
+        search.found
+    }
+
+    pub fn tick_and_uninstall(root: u32) -> bool {
+        window(root).is_some_and(|w| unsafe {
+            PostMessageW(w, TDM_CLICK_VERIFICATION, 1, 0) != 0 && PostMessageW(w, TDM_CLICK_BUTTON, UNINSTALL, 0) != 0
+        })
+    }
+
+    pub fn close(root: u32) {
+        if let Some(w) = window(root) {
+            unsafe { PostMessageW(w, WM_CLOSE, 0, 0) };
+        }
+    }
+}
+
+/// Start the built app on an empty profile and check it opens its mailbox and
+/// keeps running, and that it follows the theme another Maktab app chose.
 fn smoke() -> Result {
     let profile = tempfile::tempdir()?;
+    let shared = tempfile::tempdir()?;
     let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
-    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path()).spawn()?;
+    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path())
+        .env("MAKTAB_SETTINGS_DIR", shared.path()).spawn()?;
     let current = profile.path().join("mail.rocks/CURRENT");
     let start = Instant::now();
     let result = loop {
@@ -1212,7 +1382,7 @@ fn smoke() -> Result {
             thread::sleep(Duration::from_secs(2));
             break match child.try_wait()? {
                 Some(s) => Err(format!("Bareed exited after opening its mailbox with {s}")),
-                None => Ok(()),
+                None => follows_theme(shared.path(), profile.path()),
             };
         }
         if start.elapsed() > Duration::from_secs(60) {
@@ -1224,6 +1394,32 @@ fn smoke() -> Result {
     let _ = child.wait();
     result?;
     println!("smoke test passed");
+    Ok(())
+}
+
+/// This program stands in for another Maktab app: it writes the shared file as
+/// Maktab-Kit does. Bareed notes the theme it shows in `theme.txt`, and must
+/// leave the other app's file as it is.
+fn follows_theme(shared: &Path, profile: &Path) -> std::result::Result<(), String> {
+    let file = shared.join("settings.json");
+    for (word, language, shown) in [("dark", "arabic", "Dark"), ("light", "english", "Light")] {
+        let new = shared.join("settings.json.new");
+        let text = format!(r#"{{"version":1,"language":"{language}","theme":"{word}","dark_page":"slate","dark_pages":true}}"#);
+        fs::write(&new, &text).and_then(|()| fs::rename(&new, &file)).map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        while fs::read_to_string(profile.join("theme.txt")).ok().as_deref() != Some(shown) {
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(format!("Bareed did not follow the shared {word} theme within 2 seconds"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!("followed the shared {word} theme after {} ms", start.elapsed().as_millis());
+        // Bareed saves its own copy now; the shared file is not its to change.
+        thread::sleep(Duration::from_millis(500));
+        if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            return Err("Bareed changed the shared settings of another app".into());
+        }
+    }
     Ok(())
 }
 
@@ -1568,6 +1764,16 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_takes_the_key_of_the_tests_is_not_packaged() {
+        assert!(no_test_key(b"").is_ok());
+        assert!(no_test_key(b"\0BAREED_TEST_MAILBOX\0_KEY").is_ok());
+        assert!(no_test_key(b"\x7fELF\0BAREED_TEST_MAILBOX_KEY\0").is_err());
+        // The name is the one the tests use.
+        let vault = include_str!("../../src/vault.rs");
+        assert!(no_test_key(vault.as_bytes()).is_err());
+    }
 
     #[test]
     fn versions_and_hex_round_trip() {
