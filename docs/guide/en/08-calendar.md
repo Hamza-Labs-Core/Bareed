@@ -27,7 +27,7 @@ The bell beside a calendar turns its reminders on or off. A struck-through bell 
 2. Fill in **Subject**, **Start date (YYYY-MM-DD)**, **Starts (HH:MM)**, **End date (YYYY-MM-DD)**, **Ends (HH:MM)** and **Location**.
 3. Choose **All day** for an event without a time.
 4. Choose a **Reminder**.
-5. To invite people, type addresses in **Invite people (email addresses, separated by commas)**. This needs a Microsoft account.
+5. To invite people, type addresses in **Invite people (email addresses, separated by commas)**. Bareed sends them the invitation, and tells them when you change or delete the event. This needs a connected mailbox.
 6. With more than one calendar you can write to, choose the **Calendar**.
 7. Choose **Save**.
 
@@ -39,10 +39,23 @@ Bareed shows repeating events from your account, but cannot make, change, delete
 
 ## Invitations
 
-A meeting invitation shows the organizer, the attendees and their responses. To answer in Bareed, you need a Microsoft account.
+Open the invitation email. Above the message, Bareed shows when and where the meeting is, who organizes it, and what is already in your calendar at that time.
 
 - Choose **Accept**, **Tentative** or **Decline**. You can add a **Comment (optional)**, and choose whether to send a response to the organizer.
-- You can answer from the invitation email as well.
+- Choose **Propose new time** to suggest another time. The organizer decides.
+- You can also answer from the event in the calendar.
+
+This works with every mailbox. With Gmail, IMAP and Proton, Bareed sends your answer by email from the address that was invited, and keeps the meeting in a calendar on this computer. It does not appear in your calendar on the web. When you are offline, the answer waits in the **Outbox**.
+
+When the organizer changes a meeting, answer the new invitation to update your calendar. When they cancel it, open that email and choose **Remove from calendar**. Bareed never changes your calendar before you choose.
+
+Above the message you also see how often the meeting repeats and who else is invited. Bareed warns you there when:
+
+- Someone other than the organizer sent the invitation.
+- The meeting repeats in a way that Bareed can't show. Only its first date then goes into your calendar.
+- Your Proton account can't send from the address that was invited. Proton sends from the first address of the account only. You can still answer without a response to the organizer.
+
+If the mail server takes your invitation for some people and not for others, Bareed keeps the event and tells you. When you save the event again, everyone gets an update of the same meeting.
 
 ## Invitations from people you don't know
 

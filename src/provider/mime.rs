@@ -744,6 +744,16 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         let rich = if related.len() == 1 { related.remove(0) } else { MimePart::new(ContentType::new("multipart/related").attribute("type","text/html"), related) };
         body = MimePart::new("multipart/alternative", vec![body, rich]);
     }
+    // An answer to a meeting or an invitation: calendar programs read this
+    // part, everyone else the text (RFC 6047).
+    if let Some(text) = draft["calendar"]["text"].as_str() {
+        let method = match draft["calendar"]["method"].as_str() {
+            Some(m @ ("REQUEST" | "CANCEL" | "COUNTER")) => m,
+            _ => "REPLY",
+        };
+        let kind = ContentType::new("text/calendar").attribute("method", method).attribute("charset", "utf-8");
+        body = MimePart::new("multipart/alternative", vec![body, MimePart::new(kind, text.to_owned())]);
+    }
     if !regular.is_empty() {
         regular.insert(0, body);
         body = MimePart::new("multipart/mixed", regular);

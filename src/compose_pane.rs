@@ -18,6 +18,8 @@
 //! - Handles OS drag-and-drop hit-tested against actual compose and body bounds.
 //! - Handles OS IME composition events via winit without persisting preedit text.
 
+pub mod signing;
+
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
@@ -28,7 +30,7 @@ use crate::compose_recipients::{
 };
 use crate::rich_editor::clipboard::ClipboardPayload;
 use crate::rich_editor::layout::{BlockMisspelling, DecorKind, EditorLayout, SpellHitRect};
-use crate::rich_editor::{BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign};
+use crate::rich_editor::{Block, BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign};
 use crate::shortcuts::{compose_command, Press};
 use crate::signature::{self, Signature};
 use crate::spellcheck::{SpellLang, SpellWorker};
@@ -599,6 +601,13 @@ pub struct DraftSession {
     pub window: Option<ComposeWindow>,
     pub drag_anchor: Option<DocPos>,
     pub initial_body: String,
+    /// The paragraphs the message opened with.
+    pub initial_blocks: Vec<Block>,
+    /// The user wants this message without the signature of its account.
+    pub unsigned: bool,
+    /// The document and selection for which replacing a changed signature was
+    /// asked: choosing again without touching either is the answer.
+    pub replace_asked: Option<(u64, DocSelection)>,
     pub picture_sizes: HashMap<String, (u32, u32)>,
 }
 
@@ -606,6 +615,10 @@ impl DraftSession {
     pub fn from_init(id: u64, mut init: DraftInit) -> Self {
         let mut doc = RichDocument::open_from_draft(&init.body, &init.draft_base);
         doc.default_rtl = init.default_rtl;
+        if !init.draft_base["signatureEdit"].is_string() {
+            doc.default_style = signing::typing_style();
+        }
+        let initial_blocks = doc.blocks().to_vec();
         let doc_pics = doc.pictures();
         let bytes: u64 = init.files.iter().map(|f| f.size).sum();
         let show_cc_bcc = !crate::provider::mime::trim_mailbox_edge(&init.cc).is_empty()
@@ -727,6 +740,9 @@ impl DraftSession {
             window: None,
             drag_anchor: None,
             initial_body: init.body,
+            initial_blocks,
+            unsigned: false,
+            replace_asked: None,
             picture_sizes,
         };
         s.ensure_layout(600.0);
@@ -773,6 +789,8 @@ impl DraftSession {
         let subj = self.subject.trim();
         if !subj.is_empty() {
             subj.chars().take(32).collect()
+        } else if self.is_signature() {
+            i18n::tr("New signature").to_owned()
         } else {
             i18n::tr("New message").to_owned()
         }
@@ -788,7 +806,7 @@ impl DraftSession {
         {
             return true;
         }
-        if self.draft_id.is_some() {
+        if self.draft_id.is_some() || self.is_signature() {
             return false;
         }
         let plain = self.doc.to_plain_text();
@@ -796,7 +814,8 @@ impl DraftSession {
             || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(1)).is_empty()
             || !crate::provider::mime::trim_mailbox_edge(&self.combined_recipient(2)).is_empty()
             || !self.subject.trim().is_empty()
-            || !self.files.is_empty()
+            // The pictures of a signature nobody wrote over come back with it.
+            || self.files.iter().any(|f| f.kind != AttachmentKind::InlineBody || !self.untouched())
             || (plain.trim() != self.initial_body.trim() && !plain.trim().is_empty())
     }
 
@@ -1153,19 +1172,16 @@ impl DraftSession {
         if next.id == self.account || is_account_removing(&next.id) {
             return false;
         }
-        let untouched_body = self.doc.to_plain_text() == self.initial_body;
-        let next_body = if untouched_body {
-            let candidate = signature::place(signature::Compose::New, "", &next.signature);
-            let norm = candidate.replace("\r\n", "\n").replace('\r', "\n");
-            let blocks = norm.split('\n').count();
-            if let Err(msg) = RichDocument::check_projected_size(blocks, norm.len()) {
-                self.status = msg.to_owned();
+        if self.signature_follows() {
+            let signature = next.signature.chosen(self.signed_as());
+            if let Err(msg) = self.put_signature(signature.as_ref()) {
+                self.status = i18n::tr(msg).to_owned();
                 return false;
             }
-            Some(candidate)
         } else {
-            None
-        };
+            // Nor does the account after this one bring its own.
+            self.unsigned = true;
+        }
         self.account = next.id;
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
@@ -1174,18 +1190,6 @@ impl DraftSession {
         self.pending_ac_gen = None;
         self.chips_rev = self.chips_rev.wrapping_add(1);
         self.static_models_rev = self.static_models_rev.wrapping_add(1);
-        if let Some(next_body) = next_body {
-            let default_rtl = self.doc.default_rtl;
-            let plain_mode = self.doc.plain_text_mode;
-            self.doc = RichDocument::from_plain_text(&next_body);
-            self.doc.default_rtl = default_rtl;
-            self.doc.plain_text_mode = plain_mode;
-            self.initial_body = next_body;
-            // Invalidate layout & accessibility caches so the new document at revision 0
-            // always re-shapes and refreshes screen-reader text/word count (N16 & Q7).
-            self.last_layout_rev = u64::MAX;
-            self.cached_a11y_rev = u64::MAX;
-        }
         true
     }
 }
@@ -1767,9 +1771,19 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
 
     let id = next_id();
     let session = DraftSession::from_init(id, init);
+    let own_window = session.is_signature() || signing::writing().own_window;
     SESSIONS.with(|s| s.borrow_mut().push(session));
-    activate_inline(id);
-    refresh_all_with(workspace);
+    if own_window {
+        pop_out_session(id);
+        // Without the workspace the window could not show who the recipients are.
+        with_session(id, |s| s.chips_rev = s.chips_rev.wrapping_add(1));
+    }
+    if with_session(id, |s| s.window.is_none()).unwrap_or(false) {
+        activate_inline(id);
+        refresh_all_with(workspace);
+    } else {
+        refresh_session_with(id, workspace);
+    }
     queue_spell_debounced(id);
 
     if let Some((account, did, pic_ids)) = load_pics_args {
@@ -2312,6 +2326,24 @@ pub fn on_job_done(
                     SaveCompletion::Idle => {}
                 }
             }
+            ("signature", Ok(v)) => {
+                let (_, step) = s.lifecycle.finish_save(true, s.attaching);
+                s.draft_base["signatureEdit"] = v["id"].clone();
+                s.status.clear();
+                s.autosave_note = i18n::tr("Saved").to_owned();
+                match step {
+                    SaveCompletion::SaveAgainAndClose => save_again_and_close = true,
+                    SaveCompletion::WaitAttachThenClose => s.pending_close_after_attach = true,
+                    SaveCompletion::CloseSession => close_now = true,
+                    _ => {}
+                }
+                main_status = Some((i18n::tr("Signature saved.").to_owned(), false));
+            }
+            ("signature", Err(err)) => {
+                let _ = s.lifecycle.finish_save(false, s.attaching);
+                s.autosave_note = i18n::tr("Save failed").to_owned();
+                s.status = err;
+            }
             ("draft", Err(err)) => {
                 crate::SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let _ = s.lifecycle.finish_save(false, s.attaching);
@@ -2547,6 +2579,7 @@ pub(crate) fn tick_autosave() {
         let mut jobs = Vec::new();
         for session in list.iter_mut() {
             if session.key_change.is_none()
+                && !session.is_signature()
                 && !session.pending_close_after_attach
                 && session.pending_send_after_attach.is_none()
                 && session.lifecycle.can_start_autosave(
@@ -2661,6 +2694,9 @@ fn dispatch_queued_send_now(session_id: u64, kind: PendingSend) {
 }
 
 fn trigger_save(id: u64, close_after_save: bool) {
+    if with_session(id, |s| s.is_signature()).unwrap_or(false) {
+        return signing::save(id, close_after_save);
+    }
     let job = with_session(id, |s| {
         if s.attaching > 0 {
             if close_after_save {
@@ -2701,6 +2737,9 @@ fn trigger_save(id: u64, close_after_save: bool) {
 }
 
 fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Value>) {
+    if with_session(id, |s| s.is_signature()).unwrap_or(false) {
+        return signing::save(id, true);
+    }
     let prepared = with_session(id, |s| {
         if s.attaching > 0 {
             s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
@@ -2795,7 +2834,10 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             return;
         }
         "dock" => {
-            dock_session(id);
+            // A signature stays in its own window: it is not one of the drafts.
+            if !with_session(id, |s| s.is_signature()).unwrap_or(true) {
+                dock_session(id);
+            }
             return;
         }
         "discard" => {
@@ -2905,6 +2947,18 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                 cancel_ac = true;
             }
             "toggle-schedule" => s.scheduling = !s.scheduling,
+            // 0 takes the signature away; the others stand in the order of the list.
+            "signature" => {
+                let saved = s.signatures();
+                let pick = arg.parse::<usize>().ok().filter(|n| *n <= saved.len());
+                if let Some(n) = pick.filter(|_| !s.asks_to_replace_signature()) {
+                    match s.put_signature(n.checked_sub(1).map(|i| &saved[i])) {
+                        Ok(()) => s.unsigned = n == 0,
+                        Err(why) => s.status = i18n::tr(why).to_owned(),
+                    }
+                    need_spell = true;
+                }
+            }
             "remove-quote" => {
                 s.has_quote = false;
                 s.sync_inline_pictures();
@@ -4310,6 +4364,10 @@ fn finish_files_attach(id: u64, files: Vec<Arc<Picked>>, mut problems: Vec<Strin
         if can_attach {
             let mut refused = 0usize;
             for f in files {
+                if s.is_signature() {
+                    problems.push(i18n::tr("A signature can hold pictures, but no other files.").to_owned());
+                    break;
+                }
                 let size = f.bytes.len() as u64;
                 if s.files.len() >= attachments::MAX_FILES {
                     refused += 1;
@@ -4909,7 +4967,13 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 i18n::tr("Arabic").into(),
                 i18n::tr("Spelling off").into(),
             ];
-            Some((account_choices, sched_labels, spell_labels))
+            let signatures = s.signatures();
+            let mut signature_labels: Vec<SharedString> = vec![];
+            if !signatures.is_empty() {
+                signature_labels.push(i18n::tr("No signature").into());
+                signature_labels.extend(signatures.iter().map(|s| SharedString::from(crate::bidi::safe_identity(&s.name))));
+            }
+            Some((account_choices, sched_labels, spell_labels, signature_labels))
         } else {
             None
         };
@@ -4937,6 +5001,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             open: s.window.is_some() || (inline_visible && active_inline == Some(s.id)),
             session_id: s.id as i32,
             windowed: s.window.is_some(),
+            signature: s.is_signature(),
             title: s.display_title().into(),
             account_label: s.account_label.as_str().into(),
             can_switch_account: s.can_switch_account
@@ -5157,10 +5222,11 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             .unwrap_or_default();
         if let Some(win) = &s.window {
             win.set_view(view.clone());
-            if let Some((ref ac, ref sl, ref spl)) = static_models {
+            if let Some((ref ac, ref sl, ref spl, ref sig)) = static_models {
                 win.set_account_choices(ModelRc::new(VecModel::from(ac.clone())));
                 win.set_schedule_preset_labels(ModelRc::new(VecModel::from(sl.clone())));
                 win.set_spell_lang_labels(ModelRc::new(VecModel::from(spl.clone())));
+                win.set_signature_choices(ModelRc::new(VecModel::from(sig.clone())));
             }
             if let Some((ref tc, ref cc, ref bc, ref aci)) = chips_ac {
                 win.set_to_chips(ModelRc::new(VecModel::from(tc.clone())));
@@ -5210,10 +5276,11 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         if !is_windowed && inline_visible && active_inline == Some(id) {
             if let Some(ui) = main_ui() {
                 ui.set_compose_view(view);
-                if let Some((account_choices, sched_labels, spell_labels)) = static_models {
+                if let Some((account_choices, sched_labels, spell_labels, signature_labels)) = static_models {
                     ui.set_compose_account_choices(ModelRc::new(VecModel::from(account_choices)));
                     ui.set_compose_schedule_preset_labels(ModelRc::new(VecModel::from(sched_labels)));
                     ui.set_compose_spell_lang_labels(ModelRc::new(VecModel::from(spell_labels)));
+                    ui.set_compose_signature_choices(ModelRc::new(VecModel::from(signature_labels)));
                 }
                 if let Some((to_chips, cc_chips, bcc_chips, ac_items)) = chips_ac {
                     ui.set_compose_to_chips(ModelRc::new(VecModel::from(to_chips)));

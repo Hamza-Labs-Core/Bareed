@@ -928,6 +928,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
+                "message-sizes" => {
+                    let remotes: Vec<String> =
+                        data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    io.emit(&json!({"sizes":g.message_sizes(&remotes)?}))
+                }
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),

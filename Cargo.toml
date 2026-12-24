@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.69"
+version = "0.6.74"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -121,7 +121,7 @@ tray-icon = { version = "0.28", default-features = false, features = ["libappind
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2", default-features=false, features=["NSPasteboard","NSSpellChecker"]}
-objc2-foundation = {version="0.3.2", default-features=false, features=["NSArray","NSData","NSLocale","NSRange","NSString"]}
+objc2-foundation = {version="0.3.2", default-features=false, features=["NSArray","NSData","NSDictionary","NSLocale","NSObject","NSRange","NSString","NSUserDefaults","NSValue"]}
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Controls"] }

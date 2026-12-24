@@ -1050,6 +1050,9 @@ impl Workspace {
                 self.sweep = None;
                 self.close_form(ui);
                 ui.set_show_undo(v["undoable"] == true);
+                if v["undoable"] == true {
+                    self.deleted_search = None;
+                }
                 let _ = self.refresh(ui);
                 let note = val(&v, "/note");
                 if !note.is_empty() {

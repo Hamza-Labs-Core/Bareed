@@ -338,6 +338,14 @@ pub(crate) fn invitation_candidate(v: &Value, in_inbox: bool) -> bool {
     let calendar_file = text.contains(".ics") || text.contains("text/calendar") || text.contains("begin:vcalendar");
     calendar_file || (in_inbox && kind.is_empty() && MEETING_HINTS.iter().any(|h| text.contains(h)))
 }
+/// The two ways to reply, the one people chose in Settings first.
+fn reply_actions() -> [&'static str; 2] {
+    if crate::compose_pane::signing::writing().reply_all {
+        ["Reply all", "Reply"]
+    } else {
+        ["Reply", "Reply all"]
+    }
+}
 /// What Refresh asks for: an organizer view of an Outlook mailbox re-reads
 /// that collection (for the calendar, every calendar); elsewhere mail syncs.
 fn refresh_request(section: &str, provider: &str) -> Value {
@@ -474,10 +482,15 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod server;
+pub mod finding;
+mod saved_searches;
+pub(crate) use saved_searches::show_missing;
 mod sorting;
 mod rules_view;
+mod meetings;
 mod rules_import;
 mod rules_link;
+pub(crate) mod signatures;
 pub(crate) mod sweep;
 pub(crate) mod folders;
 mod selecting;
@@ -630,6 +643,9 @@ pub struct Workspace {
     page: usize,
     entries: Vec<Entry>,
     row_style: (String, Vec<Category>),
+    /// The words of the search marked in the rows, and in the open message.
+    row_words: crate::search::marks::Words,
+    body_words: Vec<String>,
     row_model: Option<std::rc::Rc<slint::VecModel<Row>>>,
     bimi: Option<std::sync::Arc<crate::bimi::Worker>>,
     bimi_invalidation_gen: u64,
@@ -876,6 +892,22 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
+    /// The latest searches of each account, newest first.
+    pub recent_searches: std::collections::HashMap<String, Vec<String>>,
+    /// Recent searches to save off the UI thread.
+    pub recents_save: Vec<String>,
+    /// The searches kept in each mailbox's folder pane.
+    pub saved_searches: std::collections::HashMap<String, Vec<crate::store::SavedSearch>>,
+    /// Their changes to store, as [`Self::recents_save`].
+    pub searches_save: Vec<String>,
+    /// The one being renamed.
+    saved_search_named: String,
+    /// The one deleted last, with its mailbox and place, for Undo.
+    pub(crate) deleted_search: Option<(String, usize, crate::store::SavedSearch)>,
+    /// The mailbox and folder shown when the search began.
+    search_from: Option<(String, String)>,
+    /// The rows shown under the search box.
+    hints: Vec<finding::Hint>,
     /// The order of the message list shown.
     pub mail_sort: crate::list_sort::MailSort,
     /// The order of a folder without one of its own.
@@ -948,6 +980,8 @@ impl Workspace {
             page: 0,
             entries: vec![],
             row_style: Default::default(),
+            row_words: Default::default(),
+            body_words: vec![],
             row_model: None,
             bimi: None,
             bimi_invalidation_gen: 0,
@@ -1068,6 +1102,14 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            recent_searches: Default::default(),
+            recents_save: vec![],
+            saved_searches: Default::default(),
+            searches_save: vec![],
+            saved_search_named: String::new(),
+            deleted_search: None,
+            search_from: None,
+            hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
             default_mail_sort: crate::list_sort::MailSort::default(),
             folder_mail_sorts: Default::default(),
@@ -3245,6 +3287,7 @@ impl Workspace {
         self.server.view.page_size = page_size;
         self.server.restore_lists(lists);
         self.section = section.into();
+        self.search_from = None;
         self.clear_list_view(ui);
         ui.set_search("".into());
         ui.set_status("".into());
@@ -3620,6 +3663,9 @@ impl Workspace {
         Ok(Some((account_id, fav_ids)))
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
+        if self.back_from_search(ui)? {
+            return Ok(());
+        }
         self.page = 0;
         // A search shows its rules from the first page.
         self.server.view.page.set(0);
@@ -3782,6 +3828,7 @@ impl Workspace {
         ui.set_filter_flagged(shown.flagged);
         ui.set_filter_attachment(shown.attachment);
         ui.set_filter_date(shown.date.into());
+        self.show_filters(&query, ui);
         if self.section == "Calendar" {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
@@ -3822,19 +3869,22 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let all_folders = mail && ui.get_search_scope() == "All folders";
+        let reach = if mail { crate::search::reach(&ui.get_search_scope(), &query) } else { Default::default() };
+        // The results of every mailbox are listed by date.
+        let everywhere = self.searches_everywhere(ui);
+        let sort = if everywhere { Default::default() } else { self.mail_sort };
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
         let tab = if query.trim().is_empty() { self.active_tab() } else { None };
-        let sort_key = self.mail_sort.encode();
+        let sort_key = sort.encode();
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
         let proton_view = acc.provider == "proton-native"
             && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
         let selection_view = format!(
-            "{}\u{1}{account}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
+            "{}\u{1}{account}\u{1}{}\u{1}{query}\u{1}{reach:?}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
             self.section, self.folder, self.conversations
         );
         if selection_view != self.selection_view {
@@ -3843,7 +3893,9 @@ impl Workspace {
             }
             self.selection_view = selection_view.clone();
         }
-        let base = format!("{selection_view}\u{1}{sort_key}");
+        let shown = format!("{selection_view}\u{1}{sort_key}");
+        // Opening a result switches mailboxes, not the page of the results.
+        let base = if everywhere { format!("everywhere\u{1}{query}") } else { shown.clone() };
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -3857,7 +3909,7 @@ impl Workspace {
             self.cursors.clear();
             self.cursor_view = base.clone();
         }
-        let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
+        let view = format!("{shown}\u{1}{}\u{1}{}", self.page, self.expanded);
         let picked = if mail { self.picked_messages() } else { vec![] };
         let job = crate::reader::Query::List {
             account,
@@ -3872,9 +3924,9 @@ impl Workspace {
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
-            all_folders,
+            reach,
             after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
-            sort: self.mail_sort,
+            sort,
             picked,
         };
         let token = self.reader.request(job);
@@ -4395,7 +4447,7 @@ impl Workspace {
         ui.set_cal_invite(
             picked.is_some()
                 && !expanded
-                && self.current().provider == "outlook"
+                && self.can_answer_event(&self.selected)
                 && calendar::is_invite(&self.selected),
         );
         ui.set_cal_picked(self.selected_id.clone().into());
@@ -4797,7 +4849,9 @@ impl Workspace {
             self.reconcile_detail_bimi_with_entries(&entries, ui);
         }
         // Keep the ListView delegates (and their scroll position) across sync ticks.
+        let sought = self.sought(ui);
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
+            || self.row_words != sought
             || ui.get_rows().row_count() != entries.len()
             // A source folded or opened with no rule listed under it.
             || (section == "Rules"
@@ -4899,7 +4953,19 @@ impl Workspace {
                     } else {
                         e.meta.clone()
                     };
+                    let row_preview = crate::bidi::strip_bidi_controls(&e.preview);
+                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.text)]
+                        .map(|(text, words)| crate::search::marks::marked(text, words));
+                    let marked = marks.iter().any(Option::is_some);
+                    let [title_marked, subtitle_marked, preview_marked] = marks.map(|m| m.and_then(|md| slint::StyledText::from_markdown(&md).ok()));
+                    let plain = |text: &str, styled: Option<slint::StyledText>| {
+                        styled.unwrap_or_else(|| if marked { slint::StyledText::from_plain_text(text) } else { Default::default() })
+                    };
                     Row {
+                        marked,
+                        title_marked: plain(&row_title, title_marked),
+                        subtitle_marked: plain(&row_subtitle, subtitle_marked),
+                        preview_marked: plain(&row_preview, preview_marked),
                         title: row_title.into(),
                         subtitle: row_subtitle.into(),
                         meta: row_meta.into(),
@@ -4908,7 +4974,7 @@ impl Workspace {
                         pinned: e.pinned,
                         has_attachments: e.attach,
                         importance: i32::from(e.importance),
-                        preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
+                        preview: row_preview.into(),
                         count: e.count.min(i32::MAX as usize) as i32,
                         child: e.child,
                         expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
@@ -4938,6 +5004,7 @@ impl Workspace {
                         },
                         rule_collapsed: section == "Rules" && server::rule_source(e) && self.server.collapsed.contains(&e.id),
                         rule_state: e.rule_state.as_str().into(),
+                        mailbox: self.mailbox_at(e),
                     }
                 })
                 .collect();
@@ -4950,6 +5017,7 @@ impl Workspace {
             ui.set_rows(ModelRc::from(rm.clone()));
             self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
+            self.row_words = sought;
         } else if section == "Mail" {
             // Even when `entries` didn't change (e.g. a folder's role or display name
             // changed to/from Junk, a sender became blocked/unblocked, or a message's
@@ -5214,6 +5282,16 @@ impl Workspace {
             .then(|| self.entries.iter().position(|e| !e.id.starts_with("@rules/")))
             .flatten()
             .unwrap_or(0);
+        // Nothing opens by itself in another mailbox.
+        if self.elsewhere(idx) {
+            self.row_id.clear();
+            self.row_child = false;
+            self.clear_detail(ui);
+            self.loading.detail_settled();
+            ui.set_picked(-1);
+            self.sync_ribbon(ui);
+            return Ok(());
+        }
         self.open_row(idx, ui)
     }
     fn retained_open_mail(&self) -> bool {
@@ -5353,7 +5431,7 @@ impl Workspace {
         if self.section == "Rules" {
             return self.rule_row_context(i);
         }
-        if self.section != "Mail" || self.loading.rows_stale() {
+        if self.section != "Mail" || self.loading.rows_stale() || self.elsewhere(i) {
             return vec![];
         }
         let Some(row) = self.entries.get(i) else {
@@ -5402,8 +5480,7 @@ impl Workspace {
         let mut items = Vec::with_capacity(20);
         // Group 0
         if !multi {
-            items.push("Reply");
-            items.push("Reply all");
+            items.extend(reply_actions());
         }
         items.push("Forward");
         // Group 1
@@ -5464,6 +5541,12 @@ impl Workspace {
         }
         // Group 5
         if !multi {
+            if !row_addr.is_empty() {
+                items.push(finding::FROM_SENDER);
+            }
+            if !crate::store::topic(&row.title).0.is_empty() {
+                items.push(finding::RELATED);
+            }
             items.push("Print");
             items.push("View message source");
         }
@@ -5477,6 +5560,10 @@ impl Workspace {
         }
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
+        }
+        if matches!(action, finding::FROM_SENDER | finding::RELATED) {
+            self.find_related(i, action, ui)?;
+            return Ok(None);
         }
         self.reconcile_extra_rows(ui);
         let was_selected = self.is_row_selected(i);
@@ -5588,7 +5675,7 @@ impl Workspace {
     /// Direct one-click hover action (Delete, Flag/Unflag, Mark read/unread,
     /// Pin/Unpin) on row `i` without opening a context menu or expanding a thread.
     pub fn row_quick_action(&mut self, i: usize, action: &str, _ui: &Desktop) -> Result<Option<Value>> {
-        if self.section != "Mail" || self.loading.rows_stale() {
+        if self.section != "Mail" || self.loading.rows_stale() || self.elsewhere(i) {
             return Ok(None);
         }
         let Some(row) = self.entries.get(i).cloned() else {
@@ -5627,8 +5714,13 @@ impl Workspace {
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        // Opening a result is a search worth keeping.
+        self.remember_search(ui);
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
+        if self.elsewhere(i) {
+            return self.open_elsewhere(i, ui);
+        }
         let Some(row) = self.entries.get(i).cloned() else {
             return self.open_row(i, ui);
         };
@@ -5669,6 +5761,9 @@ impl Workspace {
     }
     /// Reads row `i` into the reading pane, with its conversation for mail.
     fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        if self.elsewhere(i) {
+            return self.open_elsewhere(i, ui);
+        }
         self.auto_read_keep = None;
         self.retained_detail_replay = None;
         if let Some(row) = self.entries.get(i) {
@@ -5740,7 +5835,7 @@ impl Workspace {
         if self.section == "Mail" && !ui.get_search().trim().is_empty() {
             let _ = self.refresh(ui);
         } else {
-            ui.set_search_incomplete(false);
+            show_missing(Default::default(), ui);
         }
     }
     /// A list read answered: shows it if it is the one the view waits on.
@@ -5751,14 +5846,14 @@ impl Workspace {
         accounts: Vec<Account>,
         local: Vec<Category>,
         unread: (u64, u64),
-        incomplete: bool,
+        missing: crate::store::Missing,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
             return Ok(());
         }
         ui.set_search_error("".into());
-        ui.set_search_incomplete(incomplete);
+        show_missing(missing, ui);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -5776,7 +5871,7 @@ impl Workspace {
             self.selected_id.clear();
             self.loading.detail_settled();
             ui.set_search_error(error.into());
-            ui.set_search_incomplete(false);
+            show_missing(Default::default(), ui);
             self.show_day(ui);
             return;
         }
@@ -5791,7 +5886,7 @@ impl Workspace {
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
-        ui.set_search_incomplete(false);
+        show_missing(Default::default(), ui);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
@@ -5902,6 +5997,7 @@ impl Workspace {
         self.pending_detail_consent = None;
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
+        ui.set_meeting(Default::default());
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -6128,7 +6224,9 @@ impl Workspace {
                         .get(i)
                         .is_some_and(|e| e.conversation == self.thread_tag)
             };
-            if v == self.selected && picked_matches && ui.get_tools().row_count() != 0 {
+            // Another search marks other words in the same message.
+            let same_marks = v["pictureKey"].is_string() || self.body_words == self.sought(ui).text;
+            if v == self.selected && same_marks && picked_matches && ui.get_tools().row_count() != 0 {
                 self.sync_ribbon(ui);
                 if self.thread_open != self.shown_thread_open {
                     self.show_thread(&self.thread_tag.clone(), &v, ui);
@@ -6152,8 +6250,11 @@ impl Workspace {
             && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
                 .iter()
                 .all(|key| v[*key] == self.selected[*key]);
+        let words = self.sought(ui).text;
+        // A laid out message has its marks painted over it, without a new body.
         let same_body = same_mail
             && same_content
+            && (self.body_words == words || v["pictureKey"].is_string())
             && v["richBlocks"] == self.selected["richBlocks"]
             && v["richRtl"] == self.selected["richRtl"];
         let keep_blocks = force_retranslate && same_content;
@@ -6206,6 +6307,7 @@ impl Workspace {
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
         ui.set_reading_chips(model(vec![]));
+        ui.set_meeting(Default::default());
         // Mail shows its conversation again below; anything else shows none.
         ui.set_thread_before(model(vec![]));
         ui.set_thread_after(model(vec![]));
@@ -6294,8 +6396,9 @@ impl Workspace {
                         }
                         if confirmed_invitation(&v) {
                             info.push_str(&format!("   ·   {}", crate::i18n::tr("Meeting invitation")));
+                        } else if self.current().provider != "outlook" {
+                            self.check_meeting(&v);
                         } else if v["meeting"].is_null()
-                            && self.current().provider == "outlook"
                             && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
                         {
                             // Asked once per message shown (which may be another
@@ -6322,6 +6425,7 @@ impl Workspace {
                             self.receiving_provider(),
                         );
                         ui.set_junk_message(is_junk);
+                        ui.set_meeting(meetings::card(&v, is_junk));
                         ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
                         let mut lookalike_note = crate::LookalikeNote::default();
                         if !is_junk {
@@ -6664,7 +6768,16 @@ impl Workspace {
                 {
                     ui.set_body_blocks(model(vec![]));
                 }
+                // Plain text is shown with what the search found marked.
+                if self.kind() == "Mail" && !ui.get_rich() && !replaced_blocks && self.selected["pictureKey"].is_null() {
+                    let marked = crate::search::marks::marked(&body, &words);
+                    if let Some(text) = marked.and_then(|md| slint::StyledText::from_markdown(&md).ok()) {
+                        ui.set_rich_body(text);
+                        ui.set_rich(true);
+                    }
+                }
             }
+            self.body_words = words;
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
@@ -6672,7 +6785,7 @@ impl Workspace {
             return Ok(());
         }
         self.sync_ribbon(ui);
-        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
+        let invite = self.section == "Mail" && has && confirmed_invitation(&self.selected) && !self.in_junk();
         let dir_consent_missing = self.section == "Accounts"
             && self
                 .accounts
@@ -6682,11 +6795,14 @@ impl Workspace {
         // A Bareed rule's commands follow its link and its versions.
         let can_reorder_local = self.section == "Rules" && self.server.view.sort == "Run order";
         let rule_tools = rules_link::tools(&self.selected, can_reorder_local);
+        let [first, second] = reply_actions();
+        let mail_tools = [first, second, "Forward", "Categorize", "Archive", "Trash"];
+        let junk_tools = [first, second, "Forward", "Not junk", "Trash"];
         sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
-            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash"],
-            ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
+            ("Mail", true) if self.in_junk() => &junk_tools,
+            ("Mail", true) => &mail_tools,
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
                 &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
@@ -7687,6 +7803,10 @@ impl Workspace {
             matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
             return self.server_command(action,ui);
         }
+        if action == "Save search" {
+            self.ask_search_name(ui)?;
+            return Ok(None);
+        }
         if action.starts_with("Mail sort:") {
             self.set_mail_sort(action, ui)?;
             return Ok(None);
@@ -7707,15 +7827,19 @@ impl Workspace {
             // Clear any prior off-page selection state (including `anchor_off_page`)
             // before establishing the new visible-page selection.
             self.replace_selection(Vec::new(), None, ui);
+            // Results in other mailboxes stay out: a selection is of one mailbox.
+            let Some(first) = (0..self.entries.len()).find(|i| !self.elsewhere(*i)) else {
+                return Ok(None);
+            };
             if self.picked_row().is_none() {
-                self.open_row(0, ui)?;
+                self.open_row(first, ui)?;
             }
-            let anchor = self.picked_row().unwrap_or(0);
+            let anchor = self.picked_row().unwrap_or(first);
             let extras = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| *idx != anchor)
+                .filter(|(idx, e)| *idx != anchor && e.mailbox.is_empty())
                 .map(|(_, e)| (e.id.clone(), e.child))
                 .collect();
             self.replace_selection(extras, Some(self.entries.len().saturating_sub(1)), ui);
@@ -7887,7 +8011,7 @@ impl Workspace {
             "Calendar month" => self.set_calendar_view(CalendarView::Month, ui)?,
             "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
             "Edit" | "Delete" | "Complete" | "Toggle" | "Resume" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
+            | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | meetings::PROPOSE | meetings::REMOVE | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit" | "Retry"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
@@ -7998,6 +8122,8 @@ impl Workspace {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
             }
+            meetings::PROPOSE => self.propose_time(ui)?,
+            meetings::REMOVE => return Ok(Some(json!({"op":"rsvp","body":{"message":id,"response":"remove"}}))),
             "Accept" | "Tentative" | "Decline" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
                     return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
@@ -8007,8 +8133,8 @@ impl Workspace {
                     "Mail" if confirmed_invitation(&v) => json!({"message":id}),
                     _ => return Err(crate::i18n::tr("Select a meeting invitation first.").into()),
                 };
-                if self.current().provider != "outlook" {
-                    return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
+                if self.section == "Calendar" && !self.can_answer_event(&v) {
+                    return Err(crate::i18n::tr("Select a meeting invitation first.").into());
                 }
                 let mut options = vec!["Accept", "Tentative", "Decline"];
                 options.retain(|o| *o != action);
@@ -8135,6 +8261,7 @@ impl Workspace {
                 return Ok(Some(target.job(&source, change)));
             }
             "Report phishing" => self.confirm_phishing(&id, &v, ui)?,
+            "Undo" if self.undo_deleted_search(ui) => {}
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Tomorrow 08:00" | "Monday 08:00" => {
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
@@ -8145,7 +8272,7 @@ impl Workspace {
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let all_folders_search =
-                    ui.get_search_scope() == "All folders" && !ui.get_search().trim().is_empty();
+                    !ui.get_search().trim().is_empty() && crate::search::crosses_folders(&ui.get_search_scope(), &ui.get_search());
                 let source = if target.cross_folder {
                     ""
                 } else if action == "Archive" && self.folder == "@star" && !all_folders_search {
@@ -8314,7 +8441,6 @@ impl Workspace {
             ),
             "Reply with meeting" => {
                 if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                if self.current().provider != "outlook" { return Err(crate::i18n::tr("Sending meeting invitations needs a Microsoft account.").into()); }
                 let (to, cc) = reply_all(&v, &self.current().email);
                 let people = [to, cc].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
                 self.command("New event", ui)?;
@@ -8334,9 +8460,19 @@ impl Workspace {
                     return Err(crate::i18n::tr("Download this message's attachments before forwarding it.").into());
                 }
                 if crate::compose_pane::is_installed() {
-                    let body = signed_body("Compose", "", self.current());
                     let mut draft_base = json!({"attachedMessage": id});
                     draft_base["quoted"] = json!(false);
+                    let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
+                    let mut files = vec![crate::compose_pane::SessionFile {
+                        id: "original-eml".into(),
+                        name: "Original message.eml".into(),
+                        size: 0,
+                        kind: crate::compose_pane::AttachmentKind::Regular,
+                        picked: None,
+                        raw_bytes: None,
+                        preview: None,
+                    }];
+                    files.extend(signed.files);
                     let status_note = crate::i18n::tr("The attached .eml is rebuilt from the saved message when you send or save.").to_owned();
                     let accounts = self.compose_account_choices();
                     crate::compose_pane::open_draft(
@@ -8352,20 +8488,12 @@ impl Workspace {
                             cc: String::new(),
                             bcc: String::new(),
                             subject: format!("Fwd: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
-                            body,
+                            body: signed.body,
                             has_quote: false,
                             quote_summary: String::new(),
                             delivery_note: String::new(),
                             initial_status: status_note.clone(),
-                            files: vec![crate::compose_pane::SessionFile {
-                                id: "original-eml".into(),
-                                name: "Original message.eml".into(),
-                                size: 0,
-                                kind: crate::compose_pane::AttachmentKind::Regular,
-                                picked: None,
-                                raw_bytes: None,
-                                preview: None,
-                            }],
+                            files,
                             default_rtl: crate::i18n::is_rtl(),
                             prefilled_init: ComposePrefilledInit::None,
                             receiving_provider: self.receiving_provider(),
@@ -8757,6 +8885,9 @@ impl Workspace {
         }
         if ui.get_form() == "Change rules" {
             return self.submit_rule_batch(action, ui);
+        }
+        if Self::names_a_search(&ui.get_form()) {
+            return self.submit_search_name(action, ui);
         }
         if ui.get_form() == rules_import::FORM {
             return self.submit_rule_copy(action, ui);
@@ -9203,11 +9334,7 @@ impl Workspace {
                 };
                 return Ok(Some(req));
             }
-            "Signature" => {
-                let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
-                return Ok(Some(json!({"op":"signature","account":self.settings_account,
-                    "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
-            }
+            "Signature" | signatures::DELETE => return self.submit_signatures(action, ui),
             "Junk email" => {
                 if self.junk_saving.contains(&self.settings_account) {
                     return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
@@ -9605,6 +9732,7 @@ impl Workspace {
                 }
                 event
             }
+            meetings::PROPOSE => return self.proposal(&f).map(Some),
             RESPOND => {
                 let response = match f(0).as_str() {
                     "Accept" => "accept",
@@ -10022,21 +10150,7 @@ impl Workspace {
             self.show_junk_page(&acc.email, &acc.provider, ui);
             return Ok(None);
         }
-        let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
-        let sig = &acc.signature;
-        self.dialog(
-            ui,
-            "Signature",
-            vec![
-                choose("Add to new messages", &yes_no(sig.new_messages)),
-                choose("Add to replies and forwards", &yes_no(sig.replies)),
-            ],
-            Some(sig.text.clone()),
-            &["Cancel", "Save"],
-        );
-        self.settings_account = acc.id.clone();
-        ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
-        ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
+        self.show_signatures(&acc, ui);
         Ok(None)
     }
     /// Bareed is closing while the message in the open form is being sent.
@@ -10727,7 +10841,13 @@ impl Workspace {
         if let Some((ref step, _)) = pending_step {
             self.draft_base["afterReply"] = step.clone();
         }
-        let body = signed_body(action, &body, self.current());
+        let account = self.current().clone();
+        let signed = crate::compose_pane::is_installed()
+            .then(|| signatures::sign(action, &body, &account, &mut self.draft_base));
+        let (body, signature_files) = match signed {
+            Some(signed) => (signed.body, signed.files),
+            None => (signed_body(action, &body, &account), vec![]),
+        };
         if action == "Edit" {
             // Q3/R3: never silently truncate a stored draft (>10,000 paragraphs or >4 MiB);
             // refuse with a clear message and leave the stored draft untouched.
@@ -10770,7 +10890,7 @@ impl Workspace {
                 }
             }
             let doc_pics = crate::rich_editor::RichDocument::open_from_draft(&body, &self.draft_base).pictures();
-            let files = if matches!(action, "Forward" | "Edit") {
+            let mut files: Vec<crate::compose_pane::SessionFile> = if matches!(action, "Forward" | "Edit") {
                 v["attachmentList"]
                     .as_array()
                     .into_iter()
@@ -10801,6 +10921,7 @@ impl Workspace {
             } else {
                 vec![]
             };
+            files.extend(signature_files);
             let accounts = self.compose_account_choices();
             let can_switch = action == "Compose" && accounts.len() > 1;
             crate::compose_pane::open_draft(
@@ -12916,7 +13037,10 @@ impl Workspace {
         ui: &Desktop,
     ) -> Result<()> {
         if crate::compose_pane::is_installed() {
-            let body = signed_body("Compose", "", self.current());
+            let mut draft_base = draft_base;
+            // Only messages forwarded as files are opened this way.
+            let signed = signatures::sign("Forward", "", self.current(), &mut draft_base);
+            let body = signed.body;
             let accounts = self.compose_account_choices();
             let session_files = files
                 .into_iter()
@@ -12929,6 +13053,7 @@ impl Workspace {
                     raw_bytes: None,
                     preview: None,
                 })
+                .chain(signed.files)
                 .collect();
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
@@ -13315,10 +13440,13 @@ impl Workspace {
         let anchor = self.picked_row().unwrap_or(i);
         if shift {
             let extras = (anchor.min(i)..=anchor.max(i))
-                .filter(|j| *j != anchor)
+                .filter(|j| *j != anchor && !self.elsewhere(*j))
                 .map(|j| (self.entries[j].id.clone(), self.entries[j].child))
                 .collect();
             self.replace_selection(extras, Some(i), ui);
+        } else if self.elsewhere(i) {
+            // A selection is of one mailbox.
+            ui.set_status(crate::i18n::tr("This message is in another mailbox. Open it first.").into());
         } else if i != anchor {
             if let Some(at) = self.extra_rows.iter().position(|r| *r == key) {
                 self.extra_rows.remove(at);
@@ -13708,14 +13836,7 @@ fn picked_calendar(base: &Value, picked: &str) -> Option<String> {
 /// "Reply all", "Forward" or "Edit" of a draft), signed with the signature of
 /// `account`, the mailbox the message is written from.
 fn signed_body(action: &str, body: &str, account: &Account) -> String {
-    use crate::signature::{place, Compose};
-    let kind = match action {
-        "Edit" => Compose::Draft,
-        "Reply" | "Reply all" => Compose::Reply,
-        "Forward" => Compose::Forward,
-        _ => Compose::New,
-    };
-    place(kind, body, &account.signature)
+    crate::signature::place(signatures::compose_kind(action), body, &account.signature)
 }
 const AUTO_START: &str = "Start (YYYY-MM-DD HH:MM)";
 const AUTO_END: &str = "End (YYYY-MM-DD HH:MM)";
@@ -14809,7 +14930,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
     "Delete permanently",
-    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline", meetings::PROPOSE, meetings::REMOVE,
     "Message details", "View message source", "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit", "Retry",
     "Print",
@@ -15568,7 +15689,7 @@ mod account_settings_tests {
 
     fn account(id: &str, text: &str, new_messages: bool, replies: bool) -> Account {
         Account { id: id.into(), email: format!("{id}@x.test"), provider: "outlook".into(),
-                  signature: Signature { text: text.into(), new_messages, replies }, ..Default::default() }
+                  signature: Signature { text: text.into(), new_messages, replies, ..Default::default() }, ..Default::default() }
     }
 
     #[test]
@@ -15945,7 +16066,10 @@ mod view_tests {
     mod website_shots;
     mod picking;
     mod kit_shots;
+    mod finding;
+    mod search_everywhere;
     mod list_parity;
+    mod meetings;
     mod sorting;
     mod outbox;
     mod scrolling;
@@ -15953,6 +16077,7 @@ mod view_tests {
     mod rules_link;
     mod rules_stale;
     mod selection;
+    mod signatures;
     mod sweep_and_rules;
     use super::*;
     use slint::ComponentHandle;
@@ -16078,6 +16203,8 @@ mod view_tests {
                 "Junk",
                 "Block sender",
                 "Report phishing",
+                "Find from sender",
+                "Find related",
                 "Print",
                 "View message source"
             ]
@@ -28178,7 +28305,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
@@ -28250,7 +28377,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..25 {
+        for _ in 0..60 {
             press(&v.ui, Key::Backtab.into());
             press(&v.ui, Key::Return.into());
             if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {

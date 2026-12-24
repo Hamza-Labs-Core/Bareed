@@ -11,6 +11,11 @@ impl Workspace {
         if self.section != "Mail" || self.loading.rows_stale() {
             return Ok(());
         }
+        if self.elsewhere(i) {
+            // A selection is of one mailbox.
+            ui.set_status(crate::i18n::tr("This message is in another mailbox. Open it first.").into());
+            return Ok(());
+        }
         let Some(row) = self.entries.get(i) else { return Ok(()) };
         ui.set_mail_active(false);
         match self.picked_row() {
@@ -159,7 +164,7 @@ impl Workspace {
     /// the selection takes the whole selection along; any other goes alone.
     pub fn begin_row_drag(&mut self, row: usize, ui: &Desktop) {
         let several = self.is_row_selected(row) && !self.extra_rows.is_empty();
-        self.row_drag = self.entries.get(row).filter(|_| self.section == "Mail").and_then(|e| {
+        self.row_drag = self.entries.get(row).filter(|e| self.section == "Mail" && e.mailbox.is_empty()).and_then(|e| {
             let (target, folder) = if several {
                 let target = self.list_target()?;
                 // Rows of several folders: each message keeps its own.
