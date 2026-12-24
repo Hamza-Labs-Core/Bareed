@@ -1176,6 +1176,14 @@ impl UndoGroup {
         stack.insert(index, self);
         if stack.len() > 32 { stack.pop_front(); }
     }
+    /// A copy that can't be undone. It holds its place, so Undo says so
+    /// instead of taking back the change before it unasked.
+    fn final_copy() -> Self {
+        Self { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: None, folder: None }
+    }
+    fn is_final_copy(&self) -> bool {
+        self.edits.is_empty() && self.rule.is_none() && self.server.is_none() && self.folder.is_none()
+    }
 }
 type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<UndoGroup>>>;
 pub(crate) fn physical_folder(role: &str, virtual_folder: bool) -> bool {
@@ -7036,6 +7044,14 @@ impl Store {
     pub fn undo_mail_and_server(&self, account: &str) -> Result<(usize, Option<Value>)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        if stack.back().is_some_and(UndoGroup::is_final_copy) {
+            stack.pop_back();
+            return Err(if stack.is_empty() {
+                crate::i18n::tr("The last copy can't be undone.")
+            } else {
+                crate::i18n::tr("The last copy can't be undone. Undo again to take back the change before it.")
+            }.into());
+        }
         let group = stack.back().ok_or(crate::i18n::tr("Nothing to undo."))?;
         let changes = &group.edits;
         let server = group.server.clone();

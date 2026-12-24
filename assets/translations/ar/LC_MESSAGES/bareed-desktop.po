@@ -7378,14 +7378,20 @@ msgstr[5] "نُقلت {} رسالة مكررة إلى العناصر المحذ�
 msgid "This command works on one item at a time."
 msgstr "يعمل هذا الأمر على عنصر واحد في كل مرة."
 
-msgid "{} item selected."
-msgid_plural "{} items selected."
-msgstr[0] "لم يتم تحديد أي عنصر."
-msgstr[1] "تم تحديد عنصر واحد."
-msgstr[2] "تم تحديد عنصرين."
-msgstr[3] "تم تحديد {} عناصر."
-msgstr[4] "تم تحديد {} عنصراً."
-msgstr[5] "تم تحديد {} عنصر."
+msgid "{} message selected."
+msgid_plural "{} messages selected."
+msgstr[0] "لم تُحدد أي رسالة."
+msgstr[1] "حُددت رسالة واحدة."
+msgstr[2] "حُددت رسالتان."
+msgstr[3] "حُددت {} رسائل."
+msgstr[4] "حُددت {} رسالة."
+msgstr[5] "حُددت {} رسالة."
+
+msgid "The last copy can't be undone."
+msgstr "لا يمكن التراجع عن النسخ الأخير."
+
+msgid "The last copy can't be undone. Undo again to take back the change before it."
+msgstr "لا يمكن التراجع عن النسخ الأخير. اختر التراجع مرة أخرى لإلغاء التغيير الذي قبله."
 
 msgid "The mail server returned an incomplete folder list."
 msgstr "أعاد خادم البريد قائمة مجلدات غير مكتملة."

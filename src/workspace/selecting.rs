@@ -60,6 +60,11 @@ impl Workspace {
             self.row_id.clear();
             self.row_child = false;
             ui.set_picked(-1);
+            // The message taken out leaves the reading pane too, also when it
+            // is still on its way there: no command can act on it.
+            self.loading.detail_called_off();
+            self.open_intent = None;
+            self.clear_detail(ui);
         }
         self.reconcile_extra_rows(ui);
         self.sync_ribbon(ui);
@@ -72,8 +77,41 @@ impl Workspace {
     pub(super) fn copied_messages(&mut self, ui: &Desktop) -> Option<Vec<String>> {
         self.reconcile_extra_rows(ui);
         let target = self.list_target()?;
+        // Of a selection on other pages nothing is shown here, so even one
+        // message of it is not the one the reading pane had.
+        if self.anchor_off_page {
+            return Some(target.messages);
+        }
         let several = target.selection || (!target.conversation.is_empty() && self.focus.is_empty());
         (several && target.messages.len() > 1).then_some(target.messages)
+    }
+
+    /// Runs a quick step on every picked message. A step that starts with a
+    /// reply needs one message.
+    pub(super) fn step_on_selection(&mut self, step: &Value, ui: &Desktop) -> Result<Option<Value>> {
+        if let Some(wait) = self.loading.wait("Toggle star") {
+            self.ask_again(ui)?;
+            return Err(wait.into());
+        }
+        if step["first"] == "Reply" {
+            return Err(crate::i18n::tr("Select a single message to reply.").into());
+        }
+        let target = self.list_target().ok_or(crate::i18n::tr("Select a message first."))?;
+        let mut step = step.clone();
+        step["messages"] = json!(target.messages);
+        Ok(Some(json!({"op":"run-step","body":step})))
+    }
+
+    /// How many messages the picked rows stand for, a conversation's row for
+    /// all of its own, and how many of them are not on this page: what a
+    /// command or a drag takes along.
+    pub(super) fn selected_messages(&self) -> (usize, usize) {
+        let total = self.list_target().map_or(0, |t| t.messages.len());
+        let off_page = self.extra_rows.iter()
+            .filter(|(id, child)| !self.entries.iter().any(|e| e.id == *id && e.child == *child))
+            .map(|row| self.selected_meta.get(row).map_or(1, |m| m.members.len().max(1)))
+            .sum::<usize>();
+        (total, off_page.min(total))
     }
 
     /// A list row picked up to drag: what it stands for now is kept, so the

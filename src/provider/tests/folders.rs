@@ -359,12 +359,15 @@ fn copying_messages_names_each_copy_and_passes_over_the_ones_gone() {
 #[test]
 fn a_copy_that_stops_part_way_says_what_was_copied() {
     let mut left = 2;
-    let out = copy_each(&json!({"remotes":["1","2","3","4"]}), |remote| {
+    let out = copy_each(&json!({"remotes":["1","2","3","4"]}), COPY_TURN, |remote| {
         left -= 1;
         if left < 0 { Err("The server closed the connection.".into()) } else { Ok(json!({"remote":format!("copy {remote}")})) }
     })
     .unwrap();
     assert_eq!(out["copied"], json!([{"remote":"copy 1"},{"remote":"copy 2"}]));
     assert_eq!(out["stopped"], "The server closed the connection.");
-    assert!(copy_each(&json!({"remotes":["1"]}), |_| Err("Offline.".into())).is_err());
+    assert!(copy_each(&json!({"remotes":["1"]}), COPY_TURN, |_| Err("Offline.".into())).is_err());
+    // Out of time: the rest is left for the next call.
+    let out = copy_each(&json!({"remotes":["1","2","3"]}), std::time::Duration::ZERO, |_| Ok(json!({}))).unwrap();
+    assert_eq!((&out["tried"], &out["copied"], &out["stopped"]), (&json!(1), &json!([{}]), &Value::Null));
 }

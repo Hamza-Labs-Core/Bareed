@@ -55,11 +55,23 @@ impl Store {
         Ok(true)
     }
 
+    /// Notes a copy Undo can't take back: the next Undo says so.
+    pub fn record_final_copy(&self, account: &str) {
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        UndoGroup::final_copy().record(&mut stack);
+    }
+
     pub fn run_quick_step(&self, account: &str, id: &str, step: &Value) -> Result<bool> {
         self.run_ordered_step(account, id, step, undo_order())
     }
 
     pub(crate) fn run_ordered_step(&self, account: &str, id: &str, step: &Value, order: u64) -> Result<bool> {
+        self.run_step_on(account, &[id.to_owned()], step, order)
+    }
+
+    /// A quick step on several messages, undone as one change.
+    pub(crate) fn run_step_on(&self, account: &str, ids: &[String], step: &Value, order: u64) -> Result<bool> {
         let mut actions = vec![];
         match val(step, "/first").as_str() {
             "Mark read" => actions.push(json!({"type":"mark read"})),
@@ -77,7 +89,7 @@ impl Store {
             if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unknown.").into()); }
             action["originalFolder"] = json!(folder);
         }
-        self.edit_mail(account, None, &[id.to_owned()], &action, None, order).map(|(_, recorded)| recorded)
+        self.edit_mail(account, None, ids, &action, None, order).map(|(_, recorded)| recorded)
     }
 }
 

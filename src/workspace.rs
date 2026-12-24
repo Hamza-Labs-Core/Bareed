@@ -7714,7 +7714,9 @@ impl Workspace {
             return self.reconnect_picked(ui);
         }
         if let Some(step_id) = action.strip_prefix("Quick step ") {
-            if let Some(wait) = self.loading.wait("Reply") {
+            self.reconcile_extra_rows(ui);
+            let several = !self.extra_rows.is_empty();
+            if let Some(wait) = self.loading.wait("Reply").filter(|_| !several) {
                 self.ask_again(ui)?;
                 return Err(wait.into());
             }
@@ -7722,9 +7724,12 @@ impl Workspace {
                 self.sync_ribbon(ui);
                 return Err(crate::i18n::tr("Quick steps changed. Choose the step again.").into());
             };
-            if self.selected_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+            if !several && self.selected_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
             if !self.destinations("Quick step").iter().any(|f| f.0 == step["destination"]) {
                 return Err(crate::i18n::tr("Quick step destination is unavailable. Choose a new folder in Manage quick steps.").into());
+            }
+            if several {
+                return self.step_on_selection(&step, ui);
             }
             if step["first"] == "Reply" {
                 let folder = val(&self.selected, "/folder");
@@ -8229,6 +8234,7 @@ impl Workspace {
                 return Err(crate::i18n::tr("Disable or delete this Ignore rule and create a new one from Mail.").into());
             }
             "Ignore conversation" => {
+                if self.row_id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
                 let trash = self.role("trash").ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?;
                 self.dialog(ui, action, vec![], None, &["Cancel", "Ignore"]);
                 self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
@@ -13059,16 +13065,6 @@ impl Workspace {
             self.extra_rows.len()
         }
     }
-    /// Count of selected rows whose identities are currently not on `self.entries`.
-    fn off_page_selected_count(&self) -> usize {
-        if self.section != "Mail" {
-            return 0;
-        }
-        self.extra_rows
-            .iter()
-            .filter(|(id, child)| !self.entries.iter().any(|e| e.id == *id && e.child == *child))
-            .count()
-    }
     /// Persistent banner text shown above the Mail list whenever multiple rows
     /// are selected or any selected row lives off the current page (cannot be
     /// overwritten by transient status messages).
@@ -13076,12 +13072,12 @@ impl Workspace {
         if self.section != "Mail" {
             return String::new();
         }
-        let total = self.selected_count();
-        let off_page = self.off_page_selected_count();
+        let rows = self.selected_count();
+        let (total, off_page) = self.selected_messages();
         if off_page > 0 {
             crate::i18n::tr_fmt("{} selected, {} not on this page", &[&total, &off_page])
-        } else if total > 1 || (self.checks && total == 1) {
-            crate::i18n::tr_n("{} item selected.", "{} items selected.", total as i64)
+        } else if rows > 1 || (self.checks && rows == 1) {
+            crate::i18n::tr_n("{} message selected.", "{} messages selected.", total as i64)
         } else {
             String::new()
         }
@@ -13091,10 +13087,10 @@ impl Workspace {
     fn show_multi_status(&self, ui: &Desktop) {
         let text = self.selection_summary_text();
         ui.set_selection_summary(text.as_str().into());
-        let n = self.selected_count();
         ui.set_status(
-            if n > 1 {
-                crate::i18n::tr_n("{} item selected.", "{} items selected.", n as i64)
+            if self.section == "Mail" && self.selected_count() > 1 {
+                let n = self.selected_messages().0;
+                crate::i18n::tr_n("{} message selected.", "{} messages selected.", n as i64)
             } else {
                 String::new()
             }
@@ -14814,6 +14810,8 @@ struct Loading {
     /// The detail to show comes with the list read on its way (a
     /// conversation's row was picked, whose messages it lists).
     detail_awaits_list: bool,
+    /// Details asked for before this token are of items no longer picked.
+    detail_void: u64,
     /// The search box was edited and the new search not asked for yet.
     edited: bool,
     /// A read was answered while a dialog was open, and not shown.
@@ -14850,6 +14848,14 @@ impl Loading {
         self.detail_awaits_list = false;
         self.detail_dropped = false;
     }
+    /// The detail on its way is for an item no longer picked: it is not
+    /// shown when it arrives.
+    fn detail_called_off(&mut self) {
+        if let Some(asked) = self.detail {
+            self.detail_void = asked + 1;
+        }
+        self.detail_settled();
+    }
     /// The item shown is no longer the one picked; its detail is asked for
     /// once the list on its way arrives.
     fn detail_after_list(&mut self) {
@@ -14863,7 +14869,7 @@ impl Loading {
         self.detail_dropped = false;
     }
     fn detail_done(&mut self, token: u64) -> bool {
-        if self.detail.is_some_and(|asked| token < asked) {
+        if token < self.detail_void || self.detail.is_some_and(|asked| token < asked) {
             return false;
         }
         self.detail = None;

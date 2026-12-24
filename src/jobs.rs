@@ -4354,7 +4354,13 @@ pub(crate) fn run_with_clock(
         }
         "remove-step" => s.remove(account, "QuickSteps", &id)?,
         "run-step" => {
-            let recorded = s.run_quick_step(account, &id, b)?;
+            let recorded = match b["messages"].as_array() {
+                Some(list) => {
+                    let ids: Vec<String> = list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                    s.run_step_on(account, &ids, b, crate::store::undo_order())?
+                }
+                None => s.run_quick_step(account, &id, b)?,
+            };
             return Ok(json!({"ok":true,"undoable":recorded}));
         }
         // Clean up folder: first what would go, then the picked ones to

@@ -84,10 +84,18 @@ impl std::error::Error for Gone {}
 /// Copies the messages `remotes` one by one. A message gone from the server is
 /// passed over; any other failure stops, and says why beside what was copied
 /// until then, so nothing is copied twice by trying it all again. A failure
-/// before the first copy is an error.
-fn copy_each(data: &Value, mut one: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
-    let (mut copied, mut gone, mut stopped) = (vec![], None, Value::Null);
-    for remote in data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+/// before the first copy is an error. After `COPY_TURN` the rest is left for
+/// another call, and `tried` says where to go on: the caller stops waiting
+/// for an answer that takes too long, and would not know what was copied.
+fn copy_each(data: &Value, turn: std::time::Duration, mut one: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
+    let (mut copied, mut gone, mut stopped, mut tried) = (vec![], None, Value::Null, 0);
+    let started = std::time::Instant::now();
+    let remotes: Vec<&str> = data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for remote in &remotes {
+        if tried > 0 && started.elapsed() >= turn {
+            break;
+        }
+        tried += 1;
         match one(remote) {
             Ok(copy) => copied.push(copy),
             Err(e) if e.downcast_ref::<Gone>().is_some() => gone = Some(e),
@@ -99,10 +107,12 @@ fn copy_each(data: &Value, mut one: impl FnMut(&str) -> Result<Value>) -> Result
         }
     }
     match gone {
-        Some(e) if copied.is_empty() => Err(e),
-        _ => Ok(json!({"copied":copied,"stopped":stopped})),
+        Some(e) if copied.is_empty() && tried == remotes.len() => Err(e),
+        _ => Ok(json!({"copied":copied,"stopped":stopped,"tried":tried})),
     }
 }
+/// How long one call copies messages: well under the caller's wait.
+const COPY_TURN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The server definitively rejected a conditional timed MOVE without executing
 /// it (Graph 4xx or IMAP BAD / definitive refusal NO with no COPYUID/EXPUNGE/
@@ -1187,7 +1197,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "copy-message" => {
                     let to = val(&data, "/destination");
-                    io.emit(&copy_each(&data, |remote| Ok(json!({"remote":g.copy_message(remote, &to)?})))?)
+                    io.emit(&copy_each(&data, COPY_TURN, |remote| Ok(json!({"remote":g.copy_message(remote, &to)?})))?)
                 }
                 "report-phishing" => {
                     g.report_phishing(&val(&data, "/message"))?;
@@ -1307,7 +1317,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),
                 "copy-message" => {
                     let copy = json!({"type":"copy","value":data["destination"]});
-                    io.emit(&copy_each(&data, |remote| imap::apply(&config, &mut c, remote, &copy, |_| Ok(())))?)
+                    io.emit(&copy_each(&data, COPY_TURN, |remote| imap::apply(&config, &mut c, remote, &copy, |_| Ok(())))?)
                 }
                 "queue" => queue(io, &config, &mut c),
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {

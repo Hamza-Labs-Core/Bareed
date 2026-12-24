@@ -43,13 +43,13 @@ fn boxes_pick_and_unpick_any_row_the_one_shown_too() {
     v.w.tick_row(2, false, &v.ui).unwrap();
     assert_eq!(ticked(&v), ["a", "c"]);
     assert!(v.ui.get_list_checks());
-    assert_eq!(v.ui.get_selection_summary(), "2 items selected.");
+    assert_eq!(v.ui.get_selection_summary(), "2 messages selected.");
     // The box of the message shown takes it out; the next picked one is shown.
     v.w.tick_row(0, false, &v.ui).unwrap();
     assert_eq!(ticked(&v), ["c"]);
     assert_eq!(v.ui.get_picked(), 2);
     assert!(v.ui.get_list_checks(), "the boxes stay while one is ticked");
-    assert_eq!(v.ui.get_selection_summary(), "1 item selected.");
+    assert_eq!(v.ui.get_selection_summary(), "1 message selected.");
     // Shift takes every row between.
     v.w.tick_row(0, true, &v.ui).unwrap();
     assert_eq!(ticked(&v), ["a", "b", "c"]);
@@ -213,4 +213,114 @@ fn the_box_takes_the_pointer_in_both_directions() {
         assert_eq!(*log.borrow(), ["tick 1 false", "open 1"], "rtl {rtl}");
         v.ui.hide().unwrap();
     }
+}
+
+/// The message shown is unticked while the other one picked is on another
+/// page: nothing may act on the one taken out.
+#[test]
+fn a_message_taken_out_is_never_acted_on_when_the_rest_are_on_another_page() {
+    let _l = english();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let owned: Vec<(String, Value)> = (0..65usize)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message(&format!("Item {i:02}"), "Ann", &at, &format!("<m{i}@x>"), "");
+            m["size"] = json!(match i { 64 => 10u64, 63 => 90_000, _ => 1_000 + (i as u64) * 100 });
+            (format!("m{i:02}"), m)
+        })
+        .collect();
+    let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    // Whether the message shown had arrived when it was unticked.
+    for arrived in [true, false] {
+        let mut v = View::new(false, &refs);
+        v.w.accounts[0].provider = "imap".into();
+        let step = json!({"id":"file","name":"File","first":"Mark read","destination":"Trash"});
+        v.w.accounts[0].quick_steps = vec![step];
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        v.w.pick_with(0, true, false, &v.ui).unwrap();
+        v.command("Mail sort:size").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows()[0], "m63");
+        assert!(!v.rows().contains(&"m64".to_owned()));
+        if arrived {
+            v.run(Lane::Detail);
+        }
+        v.w.tick_row(0, false, &v.ui).unwrap();
+        if !arrived {
+            v.run(Lane::Detail);
+        }
+        assert_eq!(v.ui.get_selection_summary(), "1 selected, 1 not on this page");
+        assert_eq!((v.w.selected_id(), v.ui.get_subject().as_str()), (String::new(), ""), "arrived {arrived}");
+        v.command("Copy to").unwrap();
+        assert_eq!(v.w.draft_base["messages"], json!(["m64"]));
+        v.w.submit("Cancel", &v.ui).unwrap();
+        let job = v.command("Quick step file").unwrap().unwrap();
+        assert_eq!((&job["op"], &job["body"]["messages"]), (&json!("run-step"), &json!(["m64"])));
+        assert!(job["id"].is_null());
+        v.w.draft_base = Value::Null;
+        for action in ["Reply", "Print", "Ignore conversation", "Delete permanently", "Report phishing", "Sweep"] {
+            if let Ok(Some(job)) = v.command(action) {
+                assert!(!job.to_string().contains("m63"), "{action} acted on the message taken out: {job}");
+            }
+            assert!(!v.w.draft_base.to_string().contains("m63"), "{action} is about the message taken out");
+            if !v.ui.get_form().is_empty() {
+                let _ = v.w.submit("Cancel", &v.ui);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_quick_step_takes_every_picked_message_and_undo_brings_them_all_back() {
+    let _l = english();
+    let mut v = list();
+    v.w.accounts[0].quick_steps = vec![
+        json!({"id":"file","name":"File","first":"Mark read","destination":"Trash"}),
+        json!({"id":"answer","name":"Answer","first":"Reply","destination":"Trash"}),
+    ];
+    v.w.pick(0, &v.ui).unwrap();
+    v.w.pick_with(2, true, false, &v.ui).unwrap();
+    assert!(v.command("Quick step answer").is_err(), "a reply needs one message");
+    let job = v.command("Quick step file").unwrap().unwrap();
+    assert_eq!(run_job(&v, job)["undoable"], true);
+    assert_eq!(["a", "b", "c"].map(|id| folder_of(&v, id)), ["Trash", "Inbox", "Trash"]);
+    run_job(&v, json!({"op":"undo-mail"}));
+    assert_eq!(["a", "b", "c"].map(|id| folder_of(&v, id)), ["Inbox", "Inbox", "Inbox"]);
+}
+
+#[test]
+fn undo_after_a_copy_that_cannot_be_undone_says_so_before_it_goes_further_back() {
+    let _l = english();
+    let v = list();
+    run_job(&v, json!({"op":"mail","id":"a","body":{"type":"move","value":"Trash"}}));
+    v.store.record_final_copy("a");
+    let undo = || crate::jobs::execute(&v.store, "a", json!({"op":"undo-mail"}));
+    assert!(undo().unwrap_err().to_string().contains("can't be undone. Undo again"));
+    assert_eq!(folder_of(&v, "a"), "Trash", "the move before it stays");
+    undo().unwrap();
+    assert_eq!(folder_of(&v, "a"), "Inbox");
+    v.store.record_final_copy("a");
+    assert_eq!(undo().unwrap_err().to_string(), "The last copy can't be undone.");
+}
+
+/// The bar and the label beside the pointer count the same: messages.
+#[test]
+fn a_picked_conversation_counts_with_all_its_messages() {
+    let _l = english();
+    let mut v = View::new(
+        true,
+        &[
+            ("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", message("Re: Trip", "Bob", "2026-12-08T09:00:00Z", "<b@x>", "<a@x>")),
+            ("c", message("Third", "Cy", "2026-12-07T09:00:00Z", "<c@x>", "")),
+        ],
+    );
+    // The conversation, on top, is shown.
+    let other = v.w.entries.iter().position(|e| e.id == "c").unwrap();
+    v.w.tick_row(other, false, &v.ui).unwrap();
+    assert_eq!(v.ui.get_selection_summary(), "3 messages selected.");
+    assert_eq!(v.ui.get_status(), "3 messages selected.");
+    v.w.begin_row_drag(0, &v.ui);
+    assert_eq!(v.ui.get_drop_text(), "Move 3 messages");
 }
