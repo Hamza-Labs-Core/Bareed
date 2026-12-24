@@ -90,6 +90,11 @@ jobs:
         with:
           path: source
           persist-credentials: false
+      - name: Check that these are the files that were built
+        shell: bash
+        env:
+          BUILT: ${{ needs.build-windows.outputs.windows }}
+        run: python -I source/packaging/files-hash.py dist '**/*' "$BUILT"
       - name: Take the SimplySign installer from the cache
         uses: ./source/.github/actions/simplysign-installer
       - name: Install SimplySign Desktop for Authenticode signing
@@ -186,36 +191,36 @@ jobs:
       - id: published
         name: Check the setup of a release that is there already
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $there = gh release list --limit 100 --json tagName --jq '.[].tagName'
-          if ($LASTEXITCODE) { throw 'Could not list the releases' }
-          if ($there -notcontains $env:GITHUB_REF_NAME) { Write-Host 'Not published yet'; exit 0 }
-          gh release download $env:GITHUB_REF_NAME --pattern $env:SETUP --dir published
-          if ($LASTEXITCODE) { throw 'Could not download the published setup' }
-          ./packaging/simplysign.ps1 verify "published/$env:SETUP"
-          "sha256=$((Get-FileHash -LiteralPath "published/$env:SETUP" -Algorithm SHA256).Hash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          state=$(bash packaging/release.sh state)
+          echo "$TAG: $state"
+          if [ "$state" != published ]; then exit 0; fi
+          gh release download "$TAG" --pattern "$SETUP" --dir published
+          pwsh -NoProfile -File packaging/simplysign.ps1 verify "published/$SETUP"
+          echo "sha256=$(sha256sum < "published/$SETUP" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   publish:
-    name: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) && 'publish' || 'collect the files (dry run)' }}
-    needs: [check, build, sign, test]
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+    needs: &before-publishing [check, build, sign, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
-    env:
+    env: &publish-env
       PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
       VERSION: ${{ needs.check.outputs.version }}
       TAG: ${{ github.ref_name }}
       GH_REPO: ${{ github.repository }}
-    steps:
+    steps: &publish-steps
       # The token is not kept here: only the steps that need it get it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ env.PUBLISH == 'true' && 'main' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -232,16 +237,23 @@ jobs:
         with:
           name: macos-arm64
           path: dist/parts/macos-arm64
+      - name: Check that the Linux and macOS files are the ones that were built
+        env:
+          LINUX: ${{ needs.build.outputs.linux }}
+          MACOS: ${{ needs.build.outputs.macos }}
+        run: |
+          python3 -I packaging/files-hash.py dist/parts/linux-x64 '**/*' "$LINUX"
+          python3 -I packaging/files-hash.py dist/parts/macos-arm64 '**/*' "$MACOS"
+      # A draft that a cancelled run left is not one of these.
       - name: Reuse the files of a release published by an earlier attempt
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            rm -rf dist/parts
-            get() { gh release download "$TAG" --dir "dist/parts/$1" --pattern "BareedSetup-$VERSION-$1$2"; }
-            get windows-x64 .exe
-            for platform in linux-x64 macos-arm64; do get "$platform" ""; get "$platform" .tar.gz; done
+          state=$(bash packaging/release.sh state)
+          echo "$TAG: $state"
+          if [ "$state" = published ]; then
+            bash packaging/release.sh fetch dist/parts
             echo "PUBLISHED=1" >> "$GITHUB_ENV"
           fi
       # Installed copies update with the plain setups, the website links to the
@@ -251,21 +263,9 @@ jobs:
           SIGNED: ${{ needs.sign.outputs.sha256 }}
           EARLIER: ${{ needs.test.outputs.published }}
         run: |
-          mkdir -p dist/release
-          take() {
-            local platform=$1 found expected
-            shift
-            expected=$(printf 'f %s\n' "$@" | LC_ALL=C sort)
-            found=$(find "dist/parts/$platform" -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort)
-            [[ "$found" == "$expected" ]] || { echo "::error::Not the files of $platform: $found"; exit 1; }
-            mv "dist/parts/$platform"/* dist/release/
-          }
-          setup=BareedSetup-$VERSION
-          take windows-x64 "$setup-windows-x64.exe"
-          take linux-x64 "$setup-linux-x64" "$setup-linux-x64.tar.gz"
-          take macos-arm64 "$setup-macos-arm64" "$setup-macos-arm64.tar.gz"
+          bash packaging/release.sh take dist/parts dist/release
           # The signatures of the file with this hash were checked on Windows.
-          hash=$(sha256sum < "dist/release/$setup-windows-x64.exe" | cut -d' ' -f1)
+          hash=$(sha256sum < "dist/release/BareedSetup-$VERSION-windows-x64.exe" | cut -d' ' -f1)
           [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
           if [[ "$hash" != "$SIGNED" && ! ( "${PUBLISHED:-}" == 1 && "$hash" == "$EARLIER" ) ]]; then
             echo "::error::The Windows setup is not the one that was signed and tested"; exit 1
@@ -295,6 +295,7 @@ jobs:
         run: |
           notes="packaging/notes/$TAG.md"
           if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          bash packaging/release.sh clear
           gh release create "$TAG" --verify-tag --title "Bareed $VERSION" "$@" dist/release/*
       - name: Push the feed and links to a branch for review
         if: env.PUBLISH == 'true'
@@ -326,3 +327,15 @@ jobs:
             echo "Open a PR from \`$BRANCH\` into \`main\` and merge it once checks pass:"
             echo "https://github.com/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The same steps without the right to write. Those that publish are left out.
+  dry-run:
+    name: collect the files (dry run)
+    if: ${{ !(startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)) }}
+    needs: *before-publishing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env: *publish-env
+    steps: *publish-steps

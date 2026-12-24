@@ -13,6 +13,14 @@ on:
         description: windows, or unix for the others; all when empty
         type: string
         default: ''
+    # One hash each for what the release takes from here (packaging/files-hash.py).
+    outputs:
+      windows:
+        value: ${{ jobs.desktop.outputs.windows }}
+      linux:
+        value: ${{ jobs.desktop.outputs.linux }}
+      macos:
+        value: ${{ jobs.desktop.outputs.macos }}
     secrets:
       BAREED_GOOGLE_CLIENT_ID:
         required: false
@@ -39,6 +47,10 @@ jobs:
           ) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    outputs:
+      windows: ${{ steps.files.outputs.windows-x64 }}
+      linux: ${{ steps.files.outputs.linux-x64 }}
+      macos: ${{ steps.files.outputs.macos-arm64 }}
     env:
       CXXFLAGS: -g0 -O1
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -63,6 +75,9 @@ jobs:
           # up to 3.7 GB, pushed the caches of all others out.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked -p xtask
+      - name: Test how a release handles its files
+        if: runner.os == 'Linux'
+        run: bash packaging/release-test.sh
       # The pinned NuGet package `notices` checks against, so --check does not
       # download it from nuget.org on every run. A stale or altered file is
       # harmless: xtask checks its SHA-512 and fetches it again.
@@ -160,8 +175,11 @@ jobs:
           name: bareed-features
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
-      # A later step that built the app again would have left the values above out.
-      - name: Check that the app is still the one built above
+      # Shows only that the program to be packaged is, byte for byte, the copy made
+      # right after "Build Bareed": no later cargo command built it again, which
+      # would have left the values of that step out. It does not show that the
+      # values are in it, and a step that changed both files would not be seen.
+      - name: Check that no later step built the app again
         run: |
           app=$(ls "$RUNNER_TEMP/built")
           cmp "$RUNNER_TEMP/built/$app" "target/release/$app"
@@ -182,6 +200,18 @@ jobs:
       - name: Exchange the app in the setup
         if: runner.os == 'Windows'
         run: python -I packaging/swap-app.py dist/unsigned/setup.exe dist/unsigned/payload.tgz dist/unsigned/app dist/BareedSetup-*-windows-x64.exe 65536
+      # Before the tests run these files. The jobs that get them compare.
+      - id: files
+        name: Remember the files that a release takes from here
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            hash=$(python -I packaging/files-hash.py dist/unsigned)
+          else
+            hash=$(python3 -I packaging/files-hash.py dist 'BareedSetup-*')
+          fi
+          echo "$PLATFORM=$hash" >> "$GITHUB_OUTPUT"
       # The update feed and installed clients refuse a setup over 100 MiB
       # (xtask MAX_SETUP, src/update.rs): fail here, with margin, rather than
       # at release time.

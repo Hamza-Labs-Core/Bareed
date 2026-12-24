@@ -12,6 +12,8 @@ Releases run in GitHub Actions. Nothing is built or signed on a maintainer's mac
    - signs `website/release.json` with the `BAREED_RELEASE_KEY` secret, points `website/index.html` and `website/ar/index.html` at the new downloads and pushes both to `release/vX.Y.Z-feed`.
 4. Open a PR from that branch and merge it once its checks pass. The merge deploys the website to Cloudflare.
 
+Running a failed release again is safe. If the release was published already, its files are checked against its SHA256SUMS.txt and used as they are. If a cancelled run left only a draft for the tag, the run deletes the draft and publishes again. It stops at a draft that a person made, at several drafts, and at a published release without checksums (`packaging/release.sh`, tested by `packaging/release-test.sh`).
+
 The build and feed steps are `cargo xtask` commands (`xtask/src/main.rs`); run `cargo xtask` to list them. They work the same locally, e.g. `cargo xtask setup windows-x64 --test` then `cargo xtask test-setup windows-x64`. On Windows build from a Visual Studio x64 developer prompt with libclang. The ignored native window test (`cargo test --release --locked -- --include-ignored`) needs an unlocked interactive desktop, so Windows CI skips it.
 
 ## Windows code signing
