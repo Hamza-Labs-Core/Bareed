@@ -4815,10 +4815,13 @@ fn build_chips_and_ac(
                 ResolvedAvatar::initials_only(name, addr)
             }
         };
+        let (local, domain) = crate::bidi::address_parts(addr);
         RecipientChip {
             field_index: fi as i32,
             name: name.into(),
             address: addr.into(),
+            local: local.into(),
+            domain: domain.into(),
             avatar_photo: av.slint_image(),
             has_avatar_photo: av.photo.is_some(),
             avatar_initials: av.initials.as_str().into(),
@@ -4875,9 +4878,12 @@ fn build_chips_and_ac(
             } else {
                 ResolvedAvatar::initials_only(name, addr)
             };
+            let (local, domain) = crate::bidi::address_parts(addr);
             AutocompleteItem {
                 name: name.clone().into(),
                 address: addr.clone().into(),
+                local: local.into(),
+                domain: domain.into(),
                 avatar_photo: av.slint_image(),
                 has_avatar_photo: av.photo.is_some(),
                 avatar_initials: av.initials.as_str().into(),

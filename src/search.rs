@@ -17,6 +17,7 @@ use chrono::{Datelike, NaiveDate};
 
 mod grammar;
 pub mod marks;
+pub mod server;
 
 /// Normalizes a category name for search matching: applies Unicode case folding
 /// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization
@@ -143,6 +144,10 @@ impl Filter {
     /// Un-normalized lowercased terms for legacy v1 `"search"` index lookups.
     pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.raw_indexed.iter()
+    }
+    /// Whether free words are asked for, which are looked for inside files too.
+    pub fn searches_words(&self) -> bool {
+        !self.words.is_empty() || self.nested().any(Filter::searches_words)
     }
     /// Whether this filter searches inside message bodies (free words or `body:`).
     pub fn searches_body(&self) -> bool {

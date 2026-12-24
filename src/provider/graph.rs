@@ -4,6 +4,7 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
+mod find;
 mod sizes;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -2105,70 +2106,16 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 Err(e) => return Err(e),
             };
             for item in Graph::items(&page)? {
-                let mut m = item.clone();
                 count += 1;
-                if m.get("@removed").is_some() {
-                    io.emit(&json!({"removed":m["id"],"folder":fid}))?;
+                if item.get("@removed").is_some() {
+                    io.emit(&json!({"removed":item["id"],"folder":fid}))?;
                     continue;
-                }
-                m["remote"] = m["id"].clone();
-                m["folder"] = json!(fid);
-                if let Some(obj) = m.as_object_mut() {
-                    // Local-only Bareed fields must never be accepted from remote Graph JSON.
-                    obj.remove("notJunkOverride");
-                    obj.remove("localCategories");
-                    obj.remove("localEdit");
-                    obj.remove("pendingPurge");
-                }
-                let mut raw_msg_headers = json!({});
-                if let Some(h) = m
-                    .as_object_mut()
-                    .and_then(|o| o.remove("internetMessageHeaders"))
-                {
-                    raw_msg_headers["internetMessageHeaders"] = h;
-                }
-                if let Some(p) = m
-                    .as_object_mut()
-                    .and_then(|o| o.remove("singleValueExtendedProperties"))
-                {
-                    raw_msg_headers["singleValueExtendedProperties"] = p;
                 }
                 // As for IMAP: a message that stopped the process is kept
                 // without its body, then also without its headers.
-                io.emit(&json!({"reading":m["id"]}))?;
-                let attempt = m["id"].as_str().and_then(|id| skip[id].as_u64()).unwrap_or(0);
-                #[cfg(test)]
-                mime::trip(m.to_string().as_bytes(), attempt);
-                if attempt > 0 {
-                    m["body"] = json!({"contentType":"text","content":""});
-                    mime::left_out(&mut m, &[mime::skipped_note()]);
-                }
-                if attempt > 1 {
-                    raw_msg_headers = json!({});
-                }
-                html_body(&mut m);
-                extract_policy_headers(&raw_msg_headers, &mut m);
-                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
-                    m["flagged"] = json!(flagged);
-                }
-                match m.get("inferenceClassification") {
-                    None => {}
-                    Some(Value::Null) => {
-                        m["inferenceClassification"] = json!(crate::focused::FOCUSED);
-                    }
-                    Some(Value::String(raw)) => {
-                        if let Some(tab) = crate::focused::normalize(raw) {
-                            m["inferenceClassification"] = json!(tab);
-                        } else if let Some(fields) = m.as_object_mut() {
-                            fields.remove("inferenceClassification");
-                        }
-                    }
-                    Some(_) => {
-                        if let Some(fields) = m.as_object_mut() {
-                            fields.remove("inferenceClassification");
-                        }
-                    }
-                }
+                io.emit(&json!({"reading":item["id"]}))?;
+                let attempt = item["id"].as_str().and_then(|id| skip[id].as_u64()).unwrap_or(0);
+                let m = arrived(item, &fid, attempt);
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }
             match page["@odata.nextLink"].as_str() {
@@ -2195,6 +2142,60 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
         }
     }
     Ok(())
+}
+
+/// A message as Microsoft lists it, in the form Bareed keeps. `attempt`
+/// counts how often it stopped the mail process before.
+fn arrived(item: &Value, folder: &str, attempt: u64) -> Value {
+    let mut m = item.clone();
+    m["remote"] = m["id"].clone();
+    m["folder"] = json!(folder);
+    let mut raw_msg_headers = json!({});
+    if let Some(obj) = m.as_object_mut() {
+        // Local-only Bareed fields must never be accepted from remote Graph JSON.
+        obj.remove("notJunkOverride");
+        obj.remove("localCategories");
+        obj.remove("localEdit");
+        obj.remove("pendingPurge");
+        for kept in ["internetMessageHeaders", "singleValueExtendedProperties"] {
+            if let Some(v) = obj.remove(kept) {
+                raw_msg_headers[kept] = v;
+            }
+        }
+    }
+    #[cfg(test)]
+    mime::trip(m.to_string().as_bytes(), attempt);
+    if attempt > 0 {
+        m["body"] = json!({"contentType":"text","content":""});
+        mime::left_out(&mut m, &[mime::skipped_note()]);
+    }
+    if attempt > 1 {
+        raw_msg_headers = json!({});
+    }
+    html_body(&mut m);
+    extract_policy_headers(&raw_msg_headers, &mut m);
+    if let Some(flagged) = m.get("flag").and_then(parse_flag) {
+        m["flagged"] = json!(flagged);
+    }
+    match m.get("inferenceClassification") {
+        None => {}
+        Some(Value::Null) => {
+            m["inferenceClassification"] = json!(crate::focused::FOCUSED);
+        }
+        Some(Value::String(raw)) => {
+            if let Some(tab) = crate::focused::normalize(raw) {
+                m["inferenceClassification"] = json!(tab);
+            } else if let Some(fields) = m.as_object_mut() {
+                fields.remove("inferenceClassification");
+            }
+        }
+        Some(_) => {
+            if let Some(fields) = m.as_object_mut() {
+                fields.remove("inferenceClassification");
+            }
+        }
+    }
+    m
 }
 
 /// Messages per page of the conversation backfill: only two short fields each.

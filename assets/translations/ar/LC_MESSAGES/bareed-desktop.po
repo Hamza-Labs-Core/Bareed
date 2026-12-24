@@ -1808,6 +1808,15 @@ msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرس
 msgid "Results may be incomplete: the attachments of some messages are not listed yet."
 msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
 
+msgid "Results may be incomplete: Bareed has not read the text of some attachments yet."
+msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد نص بعض المرفقات بعد."
+
+msgid "Words inside attachments are not found: this computer does not let Bareed open files safely."
+msgstr "لا يشمل البحث الكلمات داخل المرفقات: لا يتيح هذا الجهاز لبريد فتح الملفات بأمان."
+
+msgid "In {}: {}"
+msgstr "في {}: {}"
+
 msgid "The search \"{}\" is saved again."
 msgstr "عاد البحث «{}» إلى عمليات البحث المحفوظة."
 
@@ -8469,3 +8478,60 @@ msgstr[2] "نسخ رسالتين إلى {1}"
 msgstr[3] "نسخ {0} رسائل إلى {1}"
 msgstr[4] "نسخ {0} رسالة إلى {1}"
 msgstr[5] "نسخ {0} رسالة إلى {1}"
+
+msgid "Show the mail from and to this person"
+msgstr "عرض الرسائل الواردة من هذا الشخص والمرسلة إليه"
+
+msgid "People found: {}"
+msgstr "الأشخاص الذين وُجدوا: {}"
+
+msgid "The mail server can't search by attachment, file name, category or importance. Take that filter out to search on the server."
+msgstr "لا يستطيع خادم البريد البحث بالمرفقات أو اسم الملف أو الفئة أو الأهمية. أزل عامل التصفية هذا للبحث على الخادم."
+
+msgid "The mail server can't join read, flagged or category filters with OR. Take them out to search on the server."
+msgstr "لا يستطيع خادم البريد الجمع بين عوامل القراءة أو العلامة أو الفئة باستخدام OR. أزلها للبحث على الخادم."
+
+msgid "Getting the message from the server…"
+msgstr "جارٍ إحضار الرسالة من الخادم…"
+
+msgid "Bareed can't reach the mail server. Check your connection and try again."
+msgstr "لا يستطيع بريد الوصول إلى خادم البريد. تحقق من اتصالك ثم حاول مرة أخرى."
+
+msgid "The search on the server did not work: {}"
+msgstr "لم ينجح البحث على الخادم: {}"
+
+msgid "{}: {}"
+msgstr "{}: {}"
+
+msgid "The mail server refused to search some folders."
+msgstr "رفض خادم البريد البحث في بعض المجلدات."
+
+msgid "The message could not be opened: {}"
+msgstr "تعذّر فتح الرسالة: {}"
+
+msgid "Some mail in the folders you search is not on this computer yet."
+msgstr "بعض رسائل المجلدات التي تبحث فيها ليست على هذا الجهاز بعد."
+
+msgid "Searching the server…"
+msgstr "جارٍ البحث على الخادم…"
+
+msgid "On the server, not on this computer. Only the newest are shown."
+msgstr "على الخادم، وليست على هذا الجهاز. تظهر الأحدث فقط."
+
+msgid "On the server, not on this computer."
+msgstr "على الخادم، وليست على هذا الجهاز."
+
+msgid "The newest mail the server found is already on this computer. Add words to the search to find older mail."
+msgstr "أحدث الرسائل التي وجدها الخادم موجودة على هذا الجهاز. أضف كلمات إلى البحث للعثور على رسائل أقدم."
+
+msgid "Nothing more was found on the server."
+msgstr "لم يُعثر على المزيد على الخادم."
+
+msgid "Search the server again"
+msgstr "البحث على الخادم مجددًا"
+
+msgid "Search on the server"
+msgstr "البحث على الخادم"
+
+msgid "Mail found on the server"
+msgstr "رسائل وُجدت على الخادم"

@@ -19,6 +19,7 @@ fn two_mailboxes() -> View {
     let folders: Vec<Value> =
         ["inbox", "trash"].iter().map(|r| json!({"id":title(r),"name":title(r),"role":r})).collect();
     v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"imap","folders":folders})).unwrap();
+    v.store.note_all_whole("z");
     v.store.ingest("z", "a", message("Launch party", "Sam", LATER, "<z@y>", ""), &[]).unwrap();
     v.store.ingest("z", "e", message("Other", "Sam", LATER, "<e@y>", ""), &[]).unwrap();
     v.w.refresh(&v.ui).unwrap();
@@ -221,6 +222,173 @@ fn what_is_not_known_yet_is_said_beside_the_results() {
 }
 
 #[test]
+fn a_word_inside_an_attachment_is_marked_in_the_result() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut m = message("Schedule", "Ann", "2026-06-01T09:00:00Z", "<f@x>", "");
+    m["hasAttachments"] = json!(true);
+    m["attachments"] = json!([{"name":"plan.txt","contentBytes":"cG90dGVyeSBvbiBUdWVzZGF5"}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "f", m, &[]).unwrap();
+    find(&mut v, "All folders", "pottery");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (0, true));
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
+    crate::file_search::round(&|| Some(&v.store), &plain, &|| (), &|| false).unwrap();
+    find(&mut v, "All folders", "");
+    find(&mut v, "All folders", "pottery");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (1, false));
+    let row = |v: &View| v.ui.get_rows().row_data(0).unwrap();
+    let shown = |v: &View| crate::bidi::strip_bidi_controls(&row(v).preview).to_string();
+    // The folder is named only where more than one is searched.
+    assert_eq!(shown(&v), "In Inbox · In plan.txt: pottery on Tuesday");
+    assert!(row(&v).marked);
+    find(&mut v, "This folder", "pottery");
+    assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
+}
+
+#[test]
+fn people_stand_above_the_results_and_one_shows_the_mail_with_them() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut sent = message("Reply", "Me", "2026-06-01T09:00:00Z", "<s@x>", "");
+    sent["toRecipients"] = json!([{"emailAddress":{"name":"Ann","address":"ann@x.test"}}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "s", sent, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    let shown = |v: &View| -> Vec<String> {
+        slint::platform::update_timers_and_animations();
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+            .map(|e| e.accessible_label().unwrap_or_default().to_string())
+            .collect()
+    };
+    find(&mut v, "This folder", "ann");
+    let people = shown(&v);
+    assert_eq!(people.len(), 1, "{people:?}");
+    assert!(people[0].contains("Ann") && people[0].contains("ann@x.test"), "{people:?}");
+    // The button asks for the person of its row.
+    let asked = Rc::new(std::cell::RefCell::new(vec![]));
+    let heard = asked.clone();
+    v.ui.on_search_hint(move |what, i| heard.borrow_mut().push((what.to_string(), i)));
+    i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+        .next()
+        .unwrap()
+        .invoke_accessible_default_action();
+    assert!(asked.borrow().contains(&("person".to_owned(), 0)), "{:?}", asked.borrow());
+    v.w.pick_person(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.ui.get_search(), "participants:ann@x.test");
+    assert_eq!(v.ui.get_search_scope(), "All folders");
+    assert_eq!(titles(&v), ["Reply", "Lunch", "Launch plan"]);
+    assert!(shown(&v).is_empty());
+    // A search that fails or is cleared leaves none behind.
+    find(&mut v, "All folders", "ann");
+    assert_eq!(shown(&v).len(), 1);
+    find(&mut v, "All folders", "is:nothing");
+    assert!(shown(&v).is_empty());
+    find(&mut v, "All folders", "");
+    assert!(shown(&v).is_empty());
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn a_long_name_leaves_the_address_of_a_person_in_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let name = "Ann from the Helpful Support Team of Your Bank ".repeat(6);
+    let mut mail = message("Hello", name.trim(), "2026-06-01T09:00:00Z", "<l@x>", "");
+    mail["from"]["emailAddress"]["address"] = json!("someone.unknown@example.test");
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "l", mail, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    find(&mut v, "All folders", "helpful");
+    for rtl in [false, true] {
+        v.ui.set_rtl(rtl);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        slint::platform::update_timers_and_animations();
+        let one = |id: &str| i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+        let [line, name, address] = ["PersonLine::line", "PersonLine::name", "PersonLine::address"].map(one);
+        let (w, n, a) = (line.size().width, name.size().width, address.size().width);
+        assert!(a >= 120. && n > 30. && n + a <= w, "{w}: name {n}, address {a}");
+        let (first, last) = if rtl { (&address, &name) } else { (&name, &address) };
+        assert!(first.absolute_position().x + first.size().width <= last.absolute_position().x);
+    }
+    v.ui.hide().unwrap();
+}
+
+fn focus_search_box(v: &View) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    if !v.ui.get_search_focused() {
+        let search = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::search-input").next().unwrap();
+        let (at, size) = (search.absolute_position(), search.size());
+        let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        slint::platform::update_timers_and_animations();
+    }
+    assert!(v.ui.get_search_focused());
+}
+
+#[test]
+fn the_domain_of_a_person_is_never_cut_away() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let bank = "security.bank.example.".repeat(12);
+    let long_name = "Your Helpful Bank ".repeat(12);
+    let addresses = [
+        ("a@evil-domain.test".to_owned(), true),
+        (format!("{}@evil-domain.test", "security.bank.example.team.".repeat(8).trim_end_matches('.')), true),
+        // The end of a domain is what counts.
+        (format!("a@{bank}evil-domain.test"), false),
+    ];
+    for name in [long_name.trim(), ""] {
+        let mut whole = None;
+        for (address, fits) in &addresses {
+            let mut v = two_mailboxes();
+            let mut mail = message("Hello", name, "2026-06-01T09:00:00Z", "<l@x>", "");
+            mail["from"]["emailAddress"]["address"] = json!(address);
+            let id = v.w.current().id.clone();
+            v.store.ingest(&id, "l", mail, &[]).unwrap();
+            v.ui.show().unwrap();
+            v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+            // Above the results, and among the suggestions under the search box.
+            for (place, rtl) in [("result", false), ("result", true), ("suggestion", false), ("suggestion", true)] {
+                if place == "result" {
+                    find(&mut v, "All folders", "evil");
+                } else {
+                    find(&mut v, "All folders", "");
+                    v.ui.set_search("evil".into());
+                    focus_search_box(&v);
+                    let people = vec![(name.to_owned(), address.clone())];
+                    v.w.hint_people(&id, "evil", people, &v.ui);
+                    assert_eq!(v.ui.get_search_hints().row_count(), 1);
+                }
+                v.ui.set_rtl(rtl);
+                v.ui.global::<crate::Dir>().set_rtl(rtl);
+                slint::platform::update_timers_and_animations();
+                let one = |id: &str| {
+                    let e = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+                    (e.absolute_position().x, e.absolute_position().x + e.size().width)
+                };
+                let [line, tail, domain] = ["PersonLine::line", "AddressLine::tail", "AddressLine::whole"].map(one);
+                let near = |a: f32, b: f32| (a - b).abs() < 1.;
+                assert!(tail.0 >= line.0 - 1. && tail.1 <= line.1 + 1., "{address}: {tail:?} in {line:?}");
+                assert!(near(domain.1, tail.1), "{address}: its end shows: {domain:?} in {tail:?}");
+                assert_eq!(near(domain.0, tail.0), *fits, "{address}: {domain:?} in {tail:?}");
+                if *fits {
+                    // As wide as for the short address: nothing of it is missing.
+                    let width = tail.1 - tail.0;
+                    assert!(width > 50. && near(*whole.get_or_insert(width), width), "{address}: {width}");
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
@@ -339,6 +507,151 @@ fn a_click_on_marked_words_opens_the_row() {
     v.ui.hide().unwrap();
 }
 
+/// What the server says of one mailbox.
+fn answer(asked: &Value, found: Value) -> std::result::Result<Value, String> {
+    Ok(json!({"token":asked["token"],"found":[found]}))
+}
+fn hit(remote: &str, subject: &str) -> Value {
+    json!({"remote":remote,"folder":"Inbox","subject":subject,"isRead":false,
+        "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},"receivedDateTime":"2026-02-01T09:00:00Z"})
+}
+
+#[test]
+fn the_server_is_offered_only_while_mail_is_missing_and_searched_only_when_asked() {
+    let mut v = two_mailboxes();
+    find(&mut v, "", "launch");
+    assert_eq!((v.ui.get_server_search().as_str(), v.ui.get_server_note().as_str()), ("", ""));
+
+    v.store.note_unfinished("a", "Archive");
+    find(&mut v, "", "launch");
+    assert_eq!(v.ui.get_server_search(), "", "the folder searched is whole");
+    v.store.note_unfinished("a", "Inbox");
+    find(&mut v, "", "launch");
+    assert_eq!(v.ui.get_server_search(), "offer");
+    assert!(v.ui.get_server_note().contains("not on this computer yet"));
+
+    let (account, asked) = v.w.search_on_server(&v.ui).unwrap();
+    assert_eq!((account.as_str(), asked["query"].as_str(), &asked["accounts"]), ("a", Some("launch"), &json!(["a"])));
+    assert_eq!(v.ui.get_server_search(), "searching");
+    assert!(v.w.search_on_server(&v.ui).is_none(), "one at a time");
+    v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")],"more":false})), &v.ui).unwrap();
+    assert_eq!(v.ui.get_server_search(), "done");
+    assert!(v.ui.get_server_note().contains("On the server, not on this computer"));
+    let plain = crate::bidi::strip_bidi_controls;
+    let shown: Vec<_> = v.ui.get_server_mail().iter().map(|m| (plain(&m.sender), plain(&m.subject), m.unread)).collect();
+    assert_eq!(shown, [("Ann".to_owned(), "Launch budget".to_owned(), true)]);
+
+    // Another search starts over, and a late answer is not taken for it.
+    find(&mut v, "", "lunch");
+    assert_eq!(v.ui.get_server_search(), "offer");
+    assert_eq!(v.ui.get_server_mail().row_count(), 0);
+    v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")]})), &v.ui).unwrap();
+    assert_eq!((v.ui.get_server_search().as_str(), v.ui.get_server_mail().row_count()), ("offer", 0));
+    find(&mut v, "", "");
+    assert_eq!(v.ui.get_server_search(), "");
+}
+
+#[test]
+fn a_failed_search_on_the_server_says_so_and_can_be_repeated() {
+    let mut v = two_mailboxes();
+    v.store.note_unfinished("a", "Inbox");
+    find(&mut v, "", "launch");
+    let failures = [
+        (Err("Background workers are busy.".to_owned()), "Background workers are busy."),
+        (Ok(json!({"account":"a","error":"No route","offline":true})), "can't reach the mail server"),
+        (Ok(json!({"account":"a","error":"Too long","offline":false})), "Too long"),
+        (Ok(json!({"account":"a","hits":[],"partly":true})), "refused to search some folders"),
+    ];
+    for (result, said) in failures {
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        let result = result.and_then(|found| answer(&asked, found));
+        v.w.server_answered("a", &asked, result, &v.ui).unwrap();
+        assert_eq!(v.ui.get_server_search(), "failed", "{said}");
+        assert!(v.ui.get_server_note().contains(said), "{}", v.ui.get_server_note());
+    }
+    // Nothing new, with or without more to look at.
+    for (more, said) in [(true, "already on this computer"), (false, "Nothing more was found")] {
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[],"more":more})), &v.ui).unwrap();
+        assert_eq!(v.ui.get_server_search(), "done");
+        assert!(v.ui.get_server_note().contains(said), "{}", v.ui.get_server_note());
+    }
+}
+
+#[test]
+fn a_message_opened_from_the_server_is_read_even_when_the_list_leaves_it_out() {
+    for subject in ["Launch budget", "Figures for the rocket"] {
+        let mut v = two_mailboxes();
+        v.store.note_unfinished("a", "Inbox");
+        find(&mut v, "", "launch");
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", subject)]})), &v.ui).unwrap();
+        let (account, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        assert_eq!((account.as_str(), &asked["remote"]), ("a", &json!("r1")));
+        assert!(v.w.open_from_server(0, &v.ui).is_none(), "asked for once");
+        // Refused: it stays in the list, and the reader is told why.
+        v.w.server_answered("a", &asked, Err("Gone".into()), &v.ui).unwrap();
+        assert!(v.ui.get_status().contains("Gone"));
+        assert_eq!(v.ui.get_server_mail().row_count(), 1);
+
+        let (_, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        v.store.ingest("a", "n", message(subject, "Ann", "2026-02-01T09:00:00Z", "<n@x>", ""), &[]).unwrap();
+        v.w.server_answered("a", &asked, Ok(json!({"opened":"n"})), &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id, "n", "{subject}");
+        assert_eq!(v.ui.get_subject(), subject);
+        assert_eq!(v.ui.get_server_mail().row_count(), 0);
+        assert_eq!(v.rows().contains(&"n".to_owned()), subject.contains("Launch"));
+        // It stays open when the same list is read again.
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!((v.w.selected_id.as_str(), v.ui.get_subject().as_str()), ("n", subject));
+        // Another message of the list is opened as always.
+        let other = v.w.entries.iter().position(|e| e.id == "a").unwrap();
+        v.w.pick(other, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id, "a");
+    }
+}
+
+#[test]
+fn a_late_download_never_takes_the_place_of_what_was_opened_meanwhile() {
+    for how in ["click", "keyboard", "search", "refresh"] {
+        let mut v = two_mailboxes();
+        v.store.note_unfinished("a", "Inbox");
+        find(&mut v, "", "launch");
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")]})), &v.ui).unwrap();
+        let (_, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        assert!(!v.ui.get_status().is_empty());
+        let at = v.w.entries.iter().position(|e| e.id == "a").unwrap();
+        match how {
+            "click" => v.w.pick(at, &v.ui).unwrap(),
+            "keyboard" => {
+                v.w.row_id.clear();
+                v.w.shortcut("Open item", &v.ui).unwrap();
+            }
+            "search" => find(&mut v, "", "lunch"),
+            // The same list read again is no choice of the reader's.
+            _ => find(&mut v, "", "launch"),
+        }
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        let before = v.w.selected_id.clone();
+        if how != "refresh" {
+            assert_eq!(v.ui.get_status(), "", "{how}");
+        }
+        v.store.ingest("a", "n", message("Launch budget", "Ann", "2026-02-01T09:00:00Z", "<n@x>", ""), &[]).unwrap();
+        v.w.server_answered("a", &asked, Ok(json!({"opened":"n"})), &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        let after = if how == "refresh" { "n".to_owned() } else { before };
+        assert_eq!(v.w.selected_id, after, "{how}");
+    }
+}
+
 /// A search of bodies, folders and mailboxes over 200,000 messages. The times
 /// are far above what an ordinary computer needs.
 #[test]
@@ -352,6 +665,7 @@ fn searches_of_two_hundred_thousand_messages_stay_quick() {
         {"id":"Work/Old","name":"Work/Old","role":""}]);
     for id in ["a", "z"] {
         s.save_config(id, &json!({"id":id,"email":format!("{id}@x.test"),"provider":"imap","folders":folders})).unwrap();
+        s.note_all_whole(id);
     }
     let n = 200_000usize;
     let mail = |i: usize| {

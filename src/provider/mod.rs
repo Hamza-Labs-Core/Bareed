@@ -24,6 +24,17 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
+/// The most messages a search on the server shows of one mailbox.
+pub(crate) const FOUND: usize = 50;
+
+/// The search the desktop asks the server for.
+fn asked(data: &Value) -> Result<crate::search::Filter> {
+    let own: Vec<String> = data["own"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let mut filter = crate::search::server::parse_as_typed(&val(data, "/query"))?;
+    filter.sent_from(&own);
+    Ok(filter)
+}
+
 pub(crate) const SOURCE_LIMIT: usize = 32 * 1024 * 1024;
 
 // Bound each IPC line independently of message size. The receiver commits
@@ -933,6 +944,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                     io.emit(&json!({"sizes":g.message_sizes(&remotes)?}))
                 }
+                "server-search" => g.find(io, &data),
+                "server-open" => g.get(io, &val(&data, "/remote")),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),
@@ -1316,6 +1329,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         .and_then(|f| f.body).ok_or(crate::i18n::tr("Missing IMAP message headers."))?;
                     io.emit(&json!({"headers":String::from_utf8_lossy(&headers)}))
                 }
+                "server-search" => imap::find(io, &mut c, &data),
+                "server-open" => imap::get(io, &config, &mut c, &data),
                 "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),
                 "copy-message" => {
                     let copy = json!({"type":"copy","value":data["destination"]});

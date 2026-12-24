@@ -483,6 +483,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 pub mod finding;
+mod on_server;
 mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
@@ -892,6 +893,10 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
+    /// The people above the mail found, by name and address.
+    people_found: Vec<(String, String)>,
+    /// What a search on the mail server found.
+    on_server: on_server::OnServer,
     /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
@@ -1102,6 +1107,8 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            people_found: vec![],
+            on_server: Default::default(),
             recent_searches: Default::default(),
             recents_save: vec![],
             saved_searches: Default::default(),
@@ -2438,10 +2445,13 @@ impl Workspace {
                         let policy = self.recipient_chip_avatar_policy(fi, &address);
                         let av = self.resolve_ui_avatar(&acct, &name, &address, &policy);
                         to_fetch.push((name.clone(), address.clone()));
+                        let (local, domain) = crate::bidi::address_parts(&address);
                         RecipientChip {
                             field_index: fi as i32,
                             name: name.into(),
                             address: address.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: av.photo.is_some(),
                             avatar_initials: av.initials.as_str().into(),
@@ -2462,10 +2472,13 @@ impl Workspace {
                             continue;
                         }
                         let av = ResolvedAvatar::initials_only("", trimmed);
+                        let (local, domain) = crate::bidi::address_parts(trimmed);
                         RecipientChip {
                             field_index: fi as i32,
                             name: "".into(),
                             address: trimmed.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: false,
                             avatar_initials: av.initials.as_str().into(),
@@ -2529,9 +2542,12 @@ impl Workspace {
             .map(|(name, addr, eligible)| {
                 let pol = self.autocomplete_avatar_policy(addr, *eligible);
                 let av = self.resolve_ui_avatar(&acct, name, addr, &pol);
+                let (local, domain) = crate::bidi::address_parts(addr);
                 AutocompleteItem {
                     name: name.clone().into(),
                     address: addr.clone().into(),
+                    local: local.into(),
+                    domain: domain.into(),
                     avatar_photo: av.slint_image(),
                     has_avatar_photo: av.photo.is_some(),
                     avatar_initials: av.initials.as_str().into(),
@@ -5169,6 +5185,7 @@ impl Workspace {
             .position(|e| e.id == self.row_id && e.child == self.row_child)
             .or_else(|| self.entries.iter().position(|e| e.id == self.row_id));
         if let Some(idx) = found {
+            self.on_server.opened.clear();
             self.reconcile_extra_rows(ui);
             self.auto_read_keep = None;
             if let Some(consent) = self.retained_detail_replay.take() {
@@ -5181,6 +5198,9 @@ impl Workspace {
                 self.show_multi_status(ui);
             }
             return res;
+        }
+        if self.keep_server_message(ui) {
+            return Ok(());
         }
         // In a multi-page Mail view, if the anchor moved off-page (e.g. after changing sort),
         // preserve the full multi-selection by identity instead of dropping off-page items.
@@ -5292,7 +5312,12 @@ impl Workspace {
             self.sync_ribbon(ui);
             return Ok(());
         }
-        self.open_row(idx, ui)
+        // The list opens this row by itself: a message the reader asked the
+        // server for still takes its place.
+        let opening = self.on_server.opening.take();
+        let shown = self.open_row(idx, ui);
+        self.on_server.opening = opening;
+        shown
     }
     fn retained_open_mail(&self) -> bool {
         self.section == "Mail"
@@ -5716,6 +5741,8 @@ impl Workspace {
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         // Opening a result is a search worth keeping.
         self.remember_search(ui);
+        self.moved_on(ui);
+        self.on_server.opened.clear();
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         if self.elsewhere(i) {
@@ -5761,6 +5788,10 @@ impl Workspace {
     }
     /// Reads row `i` into the reading pane, with its conversation for mail.
     fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        // A list read again opens the same row; that is not moving on.
+        if self.entries.get(i).is_some_and(|row| row.id != self.row_id) {
+            self.moved_on(ui);
+        }
         if self.elsewhere(i) {
             return self.open_elsewhere(i, ui);
         }
@@ -5839,6 +5870,7 @@ impl Workspace {
         }
     }
     /// A list read answered: shows it if it is the one the view waits on.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_list(
         &mut self,
         token: u64,
@@ -5847,6 +5879,7 @@ impl Workspace {
         local: Vec<Category>,
         unread: (u64, u64),
         missing: crate::store::Missing,
+        people: Vec<(String, String)>,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -5854,6 +5887,8 @@ impl Workspace {
         }
         ui.set_search_error("".into());
         show_missing(missing, ui);
+        self.show_on_server(missing, ui);
+        self.show_people(people, ui);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -5887,6 +5922,8 @@ impl Workspace {
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
         show_missing(Default::default(), ui);
+        self.show_on_server(Default::default(), ui);
+        self.show_people(vec![], ui);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
@@ -6185,7 +6222,7 @@ impl Workspace {
         let mut v = v;
         let force_retranslate = std::mem::take(&mut self.retranslating_detail);
         let retained = i == usize::MAX
-            && self.retained_open_mail()
+            && (self.retained_open_mail() || self.awaited_from_server(&v))
             && v.is_object()
             && !val(&v, "/id").is_empty();
         let has_target = self.entries.get(i).is_some() || retained;
@@ -12778,6 +12815,7 @@ impl Workspace {
                     return Ok(None);
                 };
                 if Some(i) != picked {
+                    self.moved_on(ui);
                     // Like a click, but moving never expands a conversation.
                     self.open_intent =
                         (self.section == "Mail").then(|| OpenIntent::open(self.entries[i].id.clone()));
@@ -13581,6 +13619,7 @@ impl Workspace {
             self.show_thread(&self.thread_tag.clone(), &json!({"id":shown["id"],"thread":self.thread}), ui);
             return Ok(());
         }
+        self.moved_on(ui);
         // The message shown before stays open above or below.
         self.thread_open.insert(self.selected_id.clone());
         self.thread_open.insert(id.clone());
@@ -16122,6 +16161,7 @@ mod view_tests {
             let folders: Vec<Value> =
                 ["inbox", "trash", "archive"].iter().map(|r| json!({"id":title(r),"name":title(r),"role":r})).collect();
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
+            store.note_all_whole("a");
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
             ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));

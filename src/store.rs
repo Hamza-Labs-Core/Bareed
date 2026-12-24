@@ -178,6 +178,9 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "correspondent",
     "cursor",
     "favorite-folders",
+    "filemark",
+    "filequeue",
+    "filetext",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -190,6 +193,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "folder-relocate",
     "folder-target",
     "folder-tokens",
+    "folder-whole",
     "from",
     "from-ready",
     "focused-reindex",
@@ -1216,9 +1220,12 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod file_text;
+pub use file_text::Waiting;
 mod folders;
 pub mod local;
 mod mail_sorts;
+mod names;
 mod recents;
 pub use recents::SavedSearch;
 mod search_more;
@@ -1226,6 +1233,7 @@ mod sizes;
 use search_more::Told;
 pub use search_more::Missing;
 mod ribbon;
+mod whole;
 pub(crate) use ribbon::PickedIn;
 pub use mail_sorts::FolderSorts;
 
@@ -1252,6 +1260,10 @@ pub struct Store {
     search_v2_ready: AtomicBool,
     search_body_ready: AtomicBool,
     body_audit_done: AtomicBool,
+    /// Messages indexed without their recipients and file names (see `names`).
+    nameless: Mutex<Vec<(String, String)>>,
+    /// Attachments cannot be read safely on this computer; see `file_text`.
+    files_unable: AtomicBool,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
@@ -2020,6 +2032,8 @@ impl Store {
             search_v2_ready: AtomicBool::new(false),
             search_body_ready: AtomicBool::new(false),
             body_audit_done: AtomicBool::new(false),
+            nameless: Default::default(),
+            files_unable: AtomicBool::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
@@ -2097,6 +2111,7 @@ impl Store {
         store.migrate_focused_tag_domains()?;
         store.migrate_all_sweep_rules()?;
         store.keep_hidden_calendars_silent()?;
+        store.note_no_older_files()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -2111,6 +2126,8 @@ impl Store {
                 search_v2_ready,
                 search_body_ready,
                 body_audit_done,
+                nameless,
+                files_unable,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -2192,6 +2209,8 @@ impl Store {
                 search_v2_ready,
                 search_body_ready,
                 body_audit_done,
+                nameless,
+                files_unable,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -3867,6 +3886,7 @@ impl Store {
                     for f in config["folders"].as_array().into_iter().flatten() {
                         if !f["id"].as_str().is_some_and(|id| ids.contains(id)) {
                             tx.delete(key(&["folder-coverage", account, &val(f, "/id")]))?;
+                            tx.delete(key(&["folder-whole", account, &val(f, "/id")]))?;
                         }
                     }
                     // Prune deleted/renamed non-virtual folder IDs from persisted favorites atomically
@@ -4279,9 +4299,11 @@ impl Store {
         }
         let sort = sort_key(list_stamp(msg));
         let primary = key(&["searchb", account, &val(msg, "/folder"), &sort, id]);
-        Ok(tx
-            .get(primary)?
-            .is_some_and(|raw| crate::body_index::bloom_brief_tag(&raw) == Some(expected_tag)))
+        let Some(raw) = tx.get(primary)?.filter(|raw| crate::body_index::bloom_brief_tag(raw) == Some(expected_tag)) else {
+            return Ok(false);
+        };
+        Ok(crate::body_index::covers_names(&raw)
+            && (crate::body_index::covers_files(&raw) || !self.has_file_text(tx, account, id)?))
     }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
@@ -5443,6 +5465,7 @@ impl Store {
             locked.push((*account, *id, self.unpack(&data)?));
         }
         let base = crate::body_index::base_hmac(&self.search_key);
+        let mut ctx = WriteBatchCtx::default();
         for (account, id, msg) in &locked {
             let summary_key = key(&["brief", account, id]);
             let Some(mut brief_raw) = tx.get(&summary_key)? else {
@@ -5488,7 +5511,9 @@ impl Store {
             }
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
-                let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+                let files = self.indexed_file_text(&tx, account, id, msg)?;
+                let own = &self.account_meta(&mut ctx, account).own_addresses;
+                let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), own, brief_tag);
                 for k in body_keys {
                     tx.put(k, &bloom)?;
                 }
@@ -5522,6 +5547,21 @@ impl Store {
                         k[brief_prefix.len()..].into(),
                         crate::body_index::brief_fingerprint(&v),
                     );
+                }
+            }
+        }
+        // An earlier version knows nothing of the text of files: it indexes a
+        // message without it, and leaves it behind when it deletes one.
+        self.drop_lost_file_text(&|end| brief_tags.contains_key(end))?;
+        let mut with_files: std::collections::HashSet<Box<[u8]>> = std::collections::HashSet::new();
+        {
+            let prefix = key(&["filemark"]);
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            for row in snap.iterator_opt(IteratorMode::Start, opts) {
+                let (k, v) = row?;
+                if v.first() == Some(&1) {
+                    with_files.insert(k[prefix.len()..].into());
                 }
             }
         }
@@ -5559,6 +5599,7 @@ impl Store {
         let mut cur_l = next_list(&mut list_it)?;
         let mut cur_s = next_sb(&mut sb_it)?;
         let mut dirty: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut nameless: BTreeSet<(String, String)> = BTreeSet::new();
         let mut orphans: Vec<Box<[u8]>> = Vec::new();
         let mut lookup_buf: Vec<u8> = Vec::with_capacity(128);
         let mut steps = 0usize;
@@ -5594,8 +5635,15 @@ impl Store {
                             lookup_buf.extend_from_slice(parts[4]);
                             let expected = brief_tags.get(lookup_buf.as_slice()).copied();
                             let actual = crate::body_index::bloom_brief_tag(sv);
-                            if expected.is_none() || actual != expected {
+                            let files = with_files.contains(lookup_buf.as_slice()) && !crate::body_index::covers_files(sv);
+                            if expected.is_none() || actual != expected || files {
                                 dirty.insert((
+                                    String::from_utf8_lossy(parts[1]).into_owned(),
+                                    String::from_utf8_lossy(parts[4]).into_owned(),
+                                ));
+                            } else if !crate::body_index::covers_names(sv) {
+                                // Still right for what it covers: done later, unhurried.
+                                nameless.insert((
                                     String::from_utf8_lossy(parts[1]).into_owned(),
                                     String::from_utf8_lossy(parts[4]).into_owned(),
                                 ));
@@ -5625,6 +5673,7 @@ impl Store {
         drop(list_it);
         drop(sb_it);
         drop(snap);
+        self.note_nameless(nameless);
 
         let mut changed = false;
         if !orphans.is_empty() {
@@ -7406,6 +7455,11 @@ impl Store {
             }
             None => msg,
         };
+        // Read before the message leaves the index below.
+        let kept_bloom = match old {
+            Some(old) => self.reusable_bloom(tx, account, id, old, msg)?,
+            None => None,
+        };
         if let Some(old) = old {
             let meta_changed = [
                 "folder",
@@ -7504,10 +7558,14 @@ impl Store {
                 tx.delete(unsized_key)?;
             }
         }
+        let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
+        let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
-            let base = crate::body_index::base_hmac(&self.search_key);
-            let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+            let bloom = kept_bloom.unwrap_or_else(|| {
+                let base = crate::body_index::base_hmac(&self.search_key);
+                crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), &meta.own_addresses, brief_tag)
+            });
             for k in body_keys {
                 tx.put(k, &bloom)?;
             }
@@ -8544,8 +8602,10 @@ impl Store {
     ) -> Result<(Vec<Entry>, Missing)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mine;
-        let filter = if filter.asks_for_me() && filter.own.is_empty() {
-            let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
+        let filter = if (filter.asks_for_me() || filter.searches_words()) && filter.own.is_empty() {
+            let known = self.own_addresses(account);
+            let known = if filter.asks_for_me() { known? } else { known.unwrap_or_default() };
+            let own: Vec<String> = known.iter().map(|a| crate::search::normalize(a)).collect();
             let mut asked = filter.clone();
             asked.sent_from(&own);
             mine = asked;
@@ -8728,7 +8788,15 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let mut missing = Missing { indexing: !body_ready && filter.searches_body(), ..Default::default() };
+        let (reading, unreadable) = if filter.searches_words() { self.files_missing(account) } else { (false, false) };
+        let mut missing = Missing {
+            indexing: !body_ready && filter.searches_body() || filter.searches_words() && self.has_nameless(account),
+            reading,
+            unreadable,
+            ..Default::default()
+        };
+        let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
+        let files = |id: &str| self.file_texts(&stored, account, id);
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -8939,7 +9007,7 @@ impl Store {
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
                             // One that can't be told is counted below.
-                            let look = search_more::Look { whole: &whole, guesses };
+                            let look = search_more::Look { whole: &whole, files: &files, guesses };
                             if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
@@ -9032,7 +9100,7 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, guesses })?;
+            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses })?;
             if told == Told::No {
                 continue;
             }
@@ -9111,6 +9179,9 @@ impl Store {
                     out.push(entry);
                 }
             }
+        }
+        for entry in &mut out {
+            self.show_file_found(&stored, account, filter, entry)?;
         }
         Ok((out, missing))
     }
@@ -9199,7 +9270,7 @@ impl Store {
         until: Option<i64>,
         look: &search_more::Look,
     ) -> Result<Told> {
-        if !self.matches_terms(f, v, from, until, look.whole)? {
+        if !self.matches_terms(f, v, from, until, look)? {
             return Ok(Told::No);
         }
         search_more::sizes_and_names(f, v, look)?.and(|| self.matches_groups(f, v, look))
@@ -9210,8 +9281,9 @@ impl Store {
         v: &Value,
         from: Option<i64>,
         until: Option<i64>,
-        whole: &dyn Fn(&str) -> Result<Option<Value>>,
+        look: &search_more::Look,
     ) -> Result<bool> {
+        let whole = look.whole;
         let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
             && (!f.flagged || v["flagged"] == true)
             && (!f.important || crate::list_sort::parse_importance(&val(v, "/importance")) == 1);
@@ -9246,10 +9318,28 @@ impl Store {
             } else {
                 crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
             };
-            let brief_words_ok = f.words.iter().all(|w| {
-                title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
-            });
+            let people = if f.words.is_empty() || pending_purge {
+                String::new()
+            } else {
+                names::others(&format!("{}, {}", norm("/to"), norm("/cc")), &f.own)
+            };
+            let in_brief = |w: &String| {
+                title.contains(w)
+                    || sender.contains(w)
+                    || address.contains(w)
+                    || preview.contains(w)
+                    || people.contains(w)
+            };
+            let mut brief_words_ok = f.words.iter().all(in_brief);
             let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
+            // The words inside the message's files, which are read before the
+            // message itself: they are far smaller than the files it holds.
+            let mut files: Vec<String> = vec![];
+            if !brief_words_ok && !pending_purge {
+                files = (look.files)(&val(v, "/id"))?.iter().map(|(_, text)| crate::search::normalize(text)).collect();
+                brief_words_ok =
+                    !files.is_empty() && f.words.iter().all(|w| in_brief(w) || files.iter().any(|t| t.contains(w)));
+            }
             if !(brief_words_ok && brief_body_ok) {
                 if pending_purge {
                     ok = false;
@@ -9264,8 +9354,14 @@ impl Store {
                         ok = false;
                     } else {
                         let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        let names = crate::search::normalize(&crate::body_index::names_text(m, &f.own));
                         ok = f.words.iter().all(|w| {
-                            title.contains(w) || sender.contains(w) || address.contains(w) || body.contains(w)
+                            title.contains(w)
+                                || sender.contains(w)
+                                || address.contains(w)
+                                || names.contains(w)
+                                || body.contains(w)
+                                || files.iter().any(|t| t.contains(w))
                         }) && f.body.iter().all(|w| body.contains(w));
                     }
                 }
@@ -9834,8 +9930,8 @@ impl Store {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, bool)>> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() || limit == 0 {
+        let words: Vec<String> = crate::search::normalize(query).split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() || limit == 0 {
             return Ok(vec![]);
         }
         let mut out: Vec<(String, String, bool)> = Vec::new();
@@ -9855,7 +9951,7 @@ impl Store {
                     if norm.is_empty() || seen.contains(&norm) {
                         continue;
                     }
-                    if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                    if names::is_person(&words, &name, &norm) {
                         seen.insert(norm);
                         out.push((
                             if name.is_empty() { addr.clone() } else { name.clone() },
@@ -9881,8 +9977,9 @@ impl Store {
                     junk_folders.insert(val(f, "/id"));
                 }
             }
-            for hit in self.rows(key(&["brief", account])).take(400) {
-                let v = self.unpack(&hit?.1)?;
+            let junk = |f: &String| junk_folders.contains(f) || crate::pictures::is_junk_folder(f, "", recv_provider);
+            let folders: Vec<String> = self.mail_folders(account, &|| false)?.into_iter().filter(|f| !junk(f)).collect();
+            for v in self.newest_briefs(account, &folders, 400)? {
                 if v["suspicious"] == true {
                     continue;
                 }
@@ -9901,7 +9998,7 @@ impl Store {
                     continue;
                 }
                 let name = val(&v, "/sender");
-                if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                if names::is_person(&words, &name, &norm) {
                     let picture_blocked = self.is_picture_blocked(account, &norm).unwrap_or(false);
                     let authorship = crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship"));
                     let avatar_eligible = !picture_blocked
@@ -11460,6 +11557,7 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
+            let old_senders = senders.clone();
             let current = tx
                 .get_for_update(&k_ver, true)?
                 .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
@@ -11485,11 +11583,12 @@ impl Store {
             tx.put(&k_junk, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&k_ver, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(blocked)
+            Ok((old_senders, senders))
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_sender_stamp(account, &entry);
-        Ok(out)
+        self.queue_files_let_through(account, &out.0, &out.1)?;
+        Ok(blocked)
     }
     #[allow(dead_code)]
     pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
@@ -11797,6 +11896,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, senders);
+        self.queue_files_let_through(account, &old_senders, senders)?;
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -11851,6 +11951,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, &out.0);
+        self.queue_files_let_through(account, &old_senders, &out.0)?;
         self.calendar_changed();
         Ok(out)
     }
@@ -14973,6 +15074,7 @@ impl Store {
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
         tx.delete(key(&["body-reindex", account, &id]))?;
+        self.drop_file_text(&tx, account, &id)?;
         tx.delete(&rk)?;
         self.commit(tx)
     }
@@ -16151,6 +16253,7 @@ impl Store {
         tx.delete(key(&["recheck", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["body-reindex", account, id]))?;
+        self.drop_file_text(tx, account, id)?;
         ctx.dirty_deletes.insert((account.to_owned(), id.to_owned()));
         Ok(())
     }
@@ -16898,6 +17001,7 @@ impl Store {
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["body-reindex", account, id]))?;
+        self.drop_file_text(&tx, account, id)?;
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
@@ -19820,7 +19924,7 @@ impl Store {
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;
         tx.delete(key(&["body-reindex", a, id]))?;
-        Ok(())
+        self.drop_file_text(tx, a, id)
     }
     fn apply_folder(&self, initial: &FolderJob) -> Result<Value> {
         let mut limit = 64;

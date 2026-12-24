@@ -16,6 +16,8 @@ pub(crate) fn show_missing(missing: crate::store::Missing, ui: &Desktop) {
     ui.set_search_incomplete(missing.indexing);
     ui.set_search_sizes_unknown(missing.sizes);
     ui.set_search_files_unknown(missing.files);
+    ui.set_search_files_unread(missing.reading);
+    ui.set_search_files_unreadable(missing.unreadable);
 }
 
 impl Workspace {

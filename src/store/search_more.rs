@@ -12,17 +12,32 @@ pub struct Missing {
     pub sizes: bool,
     /// The files of some messages are not listed yet.
     pub files: bool,
+    /// The text of some files has not been read yet.
+    pub reading: bool,
+    /// The text of files cannot be read safely on this computer.
+    pub unreadable: bool,
+    /// Some folders are not downloaded whole yet.
+    pub partial: bool,
+    /// The mail server can be asked for what they lack.
+    pub server: bool,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true };
+    const NONE: Self =
+        Self { indexing: false, sizes: false, files: false, reading: false, unreadable: false, partial: false, server: false };
+    const SIZES: Self = Self { sizes: true, ..Self::NONE };
+    const FILES: Self = Self { files: true, ..Self::NONE };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
             sizes: self.sizes || other.sizes,
             files: self.files || other.files,
+            reading: self.reading || other.reading,
+            unreadable: self.unreadable || other.unreadable,
+            partial: self.partial || other.partial,
+            server: self.server || other.server,
         }
     }
+    #[cfg(test)]
     pub fn any(self) -> bool {
         self != Self::default()
     }
@@ -67,6 +82,8 @@ impl Told {
 /// How a search reads what a summary does not say.
 pub(super) struct Look<'a> {
     pub whole: Whole<'a>,
+    /// The names and texts of a message's files, as far as they were read.
+    pub files: &'a dyn Fn(&str) -> Result<Vec<(String, String)>>,
     /// Whether an older summary's size may be a guess.
     pub guesses: bool,
 }

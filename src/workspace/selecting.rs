@@ -23,6 +23,7 @@ impl Workspace {
                 // Nothing is shown here, though rows of other pages may be
                 // picked: this one joins them.
                 (self.row_id, self.row_child) = (row.id.clone(), row.child);
+                self.moved_on(ui);
                 self.anchor_off_page = false;
                 self.checks = true;
                 self.reconcile_extra_rows(ui);

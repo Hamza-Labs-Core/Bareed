@@ -1,5 +1,6 @@
 //! Tells the shortcuts which key of the keyboard was pressed, so they work
 //! in every keyboard language and not only the ones Bareed has a table for.
+//! Also tells the background work that the person is typing or scrolling.
 use slint::winit_030::winit::{
     event::{ElementState, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
@@ -7,6 +8,17 @@ use slint::winit_030::winit::{
 
 /// Notes the key of a window event before the window handles it.
 pub fn note(event: &WindowEvent) {
+    if matches!(
+        event,
+        WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::Resized(_)
+    ) {
+        crate::file_search::person_is_active();
+    }
     if let WindowEvent::KeyboardInput { event, .. } = event {
         let key = match event.physical_key {
             PhysicalKey::Code(code) if event.state == ElementState::Pressed => latin(code),

@@ -18779,6 +18779,8 @@ fn update_mutations_exclude_refreshes() {
         "print-message",
         "message-source",
         "message-details",
+        "server-search",
+        "server-open",
     ] {
         assert!(!mutates(op), "{op}");
     }

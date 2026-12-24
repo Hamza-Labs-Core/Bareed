@@ -19,6 +19,7 @@ use std::{
 use std::process::{Child, Command, Stdio};
 
 mod copy;
+pub(crate) mod server_search;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -2946,6 +2947,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     // does. The lists are read as each message is stored (merge_incoming_synced),
     // so a sender blocked or trusted while this sync runs counts at once.
     let mut junk = Store::folder_with_role(&mut config.clone(), crate::junk::ROLE);
+    s.note_whole_folders(account)?;
     let mut snapshot = Snapshot {
         store: s,
         account,
@@ -3117,6 +3119,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             if event["value"].is_string() && (begun.contains(fid) || config["provider"] == "proton-native") {
                 // A completed delta can also retire MOVE receipts.
                 s.clear_seen(account, fid)?;
+                s.note_whole_folder(account, fid)?;
                 snapshot.full = false;
                 if config["provider"] == "outlook" {
                     s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
@@ -3303,6 +3306,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 )?;
                 s.clear_seen(account, fid)?;
             }
+            s.note_whole_folder(account, fid)?;
             if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }
         } else if let Some(listed) = event["conversations"].as_array() {
             s.set_conversation_ids(account, listed)?;
@@ -4238,16 +4242,28 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         return run(s, account, req);
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    if op == "server-open" {
+        // Takes the lock itself, so that removing the mailbox can end it.
+        return server_search::open(s, account, &req);
+    }
     if op == "remove-account" {
+        let patience = Instant::now() + Duration::from_secs(5);
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
-        let _only = match lock.try_write() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                lock.clear_poison();
-                e.into_inner()
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+        let _only = loop {
+            // Searches on the server end; other work is waited for by the reader.
+            let ending = server_search::end_for(s, account);
+            match lock.try_write() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    lock.clear_poison();
+                    break e.into_inner();
+                }
+                Err(std::sync::TryLockError::WouldBlock) if ending && Instant::now() < patience => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+                }
             }
         };
         s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).forget(account);

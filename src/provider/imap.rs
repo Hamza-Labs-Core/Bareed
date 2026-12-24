@@ -23,6 +23,9 @@ const LINE_COST: usize = 64;
 /// headers, and its text where that comes first.
 const LARGE_BODY: &str = "BODY.PEEK[]<0.262144>";
 
+mod find;
+pub(super) use find::{find, get};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Atom(String),
@@ -1620,44 +1623,13 @@ pub fn sync_with_options(
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
                     let msg_size = fetched.get(&uid).and_then(|row| row.size).filter(|_| body == LARGE_BODY);
-                    let raw = match row.body.as_deref() {
-                        Some(raw) => raw,
-                        None if msg_size.is_some() => &[],
-                        None => return Err("Missing IMAP body".into()),
-                    };
                     // Bareed is told which message is being parsed/emitted only
                     // after the network fetch finishes, so a slow download or
                     // network stall is retried normally rather than permanently
                     // stubbed as unreadable.
                     io.emit(&json!({"reading":remote_key(&fid, validity, uid as u64)}))?;
-                    let mut msg = match (attempt(uid), msg_size) {
-                        (Some(attempt), _) => mime::read_skipped(raw, attempt, received(&row)),
-                        (_, Some(size)) => mime::read_large(raw, size, received(&row)),
-                        _ => mime::read(raw, received(&row)),
-                    };
-                    msg["size"] = json!(msg_size.unwrap_or(raw.len() as u64));
-                    let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                    for k in ["isRead", "flagged", "isJunk", "ruleFlags"] {
-                        msg[k] = state[k].clone();
-                    }
-                    if has_gm_labels {
-                        msg["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
-                    }
-                    if keywords {
-                        msg["pinned"] = json!(row.flags.iter().flatten().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)));
-                    }
-                    if !proton {
-                        if no_keywords {
-                            msg["localCategories"] = json!(true);
-                        }
-                        msg["categories"] = state["categories"].clone();
-                    }
-                    msg["folder"] = json!(fid);
-                    msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
-                    if proton {
-                        let key = mime::bridge_key(raw);
-                        msg["bridgeKey"] = json!(key);
-                    }
+                    let place = Place { folder: &fid, validity, proton, keywords, gmail: has_gm_labels };
+                    let msg = place.message(uid, &row, msg_size, attempt(uid))?;
                     io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
                 }
             }
@@ -1674,6 +1646,56 @@ pub fn sync_with_options(
     }
     Ok(())
 }
+/// Where a message was fetched from, and what the server keeps there.
+struct Place<'a> {
+    folder: &'a str,
+    validity: u64,
+    proton: bool,
+    /// Whether the folder takes categories and pins as keywords.
+    keywords: bool,
+    gmail: bool,
+}
+impl Place<'_> {
+    /// A fetched message in the form Bareed keeps. `size` is given when it is
+    /// too large to download whole, `attempt` when it stopped the mail
+    /// process before.
+    fn message(&self, uid: u32, row: &Fetched, size: Option<u64>, attempt: Option<u64>) -> Result<Value> {
+        let raw = match row.body.as_deref() {
+            Some(raw) => raw,
+            None if size.is_some() => &[],
+            None => return Err("Missing IMAP body".into()),
+        };
+        let mut msg = match (attempt, size) {
+            (Some(attempt), _) => mime::read_skipped(raw, attempt, received(row)),
+            (_, Some(size)) => mime::read_large(raw, size, received(row)),
+            _ => mime::read(raw, received(row)),
+        };
+        msg["size"] = json!(size.unwrap_or(raw.len() as u64));
+        let state = mime::flags(row.flags.as_deref().unwrap_or_default());
+        for k in ["isRead", "flagged", "isJunk", "ruleFlags"] {
+            msg[k] = state[k].clone();
+        }
+        if self.gmail {
+            msg["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
+        }
+        if self.keywords {
+            msg["pinned"] = json!(row.flags.iter().flatten().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)));
+        }
+        if !self.proton {
+            if !self.keywords {
+                msg["localCategories"] = json!(true);
+            }
+            msg["categories"] = state["categories"].clone();
+        }
+        msg["folder"] = json!(self.folder);
+        msg["remote"] = json!(remote_key(self.folder, self.validity, uid as u64));
+        if self.proton {
+            msg["bridgeKey"] = json!(mime::bridge_key(raw));
+        }
+        Ok(msg)
+    }
+}
+
 // Separate from category encoding so pin metadata never appears as a category.
 const PIN_KEYWORD: &str = "BareedPinned";
 

@@ -44,10 +44,10 @@ Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to 
 ## Search
 
 1. Press <kbd>Ctrl+E</kbd> or <kbd>F3</kbd>, or click the search box in the title bar.
-2. Type words. Every word must appear in the subject, the sender, the address or the body.
+2. Type words. Every word must appear in the subject, the sender, a recipient, the body, or the name or text of an attachment.
 3. Press <kbd>Esc</kbd> to leave the search.
 
-Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear.
+Bareed searches the mail that is on this computer. While a folder is still being downloaded, you can also search on the mail server, as described below.
 
 Choose **Search filters** above the list for more:
 
@@ -60,6 +60,8 @@ Choose **Search filters** above the list for more:
 Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear filters**.
 
 While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
+
+Above the mail found, **People** shows up to three people whose name or address has the words you typed: your contacts, and people who wrote to you recently or whose mail was found. Click one, or press <kbd>Tab</kbd> to reach it and then <kbd>Enter</kbd>, to see all mail from and to that person.
 
 Right-click a message and choose **Find mail from this sender** or **Find related messages** to search all folders.
 
@@ -92,9 +94,32 @@ Every term must match. Write `OR` in capitals between two terms to accept either
 
 Bareed marks what it found in the results and in the open message. Messages with simple formatting are not marked.
 
+### Words inside attachments
+
+Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, PDFs, drawings, web pages, saved messages and text files. The result shows the name of the file and the words around the match.
+
+- Bareed reads the files on this computer, in the background, a while after they arrive. The newest mail comes first. Their text is stored encrypted with your mail, is deleted with the message and never leaves the computer.
+- Bareed doesn't open files in Junk, in suspicious messages or from blocked senders for the search. It reads them once you move the message out, mark it as not junk or unblock the sender.
+- Microsoft and Proton attachments that you have not downloaded yet can't be read. Open the message and download them first.
+- Pictures, scanned pages, files with a password and the older .doc, .xls and .ppt files are not read. From a very long file, only the first part is.
+- Until every file has been read, a note above the results says that some mail may be missing. If this computer doesn't let Bareed open files safely, the note says that instead.
+- `body:` and `subject:` don't look inside attachments. `filename:` looks only for the name of one.
+
 ### Search every mailbox
 
 With **All mailboxes**, the results of all your accounts are in one list, newest first. The colored dot and the address show which mailbox a result is in. Open a result to switch to its mailbox; the search stays. Until you open it, a result in another mailbox can't be selected, moved or deleted.
+
+### Search on the mail server
+
+When a folder you search is not fully downloaded yet, a note above the results says that some mail is not on this computer. Choose **Search on the server** to look for the rest. Bareed asks the server only when you choose this, and only about those folders.
+
+What it finds is in a list of its own above the results, marked as on the server and not on this computer. Click a message, or press <kbd>Tab</kbd> to reach the list, then the arrow keys and <kbd>Enter</kbd>. Bareed then downloads that message, opens it, and keeps it like any other.
+
+- For each search, the server's list shows up to 50 messages, the newest first. Add words to find older ones.
+- Servers compare words in their own way. They may miss Arabic words with other diacritics or another spelling of alef, and some find only whole words.
+- Servers other than Microsoft's can't search by attachment, file name, category or importance. Bareed tells you when a filter has to be taken out.
+- Proton's server can't read your mail, so it can't search it. Bareed still tells you that mail is missing. With Proton Mail Bridge, the search works, because Bridge runs on your computer.
+- Without a connection, Bareed tells you that it can't reach the server. Choose **Search the server again** when you are online.
 
 ### Save a search
 
@@ -102,6 +127,8 @@ With **All mailboxes**, the results of all your accounts are in one list, newest
 2. Type a name and choose **Save**.
 
 The search is now under **Saved searches** below the folders. Click it to run it again. Right-click it to rename or delete it; **Undo** brings a deleted one back. Saving another search under the same name replaces it. **Unread mail** and **Large mail** are always there. Each mailbox has its own saved searches, and they stay on this computer.
+
+Plain words don't find your own address among the recipients, because nearly all of your mail has it. Use `to:me` for that.
 
 Search ignores Arabic diacritics, and treats the spellings of alef, yeh and ta marbuta as the same. You can type Arabic-Indic digits.
 
