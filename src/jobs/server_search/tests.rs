@@ -2,6 +2,7 @@
 use super::*;
 use crate::provider::fixtures::{cert, http, imap, ImapState, Request};
 use crate::provider::imap::remote_key;
+use std::sync::Arc;
 
 const DATE: &str = "10-Dec-2026 08:00:00 +0000";
 
