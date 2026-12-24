@@ -882,6 +882,20 @@ fn drafts_are_saved_at_once_when_the_session_ends() {
     assert_eq!(jobs.borrow().len(), 2);
 }
 
+/// Discard with the mouse, once the question can be read.
+fn discard_with_a_click<W: Writing>(w: &W, id: u64) {
+    ask(id);
+    // The question is on the screen from here on, and its time to be read begins. In a
+    // test nothing draws the window: it is made when someone looks for it.
+    let names: Vec<_> = buttons(w).into_iter().map(|b| b.0).collect();
+    assert_eq!(names, ["Save draft", "Keep editing", "Discard"]);
+    w.click(middle_of(w, 2));
+    assert!(asked(id), "nobody has read it yet");
+    wait();
+    w.click(middle_of(w, 2));
+    assert!(with_session(id, |_| ()).is_none(), "Discard was the answer");
+}
+
 /// The last save, after the event loop, must not bring back what was given up.
 #[test]
 fn a_discarded_draft_is_not_saved_at_the_end() {
@@ -893,10 +907,13 @@ fn a_discarded_draft_is_not_saved_at_the_end() {
     handle_field_edited(kept, "subject", "Kept");
     let id = open_draft(draft(), None);
     update_timers_and_animations();
-    ask(id);
-    wait();
-    ui.click(middle_of(&ui, 2));
-    assert!(with_session(id, |_| ()).is_none(), "Discard was the answer");
+    discard_with_a_click(&ui, id);
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    update_timers_and_animations();
+    discard_with_a_click(&win, id);
     assert!(session_ends(&jobs, stored));
     let subjects: Vec<_> = jobs.borrow().iter().map(|j| j.2["body"]["subject"].clone()).collect();
     assert_eq!(subjects, ["Kept"]);
@@ -1113,9 +1130,12 @@ fn a_word_in_a_field_is_left_alone<W: Writing>(w: &W, id: u64, jobs: &CapturedJo
         tick_autosave();
         update_timers_and_animations();
         assert_eq!(jobs.borrow().len(), 1, "{label}");
+        // To look for the field also brings the rows around it up to date.
+        w.named(label);
         assert_eq!(unfinished(w), "سار", "{label}, while it is saved");
         on_job_done(id, "draft", true, stored(&json!({})));
         update_timers_and_animations();
+        w.named(label);
         assert_eq!(unfinished(w), "سار", "{label}, after it");
         compose_in_field(w, "", "سارة");
         w.type_text("k");

@@ -91,6 +91,8 @@ mod own_program {
                 .env("BAREED_SESSION_END_PROFILE", profile.path())
                 .env("BAREED_SESSION_END_WRITTEN", &written)
                 .env("BAREED_TEST_MAILBOX_KEY", &key)
+                // The app runs in the thread of a test here. It gets the stack it has as a program.
+                .env("RUST_MIN_STACK", (8 << 20).to_string())
                 .env_remove("MAKTAB_SETTINGS_DIR");
             program
         };
