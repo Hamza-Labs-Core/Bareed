@@ -385,6 +385,79 @@ impl Drop for Pending {
         PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
+/// Counts the jobs of drafts that run now.
+static COMPOSE_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ComposeRunning;
+impl ComposeRunning {
+    fn new() -> Self {
+        COMPOSE_RUNNING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ComposeRunning {
+    fn drop(&mut self) {
+        COMPOSE_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+/// A job of a draft that ended, and that the window does not know of yet.
+struct ComposeDone {
+    session_id: u64,
+    op: String,
+    account: String,
+    autosave: bool,
+    result: std::result::Result<Value, String>,
+    pending: Pending,
+}
+static COMPOSE_DONE: Mutex<std::collections::VecDeque<ComposeDone>> =
+    Mutex::new(std::collections::VecDeque::new());
+fn compose_done() -> std::sync::MutexGuard<'static, std::collections::VecDeque<ComposeDone>> {
+    COMPOSE_DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// Tells the window about the jobs of drafts that ended, in their order.
+fn tell_compose_done(ui: &Desktop) {
+    loop {
+        // The lock is not held while the window is told: that can start the next job.
+        let next = compose_done().pop_front();
+        let Some(ComposeDone { session_id, op, account, autosave, result, pending }) = next else {
+            return;
+        };
+        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+            SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        drop(pending);
+        with_state(|w| {
+            w.writes_pending = w.writes_pending.saturating_sub(1);
+            if let Ok(v) = &result {
+                if let (Some(id), Some(rev)) = (
+                    v["id"].as_str().or_else(|| v["draftId"].as_str()),
+                    v["revision"].as_u64(),
+                ) {
+                    w.draft_written(id, rev);
+                }
+                if op == "signature" {
+                    w.account_setting_saved(&account, &op, v, ui);
+                }
+            }
+            if op == "send" || !autosave {
+                let _ = w.refresh(ui);
+            }
+        });
+        compose_pane::on_job_done(session_id, &op, autosave, result);
+    }
+}
+/// The computer shuts down or the user signs out: every open draft goes to Drafts at
+/// once. Whether nothing is missing when this returns, after no longer than `left`.
+fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    // In the middle of a command, the last automatic save is what is left.
+    if STATE.with(|cell| cell.try_borrow_mut().is_err()) {
+        return false;
+    }
+    compose_pane::keep_for_shutdown(
+        left,
+        || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
+        || tell_compose_done(ui),
+    )
+}
 /// Shows how the user likes to write in Settings, and uses it from now on.
 fn show_writing(ui: &Desktop, w: signature::Writing) {
     ui.set_writing_font(w.font.as_str().into());
@@ -3371,7 +3444,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let pending_guard = Pending::new();
                 with_state(|w| w.writes_pending += 1);
                 let weak = weak.clone();
-                let owner = account.clone();
+                let running = ComposeRunning::new();
                 std::thread::spawn(move || {
                     let _held = files;
                     let _hold = store.holders.hold(holders::Holder::BackgroundTask);
@@ -3380,30 +3453,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }))
                     .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
                     .map_err(|e| e.to_string());
-                    let _ = weak.upgrade_in_event_loop(move |ui| {
-                        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
-                            SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
-                        }
-                        drop(pending_guard);
-                        with_state(|w| {
-                            w.writes_pending = w.writes_pending.saturating_sub(1);
-                            if let Ok(v) = &result {
-                                if let (Some(id), Some(rev)) = (
-                                    v["id"].as_str().or_else(|| v["draftId"].as_str()),
-                                    v["revision"].as_u64(),
-                                ) {
-                                    w.draft_written(id, rev);
-                                }
-                                if op == "signature" {
-                                    w.account_setting_saved(&owner, &op, v, &ui);
-                                }
-                            }
-                            if op == "send" || !autosave {
-                                let _ = w.refresh(&ui);
-                            }
-                        });
-                        compose_pane::on_job_done(session_id, &op, autosave, result);
+                    compose_done().push_back(ComposeDone {
+                        session_id,
+                        op,
+                        account,
+                        autosave,
+                        result,
+                        pending: pending_guard,
                     });
+                    drop(running);
+                    // Usually told by the event loop. At the end of the session it
+                    // stands still, and `keep_drafts_now` tells it instead.
+                    if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err() {
+                        compose_done().clear();
+                    }
                 });
             })
         },
@@ -4618,6 +4681,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         #[cfg(unix)]
         unix::sync_theme(&ui);
     }
+    // Shutdown, sign-out and Quit from the Dock do not close the window.
+    maktab_kit::session::install(&ui, keep_drafts_now, |ui| {
+        ui.get_form() == workspace::UNSAVED_DRAFTS
+            || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
+    });
     let ran = slint::run_event_loop();
     viewer_pane::close_all();
     compose_pane::close_all();

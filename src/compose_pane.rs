@@ -1954,6 +1954,78 @@ pub fn save_all_dirty_for_close(close_after_save: bool) -> usize {
     started
 }
 
+/// Starts an automatic save of every draft whose changes are nowhere yet, without
+/// waiting for a pause in the typing. `tried` has the states that were sent before,
+/// so that one that fails is not sent again. Returns how many were started.
+fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
+    let jobs: Vec<_> = SESSIONS.with(|s| {
+        let Ok(mut list) = s.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        for session in list.iter_mut() {
+            let state = (session.id, session.lifecycle.edit_gen);
+            // A signature is in use as soon as it is saved: only its author saves it.
+            // A draft that waits for an answer about a key is not touched either.
+            if session.is_signature()
+                || session.key_change.is_some()
+                || session.lifecycle.has_active_io()
+                || !session.would_lose_content()
+                || tried.contains(&state)
+            {
+                continue;
+            }
+            tried.push(state);
+            session.sync_inline_pictures();
+            let (req, new_file_ids) = session.build_job("draft", true, None);
+            if session.lifecycle.begin_save(
+                true,
+                session.account.clone(),
+                session.account_gen,
+                new_file_ids,
+                false,
+            ) {
+                jobs.push((session.id, session.account.clone(), req, session.held_files()));
+            }
+        }
+        jobs
+    });
+    let started = jobs.len();
+    for (id, account, req, files) in jobs {
+        refresh_session(id);
+        run_job(id, account, req, files, true);
+    }
+    started
+}
+
+/// The session of the computer ends: every draft is in Drafts when this returns, or
+/// `left` is over. Whether nothing is missing. It asks nothing, and the window can go
+/// on after it. `running` says whether a job of a draft still runs; `hear` tells the
+/// drafts about those that ended, which the event loop does at other times.
+pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl Fn()) -> bool {
+    let start = Instant::now();
+    // In the middle of a command, the last automatic save is what is left.
+    if SESSIONS.with(|s| s.try_borrow_mut().is_err()) {
+        return false;
+    }
+    let mut tried = Vec::new();
+    loop {
+        // Asked first: a job that ends after this is heard in the next round.
+        let busy = running();
+        hear();
+        // A draft that was being saved may have newer changes.
+        let started = save_unsaved_now(&mut tried);
+        if !busy && started == 0 {
+            break;
+        }
+        if start.elapsed() >= left {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check_close_safety(None) == CloseSafety::Safe
+}
+
 /// True if any open draft has unsaved changes that would be lost on app exit.
 pub fn has_unsaved_drafts() -> bool {
     check_close_safety(None) == CloseSafety::UnsavedDrafts

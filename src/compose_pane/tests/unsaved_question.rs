@@ -434,3 +434,83 @@ fn quitting_from_any_window_goes_through_the_close_question() {
     wait();
     assert_eq!(closes.get(), 2);
 }
+
+/// The end of the session, with a store that answers each job by `answer`.
+fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
+    let heard = Cell::new(0);
+    keep_for_shutdown(
+        Duration::from_secs(30),
+        || jobs.borrow().len() > heard.get(),
+        || loop {
+            let next = jobs.borrow().get(heard.get()).map(|j| (j.0, j.2.clone(), j.4));
+            let Some((id, request, autosave)) = next else {
+                break;
+            };
+            heard.set(heard.get() + 1);
+            on_job_done(id, "draft", autosave, answer(&request));
+        },
+    )
+}
+
+fn stored(_: &Value) -> std::result::Result<Value, String> {
+    Ok(json!({"id": "draft-1", "revision": 1}))
+}
+
+/// Shutdown and sign-out do not wait for a pause in the typing.
+#[test]
+fn drafts_are_saved_at_once_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    assert!(session_ends(&jobs, stored), "nothing is open");
+    let first = open_draft(draft(), None);
+    let second = open_draft(draft(), None);
+    handle_field_edited(first, "subject", "One");
+    handle_field_edited(second, "subject", "Two");
+    assert!(jobs.borrow().is_empty());
+    assert!(session_ends(&jobs, stored));
+    let subjects: Vec<_> = jobs
+        .borrow()
+        .iter()
+        .map(|job| job.2["body"]["subject"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(subjects.len(), 2, "{subjects:?}");
+    assert!(subjects.contains(&"One".into()) && subjects.contains(&"Two".into()));
+    assert!(!asked(first) && !asked(second), "nobody is there to answer");
+    assert!(!has_unsaved_drafts());
+    // The shutdown was called off: the drafts are still open, and a second one is quiet.
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().len(), 2);
+}
+
+#[test]
+fn what_was_written_during_a_save_is_saved_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Early");
+    handle_action(id, "save", "");
+    handle_field_edited(id, "subject", "Late");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert!(session_ends(&jobs, stored));
+    let last = jobs.borrow().last().unwrap().2["body"]["subject"].clone();
+    assert_eq!(last, "Late");
+    assert!(!has_unsaved_drafts());
+}
+
+#[test]
+fn a_draft_that_cannot_be_saved_is_missing_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Kept here");
+    assert!(!session_ends(&jobs, |_| Err("disk full".into())));
+    assert_eq!(jobs.borrow().len(), 1, "it is not tried again and again");
+    assert_eq!(with_session(id, |s| s.subject.clone()).unwrap(), "Kept here");
+    assert!(has_unsaved_drafts());
+}

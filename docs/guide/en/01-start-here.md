@@ -44,7 +44,9 @@ In a narrow window, commands that do not fit move into **More**.
 
 Closing the window closes the app. While it is closed, Bareed does not check for mail, run its own rules, show reminders or send what waits in the **Outbox**. If mail is waiting there, Bareed asks before it closes.
 
-If you are still writing, Bareed says how many drafts have unsaved changes. **Save draft** saves them all and then closes. **Keep editing** or <kbd>Esc</kbd> goes back to your message. **Discard** closes without the latest changes. If a draft cannot be saved, Bareed stays open. On a Mac, **Quit Bareed** (<kbd>Cmd+Q</kbd>) asks the same.
+If you are still writing, Bareed says how many drafts have unsaved changes. **Save draft** saves them all and then closes. **Keep editing** or <kbd>Esc</kbd> goes back to your message. **Discard** closes without the latest changes. If a draft cannot be saved, Bareed stays open. On a Mac, **Quit Bareed** (<kbd>Cmd+Q</kbd>) and **Quit** in the Dock ask the same.
+
+If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once.
 
 ## Read next
 
