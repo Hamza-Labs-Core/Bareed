@@ -1471,7 +1471,7 @@ export component Desktop inherits Window {
     in-out property <int> mail-zoom: 100;
     function show-row-menu(i: int, px: length, py: length) {
         if ((root.mode != "Mail" && root.mode != "Rules") || root.modal-open) { return; }
-        shortcuts.focus();
+        if (!root.keys-in-draft) { shortcuts.focus(); }
         root.mail-menu-show(root.row-context(i), root.rtl ? px - 250px : px, py, true);
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
@@ -1536,18 +1536,29 @@ export component Desktop inherits Window {
         root.mail-menu-y = y;
         root.mail-menu = items;
     }
-    function mail-menu-close() { root.mail-menu = []; shortcuts.focus(); }
+    // After a menu or a dialog: back to the draft when it was being written in
+    // before, to the same field and caret, and else to the list.
+    function keys-back() {
+        if (root.draft-shown && root.draft-last) { root.compose-focus-tick += 1; } else { shortcuts.focus(); }
+    }
+    function mail-menu-close() { root.mail-menu = []; root.keys-back(); }
     // A menu taken away with its view or by a form gives the keys back too.
     // The draft in the pane keeps them when no menu was open: a message that goes
     // away behind it empties the menus too, and typing must go on.
     property <bool> draft-shown: root.compose-view.open && root.mode != "Settings";
+    // The draft had the keyboard last, not the list or the search box. The keys
+    // of the list do nothing then, wherever the keyboard is.
+    property <bool> draft-last;
+    // Set by the program: the draft in the pane is to get the keyboard, and where.
+    in-out property <string> compose-focus-ask;
+    out property <bool> keys-in-draft: root.draft-shown && (root.draft-last || root.compose-focus-ask != "");
     property <bool> mail-menu-was-open;
     property <bool> flyout-was-open;
     changed mail-menu => {
         if (mail-menu.length == 0) { root.row-menu-index = -1; }
         let was-open = root.mail-menu-was-open;
         root.mail-menu-was-open = mail-menu.length > 0;
-        if ((was-open || !root.draft-shown) && mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if ((was-open || !root.draft-shown) && mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
@@ -1557,14 +1568,14 @@ export component Desktop inherits Window {
         }
         root.mail-menu-pick = root.mail-menu[at];
         root.mail-menu = [];
-        shortcuts.focus();
+        root.keys-back();
         root.mail-command(root.mail-menu-pick);
     }
     function take-row-action(i: int, item: string) {
         let mx = root.mail-menu-x;
         let my = root.mail-menu-y;
         root.mail-menu = [];
-        shortcuts.focus();
+        root.keys-back();
         if (item == "Categorize") {
             root.anchor = mx;
             root.menu-top = clamp(my, 80px, max(80px, root.height - 260px));
@@ -1694,7 +1705,7 @@ export component Desktop inherits Window {
     callback save-all-toggle(int);
     callback save-all-every(bool);
     callback save-all-done(bool);
-    changed save-all-open => { root.kb-nav = false; Tips.dismiss(); if (!root.save-all-open) { shortcuts.focus(); } }
+    changed save-all-open => { root.kb-nav = false; Tips.dismiss(); if (!root.save-all-open) { root.keys-back(); } }
     // The row whose file is being shown. Back puts the keys back on it.
     out property <int> file-return: -1;
     out property <int> file-return-tick;
@@ -1717,7 +1728,7 @@ export component Desktop inherits Window {
         root.file-menu-y = y;
         root.file-menu-index = i;
     }
-    function file-menu-close() { root.file-menu-index = -1; shortcuts.focus(); }
+    function file-menu-close() { root.file-menu-index = -1; root.keys-back(); }
     function file-menu-take(at: int) {
         if (root.attachments[root.file-menu-index].menu[at] == "Preview") { root.file-return = root.file-menu-index; }
         root.attachment(root.attachments[root.file-menu-index].menu[at], root.file-menu-index);
@@ -1861,7 +1872,7 @@ export component Desktop inherits Window {
     changed flyout => {
         let was-open = root.flyout-was-open;
         root.flyout-was-open = flyout.length > 0;
-        if ((was-open || !root.draft-shown) && flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        if ((was-open || !root.draft-shown) && flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -2504,7 +2515,7 @@ export component Desktop inherits Window {
     property <int> hint-at: -1;
     property <bool> hints-open: root.mode == "Mail" && search-input.has-focus && root.search-hints.length > 0;
     changed search-hints => { root.hint-at = -1; }
-    changed search-focused => { root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
+    changed search-focused => { if (root.search-focused) { root.draft-last = false; } root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
@@ -2535,15 +2546,15 @@ export component Desktop inherits Window {
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
     changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
-    changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { shortcuts.focus(); } }
+    changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { root.keys-back(); } }
+    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { root.keys-back(); } }
     changed help-open => {
         root.kb-nav = false;
         Tips.dismiss();
         if (root.help-open) {
             root.cat-menu-open = false;
         } else if (!root.modal-open) {
-            shortcuts.focus();
+            root.keys-back();
         }
     }
     changed notices-open => { root.kb-nav = false; Tips.dismiss(); }
@@ -2564,15 +2575,14 @@ export component Desktop inherits Window {
         if (root.form != "") {
             Modal.pending-restore = "";
         } else {
-            shortcuts.focus();
-            if (root.back-to-draft) {
-                root.back-to-draft = false;
-                if (root.draft-shown) {
-                    // Not to the button the draft was opened with.
-                    Modal.opener = "";
-                    root.compose-focus-tick += 1;
-                }
+            if (root.draft-shown && (root.back-to-draft || root.draft-last)) {
+                // Not to the button the draft or the dialog was opened with.
+                Modal.opener = "";
+                root.compose-focus-tick += 1;
+            } else {
+                shortcuts.focus();
             }
+            root.back-to-draft = false;
             if (Modal.opener != "") {
                 Modal.pending-restore = Modal.opener;
                 Modal.opener = "";
@@ -2586,7 +2596,7 @@ export component Desktop inherits Window {
         Tips.dismiss();
         if (!root.mini-picker-open) {
             root.mini-year-focused = false;
-            if (root.form == "" && !root.cat-manage-open && !root.help-open) { shortcuts.focus(); }
+            if (root.form == "" && !root.cat-manage-open && !root.help-open) { root.keys-back(); }
         }
     }
     // A confirmation is for the version it named.
@@ -2792,6 +2802,18 @@ export component Desktop inherits Window {
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
+            // The ribbon letters are on screen: a letter is for them, also
+            // when the keyboard is in the draft.
+            if (root.key-tips) {
+                root.key-tips-armed = false;
+                if (e.text == Key.Shift || e.text == Key.Control) { return accept; }
+                root.key-tips = false;
+                if (e.text != Key.Escape && e.text != Key.Alt && e.text != Key.F10) {
+                    root.key-tip-command = root.key-tip-typed(e.text);
+                    root.key-tip-tick += 1;
+                }
+                return accept;
+            }
             if (e.text == Key.Escape && root.drag-kind != "") {
                 root.cancel-drag();
                 return accept;
@@ -2813,7 +2835,7 @@ export component Desktop inherits Window {
         // it comes back, Tab may go through them again. Not while the focus
         // is in the menu of a link: the menu is for the link the keys are on.
         changed has-focus => {
-            if (self.has-focus) { root.mail-toured = false; }
+            if (self.has-focus) { root.mail-toured = false; root.draft-last = false; }
             else { root.kb-nav = false; if (root.mail-ring-doc > 0 && root.mail-menu.length == 0) { root.mail-command("Leave links"); } }
         }
         key-released(e) => {
@@ -2827,15 +2849,6 @@ export component Desktop inherits Window {
         }
         key-pressed(e) => {
         root.key-tips-armed = e.text == Key.Alt && !root.key-tips && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.meta;
-        if (root.key-tips) {
-            if (e.text == Key.Shift || e.text == Key.Control) { return accept; }
-            root.key-tips = false;
-            if (e.text != Key.Escape && e.text != Key.Alt && e.text != Key.F10) {
-                root.key-tip-command = root.key-tip-typed(e.text);
-                root.key-tip-tick += 1;
-            }
-            return accept;
-        }
         if (e.text == Key.F10 && root.key-tips-allowed && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) {
             Tips.dismiss(); root.flyout = []; root.key-tips = true;
             return accept;
@@ -2863,22 +2876,22 @@ export component Desktop inherits Window {
         }
         // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
         // Down turn the page; Esc lets go of the rules picked together.
-        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
+        if root.mode == "Rules" && !root.keys-in-draft && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
             if Keys.latin(e.text) == "a" { root.cmd("Select all rules"); return accept; }
             if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
             if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
         }
-        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.rule-marked > 1 && e.text == Key.Escape {
+        if root.mode == "Rules" && !root.keys-in-draft && root.form == "" && !search-input.has-focus && root.rule-marked > 1 && e.text == Key.Escape {
             root.cmd("Clear rule selection"); return accept;
         }
-        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.picked >= 0 && root.picked < root.rows.length
+        if root.mode == "Rules" && !root.keys-in-draft && root.form == "" && !search-input.has-focus && root.picked >= 0 && root.picked < root.rows.length
             && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
             if e.text == Key.Return { Modal.opener = ""; Modal.pending-restore = ""; root.open-rule(root.picked); return accept; }
             if e.text == " " && root.rows[root.picked].rule-source { root.rule-group(root.picked, "toggle"); return accept; }
             if e.text == Key.LeftArrow { root.rule-group(root.picked, Dir.rtl ? "expand" : "collapse"); return accept; }
             if e.text == Key.RightArrow { root.rule-group(root.picked, Dir.rtl ? "collapse" : "expand"); return accept; }
         }
-        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
+        if root.mode == "Rules" && !root.keys-in-draft && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
             if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
@@ -2917,7 +2930,7 @@ export component Desktop inherits Window {
                 if (e.text == Key.Escape) { root.mail-command("Leave links"); return accept; }
             }
         }
-        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+        if (root.mode == "Mail" && !root.keys-in-draft && root.form == "" && !root.help-open && !root.cat-manage-open
             && !search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && root.mail-ring-doc == 0
             && (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10))) {
             let target = root.selection-cursor >= 0 && root.selection-cursor < root.rows.length
@@ -2944,7 +2957,7 @@ export component Desktop inherits Window {
             if (e.text == Key.Escape) { root.close-category-dialog(); }
             return accept;
         }
-        if (root.mode == "Mail" && !root.modal-open && !search-input.has-focus
+        if (root.mode == "Mail" && !root.keys-in-draft && !root.modal-open && !search-input.has-focus
             && !e.modifiers.alt
             && (e.text == Key.UpArrow || e.text == Key.DownArrow
                 || (!e.modifiers.control && !e.modifiers.shift
@@ -5895,6 +5908,9 @@ export component Desktop inherits Window {
                     x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 5px;
                     view: root.compose-view;
                     focus-tick: root.compose-focus-tick;
+                    focus-ask <=> root.compose-focus-ask;
+                    may-take-keys: !root.modal-open;
+                    writing <=> root.draft-last;
                     tabs: root.compose-tabs;
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;
@@ -6038,7 +6054,7 @@ export component Desktop inherits Window {
         printable(text) => { return root.menu-character(text); }
         search(text,index) => { return root.menu-search(text,index,false); }
         menu-id: root.menu-name; current <=> root.menu-index; top: root.menu-top;
-        close => { Tips.dismiss(); root.flyout = []; shortcuts.focus(); }
+        close => { Tips.dismiss(); root.flyout = []; root.keys-back(); }
         activate(i) => {
             if (root.menu-enabled(i)) { root.activate-menu-item(i < root.flyout.length ? root.flyout[i] : root.picture-menu-command); }
         }
@@ -7848,21 +7864,21 @@ export component Desktop inherits Window {
 
     // Held calendar invitations from people the user doesn't know (SEC-21).
     if root.cal-held-open: Rectangle { y: 38px; height: parent.height - 38px; background: #0006;
-        TouchArea { clicked => { root.cal-held-open = false; shortcuts.focus(); } }
+        TouchArea { clicked => { root.cal-held-open = false; root.keys-back(); } }
         FloatingCard { width: min(560px, parent.width - 60px); height: min(520px, parent.height - 60px); background: Colors.paper; border-radius: 8px; border-color: Colors.edge; border-width: 1px;
             viewport-width: parent.width; viewport-height: parent.height;
             drag-state(active) => { root.dialog-drag(active); }
             held-keys := FocusScope {
                 init => { self.focus(); }
                 key-pressed(e) => {
-                    if (e.text == Key.Escape) { root.cal-held-open = false; shortcuts.focus(); return accept; }
+                    if (e.text == Key.Escape) { root.cal-held-open = false; root.keys-back(); return accept; }
                     return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
                 }
             }
             VerticalLayout { padding: 20px; spacing: 10px;
                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height: 34px; spacing: 8px;
                     Label { text: @tr("Invitations from people you don't know"); font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
-                    Action { modal: true; text: @tr("Close"); hint: @tr("Close invitations list"); trigger => { root.cal-held-open = false; shortcuts.focus(); } }
+                    Action { modal: true; text: @tr("Close"); hint: @tr("Close invitations list"); trigger => { root.cal-held-open = false; root.keys-back(); } }
                 }
                 Text {
                     text: @tr("These invitations are kept out of your calendar and reminders until you accept them. Nothing is changed on the server until you choose an answer.");
@@ -7898,7 +7914,7 @@ export component Desktop inherits Window {
             VerticalLayout{padding:20px;spacing:10px;
                 FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:38px;
                     Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{modal:true;text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;shortcuts.focus();}}
+                    Action{modal:true;text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;root.keys-back();}}
                 }
                 ScrollView{content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{alignment:start;spacing:6px;
@@ -7978,14 +7994,14 @@ export component Desktop inherits Window {
 
     // The open-source licences, read-only. Escape, Close or a click outside closes them.
     if root.notices-open: Rectangle {y:38px;height:parent.height - 38px;background:#0006;
-        TouchArea { clicked => { root.notices-open = false; shortcuts.focus(); } }
+        TouchArea { clicked => { root.notices-open = false; root.keys-back(); } }
         FloatingCard { width:min(760px,parent.width - 60px);height:parent.height - 60px;background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             viewport-width: parent.width; viewport-height: parent.height;
             drag-state(active) => { root.dialog-drag(active); }
             notice-keys := FocusScope {
                 init => { self.focus(); }
                 key-pressed(e) => {
-                    if (e.text == Key.Escape) { root.notices-open = false; shortcuts.focus(); return accept; }
+                    if (e.text == Key.Escape) { root.notices-open = false; root.keys-back(); return accept; }
                     if (e.text == Key.PageDown || e.text == Key.DownArrow || e.text == Key.End) {
                         notice-list.content-y = max(notice-list.visible-height - notice-list.content-height,
                             e.text == Key.End ? -1000000000px : notice-list.content-y - (e.text == Key.PageDown ? notice-list.visible-height - 40px : 40px));
@@ -8002,7 +8018,7 @@ export component Desktop inherits Window {
             VerticalLayout{padding:20px;spacing:10px;
                 FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:38px;spacing:8px;
                     Label{text:@tr("Open-source licences");font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{modal:true;text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;shortcuts.focus();}}
+                    Action{modal:true;text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;root.keys-back();}}
                 }
                 // The texts are English, so they read left to right in every language.
                 Rectangle { vertical-stretch: 1;
