@@ -452,7 +452,7 @@ fn setup(target: &str, test: bool) -> Result {
     if test {
         // Run tests AFTER the shipped setup binary is copied to `dist/`,
         // enabling Slint debug info ONLY for test-time ElementHandle checks.
-        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup"]);
+        let mut t = cmd(&cargo, &["test", "--release", "--locked", "-p", "maktab-setup", "-p", "maktab-install"]);
         t.arg("--manifest-path")
             .arg(&kit_manifest)
             .arg("--target-dir")
@@ -635,6 +635,7 @@ fi
             ("0.6.60", "BAREED_LEGACY_SETUP_60"),
             ("0.6.61", "BAREED_LEGACY_SETUP_61"),
             ("0.6.64", "BAREED_LEGACY_SETUP_64"),
+            ("0.6.65", "BAREED_LEGACY_SETUP_65"),
         ];
         releases.retain(|(old, var)| require_all_legacy || env::var_os(var).is_some() || *old == "0.6.33");
         // Two at a time: each has a home of its own and mostly waits.
@@ -720,6 +721,10 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
     if receipted && !receipt.is_file() {
         return Err("Missing released Bareed receipt".into());
     }
+    // The first release whose own setup records its files.
+    if !mac && old == "0.6.65" && legacy.is_some() && !current.join(".maktab-manifest").is_file() {
+        return Err("Missing released file record".into());
+    }
     if !mac { fs::write(current.join("personal-note.txt"), b"keep this note")?; }
     let old_image = base.join(".bareed-previous").join(relative);
     // Setup carries the note over. Nothing needs reporting, so it must end
@@ -776,6 +781,13 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
         desktop.clone()
     };
     let wanted = fs::read(&custom)?;
+    let launcher = base.join(".bareed-recover");
+    if !mac && old == "0.6.65" {
+        // As after an update that stopped right after the swap: the menu entry
+        // still starts the old program. Setup must renew it without a word.
+        fs::remove_file(&launcher)?;
+        fs::copy(&old_image, &launcher)?;
+    }
     let mut update = start_update(setup, h, &data, version, &log)?;
     let start = Instant::now();
     let notice = loop {
@@ -810,6 +822,9 @@ fn legacy_upgrade(setup: &Path, target: &str, version: &str, old: &str, fixture:
             }
             if fs::read(&desktop)? != wanted {
                 return Err("Setup changed the user's menu entry".into());
+            }
+            if sha256(&launcher)? != sha256(&current.join(relative))? {
+                return Err("The menu entry still starts the old version".into());
             }
         }
         #[cfg(target_os = "linux")]
@@ -1577,7 +1592,7 @@ mod tests {
             assert_eq!(args, vec!["--update"], "{old}");
             assert!(unlink, "{old} drops staged TempPath after spawn");
         }
-        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64"] {
+        for modern in ["0.6.35", "0.6.57", "0.6.58", "0.6.60", "0.6.61", "0.6.64", "0.6.65"] {
             let (args, unlink) = legacy_update_args(modern, "deadbeef:123");
             assert_eq!(args, vec!["--update", "en", "Dark", "deadbeef:123"], "{modern}");
             assert!(!unlink, "{modern} keeps staged setup for digest verification");
