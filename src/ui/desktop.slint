@@ -2477,6 +2477,8 @@ export component Desktop inherits Window {
     // Mail left out of a search by size or file name because that is not known yet.
     in property <bool> search-sizes-unknown;
     in property <bool> search-files-unknown;
+    // Files whose text Bareed has not read yet.
+    in property <bool> search-files-unread;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -3497,6 +3499,9 @@ export component Desktop inherits Window {
                     }
                     if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    }
+                    if root.search-files-unread && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: @tr("Results may be incomplete: Bareed has not read the text of some attachments yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }

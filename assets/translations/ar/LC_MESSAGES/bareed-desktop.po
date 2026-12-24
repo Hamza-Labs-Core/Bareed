@@ -1808,6 +1808,12 @@ msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرس
 msgid "Results may be incomplete: the attachments of some messages are not listed yet."
 msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
 
+msgid "Results may be incomplete: Bareed has not read the text of some attachments yet."
+msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد نص بعض المرفقات بعد."
+
+msgid "In {}: {}"
+msgstr "في {}: {}"
+
 msgid "The search \"{}\" is saved again."
 msgstr "عاد البحث «{}» إلى عمليات البحث المحفوظة."
 

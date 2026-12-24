@@ -12,6 +12,7 @@ mod compose;
 mod compose_pane;
 mod compose_recipients;
 mod drop_down;
+mod file_search;
 mod focused;
 mod hijri;
 mod holders;
@@ -2542,6 +2543,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             }
                         }
                     }
+                    file_search::run(&indexer, &cancelled);
                 });
                 let settings_store = Arc::downgrade(&store);
                 let settings_ui = ui.as_weak();

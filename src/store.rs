@@ -178,6 +178,9 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "correspondent",
     "cursor",
     "favorite-folders",
+    "filemark",
+    "filequeue",
+    "filetext",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -1216,6 +1219,8 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod file_text;
+pub use file_text::Waiting;
 mod folders;
 pub mod local;
 mod mail_sorts;
@@ -4279,9 +4284,10 @@ impl Store {
         }
         let sort = sort_key(list_stamp(msg));
         let primary = key(&["searchb", account, &val(msg, "/folder"), &sort, id]);
-        Ok(tx
-            .get(primary)?
-            .is_some_and(|raw| crate::body_index::bloom_brief_tag(&raw) == Some(expected_tag)))
+        let Some(raw) = tx.get(primary)?.filter(|raw| crate::body_index::bloom_brief_tag(raw) == Some(expected_tag)) else {
+            return Ok(false);
+        };
+        Ok(crate::body_index::covers_files(&raw) || !self.has_file_text(tx, account, id)?)
     }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
@@ -5488,7 +5494,8 @@ impl Store {
             }
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
-                let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+                let files = self.indexed_file_text(&tx, account, id, msg)?;
+                let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag);
                 for k in body_keys {
                     tx.put(k, &bloom)?;
                 }
@@ -5522,6 +5529,21 @@ impl Store {
                         k[brief_prefix.len()..].into(),
                         crate::body_index::brief_fingerprint(&v),
                     );
+                }
+            }
+        }
+        // An earlier version knows nothing of the text of files: it indexes a
+        // message without it, and leaves it behind when it deletes one.
+        self.drop_lost_file_text(&|end| brief_tags.contains_key(end))?;
+        let mut with_files: std::collections::HashSet<Box<[u8]>> = std::collections::HashSet::new();
+        {
+            let prefix = key(&["filemark"]);
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            for row in snap.iterator_opt(IteratorMode::Start, opts) {
+                let (k, v) = row?;
+                if v.first() == Some(&1) {
+                    with_files.insert(k[prefix.len()..].into());
                 }
             }
         }
@@ -5594,7 +5616,8 @@ impl Store {
                             lookup_buf.extend_from_slice(parts[4]);
                             let expected = brief_tags.get(lookup_buf.as_slice()).copied();
                             let actual = crate::body_index::bloom_brief_tag(sv);
-                            if expected.is_none() || actual != expected {
+                            let files = with_files.contains(lookup_buf.as_slice()) && !crate::body_index::covers_files(sv);
+                            if expected.is_none() || actual != expected || files {
                                 dirty.insert((
                                     String::from_utf8_lossy(parts[1]).into_owned(),
                                     String::from_utf8_lossy(parts[4]).into_owned(),
@@ -7406,6 +7429,11 @@ impl Store {
             }
             None => msg,
         };
+        // Read before the message leaves the index below.
+        let kept_bloom = match old {
+            Some(old) => self.reusable_bloom(tx, account, id, old, msg)?,
+            None => None,
+        };
         if let Some(old) = old {
             let meta_changed = [
                 "folder",
@@ -7504,10 +7532,14 @@ impl Store {
                 tx.delete(unsized_key)?;
             }
         }
+        let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
+        let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
-            let base = crate::body_index::base_hmac(&self.search_key);
-            let bloom = crate::body_index::build_body_bloom(&base, account, id, msg, brief_tag);
+            let bloom = kept_bloom.unwrap_or_else(|| {
+                let base = crate::body_index::base_hmac(&self.search_key);
+                crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag)
+            });
             for k in body_keys {
                 tx.put(k, &bloom)?;
             }
@@ -8728,7 +8760,13 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let mut missing = Missing { indexing: !body_ready && filter.searches_body(), ..Default::default() };
+        let mut missing = Missing {
+            indexing: !body_ready && filter.searches_body(),
+            reading: filter.searches_words() && self.files_waiting(account),
+            ..Default::default()
+        };
+        let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
+        let files = |id: &str| self.file_texts(&stored, account, id);
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -8939,7 +8977,7 @@ impl Store {
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
                             // One that can't be told is counted below.
-                            let look = search_more::Look { whole: &whole, guesses };
+                            let look = search_more::Look { whole: &whole, files: &files, guesses };
                             if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
@@ -9032,7 +9070,7 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, guesses })?;
+            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses })?;
             if told == Told::No {
                 continue;
             }
@@ -9111,6 +9149,9 @@ impl Store {
                     out.push(entry);
                 }
             }
+        }
+        for entry in &mut out {
+            self.show_file_found(&stored, account, filter, entry)?;
         }
         Ok((out, missing))
     }
@@ -9199,7 +9240,7 @@ impl Store {
         until: Option<i64>,
         look: &search_more::Look,
     ) -> Result<Told> {
-        if !self.matches_terms(f, v, from, until, look.whole)? {
+        if !self.matches_terms(f, v, from, until, look)? {
             return Ok(Told::No);
         }
         search_more::sizes_and_names(f, v, look)?.and(|| self.matches_groups(f, v, look))
@@ -9210,8 +9251,9 @@ impl Store {
         v: &Value,
         from: Option<i64>,
         until: Option<i64>,
-        whole: &dyn Fn(&str) -> Result<Option<Value>>,
+        look: &search_more::Look,
     ) -> Result<bool> {
+        let whole = look.whole;
         let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
             && (!f.flagged || v["flagged"] == true)
             && (!f.important || crate::list_sort::parse_importance(&val(v, "/importance")) == 1);
@@ -9246,10 +9288,19 @@ impl Store {
             } else {
                 crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
             };
-            let brief_words_ok = f.words.iter().all(|w| {
+            let in_brief = |w: &String| {
                 title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
-            });
+            };
+            let mut brief_words_ok = f.words.iter().all(in_brief);
             let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
+            // The words inside the message's files, which are read before the
+            // message itself: they are far smaller than the files it holds.
+            let mut files: Vec<String> = vec![];
+            if !brief_words_ok && !pending_purge {
+                files = (look.files)(&val(v, "/id"))?.iter().map(|(_, text)| crate::search::normalize(text)).collect();
+                brief_words_ok =
+                    !files.is_empty() && f.words.iter().all(|w| in_brief(w) || files.iter().any(|t| t.contains(w)));
+            }
             if !(brief_words_ok && brief_body_ok) {
                 if pending_purge {
                     ok = false;
@@ -9265,7 +9316,11 @@ impl Store {
                     } else {
                         let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
                         ok = f.words.iter().all(|w| {
-                            title.contains(w) || sender.contains(w) || address.contains(w) || body.contains(w)
+                            title.contains(w)
+                                || sender.contains(w)
+                                || address.contains(w)
+                                || body.contains(w)
+                                || files.iter().any(|t| t.contains(w))
                         }) && f.body.iter().all(|w| body.contains(w));
                     }
                 }
@@ -16151,6 +16206,7 @@ impl Store {
         tx.delete(key(&["recheck", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["body-reindex", account, id]))?;
+        self.drop_file_text(tx, account, id)?;
         ctx.dirty_deletes.insert((account.to_owned(), id.to_owned()));
         Ok(())
     }

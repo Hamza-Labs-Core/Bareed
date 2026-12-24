@@ -15,6 +15,7 @@ use super::{
     Engine, Facts, Frame, Kind, Mark, Opener, Refusal, Spot, Target, View, DRAW_TIMEOUT, FIND_LIMIT, MAX_BYTES,
     MAX_PIXELS, OPEN_TIMEOUT, TEXT_LIMIT, TEXT_TIMEOUT,
 };
+use super::reading::{READ_LIMIT, READ_TIMEOUT};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -56,6 +57,7 @@ const HIT: u8 = 3;
 const SELECT: u8 = 4;
 const FIND: u8 = 5;
 const CANCEL: u8 = 6;
+const WORDS: u8 = 7;
 
 /// A message being written: four bytes of length, one of kind, the rest.
 struct Out(Vec<u8>);
@@ -504,6 +506,20 @@ fn answer(
             out.u32(hits.len().min(FIND_LIMIT) as u32);
             for hit in hits.iter().take(FIND_LIMIT) {
                 put_marks(&mut out, hit);
+            }
+        }
+        WORDS => {
+            let engine = engine.as_ref()?;
+            match catch_unwind(AssertUnwindSafe(|| engine.words(cancel))).unwrap_or(Err(Refusal::Unreadable)) {
+                Ok((text, more)) => {
+                    out.flag(true);
+                    out.flag(more || text.len() > READ_LIMIT);
+                    out.bytes(clipped(&text, READ_LIMIT).as_bytes());
+                }
+                Err(refusal) => {
+                    out.flag(false);
+                    put_refusal(&mut out, refusal);
+                }
             }
         }
         _ => return None,
@@ -2284,6 +2300,19 @@ impl Engine for Remote {
             Some((hits, more))
         })();
         read.or_else(|| self.distrust().ok()).unwrap_or_default()
+    }
+
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+        let answer = self.ask(Out::new(WORDS), READ_TIMEOUT + GRACE, Some(cancel))?;
+        let mut input = In(&answer[1..]);
+        match input.flag() {
+            Some(true) => match (input.flag(), input.text()) {
+                (Some(more), Some(text)) => Ok((clipped(text, READ_LIMIT).to_owned(), more || text.len() > READ_LIMIT)),
+                _ => self.distrust(),
+            },
+            Some(false) => Err(get_refusal(&mut input).unwrap_or(Refusal::Unreadable)),
+            None => self.distrust(),
+        }
     }
 }
 

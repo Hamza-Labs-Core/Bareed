@@ -44,7 +44,7 @@ Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to 
 ## Search
 
 1. Press <kbd>Ctrl+E</kbd> or <kbd>F3</kbd>, or click the search box in the title bar.
-2. Type words. Every word must appear in the subject, the sender, the address or the body.
+2. Type words. Every word must appear in the subject, the sender, the address, the body or an attachment.
 3. Press <kbd>Esc</kbd> to leave the search.
 
 Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear.
@@ -91,6 +91,16 @@ Put words in double quotes to find them together, such as `subject:"quarterly re
 Every term must match. Write `OR` in capitals between two terms to accept either: `from:ann OR from:sam budget` finds mail about the budget from Ann or from Sam. Write `NOT` or a minus sign before a term to leave out what it matches: `budget -from:ann`.
 
 Bareed marks what it found in the results and in the open message. Messages with simple formatting are not marked.
+
+### Words inside attachments
+
+Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, PDFs, drawings, web pages, saved messages and text files. The result shows the name of the file and the words around the match.
+
+- Bareed reads the files on this computer, in the background, a while after they arrive. Their text is stored encrypted with your mail and never leaves the computer.
+- Microsoft and Proton attachments that you have not downloaded yet can't be read. Open the message and download them first.
+- Pictures, scanned pages, files with a password and the older .doc, .xls and .ppt files are not read. From a very long file, only the first part is.
+- Until every file has been read, a note above the results says that some mail may be missing.
+- `body:` and `subject:` don't look inside attachments. `filename:` looks for the name of one.
 
 ### Search every mailbox
 

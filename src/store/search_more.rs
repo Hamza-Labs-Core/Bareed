@@ -12,15 +12,18 @@ pub struct Missing {
     pub sizes: bool,
     /// The files of some messages are not listed yet.
     pub files: bool,
+    /// The text of some files has not been read yet.
+    pub reading: bool,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true };
+    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false };
+    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
             sizes: self.sizes || other.sizes,
             files: self.files || other.files,
+            reading: self.reading || other.reading,
         }
     }
     pub fn any(self) -> bool {
@@ -67,6 +70,8 @@ impl Told {
 /// How a search reads what a summary does not say.
 pub(super) struct Look<'a> {
     pub whole: Whole<'a>,
+    /// The names and texts of a message's files, as far as they were read.
+    pub files: &'a dyn Fn(&str) -> Result<Vec<(String, String)>>,
     /// Whether an older summary's size may be a guess.
     pub guesses: bool,
 }

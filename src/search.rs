@@ -144,6 +144,10 @@ impl Filter {
     pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.raw_indexed.iter()
     }
+    /// Whether free words are asked for, which are looked for inside files too.
+    pub fn searches_words(&self) -> bool {
+        !self.words.is_empty() || self.nested().any(Filter::searches_words)
+    }
     /// Whether this filter searches inside message bodies (free words or `body:`).
     pub fn searches_body(&self) -> bool {
         !self.words.is_empty() || !self.body.is_empty() || self.nested().any(Filter::searches_body)

@@ -16,6 +16,7 @@ pub mod engines;
 #[cfg(windows)]
 mod leftovers;
 pub mod msg;
+pub mod reading;
 pub mod text;
 
 /// The largest file Bareed shows.
@@ -533,6 +534,11 @@ pub trait Engine {
     fn find(&self, _query: &str, _cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
         (Vec::new(), false)
     }
+    /// All the words of the file, for the search, and whether there are more
+    /// than it gives. See [`reading`].
+    fn words(&self, _cancel: &AtomicBool) -> Result<(String, bool), Refusal> {
+        Ok((String::new(), false))
+    }
 }
 
 /// Opens a file of a kind. Runs on the engine thread.
@@ -665,6 +671,11 @@ impl Room {
         }
         *used = used.saturating_add(weight);
         Some(Pass { room: self, weight })
+    }
+
+    /// Whether any file is open now.
+    fn busy(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) > 0
     }
 
     /// What the files open now are counted as using.

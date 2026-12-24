@@ -847,7 +847,7 @@ fn the_engines_bring_no_network_browser_or_window_code() {
 
 #[test]
 fn the_viewer_code_has_no_path_to_the_disk_the_network_or_another_program() {
-    for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs"))] {
+    for (file, source) in [("viewers.rs", include_str!("../viewers.rs")), ("viewers/engines.rs", include_str!("engines.rs")), ("viewers/reading.rs", include_str!("reading.rs"))] {
         // The check every link in Bareed passes, which asks nobody: the one
         // thing taken from there.
         let source = source.replace("crate::provider::net::clean_link(", "clean_link(");
@@ -1345,6 +1345,75 @@ fn every_family_is_read_and_drawn_in_a_process_of_its_own() {
             assert!(!frame.rgba.chunks_exact(4).all(|pixel| pixel == first), "{name} was drawn blank");
         }
     }
+}
+
+#[test]
+fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
+    let mut files = samples();
+    files.push(("b.csv", "Item,Price\nبرتقال,12.5\n".as_bytes().to_vec()));
+    files.push((
+        "b.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><g><text x="10" y="40">Hello</text></g></svg>"#
+            .to_vec(),
+    ));
+    for (name, bytes) in files {
+        let kind = detect(name, &bytes).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let opener = child::opener(child::Options::new(closed.clone()));
+        let (text, more) = reading::read_words_with(opener, closed, kind, name, bytes, &|| false)
+            .unwrap_or_else(|refusal| panic!("{name} was not read: {refusal:?}"));
+        let words: &[&str] = match name {
+            // A picture of a page has no words to read.
+            "a.pdf" | "a.png" | "a.jpg" => &[],
+            // Which font an SVG's text gets depends on the computer; without
+            // one the engine leaves the text out.
+            "b.svg" => &[],
+            "a.xlsx" | "a.xlsm" => &["41", "42"],
+            "a.vsdx" | "a.drawio" => &["Hello"],
+            "b.csv" => &["Item", "برتقال", "12.5"],
+            _ => &["Hello", "Bareed"],
+        };
+        for word in words {
+            assert!(text.contains(word), "{name} has no {word}: {text:?}");
+        }
+        assert!(!text.contains(['\n', '\r', '\t']) && !text.contains("  "), "{name}: {text:?}");
+        assert!(!more, "{name}");
+    }
+}
+
+#[test]
+fn words_are_gathered_in_one_line_and_within_limits() {
+    let go = AtomicBool::new(false);
+    let mut words = reading::Words::new(&go);
+    assert!(words.add("  one\n two\u{0}") && words.add("three"));
+    // Arabic letters as a PDF draws them, and two Latin letters drawn as one.
+    assert!(words.add("\u{fe91}\u{feae}\u{fef3}\u{feaa} o\u{fb03}ce"));
+    assert_eq!(words.done(), ("one two three بريد office".into(), false));
+    let mut words = reading::Words::new(&go);
+    assert!(!words.add(&"é".repeat(reading::READ_LIMIT)));
+    assert!(!words.add("more"));
+    let (text, more) = words.done();
+    assert!(more && text.len() <= reading::READ_LIMIT && text.len() > reading::READ_LIMIT - 4);
+    let stopped = AtomicBool::new(true);
+    let mut words = reading::Words::new(&stopped);
+    assert!(!words.add("late"));
+    assert_eq!(words.done(), (String::new(), true));
+}
+
+#[test]
+fn reading_words_ends_when_bareed_closes_and_a_broken_engine_is_a_refusal() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let slow: Opener = Box::new(|_, _, _| {
+        std::thread::sleep(Duration::from_secs(5));
+        Err(Refusal::Unreadable)
+    });
+    let started = Instant::now();
+    let read = reading::read_words_with(slow, closed.clone(), Kind::Pdf, "a.pdf", vec![], &|| true);
+    assert_eq!(read, Err(Refusal::Cancelled));
+    assert!(closed.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(4));
+    let broken: Opener = Box::new(|_, _, _| panic!("a broken file"));
+    let read = reading::read_words_with(broken, closed, Kind::Pdf, "a.pdf", vec![], &|| false);
+    assert_eq!(read, Err(Refusal::Unreadable));
 }
 
 #[test]
