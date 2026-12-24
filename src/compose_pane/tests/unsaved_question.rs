@@ -964,6 +964,7 @@ fn a_draft_that_cannot_be_saved_is_missing_when_the_session_ends() {
     handle_field_edited(id, "subject", "Kept here");
     assert!(!session_ends(&jobs, |_| Err("disk full".into())));
     assert_eq!(jobs.borrow().len(), 1, "it is not tried again and again");
+    assert_eq!(with_session(id, |s| s.left_behind()).unwrap(), Some("it could not be saved"));
     assert_eq!(with_session(id, |s| s.subject.clone()).unwrap(), "Kept here");
     assert!(has_unsaved_drafts());
 }

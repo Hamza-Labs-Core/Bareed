@@ -846,6 +846,24 @@ impl DraftSession {
             || self.key_change.is_some()
     }
 
+    /// Why the end of the session leaves something of this draft behind, if it does.
+    /// It goes to the log, so it says nothing about the message.
+    fn left_behind(&self) -> Option<&'static str> {
+        if !self.has_unsaved_work() {
+            None
+        } else if self.lifecycle.has_active_io() {
+            Some("it was still being saved")
+        } else if self.key_change.is_some() {
+            Some("it waits for an answer about a changed key")
+        } else if self.lifecycle.is_dirty() && self.is_signature() {
+            Some("a signature is only saved by its author")
+        } else if self.lifecycle.is_dirty() {
+            Some("it could not be saved")
+        } else {
+            Some("a file was still being attached")
+        }
+    }
+
     /// True if discarding this draft would lose user input or attachments (including
     /// files currently being read/attached off-thread, Q5).
     pub fn would_lose_content(&self) -> bool {
@@ -2147,9 +2165,11 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
     let start = Instant::now();
     // In the middle of a command, the last automatic save is what is left.
     if SESSIONS.with(|s| s.try_borrow_mut().is_err()) {
+        note("the open drafts were in use");
         return false;
     }
     let fits = finish_compositions();
+    let mut in_time = true;
     let mut tried = Vec::new();
     loop {
         // Asked first: a job that ends after this is heard in the next round.
@@ -2163,11 +2183,28 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
             break;
         }
         if start.elapsed() >= left {
-            return false;
+            note(&format!("the time was over after {} ms", start.elapsed().as_millis()));
+            in_time = false;
+            break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    fits && !SESSIONS.with(|s| s.borrow().iter().any(DraftSession::has_unsaved_work))
+    if !fits {
+        note("an unfinished word made a draft too large");
+    }
+    let behind: Vec<_> = SESSIONS.with(|s| s.borrow().iter().filter_map(DraftSession::left_behind).collect());
+    for why in &behind {
+        note(&format!("a draft is not in Drafts: {why}"));
+    }
+    fits && in_time && behind.is_empty()
+}
+
+/// Writes to standard error, for whoever looks into a draft that was lost. Never what is
+/// in a message, an address or a path. Standard error may be closed, and `eprintln!`
+/// would panic then.
+pub fn note(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "Bareed E_DRAFT: {what}.");
 }
 
 /// Whether a draft has a job whose end it has not heard of.

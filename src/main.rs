@@ -512,7 +512,10 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
                 jobs::execute(&store, &account, req)
             }))
             .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
-            .map_err(|e| e.to_string());
+            .map_err(|e| {
+                compose_pane::note(&format!("a save or send failed: {}", failure_kind(e.as_ref())));
+                e.to_string()
+            });
             compose_done().push_back(ComposeDone {
                 session_id,
                 op,
@@ -531,6 +534,37 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
             }
         });
     })
+}
+/// What went wrong with a job of a draft, for the log. The error itself can name a file or
+/// an address, so only its kind and texts that are always the same are told.
+fn failure_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if error.is::<rocksdb::Error>() {
+        return "the mailbox database refused it";
+    }
+    if error.is::<std::io::Error>() {
+        return "local storage refused it";
+    }
+    let text = error.to_string();
+    [
+        "Account not found",
+        "Draft no longer exists.",
+        store::STALE_DRAFT,
+        "Malformed draft.",
+        "Background task failed unexpectedly.",
+    ]
+    .into_iter()
+    .find(|known| text == i18n::tr_str(known))
+    .unwrap_or("another reason, which the window shows")
+}
+#[test]
+fn the_log_tells_why_a_draft_was_not_saved_and_nothing_private() {
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+    let gone = store::terminal_err(i18n::tr("Account not found"));
+    assert_eq!(failure_kind(gone.as_ref()), "Account not found");
+    let private: Box<dyn std::error::Error> = "Cannot reach ann@example.test".into();
+    assert!(!failure_kind(private.as_ref()).contains("ann"));
+    let path: Box<dyn std::error::Error> = std::io::Error::other("/home/ann/mail").into();
+    assert_eq!(failure_kind(path.as_ref()), "local storage refused it");
 }
 /// Tells the window about the jobs of drafts that ended, in their order.
 fn tell_compose_done(ui: &Desktop) {
@@ -568,7 +602,10 @@ fn tell_compose_done(ui: &Desktop) {
 /// once. Whether nothing is missing when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
     // In the middle of a command, the last automatic save is what is left.
+    // To wait does not help: that command is further down on this same thread, and goes on
+    // only after this returns. Windows asks a second time.
     if STATE.with(|cell| cell.try_borrow_mut().is_err()) {
+        compose_pane::note("a command of the app was still running");
         return false;
     }
     compose_pane::keep_for_shutdown(

@@ -65,6 +65,9 @@ mod own_program {
     use std::{env, ffi::OsString, fs, os::unix::process::ExitStatusExt, path::Path, process::Command, sync::mpsc};
 
     const LAST: &str = "Written just before the end";
+    /// Not the built-in "sample": the app takes that one off the list of accounts whenever
+    /// it opens a mailbox, and refuses to save a draft for an account that is gone.
+    const ACCOUNT: &str = "mine";
 
     fn place(name: &str) -> PathBuf {
         env::var_os(name).expect(name).into()
@@ -129,7 +132,9 @@ mod own_program {
     }
 
     fn app(profile: &Path) {
-        Store::open_profile(profile, true).unwrap().seed().unwrap();
+        let account = json!({"id": ACCOUNT, "email": "me@example.test", "provider": "sample",
+            "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]});
+        Store::open_profile(profile, true).unwrap().save_config(ACCOUNT, &account).unwrap();
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_millis(100));
             let (tell, hear) = mpsc::channel();
@@ -154,7 +159,10 @@ mod own_program {
         let open = crate::DB.with(|db| db.borrow().is_some())
             && crate::STATE.with(|state| state.try_borrow().is_ok_and(|state| state.is_some()));
         if open {
-            let id = open_draft(sample_draft(), None);
+            let account = crate::DB.with(|db| db.borrow().as_ref().unwrap().try_config(ACCOUNT).unwrap());
+            assert!(account.is_some(), "the account is gone, as no account of a person is");
+            let init = DraftInit { to: "bob@example.test".into(), ..sample_init(ACCOUNT, "sample") };
+            let id = open_draft(init, None);
             handle_field_edited(id, "subject", LAST);
         }
         open
@@ -162,10 +170,10 @@ mod own_program {
 
     fn look(profile: &Path) {
         let store = Store::open_profile(profile, true).unwrap();
-        let drafts = store.items("sample", "drafts", "", 0, &|| false).unwrap();
+        let drafts = store.items(ACCOUNT, "drafts", "", 0, &|| false).unwrap();
         let subjects: Vec<_> = drafts
             .iter()
-            .map(|d| store.record("sample", "drafts", &d.id).unwrap()["subject"].clone())
+            .map(|d| store.record(ACCOUNT, "drafts", &d.id).unwrap()["subject"].clone())
             .collect();
         assert_eq!(subjects, [LAST]);
     }
