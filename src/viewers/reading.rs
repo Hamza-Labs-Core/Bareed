@@ -81,8 +81,26 @@ pub fn read_words(
         return Err(Refusal::Busy);
     }
     let closed = Arc::new(AtomicBool::new(false));
-    let options = child::Options { background: true, ..child::Options::new(closed.clone()) };
-    read_words_with(child::opener(options), closed, kind, name, bytes, &|| cancelled() || engines_room().busy())
+    let options = child::Options { background: true, ..child::Options::new(closed) };
+    read_words_in(options, kind, name, bytes, &|| cancelled() || engines_room().busy())
+}
+
+/// As [`read_words`], in a process started with `options`. One that ended
+/// before it answered counts as [`Refusal::TooSlow`] and not as a damaged
+/// file: the end of the session may have ended it, so the file is worth
+/// another try.
+pub fn read_words_in(
+    options: child::Options,
+    kind: Kind,
+    name: &str,
+    bytes: Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(String, bool), Refusal> {
+    let (closed, died) = (options.closed.clone(), options.died.clone());
+    match read_words_with(child::opener(options), closed, kind, name, bytes, cancelled) {
+        Err(Refusal::Unreadable) if died.load(Ordering::Relaxed) => Err(Refusal::TooSlow),
+        read => read,
+    }
 }
 
 /// As [`read_words`], with the engine given. `closed` ends it.

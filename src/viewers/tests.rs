@@ -1293,7 +1293,7 @@ fn separate(
 ) -> (Session, mpsc::Receiver<Event>, Arc<AtomicBool>) {
     let closed = Arc::new(AtomicBool::new(false));
     let gone = Arc::new(AtomicBool::new(false));
-    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode, background: false });
+    let opener = child::opener(child::Options { limits, gone: gone.clone(), mode, ..child::Options::new(closed.clone()) });
     let (events, heard) = mpsc::channel();
     let events = Mutex::new(events);
     let kind = Kind::of_name(name).expect("a name Bareed shows");
@@ -1414,6 +1414,20 @@ fn reading_words_ends_when_bareed_closes_and_a_broken_engine_is_a_refusal() {
     let broken: Opener = Box::new(|_, _, _| panic!("a broken file"));
     let read = reading::read_words_with(broken, closed, Kind::Pdf, "a.pdf", vec![], &|| false);
     assert_eq!(read, Err(Refusal::Unreadable));
+}
+
+/// The end of the session can end the process that reads a file before Bareed
+/// itself hears of it. The file is not damaged for that.
+#[test]
+fn a_process_that_ends_before_it_has_the_words_is_not_a_damaged_file() {
+    let read = |mode, kind, name: &str, bytes: &[u8]| {
+        let options = child::Options { limits: patient(), mode, ..child::Options::new(Arc::new(AtomicBool::new(false))) };
+        reading::read_words_in(options, kind, name, bytes.to_vec(), &|| false)
+    };
+    assert_eq!(read("fake", Kind::Pdf, "crash.pdf", b"%PDF-"), Err(Refusal::TooSlow));
+    // What the engine itself says about a file stays as it is.
+    assert_eq!(read("fake", Kind::Pdf, "protected.pdf", b"%PDF-"), Err(Refusal::Protected));
+    assert_eq!(read("real", Kind::Sheet, "a.xlsx", b"PK\x03\x04 nothing"), Err(Refusal::Unreadable));
 }
 
 #[test]

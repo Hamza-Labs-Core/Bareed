@@ -604,6 +604,7 @@ fn tell_compose_done(ui: &Desktop) {
 /// The computer shuts down or the user signs out: every open draft goes to Drafts at
 /// once. Whether nothing is missing when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    file_search::make_way();
     // In the middle of a command, the last automatic save is what is left.
     // To wait does not help: that command is further down on this same thread, and goes on
     // only after this returns. Windows asks a second time.

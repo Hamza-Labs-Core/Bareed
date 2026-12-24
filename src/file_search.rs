@@ -4,10 +4,12 @@
 //! this computer are read: nothing is downloaded for it.
 //!
 //! It is not to be noticed: it stops while the person types, clicks or
-//! scrolls, rests after each file as long as the file took, and its process
-//! gives way to every other program. The newest mail comes first. A file that
-//! hangs is left out for good after its second try; closing Bareed meanwhile
-//! is no try (see `store::file_text`).
+//! scrolls, rests after each file as long as the work on it took, and its
+//! process gives way to every other program. The newest mail comes first. A
+//! file that hangs, or that its process ends on, is left out for good after
+//! its second try; closing Bareed meanwhile is no try (see
+//! `store::file_text`). At the end of the session it stops at once, so that
+//! open drafts have the time to themselves (see `make_way`).
 use crate::holders::Holder;
 use crate::store::{Store, Waiting};
 use crate::viewers::{Kind, Refusal};
@@ -31,6 +33,16 @@ const QUIET: Duration = Duration::from_secs(3);
 /// The longest rest after a file.
 const REST: Duration = Duration::from_secs(10);
 
+/// How long nothing is read once the session is about to end. Another program
+/// can still keep it from ending, so the reading goes on after that.
+const ASIDE: Duration = Duration::from_secs(30);
+/// How long to wait, after a process ended or hung, for the word that the
+/// session ends: the system may have ended that process first.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Until when nothing is read, in milliseconds since `begun`.
+static MAKE_WAY: AtomicU64 = AtomicU64::new(0);
+
 /// When the person last did something, in milliseconds since `begun`.
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +58,40 @@ pub fn person_is_active() {
 
 fn person_is_quiet() -> bool {
     begun().elapsed().saturating_sub(Duration::from_millis(ACTIVE.load(Ordering::Relaxed))) >= QUIET
+}
+
+/// The session is about to end: a file being read is given up, which is no
+/// try, and no other is begun for a while.
+pub fn make_way() {
+    let until = begun().elapsed().saturating_add(ASIDE);
+    MAKE_WAY.store(until.as_millis() as u64, Ordering::Relaxed);
+}
+
+fn making_way() -> bool {
+    begun().elapsed() < Duration::from_millis(MAKE_WAY.load(Ordering::Relaxed))
+}
+
+/// What came of reading a file. When its process hung, ended or did not
+/// start, that is the file's or the system's fault only if Bareed is not told
+/// to stop within `wait`.
+fn settled(
+    read: Result<(String, bool), Refusal>,
+    stopped: &dyn Fn() -> bool,
+    wait: Duration,
+) -> Result<(String, bool), Refusal> {
+    if matches!(read, Err(Refusal::TooSlow | Refusal::Unsealed)) {
+        let since = Instant::now();
+        loop {
+            if stopped() {
+                return Err(Refusal::Cancelled);
+            }
+            if since.elapsed() >= wait {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    read
 }
 
 /// How a round of reading ended.
@@ -64,21 +110,24 @@ pub enum Round {
 /// Reads what waits until `cancelled`. Runs on the indexing thread, which
 /// has nothing else left to do.
 pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
-    let took = Cell::new(Duration::ZERO);
+    let stopped = || cancelled() || making_way();
     let read = |kind: Kind, name: &str, bytes: Vec<u8>| {
-        let since = Instant::now();
-        let words = crate::viewers::reading::read_words(kind, name, bytes, cancelled);
-        took.set(took.get() + since.elapsed());
-        words
+        settled(crate::viewers::reading::read_words(kind, name, bytes, &stopped), &stopped, SETTLE)
     };
+    // All that is done from one rest to the next counts, also going through
+    // the mail of an earlier version and adding text to the index.
+    let begun_work = Cell::new(Instant::now());
     let quiet = || {
-        let (since, rest) = (Instant::now(), took.take().min(REST));
-        while !cancelled() && (since.elapsed() < rest || !person_is_quiet()) {
+        let since = Instant::now();
+        let rest = since.duration_since(begun_work.get()).min(REST);
+        while !cancelled() && (since.elapsed() < rest || !person_is_quiet() || making_way()) {
             std::thread::sleep(Duration::from_millis(100));
         }
+        begun_work.set(Instant::now());
     };
     let mut later = LATER;
     loop {
+        begun_work.set(Instant::now());
         let pause = match round(&|| store.upgrade(), &read, &quiet, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
@@ -183,7 +232,7 @@ pub fn round<S: Deref<Target = Store>>(
 
 struct Found {
     texts: Vec<(String, String)>,
-    /// A file took too long.
+    /// A file took too long, or its process ended before it answered.
     slow: bool,
     /// The files are not to be read any more.
     unwanted: bool,
@@ -250,5 +299,24 @@ mod tests {
         let since = Instant::now();
         run(&Weak::new(), &|| true);
         assert!(since.elapsed() < QUIET);
+    }
+
+    #[test]
+    fn it_stops_when_the_session_ends_and_that_is_no_try() {
+        let never = Duration::from_secs(600);
+        make_way();
+        assert!(making_way());
+        for refusal in [Refusal::TooSlow, Refusal::Unsealed] {
+            assert_eq!(settled(Err(refusal), &making_way, never), Err(Refusal::Cancelled));
+            // Nothing ended: it was the file, or the system.
+            assert_eq!(settled(Err(refusal), &|| false, Duration::ZERO), Err(refusal));
+        }
+        // The word can come a little after the process is gone.
+        let asked = Cell::new(0);
+        let later = || asked.replace(asked.get() + 1) == 2;
+        assert_eq!(settled(Err(Refusal::TooSlow), &later, never), Err(Refusal::Cancelled));
+        // What was read, or said by the engine, stands.
+        assert_eq!(settled(Ok(("words".into(), false)), &making_way, never), Ok(("words".into(), false)));
+        assert_eq!(settled(Err(Refusal::Unreadable), &making_way, never), Err(Refusal::Unreadable));
     }
 }
