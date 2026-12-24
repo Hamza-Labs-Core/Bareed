@@ -18,6 +18,18 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     }
     v.command("Settings").unwrap();
     v.run(Lane::List);
+    // Down to the section, which is below the first screen.
+    let note = "How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.";
+    let place = || {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&v.ui, &crate::i18n::tr_str(note))
+            .next().expect("the Writing section").absolute_position().y
+    };
+    settled(v);
+    let position = slint::LogicalPosition::new(700., 450.);
+    v.ui.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+    v.ui.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: 160. - place() });
+    settled(v);
+    assert!((60. ..600.).contains(&place()), "the Writing section is at {}", place());
     save(v.ui.window(), out, &format!("writing-settings-{theme}"));
     v.w.account_setting("Signature", 0, &v.ui).unwrap();
     save(v.ui.window(), out, &format!("signature-form-{theme}"));
