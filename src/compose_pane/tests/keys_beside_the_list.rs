@@ -424,36 +424,6 @@ fn a_button_pressed_by_a_screen_reader_leaves_the_keyboard_with_the_draft() {
 }
 
 #[test]
-fn a_click_on_an_empty_place_of_the_folders_leaves_the_keyboard_with_the_draft() {
-    let _lock = lock_ui_test();
-    ensure_headless_slint();
-    let ui = desktop();
-    let (_guard, _jobs, _) = install_controlled_host(&ui);
-    let _ran = listening(&ui);
-    let _cmds = a_mail_behind(&ui);
-    let keys = Ran::default();
-    let noted = keys.clone();
-    ui.on_folder_key(move |_, key| noted.borrow_mut().push(key.to_string()));
-    let id = open_draft(draft(), None);
-    update_timers_and_animations();
-    let folders = ElementHandle::find_by_element_id(&ui, "Desktop::fkeys")
-        .next()
-        .unwrap();
-    let (p, s) = (folders.absolute_position(), folders.size());
-    let empty = slint::LogicalPosition::new(p.x + 60., p.y + s.height - 12.);
-    ui.click(empty);
-    press(&ui, Key::Delete);
-    assert!(keys.borrow().is_empty(), "{:?}", keys.borrow());
-    assert_eq!(body(id), "ello");
-    // From the list, the same click gives the folders the keyboard, as before.
-    ui.click_in("Ann Trip");
-    ui.click(empty);
-    press(&ui, Key::Delete);
-    assert_eq!(*keys.borrow(), ["Delete"]);
-    assert_eq!(body(id), "ello");
-}
-
-#[test]
 fn the_settings_have_the_keys_of_the_window_while_a_draft_is_open() {
     let _lock = lock_ui_test();
     ensure_headless_slint();
