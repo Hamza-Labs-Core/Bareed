@@ -31,6 +31,10 @@ In the reading pane, a bar lets you switch for one message with **Show original 
 
 **Automatically mark messages as read when opened**: **On** or **Off**.
 
+## Writing
+
+The font, the message format, the first way to reply and where messages open. See [Choose how messages start](04-writing-and-sending.md#choose-how-messages-start).
+
 ## Text size
 
 **Small**, **Normal**, **Large** or **Larger** sets the size of the text in messages. It does not change the menus and buttons.

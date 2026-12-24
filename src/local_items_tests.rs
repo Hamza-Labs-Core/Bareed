@@ -29,9 +29,9 @@ fn connected_later() -> (tempfile::TempDir, Store, String) {
 /// The ids and titles listed in Contacts or Tasks with `account` shown.
 fn listed(s: &Store, account: &str, kind: &str) -> Vec<(String, String)> {
     let q = Query::List {
-        account: account.into(), kind: kind.into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0,
+        account: account.into(), kind: kind.into(), tab: None, inbox_folder: None, reach: crate::search::Reach::Folder, after: None, page: 0,
         label: false, conversations: false, folder: String::new(), query: String::new(), expanded: String::new(),
-        sort: crate::list_sort::MailSort::default(),
+        sort: crate::list_sort::MailSort::default(), picked: vec![],
     };
     let Ok(Data::List(rows, ..)) = read(s, q, 0, &mut None, || false) else { panic!() };
     rows.into_iter().map(|r| (r.id, r.title)).collect()

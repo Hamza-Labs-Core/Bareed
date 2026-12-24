@@ -27,6 +27,7 @@ mod keyboard_layout;
 mod list_sort;
 mod lookalike;
 mod message_view;
+mod physical_key;
 mod pictures;
 mod print;
 mod privacy;

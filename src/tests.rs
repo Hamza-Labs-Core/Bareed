@@ -2542,9 +2542,10 @@ fn signatures_are_kept_encrypted_per_account_and_go_with_the_account() {
             "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":email,"password":"x","folders":[]})).unwrap()
     };
     let (work, home) = (account("work@x.test"), account("home@x.test"));
-    let saved = jobs::execute(&s, &work, json!({"op":"signature","body":{"text":"Sam Lee\r\nContoso Ltd\r\n\r\n","newMessages":true,"replies":false}})).unwrap();
-    assert_eq!(saved["signature"], json!({"text":"Sam Lee\nContoso Ltd","newMessages":true,"replies":false}));
-    jobs::execute(&s, &home, json!({"op":"signature","body":{"text":"Sam","newMessages":false,"replies":true}})).unwrap();
+    let saved = jobs::execute(&s, &work, json!({"op":"signature","body":{"save":{"name":"Work","text":"Sam Lee\r\nContoso Ltd\r\n\r\n"},"forReplies":""}})).unwrap();
+    assert_eq!(saved["signature"]["saved"][0]["text"], "Sam Lee\nContoso Ltd");
+    assert_eq!(saved["signature"]["forNew"], saved["id"]);
+    jobs::execute(&s, &home, json!({"op":"signature","body":{"save":{"name":"Home","text":"Sam"},"forNew":""}})).unwrap();
     let signature = |id: &str| s.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().signature;
     assert_eq!(signature(&work).text, "Sam Lee\nContoso Ltd");
     assert!(signature(&work).new_messages && !signature(&work).replies);
@@ -9202,6 +9203,12 @@ fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep
         Some(&json!({"requests":[{"id":"0","method":"POST","url":"/me/events","body":{}}]}))
     ));
     assert!(!crate::provider::graph::is_replay_safe("POST", "/$batch", Some(&json!({"requests":[]}))));
+
+    assert!(crate::provider::graph::is_replay_safe(
+        "POST",
+        "/$batch",
+        Some(&json!({"requests":[{"id":"0","method":"GET","url":"/me/messages/1"}]}))
+    ));
 
     // 2. Live fixture: non-idempotent POST (event create, meeting accept) must NEVER retry on 429;
     //    GET and PATCH DO retry on 429 with Retry-After: 0.

@@ -4,6 +4,8 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
+mod sizes;
+
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 /// Note: `/messages/delta` can reject `internetMessageHeaders` and
@@ -46,7 +48,7 @@ const MAX_RETRY_AFTER_SECS: u64 = 60;
 /// a background worker for tens of minutes.
 pub(crate) const MAX_BATCH_RETRY_BUDGET_SECS: u64 = 90;
 /// Only replay-safe requests may be retried automatically on HTTP 429/503:
-/// GET, PATCH, DELETE, and `/$batch` calls containing only idempotent PATCH
+/// GET, PATCH, DELETE, and `/$batch` calls containing only GET and idempotent PATCH
 /// sub-requests. Non-idempotent POSTs (event creation, meeting responses,
 /// moves, sends, folder/override creation) are never auto-retried.
 pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> bool {
@@ -59,7 +61,7 @@ pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> 
                     && reqs.iter().all(|r| {
                         r["method"]
                             .as_str()
-                            .is_some_and(|m| m.eq_ignore_ascii_case("PATCH"))
+                            .is_some_and(|m| ["GET", "PATCH"].iter().any(|safe| m.eq_ignore_ascii_case(safe)))
                     })
             }),
         _ => false,
@@ -423,13 +425,15 @@ impl Graph {
         super::emit_source(io, response.body_mut().as_reader(), export)
     }
 
-    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
+    /// Copies one message; returns what the copy is called.
+    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<String> {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
-            Some(&json!({"destinationId":destination})))?;
-        if result["id"].as_str().is_none_or(str::is_empty) {
-            return Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into());
+            Some(&json!({"destinationId":destination})))
+            .map_err(|e| if missing_item(e.as_ref()) { super::Gone(e.to_string()).into() } else { e })?;
+        match result["id"].as_str() {
+            Some(id) if !id.is_empty() => Ok(id.to_owned()),
+            _ => Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into()),
         }
-        Ok(())
     }
 
     pub fn report_phishing(&self, remote: &str) -> Result<()> {

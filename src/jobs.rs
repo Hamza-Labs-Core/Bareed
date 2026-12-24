@@ -18,6 +18,7 @@ use std::{
 #[cfg(not(test))]
 use std::process::{Child, Command, Stdio};
 
+mod copy;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -2843,8 +2844,29 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
+        let _ = read_sizes(s, account);
     }
     synced
+}
+/// Sizes asked for after one sync, so the next one is not held up.
+const SIZES_AT_ONCE: usize = 200;
+/// Asks Microsoft for the sizes it leaves out when it lists mail.
+fn read_sizes(s: &Store, account: &str) -> Result<()> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(());
+    }
+    let waiting = s.unsized_mail(account, SIZES_AT_ONCE)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
+    let sizes: Vec<_> = waiting
+        .into_iter()
+        .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
+        .collect();
+    s.save_sizes(account, &sizes)
 }
 /// Bareed's own Sent copies, where the server's copy arrived after Bareed
 /// stopped looking for it: Bareed's goes, never the server's.
@@ -4148,10 +4170,12 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let mut transport = None;
     let mut covered = 0;
     let mut lookup_failed = false;
+    // Rows picked together say where they were: one moved since stays there.
+    let picked = req["folder"].is_string().then(|| crate::store::PickedIn::of(req));
     for id in req["messages"].as_array().ok_or(crate::i18n::tr("Select a message first."))? {
         let id = id.as_str().ok_or(crate::i18n::tr("Invalid selection"))?;
         let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
-        if msg["pendingPurge"].is_string() {
+        if msg["pendingPurge"].is_string() || picked.as_ref().is_some_and(|p| !p.still_holds(id, &msg)) {
             continue;
         }
         if msg["folder"] == inbox {
@@ -4365,7 +4389,16 @@ pub(crate) fn run_with_clock(
         }
         "remove-step" => s.remove(account, "QuickSteps", &id)?,
         "run-step" => {
-            let recorded = s.run_quick_step(account, &id, b)?;
+            let recorded = match b["messages"].as_array() {
+                Some(list) => {
+                    let ids: Vec<String> = list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                    let picked = crate::store::PickedIn::of(b);
+                    let (count, recorded) = s.run_step_on(account, &ids, Some(&picked), b, crate::store::undo_order())?;
+                    return Ok(json!({"ok":true,"messages":count,"undoable":recorded,
+                        "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", count as i64)}));
+                }
+                None => s.run_quick_step(account, &id, b)?,
+            };
             return Ok(json!({"ok":true,"undoable":recorded}));
         }
         // Clean up folder: first what would go, then the picked ones to
@@ -4666,20 +4699,11 @@ pub(crate) fn run_with_clock(
             return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
-            let config = s.config(account)?;
-            let destination = required(b, "/value")?;
-            if !matches!(config["provider"].as_str(), Some("outlook" | "imap"))
-                || !crate::store::physical_id(&config, &destination) {
-                return Err(crate::i18n::tr("No supported destination for this copy.").into());
-            }
-            let message = s.record(account, "Mail", &id)?;
-            if message["pendingPurge"].is_string() { return Err(crate::i18n::tr("This message is being deleted.").into()); }
-            let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
-                "destination":destination}))?;
-            if result["copied"] != true { return Err(crate::i18n::tr("Copy not confirmed. Check the destination before retrying.").into()); }
-            let note = if sync_mail(s, account, now, false).is_ok() { crate::i18n::tr("Message copied.") }
-                else { crate::i18n::tr("Message copied. Sync to update this folder.") };
-            return Ok(json!({"ok":true,"note":note}));
+            let (ids, picked) = match b["messages"].as_array() {
+                Some(list) => (list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(), Some(crate::store::PickedIn::of(b))),
+                None => (vec![id.clone()], None),
+            };
+            return copy::copy_messages(s, account, &ids, picked.as_ref(), &required(b, "/value")?, now);
         }
         "report-phishing" => {
             let config = s.config(account)?;
@@ -4847,21 +4871,11 @@ pub(crate) fn run_with_clock(
         // physical folders in All folders search / virtual views).
         "selection" => {
             let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
-            let folder = val(b, "/folder");
-            let message_folders: Option<std::collections::HashMap<String, String>> =
-                b["folders"].as_object().map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| {
-                            v.as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| (k.clone(), s.to_owned()))
-                        })
-                        .collect()
-                });
+            let picked = crate::store::PickedIn::of(b);
             let (covered, recorded) = s.selection_action(
                 account,
-                &folder,
-                message_folders.as_ref(),
+                &picked.folder,
+                picked.folders.as_ref(),
                 &ids,
                 &b["action"],
             )?;
@@ -5931,13 +5945,13 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"categories":saved}));
         }
         "signature" => {
-            let signature = crate::signature::Signature {
-                text: crate::signature::Signature::clean(&val(b, "/text")),
-                new_messages: b["newMessages"] != false,
-                replies: b["replies"] != false,
-            };
+            // One at a time: two windows may save a signature each.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut signature = s.signature(account)?;
+            let id = signature.change(b)?;
             s.set_signature(account, &signature)?;
-            return Ok(json!({"ok":true,"signature":signature}));
+            return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
         "sender-identity" => {
             let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;

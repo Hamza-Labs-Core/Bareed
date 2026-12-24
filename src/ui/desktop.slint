@@ -2,11 +2,16 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
+import { PickBox } from "list_parts.slint";
+import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { FilterChip, SearchHint } from "search_parts.slint";
+export { Keys } from "keys.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 export { MeetingInfo } from "meeting_card.slint";
 
@@ -28,6 +33,10 @@ export struct Row {
     rule-source: bool, rule-group: int, rule-switch: int, rule-count: int, rule-collapsed: bool,
     // Rules: the state a source's or rule's icon draws.
     rule-state: string,
+    // A search result in another mailbox: its place among them; -1 otherwise.
+    mailbox: int,
+    // What a search found is marked in these.
+    marked: bool, title-marked: styled-text, subtitle-marked: styled-text, preview-marked: styled-text,
 }
 // One rule in the Rules pane's list: its row in `rows` (index), its place
 // in the order it runs, what it does, its state, and its on/off box (-1
@@ -537,6 +546,8 @@ component RuleGrip inherits FocusScope {
 component MailCanvas inherits Rectangle {
     in property <MailPage> page;
     in property <[MailMark]> marks;
+    // What the search shown found in the message.
+    in property <[MailMark]> found;
     // The link the keyboard is on.
     in property <MailMark> ring;
     in property <bool> ringed;
@@ -746,6 +757,10 @@ component MailCanvas inherits Rectangle {
                 : root.adapt ? item.link-adapted : Colors.dark ? item.link-dark : item.link-light;
         }
     }
+    for mark in root.found: Rectangle {
+        x:mark.x * 1px; y:mark.y * 1px; width:mark.w * 1px; height:mark.h * 1px;
+        background:#ffb30066; border-radius:2px;
+    }
     for mark in root.marks: Rectangle {
         x:mark.x * 1px; y:mark.y * 1px; width:mark.w * 1px; height:mark.h * 1px;
         background:Colors.accent.with-alpha(0.32);
@@ -839,13 +854,13 @@ component FilePane inherits Rectangle {
             if (e.modifiers.control && (e.text == "+" || e.text == "=")) { root.action("zoom-in"); return accept; }
             if (e.modifiers.control && e.text == "-") { root.action("zoom-out"); return accept; }
             if (e.modifiers.control && e.text == "0") { root.action("fit"); return accept; }
-            if (e.modifiers.control && (e.text == "f" || e.text == "F")) { root.show-find(); return accept; }
-            if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+            if (e.modifiers.control && Keys.latin(e.text) == "f") { root.show-find(); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "c") {
                 if (root.view.selected) { root.action("copy-text"); return accept; }
                 return reject;
             }
-            if (e.modifiers.control && (e.text == "p" || e.text == "P")) { root.action("print"); return accept; }
-            if (e.modifiers.control && (e.text == "s" || e.text == "S")) { root.action("save"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "p") { root.action("print"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "s") { root.action("save"); return accept; }
             if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return reject; }
             if (root.view.state != "ready") { return reject; }
             if (root.view.grid) {
@@ -1110,9 +1125,11 @@ export component Desktop inherits Window {
     pure function folder-target(at: int) -> string {
         if (at <= 0) { return "account"; }
         if (root.favorites-open && at <= root.favorites.length) { return "favorite:" + (at - 1); }
+        if (at >= root.saved-start) { return "saved:" + (at - root.saved-start); }
         return "folder:" + (at - 1 - (root.favorites-open ? root.favorites.length : 0));
     }
-    property <int> folder-rows: 1 + (root.favorites-open ? root.favorites.length : 0) + root.folders.length;
+    property <int> saved-start: 1 + (root.favorites-open ? root.favorites.length : 0) + root.folders.length;
+    property <int> folder-rows: root.saved-start + root.saved-searches.length;
     // What a screen reader says for the row the pane's keys are on: its
     // name and unread count, as the row itself reads.
     pure function folder-at-label(at: int) -> string {
@@ -1120,6 +1137,8 @@ export component Desktop inherits Window {
         if (root.favorites-open && at <= root.favorites.length) {
             return root.favorites[at - 1].unread > 0 ? @tr("{}, {} unread", root.favorites[at - 1].name, root.favorites[at - 1].unread) : root.favorites[at - 1].name;
         }
+        if (at >= root.folder-rows) { return ""; }
+        if (at >= root.saved-start) { return root.saved-searches[at - root.saved-start]; }
         let i = at - 1 - (root.favorites-open ? root.favorites.length : 0);
         if (i >= root.folders.length) { return ""; }
         return root.folders[i].unread > 0 ? @tr("{}, {} unread", root.folders[i].name, root.folders[i].unread) : root.folders[i].name;
@@ -1175,12 +1194,22 @@ export component Desktop inherits Window {
     in-out property <string> drag-from;
     in-out property <int> drag-row;
     in-out property <string> drop-on;
+    // Rows only: Ctrl is held, so they would be copied; what letting go here
+    // does, or why it can't; and whether it can.
+    in-out property <bool> drag-copy;
+    in-out property <string> drop-text;
+    in-out property <bool> drop-ok;
+    callback row-drag-over(string, bool);
+    changed drop-on => { root.row-drag-changed(); }
+    changed drag-copy => { root.row-drag-changed(); }
+    function row-drag-changed() { if (root.drag-kind == "row") { root.row-drag-over(root.drop-on, root.drag-copy); } }
     property <length> drag-x;
     property <length> drag-y;
     property <bool> drag-ended;
     property <bool> drag-armed;
     function folder-open(at: int) {
         if (root.favorites-open && at >= 1 && at <= root.favorites.length) { root.select-favorite-folder(at - 1); }
+        else if (at >= root.saved-start) { root.select-saved-search(at - root.saved-start); }
         else if (at > 0) { root.select-folder(at - 1 - (root.favorites-open ? root.favorites.length : 0)); }
     }
     function drag-to(x: length, y: length) { root.drag-x = x; root.drag-y = y; }
@@ -1194,15 +1223,49 @@ export component Desktop inherits Window {
         }
         root.drag-ended = root.drag-kind != "";
         root.drag-armed = false;
+        root.drag-copy = false;
         root.drag-kind = "";
         root.drag-from = "";
         root.drop-on = "";
+    }
+    // The pointer on a list row, or on the marked text in it, which would
+    // otherwise keep it from the row.
+    property <bool> row-ctrl;
+    property <bool> row-shift;
+    function row-pointer(i: int, e: PointerEvent, x: length, y: length) {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            root.drag-ended = false;
+            root.drag-armed = true;
+            root.row-ctrl = e.modifiers.control || e.modifiers.meta;
+            root.row-shift = e.modifiers.shift;
+        }
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.show-row-menu(i, x, y); }
+        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+        if (e.kind == PointerEventKind.move && root.drag-kind == "row") { root.drag-copy = e.modifiers.control; }
+        // Dropped on a folder of the pane: moved there, or copied with Ctrl.
+        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+            let armed = root.drag-armed;
+            root.drag-armed = false;
+            if (armed && root.drag-kind == "row" && root.drag-row == i) { root.finish-drag(e.modifiers.control); }
+        }
+    }
+    function row-moved(i: int, down: bool, far: bool, x: length, y: length) {
+        if (root.mode == "Mail" && down && far && root.drag-armed && root.drag-kind == "") {
+            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = i; root.begin-row-drag(i);
+        }
+        if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
+    }
+    function row-clicked(i: int) {
+        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
+        else if (root.mode == "Mail" && (root.row-ctrl || root.row-shift)) { root.kb-nav = false; shortcuts.focus(); root.pick-row(i, root.row-ctrl, root.row-shift); }
+        else { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
     }
     function cancel-drag() {
         root.drag-armed = false;
         if (root.drag-kind != "") {
             let was-row = root.drag-kind == "row";
             root.drag-ended = true;
+            root.drag-copy = false;
             root.drag-kind = "";
             root.drag-from = "";
             root.drop-on = "";
@@ -1265,6 +1328,13 @@ export component Desktop inherits Window {
     callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
     // The dark theme adapts the colours of messages made for a light page.
+    // How new messages and replies start. An empty font and a size of 0 are the editor's own.
+    in property <string> writing-font;
+    in property <int> writing-size;
+    in property <bool> writing-plain;
+    in property <bool> writing-reply-all;
+    in property <bool> writing-own-window;
+    callback change-writing(string, string);
     in-out property <bool> auto-read: true;
     callback toggle-auto-read(bool);
     callback dialog-drag(bool);
@@ -1346,6 +1416,8 @@ export component Desktop inherits Window {
     // The lines of selected text, and the message they are in.
     in property <[MailMark]> mail-marks;
     in property <int> mail-marks-doc;
+    in property <[MailMark]> mail-found;
+    in property <int> mail-found-doc;
     // Text is selected in the message; the pointer last worked in it.
     in property <bool> mail-chosen;
     in property <bool> mail-active;
@@ -1357,6 +1429,11 @@ export component Desktop inherits Window {
     callback set-mail-zoom(int);
     in property <bool> ribbon-multi;
     in-out property <string> selection-summary: "";
+    // Check boxes on every row: several are picked, or one was picked by its box.
+    in property <bool> list-checks;
+    // How many rows of this page are picked: the box above the list.
+    in property <bool> all-checked;
+    callback tick-row(int, bool);
     in-out property <string> mail-sort-field: "date";
     in-out property <string> mail-sort-dir: "desc";
     in-out property <int> mail-zoom: 100;
@@ -1375,6 +1452,8 @@ export component Desktop inherits Window {
         if (item == "Copy to") { return @tr("Copy to..."); }
         if (item == "Create rule from this message") { return @tr("Create rule"); }
         if (item == "Unblock sender") { return @tr("Unblock sender"); }
+        if (item == "Find from sender") { return @tr("Find mail from this sender"); }
+        if (item == "Find related") { return @tr("Find related messages"); }
         if (item == "Snooze") { return @tr("Snooze"); }
         if (item == "Unsnooze") { return @tr("Unsnooze"); }
         if (item == "Junk") { return @tr("row" => "Junk"); }
@@ -1398,6 +1477,8 @@ export component Desktop inherits Window {
         if (item == "Block sender") { return Icons.block-sender; }
         if (item == "Unblock sender") { return Icons.not-junk; }
         if (item == "Report phishing") { return Icons.phishing; }
+        if (item == "Find from sender") { return Icons.people; }
+        if (item == "Find related") { return Icons.threads; }
         if (item == "View message source") { return Icons.source; }
         if (item == "Delete permanently") { return Icons.trash; }
         return Toolbar.lookup(item).icon;
@@ -1775,7 +1856,7 @@ export component Desktop inherits Window {
                 "Mail sort:date", "Mail sort:from", "Mail sort:to", "Mail sort:subject",
                 "Mail sort:size", "Mail sort:importance", "Mail sort:flagged",
                 "Mail sort:category", "Mail sort:attachments", "Mail sort:read",
-                "Mail sort:desc", "Mail sort:asc"
+                "Mail sort:desc", "Mail sort:asc", "Mail sort:every"
             ];
         }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
@@ -1881,7 +1962,7 @@ export component Desktop inherits Window {
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
         if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
-        if (menu-name == "Mail sort") { return item == "Mail sort:desc"; }
+        if (menu-name == "Mail sort") { return item == "Mail sort:desc" || item == "Mail sort:every"; }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -1911,6 +1992,7 @@ export component Desktop inherits Window {
         if (name == "Mail sort:desc") {
             return root.mail-sort-field == "date" ? @tr("Newest on top") : @tr("Descending");
         }
+        if (name == "Mail sort:every") { return @tr("Use in every folder"); }
         if (name == "Mail sort:asc") {
             return root.mail-sort-field == "date" ? @tr("Oldest on top") : @tr("Ascending");
         }
@@ -2049,6 +2131,7 @@ export component Desktop inherits Window {
     in property <[string]> compose-account-choices;
     in property <[string]> compose-schedule-preset-labels;
     in property <[string]> compose-spell-lang-labels;
+    in property <[string]> compose-signature-choices;
     in property <[RecipientChip]> compose-to-chips;
     in property <[RecipientChip]> compose-cc-chips;
     in property <[RecipientChip]> compose-bcc-chips;
@@ -2349,9 +2432,15 @@ export component Desktop inherits Window {
     // Rust works out from the query. Always stored as canonical keys; UI labels
     // are translated via tr-search-scope / tr-filter-date.
     in-out property <string> search-scope: "This folder";
+    property <bool> searches-everywhere: root.mode == "Mail" && root.search != "" && root.search-scope == "All mailboxes";
+    // The searches kept in the folder pane, and the one shown (-1 for none).
+    in property <[string]> saved-searches;
+    in property <int> saved-search-at: -1;
+    callback select-saved-search(int);
     in-out property <string> filter-date: "Any time";
     pure function tr-search-scope(key: string) -> string {
-        return key == "All folders" ? @tr("All folders") : @tr("This folder");
+        return key == "All folders" ? @tr("All folders") : key == "With subfolders" ? @tr("With subfolders")
+            : key == "All mailboxes" ? @tr("All mailboxes") : @tr("This folder");
     }
     pure function tr-filter-date(key: string) -> string {
         if (key == "Today") { return @tr("Today"); }
@@ -2361,12 +2450,29 @@ export component Desktop inherits Window {
         if (key == "Custom dates") { return @tr("Custom dates"); }
         return @tr("Any time");
     }
+    in property <[FilterChip]> filter-chips;
+    in property <string> filter-from; in property <string> filter-to; in property <string> filter-subject;
+    in property <string> filter-first-day; in property <string> filter-last-day;
+    in property <[string]> filter-folders; in property <int> filter-folder;
+    in property <[string]> filter-categories; in property <int> filter-category;
+    in property <bool> filter-important; in property <bool> filter-to-me;
+    // Suggestions under the search box: "show", "pick", "forget", "used" or "hide", and the row.
+    in property <[SearchHint]> search-hints;
+    callback search-hint(string, int);
+    out property <bool> search-focused <=> search-input.has-focus;
+    property <int> hint-at: -1;
+    property <bool> hints-open: root.mode == "Mail" && search-input.has-focus && root.search-hints.length > 0;
+    changed search-hints => { root.hint-at = -1; }
+    changed search-focused => { root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
     in property <string> search-error;
     in property <bool> search-indexing;
     in property <bool> search-incomplete;
+    // Mail left out of a search by size or file name because that is not known yet.
+    in property <bool> search-sizes-unknown;
+    in property <bool> search-files-unknown;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -2507,6 +2613,7 @@ export component Desktop inherits Window {
         if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
+        if (id == "New signature") { return @tr("New signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
         if (id == "New") { return @tr("New"); }
@@ -2624,12 +2731,28 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     clip := TextInput { x: 0px; y: 0px; width: 0px; height: 0px; visible: false; enabled: false; accessible-role: none; }
+    function pick-hint(i: int) {
+        root.search-hint("pick", i);
+        search-input.focus();
+        search-input.set-selection-offsets(1000000, 1000000);
+    }
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
             if (e.text == Key.Escape && root.drag-kind != "") {
                 root.cancel-drag();
                 return accept;
+            }
+            if (e.text == Key.Control && root.drag-kind == "row") { root.drag-copy = true; }
+            if (root.mode == "Mail" && search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) {
+                if (root.hints-open) {
+                    if (e.text == Key.DownArrow) { root.hint-at = root.hint-at + 1 >= root.search-hints.length ? 0 : root.hint-at + 1; return accept; }
+                    if (e.text == Key.UpArrow) { root.hint-at = root.hint-at <= 0 ? root.search-hints.length - 1 : root.hint-at - 1; return accept; }
+                    if (e.text == Key.Escape) { root.search-hint("hide", 0); return accept; }
+                    if (e.text == Key.Delete && root.hint-at >= 0 && root.search-hints[root.hint-at].kind == "recent") { root.search-hint("forget", root.hint-at); return accept; }
+                    if (e.text == Key.Return && root.hint-at >= 0) { root.pick-hint(root.hint-at); return accept; }
+                }
+                if (e.text == Key.Return) { root.search-hint("used", 0); return accept; }
             }
             return reject;
         }
@@ -2641,6 +2764,7 @@ export component Desktop inherits Window {
             else { root.kb-nav = false; if (root.mail-ring-doc > 0 && root.mail-menu.length == 0) { root.mail-command("Leave links"); } }
         }
         key-released(e) => {
+            if (e.text == Key.Control && root.drag-kind == "row") { root.drag-copy = false; }
             // Alt pressed and let go on its own, as in Office.
             if (e.text == Key.Alt && root.key-tips-armed) {
                 root.key-tips-armed = false;
@@ -2687,7 +2811,7 @@ export component Desktop inherits Window {
         // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
         // Down turn the page; Esc lets go of the rules picked together.
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
-            if e.text == "a" || e.text == "A" || e.text == "\u{0634}" { root.cmd("Select all rules"); return accept; }
+            if Keys.latin(e.text) == "a" { root.cmd("Select all rules"); return accept; }
             if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
             if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
         }
@@ -2753,8 +2877,8 @@ export component Desktop inherits Window {
         // One selection covers the whole message, so its keys are here and
         // not in a text input: every other key still reaches the list.
         if (e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && root.form == "" && !root.help-open && !root.cat-manage-open) {
-            if (root.mail-chosen && (e.text == "c" || e.text == "C" || e.text == "\u{0624}")) { root.mail-command("Copy"); return accept; }
-            if (root.mail-active && (e.text == "a" || e.text == "A" || e.text == "\u{0634}")) { root.mail-command("Select all message text"); return accept; }
+            if (root.mail-chosen && Keys.latin(e.text) == "c") { root.mail-command("Copy"); return accept; }
+            if (root.mail-active && Keys.latin(e.text) == "a") { root.mail-command("Select all message text"); return accept; }
         }
         if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
@@ -2992,6 +3116,8 @@ export component Desktop inherits Window {
                     fkeys := FocusScope { vertical-stretch: 1;
                         enabled: !Modal.open;
                         property <bool> drag-in-view: root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        property <bool> near-top: root.drag-y < self.absolute-position.y + 24px;
+                        property <bool> near-end: root.drag-y > self.absolute-position.y + self.height - 24px;
                         // Announces the folder the arrow keys are on.
                         accessible-role: list-item;
                         accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
@@ -3027,7 +3153,16 @@ export component Desktop inherits Window {
                             }
                             return reject;
                         }
-                    ScrollView { width: parent.width; height: parent.height; content-width:self.width;
+                    // While dragging near an end of the pane, its folders scroll by.
+                    Timer {
+                        interval: 40ms;
+                        running: fkeys.drag-in-view && (fkeys.near-top || fkeys.near-end);
+                        triggered => {
+                            folder-scroll.content-y = clamp(folder-scroll.content-y + (fkeys.near-top ? 8px : -8px),
+                                min(0px, folder-scroll.visible-height - folder-scroll.content-height), 0px);
+                        }
+                    }
+                    folder-scroll := ScrollView { width: parent.width; height: parent.height; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
                             if root.favorites.length > 0: favhdr-row := Rectangle { height:28px; border-radius:6px;
                                 property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -3050,7 +3185,7 @@ export component Desktop inherits Window {
                                     property <bool> is-cursor: fkeys.has-focus && root.folder-at == 1 + i;
                                     changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover || favrow.drop-hit) ? Colors.hover : transparent;
-                                    border-width: favrow.drop-hit || favrow.is-cursor ? 2px : 0px; border-color: Colors.accent;
+                                    border-width: favrow.drop-hit || favrow.is-cursor ? 2px : 0px; border-color: favrow.drop-hit && root.drag-kind == "row" && !root.drop-ok ? Colors.edge : Colors.accent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                         Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -3104,7 +3239,7 @@ export component Desktop inherits Window {
                                 property <bool> is-cursor: fkeys.has-focus && root.folder-at == frow.at;
                                 changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover || frow.drop-hit) ? Colors.hover : transparent;
-                                border-width: frow.drop-hit || frow.is-cursor ? 2px : 0px; border-color: Colors.accent;
+                                border-width: frow.drop-hit || frow.is-cursor ? 2px : 0px; border-color: frow.drop-hit && root.drag-kind == "row" && !root.drop-ok ? Colors.edge : Colors.accent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                     Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -3147,6 +3282,15 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
+                            if root.saved-searches.length > 0: Label { text:@tr("Saved searches");height:30px;font-weight:600;color:Colors.muted; }
+                            for name[i] in root.saved-searches: SavedSearchRow {
+                                property <int> at: root.saved-start + i;
+                                name: name; selected: root.mode == "Mail" && root.saved-search-at == i;
+                                cursor: fkeys.has-focus && root.folder-at == self.at;
+                                changed cursor => { if (self.cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
+                                open => { root.kb-nav = false; root.folder-at = self.at; shortcuts.focus(); root.select-saved-search(i); }
+                                context(x, y) => { root.folder-at = self.at; fkeys.focus(); root.show-folder-menu("saved:" + i, x, y); }
+                            }
                         }
                     }
                     }
@@ -3186,7 +3330,14 @@ export component Desktop inherits Window {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
-                            if root.mode=="Mail" && root.has-account: Action {
+                            if root.mode=="Mail" && root.has-account && root.search != "": Action {
+                                focus-id: "Save search"; enabled: !Modal.open; height: 28px; width: 30px;
+                                icon: Icons.starred; selected: root.saved-search-at >= 0;
+                                hint: @tr("Save search");
+                                trigger => { root.cmd("Save search"); }
+                            }
+                            // The results of every mailbox are in one order, by date.
+                            if root.mode=="Mail" && root.has-account && !root.searches-everywhere: Action {
                                 focus-id: "Mail sort"; enabled: !Modal.open; height: 28px; width: 30px;
                                 icon: Icons.sort; selected: root.mail-sort-field != "date" || root.mail-sort-dir != "desc";
                                 hint: @tr("Sort messages");
@@ -3252,13 +3403,16 @@ export component Desktop inherits Window {
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
                             ComboBox {
                                 enabled: !Modal.open;
-                                model: [@tr("This folder"), @tr("All folders")];
+                                model: root.account-names.length > 1
+                                    ? [@tr("This folder"), @tr("With subfolders"), @tr("All folders"), @tr("All mailboxes")]
+                                    : [@tr("This folder"), @tr("With subfolders"), @tr("All folders")];
                                 property <string> shown-value: root.tr-search-scope(root.search-scope);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
-                                    root.search-scope = self.current-index == 1 ? "All folders" : "This folder";
+                                    root.search-scope = self.current-index == 1 ? "With subfolders" : self.current-index == 2 ? "All folders"
+                                        : self.current-index == 3 ? "All mailboxes" : "This folder";
                                     root.search-filter(root.search-scope);
                                 }
                             }
@@ -3270,7 +3424,7 @@ export component Desktop inherits Window {
                                 property <string> shown-value: root.tr-filter-date(root.filter-date);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                accessible-label: @tr("Received"); horizontal-stretch: 1; min-width: 60px;
                                 selected(_) => {
                                     if (self.current-index < 5) {
                                         root.search-filter(
@@ -3291,30 +3445,86 @@ export component Desktop inherits Window {
                             Action { text:@tr("Attachments"); height:28px; primary:root.filter-attachment;
                                 hint:root.filter-attachment ? @tr("With attachments only, on. Show all") : @tr("Show mail with attachments only"); trigger=>{ root.search-filter("Attachments"); } }
                         }
-                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
-                            for name in ["From","To","Subject"]: Action { text:root.tr-action(name) + ":"; height:28px; hint:@tr("Search by {}", root.tr-action(name).to-lowercase());
-                                trigger=>{ root.search-filter(name); search-input.focus(); search-input.set-selection-offsets(1000000, 1000000); } }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
+                            Action { text:@tr("Important"); height:28px; primary:root.filter-important;
+                                hint:@tr("Important"); trigger=>{ root.search-filter("Important"); } }
+                            Action { text:@tr("To me"); height:28px; primary:root.filter-to-me;
+                                hint:@tr("To me"); trigger=>{ root.search-filter("To me"); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
+                            FilterField { label:@tr("From"); value:root.filter-from; set(v)=>{ root.search-filter("Set:from:" + v); } }
+                            FilterField { label:@tr("To"); value:root.filter-to; set(v)=>{ root.search-filter("Set:to:" + v); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px;
+                            FilterField { label:@tr("Subject"); value:root.filter-subject; set(v)=>{ root.search-filter("Set:subject:" + v); } }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
+                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
+                                accessible-label: @tr("Folder");
+                                model: root.filter-folders;
+                                property <int> shown: root.filter-folder;
+                                current-index: self.shown;
+                                changed shown => { self.current-index = self.shown; }
+                                selected(_) => { root.search-filter("Folder:" + self.current-index); }
+                            }
+                            ComboBox { enabled: !Modal.open; horizontal-stretch: 1; min-width: 60px;
+                                accessible-label: @tr("Category");
+                                model: root.filter-categories;
+                                property <int> shown: root.filter-category;
+                                current-index: self.shown;
+                                changed shown => { self.current-index = self.shown; }
+                                selected(_) => { root.search-filter("Category:" + self.current-index); }
+                            }
+                        }
+                        if root.filters-open: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:28px;
+                            FilterField { label:@tr("First day, like 2026-01-31"); short:@tr("First day"); value:root.filter-first-day; set(v)=>{ root.search-filter("Set:after:" + v); } }
+                            FilterField { label:@tr("Last day, like 2026-01-31"); short:@tr("Last day"); value:root.filter-last-day; set(v)=>{ root.search-filter("Set:last:" + v); } }
+                        }
+                        if root.filter-chips.length > 0: FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
+                            for chip in root.filter-chips: FilterChipButton { text: chip.text; remove => { root.search-filter("Remove:" + chip.at); } }
+                            if root.filter-chips.length > 1: Action { text: @tr("Clear filters"); height: 24px; hint: @tr("Clear all filters"); trigger => { root.search-filter("Clear filters"); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
                     if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
+                    if root.search-sizes-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: @tr("Results may be incomplete: the size of some messages is not known yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    }
+                    if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
                     if root.mode == "Mail" && root.selection-summary != "": Rectangle {
                         background: Colors.toolbar;
-                        height: 28px;
-                        VerticalLayout {
-                            padding-left: 12px; padding-right: 12px; alignment: center;
-                            selection-summary-label := Label {
-                                text: root.selection-summary;
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                color: Colors.ink;
-                                accessible-role: text;
-                            }
+                        height: 32px;
+                        select-all-box := PickBox {
+                            x: Dir.rtl ? parent.width - 12px - self.width : 12px;
+                            y: (parent.height - self.height) / 2;
+                            checked: root.all-checked; some: !root.all-checked;
+                            label: @tr("Select all");
+                            toggled => { shortcuts.focus(); root.cmd(root.all-checked ? "Clear selection" : "Select all"); }
+                        }
+                        selection-summary-label := Label {
+                            x: 40px; width: parent.width - 80px; height: parent.height;
+                            text: root.selection-summary;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Colors.ink;
+                            horizontal-alignment: Dir.start;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                        }
+                        Action {
+                            x: Dir.rtl ? 6px : parent.width - 6px - self.width;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px; height: 26px; icon: Icons.clear; hint: @tr("Clear selection");
+                            trigger => { shortcuts.focus(); root.cmd("Clear selection"); }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Colors.edge; }
                     }
@@ -3367,7 +3577,13 @@ export component Desktop inherits Window {
                                 property <bool> in-multi: root.mode != "Rules" && j < root.row-multi.length && root.row-multi[j];
                                 property <bool> is-cursor: root.mode == "Mail" && root.selection-cursor >= 0 && mailrow.i == root.selection-cursor;
                                 property <bool> row-selected: mailrow.is-picked || mailrow.in-multi;
-                                property <bool> row-hovered: rh.has-hover || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
+                                // A result in another mailbox has no actions until it is opened.
+                                property <bool> row-actions: root.mode == "Mail" && mailrow.row-hovered && r.mailbox < 0;
+                                // The marked texts under the pointer.
+                                property <int> over-marks;
+                                property <bool> has-marks: r.marked;
+                                changed has-marks => { self.over-marks = 0; }
+                                property <bool> row-hovered: rh.has-hover || tick.has-hover || (r.marked && mailrow.over-marks > 0) || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
                                 property <string> status-tags: (r.unread ? @tr("Unread") + ", " : "")
                                     + (r.flagged ? @tr("Flagged") + ", " : "")
                                     + (r.pinned ? @tr("Pinned") + ", " : "")
@@ -3393,41 +3609,14 @@ export component Desktop inherits Window {
                                 if mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 if mailrow.in-multi && !mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent.transparentize(0.5);}
                                 rh := TouchArea {
-                                    mouse-cursor: pointer;
-                                    property <bool> ctrl;
-                                    property <bool> shift;
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                            root.drag-ended = false;
-                                            root.drag-armed = true;
-                                            self.ctrl = e.modifiers.control || e.modifiers.meta;
-                                            self.shift = e.modifiers.shift;
-                                        }
-                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                            root.show-row-menu(mailrow.i, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                        }
-                                        if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
-                                        // Dropped on a folder of the pane: moved there, or copied with Ctrl.
-                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                            let armed = root.drag-armed;
-                                            root.drag-armed = false;
-                                            if (armed && root.drag-kind == "row" && root.drag-row == mailrow.i) {
-                                                root.finish-drag(e.modifiers.control);
-                                            }
-                                        }
-                                    }
+                                    mouse-cursor: root.drag-kind != "row" ? pointer : root.drop-on == "" ? grabbing
+                                        : !root.drop-ok ? no-drop : root.drag-copy ? copy : move;
+                                    pointer-event(e) => { root.row-pointer(mailrow.i, e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     moved => {
-                                        if (root.mode == "Mail" && self.pressed && root.drag-armed && root.drag-kind == ""
-                                            && (abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px)) {
-                                            root.drag-kind = "row"; root.drag-from = ""; root.drag-row = mailrow.i; root.begin-row-drag(mailrow.i);
-                                        }
-                                        if (root.drag-kind == "row" && root.drag-row == mailrow.i) { root.drag-to(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                                        root.row-moved(mailrow.i, self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
+                                            self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     }
-                                    clicked => {
-                                        if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
-                                        else if (root.mode == "Mail" && (self.ctrl || self.shift)) { root.kb-nav = false; shortcuts.focus(); root.pick-row(mailrow.i, self.ctrl, self.shift); }
-                                        else { root.kb-nav = false; shortcuts.focus(); root.select-row(mailrow.i); }
-                                    }
+                                    clicked => { root.row-clicked(mailrow.i); }
                                 }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
@@ -3501,18 +3690,19 @@ export component Desktop inherits Window {
                                                 text: "↓"; color: Colors.muted; font-size: 11px; font-weight: 600; vertical-alignment: center;
                                                 accessible-role: none;
                                             }
-                                            Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
+                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                            if !r.marked: Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                             }
                                             if root.mode == "Mail" && root.account-names.length > 1: Rectangle {
-                                                width: 8px; height: 8px; border-radius: 4px; background: root.account-accent(root.active-account);
+                                                width: 8px; height: 8px; border-radius: 4px; background: root.account-accent(r.mailbox >= 0 ? r.mailbox : root.active-account);
                                             }
                                             if root.mode == "Mail" && !mailrow.row-hovered && r.has-attachments: Image {
                                                 width: 12px; height: 12px; source: Icons.attach; colorize: Colors.muted; accessible-role: none;
                                             }
                                             Rectangle {
-                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.pinned;
+                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.pinned && r.mailbox < 0;
                                                 width: self.visible ? 16px : 0px; height: self.visible ? 16px : 0px; border-radius: 3px; clip: true;
                                                 background: pin-hit.has-hover ? Colors.chip : transparent;
                                                 Image { width: 12px; height: 12px; source: Icons.pin; colorize: Colors.accent; }
@@ -3533,7 +3723,7 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                             Rectangle {
-                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.flagged;
+                                                visible: root.mode == "Mail" && !mailrow.row-hovered && r.flagged && r.mailbox < 0;
                                                 width: self.visible ? 16px : 0px; height: self.visible ? 16px : 0px; border-radius: 3px; clip: true;
                                                 background: flag-hit.has-hover ? Colors.chip : transparent;
                                                 Image { width: 12px; height: 12px; source: Icons.flag; colorize: Colors.dark ? #ff9288 : #af2933; }
@@ -3553,9 +3743,9 @@ export component Desktop inherits Window {
                                                     clicked => { Tips.dismiss(); root.row-quick-action(mailrow.i, "Toggle star"); }
                                                 }
                                             }
-                                            if root.mode != "Mail" || !mailrow.row-hovered: Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
+                                            if !mailrow.row-actions: Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                             Rectangle {
-                                                visible: root.mode == "Mail" && mailrow.row-hovered;
+                                                visible: mailrow.row-actions;
                                                 width: self.visible ? 86px : 0px; height: self.visible ? 20px : 0px; clip: true;
                                                 FlexboxLayout {
                                                     flex-direction: Dir.row; flex-wrap: no-wrap; spacing: 2px; cross-axis-alignment: center;
@@ -3638,8 +3828,10 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
-                                        if !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                        if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
+                                        if r.marked: MarkedLine { text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if root.mode=="Mail" && !r.marked: Label{text:r.preview;color:Colors.muted;font-size:11px;}
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {
                                                 height:18px; border-radius:9px;
@@ -3701,6 +3893,21 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
+                                }
+                                // Picks the row with others: on a corner of the sender's
+                                // picture, clear of the verified mark. Seen on the row
+                                // under the pointer, and on all of them while picking.
+                                tick := PickBox {
+                                    property <length> side: r.child ? 28px : 7px;
+                                    // A selection is of one mailbox.
+                                    visible: root.mode == "Mail" && r.mailbox < 0;
+                                    x: Dir.rtl ? parent.width - self.side - self.width : self.side;
+                                    y: (parent.height - (r.child ? 28px : 36px)) / 2 - 4px;
+                                    shown: root.list-checks || mailrow.row-hovered;
+                                    checked: root.list-checks && mailrow.row-selected;
+                                    label: @tr("Select {}", mailrow.base-accessible-label);
+                                    toggled(shift) => { root.kb-nav = false; shortcuts.focus(); root.tick-row(mailrow.i, shift); }
+                                    context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
                                 accessible-role:button;
@@ -5083,6 +5290,7 @@ export component Desktop inherits Window {
                                         page:block.page; junk-message:root.junk-message;
                                         original:root.mail-original || !root.adapt-mail;
                                         marks:root.mail-marks-doc == block.doc ? root.mail-marks : [];
+                                        found:root.mail-found-doc == block.doc ? root.mail-found : [];
                                         ring:root.mail-ring; ringed:root.mail-ring-doc == block.doc;
                                         open-link(url) => { root.open-link(url); }
                                         resized(width) => { root.mail-width(width); }
@@ -5552,6 +5760,44 @@ export component Desktop inherits Window {
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
+                                Label { text:@tr("Font"); color:Colors.body; }
+                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain;
+                                    model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
+                                    current-value: root.writing-font == "" ? @tr("Default") : root.writing-font;
+                                    accessible-label: @tr("Font");
+                                    selected(v) => { root.change-writing("font", self.current-index == 0 ? "" : v); } }
+                                Label { text:@tr("Font size"); color:Colors.body; }
+                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain;
+                                    model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
+                                    current-value: root.writing-size > 0 ? "" + root.writing-size : "14";
+                                    accessible-label: @tr("Font size");
+                                    selected(v) => { root.change-writing("size", v == "14" ? "0" : v); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Message format"); color:Colors.body; }
+                                Action { text:@tr("Formatted"); primary:!root.writing-plain; checkable:true; checked:!root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "0"); } }
+                                Action { text:@tr("Plain text"); primary:root.writing-plain; checkable:true; checked:root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("First way to reply"); color:Colors.body; }
+                                Action { text:@tr("Reply"); primary:!root.writing-reply-all; checkable:true; checked:!root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "0"); } }
+                                Action { text:@tr("Reply all"); primary:root.writing-reply-all; checkable:true; checked:root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Write in"); color:Colors.body; }
+                                Action { text:@tr("Reading pane"); primary:!root.writing-own-window; checkable:true; checked:!root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "0"); } }
+                                Action { text:@tr("A separate window"); primary:root.writing-own-window; checkable:true; checked:root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "1"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
                             FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
                                 Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
@@ -5598,6 +5844,7 @@ export component Desktop inherits Window {
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;
                     spell-lang-labels: root.compose-spell-lang-labels;
+                    signature-choices: root.compose-signature-choices;
                     to-chips: root.compose-to-chips;
                     cc-chips: root.compose-cc-chips;
                     bcc-chips: root.compose-bcc-chips;
@@ -5853,10 +6100,12 @@ export component Desktop inherits Window {
     // What is being dragged, beside the pointer.
     if root.drag-kind != "": Rectangle {
         x: root.rtl ? root.drag-x - self.width - 12px : root.drag-x + 12px; y: root.drag-y + 10px;
-        width: dragtext.preferred-width + 16px; height: 24px; border-radius: 12px;
-        background: root.drop-on != "" ? Colors.accent : Colors.paper; border-color: Colors.edge; border-width: 1px;
-        dragtext := Text { text: root.drag-kind == "row" ? @tr("Move to folder") : root.drop-on == "favorites" ? @tr("Add to Favorites") : @tr("Move");
-            color: root.drop-on != "" ? (Colors.dark ? #1d1633 : white) : Colors.ink; font-size: 12px;
+        property <bool> lit: root.drop-on != "" && (root.drag-kind != "row" || root.drop-ok);
+        width: min(dragtext.preferred-width + 16px, 360px); height: 24px; border-radius: 12px;
+        background: self.lit ? Colors.accent : Colors.paper; border-color: Colors.edge; border-width: 1px;
+        dragtext := Text { width: parent.width - 16px; overflow: elide;
+            text: root.drag-kind == "row" ? root.drop-text : root.drop-on == "favorites" ? @tr("Add to Favorites") : @tr("Move");
+            color: parent.lit ? (Colors.dark ? #1d1633 : white) : Colors.ink; font-size: 12px;
             horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
     }
     if root.category-menu-visible: cats := RibbonMenu {
@@ -7726,6 +7975,15 @@ export component Desktop inherits Window {
         }
     }
 
+    if root.hints-open: SearchHints {
+        x: max(4px, min(root.width - self.width - 4px, search-input.absolute-position.x));
+        y: search-input.absolute-position.y + search-input.height + 3px;
+        width: max(320px, search-input.width);
+        items: root.search-hints;
+        current: root.hint-at;
+        pick(i) => { root.pick-hint(i); }
+        forget(i) => { root.search-hint("forget", i); search-input.focus(); }
+    }
     // The tip of the link the keyboard is on would lie over the menu of
     // that link. It is not shown while the menu is, wherever it is put
     // meanwhile, and is back when the menu is gone.

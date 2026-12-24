@@ -26,6 +26,7 @@ mod junk;
 mod keyboard_layout;
 mod list_sort;
 mod lookalike;
+mod physical_key;
 mod pictures;
 mod print;
 mod privacy;
@@ -383,6 +384,28 @@ impl Drop for Pending {
         PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
+/// Shows how the user likes to write in Settings, and uses it from now on.
+fn show_writing(ui: &Desktop, w: signature::Writing) {
+    ui.set_writing_font(w.font.as_str().into());
+    ui.set_writing_size(i32::from(w.size));
+    ui.set_writing_plain(w.plain);
+    ui.set_writing_reply_all(w.reply_all);
+    ui.set_writing_own_window(w.own_window);
+    compose_pane::signing::set_writing(w);
+}
+/// `writing` with the one setting the Settings page changed.
+fn changed_writing(mut writing: signature::Writing, key: &str, value: &str) -> signature::Writing {
+    let on = value == "1";
+    match key {
+        "font" => writing.font = value.to_owned(),
+        "size" => writing.size = value.parse().unwrap_or(0),
+        "plain" => writing.plain = on,
+        "reply-all" => writing.reply_all = on,
+        "own-window" => writing.own_window = on,
+        _ => {}
+    }
+    signature::Writing::parse(&serde_json::to_string(&writing).unwrap_or_default())
+}
 fn pending_writes() -> bool {
     PENDING.load(std::sync::atomic::Ordering::Acquire) != 0
         || STATE.with(|c| c.borrow().as_ref().is_some_and(|w| w.writes_pending != 0))
@@ -623,6 +646,20 @@ fn setup_hint(ui: &Desktop) {
 
 fn automatic_read(id: &str) -> Value {
     json!({"op":"mail","automatic":true,"id":id,"body":{"type":"mark read"}})
+}
+
+/// Shows the suggestions under the search box, and asks for the people that
+/// fit what is typed.
+fn look_up_people(w: &mut Workspace, ui: &Desktop) {
+    let word = w.show_hints(ui);
+    SEARCH_PEOPLE.with(|c| {
+        if let Some(people) = c.borrow().as_ref() {
+            match word {
+                Some(word) => people.submit(w.current().id.clone(), 0, word),
+                None => people.clear(),
+            };
+        }
+    });
 }
 
 fn workspace_available(ui: &Desktop) -> bool {
@@ -1559,6 +1596,9 @@ fn workers(
                                 w.cleanup_choices(&v, &ui);
                             }
                             ui.set_show_undo(v["undoable"] == true);
+                            if v["undoable"] == true {
+                                w.deleted_search = None;
+                            }
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
                             let status = if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
@@ -1650,6 +1690,7 @@ fn workers(
                                         _ => i18n::tr("Meeting accepted.").to_owned(),
                                     },
                                     "calendar-visibility" | "calendar-reminders" => String::new(),
+                                    "signature" if v["removed"] == true => i18n::tr("Signature deleted.").to_owned(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
@@ -1769,6 +1810,7 @@ pub(crate) fn handle_shortcut(
         form: &form,
         typing,
         searching: !search.is_empty(),
+        selecting: ui.get_list_checks(),
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
@@ -2265,7 +2307,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
-            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, store.mail_sort()?);
+            let recent_searches: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.recent_searches(&a.id).ok()?))).collect();
+            let saved_searches: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.saved_searches(&a.id).ok()?))).collect();
+            let folder_mail_sorts: std::collections::HashMap<_, _> =
+                accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
+            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
@@ -2274,6 +2322,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
             let auto_read = store.auto_read()?;
+            let writing = store.writing()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
             let mut favorite_folders = std::collections::HashMap::new();
@@ -2308,7 +2357,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    (favorite_folders, folder_sort),
+                    (favorite_folders, folder_sort, writing),
                 ),
             ))
         });
@@ -2331,7 +2380,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     sync,
                     conversations,
                     focused,
-                    (cal_view, ribbon_hidden, mail_zoom, mail_sort),
+                    (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
                     show_contact_photos,
                     language,
                     hijri,
@@ -2342,7 +2391,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
-                    (favorite_folders, folder_sort),
+                    (favorite_folders, folder_sort, writing),
                 ),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
@@ -2361,6 +2410,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
                 ui.set_auto_read(auto_read);
+                show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
                 ui.set_picture_proxy(picture_proxy.into());
@@ -2464,7 +2514,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 w.search_index_ready(&ui);
                             });
                             if !handled {
-                                ui.set_search_incomplete(false);
+                                workspace::show_missing(Default::default(), &ui);
                             }
                         }
                     });
@@ -2523,13 +2573,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                         .map_err(|_| i18n::tr("Unsupported zoom level").into())
                                         .and_then(|pct| settings_store.set_mail_zoom(pct))
                                 } else if let Some(v) = mode.strip_prefix("mail-sort:") {
-                                    settings_store.set_mail_sort(list_sort::MailSort::parse(v))
+                                    settings_store.set_mail_sort_everywhere(list_sort::MailSort::parse(v))
                                 } else if let Some(v) = mode.strip_prefix("language:") {
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
                                 } else if let Some(on) = mode.strip_prefix("auto-read:") {
                                     settings_store.set_auto_read(on == "1")
+                                } else if let Some(v) = mode.strip_prefix("writing:") {
+                                    settings_store.set_writing(&signature::Writing::parse(v))
                                 } else if let Some(on) = mode.strip_prefix("adapt-mail:") {
                                     settings_store.set_adapt_mail(on == "1")
                                 } else if let Some(rest) = mode.strip_prefix("contact-photos:") {
@@ -2566,6 +2618,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
                                         .and_then(|(acct, ids)| settings_store.save_favorite_folders(&acct, &ids))
+                                } else if let Some(rest) = mode.strip_prefix("recent-searches:") {
+                                    serde_json::from_str::<(String, Vec<String>)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, list)| settings_store.save_recent_searches(&acct, &list))
+                                } else if let Some(rest) = mode.strip_prefix("saved-searches:") {
+                                    serde_json::from_str::<(String, Vec<store::SavedSearch>)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, list)| settings_store.save_searches(&acct, &list))
+                                } else if let Some(rest) = mode.strip_prefix("folder-mail-sort:") {
+                                    serde_json::from_str::<(String, String, String)>(rest)
+                                        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+                                        .and_then(|(acct, folder, sort)| {
+                                            settings_store.save_folder_mail_sort(&acct, &folder, list_sort::MailSort::parse(&sort))
+                                        })
                                 } else if let Some(rest) = mode.strip_prefix("folder-sort:") {
                                     serde_json::from_str::<(String, Vec<String>)>(rest)
                                         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
@@ -2714,6 +2780,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     },
                 ));
                 AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(ac_worker));
+                let people_ui = ui.as_weak();
+                let people = avatar::AutocompleteWorker::new(
+                    store.clone(),
+                    Duration::from_millis(120),
+                    move |_, account, _, word, items| {
+                        let _ = people_ui.upgrade_in_event_loop(move |ui| {
+                            let items = items.into_iter().map(|(name, address, _)| (name, address)).collect();
+                            with_state(|w| w.hint_people(&account, &word, items, &ui));
+                        });
+                    },
+                );
+                SEARCH_PEOPLE.with(|c| *c.borrow_mut() = Some(people));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
                         w.set_bimi(bimi_worker);
@@ -2723,6 +2801,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
                         w.mail_sort = mail_sort;
+                        w.recent_searches = recent_searches;
+                        w.saved_searches = saved_searches;
+                        w.default_mail_sort = mail_sort;
+                        w.folder_mail_sorts = folder_mail_sorts;
                         w.hijri_dates = hijri;
                         w.favorite_folders = favorite_folders;
                         for acct in &w.accounts {
@@ -2776,6 +2858,22 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     ui.on_dialog_drag(|active| tracing::trace!(active, "Dialog drag changed"));
+    ui.on_change_writing({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |key, value| {
+            let Some(ui) = weak.upgrade().filter(workspace_available) else { return };
+            let writing = changed_writing(compose_pane::signing::writing(), &key, &value);
+            let _ = theme_tx.send(format!("writing:{}", serde_json::to_string(&writing).unwrap_or_default()));
+            show_writing(&ui, writing);
+            with_state(|w| {
+                // The toolbar offers the chosen way to reply first.
+                if let Err(e) = w.writing_changed(&ui) {
+                    ui.set_status(e.to_string().into());
+                }
+            });
+        }
+    });
     ui.on_toggle_auto_read({
         let theme_tx = theme_tx.clone();
         let weak = ui.as_weak();
@@ -3227,6 +3325,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     viewer_pane::install(&ui, send.clone());
+    ui.global::<Keys>().on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
     compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
         run_job: {
             let weak = ui.as_weak();
@@ -3248,6 +3347,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let pending_guard = Pending::new();
                 with_state(|w| w.writes_pending += 1);
                 let weak = weak.clone();
+                let owner = account.clone();
                 std::thread::spawn(move || {
                     let _held = files;
                     let _hold = store.holders.hold(holders::Holder::BackgroundTask);
@@ -3269,6 +3369,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     v["revision"].as_u64(),
                                 ) {
                                     w.draft_written(id, rev);
+                                }
+                                if op == "signature" {
+                                    w.account_setting_saved(&owner, &op, v, &ui);
                                 }
                             }
                             if op == "send" || !autosave {
@@ -3660,8 +3763,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| {
                     if workspace_available(&ui) {
                         let result = w.command(&s, &ui);
-                        if s.starts_with("Mail sort:") {
-                            let _ = theme_tx.send(format!("mail-sort:{}", w.mail_sort.encode()));
+                        if let Some(saved) = w.sort_save.take() {
+                            let _ = theme_tx.send(saved);
                         }
                         dispatch(&send, w, &ui, result);
                     }
@@ -3717,8 +3820,21 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_tick_row({
+        let weak = ui.as_weak();
+        move |i, shift| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    if let Err(e) = w.tick_row(i.max(0) as usize, shift, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+            }
+        }
+    });
     nav!(on_select_folder, pick_folder);
     nav!(on_select_favorite_folder, pick_favorite_folder);
+    nav!(on_select_saved_search, open_saved_search);
     ui.on_toggle_favorite_folder({
         let weak = ui.as_weak();
         let theme_tx = theme_tx.clone();
@@ -3826,6 +3942,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |row| {
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| w.begin_row_drag(row.max(0) as usize, &ui));
+            }
+        }
+    });
+    ui.on_row_drag_over({
+        let weak = ui.as_weak();
+        move |onto, copy| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.drag_over(&onto, copy, &ui));
             }
         }
     });
@@ -4146,6 +4270,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             // itself waits for a pause in typing, and for a dialog open
             // then to close (see `Workspace::search_due`).
             with_state(|w| w.search_edited());
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| look_up_people(w, &ui));
+            }
             let weak = weak.clone();
             search_timer.start(
                 TimerMode::SingleShot,
@@ -4218,14 +4345,39 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if !workspace_available(&ui) {
                 return;
             }
-            match choice.as_str() {
-                "This folder" => ui.set_search_scope("This folder".into()),
-                "All folders" => ui.set_search_scope("All folders".into()),
-                c => ui.set_search(search::apply(&ui.get_search(), c, chrono::Local::now().date_naive()).into()),
-            }
             with_state(|w| {
-                if let Err(e) = w.search(&ui) {
+                if let Err(e) = w.filter_choice(&choice, &ui) {
                     ui.set_status(e.to_string().into());
+                }
+            });
+        }
+    });
+    ui.on_search_hint({
+        let weak = ui.as_weak();
+        let recents_tx = theme_tx.clone();
+        move |what, i| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !workspace_available(&ui) {
+                return;
+            }
+            with_state(|w| match what.as_str() {
+                "show" => look_up_people(w, &ui),
+                "pick" => {
+                    if let Err(e) = w.pick_hint(i.max(0) as usize, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                }
+                "forget" => w.forget_hint(i.max(0) as usize, &ui),
+                "used" => {
+                    w.remember_search(&ui);
+                    w.hide_hints(&ui);
+                }
+                _ => w.hide_hints(&ui),
+            });
+            // At once: what was just cleared must not come back after a quick exit.
+            with_state(|w| {
+                for saved in w.recents_save.drain(..) {
+                    let _ = recents_tx.send(saved);
                 }
             });
         }
@@ -4239,6 +4391,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     updates.start(TimerMode::Repeated, Duration::from_secs(2), {
         let weak = ui.as_weak();
         let send = send.clone();
+        let recents_tx = theme_tx.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
                 DB.with(|d| {
@@ -4249,6 +4402,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
                     with_state(|w| {
+                        for saved in w.recents_save.drain(..).chain(w.searches_save.drain(..)) {
+                            let _ = recents_tx.send(saved);
+                        }
                         if ui.get_form().is_empty() && version.replace(revision) != revision {
                             let _ = w.refresh(&ui);
                         }
@@ -4563,6 +4719,8 @@ thread_local! {
     static EXIT_CONFIRMED: Cell<bool> = const { Cell::new(false) };
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
+    /// Finds the people suggested under the search box.
+    static SEARCH_PEOPLE: RefCell<Option<avatar::AutocompleteWorker>> = const { RefCell::new(None) };
     static LAST_COMPOSE_AC_SESSION: Cell<Option<u64>> = const { Cell::new(None) };
 }
 /// Stops every background part that keeps the mailbox open, and lets go of
@@ -4582,6 +4740,9 @@ fn stop_background() -> Option<Arc<store::Store>> {
     }
     let autocomplete = AUTOCOMPLETE.with(|c| c.borrow_mut().take());
     drop(autocomplete);
+    // Left running, it holds the mailbox open: an update would wait for it in
+    // vain, and at exit it could close the mailbox after main is gone.
+    drop(SEARCH_PEOPLE.with(|c| c.borrow_mut().take()));
     let workspace = STATE.with(|s| s.borrow_mut().take());
     drop(workspace);
     let queues = QUEUES.with(|q| q.borrow_mut().take());
