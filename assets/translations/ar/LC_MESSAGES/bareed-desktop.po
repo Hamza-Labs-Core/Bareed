@@ -8016,9 +8016,6 @@ msgstr "إذا اخترت التجاهل، فُقدت التغييرات غير 
 msgid "Unsaved drafts"
 msgstr "مسودات غير محفوظة"
 
-msgid "Quit Bareed"
-msgstr "إنهاء بريد"
-
 msgid "This draft is too large to open in the editor."
 msgstr "هذه المسودة أكبر من أن تُفتح في المحرّر."
 
