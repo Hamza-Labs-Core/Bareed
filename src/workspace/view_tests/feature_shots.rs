@@ -10,10 +10,14 @@ use std::path::Path;
 
 mod searching;
 mod filters;
+mod local_items;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, filters::draw, searching::draw];
+
+/// Draws one feature into the folder; the last argument ends each file's name.
+type Shoot = fn(&mut View, &Path, &str);
+const FEATURES: &[Shoot] = &[list, local_items::draw, filters::draw, searching::draw];
 
 #[test]
 fn feature_shots() {

@@ -1293,6 +1293,27 @@ msgstr "ينتهي في (HH:MM)"
 msgid "Folder"
 msgstr "المجلد"
 
+msgid "Password"
+msgstr "كلمة المرور"
+
+msgid "Email or username"
+msgstr "البريد الإلكتروني أو اسم المستخدم"
+
+msgid "Bridge password (shown in the Proton Mail Bridge app)"
+msgstr "كلمة مرور Bridge (تظهر في تطبيق Proton Mail Bridge)"
+
+msgid "IMAP security"
+msgstr "أمان IMAP"
+
+msgid "SMTP security"
+msgstr "أمان SMTP"
+
+msgid "Reminders"
+msgstr "التذكيرات"
+
+msgid "Reminders from {}"
+msgstr "تذكيرات {}"
+
 msgid "IMAP port"
 msgstr "منفذ IMAP"
 
