@@ -2,12 +2,15 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
+import { PickBox } from "list_parts.slint";
+import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
 import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
 export { FilterChip, SearchHint } from "search_parts.slint";
+export { Keys } from "keys.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
 
 export struct AuthChip { outcome: string, green: bool }
@@ -849,13 +852,13 @@ component FilePane inherits Rectangle {
             if (e.modifiers.control && (e.text == "+" || e.text == "=")) { root.action("zoom-in"); return accept; }
             if (e.modifiers.control && e.text == "-") { root.action("zoom-out"); return accept; }
             if (e.modifiers.control && e.text == "0") { root.action("fit"); return accept; }
-            if (e.modifiers.control && (e.text == "f" || e.text == "F")) { root.show-find(); return accept; }
-            if (e.modifiers.control && (e.text == "c" || e.text == "C")) {
+            if (e.modifiers.control && Keys.latin(e.text) == "f") { root.show-find(); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "c") {
                 if (root.view.selected) { root.action("copy-text"); return accept; }
                 return reject;
             }
-            if (e.modifiers.control && (e.text == "p" || e.text == "P")) { root.action("print"); return accept; }
-            if (e.modifiers.control && (e.text == "s" || e.text == "S")) { root.action("save"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "p") { root.action("print"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "s") { root.action("save"); return accept; }
             if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) { return reject; }
             if (root.view.state != "ready") { return reject; }
             if (root.view.grid) {
@@ -1189,6 +1192,15 @@ export component Desktop inherits Window {
     in-out property <string> drag-from;
     in-out property <int> drag-row;
     in-out property <string> drop-on;
+    // Rows only: Ctrl is held, so they would be copied; what letting go here
+    // does, or why it can't; and whether it can.
+    in-out property <bool> drag-copy;
+    in-out property <string> drop-text;
+    in-out property <bool> drop-ok;
+    callback row-drag-over(string, bool);
+    changed drop-on => { root.row-drag-changed(); }
+    changed drag-copy => { root.row-drag-changed(); }
+    function row-drag-changed() { if (root.drag-kind == "row") { root.row-drag-over(root.drop-on, root.drag-copy); } }
     property <length> drag-x;
     property <length> drag-y;
     property <bool> drag-ended;
@@ -1209,6 +1221,7 @@ export component Desktop inherits Window {
         }
         root.drag-ended = root.drag-kind != "";
         root.drag-armed = false;
+        root.drag-copy = false;
         root.drag-kind = "";
         root.drag-from = "";
         root.drop-on = "";
@@ -1226,6 +1239,7 @@ export component Desktop inherits Window {
         }
         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.show-row-menu(i, x, y); }
         if (e.kind == PointerEventKind.cancel) { root.cancel-drag(); }
+        if (e.kind == PointerEventKind.move && root.drag-kind == "row") { root.drag-copy = e.modifiers.control; }
         // Dropped on a folder of the pane: moved there, or copied with Ctrl.
         if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
             let armed = root.drag-armed;
@@ -1249,6 +1263,7 @@ export component Desktop inherits Window {
         if (root.drag-kind != "") {
             let was-row = root.drag-kind == "row";
             root.drag-ended = true;
+            root.drag-copy = false;
             root.drag-kind = "";
             root.drag-from = "";
             root.drop-on = "";
@@ -1310,6 +1325,13 @@ export component Desktop inherits Window {
     callback pick-contact-photo(bool);
     in property <[BodyBlock]> body-blocks;
     // The dark theme adapts the colours of messages made for a light page.
+    // How new messages and replies start. An empty font and a size of 0 are the editor's own.
+    in property <string> writing-font;
+    in property <int> writing-size;
+    in property <bool> writing-plain;
+    in property <bool> writing-reply-all;
+    in property <bool> writing-own-window;
+    callback change-writing(string, string);
     in-out property <bool> auto-read: true;
     callback toggle-auto-read(bool);
     callback dialog-drag(bool);
@@ -1404,6 +1426,11 @@ export component Desktop inherits Window {
     callback set-mail-zoom(int);
     in property <bool> ribbon-multi;
     in-out property <string> selection-summary: "";
+    // Check boxes on every row: several are picked, or one was picked by its box.
+    in property <bool> list-checks;
+    // How many rows of this page are picked: the box above the list.
+    in property <bool> all-checked;
+    callback tick-row(int, bool);
     in-out property <string> mail-sort-field: "date";
     in-out property <string> mail-sort-dir: "desc";
     in-out property <int> mail-zoom: 100;
@@ -1826,7 +1853,7 @@ export component Desktop inherits Window {
                 "Mail sort:date", "Mail sort:from", "Mail sort:to", "Mail sort:subject",
                 "Mail sort:size", "Mail sort:importance", "Mail sort:flagged",
                 "Mail sort:category", "Mail sort:attachments", "Mail sort:read",
-                "Mail sort:desc", "Mail sort:asc"
+                "Mail sort:desc", "Mail sort:asc", "Mail sort:every"
             ];
         }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
@@ -1932,7 +1959,7 @@ export component Desktop inherits Window {
                 || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Message details" || item == "Retry placing"));
         }
         if (menu-name == "Compose" || menu-name == "Report") { return i == (menu-name == "Compose" ? 1 : 2); }
-        if (menu-name == "Mail sort") { return item == "Mail sort:desc"; }
+        if (menu-name == "Mail sort") { return item == "Mail sort:desc" || item == "Mail sort:every"; }
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
@@ -1962,6 +1989,7 @@ export component Desktop inherits Window {
         if (name == "Mail sort:desc") {
             return root.mail-sort-field == "date" ? @tr("Newest on top") : @tr("Descending");
         }
+        if (name == "Mail sort:every") { return @tr("Use in every folder"); }
         if (name == "Mail sort:asc") {
             return root.mail-sort-field == "date" ? @tr("Oldest on top") : @tr("Ascending");
         }
@@ -2100,6 +2128,7 @@ export component Desktop inherits Window {
     in property <[string]> compose-account-choices;
     in property <[string]> compose-schedule-preset-labels;
     in property <[string]> compose-spell-lang-labels;
+    in property <[string]> compose-signature-choices;
     in property <[RecipientChip]> compose-to-chips;
     in property <[RecipientChip]> compose-cc-chips;
     in property <[RecipientChip]> compose-bcc-chips;
@@ -2581,6 +2610,7 @@ export component Desktop inherits Window {
         if (id == "Trust new key & send") { return @tr("Trust new key & send"); }
         if (id == "Exit") { return @tr("Exit"); }
         if (id == "Signature") { return @tr("Signature"); }
+        if (id == "New signature") { return @tr("New signature"); }
         if (id == "Automatic replies") { return @tr("Automatic replies"); }
         if (id == "Remove account") { return @tr("Remove account"); }
         if (id == "New") { return @tr("New"); }
@@ -2710,6 +2740,7 @@ export component Desktop inherits Window {
                 root.cancel-drag();
                 return accept;
             }
+            if (e.text == Key.Control && root.drag-kind == "row") { root.drag-copy = true; }
             if (root.mode == "Mail" && search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) {
                 if (root.hints-open) {
                     if (e.text == Key.DownArrow) { root.hint-at = root.hint-at + 1 >= root.search-hints.length ? 0 : root.hint-at + 1; return accept; }
@@ -2730,6 +2761,7 @@ export component Desktop inherits Window {
             else { root.kb-nav = false; if (root.mail-ring-doc > 0 && root.mail-menu.length == 0) { root.mail-command("Leave links"); } }
         }
         key-released(e) => {
+            if (e.text == Key.Control && root.drag-kind == "row") { root.drag-copy = false; }
             // Alt pressed and let go on its own, as in Office.
             if (e.text == Key.Alt && root.key-tips-armed) {
                 root.key-tips-armed = false;
@@ -2776,7 +2808,7 @@ export component Desktop inherits Window {
         // Ctrl+A picks every rule listed (all pages); Ctrl+Page Up and Page
         // Down turn the page; Esc lets go of the rules picked together.
         if root.mode == "Rules" && root.form == "" && !search-input.has-focus && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
-            if e.text == "a" || e.text == "A" || e.text == "\u{0634}" { root.cmd("Select all rules"); return accept; }
+            if Keys.latin(e.text) == "a" { root.cmd("Select all rules"); return accept; }
             if e.text == Key.PageUp { root.cmd("Previous rules page"); return accept; }
             if e.text == Key.PageDown { root.cmd("Next rules page"); return accept; }
         }
@@ -2842,8 +2874,8 @@ export component Desktop inherits Window {
         // One selection covers the whole message, so its keys are here and
         // not in a text input: every other key still reaches the list.
         if (e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && root.form == "" && !root.help-open && !root.cat-manage-open) {
-            if (root.mail-chosen && (e.text == "c" || e.text == "C" || e.text == "\u{0624}")) { root.mail-command("Copy"); return accept; }
-            if (root.mail-active && (e.text == "a" || e.text == "A" || e.text == "\u{0634}")) { root.mail-command("Select all message text"); return accept; }
+            if (root.mail-chosen && Keys.latin(e.text) == "c") { root.mail-command("Copy"); return accept; }
+            if (root.mail-active && Keys.latin(e.text) == "a") { root.mail-command("Select all message text"); return accept; }
         }
         if (e.text == Key.Escape) { root.kb-nav = false; Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
@@ -3081,6 +3113,8 @@ export component Desktop inherits Window {
                     fkeys := FocusScope { vertical-stretch: 1;
                         enabled: !Modal.open;
                         property <bool> drag-in-view: root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                        property <bool> near-top: root.drag-y < self.absolute-position.y + 24px;
+                        property <bool> near-end: root.drag-y > self.absolute-position.y + self.height - 24px;
                         // Announces the folder the arrow keys are on.
                         accessible-role: list-item;
                         accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
@@ -3116,7 +3150,16 @@ export component Desktop inherits Window {
                             }
                             return reject;
                         }
-                    ScrollView { width: parent.width; height: parent.height; content-width:self.width;
+                    // While dragging near an end of the pane, its folders scroll by.
+                    Timer {
+                        interval: 40ms;
+                        running: fkeys.drag-in-view && (fkeys.near-top || fkeys.near-end);
+                        triggered => {
+                            folder-scroll.content-y = clamp(folder-scroll.content-y + (fkeys.near-top ? 8px : -8px),
+                                min(0px, folder-scroll.visible-height - folder-scroll.content-height), 0px);
+                        }
+                    }
+                    folder-scroll := ScrollView { width: parent.width; height: parent.height; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
                             if root.favorites.length > 0: favhdr-row := Rectangle { height:28px; border-radius:6px;
                                 property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -3139,7 +3182,7 @@ export component Desktop inherits Window {
                                     property <bool> is-cursor: fkeys.has-focus && root.folder-at == 1 + i;
                                     changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
                                     background: favrow.is-selected ? Colors.paper : (favh.has-hover || favrm.has-hover || favrow.drop-hit) ? Colors.hover : transparent;
-                                    border-width: favrow.drop-hit || favrow.is-cursor ? 2px : 0px; border-color: Colors.accent;
+                                    border-width: favrow.drop-hit || favrow.is-cursor ? 2px : 0px; border-color: favrow.drop-hit && root.drag-kind == "row" && !root.drop-ok ? Colors.edge : Colors.accent;
                                     FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                         Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                         Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -3193,7 +3236,7 @@ export component Desktop inherits Window {
                                 property <bool> is-cursor: fkeys.has-focus && root.folder-at == frow.at;
                                 changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
                                 background: frow.is-selected ? Colors.paper : (fh.has-hover || fstar.has-hover || frow.drop-hit) ? Colors.hover : transparent;
-                                border-width: frow.drop-hit || frow.is-cursor ? 2px : 0px; border-color: Colors.accent;
+                                border-width: frow.drop-hit || frow.is-cursor ? 2px : 0px; border-color: frow.drop-hit && root.drag-kind == "row" && !root.drop-ok ? Colors.edge : Colors.accent;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 8px; padding-right: Dir.rtl ? 8px : 4px; spacing:6px;
                                     Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? Icons.sent-rtl : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
                                     Label { text:f.name; horizontal-stretch:1; font-weight: f.unread > 0 ? 600 : 400; }
@@ -3455,16 +3498,30 @@ export component Desktop inherits Window {
                     }
                     if root.mode == "Mail" && root.selection-summary != "": Rectangle {
                         background: Colors.toolbar;
-                        height: 28px;
-                        VerticalLayout {
-                            padding-left: 12px; padding-right: 12px; alignment: center;
-                            selection-summary-label := Label {
-                                text: root.selection-summary;
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                color: Colors.ink;
-                                accessible-role: text;
-                            }
+                        height: 32px;
+                        select-all-box := PickBox {
+                            x: Dir.rtl ? parent.width - 12px - self.width : 12px;
+                            y: (parent.height - self.height) / 2;
+                            checked: root.all-checked; some: !root.all-checked;
+                            label: @tr("Select all");
+                            toggled => { shortcuts.focus(); root.cmd(root.all-checked ? "Clear selection" : "Select all"); }
+                        }
+                        selection-summary-label := Label {
+                            x: 40px; width: parent.width - 80px; height: parent.height;
+                            text: root.selection-summary;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: Colors.ink;
+                            horizontal-alignment: Dir.start;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                        }
+                        Action {
+                            x: Dir.rtl ? 6px : parent.width - 6px - self.width;
+                            y: (parent.height - self.height) / 2;
+                            width: 28px; height: 26px; icon: Icons.clear; hint: @tr("Clear selection");
+                            trigger => { shortcuts.focus(); root.cmd("Clear selection"); }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Colors.edge; }
                     }
@@ -3523,7 +3580,7 @@ export component Desktop inherits Window {
                                 property <int> over-marks;
                                 property <bool> has-marks: r.marked;
                                 changed has-marks => { self.over-marks = 0; }
-                                property <bool> row-hovered: rh.has-hover || (r.marked && mailrow.over-marks > 0) || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
+                                property <bool> row-hovered: rh.has-hover || tick.has-hover || (r.marked && mailrow.over-marks > 0) || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
                                 property <string> status-tags: (r.unread ? @tr("Unread") + ", " : "")
                                     + (r.flagged ? @tr("Flagged") + ", " : "")
                                     + (r.pinned ? @tr("Pinned") + ", " : "")
@@ -3549,7 +3606,8 @@ export component Desktop inherits Window {
                                 if mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 if mailrow.in-multi && !mailrow.is-picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent.transparentize(0.5);}
                                 rh := TouchArea {
-                                    mouse-cursor: pointer;
+                                    mouse-cursor: root.drag-kind != "row" ? pointer : root.drop-on == "" ? grabbing
+                                        : !root.drop-ok ? no-drop : root.drag-copy ? copy : move;
                                     pointer-event(e) => { root.row-pointer(mailrow.i, e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                                     moved => {
                                         root.row-moved(mailrow.i, self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
@@ -3832,6 +3890,21 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
+                                }
+                                // Picks the row with others: on a corner of the sender's
+                                // picture, clear of the verified mark. Seen on the row
+                                // under the pointer, and on all of them while picking.
+                                tick := PickBox {
+                                    property <length> side: r.child ? 28px : 7px;
+                                    // A selection is of one mailbox.
+                                    visible: root.mode == "Mail" && r.mailbox < 0;
+                                    x: Dir.rtl ? parent.width - self.side - self.width : self.side;
+                                    y: (parent.height - (r.child ? 28px : 36px)) / 2 - 4px;
+                                    shown: root.list-checks || mailrow.row-hovered;
+                                    checked: root.list-checks && mailrow.row-selected;
+                                    label: @tr("Select {}", mailrow.base-accessible-label);
+                                    toggled(shift) => { root.kb-nav = false; shortcuts.focus(); root.tick-row(mailrow.i, shift); }
+                                    context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
                                 accessible-role:button;
@@ -5681,6 +5754,44 @@ export component Desktop inherits Window {
                             if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
+                                Label { text:@tr("Font"); color:Colors.body; }
+                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain;
+                                    model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
+                                    current-value: root.writing-font == "" ? @tr("Default") : root.writing-font;
+                                    accessible-label: @tr("Font");
+                                    selected(v) => { root.change-writing("font", self.current-index == 0 ? "" : v); } }
+                                Label { text:@tr("Font size"); color:Colors.body; }
+                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain;
+                                    model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
+                                    current-value: root.writing-size > 0 ? "" + root.writing-size : "14";
+                                    accessible-label: @tr("Font size");
+                                    selected(v) => { root.change-writing("size", v == "14" ? "0" : v); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Message format"); color:Colors.body; }
+                                Action { text:@tr("Formatted"); primary:!root.writing-plain; checkable:true; checked:!root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "0"); } }
+                                Action { text:@tr("Plain text"); primary:root.writing-plain; checkable:true; checked:root.writing-plain;
+                                    description:@tr("Message format"); trigger => { root.change-writing("plain", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("First way to reply"); color:Colors.body; }
+                                Action { text:@tr("Reply"); primary:!root.writing-reply-all; checkable:true; checked:!root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "0"); } }
+                                Action { text:@tr("Reply all"); primary:root.writing-reply-all; checkable:true; checked:root.writing-reply-all;
+                                    description:@tr("First way to reply"); trigger => { root.change-writing("reply-all", "1"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
+                                Label { text:@tr("Write in"); color:Colors.body; }
+                                Action { text:@tr("Reading pane"); primary:!root.writing-own-window; checkable:true; checked:!root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "0"); } }
+                                Action { text:@tr("A separate window"); primary:root.writing-own-window; checkable:true; checked:root.writing-own-window;
+                                    description:@tr("Write in"); trigger => { root.change-writing("own-window", "1"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
                             FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
                                 Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
@@ -5727,6 +5838,7 @@ export component Desktop inherits Window {
                     account-choices: root.compose-account-choices;
                     schedule-preset-labels: root.compose-schedule-preset-labels;
                     spell-lang-labels: root.compose-spell-lang-labels;
+                    signature-choices: root.compose-signature-choices;
                     to-chips: root.compose-to-chips;
                     cc-chips: root.compose-cc-chips;
                     bcc-chips: root.compose-bcc-chips;
@@ -5982,10 +6094,12 @@ export component Desktop inherits Window {
     // What is being dragged, beside the pointer.
     if root.drag-kind != "": Rectangle {
         x: root.rtl ? root.drag-x - self.width - 12px : root.drag-x + 12px; y: root.drag-y + 10px;
-        width: dragtext.preferred-width + 16px; height: 24px; border-radius: 12px;
-        background: root.drop-on != "" ? Colors.accent : Colors.paper; border-color: Colors.edge; border-width: 1px;
-        dragtext := Text { text: root.drag-kind == "row" ? @tr("Move to folder") : root.drop-on == "favorites" ? @tr("Add to Favorites") : @tr("Move");
-            color: root.drop-on != "" ? (Colors.dark ? #1d1633 : white) : Colors.ink; font-size: 12px;
+        property <bool> lit: root.drop-on != "" && (root.drag-kind != "row" || root.drop-ok);
+        width: min(dragtext.preferred-width + 16px, 360px); height: 24px; border-radius: 12px;
+        background: self.lit ? Colors.accent : Colors.paper; border-color: Colors.edge; border-width: 1px;
+        dragtext := Text { width: parent.width - 16px; overflow: elide;
+            text: root.drag-kind == "row" ? root.drop-text : root.drop-on == "favorites" ? @tr("Add to Favorites") : @tr("Move");
+            color: parent.lit ? (Colors.dark ? #1d1633 : white) : Colors.ink; font-size: 12px;
             horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
     }
     if root.category-menu-visible: cats := RibbonMenu {

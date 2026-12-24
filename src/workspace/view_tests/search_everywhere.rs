@@ -62,6 +62,12 @@ fn results_of_every_mailbox_are_one_list_and_only_open_in_their_own() {
     v.run(Lane::Detail);
     v.w.pick_with(0, true, false, &v.ui).unwrap();
     assert_eq!(v.w.selected_count(), 1);
+    // Nor by its check box, and it cannot be dragged to a folder.
+    v.w.tick_row(0, false, &v.ui).unwrap();
+    v.w.tick_row(0, true, &v.ui).unwrap();
+    assert_eq!(v.w.selected_count(), 1);
+    v.w.begin_row_drag(0, &v.ui);
+    assert!(v.w.row_drag.is_none());
 
     // Opened, its mailbox is shown with the same results.
     v.w.pick(0, &v.ui).unwrap();

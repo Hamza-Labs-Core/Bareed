@@ -25,7 +25,7 @@ Right-click a folder, or select it and press <kbd>Shift+F10</kbd>. A command tha
 
 Right-click the account name for **Create new folder**, **Sort folders A to Z**, **Mark all as read** and **Account settings**.
 
-Drag a folder to move it into another. Drag a message onto a folder to move it there, or hold <kbd>Ctrl</kbd> to copy it. Your Bareed rules follow a folder that you rename or move.
+Drag a folder to move it into another. Drag a message onto a folder to move it there, or hold <kbd>Ctrl</kbd> to copy it. Dragging one of several picked messages takes all of them. <kbd>Ctrl+Z</kbd> takes the move back, and the copy too on most mail servers. When a copy cannot be taken back, Bareed says so before it goes back any further. Your Bareed rules follow a folder that you rename or move.
 
 ### What happens to the mail in a folder you delete
 
@@ -39,7 +39,7 @@ Bareed asks before it deletes a folder, and tells you what will happen:
 
 ## Work on several messages
 
-Hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click to pick several messages. Then delete, archive, move, flag, pin, categorize or mark them together.
+Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to pick several messages. Then delete, archive, move, flag, pin, categorize or mark them together, or run a quick step on all of them. The bar above the list counts messages: a conversation counts with all of its messages.
 
 ## Search
 

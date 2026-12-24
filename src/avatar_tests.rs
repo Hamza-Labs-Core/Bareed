@@ -14924,13 +14924,14 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             reach: Default::default(),
             after: None,
             sort: crate::list_sort::MailSort::default(),
+            picked: vec![],
         };
         let crate::reader::Data::List(
             stale_rows,
             stale_accounts,
             stale_local,
             stale_unread,
-            _,
+            ..,
         ) = crate::reader::read(&store, list_query, 0, &mut None, || false).unwrap()
         else {
             panic!("expected Data::List");
