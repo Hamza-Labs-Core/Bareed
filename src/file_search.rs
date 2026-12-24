@@ -157,7 +157,18 @@ pub fn round<S: Deref<Target = Store>>(
         let waiting = db.waiting_files(&place)?;
         drop((hold, db));
         let Some(mut waiting) = waiting else { continue };
-        let found = read_files(&mut waiting, read, quiet, cancelled);
+        // Asked again before each further file: None once Bareed closes.
+        let wanted = |waiting: &Waiting| -> crate::Result<Option<bool>> {
+            let Some(db) = store() else { return Ok(None) };
+            let _hold = db.holders.hold(Holder::SearchIndex);
+            db.files_still_wanted(waiting).map(Some)
+        };
+        let found = read_files(&mut waiting, read, quiet, cancelled, &wanted)?;
+        // Moved to Junk, blocked or deleted meanwhile. That is no try; the
+        // store takes it off the queue when it is looked at again.
+        if found.unwanted {
+            continue;
+        }
         let Some(db) = store() else { break Round::Closed };
         let _hold = db.holders.hold(Holder::SearchIndex);
         if let Some(ended) = found.ended {
@@ -192,12 +203,20 @@ struct Found {
     texts: Vec<(String, String)>,
     /// A file took too long.
     slow: bool,
+    /// The files are not to be read any more.
+    unwanted: bool,
     /// Why the files were not read to the end.
     ended: Option<Round>,
 }
 
-fn read_files(waiting: &mut Waiting, read: Read, quiet: &dyn Fn(), cancelled: &dyn Fn() -> bool) -> Found {
-    let mut found = Found { texts: vec![], slow: false, ended: None };
+fn read_files(
+    waiting: &mut Waiting,
+    read: Read,
+    quiet: &dyn Fn(),
+    cancelled: &dyn Fn() -> bool,
+    wanted: &dyn Fn(&Waiting) -> crate::Result<Option<bool>>,
+) -> crate::Result<Found> {
+    let mut found = Found { texts: vec![], slow: false, unwanted: false, ended: None };
     for (n, (name, bytes)) in std::mem::take(&mut waiting.files).into_iter().enumerate() {
         if n > 0 {
             quiet();
@@ -205,6 +224,19 @@ fn read_files(waiting: &mut Waiting, read: Read, quiet: &dyn Fn(), cancelled: &d
         if cancelled() {
             found.ended = Some(Round::Closed);
             break;
+        }
+        if n > 0 {
+            match wanted(waiting)? {
+                Some(true) => {}
+                Some(false) => {
+                    found.unwanted = true;
+                    break;
+                }
+                None => {
+                    found.ended = Some(Round::Closed);
+                    break;
+                }
+            }
         }
         // Its contents may not be what its name says.
         let Ok(kind) = crate::viewers::detect(&name, &bytes) else { continue };
@@ -221,7 +253,7 @@ fn read_files(waiting: &mut Waiting, read: Read, quiet: &dyn Fn(), cancelled: &d
             break;
         }
     }
-    found
+    Ok(found)
 }
 
 #[cfg(test)]

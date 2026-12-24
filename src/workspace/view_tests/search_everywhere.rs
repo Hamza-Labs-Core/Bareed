@@ -319,6 +319,52 @@ fn a_long_name_leaves_the_address_of_a_person_in_view() {
 }
 
 #[test]
+fn the_domain_of_a_person_is_never_cut_away() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let bank = "security.bank.example.".repeat(12);
+    let long_name = "Your Helpful Bank ".repeat(12);
+    let addresses = [
+        ("a@evil-domain.test".to_owned(), true),
+        (format!("{}@evil-domain.test", "security.bank.example.team.".repeat(8).trim_end_matches('.')), true),
+        // The end of a domain is what counts.
+        (format!("a@{bank}evil-domain.test"), false),
+    ];
+    for name in [long_name.trim(), ""] {
+        let mut whole = None;
+        for (address, fits) in &addresses {
+            let mut v = two_mailboxes();
+            let mut mail = message("Hello", name, "2026-06-01T09:00:00Z", "<l@x>", "");
+            mail["from"]["emailAddress"]["address"] = json!(address);
+            let id = v.w.current().id.clone();
+            v.store.ingest(&id, "l", mail, &[]).unwrap();
+            v.ui.show().unwrap();
+            v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+            find(&mut v, "All folders", "evil");
+            for rtl in [false, true] {
+                v.ui.set_rtl(rtl);
+                v.ui.global::<crate::Dir>().set_rtl(rtl);
+                slint::platform::update_timers_and_animations();
+                let one = |id: &str| {
+                    let e = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+                    (e.absolute_position().x, e.absolute_position().x + e.size().width)
+                };
+                let [line, tail, domain] = ["PersonFound::line", "AddressLine::tail", "AddressLine::whole"].map(one);
+                let near = |a: f32, b: f32| (a - b).abs() < 1.;
+                assert!(tail.0 >= line.0 - 1. && tail.1 <= line.1 + 1., "{address}: {tail:?} in {line:?}");
+                assert!(near(domain.1, tail.1), "{address}: its end shows: {domain:?} in {tail:?}");
+                assert_eq!(near(domain.0, tail.0), *fits, "{address}: {domain:?} in {tail:?}");
+                if *fits {
+                    // As wide as for the short address: nothing of it is missing.
+                    let width = tail.1 - tail.0;
+                    assert!(width > 50. && near(*whole.get_or_insert(width), width), "{address}: {width}");
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();

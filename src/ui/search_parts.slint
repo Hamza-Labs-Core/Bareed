@@ -7,7 +7,9 @@ import { ScrollView } from "scroller.slint";
 
 // A filter that is on: `at` is its place in the query.
 export struct FilterChip { at: int, text: string }
-export struct SearchHint { kind: string, text: string, detail: string }
+// `local` and `domain` are the two parts of a person's address, the second
+// from the @ on.
+export struct SearchHint { kind: string, text: string, detail: string, local: string, domain: string }
 
 // A filter that is on. A click, Enter, Space or Delete takes it away.
 export component FilterChipButton inherits FocusScope {
@@ -56,6 +58,39 @@ export component FilterChipButton inherits FocusScope {
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.remove(); } }
 }
 
+// An address that is shortened before the @, never after it: the domain tells
+// who really writes. One too long for the whole line shows its end.
+component AddressLine inherits Rectangle {
+    in property <string> local;
+    in property <string> domain;
+    in property <color> ink;
+    in property <length> size;
+    // The room it takes with nothing left of the part before the @.
+    out property <length> least: whole.preferred-width + (root.local == "" ? 0px : dots.preferred-width);
+    property <bool> cut: whole.preferred-width > root.width;
+    preferred-width: front.preferred-width + whole.preferred-width;
+    clip: true;
+    front := Label {
+        x: Dir.rtl ? parent.width - self.width - tail.width : 0px;
+        width: root.cut ? 0px : min(self.preferred-width, root.width - tail.width); height: parent.height;
+        visible: !root.cut;
+        text: root.local; color: root.ink; font-size: root.size; overflow: elide; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
+    }
+    dots := Label {
+        x: 0px; height: parent.height; visible: root.cut;
+        text: "…"; color: root.ink; font-size: root.size; vertical-alignment: center; accessible-role: none;
+    }
+    tail := Rectangle {
+        x: Dir.rtl || root.cut ? parent.width - self.width : front.width;
+        width: root.cut ? max(0px, root.width - dots.preferred-width) : whole.preferred-width; height: parent.height;
+        clip: true;
+        whole := Label {
+            x: parent.width - self.width; width: self.preferred-width; height: parent.height;
+            text: root.domain; color: root.ink; font-size: root.size; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
+        }
+    }
+}
+
 // A person the search may mean, above the mail found. A click, Enter or Space
 // shows the mail from and to them.
 export component PersonFound inherits FocusScope {
@@ -85,19 +120,21 @@ export component PersonFound inherits FocusScope {
         }
         line := Rectangle {
             x: Dir.rtl ? 8px : 32px; width: parent.width - 40px; height: parent.height;
+            property <bool> bare: root.person.detail == "";
             // Anyone can write any name, however long: the address keeps its
-            // place, up to most of the line.
-            property <length> kept: root.person.detail == "" ? 0px : min(address.preferred-width, (self.width - 8px) * 0.6) + 8px;
+            // place, up to most of the line, and its domain nearly all of it.
+            property <length> kept: max(min(address.preferred-width, (self.width - 8px) * 0.6), min(address.least, self.width - 48px)) + 8px;
             name := Label {
                 x: Dir.rtl ? parent.width - self.width : 0px;
-                width: min(self.preferred-width, parent.width - line.kept); height: parent.height;
+                width: line.bare ? 0px : min(self.preferred-width, parent.width - line.kept); height: parent.height;
+                visible: !line.bare;
                 text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
             }
-            address := Label {
+            address := AddressLine {
                 x: Dir.rtl ? 0px : parent.width - self.width;
-                width: max(0px, parent.width - name.width - 8px); height: parent.height;
-                visible: root.person.detail != "";
-                text: root.person.detail; color: Colors.muted; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
+                width: line.bare ? parent.width : max(0px, parent.width - name.width - 8px); height: parent.height;
+                local: root.person.local; domain: root.person.domain;
+                ink: line.bare ? Colors.ink : Colors.muted; size: line.bare ? 13px : 11.5px;
             }
         }
     }
