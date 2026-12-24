@@ -1538,9 +1538,16 @@ export component Desktop inherits Window {
     }
     function mail-menu-close() { root.mail-menu = []; shortcuts.focus(); }
     // A menu taken away with its view or by a form gives the keys back too.
+    // The draft in the pane keeps them when no menu was open: a message that goes
+    // away behind it empties the menus too, and typing must go on.
+    property <bool> draft-shown: root.compose-view.open && root.mode != "Settings";
+    property <bool> mail-menu-was-open;
+    property <bool> flyout-was-open;
     changed mail-menu => {
         if (mail-menu.length == 0) { root.row-menu-index = -1; }
-        if (mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        let was-open = root.mail-menu-was-open;
+        root.mail-menu-was-open = mail-menu.length > 0;
+        if ((was-open || !root.draft-shown) && mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
@@ -1852,7 +1859,9 @@ export component Desktop inherits Window {
         root.width < m16.threshold ? 16 : root.width < m17.threshold ? 17 : 18);
     in-out property <[string]> flyout;
     changed flyout => {
-        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
+        let was-open = root.flyout-was-open;
+        root.flyout-was-open = flyout.length > 0;
+        if ((was-open || !root.draft-shown) && flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { shortcuts.focus(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -2558,7 +2567,11 @@ export component Desktop inherits Window {
             shortcuts.focus();
             if (root.back-to-draft) {
                 root.back-to-draft = false;
-                root.compose-focus-tick += 1;
+                if (root.draft-shown) {
+                    // Not to the button the draft was opened with.
+                    Modal.opener = "";
+                    root.compose-focus-tick += 1;
+                }
             }
             if (Modal.opener != "") {
                 Modal.pending-restore = Modal.opener;
