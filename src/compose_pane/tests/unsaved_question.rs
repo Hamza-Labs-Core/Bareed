@@ -502,6 +502,24 @@ fn what_was_written_during_a_save_is_saved_when_the_session_ends() {
 }
 
 #[test]
+fn an_unfinished_word_is_saved_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    with_session(id, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.ime_preedit(" مؤقت", None);
+    });
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].2["body"]["body"], "Hello مؤقت");
+    assert!(!with_session(id, |s| s.doc.is_composing()).unwrap());
+    assert_eq!(body(id), "Hello مؤقت");
+}
+
+#[test]
 fn a_draft_that_cannot_be_saved_is_missing_when_the_session_ends() {
     let _lock = lock_ui_test();
     ensure_headless_slint();

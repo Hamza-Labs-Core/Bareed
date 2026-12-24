@@ -1954,6 +1954,49 @@ pub fn save_all_dirty_for_close(close_after_save: bool) -> usize {
     started
 }
 
+/// The word that the input method has not finished is typed text too. False if one does
+/// not fit in its draft any more.
+fn finish_compositions() -> bool {
+    let mut fits = true;
+    let mut finished = Vec::new();
+    SESSIONS.with(|s| {
+        for session in s.borrow_mut().iter_mut() {
+            if session.is_signature() || session.is_frozen() {
+                continue;
+            }
+            match session.doc.ime_finish() {
+                Ok(true) => {
+                    session.sync_inline_pictures();
+                    session.mark_dirty();
+                    finished.push((session.id, session.window.as_ref().map(|w| w.clone_strong())));
+                }
+                Ok(false) => {}
+                Err(_) => fits = false,
+            }
+        }
+    });
+    for (id, window) in finished {
+        // The input method starts anew. Else it types the word a second time when the
+        // shutdown is called off.
+        let restart = |w: &slint::Window| {
+            let _ = w.with_winit_window(|ww| {
+                ww.set_ime_allowed(false);
+                ww.set_ime_allowed(true);
+            });
+        };
+        match window {
+            Some(window) => restart(window.window()),
+            None => {
+                if let Some(ui) = main_ui() {
+                    restart(ui.window());
+                }
+            }
+        }
+        refresh_session(id);
+    }
+    fits
+}
+
 /// Starts an automatic save of every draft whose changes are nowhere yet, without
 /// waiting for a pause in the typing. `tried` has the states that were sent before,
 /// so that one that fails is not sent again. Returns how many were started.
@@ -2008,6 +2051,7 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
     if SESSIONS.with(|s| s.try_borrow_mut().is_err()) {
         return false;
     }
+    let fits = finish_compositions();
     let mut tried = Vec::new();
     loop {
         // Asked first: a job that ends after this is heard in the next round.
@@ -2023,7 +2067,7 @@ pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    check_close_safety(None) == CloseSafety::Safe
+    fits && check_close_safety(None) == CloseSafety::Safe
 }
 
 /// True if any open draft has unsaved changes that would be lost on app exit.
