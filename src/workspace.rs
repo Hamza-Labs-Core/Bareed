@@ -855,6 +855,8 @@ pub struct Workspace {
     /// Snapshot of dirty compose sessions `(session_id, edit_gen)` captured when
     /// the "Exit Bareed?" dialog opened so edits in a pop-out are caught before exit (N12).
     exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
+    /// The draft in whose own window Quit was chosen: Keep editing goes back there.
+    pub exit_asked_in: Option<u64>,
     /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
     pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
@@ -1130,6 +1132,7 @@ impl Workspace {
             contact_photo_picking: false,
             compose_recipients: ComposeRecipientState::default(),
             exit_unsaved_snapshot: None,
+            exit_asked_in: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
             viewport_top: 0.0,
@@ -8881,7 +8884,9 @@ impl Workspace {
                     return Ok(None);
                 }
             }
-            ui.set_back_to_draft(ui.get_form() == UNSAVED_DRAFTS);
+            let kept_drafts = ui.get_form() == UNSAVED_DRAFTS;
+            let own_window = kept_drafts && crate::compose_pane::back_to_own_window(self.exit_asked_in.take());
+            ui.set_back_to_draft(kept_drafts && !own_window);
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
@@ -10198,6 +10203,8 @@ impl Workspace {
     fn ask_about_unsaved_drafts(&mut self, ui: &Desktop) {
         self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
         let (drafts, signatures) = crate::compose_pane::unsaved_counts();
+        // An open list would stay on top of the question.
+        crate::drop_down::close_lists(ui.window());
         let save = if drafts == 0 { "Save" } else { "Save draft" };
         self.dialog(ui, UNSAVED_DRAFTS, vec![], None, &[save, "Keep editing", "Discard"]);
         let title = if drafts == 0 {
@@ -14031,14 +14038,7 @@ pub fn install_ribbon_menus(ui: &Desktop) {
         };
         set_ribbon_hidden(&ui, &hidden);
     });
-    ui.on_key_tip(|name| key_tip(&name).into());
-    let tips_ui = ui.as_weak();
-    ui.on_key_tip_typed(move |text| {
-        let Some(ui) = tips_ui.upgrade() else { return Default::default() };
-        let typed = latin_key(&text);
-        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
-            .find(|name| key_tip(name) == typed).unwrap_or_default()
-    });
+    ribbon_letters(ui);
     ui.on_menu_items(move |name| {
         let Some(ui) = weak.upgrade() else { return ModelRc::default() };
         match name.as_str() {
@@ -14132,6 +14132,18 @@ pub(crate) fn set_ribbon_hidden(ui: &Desktop, hidden: &str) {
 }
 pub(crate) fn ribbon_hidden(ui: &Desktop) -> String {
     ui.get_ribbon_hidden().iter().map(String::from).collect::<Vec<_>>().join(",")
+}
+/// The letters on the ribbon's buttons, and what each presses.
+pub(crate) fn ribbon_letters(ui: &Desktop) {
+    ui.on_key_tip(|name| key_tip(&name).into());
+    ui.on_fits_a_draft(|name| crate::shortcuts::fits_a_draft(&name));
+    let weak = ui.as_weak();
+    ui.on_key_tip_typed(move |text| {
+        let Some(ui) = weak.upgrade() else { return Default::default() };
+        let typed = latin_key(&text);
+        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
+            .find(|name| key_tip(name) == typed).unwrap_or_default()
+    });
 }
 /// The key tip of a ribbon command, as Alt or F10 shows it.
 fn key_tip(name: &str) -> &'static str {
@@ -16086,6 +16098,7 @@ mod view_tests {
     mod folder_pane;
     mod drop_down;
     mod feature_shots;
+    mod shared_look;
     mod website_shots;
     mod picking;
     mod kit_shots;
@@ -28282,8 +28295,22 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, WindowEvent, update_timers_and_animations},
+            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
         };
+        // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
+        // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down
+        // while it is still out of view, and Slint gives the focus back only to what is in view.
+        struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);
+        impl slint::platform::Platform for Paced {
+            fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Headless.create_window_adapter()
+            }
+            fn duration_since_start(&self) -> std::time::Duration {
+                self.0.get()
+            }
+        }
+        let clock = std::rc::Rc::new(std::cell::Cell::new(std::time::Duration::from_secs(1)));
+        let _ = slint::platform::set_platform(Box::new(Paced(clock.clone())));
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
         let mut v = View::new(false, &[]);
         crate::i18n::apply_ui_lang(&v.ui);
@@ -28316,6 +28343,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let press = |ui: &Desktop, text: slint::SharedString| {
             ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            // Faster than anyone types.
+            clock.set(clock.get() + std::time::Duration::from_millis(30));
             update_timers_and_animations();
             let _ = ui.window().take_snapshot();
         };

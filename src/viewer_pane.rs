@@ -897,6 +897,17 @@ fn paint(id: u32) {
     }
 }
 
+/// Shows every preview in the main window's theme, language and direction.
+pub(crate) fn sync_look() {
+    for id in ids_of(|_| true) {
+        paint(id);
+        #[cfg(windows)]
+        if let Some(window) = with_surface(id, |s| s.window.as_ref().map(|w| w.clone_strong())).flatten() {
+            crate::window_theme::apply(window.window(), window.get_dark());
+        }
+    }
+}
+
 fn action(id: u32, name: &str) {
     let scale = scale_of(id);
     match name {

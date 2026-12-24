@@ -756,6 +756,21 @@ impl EditorLayout {
         });
     }
 
+    /// Moves the caret line by line until it is `height` further up or down, or at the
+    /// first or last line (`Page Up` / `Page Down`).
+    pub fn move_page(&mut self, doc: &mut RichDocument, down: bool, height: f32, extend: bool) {
+        let from = self.caret_rect(doc.selection.focus).y;
+        // The bound is only for a layout that would go round in circles.
+        for _ in 0..1000 {
+            let before = doc.selection.focus;
+            self.move_vertical(doc, down, extend);
+            let moved = (self.caret_rect(doc.selection.focus).y - from).abs();
+            if doc.selection.focus == before || moved >= height {
+                return;
+            }
+        }
+    }
+
     /// Moves to the visual start or end of the current wrapped line (`Home` / `End`).
     pub fn move_line_edge(&mut self, doc: &mut RichDocument, end: bool, extend: bool) {
         self.preferred_x = None;

@@ -85,6 +85,7 @@ Microsoft accounts send on time even when Bareed is closed. With other accounts,
 - Bareed saves a draft by itself a few seconds after you stop typing. To save at once, press <kbd>Ctrl+S</kbd> or choose **Save draft**.
 - Drafts are in the **Drafts** folder, on this computer. You do not see them on your phone or on another computer. In a Proton account, a draft you save yourself is also saved with Proton.
 - Open drafts are next to your mail, each in its own tab. **Pop out to window** gives a draft its own window. **Dock in reading pane** brings it back.
+- A reply opens with the cursor at the top of the text, a new message or a forward with the cursor in **To**. While you write, no key deletes, archives or moves the mail in the list.
 - **Discard draft** closes the draft without its latest changes. If there are unsaved changes, Bareed asks: *Save or discard this draft? Unsaved changes will be lost.* Choose **Save draft**, **Keep editing** or **Discard**. <kbd>Esc</kbd> also goes back to the draft.
 - A version that was already saved stays in **Drafts**. To remove it, open **Drafts**, select it and choose **Delete**.
 
