@@ -78,13 +78,8 @@ jobs:
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-fuzz
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: fuzz-nightly
-          workspaces: |
-            . -> target
-            fuzz -> fuzz/target
-          cache-on-failure: true
+      # No Rust cache: it did not last until the next night, and pushed out
+      # those of the other workflows.
       # Compiling the app crate with the sanitizer can pass the machine's memory.
       - name: Add swap
         run: |

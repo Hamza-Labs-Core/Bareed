@@ -27,6 +27,10 @@ const MAX_SETUP: u64 = 100 * 1024 * 1024;
 /// The uninstaller in the app's folder is small like other Windows apps'
 /// (no payload, no UI toolkit): fail the build if it ever grows past this.
 const MAX_UNINSTALLER: u64 = 3 * 1024 * 1024;
+/// Zeros after the app inside the Windows setup. A release signs the app once
+/// the setup is built, and packaging/swap-app.py puts the signed copy in the
+/// place of this one: the signatures, and another compressor, need this room.
+const ROOM: u64 = 512 * 1024;
 const REPO: &str = "https://github.com/Hamza-Labs-Core/Bareed";
 /// Feed for Bareed 0.5.3 and later, signed in CI with packaging/release.pub's key.
 const FEED: &str = "website/release.json";
@@ -37,8 +41,7 @@ const LEGACY_FEED: &str = "website/update.json";
 const USAGE: &str = "usage: cargo xtask <task>
 
   package <target>        bundle the built app into dist/ (macOS .app, Linux folder)
-  setup <target> [--test] build dist/BareedSetup-<version>-<target>; on Windows, Authenticode-sign
-                          the app and the setup when BAREED_SIGN_THUMBPRINT names a certificate
+  setup <target> [--test] build dist/BareedSetup-<version>-<target>, unsigned
   test-setup <target>     install the setup program into a throwaway home, twice
   smoke                   start target/release/bareed-desktop on an empty profile
   sums <dir>              write <dir>/SHA256SUMS.txt
@@ -170,38 +173,6 @@ fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result {
 fn codesign(path: &Path) -> Result {
     exec("codesign", &[&"--force", &"--sign", &"-", &path])?;
     exec("codesign", &[&"--verify", &path])
-}
-
-/// The RFC 3161 timestamp server of the Certum certificate.
-const TIMESTAMP_URL: &str = "http://time.certum.pl";
-
-/// Authenticode-sign a Windows file when the release build provides the
-/// certificate (packaging/simplysign.ps1 exports BAREED_SIGN_THUMBPRINT after
-/// logging in). Without it, branch and pull request builds stay unsigned.
-fn authenticode(path: &Path) -> Result {
-    let Some(thumbprint) = env::var("BAREED_SIGN_THUMBPRINT").ok().filter(|t| !t.is_empty()) else {
-        return Ok(());
-    };
-    let signtool = env::var_os("BAREED_SIGNTOOL").unwrap_or_else(|| "signtool".into());
-    let sign = || {
-        let mut c = crate::helper(&signtool);
-        c.args(["sign", "/sha1", &thumbprint, "/fd", "sha256", "/tr", TIMESTAMP_URL, "/td", "sha256", "/d", "Bareed", "/du", "https://bareed.hamzalabs.dev"])
-            .arg(path);
-        status(c)
-    };
-    // The timestamp server and the cloud key are remote: retry a few times.
-    let mut attempt = 1;
-    while let Err(e) = sign() {
-        if attempt == 4 {
-            return Err(e);
-        }
-        eprintln!("signing {} failed ({e}); retrying", path.display());
-        thread::sleep(Duration::from_secs(10 * attempt));
-        attempt += 1;
-    }
-    let mut verify = crate::helper(&signtool);
-    verify.args(["verify", "/pa", "/tw"]).arg(path);
-    status(verify)
 }
 
 /// Run a system tool with a mix of text and path arguments.
@@ -368,8 +339,6 @@ fn setup(target: &str, test: bool) -> Result {
     ];
     if target == "windows-x64" {
         package(target)?;
-        // Sign the app before the setup embeds it, so the installed copy is signed too.
-        authenticode(&folder.join("Bareed.exe"))?;
         // The small uninstaller Settings > Apps runs ships in the app's folder.
         let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-uninstall"]);
         if test && target.starts_with("windows-") {
@@ -391,7 +360,6 @@ fn setup(target: &str, test: bool) -> Result {
         if size > MAX_UNINSTALLER {
             return Err(format!("BareedUninstall.exe is {size} bytes, over the {MAX_UNINSTALLER} byte limit").into());
         }
-        authenticode(&uninstaller)?;
     }
     let payload = dist.join(format!("{target}.tgz"));
     {
@@ -417,6 +385,10 @@ fn setup(target: &str, test: bool) -> Result {
         }
         tar.into_inner()?.finish()?;
     }
+    if target == "windows-x64" {
+        let file = fs::OpenOptions::new().write(true).open(&payload)?;
+        file.set_len(file.metadata()?.len() + ROOM)?;
+    }
     let payload = fs::canonicalize(&payload)?;
     let mut build = cmd(&cargo, &["build", "--release", "--locked", "-p", "maktab-setup"]);
     if test && target.starts_with("windows-") {
@@ -438,9 +410,6 @@ fn setup(target: &str, test: bool) -> Result {
     copy(kit_target.join(format!("release/maktab-setup{ext}")), &out)?;
     if target == "macos-arm64" {
         codesign(&out)?;
-    }
-    if target == "windows-x64" {
-        authenticode(&out)?;
     }
     if target != "windows-x64" {
         let bundle = dist.join(format!("BareedSetup-{version}-{target}.tar.gz"));
