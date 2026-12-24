@@ -807,7 +807,7 @@ export component ComposePane inherits Rectangle {
     }
 
     // Set by the program when a draft is opened or its tab is chosen: "to" for
-    // a new message, "text", or "last" for where it was written in before. It
+    // a new message or a forward, "text", or "last" for where it was written in before. It
     // waits for a dialog or a menu to close.
     in-out property <string> focus-ask;
     in property <bool> may-take-keys: true;

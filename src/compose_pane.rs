@@ -1800,9 +1800,9 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     }
 
     let blank = |text: &str| text.trim().is_empty();
-    let new_message = init.draft_id.is_none()
-        && !init.has_quote
-        && [&init.to, &init.cc, &init.bcc, &init.subject].into_iter().all(|field| blank(field));
+    // A new message or a forward: it has nobody to go to yet.
+    let needs_recipient =
+        init.draft_id.is_none() && [&init.to, &init.cc, &init.bcc].into_iter().all(|field| blank(field));
     let load_pics_args = init.draft_id.clone().and_then(|did| {
         let doc = RichDocument::open_from_draft(&init.body, &init.draft_base);
         let pics = doc.pictures();
@@ -1821,7 +1821,7 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     if with_session(id, |s| s.window.is_none()).unwrap_or(false) {
         activate_inline(id);
         refresh_all_with(workspace);
-        give_keys(if new_message { "to" } else { "text" });
+        give_keys(if needs_recipient { "to" } else { "text" });
     } else {
         refresh_session_with(id, workspace);
     }

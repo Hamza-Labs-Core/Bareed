@@ -210,6 +210,24 @@ fn a_draft_has_the_keyboard_when_it_opens_and_when_its_tab_is_chosen() {
     assert_eq!(to, "bo", "subject {:?}, text {:?}", subject(new), body(new));
     no_mail_command(&ui, &ran, "a new message");
 
+    // A forward has nobody to go to yet: in To as well.
+    let forward = open_draft(
+        DraftInit {
+            subject: "Fwd: Lunch".into(),
+            body: "Hello".into(),
+            has_quote: true,
+            quote_summary: "Ann wrote".into(),
+            ..sample_init("a1", "imap")
+        },
+        None,
+    );
+    update_timers_and_animations();
+    ui.type_text("cy");
+    let to = with_session(forward, |s| s.recipient_inputs[0].clone()).unwrap();
+    assert_eq!((to.as_str(), body(forward).as_str()), ("cy", "Hello"));
+    assert_eq!(subject(forward), "Fwd: Lunch");
+    no_mail_command(&ui, &ran, "a forward");
+
     // The other tab, chosen after a search.
     ui.click_in("Search current view");
     ui.invoke_compose_switch_tab(reply as i32);
