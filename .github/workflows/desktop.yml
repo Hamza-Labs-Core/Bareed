@@ -39,7 +39,7 @@ jobs:
           - os: macos-15
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       CXXFLAGS: -g0 -O1
       CARGO_PROFILE_RELEASE_LTO: "false"

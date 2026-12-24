@@ -1609,6 +1609,13 @@ pub fn uninstall_for_test() {
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
         crate::physical_key::note(event);
+        // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
+        // The ribbon letters that shows must not wait for the user to come back.
+        if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false)) {
+            if let Some(ui) = main_ui() {
+                ui.set_key_tips(false);
+            }
+        }
         let target_id = match session_override {
             Some(id) => Some(id),
             None => {
@@ -1799,6 +1806,10 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
         }
     }
 
+    let blank = |text: &str| text.trim().is_empty();
+    // A new message or a forward: it has nobody to go to yet.
+    let needs_recipient =
+        init.draft_id.is_none() && [&init.to, &init.cc, &init.bcc].into_iter().all(|field| blank(field));
     let load_pics_args = init.draft_id.clone().and_then(|did| {
         let doc = RichDocument::open_from_draft(&init.body, &init.draft_base);
         let pics = doc.pictures();
@@ -1817,6 +1828,7 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     if with_session(id, |s| s.window.is_none()).unwrap_or(false) {
         activate_inline(id);
         refresh_all_with(workspace);
+        give_keys(if needs_recipient { "to" } else { "text" });
     } else {
         refresh_session_with(id, workspace);
     }
@@ -2059,6 +2071,7 @@ pub fn hide_inline_temporarily() {
     }
     INLINE_VISIBLE.with(|v| v.set(false));
     refresh_all();
+    give_keys("");
 }
 
 /// Re-translates dynamic labels (schedule presets, spell language labels) on all open compose surfaces.
@@ -2623,6 +2636,16 @@ fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Works
         s.last_static_models_rev = 0;
     });
     refresh_all_with(workspace);
+    give_keys("last");
+}
+
+/// The draft in the main window gets the keyboard: in "to", in the "text" or
+/// where it was "last". Its pane takes it as soon as it is there and no dialog
+/// or menu has it.
+fn give_keys(field: &str) {
+    if let Some(ui) = main_ui() {
+        ui.set_compose_focus_ask(field.into());
+    }
 }
 
 fn remove_session(id: u64) {
@@ -3791,6 +3814,12 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
             s.layout.move_vertical(&mut s.doc, true, shift);
             return true;
         }
+        if (is_key(Key::PageUp) || is_key(Key::PageDown)) && !ctrl && !alt {
+            // A line of the page before stays in view.
+            let page = (s.viewport_h - 40.0).max(40.0);
+            s.layout.move_page(&mut s.doc, is_key(Key::PageDown), page, shift);
+            return true;
+        }
         if is_key(Key::Home) && !alt {
             if ctrl {
                 s.doc.move_doc_start(shift);
@@ -4772,6 +4801,7 @@ fn dock_session(id: u64) {
     }
     activate_inline(id);
     refresh_all();
+    give_keys("last");
 }
 
 /// Schedules a debounced lightweight spellcheck for session `id` (never clones undo history).

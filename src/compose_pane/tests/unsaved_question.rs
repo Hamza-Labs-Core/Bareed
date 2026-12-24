@@ -605,6 +605,14 @@ fn typing_goes_on_in_the_draft_when_the_message_behind_it_goes_away() {
     let (_guard, _jobs, _) = install_controlled_host(&ui);
     let id = open_draft(draft(), None);
     let menu = |items: &[&str]| crate::workspace::strings(items);
+    let ran = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_shortcut({
+        let (ran, ui) = (ran.clone(), ui.as_weak());
+        move |text, ctrl, shift, alt, typing| {
+            let note = |command: &str| ran.borrow_mut().push(command.to_owned());
+            crate::handle_shortcut(&ui.unwrap(), &text, ctrl, shift, alt, typing, note, note)
+        }
+    });
     ui.set_tools(menu(&["Reply"]));
     ui.set_mail_menu(menu(&[]));
     update_timers_and_animations();
@@ -621,6 +629,11 @@ fn typing_goes_on_in_the_draft_when_the_message_behind_it_goes_away() {
     ui.type_text("x");
     let subject = with_session(id, |s| s.subject.clone()).unwrap();
     assert!(subject.contains("qzjx"), "{subject:?}, text {:?}", body(id));
+    // Backspace takes a letter away, and never the mail in the list.
+    tap(&ui, Key::Backspace);
+    let subject = with_session(id, |s| s.subject.clone()).unwrap();
+    assert!(subject.contains("qzj") && !subject.contains('x'), "{subject:?}");
+    assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
     assert_eq!(body(id), "Hello");
 }
 

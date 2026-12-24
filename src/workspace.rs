@@ -14038,14 +14038,7 @@ pub fn install_ribbon_menus(ui: &Desktop) {
         };
         set_ribbon_hidden(&ui, &hidden);
     });
-    ui.on_key_tip(|name| key_tip(&name).into());
-    let tips_ui = ui.as_weak();
-    ui.on_key_tip_typed(move |text| {
-        let Some(ui) = tips_ui.upgrade() else { return Default::default() };
-        let typed = latin_key(&text);
-        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
-            .find(|name| key_tip(name) == typed).unwrap_or_default()
-    });
+    ribbon_letters(ui);
     ui.on_menu_items(move |name| {
         let Some(ui) = weak.upgrade() else { return ModelRc::default() };
         match name.as_str() {
@@ -14139,6 +14132,18 @@ pub(crate) fn set_ribbon_hidden(ui: &Desktop, hidden: &str) {
 }
 pub(crate) fn ribbon_hidden(ui: &Desktop) -> String {
     ui.get_ribbon_hidden().iter().map(String::from).collect::<Vec<_>>().join(",")
+}
+/// The letters on the ribbon's buttons, and what each presses.
+pub(crate) fn ribbon_letters(ui: &Desktop) {
+    ui.on_key_tip(|name| key_tip(&name).into());
+    ui.on_fits_a_draft(|name| crate::shortcuts::fits_a_draft(&name));
+    let weak = ui.as_weak();
+    ui.on_key_tip_typed(move |text| {
+        let Some(ui) = weak.upgrade() else { return Default::default() };
+        let typed = latin_key(&text);
+        ui.get_ribbon_commands().iter().take(ui.get_ribbon_count() as usize).chain(["More".into()])
+            .find(|name| key_tip(name) == typed).unwrap_or_default()
+    });
 }
 /// The key tip of a ribbon command, as Alt or F10 shows it.
 fn key_tip(name: &str) -> &'static str {

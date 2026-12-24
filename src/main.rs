@@ -1908,6 +1908,10 @@ pub(crate) fn handle_shortcut(
     let Some(command) = shortcuts::command_on_surface(shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
         return "".into();
     };
+    // The draft pane keeps such keys itself. This holds when one gets past it.
+    if ui.get_keys_in_draft() && !shortcuts::fits_a_draft(command) {
+        return "".into();
+    }
     match command {
         "Help" => ui.set_help_open(true),
         "Close help" => ui.set_help_open(false),
