@@ -140,6 +140,81 @@ fn a_folder_is_searched_with_those_under_it() {
 }
 
 #[test]
+fn a_label_is_searched_with_those_below_it() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let id = v.w.current().id.clone();
+    let mut config = v.store.config(&id).unwrap();
+    let list = config["folders"].as_array_mut().unwrap();
+    for label in ["Work", "Work/Plans", "Workshop"] {
+        list.push(json!({"id":label,"name":label,"role":"label","virtual":true}));
+    }
+    v.store.save_config(&id, &config).unwrap();
+    for (i, labels) in [json!(["Work"]), json!(["Work", "Work/Plans"]), json!(["Work/Plans"]), json!(["Workshop"])].into_iter().enumerate() {
+        let mut m = message(&format!("Draft {i}"), "Ann", &format!("2026-06-0{}T09:00:00Z", i + 1), &format!("<w{i}@x>"), "");
+        m["categories"] = labels;
+        v.store.ingest(&id, &format!("w{i}"), m, &[]).unwrap();
+    }
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    v.w.folder = "Work".into();
+    find(&mut v, "This folder", "draft");
+    assert_eq!(v.rows(), ["w1", "w0"]);
+    find(&mut v, "With subfolders", "draft");
+    assert_eq!(v.rows(), ["w2", "w1", "w0"]);
+}
+
+#[test]
+fn a_cleared_search_goes_back_to_where_it_began() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let first = v.w.current().id.clone();
+    v.w.folder = "Archive".into();
+    v.w.navigate("Mail", &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    find(&mut v, "All mailboxes", "launch");
+    v.w.pick(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.current().id, "z");
+    find(&mut v, "All mailboxes", "");
+    assert_eq!((v.w.current().id.clone(), v.w.folder.as_str()), (first, "Archive"));
+    assert_eq!(titles(&v), ["Launch notes"]);
+    // A saved search leads back too. A folder chosen meanwhile is kept.
+    v.w.folder = "@outbox".into();
+    v.w.open_saved_search(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.w.folder, "Inbox");
+    v.w.shortcut("Clear search", &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.w.folder, "@outbox");
+    v.w.open_saved_search(0, &v.ui).unwrap();
+    v.w.folder = "Archive".into();
+    v.w.navigate("Mail", &v.ui).unwrap();
+    find(&mut v, "This folder", "launch");
+    find(&mut v, "This folder", "");
+    assert_eq!(v.w.folder, "Archive");
+}
+
+#[test]
+fn what_is_not_known_yet_is_said_beside_the_results() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut m = message("Drawings", "Ann", "2026-06-01T09:00:00Z", "<d@x>", "");
+    m["hasAttachments"] = json!(true);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "d", m, &[]).unwrap();
+    let notes = |v: &View| (v.ui.get_search_sizes_unknown(), v.ui.get_search_files_unknown(), v.ui.get_search_incomplete());
+    find(&mut v, "All folders", "size:>5mb");
+    assert_eq!((v.rows().len(), notes(&v)), (0, (true, false, false)));
+    find(&mut v, "All mailboxes", "filename:roof");
+    assert_eq!((v.rows().len(), notes(&v)), (0, (false, true, false)));
+    find(&mut v, "All folders", "drawings");
+    assert_eq!((v.rows().len(), notes(&v)), (1, (false, false, false)));
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
@@ -194,6 +269,12 @@ fn searches_are_saved_renamed_run_and_deleted() {
     assert_eq!(names(&v), ["Unread mail", "Large mail", "Zoe", "Launch here"]);
     v.w.folder_key("saved:2", "Delete", &v.ui).unwrap();
     assert_eq!(names(&v), ["Unread mail", "Large mail", "Launch here"]);
+    // Undo puts it back in its place, and then belongs to the mail again.
+    assert!(v.ui.get_show_undo());
+    assert!(v.command("Undo").unwrap().is_none());
+    assert_eq!(names(&v), ["Unread mail", "Large mail", "Zoe", "Launch here"]);
+    assert_eq!(v.command("Undo").unwrap().unwrap()["op"], "undo-mail");
+    v.w.folder_key("saved:2", "Delete", &v.ui).unwrap();
     // Another mailbox has its own.
     v.w.switch_account(1, &v.ui).unwrap();
     assert_eq!(names(&v), ["Unread mail", "Large mail"]);
@@ -290,7 +371,7 @@ fn searches_of_two_hundred_thousand_messages_stay_quick() {
         let took = start.elapsed();
         println!("{query:?} {reach:?}: {} in {took:?}", rows.len());
         assert_eq!(rows.len(), hits, "{query} {reach:?}");
-        assert!(!partial);
+        assert!(!partial.any());
         assert!(took < Duration::from_secs(5), "{query} {reach:?} took {took:?}");
     }
 }

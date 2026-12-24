@@ -1784,6 +1784,15 @@ msgstr "جارٍ مزامنة {}… {} رسالة"
 msgid "Results may be incomplete while indexing"
 msgstr "قد تكون النتائج غير مكتملة أثناء الفهرسة"
 
+msgid "Results may be incomplete: the size of some messages is not known yet."
+msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرسائل غير معروف بعد."
+
+msgid "Results may be incomplete: the attachments of some messages are not listed yet."
+msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
+
+msgid "The search \"{}\" is saved again."
+msgstr "عاد البحث «{}» إلى عمليات البحث المحفوظة."
+
 # --- Operation Status & Automatic Replies Availability ---
 msgid "Scheduled with Microsoft."
 msgstr "تمت الجدولة مع Microsoft."

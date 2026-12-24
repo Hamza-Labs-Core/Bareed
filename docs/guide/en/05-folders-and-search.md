@@ -101,10 +101,14 @@ With **All mailboxes**, the results of all your accounts are in one list, newest
 1. Search for something, then choose **Save search** above the list.
 2. Type a name and choose **Save**.
 
-The search is now under **Saved searches** below the folders. Click it to run it again. Right-click it to rename or delete it. Saving another search under the same name replaces it. **Unread mail** and **Large mail** are always there. Each mailbox has its own saved searches, and they stay on this computer.
+The search is now under **Saved searches** below the folders. Click it to run it again. Right-click it to rename or delete it; **Undo** brings a deleted one back. Saving another search under the same name replaces it. **Unread mail** and **Large mail** are always there. Each mailbox has its own saved searches, and they stay on this computer.
 
 Search ignores Arabic diacritics, and treats the spellings of alef, yeh and ta marbuta as the same. You can type Arabic-Indic digits.
 
 A search of the Inbox looks in **Focused** and in **Other**. The two tabs hide while you search.
 
+When you clear a search, Bareed goes back to the mailbox and folder you searched from.
+
 If the list says *Results may be incomplete while indexing*, wait a little and search again.
+
+Microsoft lists mail without the size of its attachments or their names. Bareed asks for the sizes after it syncs, a part at a time, and reads the names when you open a message. Until then, a search with `size:` or `filename:` says above the results that some mail may be missing.

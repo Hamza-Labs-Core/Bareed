@@ -49,6 +49,10 @@ impl Filter {
     pub fn nested(&self) -> impl Iterator<Item = &Filter> {
         self.any.iter().flatten().chain(&self.not)
     }
+    /// Whether a size is asked for, also in an `OR` or left out.
+    pub fn asks_for_size(&self) -> bool {
+        self.larger.is_some() || self.smaller.is_some() || self.nested().any(Filter::asks_for_size)
+    }
     /// Whether `to:me` is asked for, also in an `OR` or left out.
     pub fn asks_for_me(&self) -> bool {
         self.to_me || self.nested().any(Filter::asks_for_me)

@@ -2840,8 +2840,29 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
+        let _ = read_sizes(s, account);
     }
     synced
+}
+/// Sizes asked for after one sync, so the next one is not held up.
+const SIZES_AT_ONCE: usize = 200;
+/// Asks Microsoft for the sizes it leaves out when it lists mail.
+fn read_sizes(s: &Store, account: &str) -> Result<()> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(());
+    }
+    let waiting = s.unsized_mail(account, SIZES_AT_ONCE)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
+    let sizes: Vec<_> = waiting
+        .into_iter()
+        .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
+        .collect();
+    s.save_sizes(account, &sizes)
 }
 /// Bareed's own Sent copies, where the server's copy arrived after Bareed
 /// stopped looking for it: Bareed's goes, never the server's.

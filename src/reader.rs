@@ -73,7 +73,7 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), crate::store::Missing),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     PeekDetail(String, Value),
     EditDraft(Value),
@@ -308,8 +308,8 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, local, unread, incomplete))) => {
-            w.present_list(generation, entries, accounts, local, unread, incomplete, ui)
+        (_, Ok(Data::List(entries, accounts, local, unread, missing))) => {
+            w.present_list(generation, entries, accounts, local, unread, missing, ui)
         }
         (_, Ok(Data::Month(account, month, accounts, local))) => {
             w.present_month(generation, &account, month, accounts, local, ui)
@@ -764,7 +764,7 @@ fn read_selected(
                 None => crate::store::Start::Page(page),
             };
             let accounts = store.accounts()?;
-            let mut search_incomplete = false;
+            let mut missing = Default::default();
             let rows = match kind.as_str() {
                 "Settings" | "none" => vec![],
                 "Accounts" => accounts
@@ -790,8 +790,8 @@ fn read_selected(
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
                     let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
-                    let (rows, incomplete) = search::mail(store, &accounts, &ask, start, &cancelled)?;
-                    search_incomplete = incomplete;
+                    let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
+                    missing = why;
                     rows
                 }
                 "Mail" => store.mail_sorted(
@@ -835,7 +835,7 @@ fn read_selected(
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
             };
-            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, search_incomplete))
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, missing))
         }
     }
 }

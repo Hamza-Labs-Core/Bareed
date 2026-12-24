@@ -1570,6 +1570,9 @@ fn workers(
                                 w.cleanup_choices(&v, &ui);
                             }
                             ui.set_show_undo(v["undoable"] == true);
+                            if v["undoable"] == true {
+                                w.deleted_search = None;
+                            }
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
                             let status = if matches!(op.as_str(), "send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry") {
@@ -2476,7 +2479,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 w.search_index_ready(&ui);
                             });
                             if !handled {
-                                ui.set_search_incomplete(false);
+                                workspace::show_missing(Default::default(), &ui);
                             }
                         }
                     });

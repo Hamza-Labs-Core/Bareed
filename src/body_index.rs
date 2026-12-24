@@ -424,10 +424,45 @@ pub fn estimate_size(msg: &Value) -> u64 {
     body_len.max(html_len).saturating_add(attach_len)
 }
 
+/// Whether [`estimate_size`] can be trusted: Microsoft lists mail without its
+/// size, and says only that there are files or pictures, not how large.
+pub fn knows_size(msg: &Value) -> bool {
+    if msg["size"].is_u64() {
+        return true;
+    }
+    if msg["attachmentsSkipped"].as_array().is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let files = msg["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if files.iter().any(|a| a["isInline"] != true) || msg["hasAttachments"] != true && !files.is_empty() {
+        return files.iter().all(|a| a["size"].is_u64());
+    }
+    let pictures = |at: &str| msg.pointer(at).and_then(Value::as_str).is_some_and(|t| t.contains("cid:"));
+    msg["hasAttachments"] != true && !pictures("/html") && !pictures("/body/content")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_size_is_known_only_when_every_part_of_it_is() {
+        for (msg, known) in [
+            (json!({"size":10,"hasAttachments":true}), true),
+            (json!({"body":{"content":"Hi"}}), true),
+            (json!({"hasAttachments":true}), false),
+            (json!({"hasAttachments":true,"attachments":[]}), false),
+            (json!({"hasAttachments":true,"attachments":[{"name":"logo.png","isInline":true,"size":9}]}), false),
+            (json!({"hasAttachments":true,"attachments":[{"name":"a.pdf","size":9}]}), true),
+            (json!({"hasAttachments":true,"attachments":[{"name":"a.pdf"}]}), false),
+            (json!({"hasAttachments":true,"attachments":[{"name":"a.pdf","size":9}],"attachmentsSkipped":["b.zip"]}), false),
+            (json!({"html":"<img src=\"cid:logo\">"}), false),
+            (json!({"html":"<img src=\"cid:logo\">","attachments":[{"isInline":true,"size":9}]}), true),
+        ] {
+            assert_eq!(knows_size(&msg), known, "{msg}");
+        }
+    }
 
     #[test]
     fn siphash24_matches_official_test_vectors() {

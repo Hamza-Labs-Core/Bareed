@@ -11,7 +11,49 @@ const MENU: &str = "\u{2}";
 /// The searches every mailbox starts with. They cannot be renamed or deleted.
 const PRESETS: &[(&str, &str)] = &[("Unread mail", "is:unread"), ("Large mail", "size:>5mb")];
 
+/// Says beside the results why some may be missing.
+pub(crate) fn show_missing(missing: crate::store::Missing, ui: &Desktop) {
+    ui.set_search_incomplete(missing.indexing);
+    ui.set_search_sizes_unknown(missing.sizes);
+    ui.set_search_files_unknown(missing.files);
+}
+
 impl Workspace {
+    /// Notes where a search begins. Once it is cleared, goes back there if it
+    /// led to another mailbox or folder; true when it did.
+    pub(super) fn back_from_search(&mut self, ui: &Desktop) -> Result<bool> {
+        if self.section != "Mail" {
+            return Ok(false);
+        }
+        let here = (self.current().id.clone(), self.folder.clone());
+        if !ui.get_search().trim().is_empty() {
+            self.search_from.get_or_insert(here);
+            return Ok(false);
+        }
+        let Some(from) = self.search_from.take().filter(|from| *from != here) else { return Ok(false) };
+        let Some(at) = self.accounts.iter().position(|a| a.id == from.0) else { return Ok(false) };
+        self.account = at;
+        self.folder = from.1;
+        self.navigate("Mail", ui)?;
+        Ok(true)
+    }
+
+    /// Undo for a saved search deleted last; false when there is none.
+    pub(super) fn undo_deleted_search(&mut self, ui: &Desktop) -> bool {
+        let Some((account, at, search)) = self.deleted_search.take() else { return false };
+        let mut list = self.saved_searches.get(&account).cloned().unwrap_or_default();
+        if account != self.current().id || list.iter().any(|s| s.name == search.name) {
+            return false;
+        }
+        let name = search.name.clone();
+        list.insert(at.min(list.len()), search);
+        self.keep_searches(&account, list);
+        self.show_saved_searches(ui);
+        ui.set_show_undo(false);
+        ui.set_status(crate::i18n::tr1("The search \"{}\" is saved again.", &crate::bidi::safe_identity(&name)).into());
+        true
+    }
+
     /// The searches listed in the folder pane: the ready-made ones, then the
     /// mailbox's own.
     fn listed_searches(&self) -> Vec<SavedSearch> {
@@ -47,6 +89,8 @@ impl Workspace {
     /// Runs a saved search.
     pub fn open_saved_search(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let Some(saved) = self.listed_searches().into_iter().nth(i) else { return Ok(()) };
+        let here = (self.section == "Mail").then(|| (self.current().id.clone(), self.folder.clone()));
+        let from = self.search_from.take().or(here);
         if !saved.folder.is_empty() {
             if !self.sidebar().iter().any(|f| f.0 == saved.folder) {
                 return Err(crate::i18n::tr("The folder of this search is no longer there.").into());
@@ -56,6 +100,7 @@ impl Workspace {
             self.folder = self.role("inbox").unwrap_or_default();
         }
         self.navigate("Mail", ui)?;
+        self.search_from = from;
         ui.set_search_scope(saved.scope.into());
         ui.set_search(saved.query.into());
         self.hide_hints(ui);
@@ -157,7 +202,10 @@ impl Workspace {
         } else if action == DELETE || action == super::folders::DELETE {
             let account = self.current().id.clone();
             let mut list = self.saved_searches.get(&account).cloned().unwrap_or_default();
-            list.retain(|s| s.name != name);
+            if let Some(at) = list.iter().position(|s| s.name == name) {
+                self.deleted_search = Some((account.clone(), at, list.remove(at)));
+                ui.set_show_undo(true);
+            }
             self.keep_searches(&account, list);
             self.show_saved_searches(ui);
             ui.set_status(crate::i18n::tr1("The search \"{}\" is no longer saved.", &crate::bidi::safe_identity(&name)).into());

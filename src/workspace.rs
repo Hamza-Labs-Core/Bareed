@@ -476,6 +476,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 mod server;
 pub mod finding;
 mod saved_searches;
+pub(crate) use saved_searches::show_missing;
 mod rules_view;
 mod rules_import;
 mod rules_link;
@@ -888,6 +889,10 @@ pub struct Workspace {
     pub searches_save: Vec<String>,
     /// The one being renamed.
     saved_search_named: String,
+    /// The one deleted last, with its mailbox and place, for Undo.
+    pub(crate) deleted_search: Option<(String, usize, crate::store::SavedSearch)>,
+    /// The mailbox and folder shown when the search began.
+    search_from: Option<(String, String)>,
     /// The rows shown under the search box.
     hints: Vec<finding::Hint>,
     /// Active message list sort field and direction (default Date Desc).
@@ -1082,6 +1087,8 @@ impl Workspace {
             saved_searches: Default::default(),
             searches_save: vec![],
             saved_search_named: String::new(),
+            deleted_search: None,
+            search_from: None,
             hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
             avatar_cache: Default::default(),
@@ -3255,6 +3262,7 @@ impl Workspace {
         self.server.view.page_size = page_size;
         self.server.restore_lists(lists);
         self.section = section.into();
+        self.search_from = None;
         self.clear_list_view(ui);
         ui.set_search("".into());
         ui.set_status("".into());
@@ -3630,6 +3638,9 @@ impl Workspace {
         Ok(Some((account_id, fav_ids)))
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
+        if self.back_from_search(ui)? {
+            return Ok(());
+        }
         self.page = 0;
         // A search shows its rules from the first page.
         self.server.view.page.set(0);
@@ -5796,7 +5807,7 @@ impl Workspace {
         if self.section == "Mail" && !ui.get_search().trim().is_empty() {
             let _ = self.refresh(ui);
         } else {
-            ui.set_search_incomplete(false);
+            show_missing(Default::default(), ui);
         }
     }
     /// A list read answered: shows it if it is the one the view waits on.
@@ -5807,14 +5818,14 @@ impl Workspace {
         accounts: Vec<Account>,
         local: Vec<Category>,
         unread: (u64, u64),
-        incomplete: bool,
+        missing: crate::store::Missing,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
             return Ok(());
         }
         ui.set_search_error("".into());
-        ui.set_search_incomplete(incomplete);
+        show_missing(missing, ui);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -5832,7 +5843,7 @@ impl Workspace {
             self.selected_id.clear();
             self.loading.detail_settled();
             ui.set_search_error(error.into());
-            ui.set_search_incomplete(false);
+            show_missing(Default::default(), ui);
             self.show_day(ui);
             return;
         }
@@ -5847,7 +5858,7 @@ impl Workspace {
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
-        ui.set_search_incomplete(false);
+        show_missing(Default::default(), ui);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
@@ -8200,6 +8211,7 @@ impl Workspace {
                 return Ok(Some(target.job(&source, change)));
             }
             "Report phishing" => self.confirm_phishing(&id, &v, ui)?,
+            "Undo" if self.undo_deleted_search(ui) => {}
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Tomorrow 08:00" | "Monday 08:00" => {
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
