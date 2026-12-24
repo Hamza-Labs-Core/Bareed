@@ -1,0 +1,209 @@
+// Bareed's drop-down: a box with the choice made, and a list to pick another.
+// The arrow is at the end of the reading direction.
+import { ScrollView } from "std-widgets.slint";
+import { Colors, Dir } from "widgets.slint";
+import { Icons } from "@maktab_kit/kit.slint";
+
+export global DropDownLook {
+    // The outline of the box, at least 3:1 on every panel of its theme.
+    out property <color> outline: Colors.dark ? #918a9f : #7d778a;
+    out property <length> row: 30px;
+    // More choices than this scroll.
+    out property <int> rows: 8;
+}
+
+// `value` is the choice shown and `index` its place, when that is known; the
+// two are only read. A pick is told by `picked` and shown at once.
+export component DropDown inherits Rectangle {
+    in property <[string]> model;
+    in property <int> index: -1;
+    in property <string> value: root.model[root.index];
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> description;
+    out property <bool> has-focus: keys.has-focus || root.open;
+    callback picked(int, string);
+
+    property <string> shown: root.value;
+    property <int> at: root.index;
+    property <bool> open: list.is-open;
+    changed value => { root.shown = root.value; }
+    changed index => { root.at = root.index; }
+
+    function choose(i: int) {
+        if (root.enabled && i >= 0 && i < root.model.length) {
+            root.at = i;
+            root.shown = root.model[i];
+            root.picked(i, root.shown);
+        }
+    }
+    function step(by: int) {
+        let next = clamp(root.at + by, 0, root.model.length - 1);
+        if (next != root.at) { root.choose(next); }
+    }
+    // The arrows change the choice, open or closed.
+    function key(e: KeyEvent) -> bool {
+        if (e.modifiers.alt || (e.text != Key.UpArrow && e.text != Key.DownArrow)) { return false; }
+        root.step(e.text == Key.UpArrow ? -1 : 1);
+        return true;
+    }
+    function drop() {
+        if (root.enabled && root.model.length > 0) { list.show(); }
+    }
+
+    min-width: 60px;
+    preferred-width: 160px;
+    min-height: 24px;
+    preferred-height: 32px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 5px;
+    border-width: root.has-focus && root.enabled ? 2px : 1px;
+    border-color: root.has-focus && root.enabled ? Colors.accent : DropDownLook.outline;
+    background: root.enabled && hit.has-hover ? Colors.hover : Colors.paper;
+    opacity: root.enabled ? 1 : 0.55;
+    forward-focus: keys;
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    accessible-value: root.shown;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-expand => { root.drop(); }
+    accessible-action-default => { root.drop(); }
+
+    // Finds the place of a choice given by its text alone. Of two alike, the
+    // place already known stays.
+    for choice[i] in root.model: Rectangle {
+        property <bool> here: choice == root.shown;
+        function found() {
+            if (self.here && root.model[root.at] != root.shown) { root.at = i; }
+        }
+        visible: false;
+        width: 0px;
+        height: 0px;
+        init => { self.found(); }
+        changed here => { self.found(); }
+    }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (root.key(e)) { return accept; }
+            if (e.text == Key.Return || e.text == " " || e.text == Key.F4
+                || (e.text == Key.DownArrow && e.modifiers.alt)) {
+                root.drop();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Text {
+        x: Dir.rtl ? 26px : 10px;
+        width: max(0px, parent.width - 36px);
+        height: parent.height;
+        text: root.shown;
+        color: root.enabled ? Colors.ink : Colors.muted;
+        font-size: 13px;
+        overflow: elide;
+        horizontal-alignment: Dir.start;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    arrow := Image {
+        x: Dir.rtl ? 7px : parent.width - self.width - 7px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        source: Icons.drop;
+        colorize: Colors.muted;
+        accessible-role: none;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.drop(); }
+        // The wheel changes the choice only of the box in use.
+        scroll-event(e) => {
+            if (!keys.has-focus || e.delta-y == 0px) { return reject; }
+            root.step(e.delta-y > 0px ? -1 : 1);
+            return accept;
+        }
+    }
+
+    list := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: root.width;
+        height: min(root.model.length, DropDownLook.rows) * DropDownLook.row + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: list-keys;
+        list-keys := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Return || e.text == " " || e.text == Key.Escape || e.text == Key.F4 || e.text == Key.Tab) {
+                    list.close();
+                    return accept;
+                }
+                root.key(e);
+                return accept;
+            }
+            Rectangle {
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: DropDownLook.outline;
+                background: Colors.paper;
+                pane := ScrollView {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    content-width: self.width;
+                    property <int> at: root.at;
+                    // Keeps the choice in view.
+                    function reveal() {
+                        let top = max(0, self.at) * DropDownLook.row;
+                        if (top < -self.content-y) {
+                            self.content-y = -top;
+                        } else if (top + DropDownLook.row > self.height - self.content-y) {
+                            self.content-y = self.height - top - DropDownLook.row;
+                        }
+                    }
+                    init => { self.reveal(); }
+                    changed at => { self.reveal(); }
+                    VerticalLayout {
+                        alignment: start;
+                        for choice[i] in root.model: Rectangle {
+                            height: DropDownLook.row;
+                            border-radius: 4px;
+                            background: i == root.at ? Colors.chip : row-hit.has-hover ? Colors.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: choice;
+                            accessible-item-selectable: true;
+                            accessible-item-selected: i == root.at;
+                            accessible-item-index: i;
+                            accessible-action-default => { root.choose(i); list.close(); }
+                            Text {
+                                x: 8px;
+                                width: max(0px, parent.width - 16px);
+                                height: parent.height;
+                                text: choice;
+                                color: i == root.at ? Colors.chip-ink : Colors.ink;
+                                font-size: 13px;
+                                overflow: elide;
+                                horizontal-alignment: Dir.start;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            row-hit := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.choose(i); list.close(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Non-blocking rich-text compose pane (shown inline in the reading pane) and
 // pop-out ComposeWindow (multiple drafts open side by side).
-import { LineEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Icon, TipBubble } from "@maktab_kit/kit.slint";
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
+import { DropDown } from "dropdown.slint";
 
 export struct ComposeTab {
     id: int,
@@ -986,20 +987,20 @@ export component ComposePane inherits Rectangle {
                 FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 8px; height: 30px;
                     Label { text: @tr("Send at:"); font-weight: 600; font-size: 12px; }
-                    sched-combo := ComboBox {
+                    DropDown {
                         width: 160px;
                         enabled: !root.view.busy;
                         model: root.schedule-preset-labels;
-                        current-index: root.view.schedule-preset == "Monday 08:00" ? 1
+                        index: root.view.schedule-preset == "Monday 08:00" ? 1
                             : root.view.schedule-preset == "Custom" ? 2
                             : 0;
-                        accessible-label: @tr("When (local time)");
-                        selected(_) => {
+                        label: @tr("When (local time)");
+                        picked(at, _) => {
                             if (!root.view.busy) {
                                 root.field-edited(
                                     "schedule-preset",
-                                    self.current-index == 1 ? "Monday 08:00"
-                                        : self.current-index == 2 ? "Custom"
+                                    at == 1 ? "Monday 08:00"
+                                        : at == 2 ? "Custom"
                                         : "Tomorrow 08:00"
                                 );
                             }
@@ -1039,13 +1040,12 @@ export component ComposePane inherits Rectangle {
                 if root.view.can-switch-account && root.account-choices.length > 1: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 30px;
                     Label { text: @tr("From"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    from-picker := ComboBox {
-                        horizontal-stretch: 1;
+                    DropDown {
                         enabled: !root.view.busy;
                         model: root.account-choices;
-                        current-index: root.view.account-index;
-                        accessible-label: @tr("From account");
-                        selected(_) => { if (!root.view.busy) { root.switch-account(self.current-index); } }
+                        index: root.view.account-index;
+                        label: @tr("From account");
+                        picked(at, _) => { if (!root.view.busy) { root.switch-account(at); } }
                     }
                 }
                 if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
@@ -1202,23 +1202,23 @@ export component ComposePane inherits Rectangle {
                     }
 
                     // Font family & size pickers
-                    ComboBox {
+                    DropDown {
                         width: 118px;
                         height: 26px;
                         enabled: !root.view.busy && !root.view.fmt.plain-text;
                         model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
-                        current-value: root.view.fmt.font-family == "" ? @tr("Default") : root.view.fmt.font-family;
-                        accessible-label: @tr("Font");
-                        selected(v) => { root.action("font", v == @tr("Default") ? "" : v); body-keys.focus(); }
+                        value: root.view.fmt.font-family == "" ? @tr("Default") : root.view.fmt.font-family;
+                        label: @tr("Font");
+                        picked(_, v) => { root.action("font", v == @tr("Default") ? "" : v); body-keys.focus(); }
                     }
-                    ComboBox {
+                    DropDown {
                         width: 62px;
                         height: 26px;
                         enabled: !root.view.busy && !root.view.fmt.plain-text;
                         model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
-                        current-value: root.view.fmt.font-size > 0 ? ("" + root.view.fmt.font-size) : "14";
-                        accessible-label: @tr("Font size");
-                        selected(v) => { root.action("size", v); body-keys.focus(); }
+                        value: root.view.fmt.font-size > 0 ? ("" + root.view.fmt.font-size) : "14";
+                        label: @tr("Font size");
+                        picked(_, v) => { root.action("size", v); body-keys.focus(); }
                     }
                     FormatButton {
                         label-text: "A-";
@@ -1414,22 +1414,22 @@ export component ComposePane inherits Rectangle {
                         hint: root.view.fmt.plain-text ? @tr("Switch to formatted HTML") : @tr("Switch to plain text");
                         trigger => { root.action("toggle-plain", ""); }
                     }
-                    ComboBox {
+                    DropDown {
                         width: 96px;
                         height: 26px;
                         enabled: !root.view.busy;
                         model: root.spell-lang-labels;
-                        current-index: root.view.fmt.spell-lang == "en" ? 1
+                        index: root.view.fmt.spell-lang == "en" ? 1
                             : root.view.fmt.spell-lang == "ar" ? 2
                             : root.view.fmt.spell-lang == "off" ? 3
                             : 0;
-                        accessible-label: @tr("Proofing language");
-                        selected(_) => {
+                        label: @tr("Proofing language");
+                        picked(at, _) => {
                             if (!root.view.busy) {
                                 root.action("spell-lang",
-                                    self.current-index == 1 ? "en"
-                                    : self.current-index == 2 ? "ar"
-                                    : self.current-index == 3 ? "off"
+                                    at == 1 ? "en"
+                                    : at == 2 ? "ar"
+                                    : at == 3 ? "off"
                                     : "auto");
                                 body-keys.focus();
                             }
