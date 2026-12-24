@@ -12,9 +12,13 @@ export component ScrollBar inherits Rectangle {
     // How much of the content shows, and how much there is.
     in property <length> page;
     in property <length> full;
-    // Where the content is: 0 at its start, below 0 further on.
-    in-out property <length> value;
-    callback scrolled();
+    // Where the content is: 0 at its start, below 0 further on. It is only
+    // read here, and `moved` asks to change it: a two-way link would leave a
+    // binding on the view's position, and Slint pulls content that got
+    // shorter back into view only when there is none.
+    in property <length> value;
+    in property <ScrollBarPolicy> policy: as-needed;
+    callback moved(to: length);
 
     property <length> over: max(0px, root.full - root.page);
     property <length> track: (root.horizontal ? root.width : root.height) - 4px;
@@ -23,7 +27,7 @@ export component ScrollBar inherits Rectangle {
     property <length> grip-at: 2px + (root.over > 0px ? root.travel * clamp(-root.value / root.over, 0, 1) : 0px);
     property <length> thick: hit.has-hover || hit.pressed ? 6px : 4px;
 
-    visible: root.over > 0.5px;
+    visible: root.policy != ScrollBarPolicy.always-off && root.over > 0.5px;
     grip := Rectangle {
         x: root.horizontal ? root.grip-at : (root.width - self.width) / 2;
         y: root.horizontal ? (root.height - self.height) / 2 : root.grip-at;
@@ -38,8 +42,7 @@ export component ScrollBar inherits Rectangle {
         property <length> at: root.horizontal ? self.mouse-x : self.mouse-y;
         function follow() {
             if (root.travel > 0px) {
-                root.value = -root.over * clamp((self.at - self.hold - 2px) / root.travel, 0, 1);
-                root.scrolled();
+                root.moved(-root.over * clamp((self.at - self.hold - 2px) / root.travel, 0, 1));
             }
         }
         pointer-event(e) => {
@@ -53,8 +56,7 @@ export component ScrollBar inherits Rectangle {
         scroll-event(e) => {
             let by = root.horizontal ? e.delta-x : e.delta-y;
             if (by == 0px) { return reject; }
-            root.value = clamp(root.value + by, -root.over, 0px);
-            root.scrolled();
+            root.moved(clamp(root.value + by, -root.over, 0px));
             return accept;
         }
     }
@@ -89,25 +91,29 @@ export component ScrollView {
         mouse-drag-pan-enabled: false;
         @children
     }
-    if root.vertical-scrollbar-policy != ScrollBarPolicy.always-off: ScrollBar {
+    down := ScrollBar {
+        policy: root.vertical-scrollbar-policy;
         x: Dir.rtl ? -root.outside : root.width - self.width + root.outside;
         y: 0px;
         width: ScrollMetrics.strip;
-        height: root.height;
+        height: root.height - (along.visible ? ScrollMetrics.strip : 0px);
         page: pane.height;
         full: pane.content-height;
-        value <=> pane.content-y;
-        scrolled => { root.scrolled(); }
+        value: pane.content-y;
+        moved(to) => { pane.content-y = to; root.scrolled(); }
     }
-    if root.horizontal-scrollbar-policy != ScrollBarPolicy.always-off: ScrollBar {
+    along := ScrollBar {
+        policy: root.horizontal-scrollbar-policy;
         horizontal: true;
-        x: 0px;
+        // The corner where both would be belongs to neither.
+        x: Dir.rtl && down.visible ? self.corner : 0px;
         y: root.height - self.height;
-        width: root.width;
+        width: root.width - (down.visible ? self.corner : 0px);
         height: ScrollMetrics.strip;
+        property <length> corner: max(0px, ScrollMetrics.strip - root.outside);
         page: pane.width;
         full: pane.content-width;
-        value <=> pane.content-x;
-        scrolled => { root.scrolled(); }
+        value: pane.content-x;
+        moved(to) => { pane.content-x = to; root.scrolled(); }
     }
 }

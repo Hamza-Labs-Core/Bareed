@@ -4529,7 +4529,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 ScrollBar { x: Dir.rtl ? 0px : parent.width - self.width; y: 0px; width: ScrollMetrics.strip; height: 100%;
-                                    page: rules-list.visible-height; full: rules-list.content-height; value <=> rules-list.content-y; }
+                                    page: rules-list.visible-height; full: rules-list.content-height; value: rules-list.content-y; moved(to) => { rules-list.content-y = to; } }
                             }
                             // The pager: first, previous, where the page is, next, last.
                             if !root.rule-pick-collapsed && root.rule-shown > 0: Rectangle { height: 38px;
@@ -6364,7 +6364,7 @@ export component Desktop inherits Window {
                                     );
                                 }
                             }
-                            spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
+                            spacing:3px;
                             Rectangle {
                                 background: is-err ? (Colors.dark ? #3d222c : #fff0f3) : transparent;
                                 border-radius: 4px;
@@ -7724,7 +7724,7 @@ export component Desktop inherits Window {
                             }
                         }
                         ScrollBar { x: Dir.rtl ? -14px : parent.width - self.width + 14px; y: 0px; width: ScrollMetrics.strip; height: 100%;
-                            page: files-list.visible-height; full: files-list.content-height; value <=> files-list.content-y; }
+                            page: files-list.visible-height; full: files-list.content-height; value: files-list.content-y; moved(to) => { files-list.content-y = to; } }
                     }
                     FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
                         Action{modal:true;text:@tr("Select all");hint:@tr("Tick every file");trigger=>{root.save-all-every(true);}}
@@ -7772,7 +7772,7 @@ export component Desktop inherits Window {
                         for line in root.notices: Text{text:line;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-alignment:left;min-height:4px;}
                     }
                     ScrollBar { x: Dir.rtl ? -14px : parent.width - self.width + 14px; y: 0px; width: ScrollMetrics.strip; height: 100%;
-                        page: notice-list.visible-height; full: notice-list.content-height; value <=> notice-list.content-y; }
+                        page: notice-list.visible-height; full: notice-list.content-height; value: notice-list.content-y; moved(to) => { notice-list.content-y = to; } }
                 }
             }
         }
