@@ -94,7 +94,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
-          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded -- --test-threads=1 --nocapture
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
             cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
@@ -103,7 +103,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: |
           cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
-          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded -- --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
       # The search timing test runs on its own: other tests running beside it skew the clock.
@@ -111,7 +111,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: |
           cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded
-          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded -- --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
       - name: Render website pictures at 1440x900 and 2x scale

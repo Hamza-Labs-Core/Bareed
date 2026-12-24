@@ -1260,6 +1260,8 @@ pub struct Store {
     body_audit_done: AtomicBool,
     /// Messages indexed without their recipients and file names (see `names`).
     nameless: Mutex<Vec<(String, String)>>,
+    /// Attachments cannot be read safely on this computer; see `file_text`.
+    files_unable: AtomicBool,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
@@ -2029,6 +2031,7 @@ impl Store {
             search_body_ready: AtomicBool::new(false),
             body_audit_done: AtomicBool::new(false),
             nameless: Default::default(),
+            files_unable: AtomicBool::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
@@ -2106,6 +2109,7 @@ impl Store {
         store.migrate_focused_tag_domains()?;
         store.migrate_all_sweep_rules()?;
         store.keep_hidden_calendars_silent()?;
+        store.note_no_older_files()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -2121,6 +2125,7 @@ impl Store {
                 search_body_ready,
                 body_audit_done,
                 nameless,
+                files_unable,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -2203,6 +2208,7 @@ impl Store {
                 search_body_ready,
                 body_audit_done,
                 nameless,
+                files_unable,
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
@@ -8779,9 +8785,11 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
+        let (reading, unreadable) = if filter.searches_words() { self.files_missing(account) } else { (false, false) };
         let mut missing = Missing {
             indexing: !body_ready && filter.searches_body() || filter.searches_words() && self.has_nameless(account),
-            reading: filter.searches_words() && self.files_waiting(account),
+            reading,
+            unreadable,
             ..Default::default()
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
@@ -9966,8 +9974,9 @@ impl Store {
                     junk_folders.insert(val(f, "/id"));
                 }
             }
-            for hit in self.rows(key(&["brief", account])).take(400) {
-                let v = self.unpack(&hit?.1)?;
+            let junk = |f: &String| junk_folders.contains(f) || crate::pictures::is_junk_folder(f, "", recv_provider);
+            let folders: Vec<String> = self.mail_folders(account, &|| false)?.into_iter().filter(|f| !junk(f)).collect();
+            for v in self.newest_briefs(account, &folders, 400)? {
                 if v["suspicious"] == true {
                     continue;
                 }
@@ -11545,6 +11554,7 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
+            let old_senders = senders.clone();
             let current = tx
                 .get_for_update(&k_ver, true)?
                 .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
@@ -11570,11 +11580,12 @@ impl Store {
             tx.put(&k_junk, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&k_ver, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(blocked)
+            Ok((old_senders, senders))
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_sender_stamp(account, &entry);
-        Ok(out)
+        self.queue_files_let_through(account, &out.0, &out.1)?;
+        Ok(blocked)
     }
     #[allow(dead_code)]
     pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
@@ -11882,6 +11893,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, senders);
+        self.queue_files_let_through(account, &old_senders, senders)?;
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -11936,6 +11948,7 @@ impl Store {
         })?;
         self.bump_picture_policy_epoch();
         self.bump_bimi_senders_diff(account, &old_senders, &out.0);
+        self.queue_files_let_through(account, &old_senders, &out.0)?;
         self.calendar_changed();
         Ok(out)
     }
@@ -15058,6 +15071,7 @@ impl Store {
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(key(&["focused-reindex", account, &id]))?;
         tx.delete(key(&["body-reindex", account, &id]))?;
+        self.drop_file_text(&tx, account, &id)?;
         tx.delete(&rk)?;
         self.commit(tx)
     }
@@ -16984,6 +16998,7 @@ impl Store {
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["body-reindex", account, id]))?;
+        self.drop_file_text(&tx, account, id)?;
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
@@ -19906,7 +19921,7 @@ impl Store {
         tx.delete(key(&["recheck", a, id]))?;
         tx.delete(key(&["focused-reindex", a, id]))?;
         tx.delete(key(&["body-reindex", a, id]))?;
-        Ok(())
+        self.drop_file_text(tx, a, id)
     }
     fn apply_folder(&self, initial: &FolderJob) -> Result<Value> {
         let mut limit = 64;

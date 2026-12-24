@@ -11,11 +11,15 @@ use crate::viewers::Kind;
 /// The most text kept from the files of one message, and the most files read.
 pub const MESSAGE_TEXT: usize = 1 << 20;
 const MESSAGE_FILES: usize = 20;
-/// How often the files of a message are tried. Each try is counted before it
-/// begins, so that a file that takes Bareed down with it counts as well.
+/// How often the files of a message are tried. Only a try that failed for the
+/// file's own sake counts, never one that ended as Bareed was closed.
 const TRIES: u8 = 2;
+/// How many of the messages that wait are put in order in one go.
+const NEXT: usize = 20;
 /// Summaries looked at in one go for mail stored by an earlier version.
 const OLDER_AT_ONCE: usize = 500;
+/// Up to where the mail of an earlier version was gone through; empty at the end.
+const OLDER: &str = "file-text-queued";
 /// The text of a result's preview line before the word found, and in all.
 const BEFORE: usize = 32;
 const SHOWN: usize = 160;
@@ -27,14 +31,14 @@ pub struct Waiting {
     mark: String,
     /// The name and contents of each.
     pub files: Vec<(String, Vec<u8>)>,
-    /// This try, from 1.
-    tried: u8,
+    /// The tries that failed before this one.
+    failed: u8,
 }
 
 impl Waiting {
     /// Whether files that took too long are read once more, later.
     pub fn may_try_again(&self) -> bool {
-        self.tried < TRIES
+        self.failed + 1 < TRIES
     }
 }
 
@@ -48,6 +52,14 @@ fn readable(file: &Value) -> bool {
 fn readable_files(msg: &Value) -> impl Iterator<Item = &Value> {
     let files = msg["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     files.iter().filter(|f| readable(f)).take(MESSAGE_FILES)
+}
+
+/// What `filequeue` keeps of a message: the tries that failed, and when it
+/// was received, as the newest mail is read first.
+fn queued(failed: u8, received: i64) -> [u8; 9] {
+    let mut value = [failed; 9];
+    value[1..].copy_from_slice(&received.max(0).to_be_bytes());
+    value
 }
 
 /// The words a search looks for, without the ones it leaves out.
@@ -115,10 +127,68 @@ impl Store {
             self.drop_file_text(tx, account, id)?;
         }
         let queue = key(&["filequeue", account, id]);
-        if tx.get(&queue)?.is_none() {
-            tx.put(queue, [0u8])?;
+        let waits = tx.get(&queue)?.is_some();
+        if !self.files_may_be_read(account, msg)? {
+            if waits {
+                tx.delete(queue)?;
+            }
+        } else if !waits {
+            tx.put(queue, queued(0, received_micros(msg)))?;
         }
         Ok(None)
+    }
+
+    /// Whether the files of a message are read for the search at all: nobody
+    /// asked for those in Junk, of suspicious mail or from a blocked sender.
+    /// They wait again once the message is moved out or marked as not junk,
+    /// as that writes it, or the sender is let through again.
+    fn files_may_be_read(&self, account: &str, msg: &Value) -> Result<bool> {
+        let mut ctx = WriteBatchCtx::default();
+        let meta = self.account_meta(&mut ctx, account);
+        let (folder, address) = (val(msg, "/folder"), val(msg, "/from/emailAddress/address"));
+        if meta.is_junk_folder(&folder) || crate::pictures::record_is_hard_junk(msg, "", meta.receiving_provider) {
+            return Ok(false);
+        }
+        let (suspicious, _, _) = Self::classify_mail_policy(
+            account,
+            msg,
+            false,
+            meta.is_own_mail(&folder, &address),
+            meta.receiving_provider,
+            meta.trusted_auth_host.as_deref(),
+            &meta.own_domain,
+            meta.own_tenant.as_ref(),
+            &meta.own_addresses,
+        );
+        Ok(!suspicious && !self.is_blocked_sender(account, &address)?)
+    }
+
+    /// A sender is no longer blocked: the mailbox is gone through once more
+    /// for files that were passed over.
+    pub(super) fn queue_files_let_through(&self, account: &str, old: &crate::junk::Senders, new: &crate::junk::Senders) -> Result<()> {
+        let freed = old.blocked.iter().any(|b| !new.blocked.contains(b))
+            || new.safe.iter().any(|a| !old.safe.contains(a) && old.is_blocked(a));
+        if !freed {
+            return Ok(());
+        }
+        let (place, from) = (key(&["settings", OLDER]), key(&["brief", account]));
+        self.retrying(|| {
+            let tx = self.tx();
+            // Nothing noted yet: all of it is still to be gone through.
+            if tx.get_for_update(&place, true)?.is_some_and(|at| at.is_empty() || at > from) {
+                tx.put(&place, &from)?;
+            }
+            Ok(tx.commit()?)
+        })
+    }
+
+    /// A profile without mail has none of an earlier version.
+    pub(super) fn note_no_older_files(&self) -> Result<()> {
+        let place = key(&["settings", OLDER]);
+        if self.db.get(&place)?.is_none() && self.rows(key(&["brief"])).next().is_none() {
+            self.db.put(place, b"")?;
+        }
+        Ok(())
     }
 
     /// The index entry of a message whose text and files stay as they are:
@@ -191,15 +261,36 @@ impl Store {
         Ok(())
     }
 
-    /// Whether files of the mailbox wait to be read.
-    pub(super) fn files_waiting(&self, account: &str) -> bool {
-        self.rows(key(&["filequeue", account])).next().is_some()
+    /// Whether files of the mailbox wait to be read, or mail of an earlier
+    /// version in it was not gone through yet.
+    fn files_waiting(&self, account: &str) -> bool {
+        let older = match self.db.get(key(&["settings", OLDER])) {
+            Ok(Some(at)) => !at.is_empty() && prefix_end(&key(&["brief", account])).is_none_or(|end| at < end),
+            _ => true,
+        };
+        older || self.rows(key(&["filequeue", account])).next().is_some()
+    }
+
+    /// Whether a search in the mailbox lacks the text of some files: those
+    /// not read yet, or those that cannot be read safely on this computer.
+    pub(super) fn files_missing(&self, account: &str) -> (bool, bool) {
+        let waiting = self.files_waiting(account);
+        let unable = self.files_unable.load(Ordering::Acquire);
+        (waiting && !unable, waiting && unable)
+    }
+
+    /// Whether files can be read at all: the process that does has to be shut
+    /// in first, and not every system lets Bareed do that.
+    pub fn set_files_unable(&self, unable: bool) {
+        if self.files_unable.swap(unable, Ordering::AcqRel) != unable {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Queues mail with files that an earlier version stored, a part at a
     /// time. True once all of it was gone through.
     pub fn queue_older_files(&self) -> Result<bool> {
-        let place = key(&["settings", "file-text-queued"]);
+        let place = key(&["settings", OLDER]);
         let prefix = key(&["brief"]);
         let begin = match self.db.get(&place)? {
             Some(at) if at.is_empty() => return Ok(true),
@@ -213,15 +304,17 @@ impl Store {
         for (n, row) in self.db.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts).enumerate() {
             let (k, bytes) = row?;
             if n >= OLDER_AT_ONCE {
-                self.db.put(&place, &k)?;
+                self.older_queued_to(&place, &begin, &k)?;
                 return Ok(false);
             }
             let parts = split_key(&k);
             let [_, account, id] = parts.as_slice() else { continue };
             // A summary that cannot tell is looked into with its message.
-            if self.unpack(&bytes).is_ok_and(|brief| brief["attach"] == false) {
+            let brief = self.unpack(&bytes).unwrap_or(Value::Null);
+            if brief["attach"] == false || brief["suspicious"] == true {
                 continue;
             }
+            let received = DateTime::parse_from_rfc3339(&val(&brief, "/date")).map_or(0, |d| d.timestamp_micros());
             let (account, id) = (String::from_utf8_lossy(account), String::from_utf8_lossy(id));
             self.retrying(|| {
                 let tx = self.tx();
@@ -230,67 +323,88 @@ impl Store {
                     && tx.get(key(&["filemark", &account, &id]))?.is_none()
                     && tx.get(key(&["filequeue", &account, &id]))?.is_none()
                 {
-                    tx.put(key(&["filequeue", &account, &id]), [0u8])?;
+                    tx.put(key(&["filequeue", &account, &id]), queued(0, received))?;
                 }
                 Ok(tx.commit()?)
             })?;
         }
         // Empty: every mailbox was gone through.
-        self.db.put(&place, b"")?;
-        Ok(true)
+        self.older_queued_to(&place, &begin, b"")
     }
 
-    /// The next message whose files wait to be read, past those in `skip`.
-    /// One that was tried often enough without an end is left out for good.
-    pub fn next_waiting_files(&self, skip: &std::collections::HashSet<(String, String)>) -> Result<Option<Waiting>> {
+    /// Notes how far `queue_older_files` came, unless a mailbox is to be gone
+    /// through again since `begin`. True once it is at the end.
+    fn older_queued_to(&self, place: &[u8], begin: &[u8], at: &[u8]) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let same = tx.get_for_update(place, true)?.is_none_or(|now| now == begin);
+            if same {
+                tx.put(place, at)?;
+            }
+            tx.commit()?;
+            Ok(same && at.is_empty())
+        })
+    }
+
+    /// Some of the messages whose files wait to be read, past those in
+    /// `skip`: the newest, as mailbox and ID.
+    pub fn newest_waiting_files(&self, skip: &std::collections::HashSet<(String, String)>) -> Result<Vec<(String, String)>> {
+        let mut newest: Vec<(i64, (String, String))> = vec![];
+        let sort = |newest: &mut Vec<(i64, (String, String))>| {
+            newest.sort_by(|a, b| b.0.cmp(&a.0));
+            newest.truncate(NEXT);
+        };
         for row in self.rows(key(&["filequeue"])) {
-            let (k, _) = row?;
-            let parts = split_key(&k);
-            let [_, account, id] = parts.as_slice() else { continue };
-            let (account, id) = (String::from_utf8_lossy(account).into_owned(), String::from_utf8_lossy(id).into_owned());
-            if skip.contains(&(account.clone(), id.clone())) {
+            let (k, value) = row?;
+            let received = value.get(1..9).and_then(|v| v.try_into().ok()).map_or(0, i64::from_be_bytes);
+            if newest.len() >= NEXT && newest[..NEXT].iter().all(|n| n.0 >= received) {
                 continue;
             }
-            let found = self.retrying(|| {
-                let tx = self.tx();
-                let msg = tx.get_for_update(Self::record_key(&account, "Mail", &id), true)?.and_then(|b| self.unpack(&b).ok());
-                let mark = msg.as_ref().and_then(|m| self.file_mark(m));
-                let read = tx.get(key(&["filemark", &account, &id]))?;
-                match (msg, mark) {
-                    (Some(msg), Some(mark)) if read.as_deref().and_then(|m| m.get(1..)) != Some(mark.as_bytes()) => {
-                        let tried = tx.get(&k)?.and_then(|n| n.first().copied()).unwrap_or(0) + 1;
-                        if tried > TRIES {
-                            tx.put(key(&["filemark", &account, &id]), [&[0u8][..], mark.as_bytes()].concat())?;
-                            tx.delete(&k)?;
-                            tx.commit()?;
-                            return Ok(None);
-                        }
-                        tx.put(&k, [tried])?;
-                        tx.commit()?;
-                        Ok(Some((msg, mark, tried)))
-                    }
-                    // It is gone, it has no such files, or they were read.
-                    _ => {
-                        tx.delete(&k)?;
-                        tx.commit()?;
-                        Ok(None)
-                    }
-                }
-            })?;
-            let Some((msg, mark, tried)) = found else { continue };
-            let files = readable_files(&msg).filter_map(|file| crate::attachments::decode(file).ok()).collect();
-            return Ok(Some(Waiting { account, id, mark, files, tried }));
+            let parts = split_key(&k);
+            let [_, account, id] = parts.as_slice() else { continue };
+            let place = (String::from_utf8_lossy(account).into_owned(), String::from_utf8_lossy(id).into_owned());
+            if skip.contains(&place) {
+                continue;
+            }
+            newest.push((received, place));
+            sort(&mut newest);
         }
-        Ok(None)
+        Ok(newest.into_iter().map(|n| n.1).collect())
     }
 
-    /// Something else came first: this try does not count.
-    pub fn files_not_tried(&self, waiting: &Waiting) -> Result<()> {
+    /// The files of a message that waits. None when it does not any more.
+    pub fn waiting_files(&self, (account, id): &(String, String)) -> Result<Option<Waiting>> {
+        let k = key(&["filequeue", account, id]);
+        let found = self.retrying(|| {
+            let tx = self.tx();
+            let msg = tx.get_for_update(Self::record_key(account, "Mail", id), true)?.and_then(|b| self.unpack(&b).ok());
+            let Some(value) = tx.get_for_update(&k, true)? else { return Ok(None) };
+            let mark = msg.as_ref().and_then(|m| self.file_mark(m));
+            let read = tx.get(key(&["filemark", account, id]))?;
+            if let (Some(msg), Some(mark)) = (msg, mark) {
+                if read.as_deref().and_then(|m| m.get(1..)) != Some(mark.as_bytes()) && self.files_may_be_read(account, &msg)? {
+                    return Ok(Some((msg, mark, value.first().copied().unwrap_or(0))));
+                }
+            }
+            // It is gone, it has no such files, they were read or are not to be.
+            tx.delete(&k)?;
+            tx.commit()?;
+            Ok(None)
+        })?;
+        Ok(found.map(|(msg, mark, failed)| {
+            let files = readable_files(&msg).filter_map(|file| crate::attachments::decode(file).ok()).collect();
+            Waiting { account: account.clone(), id: id.clone(), mark, files, failed }
+        }))
+    }
+
+    /// Reading the files failed, and is tried again later.
+    pub fn files_failed(&self, waiting: &Waiting) -> Result<()> {
         let queue = key(&["filequeue", &waiting.account, &waiting.id]);
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(&queue, true)?.is_some() {
-                tx.put(&queue, [waiting.tried - 1])?;
+            if let Some(mut value) = tx.get_for_update(&queue, true)?.filter(|v| !v.is_empty()) {
+                value[0] = waiting.failed + 1;
+                tx.put(&queue, value)?;
             }
             Ok(tx.commit()?)
         })
@@ -328,7 +442,7 @@ impl Store {
             if self.file_mark(&msg).as_deref() != Some(waiting.mark.as_str()) {
                 // Nothing was wrong with the files: the tries start again.
                 if tx.get_for_update(key(&["filequeue", account, id]), true)?.is_some() {
-                    tx.put(key(&["filequeue", account, id]), [0u8])?;
+                    tx.put(key(&["filequeue", account, id]), queued(0, received_micros(&msg)))?;
                 }
                 return Ok(tx.commit()?);
             }

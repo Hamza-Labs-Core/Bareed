@@ -82,11 +82,22 @@ export component PersonFound inherits FocusScope {
             x: Dir.rtl ? parent.width - 24px : 8px; y: 9px; width: 16px; height: 16px;
             source: Icons.people; colorize: Colors.muted; accessible-role: none;
         }
-        FlexboxLayout {
+        line := Rectangle {
             x: Dir.rtl ? 8px : 32px; width: parent.width - 40px; height: parent.height;
-            flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
-            Label { text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: root.person.detail == "" ? 1 : 0; min-width: 40px; accessible-role: none; }
-            if root.person.detail != "": Label { text: root.person.detail; color: Colors.muted; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: 1; min-width: 40px; accessible-role: none; }
+            // Anyone can write any name, however long: the address keeps its
+            // place, up to most of the line.
+            property <length> kept: root.person.detail == "" ? 0px : min(address.preferred-width, (self.width - 8px) * 0.6) + 8px;
+            name := Label {
+                x: Dir.rtl ? parent.width - self.width : 0px;
+                width: min(self.preferred-width, parent.width - line.kept); height: parent.height;
+                text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
+            }
+            address := Label {
+                x: Dir.rtl ? 0px : parent.width - self.width;
+                width: max(0px, parent.width - name.width - 8px); height: parent.height;
+                visible: root.person.detail != "";
+                text: root.person.detail; color: Colors.muted; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; accessible-role: none;
+            }
         }
     }
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }

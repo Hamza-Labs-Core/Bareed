@@ -777,6 +777,62 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
     total
 }
 
+/// What the text of attachments costs a search of words: the same mailbox
+/// before and after its files are read, one message in ten with a file.
+#[test]
+fn searching_fifty_thousand_messages_stays_bounded_with_files() {
+    use base64::Engine as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let n = 50_000usize;
+    let texts: Vec<String> = (0..16).map(|i| varied_english_text(100 + i, 4_000)).collect();
+    let messages: Vec<(String, Value)> = (0..n)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let subject = if i % 1000 == 7 { format!("Needle {i}") } else { format!("Update {i}") };
+            let mut m = message("Inbox", &subject, "Ann", "Dee", &at, true, false, i % 10 == 0);
+            if i % 10 == 0 {
+                let text = format!("{} {}", texts[i / 10 % texts.len()], if i % 1000 == 0 { "zeppelin" } else { "" });
+                let bytes = base64::engine::general_purpose::STANDARD.encode(text);
+                m["attachments"] = json!([{"name":"notes.txt","contentBytes":bytes}]);
+            }
+            (format!("{i:06}"), m)
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    // The middle of five, each after the same warm-up.
+    let timed = |query: &str| {
+        let filter = parse(query).unwrap();
+        let mut found = 0;
+        let mut took: Vec<Duration> = (0..6)
+            .map(|_| {
+                let t = Instant::now();
+                found = s.search_mail("a", &Scope::All, &filter, 0, &|| false).unwrap().len();
+                t.elapsed()
+            })
+            .skip(1)
+            .collect();
+        took.sort();
+        (found, took[2])
+    };
+    let queries = ["needle", "update", "zeppelin", "nowhere"];
+    let before = queries.map(timed);
+    let since = Instant::now();
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
+    crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
+    let kept = since.elapsed();
+    let after = queries.map(timed);
+    for ((query, before), after) in queries.iter().zip(before).zip(after) {
+        println!("Search of {n} messages for {query}: {before:?} before their files are read, {after:?} after");
+        assert!(after.1 < Duration::from_secs(1), "{query}: {after:?}");
+    }
+    println!("Text of 5000 files kept in {kept:?}");
+    assert_eq!((before[2].0, after[2].0), (0, 50), "only the files have the word");
+    assert_eq!((before[0].0, after[0].0), (50, 50));
+}
+
 /// Measures realistic 50,000-message body Bloom index size (after compaction),
 /// backfill time, query times (common word, rare word, no match), and full
 /// 50,000-message sorting without truncation.

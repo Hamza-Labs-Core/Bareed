@@ -14,16 +14,19 @@ pub struct Missing {
     pub files: bool,
     /// The text of some files has not been read yet.
     pub reading: bool,
+    /// The text of files cannot be read safely on this computer.
+    pub unreadable: bool,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false };
+    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false, unreadable: false };
+    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false, unreadable: false };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
             sizes: self.sizes || other.sizes,
             files: self.files || other.files,
             reading: self.reading || other.reading,
+            unreadable: self.unreadable || other.unreadable,
         }
     }
     #[cfg(test)]

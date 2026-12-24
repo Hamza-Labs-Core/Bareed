@@ -2479,6 +2479,7 @@ export component Desktop inherits Window {
     in property <bool> search-files-unknown;
     // Files whose text Bareed has not read yet.
     in property <bool> search-files-unread;
+    in property <bool> search-files-unreadable;
     // The people a search may mean, shown above the mail found.
     in property <[SearchHint]> search-people;
     property <bool> filters-open;
@@ -3502,8 +3503,8 @@ export component Desktop inherits Window {
                     if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
-                    if root.search-files-unread && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text: @tr("Results may be incomplete: Bareed has not read the text of some attachments yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    if (root.search-files-unread || root.search-files-unreadable) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : @tr("Words inside attachments are not found: this computer does not let Bareed open files safely."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-people.length > 0 && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:6px; padding-right:6px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("People"); font-size:11.5px; font-weight:600; color:Colors.muted; height:22px; vertical-alignment:center; horizontal-alignment:Dir.start;

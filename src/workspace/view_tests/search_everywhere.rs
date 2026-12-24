@@ -292,6 +292,32 @@ fn people_stand_above_the_results_and_one_shows_the_mail_with_them() {
 }
 
 #[test]
+fn a_long_name_leaves_the_address_of_a_person_in_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let name = "Ann from the Helpful Support Team of Your Bank ".repeat(6);
+    let mut mail = message("Hello", name.trim(), "2026-06-01T09:00:00Z", "<l@x>", "");
+    mail["from"]["emailAddress"]["address"] = json!("someone.unknown@example.test");
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "l", mail, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    find(&mut v, "All folders", "helpful");
+    for rtl in [false, true] {
+        v.ui.set_rtl(rtl);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        slint::platform::update_timers_and_animations();
+        let one = |id: &str| i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+        let [line, name, address] = ["PersonFound::line", "PersonFound::name", "PersonFound::address"].map(one);
+        let (w, n, a) = (line.size().width, name.size().width, address.size().width);
+        assert!(a >= 120. && n > 30. && n + a <= w, "{w}: name {n}, address {a}");
+        let (first, last) = if rtl { (&address, &name) } else { (&name, &address) };
+        assert!(first.absolute_position().x + first.size().width <= last.absolute_position().x);
+    }
+    v.ui.hide().unwrap();
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
