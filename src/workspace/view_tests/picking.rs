@@ -215,6 +215,12 @@ fn the_box_takes_the_pointer_in_both_directions() {
     }
 }
 
+/// A quick step as the user has it: stored, so every refresh finds it.
+fn save_step(v: &mut View, step: Value) {
+    v.store.save_item("a", "QuickSteps", step).unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+}
+
 /// More messages than one page holds, the newest (m64) first.
 fn long_list() -> View {
     let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
@@ -226,8 +232,7 @@ fn long_list() -> View {
         .collect();
     let refs: Vec<(&str, Value)> = owned.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
     let mut v = View::new(false, &refs);
-    v.w.accounts[0].provider = "imap".into();
-    v.w.accounts[0].quick_steps = vec![json!({"id":"file","name":"File","first":"Mark read","destination":"Archive"})];
+    save_step(&mut v, json!({"id":"file","name":"File","first":"Mark read","destination":"Archive"}));
     assert!(v.ui.get_has_next());
     v
 }
@@ -274,9 +279,7 @@ fn a_command_on_several_leaves_alone_what_moved_since_they_were_picked() {
         let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"},
             {"id":"Archive","name":"Archive","role":"archive"},{"id":"Spam","name":"Spam","role":"junk"}]);
         v.store.change_folders("a", Some(&folders), None).unwrap();
-        let steps = std::mem::take(&mut v.w.accounts[0].quick_steps);
         v.w.accounts = v.store.accounts().unwrap();
-        v.w.accounts[0].quick_steps = steps;
         v.w.pick(0, &v.ui).unwrap();
         v.w.pick_with(1, true, false, &v.ui).unwrap();
         let job = v.command(action).unwrap_or_else(|e| panic!("{action}: {e}")).unwrap();
@@ -358,9 +361,7 @@ fn a_message_taken_out_is_never_acted_on_when_the_rest_are_on_another_page() {
     // Whether the message shown had arrived when it was unticked.
     for arrived in [true, false] {
         let mut v = View::new(false, &refs);
-        v.w.accounts[0].provider = "imap".into();
-        let step = json!({"id":"file","name":"File","first":"Mark read","destination":"Trash"});
-        v.w.accounts[0].quick_steps = vec![step];
+        save_step(&mut v, json!({"id":"file","name":"File","first":"Mark read","destination":"Trash"}));
         v.w.pick(1, &v.ui).unwrap();
         assert!(v.run(Lane::Detail));
         v.w.pick_with(0, true, false, &v.ui).unwrap();

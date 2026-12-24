@@ -4444,13 +4444,18 @@ impl Workspace {
         // while keeping `selected`, `detail_account`, `selected_id`, and any
         // finished `picture_version` intact so neither the toolbar nor rendered
         // pictures flash away between list, detail, and picture deliveries.
+        // The rows are read again; what is picked, and how much of it is on
+        // this page, is known from the ones there now.
+        self.snapshot_selected_meta();
+        let summary = self.selection_summary_text();
         self.entries.clear();
         self.retranslating_detail = true;
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
-        ui.set_selection_summary(self.selection_summary_text().into());
-        self.refresh(ui)
+        let read = self.refresh(ui);
+        ui.set_selection_summary(summary.into());
+        read
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
     pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {

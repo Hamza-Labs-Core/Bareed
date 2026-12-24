@@ -1030,6 +1030,9 @@ fn v2_selection_summary_persists_across_status_updates_in_english_and_arabic() {
             ar_summary.contains('3') && ar_summary.contains('2') && ar_summary != "3 selected, 2 not on this page",
             "expected translated Arabic off-page selection summary, got: {ar_summary:?}"
         );
+        // The rows read again in Arabic leave the selection as it was.
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_selection_summary(), ar_summary);
     }
 }
 
