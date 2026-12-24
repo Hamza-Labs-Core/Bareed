@@ -227,24 +227,32 @@ fn the_newest_mail_is_read_first_and_each_file_waits_for_a_quiet_moment() {
 #[test]
 fn the_text_goes_with_a_message_however_it_is_deleted() {
     let (_tmp, s) = store();
-    for id in ["1", "2", "3", "4"] {
-        put(&s, id, message("Plans", "See", &[file("a.txt", "zeppelin")]));
-    }
-    read(&s);
-    assert_eq!(kept(&s, "1"), [true, true, false]);
     // Gone on the server, no longer listed there, deleted with its folder.
-    s.remove_remote("a", "Inbox", "r1").unwrap();
-    s.prune("a", "Inbox", &["r3".to_owned(), "r4".to_owned()].into()).unwrap();
-    s.erase_mail_for_test("a", "3").unwrap();
-    for id in ["1", "2", "3"] {
-        assert!(s.mail_record("a", id).unwrap().is_none(), "{id}");
-        assert_eq!(kept(&s, id), [false; 3], "{id}");
+    type Way = fn(&Store, &str);
+    let ways: [(&str, Way); 3] = [
+        ("removed", |s, id| s.remove_remote("a", "Inbox", &format!("r{id}")).unwrap()),
+        ("pruned", |s, id| {
+            let listed: std::collections::HashSet<String> = ["1", "2", "3", "4", "5", "6", "7"].iter().filter(|other| **other != id).map(|n| format!("r{n}")).collect();
+            s.prune("a", "Inbox", &listed).unwrap();
+        }),
+        ("erased", |s, id| s.erase_mail_for_test("a", id).unwrap()),
+    ];
+    // A sync also stores which message the server's one is.
+    let sync = |id: &str| {
+        put(&s, id, message("Plans", "See", &[file("a.txt", "zeppelin")]));
+        s.bind_remote("a", &format!("r{id}"), id).unwrap();
+    };
+    ["1", "2", "3", "7"].into_iter().for_each(sync);
+    read(&s);
+    // The last three still wait to be read.
+    ["4", "5", "6"].into_iter().for_each(sync);
+    for (id, (how, delete)) in ["1", "2", "3", "4", "5", "6"].into_iter().zip(ways.iter().cycle()) {
+        assert_eq!(kept(&s, id), if id < "4" { [true, true, false] } else { [false, false, true] }, "{how} {id}");
+        delete(&s, id);
+        assert!(s.mail_record("a", id).unwrap().is_none(), "{how} {id}");
+        assert_eq!(kept(&s, id), [false; 3], "{how} {id}");
     }
-    assert_eq!(ids(&s, "zeppelin"), ["4"]);
-    // One that still waited leaves nothing in the queue.
-    put(&s, "5", message("Plans", "See", &[file("a.txt", "zeppelin")]));
-    s.remove_remote("a", "Inbox", "r5").unwrap();
-    assert_eq!(kept(&s, "5"), [false; 3]);
+    assert_eq!(ids(&s, "zeppelin"), ["7"]);
 }
 
 fn change(s: &Store, id: &str, to: impl Fn(&mut Value)) {
