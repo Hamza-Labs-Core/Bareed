@@ -1270,3 +1270,56 @@ fn cleanup_confirmation_button_is_localized_in_arabic() {
     );
     v.ui.hide().unwrap();
 }
+
+/// The keys of the folder pane stay with it when an empty place of it is
+/// clicked, however often (#180).
+#[test]
+fn clicks_under_the_folders_leave_the_keys_to_the_folder_pane() {
+    let _l = english();
+    let v = pane();
+    let keys = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = keys.clone();
+    v.ui.on_folder_key(move |t, k| log.borrow_mut().push(format!("{t} {k}")));
+    v.ui.on_folder_context(|_| {
+        ModelRc::new(VecModel::from(vec![FolderAction { id: "Rename".into(), text: "Rename".into(), enabled: true, ..Default::default() }]))
+    });
+    v.ui.on_select_folder(|_| {});
+    shown(&v);
+    let click = |position, button| {
+        v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        update_timers_and_animations();
+    };
+    let fkeys = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::fkeys").next().unwrap();
+    let (p, s) = (fkeys.absolute_position(), fkeys.size());
+    let empty = slint::LogicalPosition::new(p.x + 60., p.y + s.height - 12.);
+    let last = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::frow")
+        .map(|e| e.absolute_position().y + e.size().height)
+        .fold(0., f32::max);
+    assert!(last < empty.y, "a folder is at the place that should be empty");
+    let (projects, next) = (at(&v, "Projects"), at(&v, "Projects/2026"));
+    for clicks in 0..4 {
+        keys.borrow_mut().clear();
+        // A right-click opens the menu; closed, it leaves the keys to the
+        // pane, on this folder.
+        click(row(&v, "Projects"), PointerEventButton::Right);
+        assert_eq!(v.ui.get_folder_menu().row_count(), 1);
+        press_keys(&v, &[Key::Escape.into()]);
+        update_timers_and_animations();
+        assert_eq!(v.ui.get_folder_menu().row_count(), 0);
+        for _ in 0..clicks {
+            click(empty, PointerEventButton::Left);
+        }
+        press_keys(&v, &[Key::F2.into()]);
+        press_keys(&v, &[Key::Delete.into()]);
+        press_keys(&v, &[Key::DownArrow.into()]);
+        press_keys(&v, &[Key::F2.into()]);
+        assert_eq!(
+            *keys.borrow(),
+            [format!("{projects} F2"), format!("{projects} Delete"), format!("{next} F2")],
+            "{clicks} clicks"
+        );
+    }
+    v.ui.hide().unwrap();
+}
