@@ -1811,6 +1811,9 @@ msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض ا
 msgid "Results may be incomplete: Bareed has not read the text of some attachments yet."
 msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد نص بعض المرفقات بعد."
 
+msgid "Words inside attachments are not found: this computer does not let Bareed open files safely."
+msgstr "لا يشمل البحث الكلمات داخل المرفقات: لا يتيح هذا الجهاز لبريد فتح الملفات بأمان."
+
 msgid "In {}: {}"
 msgstr "في {}: {}"
 

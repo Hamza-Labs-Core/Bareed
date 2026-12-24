@@ -4242,16 +4242,28 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         return run(s, account, req);
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    if op == "server-open" {
+        // Takes the lock itself, so that removing the mailbox can end it.
+        return server_search::open(s, account, &req);
+    }
     if op == "remove-account" {
+        let patience = Instant::now() + Duration::from_secs(5);
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
-        let _only = match lock.try_write() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                lock.clear_poison();
-                e.into_inner()
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+        let _only = loop {
+            // Searches on the server end; other work is waited for by the reader.
+            let ending = server_search::end_for(s, account);
+            match lock.try_write() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    lock.clear_poison();
+                    break e.into_inner();
+                }
+                Err(std::sync::TryLockError::WouldBlock) if ending && Instant::now() < patience => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+                }
             }
         };
         s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).forget(account);
@@ -4569,7 +4581,6 @@ pub(crate) fn run_with_clock(
             return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
                 s.trusted_auth_host(account)?.as_deref());
         }
-        "server-open" => return server_search::open(s, account, &req),
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {
             if !matches!(kind.as_str(), "Mail" | "drafts") {

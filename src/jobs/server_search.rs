@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A search on the server that is still of use: its results are on screen or
 /// on their way.
 struct Search {
-    stop: Cancellation,
     /// The store's place, the mailbox and the message, of each result.
     hits: Vec<(std::path::PathBuf, String, String)>,
     /// Those downloaded since.
@@ -18,6 +17,49 @@ struct Search {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static SEARCHES: Mutex<BTreeMap<u64, Search>> = Mutex::new(BTreeMap::new());
 
+/// What asks a mail server for one mailbox: a search, or the download of a
+/// message. Removing the mailbox ends it.
+struct Work {
+    number: u64,
+    root: std::path::PathBuf,
+    account: String,
+    /// The search it belongs to; 0 for none.
+    search: u64,
+    stop: Cancellation,
+}
+static WORK: Mutex<Vec<Work>> = Mutex::new(Vec::new());
+fn work() -> std::sync::MutexGuard<'static, Vec<Work>> {
+    WORK.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// On the list for as long as it lives. It has to outlive the mailbox's lock:
+/// what is off the list no longer holds that.
+struct Listed {
+    number: u64,
+    stop: Cancellation,
+}
+impl Listed {
+    fn new(s: &Store, account: &str, search: u64) -> Self {
+        let (number, stop) = (NEXT.fetch_add(1, Ordering::Relaxed), Cancellation::default());
+        work().push(Work { number, root: s.root.clone(), account: account.to_owned(), search, stop: stop.clone() });
+        Self { number, stop }
+    }
+}
+impl Drop for Listed {
+    fn drop(&mut self) {
+        work().retain(|w| w.number != self.number);
+    }
+}
+
+/// Ends what still asks the server for a mailbox that is being removed, and
+/// says whether there was any: it lets go of the mailbox in a moment.
+pub(super) fn end_for(s: &Store, account: &str) -> bool {
+    let work = work();
+    let mut mine = work.iter().filter(|w| w.root == s.root && w.account == account).peekable();
+    let any = mine.peek().is_some();
+    mine.for_each(|w| w.stop.cancel());
+    any
+}
+
 fn searches() -> std::sync::MutexGuard<'static, BTreeMap<u64, Search>> {
     SEARCHES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -25,14 +67,15 @@ fn searches() -> std::sync::MutexGuard<'static, BTreeMap<u64, Search>> {
 /// Announces a search and gives it its number.
 pub fn begin() -> u64 {
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    searches().insert(token, Search { stop: Cancellation::default(), hits: vec![], here: vec![] });
+    searches().insert(token, Search { hits: vec![], here: vec![] });
     token
 }
 
 /// Ends a search nobody waits for any more, and forgets its results.
 pub fn stop(token: u64) {
-    if let Some(search) = searches().remove(&token) {
-        search.stop.cancel();
+    // First off the list of searches, so that none of its work starts now.
+    if searches().remove(&token).is_some() {
+        work().iter().filter(|w| w.search == token).for_each(|w| w.stop.cancel());
     }
 }
 
@@ -65,13 +108,21 @@ pub fn downloaded(token: u64) -> Vec<(String, String)> {
 pub fn search(s: &Store, req: &Value) -> Result<Value> {
     let token = req["token"].as_u64().unwrap_or_default();
     // Stopped before its turn came.
-    let Some(stop) = searches().get(&token).map(|search| search.stop.clone()) else { return Ok(json!({"token":token})) };
+    if !searches().contains_key(&token) {
+        return Ok(json!({"token":token}));
+    }
     let accounts: Vec<&str> = req["accounts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let refresh = REFRESH_WORKER.get();
     let one = &|account: &str| -> Value {
         set_refresh_worker(refresh);
-        match mailbox(s, account, req, &stop) {
+        let listed = Listed::new(s, account, token);
+        if !searches().contains_key(&token) {
+            listed.stop.cancel();
+        }
+        match mailbox(s, account, req, &listed.stop) {
             Ok(found) => found,
+            // The mailbox is being removed, or nobody waits any more.
+            Err(_) if listed.stop.check().is_err() => json!({"account":account,"hits":[]}),
             Err(e) => json!({"account":account,"error":e.to_string(),"offline":e.is::<Offline>()}),
         }
     };
@@ -151,7 +202,19 @@ pub fn searchable(provider: &str) -> bool {
 }
 
 /// Downloads one result and keeps it like a sync does. Answers with its ID.
+/// Removing the mailbox ends it.
 pub fn open(s: &Store, account: &str, req: &Value) -> Result<Value> {
+    let listed = Listed::new(s, account, 0);
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    let gone = || crate::store::terminal_err(crate::i18n::tr("Account not found"));
+    if s.try_config(account)?.is_none() {
+        return Err(gone());
+    }
+    download(s, account, req, &listed.stop).map_err(|e| if listed.stop.check().is_err() { gone() } else { e })
+}
+
+fn download(s: &Store, account: &str, req: &Value, stop: &Cancellation) -> Result<Value> {
     let remote = required(req, "/remote")?;
     let answer = |id: String| json!({"account":account,"remote":remote,"opened":id});
     // Downloaded since the search.
@@ -161,7 +224,9 @@ pub fn open(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let config = s.config(account)?;
     let cursors = s.cursors_with_scan_gens(account)?.0;
     let cursor = &cursors[val(req, "/folder")];
-    let mut event = call(s, &config, json!({"op":"server-open","remote":remote,"cursor":cursor}))?;
+    let mut transport = Transport::open(s, &config, json!({"op":"server-open","remote":remote,"cursor":cursor}))?;
+    let mut event = checked(transport.read_cancelable(Some(stop))?)?;
+    drop(transport);
     let msg = event.get_mut("message").ok_or(crate::i18n::tr("Message source is unavailable."))?;
     let folder = required(msg, "/folder")?;
     let role = config["folders"].as_array().into_iter().flatten().find(|f| f["id"] == *folder).map(|f| val(f, "/role"));

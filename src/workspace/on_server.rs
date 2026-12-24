@@ -43,7 +43,7 @@ pub(super) struct OnServer {
     /// What went wrong, for the reader.
     trouble: Vec<String>,
     /// The mailbox and message being downloaded.
-    opening: Option<(String, String)>,
+    pub(super) opening: Option<(String, String)>,
     /// The message downloaded last. It stays open even when the list, which
     /// compares words in another way than the server, doesn't have it.
     pub(super) opened: String,
@@ -51,9 +51,9 @@ pub(super) struct OnServer {
 impl OnServer {
     fn forget(&mut self) {
         searches::stop(self.token);
-        let opened = std::mem::take(&mut self.opened);
+        let (opening, opened) = (self.opening.take(), std::mem::take(&mut self.opened));
         *self = Self::default();
-        self.opened = opened;
+        (self.opening, self.opened) = (opening, opened);
     }
 }
 impl Drop for OnServer {
@@ -76,12 +76,15 @@ impl Workspace {
         let searches = self.section == "Mail" && self.connected() && !ui.get_search().trim().is_empty();
         let about = if searches { self.searched(ui) } else { String::new() };
         if about != self.on_server.about {
+            self.moved_on(ui);
             self.on_server.forget();
             self.on_server.about = about;
         }
         let known = searches::downloaded(self.on_server.token);
         let found = &mut self.on_server;
         found.hits.retain(|hit| !known.iter().any(|(account, remote)| *account == hit.account && *remote == hit.remote));
+        // A mailbox removed since takes its results with it.
+        found.hits.retain(|hit| self.accounts.iter().any(|a| a.id == hit.account));
         found.missing = missing;
         // Everything is here now, and in the list.
         if !missing.partial && found.state != State::Searching {
@@ -99,6 +102,7 @@ impl Workspace {
         }
         self.remember_search(ui);
         let missing = self.on_server.missing;
+        self.moved_on(ui);
         self.on_server.forget();
         self.on_server.about = self.searched(ui);
         self.on_server.missing = missing;
@@ -130,6 +134,14 @@ impl Workspace {
         self.on_server.opening = Some(asked.clone());
         ui.set_status(crate::i18n::tr("Getting the message from the server…").into());
         Some((asked.0, job))
+    }
+
+    /// The reader opened something else: a message still on its way from the
+    /// server no longer takes the reading pane.
+    pub(super) fn moved_on(&mut self, ui: &Desktop) {
+        if self.on_server.opening.take().is_some() {
+            ui.set_status("".into());
+        }
     }
 
     /// One of those jobs ended, or could not start.
@@ -196,6 +208,11 @@ impl Workspace {
             return Ok(());
         }
         self.on_server.opening = None;
+        // Another view, folder or search is shown by now.
+        if self.section != "Mail" || self.searched(ui) != self.on_server.about {
+            ui.set_status("".into());
+            return Ok(());
+        }
         let id = match result {
             Ok(v) => val(&v, "/opened"),
             Err(e) => {

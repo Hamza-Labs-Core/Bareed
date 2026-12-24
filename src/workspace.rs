@@ -5303,7 +5303,12 @@ impl Workspace {
             self.sync_ribbon(ui);
             return Ok(());
         }
-        self.open_row(idx, ui)
+        // The list opens this row by itself: a message the reader asked the
+        // server for still takes its place.
+        let opening = self.on_server.opening.take();
+        let shown = self.open_row(idx, ui);
+        self.on_server.opening = opening;
+        shown
     }
     fn retained_open_mail(&self) -> bool {
         self.section == "Mail"
@@ -5727,6 +5732,7 @@ impl Workspace {
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         // Opening a result is a search worth keeping.
         self.remember_search(ui);
+        self.moved_on(ui);
         self.on_server.opened.clear();
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
@@ -5773,6 +5779,10 @@ impl Workspace {
     }
     /// Reads row `i` into the reading pane, with its conversation for mail.
     fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        // A list read again opens the same row; that is not moving on.
+        if self.entries.get(i).is_some_and(|row| row.id != self.row_id) {
+            self.moved_on(ui);
+        }
         if self.elsewhere(i) {
             return self.open_elsewhere(i, ui);
         }
@@ -12796,6 +12806,7 @@ impl Workspace {
                     return Ok(None);
                 };
                 if Some(i) != picked {
+                    self.moved_on(ui);
                     // Like a click, but moving never expands a conversation.
                     self.open_intent =
                         (self.section == "Mail").then(|| OpenIntent::open(self.entries[i].id.clone()));
@@ -13599,6 +13610,7 @@ impl Workspace {
             self.show_thread(&self.thread_tag.clone(), &json!({"id":shown["id"],"thread":self.thread}), ui);
             return Ok(());
         }
+        self.moved_on(ui);
         // The message shown before stays open above or below.
         self.thread_open.insert(self.selected_id.clone());
         self.thread_open.insert(id.clone());

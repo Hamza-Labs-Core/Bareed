@@ -293,6 +293,32 @@ fn people_stand_above_the_results_and_one_shows_the_mail_with_them() {
 }
 
 #[test]
+fn a_long_name_leaves_the_address_of_a_person_in_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let name = "Ann from the Helpful Support Team of Your Bank ".repeat(6);
+    let mut mail = message("Hello", name.trim(), "2026-06-01T09:00:00Z", "<l@x>", "");
+    mail["from"]["emailAddress"]["address"] = json!("someone.unknown@example.test");
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "l", mail, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    find(&mut v, "All folders", "helpful");
+    for rtl in [false, true] {
+        v.ui.set_rtl(rtl);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        slint::platform::update_timers_and_animations();
+        let one = |id: &str| i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+        let [line, name, address] = ["PersonFound::line", "PersonFound::name", "PersonFound::address"].map(one);
+        let (w, n, a) = (line.size().width, name.size().width, address.size().width);
+        assert!(a >= 120. && n > 30. && n + a <= w, "{w}: name {n}, address {a}");
+        let (first, last) = if rtl { (&address, &name) } else { (&name, &address) };
+        assert!(first.absolute_position().x + first.size().width <= last.absolute_position().x);
+    }
+    v.ui.hide().unwrap();
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
@@ -511,6 +537,42 @@ fn a_message_opened_from_the_server_is_read_even_when_the_list_leaves_it_out() {
         v.w.pick(other, &v.ui).unwrap();
         v.run(Lane::Detail);
         assert_eq!(v.w.selected_id, "a");
+    }
+}
+
+#[test]
+fn a_late_download_never_takes_the_place_of_what_was_opened_meanwhile() {
+    for how in ["click", "keyboard", "search", "refresh"] {
+        let mut v = two_mailboxes();
+        v.store.note_unfinished("a", "Inbox");
+        find(&mut v, "", "launch");
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")]})), &v.ui).unwrap();
+        let (_, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        assert!(!v.ui.get_status().is_empty());
+        let at = v.w.entries.iter().position(|e| e.id == "a").unwrap();
+        match how {
+            "click" => v.w.pick(at, &v.ui).unwrap(),
+            "keyboard" => {
+                v.w.row_id.clear();
+                v.w.shortcut("Open item", &v.ui).unwrap();
+            }
+            "search" => find(&mut v, "", "lunch"),
+            // The same list read again is no choice of the reader's.
+            _ => find(&mut v, "", "launch"),
+        }
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        let before = v.w.selected_id.clone();
+        if how != "refresh" {
+            assert_eq!(v.ui.get_status(), "", "{how}");
+        }
+        v.store.ingest("a", "n", message("Launch budget", "Ann", "2026-02-01T09:00:00Z", "<n@x>", ""), &[]).unwrap();
+        v.w.server_answered("a", &asked, Ok(json!({"opened":"n"})), &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        let after = if how == "refresh" { "n".to_owned() } else { before };
+        assert_eq!(v.w.selected_id, after, "{how}");
     }
 }
 

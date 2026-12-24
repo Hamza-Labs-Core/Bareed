@@ -14,6 +14,8 @@ pub struct Missing {
     pub files: bool,
     /// The text of some files has not been read yet.
     pub reading: bool,
+    /// The text of files cannot be read safely on this computer.
+    pub unreadable: bool,
     /// Some folders are not downloaded whole yet.
     pub partial: bool,
     /// The mail server can be asked for what they lack.
@@ -21,7 +23,7 @@ pub struct Missing {
 }
 impl Missing {
     const NONE: Self =
-        Self { indexing: false, sizes: false, files: false, reading: false, partial: false, server: false };
+        Self { indexing: false, sizes: false, files: false, reading: false, unreadable: false, partial: false, server: false };
     const SIZES: Self = Self { sizes: true, ..Self::NONE };
     const FILES: Self = Self { files: true, ..Self::NONE };
     pub fn with(self, other: Self) -> Self {
@@ -30,6 +32,7 @@ impl Missing {
             sizes: self.sizes || other.sizes,
             files: self.files || other.files,
             reading: self.reading || other.reading,
+            unreadable: self.unreadable || other.unreadable,
             partial: self.partial || other.partial,
             server: self.server || other.server,
         }

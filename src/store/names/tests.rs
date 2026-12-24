@@ -111,4 +111,70 @@ fn own_addresses_are_taken_from_the_recipients() {
     assert_eq!(others("dee dove dee@x.test, ann ann@x.test,  bo@x.test", &own), "ann ann@x.test,  bo@x.test");
     assert_eq!(others("notdee@x.test", &own), "notdee@x.test");
     assert_eq!(others("", &own), "");
+    // A name with a comma goes whole, and takes nobody else along.
+    assert_eq!(others("dove, dee dee@x.test, quill, ann ann@x.test", &own), "quill, ann ann@x.test");
+    assert_eq!(others("ann ann@x.test, dove, dee dee@x.test, ", &own), "ann ann@x.test, ");
+}
+
+#[test]
+fn the_own_name_written_with_a_comma_finds_nothing() {
+    let (_tmp, s) = store();
+    let me = json!([person("Dove, Dee", "dee@example.test"), person("Quill, Zephyr", "zq@example.test")]);
+    put(&s, "1", person("Ann", "ann@example.test"), me, &[]);
+    assert!(ids(&s, "dove").is_empty() && ids(&s, "dee").is_empty());
+    assert_eq!((ids(&s, "quill"), ids(&s, "zephyr")), (vec!["1".to_owned()], vec!["1".to_owned()]));
+}
+
+#[test]
+fn senders_are_looked_for_in_the_newest_mail() {
+    let (_tmp, s) = store();
+    // The IDs run against the dates.
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let mail: Vec<(String, Value)> = (0..450)
+        .map(|n| {
+            let (name, address) = match n {
+                0 => ("Zephyr Old", "old@example.test"),
+                449 => ("Zephyr New", "new@example.test"),
+                _ => ("Bo", "bo@example.test"),
+            };
+            let at = (start + chrono::Duration::minutes(n)).to_rfc3339();
+            let folder = if n % 2 == 0 { "Inbox" } else { "Archive" };
+            let msg = json!({"folder":folder,"subject":"Plans","from":person(name, address),"receivedDateTime":at,
+                "body":{"contentType":"text","content":"See you"}});
+            (format!("{:03}", 500 - n), msg)
+        })
+        .collect();
+    s.ingest_many("a", mail).unwrap();
+    let found = s.autocomplete_people_with_eligibility("a", "zephyr", 6).unwrap();
+    assert_eq!(found.into_iter().map(|p| p.1).collect::<Vec<_>>(), ["new@example.test"]);
+    let folders = s.mail_folders("a", &|| false).unwrap();
+    let dates: Vec<String> = s.newest_briefs("a", &folders, 400).unwrap().iter().map(|b| val(b, "/date")).collect();
+    assert_eq!(dates.len(), 400);
+    assert!(dates.windows(2).all(|w| w[0] > w[1]));
+}
+
+#[test]
+fn a_sender_blocked_in_the_mailbox_of_the_mail_is_not_shown() {
+    let (_tmp, s) = store();
+    s.save_config("b", &json!({"id":"b","email":"work@example.test","provider":"imap","folders":[]})).unwrap();
+    let row = |mailbox: &str, name: &str, address: &str| Entry {
+        id: address.into(),
+        mailbox: mailbox.into(),
+        sender_name: name.into(),
+        address: address.into(),
+        ..Default::default()
+    };
+    let rows = [
+        row("b", "Ann East", "east@example.net"),
+        row("", "Ann West", "west@example.net"),
+        row("b", "Ann Work", "work@example.test"),
+    ];
+    let shown = || s.people_found("a", "ann", &rows).unwrap().into_iter().map(|p| p.1).collect::<Vec<_>>();
+    assert_eq!(shown(), ["east@example.net", "west@example.net"]);
+    // Blocked only here: that says nothing about the other mailbox.
+    s.set_blocked_sender("a", "east@example.net", true).unwrap();
+    assert_eq!(shown(), ["east@example.net", "west@example.net"]);
+    s.set_blocked_sender("b", "east@example.net", true).unwrap();
+    s.set_blocked_sender("b", "west@example.net", true).unwrap();
+    assert_eq!(shown(), ["west@example.net"]);
 }

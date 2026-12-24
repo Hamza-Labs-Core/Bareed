@@ -7,9 +7,21 @@ const PEOPLE: usize = 3;
 
 /// Recipients kept as `Name address, Name address`, without the mailbox's own
 /// addresses: those are on nearly all of its mail. Both are normalized.
+/// A name may have commas itself, as in `Dove, Dee dee@example.test`: what
+/// has no address goes with the address after it.
 pub(super) fn others(recipients: &str, own: &[String]) -> String {
-    let mine = |one: &&str| one.trim().rsplit(char::is_whitespace).next().is_some_and(|a| own.iter().any(|o| o == a));
-    recipients.split(", ").filter(|one| !mine(one)).collect::<Vec<_>>().join(", ")
+    let (mut kept, mut name) = (vec![], vec![]);
+    for part in recipients.split(", ") {
+        name.push(part);
+        let last = part.trim().rsplit(char::is_whitespace).next().unwrap_or("");
+        if own.iter().any(|o| o == last) {
+            name.clear();
+        } else if last.contains('@') {
+            kept.append(&mut name);
+        }
+    }
+    kept.append(&mut name);
+    kept.join(", ")
 }
 
 /// Whether each word is in the person's name or address.
@@ -49,8 +61,37 @@ impl Store {
         Ok(more > 0)
     }
 
+    /// The summaries of the newest mail in `folders`, each message once.
+    pub(super) fn newest_briefs(&self, account: &str, folders: &[String], limit: usize) -> Result<Vec<Value>> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut lists: Vec<_> = folders.iter().map(|f| self.rows(key(&["list", account, f]))).collect();
+        let (mut heads, mut seen, mut out) = (BinaryHeap::new(), std::collections::HashSet::new(), vec![]);
+        for (n, list) in lists.iter_mut().enumerate() {
+            if let Some((k, pointer)) = list.next().transpose()? {
+                heads.push(Reverse((tail(&k), n, pointer)));
+            }
+        }
+        while let Some(Reverse((_, n, pointer))) = heads.pop() {
+            if let Some((k, next)) = lists[n].next().transpose()? {
+                heads.push(Reverse((tail(&k), n, next)));
+            }
+            // All Mail and labels list messages of other folders again.
+            if !seen.insert(pointer.clone()) {
+                continue;
+            }
+            if let Some(brief) = self.db.get(&pointer)? {
+                out.push(self.unpack(&brief)?);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The people a search of plain words may mean, as name and address:
-    /// contacts, people who wrote, and the senders of the mail found.
+    /// contacts, people who wrote, and the senders of the mail found. A row
+    /// may be of another mailbox, which has its own folders and blocked senders.
     pub fn people_found(&self, account: &str, query: &str, rows: &[Entry]) -> Result<Vec<(String, String)>> {
         let Ok(f) = crate::search::parse(query) else { return Ok(vec![]) };
         let asked = [&f.from, &f.to, &f.cc, &f.bcc, &f.participants].iter().any(|p| !p.is_empty()) || f.to_me;
@@ -70,9 +111,20 @@ impl Store {
         for (name, address, _) in self.autocomplete_people_with_eligibility(account, &f.words.join(" "), PEOPLE + own.len())? {
             add(name, address);
         }
+        let mut others = std::collections::HashMap::<&str, Vec<String>>::new();
         for row in rows.iter().filter(|r| !r.suspicious && !is_junk_folder_in_config(&config, &r.folder)) {
             let address = crate::avatar::normalize_email(&row.address);
-            if is_person(&f.words, &row.sender_name, &address) && !self.is_blocked_sender(account, &address).unwrap_or(false) {
+            if !is_person(&f.words, &row.sender_name, &address) {
+                continue;
+            }
+            let owner = if row.mailbox.is_empty() { account } else { row.mailbox.as_str() };
+            if owner != account {
+                let own = others.entry(owner).or_insert_with(|| self.own_addresses(owner).unwrap_or_default());
+                if own.contains(&address) {
+                    continue;
+                }
+            }
+            if !self.is_blocked_sender(owner, &address).unwrap_or(true) {
                 add(row.sender_name.clone(), row.address.clone());
             }
         }

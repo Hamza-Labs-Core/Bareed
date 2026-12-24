@@ -770,7 +770,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         } else {
                             let size = s.sizes.get(&uid).filter(|_| upper.contains("RFC822.SIZE"))
                                 .map(|size| format!(" RFC822.SIZE {size}")).unwrap_or_default();
-                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}){size})"));
+                            let dated = if upper.contains("INTERNALDATE") && !s.undated.contains(&uid) {
+                                format!(" INTERNALDATE \"{date}\"")
+                            } else {
+                                String::new()
+                            };
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}){size}{dated})"));
                         }
                     }
                 }

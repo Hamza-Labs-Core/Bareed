@@ -20,15 +20,26 @@ fn mailbox(state: ImapState) -> (tempfile::TempDir, Store, String, Arc<Mutex<Ima
     let port = imap(cert.server.clone(), state.clone());
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
-    let a = s
-        .connect_account(json!({
-            "provider":"imap","email":"local@example.test","username":"local","password":"fixture",
-            "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
-            "smtpHost":"127.0.0.1","smtpPort":"1","smtpTls":"STARTTLS","certificate":cert.pem,"testPinnedTls":true,
-            "folders":[{"id":"INBOX","name":"Inbox","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]
-        }))
-        .unwrap();
+    let a = connect(&s, "local@example.test", port, &cert.pem);
     (dir, s, a, state)
+}
+fn connect(s: &Store, email: &str, port: u16, pem: &str) -> String {
+    s.connect_account(json!({
+        "provider":"imap","email":email,"username":"local","password":"fixture",
+        "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":"1","smtpTls":"STARTTLS","certificate":pem,"testPinnedTls":true,
+        "folders":[{"id":"INBOX","name":"Inbox","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]
+    }))
+    .unwrap()
+}
+/// Waits until some work holds the mailbox.
+fn held(s: &Store, account: &str) {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let patience = Instant::now() + Duration::from_secs(20);
+    while lock.try_write().is_ok() {
+        assert!(Instant::now() < patience, "nothing holds the mailbox");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn ask(s: &Store, account: &str, scope: &str, query: &str) -> (u64, Value) {
@@ -86,6 +97,75 @@ fn a_sync_keeps_the_message_and_then_the_server_is_not_asked() {
     state.lock().unwrap().commands.clear();
     assert!(remotes(&ask(&s, &a, "All folders", "harbour").1).is_empty());
     assert!(!state.lock().unwrap().commands.iter().any(|c| c.contains("TEXT")), "everything is here");
+}
+
+#[test]
+fn only_the_headers_of_the_newest_fifty_of_all_folders_are_read() {
+    let dated = |folder: &str, uid: u32, month: &str, minute: u32| {
+        let mut mail = mail(folder, uid, "Harbour plan");
+        mail.3 = format!("10-{month}-2026 08:{minute:02}:00 +0000");
+        mail
+    };
+    let mut extra: Vec<_> = (0..40).map(|n| dated("INBOX", 100 + n, "Nov", n)).collect();
+    extra.extend((0..40).map(|n| dated("Archive", 200 + n, "Dec", n)));
+    let (_dir, s, a, state) = mailbox(ImapState { extra, ..Default::default() });
+    let (token, found) = ask(&s, &a, "All folders", "harbour");
+    stop(token);
+    assert_eq!((remotes(&found).len(), &found["more"], &found["partly"]), (50, &json!(true), &json!(false)));
+    // The folder looked in last has the newest mail.
+    let newest: HashSet<String> =
+        (200..240).map(|uid| remote_key("Archive", 42, uid)).chain((130..140).map(|uid| remote_key("INBOX", 42, uid))).collect();
+    assert_eq!(remotes(&found).into_iter().collect::<HashSet<_>>(), newest);
+    let server = state.lock().unwrap();
+    let read: usize = server
+        .commands
+        .iter()
+        .filter(|c| c.contains("BODY.PEEK[HEADER]"))
+        .map(|c| c.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains(',')).map_or(1, |set| set.split(',').count()))
+        .sum();
+    assert_eq!(read, 50, "{:?}", server.commands);
+}
+
+#[test]
+fn removing_a_mailbox_ends_what_it_asks_the_server_and_no_other_search() {
+    let (_dir, s, a, _state) = mailbox(ImapState { extra: vec![mail("INBOX", 8, "Harbour plan")], ..Default::default() });
+    // Servers that take the connection and never say a word.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let started = Instant::now();
+
+    let b = connect(&s, "silent@example.test", port, &cert().pem);
+    let token = begin();
+    let req = json!({"token":token,"accounts":[a,b],"folder":"INBOX","query":"harbour","scope":"All mailboxes"});
+    std::thread::scope(|scope| {
+        let searching = scope.spawn(|| search(&s, &req).unwrap());
+        held(&s, &b);
+        execute(&s, &b, json!({"op":"remove-account"})).unwrap();
+        let out = searching.join().unwrap();
+        assert_eq!(remotes(&out["found"][0]), [remote_key("INBOX", 42, 8)], "{out}");
+        assert_eq!(out["found"][1], json!({"account":b,"hits":[]}));
+    });
+    stop(token);
+    assert!(s.try_config(&b).unwrap().is_none());
+
+    // A message on its way is given up, too.
+    let c = connect(&s, "quiet@example.test", port, &cert().pem);
+    let open = json!({"op":"server-open","remote":remote_key("INBOX", 42, 8),"folder":"INBOX"});
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(|| execute(&s, &c, open.clone()).map_err(|e| e.to_string()));
+        held(&s, &c);
+        execute(&s, &c, json!({"op":"remove-account"})).unwrap();
+        assert_eq!(opening.join().unwrap(), Err("Account not found".to_owned()));
+    });
+    assert!(s.try_config(&c).unwrap().is_none());
+    assert!(started.elapsed() < Duration::from_secs(20), "waited for the server: {:?}", started.elapsed());
+
+    // Other work is still waited for by the reader.
+    let lock = lifecycle(&format!("{}\0{a}", s.root.display()));
+    let busy = lock.read().unwrap();
+    assert!(execute(&s, &a, json!({"op":"remove-account"})).unwrap_err().to_string().contains("finish its current work"));
+    drop(busy);
+    assert!(s.try_config(&a).unwrap().is_some());
 }
 
 #[test]
