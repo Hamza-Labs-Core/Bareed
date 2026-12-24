@@ -468,7 +468,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
         .enumerate()
         .filter(|(_, t)| !t.value.is_empty())
         .map(|(at, t)| {
-            let typed = t.typed();
+            let typed = crate::bidi::strip_bidi_controls(&t.typed());
             let text = match (t.key.trim_start_matches('-'), t.value.as_str()) {
                 (OPERATOR, "or") => i18n::tr("or").to_owned(),
                 (OPERATOR, _) => i18n::tr("and").to_owned(),
@@ -476,7 +476,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
                 ("participants", _) => i18n::tr1("From or to: {}", &typed),
                 ("filename", _) => i18n::tr1("File name: {}", &typed),
                 ("size", _) => i18n::tr1("Size: {}", &typed),
-                ("received", _) => i18n::tr1("Received: {}", &typed),
+                ("received", _) => i18n::tr1("Received: {}", &crate::bidi::isolate_ltr(&typed)),
                 ("from", _) => i18n::tr1("From: {}", &typed),
                 ("to", ME) => i18n::tr("To me").to_owned(),
                 ("to", _) => i18n::tr1("To: {}", &typed),

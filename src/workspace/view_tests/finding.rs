@@ -41,8 +41,10 @@ fn filters_combine_and_each_chip_comes_off_by_itself() {
     assert_eq!(v.rows(), ["a"]);
     choose(&mut v, "Important");
     assert_eq!(v.rows(), ["a"]);
-    assert!(v.ui.get_filter_chips().iter().all(|c| c.text == crate::bidi::isolate_auto(&c.text)));
-    assert_eq!(chips(&v), ["From: Ann", "To day: \u{2066}2026-03-31\u{2069}", "Important"]);
+    assert!(v.ui.get_filter_chips().iter().all(|c| c.text.starts_with(crate::bidi::FSI) && c.text.ends_with(crate::bidi::PDI)));
+    // The day keeps its order inside an Arabic chip.
+    assert!(v.ui.get_filter_chips().iter().any(|c| c.text.contains(&crate::bidi::isolate_ltr("2026-03-31"))));
+    assert_eq!(chips(&v), ["From: Ann", "To day: 2026-03-31", "Important"]);
     assert_eq!(v.ui.get_filter_from(), "Ann");
     assert_eq!(v.ui.get_filter_last_day(), "2026-03-31");
     let day = v.ui.get_filter_chips().iter().nth(1).unwrap().at;
