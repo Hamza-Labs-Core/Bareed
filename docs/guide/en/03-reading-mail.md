@@ -43,7 +43,7 @@ In the deleted folder and in Junk, **Permanently delete** and **Empty folder** d
 
 **More** on the ribbon also has:
 
-- **Reply with meeting**, for Microsoft accounts.
+- **Reply with meeting**, which invites everyone in the message to a new event.
 - **Move to Focused** or **Move to Other**. **Always move to Focused** or **Always move to Other** does the same for all mail from the sender.
 - **Report junk** or **Not junk**, **Block sender**, **Never block sender** and **Junk email options…**
 - **Ignore conversation** moves the conversation, and later replies to it, to the deleted folder. It makes a rule that you can turn off in **Rules**.

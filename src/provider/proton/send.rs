@@ -162,6 +162,12 @@ impl Client {
     /// With `leaving`, the desktop is told just before the message is handed over.
     pub(super) fn submit_with(&self, users: &Value, d: &Value, send: bool, leaving: bool) -> Result<Value> {
         let keys = self.unlock(users)?;
+        // Meeting mail names the address it speaks for: from another one,
+        // the organizer's calendar would not know whose answer it is.
+        let named = val(d, "/fromAddress");
+        if send && !named.is_empty() && !named.eq_ignore_ascii_case(&keys.email) {
+            return Err(super::super::smtp::Permanent(crate::jobs::meetings::proton_sender(&keys.email, &named)).into());
+        }
         let sender = &keys.addresses[0];
         let public = sender.to_public_key();
         let mut recipients = BTreeMap::new();

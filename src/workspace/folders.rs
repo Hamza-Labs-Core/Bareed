@@ -372,6 +372,9 @@ impl Workspace {
         if !self.connected() || self.section == "Settings" {
             return vec![];
         }
+        if let Some(menu) = self.saved_search_menu(target) {
+            return menu;
+        }
         // Another account's favorite: capture stable `(account_id, folder_id)`
         // rather than a mutable display index so refreshing Favorites before
         // executing Remove from Favorites never deletes a different pin.
@@ -510,6 +513,9 @@ impl Workspace {
     /// Takes a command of the menu last built by [`Self::folder_context`].
     pub fn folder_command(&mut self, action: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let Some(id) = self.folder_menu.take() else { return Ok(FolderOutcome::default()) };
+        if let Some(done) = self.saved_search_command(&id, action, ui) {
+            return done;
+        }
         if let Some(rest) = id.strip_prefix(FOREIGN) {
             let mut out = FolderOutcome::default();
             if action == REMOVE_FAVORITE {

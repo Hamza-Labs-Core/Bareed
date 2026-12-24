@@ -4,6 +4,8 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
+mod sizes;
+
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 /// Note: `/messages/delta` can reject `internetMessageHeaders` and
@@ -46,7 +48,7 @@ const MAX_RETRY_AFTER_SECS: u64 = 60;
 /// a background worker for tens of minutes.
 pub(crate) const MAX_BATCH_RETRY_BUDGET_SECS: u64 = 90;
 /// Only replay-safe requests may be retried automatically on HTTP 429/503:
-/// GET, PATCH, DELETE, and `/$batch` calls containing only idempotent PATCH
+/// GET, PATCH, DELETE, and `/$batch` calls containing only GET and idempotent PATCH
 /// sub-requests. Non-idempotent POSTs (event creation, meeting responses,
 /// moves, sends, folder/override creation) are never auto-retried.
 pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> bool {
@@ -59,7 +61,7 @@ pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> 
                     && reqs.iter().all(|r| {
                         r["method"]
                             .as_str()
-                            .is_some_and(|m| m.eq_ignore_ascii_case("PATCH"))
+                            .is_some_and(|m| ["GET", "PATCH"].iter().any(|safe| m.eq_ignore_ascii_case(safe)))
                     })
             }),
         _ => false,
@@ -1835,6 +1837,17 @@ impl Graph {
         if !comment.trim().is_empty() {
             body["comment"] = json!(comment);
         }
+        if data["proposed"].is_object() {
+            if response == "accept" {
+                return Err("Unknown meeting response.".into());
+            }
+            let at = |field: &str| -> Result<Value> {
+                let time = chrono::DateTime::parse_from_rfc3339(&val(data, field))?.with_timezone(&chrono::Utc);
+                Ok(json!({"dateTime":time.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}))
+            };
+            body["proposedNewTime"] = json!({"start":at("/proposed/start")?,"end":at("/proposed/end")?});
+            body["sendResponse"] = json!(true);
+        }
         self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
         Ok(json!({"ok":true,"event":event}))
     }
@@ -1846,10 +1859,16 @@ impl Graph {
         let m = self.req(
             "GET",
             &format!("/me/messages/{}", quote(message)),
-            &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
+            &[("$expand", "microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)")],
             None,
         )?;
-        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id")}))
+        let mut details = json!({});
+        for field in ["start", "end", "isAllDay", "location", "organizer", "allowNewTimeProposals"] {
+            if !m["event"][field].is_null() {
+                details[field] = m["event"][field].clone();
+            }
+        }
+        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id"),"details":details}))
     }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");
