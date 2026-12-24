@@ -2309,9 +2309,6 @@ msgstr "طلب تحديث غير صالح"
 msgid "Invalid scheduled time"
 msgstr "وقت جدولة غير صالح"
 
-msgid "Inviting people needs a Microsoft account. This calendar can't send invitations."
-msgstr "تتطلب دعوة الأشخاص حساب Microsoft. لا يمكن لهذا التقويم إرسال الدعوات."
-
 msgid "Malformed attachment list."
 msgstr "قائمة المرفقات غير صالحة."
 
@@ -3026,9 +3023,6 @@ msgstr "تغيّرت المجلدات الأخيرة. اختر المجلد مر
 
 msgid "Select an available message first."
 msgstr "اختر رسالة متاحة أولًا."
-
-msgid "Sending meeting invitations needs a Microsoft account."
-msgstr "يتطلب إرسال دعوات الاجتماعات حساب Microsoft."
 
 msgid "The attached .eml is rebuilt from the saved message when you send or save."
 msgstr "يُعاد بناء ملف .eml المرفق من الرسالة المحفوظة عند الإرسال أو الحفظ."
@@ -8030,6 +8024,229 @@ msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
 
 msgid "Remove the Cc and Bcc recipients to hide these fields."
 msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
+
+msgid "The response could not be sent."
+msgstr "تعذّر إرسال الرد."
+
+msgid "The invitation is no longer in this mailbox, so Bareed can't answer it."
+msgstr "لم تعد الدعوة في صندوق البريد هذا، فلا يمكن لبريد الرد عليها."
+
+msgid "This message has no meeting Bareed can answer."
+msgstr "ليس في هذه الرسالة اجتماع يمكن لبريد الرد عليه."
+
+msgid "This meeting wasn't cancelled."
+msgstr "لم يُلغَ هذا الاجتماع."
+
+msgid "This invitation is out of date. Answer the newer one."
+msgstr "هذه الدعوة قديمة. ردّ على الدعوة الأحدث."
+
+msgid "New time proposed: {}"
+msgstr "اقتراح وقت جديد: {}"
+
+msgid "Accepted: {}"
+msgstr "مقبول: {}"
+
+msgid "Tentative: {}"
+msgstr "مبدئي: {}"
+
+msgid "Declined: {}"
+msgstr "مرفوض: {}"
+
+msgid "Cancelled: {}"
+msgstr "أُلغي: {}"
+
+msgid "Invitation: {}"
+msgstr "دعوة: {}"
+
+msgid "Updated invitation: {}"
+msgstr "دعوة محدّثة: {}"
+
+msgid "Check the event's dates."
+msgstr "تحقق من تواريخ الحدث."
+
+msgid "Inviting people needs a connected mailbox to send the invitations from."
+msgstr "تحتاج دعوة الأشخاص إلى صندوق بريد متصل تُرسل منه الدعوات."
+
+msgid "Your response is in the Outbox and goes when you're back online."
+msgstr "ردّك في صندوق الصادر، وسيُرسل عند عودة الاتصال."
+
+msgid "New time proposed to the organizer."
+msgstr "أُرسل اقتراح الوقت الجديد إلى المنظّم."
+
+msgid "Removed from your calendar."
+msgstr "أُزيل من تقويمك."
+
+msgid "{}, all day"
+msgstr "{}، طوال اليوم"
+
+msgid "{} to {}, all day"
+msgstr "من {} إلى {}، طوال اليوم"
+
+msgid "This invitation is out of date: a newer one is already in your calendar."
+msgstr "هذه الدعوة قديمة: في تقويمك دعوة أحدث منها."
+
+msgid "{} accepted."
+msgstr "قَبِل {} الدعوة."
+
+msgid "{} answered tentatively."
+msgstr "ردّ {} مبدئيًا."
+
+msgid "{} declined."
+msgstr "رفض {} الدعوة."
+
+msgid "{} proposes this time."
+msgstr "يقترح {} هذا الوقت."
+
+msgid "This changes a meeting in your calendar. Answer it again to update your calendar."
+msgstr "تغيّر هذه الدعوة اجتماعًا في تقويمك. ردّ عليها من جديد لتحديث التقويم."
+
+msgid "You proposed {}."
+msgstr "اقترحتَ {}."
+
+msgid "You accepted this meeting."
+msgstr "قبلتَ هذا الاجتماع."
+
+msgid "You answered tentatively."
+msgstr "رددتَ مبدئيًا."
+
+msgid "You declined this meeting."
+msgstr "رفضتَ هذا الاجتماع."
+
+msgid "Repeats"
+msgstr "يتكرر"
+
+msgid "You're free at this time."
+msgstr "أنت متفرغ في هذا الوقت."
+
+msgid "Conflicts with {} and more."
+msgstr "يتعارض مع {} وغيره."
+
+msgid "Conflicts with {}."
+msgstr "يتعارض مع {}."
+
+msgid "The organizer of this meeting doesn't take other times."
+msgstr "لا يقبل منظّم هذا الاجتماع أوقاتًا أخرى."
+
+msgid "Propose new time"
+msgstr "اقتراح وقت جديد"
+
+msgid "Remove from calendar"
+msgstr "إزالة من التقويم"
+
+msgid "Meeting"
+msgstr "اجتماع"
+
+msgctxt "meeting"
+msgid "When"
+msgstr "الموعد"
+
+msgid "Proton can only send from {}, but {} was invited. Answer without a response to the organizer, or answer in Proton Mail."
+msgstr "لا يرسل Proton إلا من {}، لكن الدعوة وُجّهت إلى {}. أجب دون إرسال رد إلى المنظّم، أو أجب من Proton Mail."
+
+msgid "Saved, but the mail server didn't confirm that everyone was told. {}"
+msgstr "تم الحفظ، لكن خادم البريد لم يؤكد إبلاغ الجميع. {}"
+
+msgid "{} couldn't be told that the meeting is off. {}"
+msgstr "تعذّر إبلاغ {} بإلغاء الاجتماع. {}"
+
+msgid "This was sent by {}, not by the organizer. Be careful if you don't know this address."
+msgstr "أرسل هذه الرسالة {} وليس المنظّم. انتبه إذا كنت لا تعرف هذا العنوان."
+
+msgid "Bareed can't show how this meeting repeats. Only its first date goes into your calendar."
+msgstr "لا يمكن لبريد عرض طريقة تكرار هذا الاجتماع. لن يُضاف إلى تقويمك إلا موعده الأول."
+
+msgid "The organizer added single dates that Bareed can't show. Your calendar gets only the regular ones."
+msgstr "أضاف المنظّم مواعيد منفردة لا يمكن لبريد عرضها. لن تُضاف إلى تقويمك إلا المواعيد المنتظمة."
+
+msgid "the organizer's time"
+msgstr "بتوقيت المنظّم"
+
+msgid "Invited"
+msgstr "المدعوون"
+
+msgid "day {}"
+msgstr "اليوم {}"
+
+msgid "the first {}"
+msgstr "يوم {} الأول"
+
+msgid "the second {}"
+msgstr "يوم {} الثاني"
+
+msgid "the third {}"
+msgstr "يوم {} الثالث"
+
+msgid "the fourth {}"
+msgstr "يوم {} الرابع"
+
+msgid "the last {}"
+msgstr "يوم {} الأخير"
+
+msgid "until {}"
+msgstr "حتى {}"
+
+msgid "Every day"
+msgid_plural "Every {} days"
+msgstr[0] "كل {} يوم"
+msgstr[1] "كل يوم"
+msgstr[2] "كل يومين"
+msgstr[3] "كل {} أيام"
+msgstr[4] "كل {} يومًا"
+msgstr[5] "كل {} يوم"
+
+msgid "Every week"
+msgid_plural "Every {} weeks"
+msgstr[0] "كل {} أسبوع"
+msgstr[1] "كل أسبوع"
+msgstr[2] "كل أسبوعين"
+msgstr[3] "كل {} أسابيع"
+msgstr[4] "كل {} أسبوعًا"
+msgstr[5] "كل {} أسبوع"
+
+msgid "Every month"
+msgid_plural "Every {} months"
+msgstr[0] "كل {} شهر"
+msgstr[1] "كل شهر"
+msgstr[2] "كل شهرين"
+msgstr[3] "كل {} أشهر"
+msgstr[4] "كل {} شهرًا"
+msgstr[5] "كل {} شهر"
+
+msgid "Every year"
+msgid_plural "Every {} years"
+msgstr[0] "كل {} سنة"
+msgstr[1] "كل سنة"
+msgstr[2] "كل سنتين"
+msgstr[3] "كل {} سنوات"
+msgstr[4] "كل {} سنة"
+msgstr[5] "كل {} سنة"
+
+msgid "{} time"
+msgid_plural "{} times"
+msgstr[0] "{} مرة"
+msgstr[1] "مرة واحدة"
+msgstr[2] "مرتان"
+msgstr[3] "{} مرات"
+msgstr[4] "{} مرة"
+msgstr[5] "{} مرة"
+
+msgid "{} date changed"
+msgid_plural "{} dates changed"
+msgstr[0] "{} موعد تغيّر"
+msgstr[1] "موعد واحد تغيّر"
+msgstr[2] "موعدان تغيّرا"
+msgstr[3] "{} مواعيد تغيّرت"
+msgstr[4] "{} موعدًا تغيّر"
+msgstr[5] "{} موعد تغيّر"
+
+msgid "{0} and {1} more"
+msgid_plural "{0} and {1} more"
+msgstr[0] "{0} و{1} آخرون"
+msgstr[1] "{0} وشخص آخر"
+msgstr[2] "{0} وشخصان آخران"
+msgstr[3] "{0} و{1} آخرون"
+msgstr[4] "{0} و{1} آخرون"
+msgstr[5] "{0} و{1} آخرون"
 
 msgid "or"
 msgstr "أو"

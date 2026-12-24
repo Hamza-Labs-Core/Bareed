@@ -1402,6 +1402,19 @@ fn is_suppressed_occurrence(
     })
 }
 
+/// Whether the rule of `series` still has the date `one` stands in for, by
+/// the same match that hides it in the calendar.
+pub fn has_date(series: &Value, one: &Value) -> bool {
+    let (Some(series), Some(one)) = (event_in(&Utc, series.clone()), event_in(&Utc, one.clone())) else { return false };
+    let zone = if is_all_day(&series) { None } else { recurrence_tz_name(&series.raw) };
+    let key = [explicit_occurrence_key(&Utc, &one)];
+    let day = key[0].viewer_date;
+    let near = |days| day.checked_add_signed(Duration::days(days)).unwrap_or(day);
+    expand_recurrence_viewer(&Utc, &series, near(-2), near(3))
+        .iter()
+        .any(|(date, e)| is_suppressed_occurrence(&key, *date, e.start.date(), zone.as_deref()))
+}
+
 /// Reads events overlapping `[start, end)` in the local time zone (using the
 /// bundled IANA tzdb via `crate::zones::local`) and computes mini-month
 /// event-day dots around `mini_anchor`.

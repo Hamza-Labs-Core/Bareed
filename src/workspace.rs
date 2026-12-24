@@ -487,6 +487,7 @@ mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
 mod rules_view;
+mod meetings;
 mod rules_import;
 mod rules_link;
 pub(crate) mod signatures;
@@ -4446,7 +4447,7 @@ impl Workspace {
         ui.set_cal_invite(
             picked.is_some()
                 && !expanded
-                && self.current().provider == "outlook"
+                && self.can_answer_event(&self.selected)
                 && calendar::is_invite(&self.selected),
         );
         ui.set_cal_picked(self.selected_id.clone().into());
@@ -5996,6 +5997,7 @@ impl Workspace {
         self.pending_detail_consent = None;
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
+        ui.set_meeting(Default::default());
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -6305,6 +6307,7 @@ impl Workspace {
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
         ui.set_reading_chips(model(vec![]));
+        ui.set_meeting(Default::default());
         // Mail shows its conversation again below; anything else shows none.
         ui.set_thread_before(model(vec![]));
         ui.set_thread_after(model(vec![]));
@@ -6393,8 +6396,9 @@ impl Workspace {
                         }
                         if confirmed_invitation(&v) {
                             info.push_str(&format!("   ·   {}", crate::i18n::tr("Meeting invitation")));
+                        } else if self.current().provider != "outlook" {
+                            self.check_meeting(&v);
                         } else if v["meeting"].is_null()
-                            && self.current().provider == "outlook"
                             && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
                         {
                             // Asked once per message shown (which may be another
@@ -6421,6 +6425,7 @@ impl Workspace {
                             self.receiving_provider(),
                         );
                         ui.set_junk_message(is_junk);
+                        ui.set_meeting(meetings::card(&v, is_junk));
                         ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
                         let mut lookalike_note = crate::LookalikeNote::default();
                         if !is_junk {
@@ -6780,7 +6785,7 @@ impl Workspace {
             return Ok(());
         }
         self.sync_ribbon(ui);
-        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
+        let invite = self.section == "Mail" && has && confirmed_invitation(&self.selected) && !self.in_junk();
         let dir_consent_missing = self.section == "Accounts"
             && self
                 .accounts
@@ -8006,7 +8011,7 @@ impl Workspace {
             "Calendar month" => self.set_calendar_view(CalendarView::Month, ui)?,
             "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
             "Edit" | "Delete" | "Complete" | "Toggle" | "Resume" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
+            | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | meetings::PROPOSE | meetings::REMOVE | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit" | "Retry"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
@@ -8117,6 +8122,8 @@ impl Workspace {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
             }
+            meetings::PROPOSE => self.propose_time(ui)?,
+            meetings::REMOVE => return Ok(Some(json!({"op":"rsvp","body":{"message":id,"response":"remove"}}))),
             "Accept" | "Tentative" | "Decline" => {
                 if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
                     return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
@@ -8126,8 +8133,8 @@ impl Workspace {
                     "Mail" if confirmed_invitation(&v) => json!({"message":id}),
                     _ => return Err(crate::i18n::tr("Select a meeting invitation first.").into()),
                 };
-                if self.current().provider != "outlook" {
-                    return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
+                if self.section == "Calendar" && !self.can_answer_event(&v) {
+                    return Err(crate::i18n::tr("Select a meeting invitation first.").into());
                 }
                 let mut options = vec!["Accept", "Tentative", "Decline"];
                 options.retain(|o| *o != action);
@@ -8434,7 +8441,6 @@ impl Workspace {
             ),
             "Reply with meeting" => {
                 if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
-                if self.current().provider != "outlook" { return Err(crate::i18n::tr("Sending meeting invitations needs a Microsoft account.").into()); }
                 let (to, cc) = reply_all(&v, &self.current().email);
                 let people = [to, cc].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
                 self.command("New event", ui)?;
@@ -9726,6 +9732,7 @@ impl Workspace {
                 }
                 event
             }
+            meetings::PROPOSE => return self.proposal(&f).map(Some),
             RESPOND => {
                 let response = match f(0).as_str() {
                     "Accept" => "accept",
@@ -14923,7 +14930,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
     "Delete permanently",
-    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline", meetings::PROPOSE, meetings::REMOVE,
     "Message details", "View message source", "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit", "Retry",
     "Print",
@@ -16062,6 +16069,7 @@ mod view_tests {
     mod finding;
     mod search_everywhere;
     mod list_parity;
+    mod meetings;
     mod sorting;
     mod outbox;
     mod rules_copy;

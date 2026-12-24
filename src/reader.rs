@@ -491,6 +491,11 @@ fn read_selected(
                 }
                 record["thread"] = Value::Array(cards);
             }
+            // When, where and what clashes: read from the message each time, so
+            // it is right after an answer or a change in the calendar.
+            if kind == "Mail" {
+                let _ = crate::jobs::meetings::describe(store, &account, &mut record);
+            }
             // A message the change queue couldn't place on the server yet.
             if kind == "Mail" {
                 let note = store.recheck_note(&account, &id)?;

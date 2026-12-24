@@ -19,6 +19,8 @@ use std::{
 use std::process::{Child, Command, Stdio};
 
 mod copy;
+/// Meetings by mail: invitations, answers and the user's own meetings.
+pub(crate) mod meetings;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
@@ -3659,14 +3661,23 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
 /// first; only then does the local copy change. A failure changes nothing.
 fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let response = val(b, "/response");
-    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline" | "remove") {
         return Err(crate::i18n::tr("Unknown meeting response.").into());
     }
-    let config = if account == crate::calendar::LOCAL { Value::Null } else { s.config(account)? };
+    if account == crate::calendar::LOCAL {
+        return Err(crate::i18n::tr("Select a meeting invitation first.").into());
+    }
+    let config = s.config(account)?;
     if config["provider"] != "outlook" {
-        return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
+        return meetings::answer(s, account, &config, b);
+    }
+    if response == "remove" {
+        return Err(crate::i18n::tr("Unknown meeting response.").into());
     }
     let mut request = json!({"op":"rsvp","response":response,"comment":val(b, "/comment"),"sendResponse":b["sendResponse"] != false});
+    if b["proposed"].is_object() {
+        request["proposed"] = b["proposed"].clone();
+    }
     let event = val(b, "/event");
     if !event.is_empty() {
         request["event"] = json!(event);
@@ -3705,7 +3716,7 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     if !matched && response != "decline" {
         let _ = refresh_organizer(s, account, "calendar");
     }
-    Ok(json!({"ok":true,"response":response}))
+    Ok(json!({"ok":true,"response":response,"proposed":b["proposed"].is_object()}))
 }
 
 /// A message just synced into the inbox deserves a notification if it is
@@ -6110,13 +6121,17 @@ pub(crate) fn run_with_clock(
             // Asks Microsoft whether an opened message is a meeting request
             // and keeps the answer on the message; only then do answers show.
             let config = s.config(account)?;
-            if config["provider"] != "outlook" {
-                return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
-            }
             let message = required(b, "/message")?;
+            if config["provider"] != "outlook" {
+                return meetings::check(s, account, &message);
+            }
             let remote = required(&s.record(account, "Mail", &message)?, "/remote")?;
             let answer = call(s, &config, json!({"op":"meeting","message":remote}))?;
-            let meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            let mut meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            // When, where and who, for the reading pane.
+            for (field, value) in answer["details"].as_object().into_iter().flatten() {
+                meeting[field] = value.clone();
+            }
             s.note_meeting(account, &message, &meeting)?;
             return Ok(meeting);
         }
@@ -6227,8 +6242,8 @@ pub(crate) fn run_with_clock(
                                 None => Value::Null,
                             };
                             let people = crate::calendar::merge_attendees(&typed, &existing);
-                            if people.as_array().is_some_and(|a| !a.is_empty()) && !outlook {
-                                return Err(crate::i18n::tr("Inviting people needs a Microsoft account. This calendar can't send invitations.").into());
+                            if people.as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
+                                return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
                             }
                             value["attendees"] = people;
                         }
@@ -6256,6 +6271,11 @@ pub(crate) fn run_with_clock(
                 }
                 v = call(s, c, request)?;
             }
+            // Every other mailbox tells the people invited by mail.
+            let mut warning = None;
+            if let Some(c) = provider.as_ref().filter(|_| !outlook && kind == "calendar") {
+                warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
+            }
             // Microsoft names the calendar it chose when Bareed had none to name.
             let calendar = if calendar.is_empty() { val(&v, "/calendarId") } else { calendar };
             if op == "item" && !calendar.is_empty() {
@@ -6267,7 +6287,13 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "remove-item" {
-                s.remove(account, &kind, &id)?;
+                let own = kind == "calendar" && !outlook;
+                if own {
+                    meetings::drop_occurrences(s, account, &id)?;
+                }
+                if !(own && meetings::leave_empty(s, account, &id)?) {
+                    s.remove(account, &kind, &id)?;
+                }
             } else {
                 if kind == "people" {
                     // Preserve or apply local contact photo without altering Graph payloads.
@@ -6289,6 +6315,9 @@ pub(crate) fn run_with_clock(
                     }
                 }
                 s.save_item(account, &kind, v)?;
+            }
+            if let Some(warning) = warning {
+                return Ok(json!({"ok":true,"note":warning}));
             }
         }
         "send" | "draft" => {

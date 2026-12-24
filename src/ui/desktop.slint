@@ -1,5 +1,6 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
+import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { PickBox } from "list_parts.slint";
@@ -12,6 +13,7 @@ export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, Autocomp
 export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
+export { MeetingInfo } from "meeting_card.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
@@ -1276,6 +1278,7 @@ export component Desktop inherits Window {
     in property <[Row]> rows;
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
+    in property <MeetingInfo> meeting;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
     // Rules: the state the reading pane's icon draws, and the rule's When
     // and Do lists.
@@ -5008,6 +5011,9 @@ export component Desktop inherits Window {
                                         }
                                     }
                                 }
+                            }
+                            if root.mode == "Mail" && root.focus-open && root.meeting.shown: MeetingCard {
+                                meeting: root.meeting; act(action) => { root.cmd(action); }
                             }
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
