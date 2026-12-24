@@ -5,10 +5,6 @@ use maktab_kit::{
     shared::{Choices, Language, Store as Shared, Theme},
 };
 
-fn mail(subject: &str) -> Value {
-    json!({"from":"Ann <ann@x.test>","subject":subject,"text":"Hello","folder":"Inbox","date":"2026-05-01T10:00:00Z"})
-}
-
 fn look(theme: Theme, language: Language) -> Choices {
     Choices { theme: Some(theme), language: Some(language), ..Choices::default() }
 }
@@ -19,7 +15,10 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     let dir = tempfile::tempdir().unwrap();
     let shared = Shared::at(dir.path().join("Shared"));
     shared.change(&look(Theme::Light, Language::English)).unwrap();
-    let mut v = View::new(false, &[("m1", mail("First")), ("m2", mail("Second"))]);
+    let mut v = View::new(false, &[
+        ("m1", message("First", "Ann", "2026-12-09T09:00:00Z", "<m1@x>", "")),
+        ("m2", message("Second", "Ann", "2026-12-08T09:00:00Z", "<m2@x>", "")),
+    ]);
     v.command("Mail").unwrap();
     while v.run(Lane::List) || v.run(Lane::Detail) {}
     // Typed text is a search: Bareed lists what matches while you type.
