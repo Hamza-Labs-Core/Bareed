@@ -3,8 +3,11 @@ use super::*;
 use crate::provider::FOUND;
 use crate::search::server::{self, Key};
 
-/// UIDs told to the desktop at a time.
+/// UIDs told to the desktop at a time, and the most of a folder whose dates
+/// are read.
 const TOLD: usize = 500;
+/// Dates asked for at a time, to keep the command short.
+const DATED: usize = 100;
 
 /// A message the desktop doesn't have.
 struct New<'a> {
@@ -54,17 +57,21 @@ pub(in crate::provider) fn find(io: &mut Io, c: &mut Imap, data: &Value) -> Resu
             let new = io.receive()?;
             let new: std::collections::HashSet<&str> = new.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             unknown.extend(uids.iter().zip(&found).filter(|(_, remote)| new.contains(remote.as_str())).map(|(uid, _)| *uid));
-            if unknown.len() > FOUND {
+            if unknown.len() > TOLD {
                 break;
             }
         }
-        more |= unknown.len() > FOUND;
-        unknown.truncate(FOUND);
-        for (uid, row) in c.fetch(&unknown, "(UID INTERNALDATE)")? {
-            let at = received(&row);
-            // Gone since the search, or an answer to something else.
-            if unknown.contains(&uid) && server::within_days(&filter, &at.to_rfc3339()) {
-                news.push(New { folder, validity, uid, at: at.timestamp() });
+        more |= unknown.len() > TOLD;
+        unknown.truncate(TOLD);
+        // By date, not by number: mail moved here lately has high numbers,
+        // however old it is.
+        for uids in unknown.chunks(DATED) {
+            for (uid, row) in c.fetch(uids, "(UID INTERNALDATE)")? {
+                let at = received(&row);
+                // Gone since the search, or an answer to something else.
+                if uids.contains(&uid) && server::within_days(&filter, &at.to_rfc3339()) {
+                    news.push(New { folder, validity, uid, at: at.timestamp() });
+                }
             }
         }
     }

@@ -127,6 +127,25 @@ fn only_the_headers_of_the_newest_fifty_of_all_folders_are_read() {
 }
 
 #[test]
+fn old_mail_moved_into_a_folder_lately_hides_no_newer_mail() {
+    let dated = |uid: u32, date: String| {
+        let mut mail = mail("Archive", uid, "Harbour plan");
+        mail.3 = date;
+        mail
+    };
+    // The move gave the old ones the highest numbers.
+    let mut extra: Vec<_> = (0..150).map(|n| dated(300 + n, format!("10-Nov-2020 0{}:{:02}:00 +0000", n / 60, n % 60))).collect();
+    extra.push(dated(5, DATE.to_owned()));
+    let (_dir, s, a, _state) = mailbox(ImapState { extra, ..Default::default() });
+    let (token, found) = ask(&s, &a, "All folders", "harbour");
+    stop(token);
+    let remotes = remotes(&found);
+    assert_eq!((remotes.len(), &found["more"]), (50, &json!(true)));
+    assert_eq!(remotes[0], remote_key("Archive", 42, 5));
+    assert!(remotes.contains(&remote_key("Archive", 42, 449)) && !remotes.contains(&remote_key("Archive", 42, 300)));
+}
+
+#[test]
 fn removing_a_mailbox_ends_what_it_asks_the_server_and_no_other_search() {
     let (_dir, s, a, _state) = mailbox(ImapState { extra: vec![mail("INBOX", 8, "Harbour plan")], ..Default::default() });
     // Servers that take the connection and never say a word.
