@@ -6256,8 +6256,9 @@ pub(crate) fn run_with_clock(
                 v = call(s, c, request)?;
             }
             // Every other mailbox tells the people invited by mail.
+            let mut warning = None;
             if let Some(c) = provider.as_ref().filter(|_| !outlook && kind == "calendar") {
-                meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
+                warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
             }
             // Microsoft names the calendar it chose when Bareed had none to name.
             let calendar = if calendar.is_empty() { val(&v, "/calendarId") } else { calendar };
@@ -6270,7 +6271,13 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "remove-item" {
-                s.remove(account, &kind, &id)?;
+                let own = kind == "calendar" && !outlook;
+                if own {
+                    meetings::drop_occurrences(s, account, &id)?;
+                }
+                if !(own && meetings::leave_empty(s, account, &id)?) {
+                    s.remove(account, &kind, &id)?;
+                }
             } else {
                 if kind == "people" {
                     // Preserve or apply local contact photo without altering Graph payloads.
@@ -6292,6 +6299,9 @@ pub(crate) fn run_with_clock(
                     }
                 }
                 s.save_item(account, &kind, v)?;
+            }
+            if let Some(warning) = warning {
+                return Ok(json!({"ok":true,"note":warning}));
             }
         }
         "send" | "draft" => {

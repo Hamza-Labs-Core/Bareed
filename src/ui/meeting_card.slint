@@ -2,7 +2,7 @@
 // what is already in the calendar at that time. The answers themselves are
 // in the toolbar above the message, as in Outlook.
 import { Icons } from "@maktab_kit/kit.slint";
-import { Colors, Dir, Action } from "widgets.slint";
+import { Colors, Dir, Action, InfoBar } from "widgets.slint";
 
 export struct MeetingInfo {
     shown: bool,
@@ -13,6 +13,10 @@ export struct MeetingInfo {
     organizer: string,
     // What was answered, or what became of the meeting.
     note: string,
+    // What to know before answering: who really sent it, what can't be shown.
+    warning: string,
+    // Who else is invited.
+    people: string,
     conflict: string,
     can-propose: bool,
     can-remove: bool,
@@ -45,10 +49,12 @@ export component MeetingCard inherits Rectangle {
             text: root.meeting.note; color: Colors.ink; font-size: 12px; font-weight: 600; wrap: word-wrap;
             horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text;
         }
+        if root.meeting.warning != "": InfoBar { message: root.meeting.warning; wrap: true; rtl: Dir.rtl; }
         Line { name: @tr("meeting" => "When"); value: root.meeting.when; }
         if root.meeting.zone != "": Line { name: ""; value: root.meeting.zone; ink: Colors.muted; }
         if root.meeting.place != "": Line { name: @tr("Location"); value: root.meeting.place; }
         if root.meeting.organizer != "": Line { name: @tr("Organizer"); value: root.meeting.organizer; }
+        if root.meeting.people != "": Line { name: @tr("Invited"); value: root.meeting.people; }
         if root.meeting.conflict != "": Line { name: @tr("Calendar"); value: root.meeting.conflict; }
         if root.meeting.can-propose || root.meeting.can-remove: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; spacing: 6px;
             if root.meeting.can-propose: Action { focus-id: "Propose new time"; text: @tr("Propose new time"); icon: Icons.calendar; trigger => { root.act("Propose new time"); } }

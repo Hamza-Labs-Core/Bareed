@@ -45,6 +45,14 @@ This works with every mailbox. With Gmail, IMAP and Proton, Bareed sends your an
 
 When the organizer changes a meeting, answer the new invitation to update your calendar. When they cancel it, open that email and choose **Remove from calendar**. Bareed never changes your calendar before you choose.
 
+Above the message you also see how often the meeting repeats and who else is invited. Bareed warns you there when:
+
+- Someone other than the organizer sent the invitation.
+- The meeting repeats in a way that Bareed can't show. Only its first date then goes into your calendar.
+- Your Proton account can't send from the address that was invited. Proton sends from the first address of the account only. You can still answer without a response to the organizer.
+
+If the mail server takes your invitation for some people and not for others, Bareed keeps the event and tells you. When you save the event again, everyone gets an update of the same meeting.
+
 ## Invitations from people you don't know
 
 Bareed keeps these out of your calendar and out of reminders until you answer. A bar offers **Review**. In the list, choose **Accept**, **Tentative** or **Decline**. Nothing changes on the server before you choose.

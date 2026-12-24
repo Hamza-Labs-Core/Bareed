@@ -10,11 +10,14 @@ fn calendar_file(method: &str, days: i64) -> String {
     )
 }
 fn invited(method: &str, days: i64) -> View {
+    with_file(calendar_file(method, days))
+}
+fn with_file(file: String) -> View {
     use base64::Engine;
     let mut m = message("Plan", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "");
     m["hasAttachments"] = json!(true);
     m["attachments"] = json!([{"name":"invite.ics","contentType":"text/calendar",
-        "contentBytes":base64::engine::general_purpose::STANDARD.encode(calendar_file(method, days))}]);
+        "contentBytes":base64::engine::general_purpose::STANDARD.encode(file)}]);
     View::new(false, &[("a", m)])
 }
 fn english() -> crate::i18n::test_support::ScopedLang {
@@ -70,6 +73,29 @@ fn a_past_cancelled_or_junk_invitation_offers_no_answer_it_cannot_give() {
     v.w.pick(at, &v.ui).unwrap();
     v.run(Lane::Detail);
     assert!(!v.ui.get_meeting().shown);
+}
+
+#[test]
+fn the_card_says_how_it_repeats_who_else_is_asked_and_what_to_watch_for() {
+    let series = |rule: &str| {
+        let people: String = (1..=8).map(|n| format!("ATTENDEE;CN=Guest {n}:mailto:g{n}@x.test\r\n")).collect();
+        let v = with_file(calendar_file("REQUEST", 3).replace("SUMMARY", &format!("RRULE:{rule}\r\n{people}SUMMARY")).replace("mailto:ann@x.test", "mailto:boss@x.test"));
+        v.ui.get_meeting()
+    };
+    {
+        let _lang = english();
+        let card = series("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;COUNT=5");
+        assert!(card.zone.contains("Every 2 weeks: Tuesday, Thursday, 5 times"), "{card:?}");
+        assert!(card.people.contains("Guest 6") && card.people.contains("and 2 more") && !card.people.contains("me@x.test"), "{card:?}");
+        assert!(card.warning.contains("not by the organizer") && !card.warning.contains("repeats"), "{card:?}");
+        assert!(series("FREQ=MONTHLY;BYDAY=2TU").zone.contains("Every month: the second Tuesday"));
+        assert!(series("FREQ=MONTHLY;BYMONTHDAY=1,15").warning.contains("Only its first date"));
+    }
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    let card = series("FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR");
+    assert!(card.zone.contains("كل شهرين: يوم الجمعة الأخير"), "{card:?}");
+    // The hours stay one piece that reads from the earlier to the later.
+    assert!(card.when.contains('\u{2066}') && card.when.contains(" – "), "{card:?}");
 }
 
 #[test]

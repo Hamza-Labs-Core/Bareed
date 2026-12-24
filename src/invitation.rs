@@ -115,8 +115,8 @@ fn mail_address(value: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Moment {
     pub at: NaiveDateTime,
-    /// An IANA or Windows zone name; empty for a time without one, which
-    /// means the reader's own zone.
+    /// An IANA or Windows zone name, or the rules of a zone only its file
+    /// knows; empty for a time without one, which means the reader's own zone.
     pub zone: String,
     pub all_day: bool,
 }
@@ -171,6 +171,12 @@ pub struct Meeting {
     pub repeats: bool,
     /// The organizer said not to propose other times.
     pub no_counter: bool,
+    /// When this was written: of two answers of one person, the later counts.
+    pub stamp: Option<DateTime<Utc>>,
+    /// The occurrences the same file moves or takes out.
+    pub changed: Vec<Meeting>,
+    /// The organizer added dates the rule doesn't name.
+    pub extra_dates: bool,
     rule: String,
     left_out: Vec<Moment>,
     lines: Vec<Line>,
@@ -273,6 +279,10 @@ struct OwnZone {
 #[derive(Clone, Debug, Default)]
 struct ZoneRule {
     offset: i32,
+    daylight: bool,
+    /// The years it holds for.
+    from: NaiveDateTime,
+    until: Option<NaiveDateTime>,
     month: u32,
     /// Which weekday of the month; none means the date itself.
     day: Option<(i32, Weekday)>,
@@ -333,7 +343,47 @@ impl ZoneRule {
         Some(day.and_time(self.time))
     }
 }
+impl ZoneRule {
+    /// The day it starts each year, as a POSIX zone writes it.
+    fn posix(&self) -> Option<String> {
+        let day = match self.day {
+            Some((n, day)) => {
+                let week = match n {
+                    1..=4 => n,
+                    5 | -1 => 5,
+                    _ => return None,
+                };
+                format!("M{}.{week}.{}", self.month, day.num_days_from_sunday())
+            }
+            // The day's number in a year without 29 February.
+            None => format!("J{}", NaiveDate::from_ymd_opt(2023, self.month, self.date)?.ordinal()),
+        };
+        Some(format!("{day}/{}", self.time.format("%-H:%M:%S")))
+    }
+}
 impl OwnZone {
+    /// The zone's own rules around `at` as a name `zones::zone` reads, so a
+    /// series keeps its hour across a clock change.
+    fn posix(&self, at: NaiveDateTime) -> Option<String> {
+        let holds = |r: &ZoneRule| r.from <= at && r.until.is_none_or(|u| at <= u);
+        let rule = |daylight: bool| {
+            let of = || self.rules.iter().filter(move |r| r.daylight == daylight);
+            of().filter(|r| holds(r)).max_by_key(|r| r.from).or_else(|| of().max_by_key(|r| r.from))
+        };
+        let written = |r: &ZoneRule| {
+            let (h, m) = (r.offset.abs() / 60, r.offset.abs() % 60);
+            // POSIX counts west of UTC as positive.
+            let (name, sign) = if r.offset < 0 { ('-', "") } else { ('+', "-") };
+            format!("<{name}{h:02}{m:02}>{sign}{h}:{m:02}")
+        };
+        let (standard, daylight) = (rule(false), rule(true));
+        let text = match (standard, daylight) {
+            (Some(s), Some(d)) if s.offset != d.offset && holds(d) => format!("{}{},{},{}", written(s), written(d), d.posix()?, s.posix()?),
+            (Some(only), _) | (None, Some(only)) => written(only),
+            (None, None) => return None,
+        };
+        crate::zones::zone(&text).is_some().then_some(text)
+    }
     /// The zone's name when Bareed knows it.
     fn known(&self) -> Option<String> {
         known_zone(&self.id).or_else(|| known_zone(&self.location))
@@ -384,6 +434,9 @@ fn moment_of(value: &str, tzid: &str, date_only: bool, zones: &[OwnZone]) -> Opt
         return Some(Moment { at, zone, all_day: false });
     }
     // A zone only this file knows ("Customized Time Zone"): by its rules.
+    if let Some(zone) = own.and_then(|z| z.posix(at)) {
+        return Some(Moment { at, zone, all_day: false });
+    }
     let away = own?.offset(at)?;
     Some(Moment { at: at.checked_sub_signed(Duration::minutes(away.into()))?, zone: "UTC".into(), all_day: false })
 }
@@ -446,7 +499,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
                 "VTIMEZONE" => zone = Some(Default::default()),
                 "STANDARD" | "DAYLIGHT" => {
                     if let Some((z, _)) = &mut zone {
-                        z.rules.push(ZoneRule::default());
+                        z.rules.push(ZoneRule { daylight: what == "DAYLIGHT", ..Default::default() });
                     }
                 }
                 _ => {}
@@ -491,13 +544,23 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
     let at = events.iter().position(|e| !single(e)).unwrap_or(0);
     let lines = (at < events.len()).then(|| events.swap_remove(at))?;
     let (own, raw): (Vec<OwnZone>, Vec<Vec<String>>) = zones.into_iter().unzip();
-    Some(meeting(method, lines, &own, raw.into_iter().map(|l| l.join("\r\n")).collect()))
+    let mut whole = meeting(method.clone(), lines, &own, raw.into_iter().map(|l| l.join("\r\n")).collect());
+    whole.changed = events
+        .into_iter()
+        .filter(single)
+        .take(MAX_LEFT_OUT)
+        .map(|lines| meeting(method.clone(), lines, &own, vec![]))
+        .filter(|m| m.uid == whole.uid && m.occurrence.is_some())
+        .map(|m| Meeting { organizer: m.organizer.clone().or_else(|| whole.organizer.clone()), ..m })
+        .collect();
+    Some(whole)
 }
 fn zone_line(rule: &mut ZoneRule, name: &str, line: &Line) {
     match name {
         "TZOFFSETTO" => rule.offset = offset(&line.value).unwrap_or(0),
         "DTSTART" => {
             if let Some(at) = clock(line.value.trim()) {
+                rule.from = at;
                 rule.time = at.time();
                 rule.date = at.day();
                 if rule.month == 0 {
@@ -510,7 +573,15 @@ fn zone_line(rule: &mut ZoneRule, name: &str, line: &Line) {
             if let Ok(month) = part("BYMONTH").parse::<u32>() {
                 rule.month = month.clamp(1, 12);
             }
-            rule.day = numbered_day(&part("BYDAY")).filter(|d| d.0 != 0);
+            rule.until = clock(&part("UNTIL"));
+            // "The Sunday on or after the 8th" is the second one.
+            let on = part("BYMONTHDAY").split(',').filter_map(|d| d.trim().parse::<i32>().ok()).filter(|d| (1..=31).contains(d)).min();
+            rule.day = numbered_day(&part("BYDAY")).and_then(|(n, day)| match (n, on) {
+                (0, Some(first)) if first > 22 => Some((-1, day)),
+                (0, Some(first)) => Some(((first - 1) / 7 + 1, day)),
+                (0, None) => None,
+                _ => Some((n, day)),
+            });
         }
         _ => {}
     }
@@ -547,6 +618,9 @@ fn meeting(method: String, lines: Vec<Line>, zones: &[OwnZone], raw_zones: Vec<S
         attendees: lines.iter().filter(|l| l.name == "ATTENDEE").filter_map(Person::of).take(MAX_PEOPLE).collect(),
         cancelled: method == "CANCEL" || text("STATUS").eq_ignore_ascii_case("CANCELLED"),
         repeats: !rule.is_empty() || lines.iter().any(|l| l.name == "RDATE"),
+        extra_dates: lines.iter().any(|l| l.name == "RDATE"),
+        stamp: when("DTSTAMP").as_ref().and_then(Moment::instant),
+        changed: vec![],
         no_counter: text("X-MICROSOFT-DISALLOW-COUNTER").eq_ignore_ascii_case("TRUE"),
         zones: raw_zones,
         method,
@@ -697,11 +771,21 @@ impl Meeting {
     }
     /// The answer `me` gives: one REPLY naming only them.
     pub fn reply(&self, me: &Person, response: &str, comment: &str, now: DateTime<Utc>) -> String {
-        let mut event: Vec<String> = self.repeated(&["UID", "RECURRENCE-ID", "ORGANIZER", "DTSTART", "DTEND", "DURATION", "SUMMARY", "LOCATION"]).collect();
-        event.push(format!("SEQUENCE:{}", self.sequence));
-        event.push(format!("DTSTAMP:{}", stamp(now)));
-        event.push(attendee(me, part_stat(response), false));
-        event.extend(comment_line(comment));
+        let one = |m: &Meeting| {
+            let mut event: Vec<String> = m.repeated(&["UID", "RECURRENCE-ID", "ORGANIZER", "DTSTART", "DTEND", "DURATION", "SUMMARY", "LOCATION"]).collect();
+            event.push(format!("SEQUENCE:{}", m.sequence));
+            event.push(format!("DTSTAMP:{}", stamp(now)));
+            event.push(attendee(me, part_stat(response), false));
+            event.extend(comment_line(comment));
+            event
+        };
+        let mut event = one(self);
+        // An answer to the series covers its occurrences; several without
+        // the series are answered one by one.
+        for other in self.changed.iter().filter(|m| self.occurrence.is_some() && !m.cancelled) {
+            event.extend(["END:VEVENT".to_owned(), "BEGIN:VEVENT".to_owned()]);
+            event.extend(one(other));
+        }
         envelope("REPLY", &self.zones, &event)
     }
     /// Another time for the meeting, in the zone it was planned in, with
@@ -933,7 +1017,8 @@ mod tests {
             let m = read(zoned(id).as_bytes()).unwrap();
             assert_eq!(m.start.unwrap().instant().unwrap().to_rfc3339(), "2026-12-15T09:00:00+00:00", "{id}");
         }
-        // Only the file knows this one, with summer time.
+        // Only the file knows this one, with summer time: a series in it keeps
+        // its hour across the change, and the zone's own name goes back.
         let custom = zoned("Customized Time Zone").replace(
             "END:STANDARD\r\n",
             "END:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n",
@@ -941,6 +1026,40 @@ mod tests {
         let at = |text: &str| read(text.as_bytes()).unwrap().start.unwrap().instant().unwrap().to_rfc3339();
         assert_eq!(at(&custom), "2026-12-15T09:00:00+00:00");
         assert_eq!(at(&custom.replace("20261215T", "20260715T")), "2026-07-15T08:00:00+00:00");
+        let m = read(custom.as_bytes()).unwrap();
+        let zone = m.start.clone().unwrap().zone;
+        let hour = |day: &str| crate::zones::instant(NaiveDateTime::parse_from_str(day, "%Y-%m-%dT%H:%M").unwrap(), &zone).unwrap().to_rfc3339();
+        assert_eq!(hour("2027-03-27T10:00"), "2027-03-27T09:00:00+00:00");
+        assert_eq!(hour("2027-03-28T10:00"), "2027-03-28T08:00:00+00:00", "{zone}");
+        assert_eq!(hour("2027-10-31T10:00"), "2027-10-31T09:00:00+00:00", "{zone}");
+        // One without summer time, half an hour off, and west of UTC.
+        let fixed = zoned("Own").replace("TZOFFSETTO:+0100", "TZOFFSETTO:-0330");
+        assert_eq!(at(&fixed), "2026-12-15T13:30:00+00:00");
+    }
+
+    #[test]
+    fn a_file_with_a_moved_and_a_cancelled_occurrence_keeps_both() {
+        let one = |id: &str, start: &str, more: &str| {
+            format!("BEGIN:VEVENT\r\nUID:plan-1@example.test\r\nSEQUENCE:2\r\nRECURRENCE-ID;TZID=Europe/Berlin:{id}\r\nDTSTART;TZID=Europe/Berlin:{start}\r\nDURATION:PT1H\r\nSUMMARY:Moved\r\n{more}END:VEVENT\r\n")
+        };
+        let extra = one("20261222T100000", "20261223T150000", "") + &one("20261229T100000", "20261229T100000", "STATUS:CANCELLED\r\n");
+        let whole = INVITE.replace("SUMMARY:Plan", "RRULE:FREQ=WEEKLY\r\nSUMMARY:Plan").replace("END:VCALENDAR", &(extra.clone() + "END:VCALENDAR"));
+        let m = read(whole.as_bytes()).unwrap();
+        assert!(m.occurrence.is_none() && m.repeats && !m.cancelled);
+        assert_eq!(m.changed.len(), 2);
+        assert_eq!(m.changed[0].start.as_ref().unwrap().instant().unwrap().to_rfc3339(), "2026-12-23T14:00:00+00:00");
+        assert_eq!(m.changed[0].organizer, m.organizer, "it names the series' organizer");
+        assert!(m.changed[1].cancelled && !m.changed[0].cancelled);
+        // Someone else's meeting in the same file isn't an occurrence of this one.
+        assert!(read(whole.replace("UID:plan-1@example.test\r\nSEQUENCE:2\r\nRECURRENCE", "UID:x\r\nSEQUENCE:2\r\nRECURRENCE").as_bytes()).unwrap().changed.is_empty());
+        // The answer to the series is one; two occurrences get two.
+        let me = m.invited(&own()).unwrap().clone();
+        assert_eq!(m.reply(&me, "accept", "", now()).matches("BEGIN:VEVENT").count(), 1);
+        let two = extra.replace("STATUS:CANCELLED\r\n", "");
+        let alone = read(format!("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{two}END:VCALENDAR\r\n").as_bytes()).unwrap();
+        let answer = read(alone.reply(&me, "accept", "", now()).as_bytes()).unwrap();
+        assert_eq!((answer.changed.len(), answer.changed[0].attendees.len()), (1, 1));
+        assert_eq!(answer.stamp, Some(now()));
     }
 
     #[test]

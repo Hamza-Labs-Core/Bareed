@@ -171,6 +171,10 @@ pub fn zone(name: &str) -> Option<TimeZone> {
     if name.is_empty() {
         return None;
     }
+    // A zone only one calendar file knows, as its own rules (see `invitation`).
+    if name.starts_with('<') {
+        return TimeZone::posix(name).ok();
+    }
     let iana = WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name)).map_or(name, |(_, iana)| iana);
     DATABASE.get(iana).ok()
 }

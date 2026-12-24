@@ -24,18 +24,66 @@ fn span(meeting: &Value) -> Option<(DateTime<Local>, DateTime<Local>, String)> {
     let (start, end) = calendar::instants(&Utc, meeting)?;
     let (start, end) = (start.with_timezone(&Local), end.with_timezone(&Local));
     let clock = |t: &DateTime<Local>| t.format("%H:%M").to_string();
-    let first = format!("{}, {}", format_short_weekday_date(start.date_naive()), clock(&start));
-    let last = if start.date_naive() == end.date_naive() {
-        clock(&end)
+    // "10:00 – 11:00" is one piece that reads left to right in Arabic too;
+    // whole dates are pieces of their own.
+    let comma = crate::i18n::tr(", ");
+    let day = |t: &DateTime<Local>| format_short_weekday_date(t.date_naive());
+    let text = if start.date_naive() == end.date_naive() {
+        format!("{}{comma}{}", day(&start), crate::bidi::isolate_ltr(&format!("{} – {}", clock(&start), clock(&end))))
     } else {
-        format!("{}, {}", format_short_weekday_date(end.date_naive()), clock(&end))
+        let one = |t: &DateTime<Local>| crate::bidi::isolate_auto(&format!("{}{comma}{}", day(t), clock(t)));
+        format!("{} – {}", one(&start), one(&end))
     };
-    Some((start, end, format!("{first} – {last}")))
+    Some((start, end, text))
+}
+
+/// How often a series repeats and how long, as in "Every 2 weeks: Tuesday,
+/// Thursday, until Jan 31, 2027".
+fn repeats(m: &Value) -> Option<String> {
+    use crate::i18n::{tr, tr1, tr_n};
+    let (pattern, range) = (&m["recurrence"]["pattern"], &m["recurrence"]["range"]);
+    let kind = val(pattern, "/type");
+    let every = pattern["interval"].as_i64().unwrap_or(1);
+    let often = match kind.as_str() {
+        "daily" => tr_n("Every day", "Every {} days", every),
+        "weekly" => tr_n("Every week", "Every {} weeks", every),
+        "absoluteMonthly" | "relativeMonthly" => tr_n("Every month", "Every {} months", every),
+        "absoluteYearly" | "relativeYearly" => tr_n("Every year", "Every {} years", every),
+        _ => return None,
+    };
+    let names: Vec<&str> = pattern["daysOfWeek"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str()?.parse().ok())
+        .map(crate::i18n::weekday_name)
+        .collect();
+    let names = names.join(tr(", "));
+    let on = match (kind.as_str(), val(pattern, "/index").as_str()) {
+        ("weekly", _) => names,
+        ("absoluteMonthly", _) => tr1("day {}", &pattern["dayOfMonth"]),
+        (_, "first") => tr1("the first {}", &names),
+        (_, "second") => tr1("the second {}", &names),
+        (_, "third") => tr1("the third {}", &names),
+        (_, "fourth") => tr1("the fourth {}", &names),
+        (_, "last") => tr1("the last {}", &names),
+        _ => String::new(),
+    };
+    let mut text = if on.is_empty() { often } else { format!("{often}: {on}") };
+    let last = NaiveDate::parse_from_str(&val(range, "/endDate"), "%Y-%m-%d").ok();
+    let until = match (last, range["numberOfOccurrences"].as_i64()) {
+        (Some(last), _) => tr1("until {}", &crate::i18n::format_short_month_day_year(last)),
+        (_, Some(n)) => tr_n("{} time", "{} times", n),
+        _ => return Some(text),
+    };
+    text.push_str(tr(", "));
+    text.push_str(&until);
+    Some(text)
 }
 
 /// The card for a message that carries a meeting; an empty one for any other.
 pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
-    use crate::i18n::{tr, tr1};
+    use crate::i18n::{tr, tr1, tr_n, tr_n_fmt};
     let m = &v["meeting"];
     if junk || !m.is_object() {
         return Default::default();
@@ -69,7 +117,10 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
     }
     let mut lines = vec![];
     if m["repeats"] == true {
-        lines.push(tr("Repeats").to_owned());
+        lines.push(repeats(m).unwrap_or_else(|| tr("Repeats").to_owned()));
+    }
+    if let Some(n) = m["changedDates"].as_i64().filter(|n| *n > 0) {
+        lines.push(tr_n("{} date changed", "{} dates changed", n));
     }
     // The organizer's own clock, when it shows another time than this one.
     let zone = val(m, "/start/timeZone");
@@ -78,7 +129,7 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
         if let (Some(a), Some(b)) = (there(start), there(end)) {
             if a != start.naive_local() {
                 let times = format!("{} – {}", a.format("%H:%M"), b.format("%H:%M"));
-                lines.push(format!("{} ({})", crate::bidi::isolate_ltr(&times), crate::bidi::isolate_ltr(&zone.replace('_', " "))));
+                lines.push(format!("{} ({})", crate::bidi::isolate_ltr(&times), if zone.starts_with('<') { tr("the organizer's time").to_owned() } else { crate::bidi::isolate_ltr(&zone.replace('_', " ")) }));
             }
         }
     }
@@ -96,16 +147,54 @@ pub(super) fn card(v: &Value, junk: bool) -> crate::MeetingInfo {
         n if n > 3 => tr1("Conflicts with {} and more.", &clashes[..3].join(crate::i18n::tr(", "))),
         _ => tr1("Conflicts with {}.", &clashes.join(crate::i18n::tr(", "))),
     };
+    // What to know before answering.
+    let mut warnings = vec![];
+    if let Some(by) = m["sentBy"].as_str() {
+        warnings.push(tr1("This was sent by {}, not by the organizer. Be careful if you don't know this address.", &crate::bidi::isolate_ltr(by)));
+    }
+    if invitation {
+        if let Some(me) = m["silent"].as_str() {
+            warnings.push(crate::jobs::meetings::proton_sender(&val(m, "/account"), me));
+        }
+        if m["repeats"] == true && m.get("recurrence").is_some() {
+            if m["recurrence"].is_null() {
+                warnings.push(tr("Bareed can't show how this meeting repeats. Only its first date goes into your calendar.").to_owned());
+            } else if m["extraDates"] == true {
+                warnings.push(tr("The organizer added single dates that Bareed can't show. Your calendar gets only the regular ones.").to_owned());
+            }
+        }
+    }
+    // Everyone else the organizer asked, by name.
+    let organizer = val(m, "/organizer/emailAddress/address");
+    let others: Vec<String> = m["attendees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|_| !matches!(state.as_str(), "reply" | "counter"))
+        .filter(|a| a["type"] != "resource" && a["me"] != true && !val(a, "/emailAddress/address").eq_ignore_ascii_case(&organizer))
+        .map(|a| match val(a, "/emailAddress/name") {
+            name if name.trim().is_empty() => crate::bidi::isolate_ltr(&val(a, "/emailAddress/address")),
+            name => safe(&name),
+        })
+        .collect();
+    const NAMED: usize = 6;
+    let mut people = others[..others.len().min(NAMED)].join(tr(", "));
+    if others.len() > NAMED {
+        let more = (others.len() - NAMED) as i64;
+        people = tr_n_fmt("{0} and {1} more", "{0} and {1} more", more, &[&people, &more]);
+    }
     let (name, address) = (val(m, "/organizer/emailAddress/name"), val(m, "/organizer/emailAddress/address"));
     crate::MeetingInfo {
         shown: true,
         when: when.into(),
         zone: lines.join("   ·   ").into(),
+        warning: warnings.join(" ").into(),
+        people: people.into(),
         place: safe(&val(m, "/location/displayName")).into(),
         organizer: if address.is_empty() { Default::default() } else { crate::bidi::format_person(&name, &address, crate::i18n::is_rtl()).into() },
         note: note.into(),
         conflict: conflict.into(),
-        can_propose: invitation && !past && m["allowNewTimeProposals"] != false && m["repeats"] != true,
+        can_propose: invitation && m["silent"].is_null() && !past && m["allowNewTimeProposals"] != false && m["repeats"] != true,
         can_remove: state == "cancelled" && m["kept"] == true,
     }
 }

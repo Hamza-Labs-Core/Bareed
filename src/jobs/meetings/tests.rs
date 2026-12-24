@@ -197,10 +197,183 @@ fn an_own_meeting_invites_updates_and_cancels_by_mail() {
     let mut moved = body(11, "ann@example.test");
     moved["id"] = json!(id);
     item(moved);
-    let (_, update) = b.sent();
-    assert_eq!((b.count(), update.method.as_str(), update.sequence, update.uid == m.uid), (3, "REQUEST", 1, true));
+    let (mail, off) = b.sent();
+    assert_eq!((b.count(), off.method.as_str(), off.sequence, off.uid == m.uid), (3, "CANCEL", 1, true));
+    assert_eq!(val(&mail, "/toRecipients/0/emailAddress/address"), "kim@example.test");
+    assert_eq!(b.s.events(&b.id).unwrap()[0]["sequence"], 1);
     execute(&b.s, &b.id, json!({"op":"remove-item","kind":"calendar","id":id})).unwrap();
     let (_, gone) = b.sent();
     assert_eq!((gone.method.as_str(), gone.uid == m.uid, gone.sequence), ("CANCEL", true, 2));
     assert!(b.s.events(&b.id).unwrap().is_empty());
+}
+
+fn item(b: &Mailbox, body: Value) -> Result<Value> {
+    execute(&b.s, &b.id, json!({"op":"item","kind":"calendar","body":body}))
+}
+fn review(hour: u32, people: &str) -> Value {
+    let day = (Utc::now() + chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+    json!({"title":"Review","start":format!("{day}T{hour:02}:00:00Z"),"end":format!("{day}T{:02}:00:00Z", hour + 1),
+        "location":"","allDay":false,"reminder":15,"attendees":people})
+}
+
+#[test]
+fn an_invitation_one_address_refuses_is_kept_with_the_id_the_others_got() {
+    let b = mailbox();
+    let done = item(&b, review(9, "ann@example.test, refused@example.test")).unwrap();
+    assert!(!val(&done, "/note").is_empty(), "{done}");
+    let (_, first) = b.sent();
+    let events = b.s.events(&b.id).unwrap();
+    assert_eq!((events.len(), b.count(), val(&events[0], "/iCalUId")), (1, 1, first.uid.clone()));
+    // The next save is an update of the same meeting, and the address no
+    // server takes can be left out of it.
+    let mut again = review(11, "ann@example.test");
+    again["id"] = events[0]["id"].clone();
+    let done = item(&b, again).unwrap();
+    assert!(val(&done, "/note").contains("refused@example.test"), "{done}");
+    let (_, update) = b.sent();
+    assert_eq!((update.method.as_str(), update.uid == first.uid, update.sequence), ("REQUEST", true, 1));
+    let events = b.s.events(&b.id).unwrap();
+    assert_eq!((events.len(), val(&events[0], "/iCalUId") == first.uid, events[0]["sequence"].clone()), (1, true, json!(1)));
+    assert_eq!(events[0]["attendees"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_invitation_nobody_took_is_not_kept() {
+    let b = mailbox();
+    assert!(item(&b, review(9, "refused@example.test")).is_err());
+    assert!(b.s.events(&b.id).unwrap().is_empty());
+    assert!(b.s.items(&b.id, "drafts", "", 0, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn an_unclear_delivery_keeps_the_answer_and_says_so() {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &invite("REQUEST", 0, &at(2, 10), &at(2, 11), "sam@example.test"));
+    b.smtp.lock().unwrap().drop_after_data = true;
+    let done = b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    assert!(!val(&done, "/note").is_empty(), "{done}");
+    assert_eq!((b.s.events(&b.id).unwrap().len(), b.meeting(&mail)["answered"].clone()), (1, json!("accept")));
+}
+
+#[test]
+fn an_answer_given_offline_waits_in_the_outbox_and_is_in_the_calendar() {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &invite("REQUEST", 0, &at(2, 10), &at(2, 11), "sam@example.test"));
+    // Nothing listens there, as without a network.
+    let mut config = b.s.config(&b.id).unwrap();
+    config["smtpPort"] = json!(1);
+    b.s.connect_account(config).unwrap();
+    let done = b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    assert_eq!((done["queued"].clone(), b.count()), (json!(true), 0));
+    assert_eq!(b.s.events(&b.id).unwrap().len(), 1);
+    assert_eq!(b.meeting(&mail)["answered"], "accept");
+    let waiting = b.s.items(&b.id, "drafts", "", 0, &|| false).unwrap();
+    assert_eq!(waiting.len(), 1, "one answer waits");
+    // Answering the same again doesn't put a second one there.
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    assert_eq!(b.s.items(&b.id, "drafts", "", 0, &|| false).unwrap().len(), 1);
+}
+
+#[test]
+fn the_same_answer_twice_goes_once_and_another_one_goes_again() {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &invite("REQUEST", 0, &at(2, 10), &at(2, 11), "sam@example.test"));
+    let say = |response: &str| b.answer(json!({"message":mail,"response":response})).unwrap();
+    say("accept");
+    say("accept");
+    assert_eq!(b.count(), 1);
+    say("decline");
+    say("decline");
+    assert_eq!((b.count(), b.s.events(&b.id).unwrap().len()), (2, 0));
+    say("accept");
+    assert_eq!((b.count(), b.s.events(&b.id).unwrap().len()), (3, 1));
+}
+
+#[test]
+fn an_older_answer_never_replaces_a_later_one() {
+    let b = mailbox();
+    item(&b, review(9, "ann@example.test")).unwrap();
+    let (_, m) = b.sent();
+    let ann = m.attendees[0].clone();
+    let now = Utc::now();
+    let later = b.receive("r2", "ann@example.test", &m.reply(&ann, "decline", "", now));
+    let older = b.receive("r1", "ann@example.test", &m.reply(&ann, "accept", "", now - chrono::Duration::hours(1)));
+    let check = |id: &str| execute(&b.s, &b.id, json!({"op":"check-invitation","body":{"message":id}})).unwrap();
+    let noted = || val(&b.s.events(&b.id).unwrap()[0], "/attendees/0/status/response");
+    check(&later);
+    assert_eq!(noted(), "declined");
+    assert_eq!(b.meeting(&older)["unrecorded"], false);
+    check(&older);
+    assert_eq!(noted(), "declined");
+}
+
+/// Ann's weekly meeting in a zone only her file knows, with one date moved.
+fn series(sequence: i64) -> String {
+    let zone = "BEGIN:VTIMEZONE\r\nTZID:Ann's own\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
+        BEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n";
+    let part = |start: &str, more: &str| {
+        format!("BEGIN:VEVENT\r\nUID:weekly@example.test\r\nSEQUENCE:{sequence}\r\nDTSTART;TZID=Ann's own:{start}\r\nDURATION:PT1H\r\nSUMMARY:Weekly\r\n{more}\
+            ORGANIZER:mailto:ann@example.test\r\nATTENDEE:mailto:sam@example.test\r\nEND:VEVENT\r\n")
+    };
+    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n{zone}{}{}END:VCALENDAR\r\n",
+        part("20270309T100000", "RRULE:FREQ=WEEKLY;COUNT=6\r\n"),
+        part("20270317T150000", "RECURRENCE-ID;TZID=Ann's own:20270316T100000\r\n"))
+}
+/// The starts of what the calendar shows in March and April 2027, UTC.
+fn shown(b: &Mailbox) -> Vec<String> {
+    let day = |t: &str| t.parse::<NaiveDate>().unwrap();
+    let events = b.s.events(&b.id).unwrap();
+    let range = crate::calendar::range_in_zone("UTC", day("2027-03-01"), day("2027-05-01"), day("2027-03-01"), "", events.into_iter().map(Ok)).unwrap();
+    let mut starts: Vec<String> = range.days.iter().flat_map(|d| &d.events).filter(|e| e.raw["isCancelled"] != true).map(|e| e.start.format("%m-%d %H:%M").to_string()).collect();
+    starts.sort();
+    starts.dedup();
+    starts
+}
+
+#[test]
+fn a_series_keeps_its_hour_across_a_clock_change_and_its_moved_date() {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &series(0));
+    let m = b.meeting(&mail);
+    assert_eq!((m["changedDates"].clone(), m["recurrence"]["range"]["numberOfOccurrences"].clone()), (json!(1), json!(6)));
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    // Summer time starts there on 28 March: 10:00 is then 08:00 UTC.
+    assert_eq!(shown(&b), ["03-09 09:00", "03-17 14:00", "03-23 09:00", "03-30 08:00", "04-06 08:00", "04-13 08:00"]);
+    // The same file again changes nothing, and declining takes all of it out.
+    let update = b.receive("m2", "ann@example.test", &series(1));
+    b.answer(json!({"message":update,"response":"accept"})).unwrap();
+    assert_eq!((shown(&b).len(), b.s.events(&b.id).unwrap().len()), (6, 2));
+    b.answer(json!({"message":update,"response":"decline"})).unwrap();
+    assert!(b.s.events(&b.id).unwrap().is_empty());
+}
+
+#[test]
+fn deleting_a_moved_date_leaves_its_place_empty_and_the_series_goes_whole() {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &series(0));
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    let find = |moved: bool| val(b.s.events(&b.id).unwrap().iter().find(|e| val(e, "/seriesMasterId").is_empty() != moved).unwrap(), "/id");
+    let remove = |id: String| execute(&b.s, &b.id, json!({"op":"remove-item","kind":"calendar","id":id})).unwrap();
+    remove(find(true));
+    assert_eq!(shown(&b), ["03-09 09:00", "03-23 09:00", "03-30 08:00", "04-06 08:00", "04-13 08:00"]);
+    remove(find(false));
+    assert!(b.s.events(&b.id).unwrap().is_empty());
+}
+
+#[test]
+fn a_meeting_someone_else_sent_or_that_repeats_oddly_says_so() {
+    let b = mailbox();
+    let odd = invite("REQUEST", 0, &at(2, 10), &at(2, 11), "sam@example.test").replace("SUMMARY", "RRULE:FREQ=MONTHLY;BYMONTHDAY=1,15\r\nSUMMARY");
+    let mail = b.receive("m1", "eve@example.test", &odd);
+    let m = b.meeting(&mail);
+    assert_eq!((m["sentBy"].clone(), m["repeats"].clone(), m["recurrence"].is_null()), (json!("eve@example.test"), json!(true), true));
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    assert!(b.s.events(&b.id).unwrap()[0]["recurrence"].is_null());
+}
+
+#[test]
+fn proton_answers_only_for_the_address_it_sends_from() {
+    let c = json!({"provider":"proton-native","email":"sam@example.test"});
+    assert!(!cannot_send_from(&c, "SAM@example.test") && cannot_send_from(&c, "sam.work@example.test"));
+    assert!(!cannot_send_from(&json!({"provider":"proton","email":"sam@example.test"}), "sam.work@example.test"));
 }

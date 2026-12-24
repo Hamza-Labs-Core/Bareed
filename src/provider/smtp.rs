@@ -46,6 +46,9 @@ impl Reply {
     }
 }
 
+/// How a refusal reads when the server takes none of the addresses.
+pub const REFUSED_ALL: &str = "refused every recipient";
+
 /// The longest reply an outgoing server may send, in lines and in bytes.
 const REPLY_LINES: usize = 100;
 const REPLY_BYTES: usize = 64 * 1024;
@@ -211,7 +214,7 @@ impl Smtp {
         }
         if let Some(reply) = refusal.filter(|_| refused.len() == to.len()) {
             let _ = self.send("RSET");
-            return Err(reply.refusal("refused every recipient"));
+            return Err(reply.refusal(REFUSED_ALL));
         }
         leaving()?;
         self.expect("DATA", &[354])?;

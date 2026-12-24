@@ -488,6 +488,13 @@ fn login_unlock_sign_and_send() {
     assert!(api
         .submit(&users, &json!({"to":"keyless@example.test"}), true)
         .is_err());
+    // An answer to a meeting never goes from another address than invited.
+    let answer = |from: &str| json!({"to":"test@example.test","body":"Accepted","fromAddress":from});
+    assert!(api
+        .submit(&users, &answer("invited@example.test"), true)
+        .unwrap_err()
+        .is::<crate::provider::smtp::Permanent>());
+    api.submit(&users, &answer("TEST@example.test"), true).unwrap();
     api.submit(&users,&json!({"to":"outside@example.test, inline@example.test, TEST@example.test","cc":"test@example.test","body":"text","html":"<b>text</b>","attachments":[{"name":"test.txt","contentBytes":B64.encode("private attachment"),"isInline":true}]}),true).unwrap();
     let last: Value = serde_json::from_str(&log.lock().unwrap().last().unwrap().body).unwrap();
     let mixed = last["Packages"].as_array().unwrap();
