@@ -22,6 +22,12 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     let mut v = View::new(false, &[("m1", mail("First")), ("m2", mail("Second"))]);
     v.command("Mail").unwrap();
     while v.run(Lane::List) || v.run(Lane::Detail) {}
+    // Typed text is a search: Bareed lists what matches while you type.
+    v.ui.set_search("ann".into());
+    v.w.search_edited();
+    v.w.search_due(&v.ui).unwrap();
+    while v.run(Lane::List) || v.run(Lane::Detail) {}
+    assert_eq!(v.w.entries.len(), 2, "the search finds both messages");
     let row = v.w.entries.iter().position(|e| e.id == "m1").expect("the message is listed");
     v.w.pick(row, &v.ui).unwrap();
     while v.run(Lane::List) || v.run(Lane::Detail) {}
@@ -30,7 +36,6 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     while v.run(Lane::List) || v.run(Lane::Detail) {}
     let open = v.w.selected_id().to_owned();
     assert_eq!(open, "m1");
-    v.ui.set_search("typed, not searched yet".into());
     v.ui.set_form("New rule".into());
 
     let View { _tmp, store, ui, w, .. } = v;
@@ -58,7 +63,7 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
     assert_eq!(ui.get_theme_mode(), "Dark");
     assert_eq!(ui.get_language_mode(), "ar");
     assert_eq!(ui.get_form(), "New rule", "the editor stays open");
-    assert_eq!(ui.get_search(), "typed, not searched yet");
+    assert_eq!(ui.get_search(), "ann");
     assert_eq!((rows(), selected()), (before, open.clone()), "the list waits under an editor");
     if !overridden {
         assert!(ui.get_rtl());
@@ -81,7 +86,7 @@ fn a_change_in_another_app_keeps_the_open_message_the_editor_and_typed_text() {
         assert_eq!(rows(), before, "the list is drawn again");
         assert_eq!(selected(), open, "the open message stays open");
         assert_eq!(picked(), 2, "both messages stay picked");
-        assert_eq!(ui.get_search(), "typed, not searched yet");
+        assert_eq!(ui.get_search(), "ann");
     }
 
     // The other way round, from Bareed's own Settings.
