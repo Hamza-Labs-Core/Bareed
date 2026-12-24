@@ -9,10 +9,11 @@ use slint::ComponentHandle;
 use std::path::Path;
 
 mod local_items;
+mod scroll_bars;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, local_items::draw];
+const FEATURES: &[Shoot] = &[list, local_items::draw, scroll_bars::draw];
 
 #[test]
 fn feature_shots() {
