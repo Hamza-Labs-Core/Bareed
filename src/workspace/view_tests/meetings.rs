@@ -96,8 +96,32 @@ fn the_card_says_how_it_repeats_who_else_is_asked_and_what_to_watch_for() {
     let card = series("FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR");
     assert!(card.zone.contains("كل شهرين: يوم الجمعة الأخير"), "{card:?}");
     assert_eq!(crate::bidi::first_strong_dir(&card.people), crate::bidi::TextDir::Rtl, "{card:?}");
-    // The hours stay one piece that reads from the earlier to the later.
-    assert!(card.when.contains('\u{2066}') && card.when.contains(" – "), "{card:?}");
+    // The line runs from right to left, and each hour is a piece of its own:
+    // the earlier one is met first.
+    assert!(card.when.starts_with('\u{200F}') && card.when.contains("\u{2069} – \u{2066}"), "{card:?}");
+}
+
+/// Two dates are two pieces, each with its day before its hour. Neither says
+/// which way the line runs, so the mark at its start does.
+#[test]
+fn a_meeting_over_two_dates_starts_with_the_first_in_both_directions() {
+    let file = calendar_file("REQUEST", 3);
+    let next = (chrono::Utc::now().date_naive() + chrono::Duration::days(5)).format("%Y%m%d");
+    let day = (chrono::Utc::now().date_naive() + chrono::Duration::days(3)).format("%Y%m%d");
+    let file = file.replace(&format!("DTEND:{day}"), &format!("DTEND:{next}"));
+    for (lang, mark) in [(crate::i18n::Lang::En, '\u{200E}'), (crate::i18n::Lang::Ar, '\u{200F}')] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let when = with_file(file.clone()).ui.get_meeting().when.to_string();
+        assert!(when.starts_with(mark), "{when:?}");
+        let pieces: Vec<_> = when.trim_start_matches(mark).split(" – ").collect();
+        assert_eq!(pieces.len(), 2, "{when:?}");
+        for (piece, days) in pieces.iter().zip([3, 5]) {
+            let date = (chrono::Utc::now().date_naive() + chrono::Duration::days(days))
+                .and_hms_opt(10, 0, 0).unwrap().and_utc().with_timezone(&chrono::Local);
+            assert!(piece.starts_with('\u{2068}') && piece.ends_with('\u{2069}'), "{when:?}");
+            assert!(piece.contains(&format!("{}", chrono::Datelike::day(&date))), "{when:?}");
+        }
+    }
 }
 
 #[test]
