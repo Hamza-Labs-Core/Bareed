@@ -278,6 +278,12 @@ fn searches_are_saved_renamed_run_and_deleted() {
     // Another mailbox has its own.
     v.w.switch_account(1, &v.ui).unwrap();
     assert_eq!(names(&v), ["Unread mail", "Large mail"]);
+    // Undo is still about the search deleted last, not about older mail here.
+    assert!(v.command("Undo").unwrap().is_none());
+    assert!(!v.ui.get_show_undo());
+    assert_eq!(names(&v), ["Unread mail", "Large mail"]);
+    v.w.switch_account(0, &v.ui).unwrap();
+    assert_eq!(names(&v), ["Unread mail", "Large mail", "Zoe", "Launch here"]);
 }
 
 #[test]

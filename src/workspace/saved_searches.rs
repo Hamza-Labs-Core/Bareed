@@ -38,18 +38,20 @@ impl Workspace {
         Ok(true)
     }
 
-    /// Undo for a saved search deleted last; false when there is none.
+    /// Undo for a saved search deleted last, whichever mailbox is shown by
+    /// now; false when there is none, and Undo is about the mail.
     pub(super) fn undo_deleted_search(&mut self, ui: &Desktop) -> bool {
         let Some((account, at, search)) = self.deleted_search.take() else { return false };
         let mut list = self.saved_searches.get(&account).cloned().unwrap_or_default();
-        if account != self.current().id || list.iter().any(|s| s.name == search.name) {
-            return false;
+        ui.set_show_undo(false);
+        if list.iter().any(|s| s.name == search.name) {
+            ui.set_status(crate::i18n::tr("There is already a saved search with this name.").into());
+            return true;
         }
         let name = search.name.clone();
         list.insert(at.min(list.len()), search);
         self.keep_searches(&account, list);
         self.show_saved_searches(ui);
-        ui.set_show_undo(false);
         ui.set_status(crate::i18n::tr1("The search \"{}\" is saved again.", &crate::bidi::safe_identity(&name)).into());
         true
     }

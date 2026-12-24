@@ -8090,3 +8090,6 @@ msgstr "لم يعد البحث \"{}\" محفوظًا."
 
 msgid "This message is in another mailbox. Open it first."
 msgstr "هذه الرسالة في صندوق بريد آخر. افتحها أولًا."
+
+msgid "There is already a saved search with this name."
+msgstr "يوجد بحث محفوظ بهذا الاسم من قبل."
