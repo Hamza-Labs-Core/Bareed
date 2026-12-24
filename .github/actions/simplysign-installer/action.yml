@@ -18,9 +18,13 @@ runs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        ./packaging/simplysign.ps1 locate
+        # The first call of the job remembers the scripts, and the later one
+        # compares with that: the build runs in between.
         $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        if ($env:BAREED_SIGN_SCRIPTS -and $scripts -ne $env:BAREED_SIGN_SCRIPTS) { throw 'The signing scripts are not what they were at the start of the job' }
+        "BAREED_SIGN_SCRIPTS=$scripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
         "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        ./packaging/simplysign.ps1 locate
     - name: Take the installer from the cache
       if: steps.place.outputs.needed == 'true'
       continue-on-error: true

@@ -51,8 +51,17 @@ function Set-Env([string]$Name, [string]$Value) {
 function Get-MsiPlace {
     Set-Output folder $MsiFolder
     Set-Output key "simplysign-$Version-$($MsiSha256.ToLowerInvariant())"
-    # Not when it is there from the start of the job, or installed already.
-    Set-Output needed $(if ((Test-Path -LiteralPath $Exe) -or (Test-Path -LiteralPath $MsiFile)) { 'false' } else { 'true' })
+    # Not when it is installed already, or a good file is there from the start of
+    # the job. Another file goes, so that the cache is asked before Certum.
+    $needed = -not (Test-Path -LiteralPath $Exe)
+    if ($needed -and (Test-Path -LiteralPath $MsiFile)) {
+        $fault = Get-FolderFault $MsiFile $MsiSha256 $MsiSigner
+        if ($fault) {
+            Write-Host "::warning::The installer from the start of the job is not used: $fault"
+            Remove-Item -LiteralPath $MsiFolder -Recurse -Force -ErrorAction SilentlyContinue
+        } else { $needed = $false }
+    }
+    Set-Output needed $(if ($needed) { 'true' } else { 'false' })
 }
 
 # The installer, checked just now, wherever it came from.
