@@ -5623,13 +5623,13 @@ export component Desktop inherits Window {
                         Section { title:@tr("Writing"); note:@tr("How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts.");
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
                                 Label { text:@tr("Font"); color:Colors.body; }
-                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain;
+                                ComboBox { width: 170px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
                                     current-value: root.writing-font == "" ? @tr("Default") : root.writing-font;
                                     accessible-label: @tr("Font");
                                     selected(v) => { root.change-writing("font", self.current-index == 0 ? "" : v); } }
                                 Label { text:@tr("Font size"); color:Colors.body; }
-                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain;
+                                ComboBox { width: 80px; height: 30px; enabled: !root.writing-plain && !Modal.open;
                                     model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
                                     current-value: root.writing-size > 0 ? "" + root.writing-size : "14";
                                     accessible-label: @tr("Font size");
