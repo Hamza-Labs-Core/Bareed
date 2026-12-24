@@ -67,3 +67,68 @@ fn the_message_list_has_its_bar_at_the_end_of_the_lines() {
         v.ui.hide().unwrap();
     }
 }
+
+/// Turns the wheel over the middle of `e` to the end of what it shows.
+fn to_the_end(v: &View, e: &ElementHandle) {
+    let (at, size) = (e.absolute_position(), e.size());
+    let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+    v.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    v.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -20_000. });
+    settled(v);
+}
+
+/// Scrolled to the end of a long folder, then a short one: its rows are in
+/// view, not above an empty list.
+#[test]
+fn a_list_that_gets_shorter_comes_back_into_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mail: Vec<(String, Value)> = (0..60)
+        .map(|i| (format!("m{i:02}"), message(&format!("Item {i}"), "Ann", "2026-12-09T09:00:00Z", &format!("<m{i}@x>"), "")))
+        .collect();
+    let mail: Vec<(&str, Value)> = mail.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    let v = View::new(false, &mail);
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1400, 700));
+    dressed(&v, false, false);
+    assert!(v.ui.get_rows().row_count() > 30);
+    let list = ElementHandle::find_by_element_id(&v.ui, "Desktop::list-scroll").next().expect("the list");
+    let first = || ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next().expect("a row").absolute_position().y;
+    let (top, before) = (list.absolute_position().y, first());
+    assert!((before - top).abs() < 40., "the first row at {before}, the list at {top}");
+    to_the_end(&v, &list);
+    assert!(first() < top - 500., "the list did not scroll");
+    let few: Vec<_> = v.ui.get_rows().iter().take(3).collect();
+    v.ui.set_rows(model(few));
+    settled(&v);
+    assert!((first() - before).abs() < 1., "three rows left, the first at {} instead of {before}", first());
+    v.ui.hide().unwrap();
+}
+
+/// The same for a form that loses most of its fields.
+#[test]
+fn a_form_that_gets_shorter_comes_back_into_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = View::new(false, &[("a", message("First", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+    v.command("Add account").unwrap();
+    v.w.submit("Advanced setup", &v.ui).unwrap();
+    v.w.fields[0].value = "IMAP / SMTP".into();
+    v.w.submit("Continue", &v.ui).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(900, 520));
+    dressed(&v, false, false);
+    let form = || ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll").next().expect("the form");
+    let name = v.ui.get_fields().row_data(0).unwrap().name;
+    // How far below the top of the form its first field is.
+    let first = || {
+        let field = ElementHandle::find_by_accessible_label(&v.ui, &name).next().expect("the first field");
+        field.absolute_position().y - form().absolute_position().y
+    };
+    let before = first();
+    to_the_end(&v, &form());
+    assert!(first() < before - 100., "the form did not scroll");
+    let few: Vec<_> = v.ui.get_fields().iter().take(2).collect();
+    v.ui.set_fields(model(few));
+    settled(&v);
+    assert!((first() - before).abs() < 1., "two fields left, the first at {} instead of {before}", first());
+    v.ui.hide().unwrap();
+}
