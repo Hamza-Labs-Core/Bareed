@@ -25,7 +25,8 @@ export global Toolbar {
         if (name == "Duplicate") { return { icon: Icons.new, hint: @tr("Duplicate") }; }
         if (name == "Move up") { return { icon: Icons.move, hint: @tr("Move up") }; }
         if (name == "Move down") { return { icon: Icons.move, hint: @tr("Move down") }; }
-        if (name == "Reminders") { return { icon: Icons.clock, hint: @tr("Reminders") }; }
+        if (name == "Reminders") { return { icon: @image-url("icons/bell.svg"), hint: @tr("Reminders") }; }
+        if (name == "Reminders off") { return { icon: @image-url("icons/bell-off.svg"), hint: @tr("Reminders") }; }
         if (name == "Compose") { return { icon: Icons.compose, hint: @tr("New mail") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
         if (name == "New folder") { return { icon: Icons.new-folder, hint: @tr("New folder") }; }
         if (name == "Reply") { return { icon: Dir.rtl ? Icons.forward : Icons.reply, hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }

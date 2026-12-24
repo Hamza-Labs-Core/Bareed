@@ -16072,6 +16072,7 @@ mod view_tests {
     mod meetings;
     mod sorting;
     mod outbox;
+    mod scrolling;
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
@@ -29186,7 +29187,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             let i=y*1100+x;
             shots[0].as_slice()[i..i+w].iter().zip(&shots[1].as_slice()[i..i+w]).filter(|(l,r)|l!=r).count()
         }).sum::<usize>();
-        assert!(changes(282,30)>60 && changes(776,30)>60,"leading and trailing controls must mirror");
+        assert!(changes(282,30)>60 && changes(786,30)>60,"leading and trailing controls must mirror");
         // The two six-dot grips and the two picker arrows move independently
         // of the translated text. Sample the dark ink inside each control.
         let ink=|shot:usize,x:usize,y:usize,w:usize,h:usize|{
@@ -29195,12 +29196,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             }).count()
         };
         for y in [220,640] {
-            assert!(ink(0,286,y,13,16)>18 && ink(1,792,y,13,16)>18,"grip at {y}");
+            assert!(ink(0,286,y,13,16)>18 && ink(1,802,y,13,16)>18,"grip at {y}");
         }
         for y in [281,346] {
-            assert!(ink(0,785,y,17,16)>3 && ink(1,289,y,17,16)>3,"picker at {y}");
+            assert!(ink(0,795,y,17,16)>3 && ink(1,289,y,17,16)>3,"picker at {y}");
         }
-        assert!(ink(0,787,220,19,18)>20 && ink(1,287,220,19,18)>20,"remove");
+        assert!(ink(0,797,220,19,18)>20 && ink(1,287,220,19,18)>20,"remove");
 
     }
 
