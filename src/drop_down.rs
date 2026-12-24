@@ -30,6 +30,15 @@ pub fn install(keys: &crate::DropDownKeys) {
     });
 }
 
+/// Closes the open lists and menus of a window. The keyboard goes back to where
+/// it was before they opened.
+pub fn close_lists(window: &slint::Window) {
+    // Neither Window nor PopupWindow of the pinned Slint 1.19 can be asked for
+    // this from outside. Keep the version-specific call here until there is a
+    // public one.
+    slint::private_unstable_api::re_exports::WindowInner::from_pub(window).close_all_popups();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

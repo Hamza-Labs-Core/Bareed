@@ -2,7 +2,7 @@
 
 On a Mac, use <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>. Where a Mac uses different keys, the table gives them.
 
-Shortcuts for messages do not work while you type in a text box. Shortcuts work whatever language the keyboard is set to.
+Shortcuts for messages do not work while you type in a text box or write a message. To use them beside an open draft, click a message in the list first. Shortcuts work whatever language the keyboard is set to.
 
 Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 
@@ -41,7 +41,7 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 | <kbd>Ctrl+Space</kbd> | Add the row to the selection, or take it out |
 | <kbd>Ctrl</kbd> + `+`, `-`, `0` | Zoom the message in, out, or reset |
 | <kbd>Shift+F10</kbd> | Open the menu of the message |
-| <kbd>Alt</kbd> or <kbd>F10</kbd> | Show the ribbon letters. Not on a Mac |
+| <kbd>Alt</kbd> or <kbd>F10</kbd> | Show the ribbon letters. Not on a Mac. While you write a message, only the letters for a new message, a reply, a forward and printing work |
 
 ## In a new message
 
@@ -49,6 +49,7 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 | --- | --- |
 | <kbd>Ctrl+Enter</kbd> or <kbd>Alt+S</kbd> | Send |
 | <kbd>Ctrl+S</kbd> | Save draft |
+| <kbd>PgUp</kbd>, <kbd>PgDn</kbd> | Move a page up or down in the text |
 | <kbd>Ctrl+B</kbd>, <kbd>Ctrl+I</kbd>, <kbd>Ctrl+U</kbd> | Bold, italic, underline |
 | <kbd>Ctrl+K</kbd> | Insert link |
 | <kbd>Ctrl+Shift+L</kbd> | Bulleted list |

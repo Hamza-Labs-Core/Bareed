@@ -4,8 +4,10 @@
 
 mod drop_downs;
 mod empty_clicks;
+mod keys_beside_the_list;
 mod recipients;
 mod signing;
+mod unsaved_question;
 
 use super::*;
 use crate::avatar::{self, AvatarLoader, AvatarPolicy, AuthorshipVerdict, ResolvedAvatar};
@@ -2654,13 +2656,13 @@ fn n4_shared_close_safety_covers_attaching_and_exit_save_draft_offer() {
     handle_field_edited(id, "subject", "Unsaved edits");
     assert_eq!(check_close_safety(None), CloseSafety::UnsavedDrafts);
     assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
-    assert_eq!(ui.get_form().as_str(), "Exit Bareed?");
+    assert_eq!(ui.get_form().as_str(), crate::workspace::UNSAVED_DRAFTS);
     let save_req = ws.submit("Save draft", &ui).unwrap().unwrap();
     assert_eq!(save_req["op"], "exit-save-drafts");
 
-    // C2: Explicitly choosing "Exit" on unsaved-drafts prompt sets allowUnsavedDrafts: true,
+    // C2: Explicitly choosing "Discard" on unsaved-drafts prompt sets allowUnsavedDrafts: true,
     // while choosing "Exit" when no drafts are dirty omits the key (exact {"op":"exit-app"}).
-    let exit_unsaved = ws.submit("Exit", &ui).unwrap().unwrap();
+    let exit_unsaved = ws.submit("Discard", &ui).unwrap().unwrap();
     assert_eq!(exit_unsaved, json!({"op":"exit-app","allowUnsavedDrafts":true}));
     ws.close_form(&ui);
     close_all();

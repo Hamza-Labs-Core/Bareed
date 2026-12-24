@@ -50,6 +50,7 @@ mod sec09_corpus_tests;
 #[cfg(test)]
 mod sec_b5_review_tests;
 mod security;
+mod shared_look;
 mod shortcuts;
 mod signature;
 mod spellcheck;
@@ -181,6 +182,7 @@ fn apply_theme(ui: &Desktop, mode: &str) {
     window_theme::apply(ui.window(), ui.get_dark());
     #[cfg(unix)]
     unix::sync_theme(ui);
+    viewer_pane::sync_look();
 }
 fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
@@ -212,12 +214,76 @@ fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
     i18n::apply_ui_lang(ui);
     compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
     compose_pane::refresh_language();
+    viewer_pane::sync_look();
     ui.set_color_presets(workspace::color_presets());
     set_shortcut_help(ui);
     update::refresh_status(ui);
     ui.set_language_override_note(i18n::override_note(cli_lang).into());
     #[cfg(windows)]
     tray::refresh_lang();
+}
+/// Shows the shared theme and language `look` asks for. What is open stays:
+/// under an editor or a dialog the list waits until that is closed.
+fn show_look(ui: &Desktop, look: &maktab_kit::settings::Look, cli_lang: Option<&str>) {
+    let mode = shared_look::theme_mode(look.theme);
+    // The Kit's watch asks the system for its theme: its answer counts.
+    if look.theme == maktab_kit::shared::Theme::System {
+        SYSTEM_DARK.with(|c| c.set(look.dark));
+    }
+    if ui.get_theme_mode() != mode || ui.get_dark() != is_dark(mode) {
+        apply_theme(ui, mode);
+    }
+    let (pref, next, overridden) = i18n::select_language_pref(cli_lang, shared_look::language_pref(look.language));
+    ui.set_language_mode(pref.into());
+    if overridden.is_some() || next == i18n::current_lang() {
+        ui.set_language_override_note(i18n::override_note(cli_lang).into());
+        return;
+    }
+    apply_language_live(ui, next, cli_lang);
+    RETRANSLATE.set(true);
+    retranslate_when_free(ui);
+}
+fn retranslate_when_free(ui: &Desktop) {
+    if RETRANSLATE.get() && workspace_available(ui) {
+        with_state(|w| {
+            RETRANSLATE.set(false);
+            if let Err(e) = w.retranslate(ui) {
+                ui.set_status(e.to_string().into());
+            }
+        });
+    }
+}
+/// Follow the shared theme and language, and keep a copy in the mailbox.
+fn follow_look(ui: &Desktop, shared: Option<maktab_kit::shared::Store>, kept: shared_look::Kept,
+    cli_lang: Option<String>, save: std::sync::Weak<SettingsSender>) {
+    let weak = ui.as_weak();
+    let kept = RefCell::new(kept);
+    maktab_kit::settings::follow(move |look| {
+        let (Some(ui), Some(save)) = (weak.upgrade(), save.upgrade()) else { return false };
+        show_look(&ui, look, cli_lang.as_deref());
+        let mut kept = kept.borrow_mut();
+        let (theme, language) = (shared_look::theme_mode(look.theme), shared_look::language_pref(look.language));
+        if kept.theme != theme {
+            kept.theme = theme.into();
+            let _ = save.send(theme.into());
+        }
+        if kept.language != language {
+            kept.language = language.into();
+            let _ = save.send(format!("language:{language}"));
+        }
+        let seen = shared_look::seen(shared.as_ref(), look);
+        if let Some(seen) = seen.filter(|s| kept.seen.as_ref() != Some(s)) {
+            let _ = save.send(format!("shared-seen:{seen}"));
+            kept.seen = Some(seen);
+        }
+        true
+    });
+}
+/// A choice made in Bareed's Settings, for every Maktab app.
+fn share(ui: &Desktop, shared: Option<&maktab_kit::shared::Store>, choice: maktab_kit::shared::Choices) {
+    if !shared_look::choose(shared, choice) {
+        ui.set_status(i18n::tr("This choice could not be saved for the other Maktab apps. It applies in Bareed.").into());
+    }
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
@@ -272,6 +338,8 @@ fn chrome(ui: &Desktop, action: &str) {
 }
 thread_local! {
     static SYSTEM_DARK: Cell<bool> = const {Cell::new(false)};
+    /// The language changed while an editor or a dialog was open.
+    static RETRANSLATE: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<Option<Workspace>>=const {RefCell::new(None)};
     static RULE_CHECKER: RefCell<Option<(Rc<Timer>, WorkQueues)>> = const { RefCell::new(None) };
     /// The window, for server rules loads that couldn't be sent.
@@ -638,6 +706,28 @@ fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
 fn close_hint(ui: &Desktop) {
     form_hint(ui, "Save or cancel the open editor before closing Bareed.",
         "Choose Cancel to close the sign-in form before closing Bareed.");
+}
+
+/// Quit in the app menu of macOS closes the main window as its close button
+/// does, so the same questions are asked. A moment later: the menu is still in
+/// use while it tells.
+fn wire_quit(ui: &Desktop) {
+    ui.set_app_menu(cfg!(target_os = "macos"));
+    let weak = ui.as_weak();
+    ui.on_ask_to_quit(move || {
+        let weak = weak.clone();
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+    });
+}
+
+/// A question in the main window must not stay behind a draft's own window.
+fn bring_forward(ui: &Desktop) {
+    ui.window().set_minimized(false);
+    let _ = ui.window().with_winit_window(|win| win.focus_window());
 }
 
 fn setup_hint(ui: &Desktop) {
@@ -1818,6 +1908,10 @@ pub(crate) fn handle_shortcut(
     let Some(command) = shortcuts::command_on_surface(shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
         return "".into();
     };
+    // The draft pane keeps such keys itself. This holds when one gets past it.
+    if ui.get_keys_in_draft() && !shortcuts::fits_a_draft(command) {
+        return "".into();
+    }
     match command {
         "Help" => ui.set_help_open(true),
         "Close help" => ui.set_help_open(false),
@@ -2218,10 +2312,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         .join("Bareed")
         .join("Desktop");
     let (root, custom, cli_lang, update_failed) = launch_options(root, args)?;
-    i18n::set_lang(i18n::resolve_lang(cli_lang.as_deref()));
+    let shared = shared_look::store(custom);
+    let (shared_for_theme, shared_for_language) = (shared.clone(), shared.clone());
+    let chosen = shared.as_ref().and_then(|s| s.read().ok()).unwrap_or_default();
+    let pref = chosen.language.map_or("system", shared_look::language_pref);
+    i18n::set_lang(i18n::resolve_lang_with_pref(cli_lang.as_deref(), pref));
+    maktab_kit::settings::start_in(shared.clone(), Default::default());
     let dark = window_theme::system_dark();
     SYSTEM_DARK.with(|c| c.set(dark));
-    let hint = theme_hint(&root);
+    let hint = chosen.theme.map(|t| shared_look::theme_mode(t).to_owned()).or_else(|| theme_hint(&root));
     // Existing profiles from before the hint was introduced may override
     // the system. Keep the window hidden until their first store read.
     let defer_show = hint.is_none() && matches!(security::plain(&root.join("vault"), false), Ok(true));
@@ -2250,6 +2349,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     message_view::install_clipboard(&ui);
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
+    wire_quit(&ui);
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -2285,6 +2385,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         watch_for_setup(&ui, closing.clone());
     }
     let stop_indexing = closing.clone();
+    // The window owns it. The Kit's follower lives until the program ends and
+    // must not keep the settings worker, and with it the mailbox, open.
+    let look_tx = Arc::new(theme_tx.clone());
+    let follower_tx = Arc::downgrade(&look_tx);
     let cli_lang_for_open = cli_lang.clone();
     let cli_lang_for_cb = cli_lang.clone();
     ui.set_language_override_note(i18n::override_note(cli_lang.as_deref()).into());
@@ -2305,6 +2409,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
             let _ = save_theme_hint(&resolved_root, &theme);
+            let seen = store.shared_seen()?;
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
@@ -2316,7 +2421,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
             let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
-            let language = store.language()?;
+            let language = (store.language()?, seen);
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
@@ -2383,7 +2488,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     focused,
                     (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
                     show_contact_photos,
-                    language,
+                    (language, seen),
                     hijri,
                     ask_pictures,
                     ask_unknown_pictures,
@@ -2396,7 +2501,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ),
             )) => {
                 if defer_show && !ui.window().is_visible() { SYSTEM_DARK.with(|c| c.set(system_dark)); }
-                apply_theme(&ui, &theme);
+                let kept = shared_look::Kept { theme, language, seen };
+                shared_look::hand_over(shared.as_ref(), &kept);
+                // On the first mailbox paint too, for the system's theme.
+                apply_theme(&ui, &maktab_kit::settings::look().map_or(kept.theme.clone(), |l| shared_look::theme_mode(l.theme).into()));
+                follow_look(&ui, shared, kept, cli_lang_for_open.clone(), follower_tx);
+                // Nothing is listed yet that has to be drawn again.
+                RETRANSLATE.set(false);
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
@@ -2407,7 +2518,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_mail_sort_field(mail_sort.field.as_str().into());
                 ui.set_mail_sort_dir(mail_sort.dir.as_str().into());
                 ui.set_show_contact_photos(show_contact_photos);
-                ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
                 ui.set_auto_read(auto_read);
@@ -2418,12 +2528,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
                 ui.set_search_indexing(!store.search_v2_ready() || !store.search_body_ready());
-                let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
-                if resolved_lang != i18n::current_lang() {
-                    apply_language_live(&ui, resolved_lang, cli_lang_for_open.as_deref());
-                } else {
-                    ui.set_language_override_note(i18n::override_note(cli_lang_for_open.as_deref()).into());
-                }
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = Arc::downgrade(&store);
@@ -2577,6 +2681,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_mail_sort_everywhere(list_sort::MailSort::parse(v))
                                 } else if let Some(v) = mode.strip_prefix("language:") {
                                     settings_store.set_language(v)
+                                } else if let Some(v) = mode.strip_prefix("shared-seen:") {
+                                    settings_store.set_shared_seen(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
                                 } else if let Some(on) = mode.strip_prefix("auto-read:") {
@@ -3076,12 +3182,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_theme({
         let weak = ui.as_weak();
-        let theme_tx = theme_tx.clone();
+        let shared = shared_for_theme;
         move |s| {
+            let _owner = &look_tx;
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
-                apply_theme(&ui, &s);
-                let _ = theme_tx.send(s.to_string());
+                share(&ui, shared.as_ref(), maktab_kit::shared::Choices { theme: Some(shared_look::theme(&s)), ..Default::default() });
             }
         }
     });
@@ -3217,26 +3323,17 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.on_language({
         let weak = ui.as_weak();
-        let theme_tx = theme_tx.clone();
+        let shared = shared_for_language;
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
-                let (pref, next, override_src) = i18n::select_language_pref(cli_lang_for_cb.as_deref(), &s);
-                ui.set_language_mode(pref.into());
-                let _ = theme_tx.send(format!("language:{pref}"));
+                let (pref, _, override_src) = i18n::select_language_pref(cli_lang_for_cb.as_deref(), &s);
+                share(&ui, shared.as_ref(), maktab_kit::shared::Choices { language: Some(shared_look::language(pref)), ..Default::default() });
                 if let Some(src) = override_src {
-                    ui.set_language_override_note(i18n::override_note(cli_lang_for_cb.as_deref()).into());
                     ui.set_status(
                         i18n::tr1("Saved language preference. {} overrides the language for this session.", &src).into(),
                     );
-                    return;
                 }
-                apply_language_live(&ui, next, cli_lang_for_cb.as_deref());
-                with_state(|w| {
-                    if let Err(e) = w.retranslate(&ui) {
-                        ui.set_status(e.to_string().into());
-                    }
-                });
             }
         }
     });
@@ -4402,6 +4499,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let revision = store.revision.load(std::sync::atomic::Ordering::Acquire);
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
+                    retranslate_when_free(&ui);
                     with_state(|w| {
                         for saved in w.recents_save.drain(..).chain(w.searches_save.drain(..)) {
                             let _ = recents_tx.send(saved);
@@ -4485,6 +4583,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
+                let asked_in = compose_pane::quit_asked_in();
                 if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
                 let confirmed = EXIT_CONFIRMED.with(Cell::get);
                 let across = |count: fn(&store::Store, &str) -> usize| {
@@ -4510,6 +4609,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         return slint::CloseRequestResponse::KeepWindowShown;
                     }
                 }
+                if ui.get_form() == workspace::UNSAVED_DRAFTS {
+                    // Already asked.
+                    bring_forward(&ui);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 if !ui.get_form().is_empty() && !ui.get_busy() {
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
@@ -4527,9 +4631,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         compose_pane::CloseSafety::UnsavedDrafts => {
                             compose_pane::surface_dirty_draft(None);
                             with_state(|w| {
+                                w.exit_asked_in = asked_in;
                                 w.confirm_exit_with_unsaved_drafts(&ui);
                             });
-                            ui.window().set_minimized(false);
+                            bring_forward(&ui);
                             return slint::CloseRequestResponse::KeepWindowShown;
                         }
                         compose_pane::CloseSafety::Safe => {}

@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.78"
+version = "0.6.83"
 dependencies = [
  "ammonia",
  "arboard",
@@ -4724,8 +4724,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.21"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=38998524fb0a10bdc529efd79d08cac532f23dcc#38998524fb0a10bdc529efd79d08cac532f23dcc"
+version = "0.9.24"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=e810dd5ce0f2d68206df1c2c8521648b261b95f6#e810dd5ce0f2d68206df1c2c8521648b261b95f6"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -4735,6 +4735,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "slint",
  "tar",
  "tempfile",
  "tracing",

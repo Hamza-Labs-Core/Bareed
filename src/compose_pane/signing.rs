@@ -274,6 +274,9 @@ impl DraftSession {
 pub(super) fn save(id: u64, close: bool) {
     let job = with_session(id, |s| {
         if s.lifecycle.has_active_io() {
+            if close && s.lifecycle.close_after_running_save() {
+                s.discard_confirm = false;
+            }
             return None;
         }
         if s.attaching > 0 {

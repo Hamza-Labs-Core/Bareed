@@ -897,6 +897,17 @@ fn paint(id: u32) {
     }
 }
 
+/// Shows every preview in the main window's theme, language and direction.
+pub(crate) fn sync_look() {
+    for id in ids_of(|_| true) {
+        paint(id);
+        #[cfg(windows)]
+        if let Some(window) = with_surface(id, |s| s.window.as_ref().map(|w| w.clone_strong())).flatten() {
+            crate::window_theme::apply(window.window(), window.get_dark());
+        }
+    }
+}
+
 fn action(id: u32, name: &str) {
     let scale = scale_of(id);
     match name {
@@ -1067,6 +1078,12 @@ fn pop_out(id: u32) {
     close(id);
     let id = next() as u32;
     window.on_action(move |name| action(id, name.as_str()));
+    window.set_app_menu(cfg!(target_os = "macos"));
+    window.on_ask_to_quit(|| {
+        if let Some((ui, _)) = main_window() {
+            ui.invoke_ask_to_quit();
+        }
+    });
     window.on_tab(move |i| tab(id, i));
     window.on_scroll(move |dx, dy| scroll(id, dx, dy));
     window.on_click(move |x, y| click(id, x, y));

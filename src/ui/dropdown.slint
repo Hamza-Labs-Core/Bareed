@@ -142,6 +142,8 @@ export component DropDown inherits Rectangle {
     keys := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
+            // Switched off while it had the keyboard.
+            if (!root.enabled) { return reject; }
             // A key held down would open and close the list over and over.
             if (root.opens(e)) {
                 if (!e.repeat) { root.drop(); }
