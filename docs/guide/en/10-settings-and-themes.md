@@ -7,18 +7,20 @@ Choose **Settings** at the bottom of the side rail.
 - **Follow system** matches your Windows, macOS or Linux setting.
 - **Light** and **Dark** choose one appearance.
 
-Bareed keeps your choice for the next start.
+The choice applies to all Maktab apps that use the shared Settings on this computer. Change it in one, and the others follow within a second or two, also while they are open.
 
 ### Adapt message colors in the dark theme
 
 - **On** adapts the colors of light messages to the dark theme.
 - **Off** keeps the colors of messages.
 
+This setting is only for Bareed.
+
 In the reading pane, a bar lets you switch for one message with **Show original colors** and **Adapt colors**.
 
 ## Language
 
-- **Follow system**, **English** or **العربية**.
+- **Follow system**, **English** or **العربية**. This choice also applies to all Maktab apps that use the shared Settings.
 - In Arabic the whole window reads right to left, and the calendar week starts on Sunday.
 - **Hijri dates (Umm al-Qura)**: **On** or **Off** shows or hides Hijri dates on the calendar.
 

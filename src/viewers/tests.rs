@@ -1293,7 +1293,7 @@ fn separate(
 ) -> (Session, mpsc::Receiver<Event>, Arc<AtomicBool>) {
     let closed = Arc::new(AtomicBool::new(false));
     let gone = Arc::new(AtomicBool::new(false));
-    let opener = child::opener(child::Options { limits, closed: closed.clone(), gone: gone.clone(), mode, background: false });
+    let opener = child::opener(child::Options { limits, gone: gone.clone(), mode, ..child::Options::new(closed.clone()) });
     let (events, heard) = mpsc::channel();
     let events = Mutex::new(events);
     let kind = Kind::of_name(name).expect("a name Bareed shows");
@@ -1360,7 +1360,7 @@ fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
         let kind = detect(name, &bytes).unwrap();
         let closed = Arc::new(AtomicBool::new(false));
         let opener = child::opener(child::Options::new(closed.clone()));
-        let (text, more) = reading::read_words_with(opener, closed, kind, name, bytes, &|| false)
+        let (text, rest) = reading::read_words_with(opener, closed, kind, name, bytes, &|| false)
             .unwrap_or_else(|refusal| panic!("{name} was not read: {refusal:?}"));
         let words: &[&str] = match name {
             // A picture of a page has no words to read.
@@ -1377,8 +1377,54 @@ fn the_words_of_every_family_are_read_in_a_process_of_its_own() {
             assert!(text.contains(word), "{name} has no {word}: {text:?}");
         }
         assert!(!text.contains(['\n', '\r', '\t']) && !text.contains("  "), "{name}: {text:?}");
-        assert!(!more, "{name}");
+        assert_eq!(rest, reading::Rest::All, "{name}");
     }
+}
+
+/// A PDF with a page for each of `pages`: what its content stream says, and
+/// whether it claims to be compressed.
+fn pdf_of(pages: &[(&[u8], bool)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len()).map(|n| format!("{} 0 R", 4 + n * 2)).collect();
+    let mut objects = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        format!("<</Type/Pages/Kids[{}]/Count {}>>", kids.join(" "), pages.len()).into_bytes(),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_vec(),
+    ];
+    for (n, (content, packed)) in pages.iter().enumerate() {
+        objects.push(
+            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>", 5 + n * 2).into_bytes(),
+        );
+        let filter = if *packed { "/Filter/FlateDecode" } else { "" };
+        let head = format!("<</Length {}{filter}>>\nstream\n", content.len());
+        objects.push([head.as_bytes(), *content, &b"\nendstream"[..]].concat());
+    }
+    let (mut out, mut places) = (b"%PDF-1.7\n".to_vec(), vec![]);
+    for (n, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.extend(format!("{} 0 obj\n", n + 1).into_bytes());
+        out.extend(object);
+        out.extend(b"\nendobj\n");
+    }
+    let table = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for place in places {
+        out.extend(format!("{place:010} 00000 n \n").into_bytes());
+    }
+    out.extend(format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n", objects.len() + 1).into_bytes());
+    out
+}
+
+#[test]
+fn a_broken_page_of_a_pdf_does_not_cost_the_others_their_words() {
+    let bytes = pdf_of(&[
+        (&b"BT /F1 24 Tf 20 100 Td (Zeppelin) Tj ET"[..], false),
+        (&b"this is not what a compressed page looks like"[..], true),
+        (&b"BT /F1 24 Tf 20 100 Td (Airplane) Tj ET"[..], false),
+    ]);
+    let options = child::Options { limits: patient(), ..child::Options::new(Arc::new(AtomicBool::new(false))) };
+    let (text, _) = reading::read_words_in(options, Kind::Pdf, "a.pdf", bytes, &|| false).expect("the file is read");
+    assert!(text.contains("Zeppelin") && text.contains("Airplane"), "{text:?}");
+    assert!(!text.contains("compressed"), "{text:?}");
 }
 
 #[test]
@@ -1388,16 +1434,86 @@ fn words_are_gathered_in_one_line_and_within_limits() {
     assert!(words.add("  one\n two\u{0}") && words.add("three"));
     // Arabic letters as a PDF draws them, and two Latin letters drawn as one.
     assert!(words.add("\u{fe91}\u{feae}\u{fef3}\u{feaa} o\u{fb03}ce"));
-    assert_eq!(words.done(), ("one two three بريد office".into(), false));
+    assert_eq!(words.done(), ("one two three بريد office".into(), reading::Rest::All));
     let mut words = reading::Words::new(&go);
     assert!(!words.add(&"é".repeat(reading::READ_LIMIT)));
     assert!(!words.add("more"));
-    let (text, more) = words.done();
-    assert!(more && text.len() <= reading::READ_LIMIT && text.len() > reading::READ_LIMIT - 4);
+    let (text, rest) = words.done();
+    assert!(rest == reading::Rest::Cut && text.len() <= reading::READ_LIMIT && text.len() > reading::READ_LIMIT - 4);
     let stopped = AtomicBool::new(true);
     let mut words = reading::Words::new(&stopped);
     assert!(!words.add("late"));
-    assert_eq!(words.done(), (String::new(), true));
+    assert_eq!(words.done(), (String::new(), reading::Rest::Late));
+    // What comes after a page that cannot be read is still read.
+    let mut words = reading::Words::new(&go);
+    assert!(words.add("one"));
+    words.missed();
+    assert!(words.add("three"));
+    assert_eq!(words.done(), ("one three".into(), reading::Rest::Cut));
+}
+
+/// Nobody asked it to stop: it is a try of that file, and not a sign that
+/// Bareed is busy or closing, which would hold up all the others.
+#[test]
+fn an_engine_that_says_it_was_cancelled_unasked_has_failed_on_the_file() {
+    struct Quitter;
+    impl Engine for Quitter {
+        fn facts(&self) -> Facts {
+            Facts::default()
+        }
+        fn draw(&mut self, _: &View, _: &AtomicBool) -> Result<Frame, Refusal> {
+            Err(Refusal::Cancelled)
+        }
+        fn words(&self, _: &AtomicBool) -> Result<(String, reading::Rest), Refusal> {
+            Err(Refusal::Cancelled)
+        }
+    }
+    let openers: [Opener; 2] = [Box::new(|_, _, _| Err(Refusal::Cancelled)), Box::new(|_, _, _| Ok(Box::new(Quitter) as Box<dyn Engine>))];
+    for opener in openers {
+        let read = reading::read_words_with(opener, Arc::new(AtomicBool::new(false)), Kind::Pdf, "a.pdf", vec![], &|| false);
+        assert_eq!(read, Err(Refusal::TooSlow));
+    }
+}
+
+/// Reads a file whose process never ends by itself, until `stop` says so
+/// after a second, and sees that process gone.
+fn read_until(stop: &dyn Fn() -> bool) {
+    let gone = Arc::new(AtomicBool::new(false));
+    let options = child::Options {
+        limits: patient(),
+        mode: "fake",
+        gone: gone.clone(),
+        ..child::Options::new(Arc::new(AtomicBool::new(false)))
+    };
+    let started = Instant::now();
+    let read = reading::read_words_in(options, Kind::Pdf, "hang.pdf", b"%PDF-".to_vec(), &|| {
+        started.elapsed() > Duration::from_secs(1) && stop()
+    });
+    assert_eq!(read, Err(Refusal::Cancelled));
+    ends(&gone);
+}
+
+#[test]
+fn the_end_of_the_session_ends_the_process_that_reads_a_file() {
+    read_until(&|| {
+        crate::file_search::make_way();
+        crate::file_search::making_way()
+    });
+}
+
+#[test]
+fn reading_words_gives_way_to_a_file_that_is_shown() {
+    static ROOM: Room = Room::new(100, Duration::ZERO);
+    let shown = std::cell::RefCell::new(None);
+    read_until(&|| {
+        shown.borrow_mut().get_or_insert_with(|| ROOM.enter(1).expect("there is room"));
+        ROOM.busy()
+    });
+    // The room of the app itself: nothing is begun at all.
+    let _shown = engines_room().enter(1).expect("there is room");
+    assert!(any_open());
+    let read = reading::read_words(Kind::Pdf, "a.pdf", b"%PDF-".to_vec(), &|| false);
+    assert_eq!(read, Err(Refusal::Busy));
 }
 
 #[test]
@@ -1414,6 +1530,20 @@ fn reading_words_ends_when_bareed_closes_and_a_broken_engine_is_a_refusal() {
     let broken: Opener = Box::new(|_, _, _| panic!("a broken file"));
     let read = reading::read_words_with(broken, closed, Kind::Pdf, "a.pdf", vec![], &|| false);
     assert_eq!(read, Err(Refusal::Unreadable));
+}
+
+/// The end of the session can end the process that reads a file before Bareed
+/// itself hears of it. The file is not damaged for that.
+#[test]
+fn a_process_that_ends_before_it_has_the_words_is_not_a_damaged_file() {
+    let read = |mode, kind, name: &str, bytes: &[u8]| {
+        let options = child::Options { limits: patient(), mode, ..child::Options::new(Arc::new(AtomicBool::new(false))) };
+        reading::read_words_in(options, kind, name, bytes.to_vec(), &|| false)
+    };
+    assert_eq!(read("fake", Kind::Pdf, "crash.pdf", b"%PDF-"), Err(Refusal::TooSlow));
+    // What the engine itself says about a file stays as it is.
+    assert_eq!(read("fake", Kind::Pdf, "protected.pdf", b"%PDF-"), Err(Refusal::Protected));
+    assert_eq!(read("real", Kind::Sheet, "a.xlsx", b"PK\x03\x04 nothing"), Err(Refusal::Unreadable));
 }
 
 #[test]

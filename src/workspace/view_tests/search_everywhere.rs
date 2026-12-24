@@ -227,11 +227,12 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
     let mut m = message("Schedule", "Ann", "2026-06-01T09:00:00Z", "<f@x>", "");
     m["hasAttachments"] = json!(true);
     m["attachments"] = json!([{"name":"plan.txt","contentBytes":"cG90dGVyeSBvbiBUdWVzZGF5"}]);
+    m["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
     let id = v.w.current().id.clone();
     v.store.ingest(&id, "f", m, &[]).unwrap();
     find(&mut v, "All folders", "pottery");
     assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (0, true));
-    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
     crate::file_search::round(&|| Some(&v.store), &plain, &|| (), &|| false).unwrap();
     find(&mut v, "All folders", "");
     find(&mut v, "All folders", "pottery");

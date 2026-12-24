@@ -6,7 +6,7 @@ use std::path::Path;
 
 /// Reads the attachments that wait, each a text file.
 fn read_files(v: &View) {
-    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
     crate::file_search::round(&|| Some(&v.store), &plain, &|| (), &|| false).unwrap();
 }
 
@@ -54,6 +54,7 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     mail["body"]["content"] = json!(body);
     mail["hasAttachments"] = json!(true);
     mail["attachments"] = json!([{"name":name,"contentBytes":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text)}]);
+    mail["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
     v.store.ingest("z", "files", mail, &[]).unwrap();
     read_files(v);
     v.ui.set_search(word.into());

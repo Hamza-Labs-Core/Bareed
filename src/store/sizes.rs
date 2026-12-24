@@ -117,7 +117,7 @@ mod tests {
         (rows.into_iter().map(|e| e.id).collect(), missing)
     }
     const NO_SIZE: Missing =
-        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false };
+        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
 
     #[test]
     fn mail_of_an_unknown_size_is_told_about_until_the_server_says_it() {

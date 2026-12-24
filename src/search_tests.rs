@@ -797,6 +797,7 @@ fn searching_fifty_thousand_messages_stays_bounded_with_files() {
                 let text = format!("{} {}", texts[i / 10 % texts.len()], if i % 1000 == 0 { "zeppelin" } else { "" });
                 let bytes = base64::engine::general_purpose::STANDARD.encode(text);
                 m["attachments"] = json!([{"name":"notes.txt","contentBytes":bytes}]);
+                m["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
             }
             (format!("{i:06}"), m)
         })
@@ -820,7 +821,7 @@ fn searching_fifty_thousand_messages_stays_bounded_with_files() {
     let queries = ["needle", "update", "zeppelin", "nowhere"];
     let before = queries.map(timed);
     let since = Instant::now();
-    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), false));
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
     crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
     let kept = since.elapsed();
     let after = queries.map(timed);

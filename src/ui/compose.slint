@@ -6,6 +6,7 @@ import { LineEdit, Palette } from "std-widgets.slint";
 import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Icon, TipBubble } from "@maktab_kit/kit.slint";
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
 import { DropDown } from "dropdown.slint";
+import { Keys } from "keys.slint";
 
 export struct ComposeTab {
     id: int,
@@ -104,6 +105,8 @@ export struct ComposeView {
     title: string,
     account-label: string,
     can-switch-account: bool,
+    // The account could be chosen when the draft was opened: its row keeps its height.
+    from-row: bool,
     account-index: int,
     to: string,
     cc: string,
@@ -211,6 +214,11 @@ component RecipientField inherits Rectangle {
     }
 
     changed focus-seq => { input.focus(); }
+    // For a field made just now, which can't tell that it got the keyboard.
+    public function take-keys() {
+        input.focus();
+        root.focused(true);
+    }
     changed value => { root.sync-text(); }
     changed chips => {
         // Pictures arriving later also replace the chips: keep the highlight on its address.
@@ -670,7 +678,10 @@ export component ComposePane inherits Rectangle {
     property <bool> link-focused: false;
     // Another draft in the same pane: typing doesn't go on in its recipients.
     property <int> shown-draft: root.view.session-id;
-    changed shown-draft => { if (root.focused-recipient >= 0) { root.focus-body(); } }
+    changed shown-draft => {
+        root.last-field = root.subject-focused ? 3 : -1;
+        if (root.focused-recipient >= 0) { root.focus-body(); }
+    }
     // A field that is gone can't say that it lost the focus.
     property <bool> cc-bcc-shown: root.view.show-cc-bcc;
     changed cc-bcc-shown => { if (!root.cc-bcc-shown && root.focused-recipient > 0) { root.focused-recipient = -1; } }
@@ -711,7 +722,10 @@ export component ComposePane inherits Rectangle {
     changed tracked-pane-h => { root.report-bounds(); }
     changed tracked-pane-x => { root.report-bounds(); }
     changed tracked-pane-y => { root.report-bounds(); }
-    init => { root.report-bounds(); }
+    init => {
+        root.report-bounds();
+        root.take-keys();
+    }
 
     // Color swatches matching Outlook's standard compose palette.
     property <[{ hex: string, c: color, name: string }]> text-colors: [
@@ -754,6 +768,102 @@ export component ComposePane inherits Rectangle {
         body-keys.focus();
     }
 
+    // One of the fields has the keyboard, not a button.
+    property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
+        || root.subject-focused
+        || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
+
+    // Nothing changes while the message is on its way, nor behind the question
+    // about unsaved changes.
+    property <bool> locked: root.view.busy || root.view.discard-confirm;
+
+    // The question about unsaved changes takes the keyboard, so nothing typed
+    // reaches the message behind it. Its buttons go away with it: whoever had
+    // the keyboard before gets it back, however the question was answered.
+    // 0 to 2 are the recipients, 3 the subject, -1 the text.
+    property <int> asked-from: -1;
+    property <int> question-focus: 0;
+    property <bool> asking: root.view.discard-confirm;
+    changed asking => { if (!root.asking) { root.back-from-question(); } }
+    function focus-field(field: int) {
+        if (field == 0) { root.to-focus-seq += 1; }
+        else if (field == 1 && root.view.show-cc-bcc) { root.cc-focus-seq += 1; }
+        else if (field == 2 && root.view.show-cc-bcc) { root.bcc-focus-seq += 1; }
+        else if (field == 3) { subject-line.focus(); }
+        else { root.focus-body(); }
+    }
+    function back-from-question() {
+        root.focus-field(root.asked-from);
+        root.asked-from = -1;
+    }
+    // Back in the main window from its question about all drafts: to the field
+    // last written in, numbered as above.
+    property <int> last-field: -1;
+    // The same, one higher, for the pane made when the window shows it again.
+    in-out property <int> last-kept;
+    changed last-field => { root.last-kept = root.last-field + 1; }
+    changed editor-focused => { if (root.editor-focused) { root.last-field = -1; } }
+    changed subject-focused => { if (root.subject-focused) { root.last-field = 3; } }
+    changed focused-recipient => { if (root.focused-recipient >= 0) { root.last-field = root.focused-recipient; } }
+    in property <int> focus-tick;
+    changed focus-tick => {
+        if (!root.may-take-keys) { return; }
+        if (root.asking) { root.question-focus += 1; } else { root.focus-field(root.last-field); }
+    }
+
+    // Set by the program when a draft is opened or its tab is chosen: "to" for
+    // a new message or a forward, "text", or "last" for where it was written in before
+    // ("back" when the pane was away since). It waits for a dialog or a menu to close.
+    in-out property <string> focus-ask;
+    in property <bool> may-take-keys: true;
+    // This pane had the keyboard after the list and the search box did.
+    in-out property <bool> writing;
+    // A field of addresses that gets the keyboard as soon as it is made.
+    property <int> wanted-field: -1;
+    property <string> focus-due: root.may-take-keys ? root.focus-ask : "";
+    changed focus-due => { root.take-keys(); }
+    changed in-a-field => { if (root.in-a-field) { root.writing = true; } }
+    function take-keys() {
+        if (root.focus-due == "") { return; }
+        let field = root.focus-ask == "to" ? 0 : root.focus-ask == "last" ? root.last-field
+            : root.focus-ask == "back" ? root.last-kept - 1 : -1;
+        root.focus-ask = "";
+        root.last-field = field;
+        root.writing = true;
+        // A question in the pane takes the keyboard itself.
+        if (root.asking || root.view.key-change-open) { return; }
+        if (field == 0 || ((field == 1 || field == 2) && root.view.show-cc-bcc)) { root.wanted-field = field; }
+        root.focus-field(field);
+        // Nor can the subject.
+        if (field == 3) { root.subject-focused = true; }
+        if (field < 0) {
+            // In a pane made just now the text can't tell by itself.
+            root.editor-focused = true;
+            root.editor-focus-changed(true);
+        }
+    }
+
+    // What the pane leaves to the window: the keys that move between controls,
+    // leave a dialog, open help or the ribbon letters, and Ctrl, Alt and the like.
+    pure function for-the-window(key: string) -> bool {
+        return key == "" || key == Key.Tab || key == Key.Backtab || key == Key.Escape
+            || key == Key.Shift || key == Key.ShiftR || key == Key.Control || key == Key.ControlR
+            || key == Key.Alt || key == Key.AltGr || key == Key.Meta || key == Key.MetaR || key == Key.CapsLock
+            || key == Key.F1 || key == Key.F2 || key == Key.F3 || key == Key.F4 || key == Key.F5 || key == Key.F6
+            || key == Key.F7 || key == Key.F8 || key == Key.F9 || key == Key.F10 || key == Key.F11 || key == Key.F12
+            || key == Key.F13 || key == Key.F14 || key == Key.F15 || key == Key.F16 || key == Key.F17 || key == Key.F18
+            || key == Key.F19 || key == Key.F20 || key == Key.F21 || key == Key.F22 || key == Key.F23 || key == Key.F24;
+    }
+    // Behind the pane is the mail list: a key nothing here used must not
+    // delete, move, flag or open a message there.
+    pure function stops-here(e: KeyEvent) -> bool {
+        if (e.modifiers.alt || e.modifiers.meta || root.for-the-window(e.text)) { return false; }
+        if (!e.modifiers.control || e.text == Key.Backspace || e.text == Key.Delete) { return true; }
+        let letter = Keys.latin(e.text);
+        return e.modifiers.shift ? letter == "v" || letter == "g"
+            : !Toolbar.mac && (letter == "q" || letter == "u");
+    }
+
     // Form-wide keyboard scope: handles Ctrl+Enter (Send/Schedule) and Ctrl+S (Save draft)
     // across both pane and pop-out.
     pane-keys := FocusScope {
@@ -764,6 +874,7 @@ export component ComposePane inherits Rectangle {
         // window's own keys, and Ctrl+S and Ctrl+Enter would stop too.
         focus-on-click: false;
         capture-key-pressed(e) => {
+            root.writing = true;
             if (root.view.key-change-open) {
                 if (e.text == Key.Escape) {
                     root.action("key-change-cancel", "");
@@ -785,18 +896,49 @@ export component ComposePane inherits Rectangle {
                 }
                 return reject;
             }
+            if (root.view.discard-confirm) {
+                if (e.text == Key.Escape) {
+                    if (!e.repeat) { root.action("discard-cancel", ""); }
+                    return accept;
+                }
+                if (e.text == Key.Tab || e.text == Key.Backtab) {
+                    // After a click into a field behind it: back to the question.
+                    if (root.in-a-field) { root.question-focus += 1; return accept; }
+                    return reject;
+                }
+                // Enter and Space press the button that has the keyboard, but a
+                // key held down never answers. Nothing else does anything: it
+                // would write in the message, save it or send it.
+                if ((e.text == Key.Return || e.text == " ") && !e.repeat
+                    && !e.modifiers.control && !e.modifiers.alt) {
+                    if (root.in-a-field) { root.question-focus += 1; return accept; }
+                    return reject;
+                }
+                return accept;
+            }
             if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
-                if (!root.view.busy) {
+                if (!root.locked) {
                     root.action(root.view.scheduling ? "schedule" : "send", "");
                 }
                 return accept;
             }
             if ((e.text == "s" || e.text == "S" || e.text == "س") && e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt) {
-                if (!root.view.busy) {
+                if (!root.locked) {
                     root.action("save", "");
                 }
                 return accept;
             }
+            return reject;
+        }
+        // The buttons of the question take these keys themselves. From anything
+        // else, like a drop-down, they go back to the question.
+        key-pressed(e) => {
+            if (root.view.discard-confirm && !root.view.key-change-open
+                && (e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.Return || e.text == " ")) {
+                root.question-focus += 1;
+                return accept;
+            }
+            if (root.stops-here(e)) { return accept; }
             return reject;
         }
 
@@ -808,9 +950,7 @@ export component ComposePane inherits Rectangle {
         width: parent.width;
         height: parent.height;
         clicked => {
-            if (!root.editor-focused && root.focused-recipient < 0
-                && !root.subject-focused
-                && !(root.view.link-open && root.link-focused) && !(root.view.scheduling && root.schedule-focused)) {
+            if (!root.in-a-field) {
                 root.focus-body();
             }
         }
@@ -891,7 +1031,7 @@ export component ComposePane inherits Rectangle {
                 if root.view.signature: Action {
                     text: @tr("Save");
                     primary: true;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: @tr("Save signature") + (Toolbar.mac ? " (Cmd+Enter)" : " (Ctrl+Enter)");
                     trigger => { root.action("send", ""); }
                 }
@@ -900,7 +1040,7 @@ export component ComposePane inherits Rectangle {
                     ribbon: true; width: self.ribbon-width;
                     icon: Dir.rtl ? Icons.sent-rtl : Icons.sent;
                     primary: true;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: root.view.scheduling
                         ? @tr("Schedule send")
                         : @tr("Send") + (Toolbar.mac ? " (Cmd+Enter)" : " (Ctrl+Enter)");
@@ -910,25 +1050,25 @@ export component ComposePane inherits Rectangle {
                     ribbon: true; width: self.ribbon-width;
                     icon: Icons.clock;
                     text: root.view.scheduling ? @tr("Back") : @tr("Send later");
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: root.view.scheduling ? @tr("Cancel scheduling") : @tr("Schedule send");
                     trigger => { root.action("toggle-schedule", ""); }
                 }
                 if !root.view.signature: Action {
                     text: @tr("Save draft");
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: @tr("Save draft") + (Toolbar.mac ? " (Cmd+S)" : " (Ctrl+S)");
                     trigger => { root.action("save", ""); }
                 }
                 if !root.view.signature: Action {
                     icon: Icons.attach;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: @tr("Attach files");
                     trigger => { root.action("attach", ""); }
                 }
                 if root.signature-choices.length > 0: signature-button := Action {
                     icon: Icons.signature;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: @tr("Signature");
                     trigger => { signature-menu.show({ x: 0px, y: signature-button.height }); }
                     signature-menu := ContextMenuArea {
@@ -949,7 +1089,7 @@ export component ComposePane inherits Rectangle {
                 }
                 Action {
                     icon: Icons.delete;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     hint: root.view.signature ? @tr("Discard changes") : @tr("Discard draft");
                     trigger => { root.action("discard", ""); }
                 }
@@ -969,29 +1109,77 @@ export component ComposePane inherits Rectangle {
         }
 
         // Discard confirmation bar (never silently lose text).
-        if root.view.discard-confirm: Rectangle {
+        if root.view.discard-confirm: question := Rectangle {
             background: Colors.chip;
             height: 40px;
-            FlexboxLayout {
-                flex-direction: Dir.row;
-                flex-wrap: no-wrap;
-                alignment: stretch;
-                cross-axis-alignment: center;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                Label {
-                    text: root.view.signature
-                        ? @tr("Save or discard this signature? Unsaved changes will be lost.")
-                        : @tr("Save or discard this draft? Unsaved changes will be lost.");
-                    font-weight: 600;
-                    font-size: 12.5px;
-                    horizontal-stretch: 1;
-                }
-                Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
-                Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); height: 26px; trigger => { root.action("discard-save", ""); } }
-                Action { text: @tr("Discard"); primary: true; height: 26px; trigger => { root.action("discard-confirm", ""); } }
+            // Tab goes round the three buttons, counted from 0.
+            property <int> at: 0;
+            function go-to(button: int) {
+                question.at = button;
+                if (button == 1) { go-on.focus(); }
+                else if (button == 2) { lose.focus(); }
+                else { save-first.focus(); }
             }
+            FocusScope {
+                width: parent.width;
+                height: parent.height;
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                key-pressed(e) => {
+                    if (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
+                        question.go-to(question.at == 0 ? 2 : question.at - 1);
+                        return accept;
+                    }
+                    if (e.text == Key.Tab) {
+                        question.go-to(question.at == 2 ? 0 : question.at + 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: no-wrap;
+                    alignment: stretch;
+                    cross-axis-alignment: center;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Label {
+                        text: root.view.signature
+                            ? @tr("Save or discard this signature? Unsaved changes will be lost.")
+                            : @tr("Save or discard this draft? Unsaved changes will be lost.");
+                        font-weight: 600;
+                        font-size: 12.5px;
+                        horizontal-stretch: 1;
+                    }
+                    // The same order as in all Maktab apps: save, go on, lose.
+                    save-first := Action { text: root.view.signature ? @tr("Save") : @tr("Save draft"); primary: true; height: 26px; trigger => { root.action("discard-save", ""); } }
+                    go-on := Action { text: @tr("Keep editing"); height: 26px; trigger => { root.action("discard-cancel", ""); } }
+                    lose := Action { text: @tr("Discard"); height: 26px; trigger => { root.action("discard-confirm", ""); } }
+                }
+            }
+            // The second click of a double-click must not answer a question
+            // nobody has read. The keys work at once. The same for the question
+            // about another message.
+            property <bool> readable;
+            property <int> asked-about: root.view.session-id;
+            changed asked-about => {
+                question.readable = false;
+                root.asked-from = -1;
+                question.go-to(0);
+            }
+            property <int> focus-asked: root.question-focus;
+            changed focus-asked => { question.go-to(0); }
+            init => {
+                root.asked-from = root.subject-focused ? 3 : root.focused-recipient;
+                question.go-to(0);
+            }
+            Timer {
+                interval: 500ms;
+                running: !question.readable;
+                triggered => { question.readable = true; }
+            }
+            TouchArea { enabled: !question.readable; }
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
         }
 
@@ -1021,14 +1209,14 @@ export component ComposePane inherits Rectangle {
                     Label { text: @tr("Send at:"); font-weight: 600; font-size: 12px; }
                     DropDown {
                         width: 160px;
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         model: root.schedule-preset-labels;
                         index: root.view.schedule-preset == "Monday 08:00" ? 1
                             : root.view.schedule-preset == "Custom" ? 2
                             : 0;
                         label: @tr("When (local time)");
                         picked(at, _) => {
-                            if (!root.view.busy) {
+                            if (!root.locked) {
                                 root.field-edited(
                                     "schedule-preset",
                                     at == 1 ? "Monday 08:00"
@@ -1040,7 +1228,7 @@ export component ComposePane inherits Rectangle {
                     }
                     LineEdit {
                         horizontal-stretch: 1;
-                        read-only: root.view.busy;
+                        read-only: root.locked;
                         property <string> shown-value: root.view.schedule-custom;
                         text: self.shown-value;
                         changed shown-value => {
@@ -1054,7 +1242,7 @@ export component ComposePane inherits Rectangle {
                         accessible-label: @tr("Custom date and time (YYYY-MM-DD HH:MM)");
                         init => { root.schedule-focused = false; }
                         changed has-focus => { root.schedule-focused = self.has-focus; }
-                        edited(s) => { if (!root.view.busy) { root.field-edited("schedule-custom", s); } }
+                        edited(s) => { if (!root.locked) { root.field-edited("schedule-custom", s); } }
                     }
                 }
                 if root.view.schedule-note != "": Label {
@@ -1075,19 +1263,29 @@ export component ComposePane inherits Rectangle {
                     flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 6px; height: 30px;
                     Label { text: @tr("From"); color: Colors.muted; width: 66px; font-weight: 500; }
                     DropDown {
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         model: root.account-choices;
                         index: root.view.account-index;
                         label: @tr("From account");
                         picked(at, _) => {
-                            if (!root.view.busy) { root.switch-account(at); }
+                            if (!root.locked) { root.switch-account(at); }
                             // The message may stay with the account it had.
                             self.follow();
                         }
                         done => { root.back-to-text(); }
                     }
                 }
-                if (!root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
+                // As high as the choice of the account it takes the place of when a save
+                // begins: someone may be typing below.
+                if root.view.from-row && !root.view.can-switch-account && root.account-choices.length > 1: Label {
+                    text: @tr("From: {}", root.view.account-label);
+                    color: Colors.muted;
+                    font-size: 11.5px;
+                    height: 30px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if (root.view.from-row ? root.account-choices.length <= 1 : !root.view.can-switch-account || root.account-choices.length <= 1) && root.view.account-label != "": Label {
                     text: root.view.signature ? @tr("Signature for {}", root.view.account-label) : @tr("From: {}", root.view.account-label);
                     color: Colors.muted;
                     font-size: 11.5px;
@@ -1101,23 +1299,24 @@ export component ComposePane inherits Rectangle {
                         chips: root.to-chips;
                         field-index: 0;
                         focus-seq: root.to-focus-seq;
-                        busy: root.view.busy;
+                        init => { if (root.wanted-field == 0) { self.take-keys(); } }
+                        busy: root.locked;
                         value: root.view.to;
                         max-field-height: root.max-recipients-height;
                         placeholder: @tr("Recipients");
                         focused(active) => {
-                            if (active) { root.focused-recipient = 0; }
+                            if (active) { root.focused-recipient = 0; root.wanted-field = -1; }
                             else if (root.focused-recipient == 0) { root.focused-recipient = -1; }
                             root.recipient-focus(0, active);
                         }
                         suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(0, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.to-focus-seq += 1; }
-                        edited(s) => { if (!root.view.busy) { root.field-edited("to", s); } }
+                        edited(s) => { if (!root.locked) { root.field-edited("to", s); } }
                     }
                     Action {
                         text: root.view.show-cc-bcc ? @tr("Hide Cc/Bcc") : @tr("Cc/Bcc");
                         height: 26px;
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         trigger => { root.action("toggle-cc-bcc", ""); }
                     }
                 }
@@ -1138,17 +1337,18 @@ export component ComposePane inherits Rectangle {
                         chips: root.cc-chips;
                         field-index: 1;
                         focus-seq: root.cc-focus-seq;
-                        busy: root.view.busy;
+                        init => { if (root.wanted-field == 1) { self.take-keys(); } }
+                        busy: root.locked;
                         value: root.view.cc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) { root.focused-recipient = 1; }
+                            if (active) { root.focused-recipient = 1; root.wanted-field = -1; }
                             else if (root.focused-recipient == 1) { root.focused-recipient = -1; }
                             root.recipient-focus(1, active);
                         }
                         suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(1, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.cc-focus-seq += 1; }
-                        edited(s) => { if (!root.view.busy) { root.field-edited("cc", s); } }
+                        edited(s) => { if (!root.locked) { root.field-edited("cc", s); } }
                     }
                 }
                 if root.view.show-cc-bcc && root.view.autocomplete-field == 1 && root.autocomplete-items.length > 0: AutocompleteDropdown {
@@ -1168,17 +1368,18 @@ export component ComposePane inherits Rectangle {
                         chips: root.bcc-chips;
                         field-index: 2;
                         focus-seq: root.bcc-focus-seq;
-                        busy: root.view.busy;
+                        init => { if (root.wanted-field == 2) { self.take-keys(); } }
+                        busy: root.locked;
                         value: root.view.bcc;
                         max-field-height: root.max-recipients-height;
                         focused(active) => {
-                            if (active) { root.focused-recipient = 2; }
+                            if (active) { root.focused-recipient = 2; root.wanted-field = -1; }
                             else if (root.focused-recipient == 2) { root.focused-recipient = -1; }
                             root.recipient-focus(2, active);
                         }
                         suggestion-key(key, ctrl, shift, alt) => { root.recipient-key(2, key, ctrl, shift, alt) }
                         remove(fi, addr) => { root.remove-recipient(fi, addr); root.bcc-focus-seq += 1; }
-                        edited(s) => { if (!root.view.busy) { root.field-edited("bcc", s); } }
+                        edited(s) => { if (!root.locked) { root.field-edited("bcc", s); } }
                     }
                 }
                 if root.view.show-cc-bcc && root.view.autocomplete-field == 2 && root.autocomplete-items.length > 0: AutocompleteDropdown {
@@ -1193,10 +1394,10 @@ export component ComposePane inherits Rectangle {
                 FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
                     Label { text: root.view.signature ? @tr("Name") : @tr("Subject"); color: Colors.muted; width: 66px; font-weight: 500; }
-                    LineEdit {
+                    subject-line := LineEdit {
                         horizontal-stretch: 1;
                         horizontal-alignment: Dir.start;
-                        read-only: root.view.busy;
+                        read-only: root.locked;
                         property <string> shown-value: root.view.subject;
                         text: self.shown-value;
                         changed shown-value => {
@@ -1209,7 +1410,7 @@ export component ComposePane inherits Rectangle {
                         placeholder-text: root.view.signature ? @tr("Name this signature") : @tr("Add a subject");
                         accessible-label: root.view.signature ? @tr("Name") : @tr("Subject");
                         changed has-focus => { root.subject-focused = self.has-focus; }
-                        edited(s) => { if (!root.view.busy) { root.field-edited("subject", s); } }
+                        edited(s) => { if (!root.locked) { root.field-edited("subject", s); } }
                     }
                 }
             }
@@ -1230,13 +1431,13 @@ export component ComposePane inherits Rectangle {
 
                     FormatButton {
                         shape: EditIcons.undo; directional: true;
-                        enabled: !root.view.busy && root.view.fmt.can-undo;
+                        enabled: !root.locked && root.view.fmt.can-undo;
                         hint: @tr("Undo") + (Toolbar.mac ? " (Cmd+Z)" : " (Ctrl+Z)");
                         trigger => { root.action("undo", ""); }
                     }
                     FormatButton {
                         shape: EditIcons.redo; directional: true;
-                        enabled: !root.view.busy && root.view.fmt.can-redo;
+                        enabled: !root.locked && root.view.fmt.can-redo;
                         hint: @tr("Redo") + (Toolbar.mac ? " (Cmd+Y)" : " (Ctrl+Y)");
                         trigger => { root.action("redo", ""); }
                     }
@@ -1245,7 +1446,7 @@ export component ComposePane inherits Rectangle {
                     DropDown {
                         width: 118px;
                         height: 26px;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         model: [@tr("Default"), "Alexandria", "Arial", "Georgia", "Tahoma", "Times New Roman", "Courier New"];
                         value: root.view.fmt.font-family == "" ? @tr("Default") : root.view.fmt.font-family;
                         label: @tr("Font");
@@ -1255,7 +1456,7 @@ export component ComposePane inherits Rectangle {
                     DropDown {
                         width: 62px;
                         height: 26px;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         model: ["10", "12", "14", "16", "18", "20", "24", "28", "36"];
                         value: root.view.fmt.font-size > 0 ? ("" + root.view.fmt.font-size) : "14";
                         label: @tr("Font size");
@@ -1264,13 +1465,13 @@ export component ComposePane inherits Rectangle {
                     }
                     FormatButton {
                         label-text: "A-";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Decrease font size") + (Toolbar.mac ? " (Cmd+[)" : " (Ctrl+[)");
                         trigger => { root.action("shrink-font", ""); }
                     }
                     FormatButton {
                         label-text: "A+";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Increase font size") + (Toolbar.mac ? " (Cmd+])" : " (Ctrl+])");
                         trigger => { root.action("grow-font", ""); }
                     }
@@ -1278,35 +1479,35 @@ export component ComposePane inherits Rectangle {
                     // Inline styles
                     FormatButton {
                         shape: FormatIcons.bold;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.bold;
                         hint: @tr("Bold") + (Toolbar.mac ? " (Cmd+B)" : " (Ctrl+B)");
                         trigger => { root.action("bold", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.italic;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.italic;
                         hint: @tr("Italic") + (Toolbar.mac ? " (Cmd+I)" : " (Ctrl+I)");
                         trigger => { root.action("italic", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.underline;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.underline;
                         hint: @tr("Underline") + (Toolbar.mac ? " (Cmd+U)" : " (Ctrl+U)");
                         trigger => { root.action("underline", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.strikethrough;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.strikethrough;
                         hint: @tr("Strikethrough");
                         trigger => { root.action("strike", ""); }
                     }
                     FormatButton {
                         label-text: "</>";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.code;
                         hint: @tr("Code");
                         trigger => { root.action("code", ""); }
@@ -1315,7 +1516,7 @@ export component ComposePane inherits Rectangle {
                     // Text colour & highlight pickers
                     FormatButton {
                         label-text: "A";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.color-picker-open;
                         indicator-color: root.view.fmt.has-color ? root.view.fmt.color : Colors.ink;
                         hint: @tr("Font colour");
@@ -1326,7 +1527,7 @@ export component ComposePane inherits Rectangle {
                     }
                     FormatButton {
                         label-text: "ab";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.highlight-picker-open;
                         indicator-color: root.view.fmt.has-highlight ? root.view.fmt.highlight : #fff100;
                         hint: @tr("Highlight colour");
@@ -1339,27 +1540,27 @@ export component ComposePane inherits Rectangle {
                     // Lists & Indent
                     FormatButton {
                         shape: FormatIcons.bullets; directional: true;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.bullets;
                         hint: @tr("Bulleted list") + (Toolbar.mac ? " (Cmd+Shift+L)" : " (Ctrl+Shift+L)");
                         trigger => { root.action("bullets", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.numbering; directional: true;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.numbers;
                         hint: @tr("Numbered list") + (Toolbar.mac ? " (Cmd+Shift+O)" : " (Ctrl+Shift+O)");
                         trigger => { root.action("numbers", ""); }
                     }
                     FormatButton {
                         label-text: "⇤";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Decrease indent") + " (Shift+Tab)";
                         trigger => { root.action("outdent", ""); }
                     }
                     FormatButton {
                         label-text: "⇥";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Increase indent") + " (Tab)";
                         trigger => { root.action("indent", ""); }
                     }
@@ -1367,42 +1568,42 @@ export component ComposePane inherits Rectangle {
                     // Alignment & Direction
                     FormatButton {
                         shape: FormatIcons.align-start; directional: false;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.align == "left";
                         hint: @tr("Align left") + (Toolbar.mac ? " (Cmd+L)" : " (Ctrl+L)");
                         trigger => { root.action("align-left", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.align-center;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.align == "center";
                         hint: @tr("Align center") + (Toolbar.mac ? " (Cmd+E)" : " (Ctrl+E)");
                         trigger => { root.action("align-center", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.align-end; directional: false;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.align == "right";
                         hint: @tr("Align right") + (Toolbar.mac ? " (Cmd+R)" : " (Ctrl+R)");
                         trigger => { root.action("align-right", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.justify;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.align == "justify";
                         hint: @tr("Justify") + (Toolbar.mac ? " (Cmd+J)" : " (Ctrl+J)");
                         trigger => { root.action("align-justify", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.paragraph-ltr;
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         selected: root.view.fmt.dir == "ltr";
                         hint: @tr("Left-to-right text direction");
                         trigger => { root.action("dir-ltr", ""); }
                     }
                     FormatButton {
                         shape: FormatIcons.paragraph-rtl;
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         selected: root.view.fmt.dir == "rtl";
                         hint: @tr("Right-to-left text direction");
                         trigger => { root.action("dir-rtl", ""); }
@@ -1411,27 +1612,27 @@ export component ComposePane inherits Rectangle {
                     // Quote, HR, Link, Pictures, Clear formatting, Proofing, Plain text
                     FormatButton {
                         label-text: "❝";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.fmt.quote;
                         hint: @tr("Quote");
                         trigger => { root.action("quote", ""); }
                     }
                     FormatButton {
                         label-text: "—";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Insert horizontal line");
                         trigger => { root.action("hr", ""); }
                     }
                     FormatButton {
                         shape: InsertIcons.link;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         selected: root.view.link-open;
                         hint: @tr("Insert link") + (Toolbar.mac ? " (Cmd+K)" : " (Ctrl+K)");
                         trigger => { root.action("toggle-link", ""); }
                     }
                     FormatButton {
                         shape: InsertIcons.image;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Insert picture");
                         trigger => { root.action("insert-picture", ""); }
                     }
@@ -1439,19 +1640,19 @@ export component ComposePane inherits Rectangle {
                         icon: Icons.paste;
                         height: 28px;
                         min-btn-width: 30px;
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Paste picture");
                         trigger => { root.action("paste-picture", ""); }
                     }
                     FormatButton {
                         label-text: "Tx";
-                        enabled: !root.view.busy && !root.view.fmt.plain-text;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
                         hint: @tr("Clear formatting") + (Toolbar.mac ? " (Cmd+Space)" : " (Ctrl+Space)");
                         trigger => { root.action("clear", ""); }
                     }
                     FormatButton {
                         label-text: root.view.fmt.plain-text ? @tr("Rich") : @tr("Plain");
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         selected: root.view.fmt.plain-text;
                         hint: root.view.fmt.plain-text ? @tr("Switch to formatted HTML") : @tr("Switch to plain text");
                         trigger => { root.action("toggle-plain", ""); }
@@ -1459,7 +1660,7 @@ export component ComposePane inherits Rectangle {
                     DropDown {
                         width: 96px;
                         height: 26px;
-                        enabled: !root.view.busy;
+                        enabled: !root.locked;
                         model: root.spell-lang-labels;
                         index: root.view.fmt.spell-lang == "en" ? 1
                             : root.view.fmt.spell-lang == "ar" ? 2
@@ -1467,7 +1668,7 @@ export component ComposePane inherits Rectangle {
                             : 0;
                         label: @tr("Proofing language");
                         picked(at, _) => {
-                            if (!root.view.busy) {
+                            if (!root.locked) {
                                 root.action("spell-lang",
                                     at == 1 ? "en"
                                     : at == 2 ? "ar"
@@ -1582,8 +1783,8 @@ export component ComposePane inherits Rectangle {
                         accessible-label: @tr("Message body");
                         accessible-description: root.view.accessible-format;
                         accessible-value: root.view.accessible-text;
-                        accessible-enabled: !root.view.busy;
-                        accessible-action-set-value(v) => { if (!root.view.busy) { root.editor-set-value(v); } }
+                        accessible-enabled: !root.locked;
+                        accessible-action-set-value(v) => { if (!root.locked) { root.editor-set-value(v); } }
                         accessible-action-set-selection-offsets(a, f) => { root.editor-set-selection(a, f); }
 
                         // Visually transparent multiline TextInput exposed to Slint's AccessKit
@@ -1824,7 +2025,7 @@ export component ComposePane inherits Rectangle {
                 Action {
                     text: @tr("Remove quoted message");
                     height: 24px;
-                    enabled: !root.view.busy;
+                    enabled: !root.locked;
                     trigger => { root.action("remove-quote", ""); }
                 }
             }
@@ -1856,7 +2057,7 @@ export component ComposePane inherits Rectangle {
                                 text: "×";
                                 height: 20px;
                                 min-btn-width: 20px;
-                                enabled: !root.view.busy;
+                                enabled: !root.locked;
                                 hint: @tr("Remove {}", f.name);
                                 trigger => { root.remove-file(f.id); }
                             }
@@ -2067,6 +2268,21 @@ export component ComposeWindow inherits Window {
     callback editor-set-selection(int, int);
     callback remove-file(string);
     callback apply-spell(string);
+
+    // The app menu of macOS. Without one, Slint adds its own, and its Quit
+    // asks nothing.
+    in property <bool> app-menu;
+    callback ask-to-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: @tr("Bareed");
+            MenuItem {
+                title: @tr("Quit Bareed");
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
 
     title: root.view.title != "" ? root.view.title : @tr("New message");
     preferred-width: 820px;

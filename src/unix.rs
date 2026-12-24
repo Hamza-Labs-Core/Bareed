@@ -136,12 +136,18 @@ pub fn sync_theme(ui: &Desktop) {
     if preferred.is_none() { poll_theme(ui); }
 }
 
+/// macOS tells its windows about a new system theme at once; asking the window
+/// starts no program. Elsewhere only the Kit's answer counts (`show_look`).
 fn poll_theme(ui: &Desktop) {
-    if ui.get_theme_mode() != "System" { return; }
+    if !cfg!(target_os = "macos") || ui.get_theme_mode() != "System" { return; }
     if let Some(Some(theme)) = ui.window().with_winit_window(|w| w.theme()) {
         let dark = theme == Theme::Dark;
         SYSTEM_DARK.with(|c| c.set(dark));
-        if ui.get_dark() != dark { ui.set_dark(dark); }
+        if ui.get_dark() != dark {
+            ui.set_dark(dark);
+            crate::compose_pane::sync_theme(dark, ui.get_rtl());
+            crate::viewer_pane::sync_look();
+        }
     }
 }
 

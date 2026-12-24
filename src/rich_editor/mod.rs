@@ -2469,6 +2469,15 @@ impl RichDocument {
         let _ = self.try_ime_commit(committed);
     }
 
+    /// Keeps the word that the input method has not finished, as if it were. True if there
+    /// was one. A document that would be too large stays as it is.
+    pub fn ime_finish(&mut self) -> std::result::Result<bool, &'static str> {
+        let Some(text) = self.ime.as_ref().map(|ime| ime.text.clone()) else {
+            return Ok(false);
+        };
+        self.try_ime_commit(&text).map(|()| true)
+    }
+
     /// Cancels an active IME composition and restores the pre-composition document,
     /// bumping `revision` so cached layout and accessibility text immediately repaint (Q6).
     pub fn ime_cancel(&mut self) {
