@@ -468,6 +468,9 @@ fn keep(s: &Store, account: &str, m: &Meeting, old: Option<Value>, message: &str
     // And those the same file moves or cancels.
     for one in &m.changed {
         let old = kept(s, account, one)?;
+        if old.as_ref().is_some_and(|e| e["sequence"].as_i64().unwrap_or(0) > one.sequence) {
+            continue;
+        }
         if one.cancelled {
             take_out(s, account, one, old)?;
         } else {
@@ -535,7 +538,8 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
     let named = |list: &[Person], p: &Person| list.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address));
     let gone: Vec<Person> = before.iter().filter(|p| !named(&now, p)).cloned().collect();
     let same = ["subject", "start", "end", "isAllDay", "location"].iter().all(|f| old[*f] == event[*f]);
-    let news = !now.is_empty() && !(same && gone.is_empty() && now.iter().all(|p| named(&before, p)));
+    // Saved again after an unclear delivery, it goes to everyone once more.
+    let news = !now.is_empty() && !(old["unclear"] != true && same && gone.is_empty() && now.iter().all(|p| named(&before, p)));
     let deliver = |event: &Value, people: &[Person], cancel: bool| -> Result<Option<String>> {
         let subject: String = val(event, "/subject").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let title = match (cancel, sequence) {
@@ -585,6 +589,9 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
         }
         let record = event.clone();
         let warning = deliver(&record, &now, false)?;
+        if warning.is_some() {
+            event["unclear"] = json!(true);
+        }
         let all: Vec<String> = warning.into_iter().chain(dismiss(true)?).collect();
         return Ok((!all.is_empty()).then(|| all.join(" ")));
     }

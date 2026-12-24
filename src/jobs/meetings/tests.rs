@@ -224,16 +224,21 @@ fn an_invitation_one_address_refuses_is_kept_with_the_id_the_others_got() {
     let (_, first) = b.sent();
     let events = b.s.events(&b.id).unwrap();
     assert_eq!((events.len(), b.count(), val(&events[0], "/iCalUId")), (1, 1, first.uid.clone()));
-    // The next save is an update of the same meeting, and the address no
-    // server takes can be left out of it.
+    // Saved again as it is, it goes out again as the same meeting.
+    let mut same = review(9, "ann@example.test, refused@example.test");
+    same["id"] = events[0]["id"].clone();
+    item(&b, same).unwrap();
+    assert_eq!((b.count(), b.sent().1.uid == first.uid, b.sent().1.sequence), (2, true, 1));
+    // The address no server takes can be left out of the next one.
     let mut again = review(11, "ann@example.test");
     again["id"] = events[0]["id"].clone();
     let done = item(&b, again).unwrap();
     assert!(val(&done, "/note").contains("refused@example.test"), "{done}");
     let (_, update) = b.sent();
-    assert_eq!((update.method.as_str(), update.uid == first.uid, update.sequence), ("REQUEST", true, 1));
+    assert_eq!((update.method.as_str(), update.uid == first.uid, update.sequence), ("REQUEST", true, 2));
     let events = b.s.events(&b.id).unwrap();
-    assert_eq!((events.len(), val(&events[0], "/iCalUId") == first.uid, events[0]["sequence"].clone()), (1, true, json!(1)));
+    assert_eq!((events.len(), val(&events[0], "/iCalUId") == first.uid, events[0]["sequence"].clone()), (1, true, json!(2)));
+    assert!(events[0]["unclear"].is_null());
     assert_eq!(events[0]["attendees"].as_array().unwrap().len(), 1);
 }
 
