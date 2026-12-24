@@ -307,6 +307,39 @@ fn a_picked_message_moved_elsewhere_leaves_the_selection_and_the_rest_stay() {
     assert_eq!(v.w.selected_messages(), (1, 0));
 }
 
+/// Starred lists what is flagged, a search of all folders whatever matches:
+/// a picked message leaves the selection when it is unflagged, or moved.
+#[test]
+fn picked_mail_leaves_the_selection_in_starred_and_in_a_search_of_all_folders() {
+    let _l = english();
+    for starred in [true, false] {
+        let mut v = long_list();
+        if starred {
+            for i in 0..65 {
+                v.store.mail_action("a", &format!("m{i:02}"), json!({"type":"flag"})).unwrap();
+            }
+            v.w.set_test_folder("@star");
+        } else {
+            v.ui.set_search_scope("All folders".into());
+            v.ui.set_search("Item".into());
+            v.w.search(&v.ui).unwrap();
+        }
+        again(&mut v);
+        assert_eq!(v.rows()[..3], ["m64", "m63", "m62"], "starred {starred}");
+        v.w.pick(0, &v.ui).unwrap();
+        v.w.pick_with(1, true, false, &v.ui).unwrap();
+        v.w.pick_with(2, true, false, &v.ui).unwrap();
+        // Read again with nothing changed, they all stay.
+        again(&mut v);
+        assert_eq!(v.w.selected_messages().0, 3, "starred {starred}");
+        let change = if starred { json!({"type":"unflag"}) } else { json!({"type":"move","value":"Trash"}) };
+        v.store.mail_action("a", "m63", change).unwrap();
+        again(&mut v);
+        assert_eq!(v.w.selected_messages().0, 2, "starred {starred}");
+        assert_eq!(ticked(&v), ["m64", "m62"], "starred {starred}");
+    }
+}
+
 /// The message shown is unticked while the other one picked is on another
 /// page: nothing may act on the one taken out.
 #[test]
