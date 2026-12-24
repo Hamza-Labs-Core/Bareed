@@ -2532,9 +2532,12 @@ impl Workspace {
             .map(|(name, addr, eligible)| {
                 let pol = self.autocomplete_avatar_policy(addr, *eligible);
                 let av = self.resolve_ui_avatar(&acct, name, addr, &pol);
+                let (local, domain) = crate::bidi::address_parts(addr);
                 AutocompleteItem {
                     name: name.clone().into(),
                     address: addr.clone().into(),
+                    local: local.into(),
+                    domain: domain.into(),
                     avatar_photo: av.slint_image(),
                     has_avatar_photo: av.photo.is_some(),
                     avatar_initials: av.initials.as_str().into(),

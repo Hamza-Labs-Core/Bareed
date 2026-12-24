@@ -377,9 +377,13 @@ export struct RecipientChip {
     avatar-fg: color,
 }
 
+// `local` and `domain` are the two parts of the address, the second from the
+// @ on.
 export struct AutocompleteItem {
     name: string,
     address: string,
+    local: string,
+    domain: string,
     avatar-photo: image,
     has-avatar-photo: bool,
     avatar-initials: string,
@@ -540,6 +544,40 @@ export component RecipientChipBar inherits FlexboxLayout {
     @children
 }
 
+// An address that is shortened before the @, never after it: the domain tells
+// who really writes. One too long for the whole line shows its end.
+export component AddressLine inherits Rectangle {
+    in property <string> local;
+    in property <string> domain;
+    in property <color> ink;
+    in property <length> size;
+    // The room it takes with nothing left of the part before the @.
+    out property <length> least: whole.preferred-width + (root.local == "" ? 0px : dots.preferred-width);
+    property <bool> cut: whole.preferred-width > root.width;
+    preferred-width: front.preferred-width + whole.preferred-width;
+    preferred-height: whole.preferred-height;
+    clip: true;
+    front := Label {
+        x: Dir.rtl ? parent.width - self.width - tail.width : 0px;
+        width: root.cut ? 0px : min(self.preferred-width, root.width - tail.width); height: parent.height;
+        visible: !root.cut;
+        text: root.local; color: root.ink; font-size: root.size; overflow: elide; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
+    }
+    dots := Label {
+        x: 0px; height: parent.height; visible: root.cut;
+        text: "…"; color: root.ink; font-size: root.size; vertical-alignment: center; accessible-role: none;
+    }
+    tail := Rectangle {
+        x: Dir.rtl || root.cut ? parent.width - self.width : front.width;
+        width: root.cut ? max(0px, root.width - dots.preferred-width) : whole.preferred-width; height: parent.height;
+        clip: true;
+        whole := Label {
+            x: parent.width - self.width; width: self.preferred-width; height: parent.height;
+            text: root.domain; color: root.ink; font-size: root.size; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
+        }
+    }
+}
+
 export component AutocompleteDropdown inherits Rectangle {
     in property <[AutocompleteItem]> items;
     in property <int> field-index;
@@ -609,7 +647,7 @@ export component AutocompleteDropdown inherits Rectangle {
                     horizontal-stretch: 1;
                     spacing: 0px;
                     Label { text: sug.name; font-size: 12px; font-weight: 600; horizontal-alignment: Dir.rtl ? right : left; }
-                    Label { text: sug.address; font-size: 11px; color: Colors.muted; horizontal-alignment: Dir.rtl ? right : left; }
+                    AddressLine { local: sug.local; domain: sug.domain; size: 11px; ink: Colors.muted; }
                 }
                 if Dir.rtl: VerticalLayout {
                     alignment: center;

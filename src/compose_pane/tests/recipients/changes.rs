@@ -314,6 +314,49 @@ fn suggestions_do_not_outlive_the_field() {
 }
 
 #[test]
+fn a_long_address_among_the_suggestions_always_shows_its_domain() {
+    let _lock = lock_ui_test();
+    let addresses = [
+        ("ann@evil-domain.test".to_owned(), true),
+        (format!("ann.{}@evil-domain.test", "security.bank.example.team.".repeat(8).trim_end_matches('.')), true),
+        // The end of a domain is what counts.
+        (format!("ann@{}evil-domain.test", "security.bank.example.".repeat(12)), false),
+    ];
+    for rtl in [false, true] {
+        for (field, name) in [(0, "to"), (1, "cc"), (2, "bcc")] {
+            let mut whole = None;
+            for (address, fits) in &addresses {
+                let d = Draft::to("", rtl);
+                if field > 0 {
+                    handle_action(d.id, "toggle-cc-bcc", "");
+                    d.tick();
+                }
+                handle_recipient_focus(d.id, field, true);
+                handle_field_edited(d.id, name, "ann");
+                suggest(&d, field, "ann", &[address.as_str()]);
+                assert!(list_open(&d), "{name}");
+                let one = |id: &str| {
+                    let e = ElementHandle::find_by_element_id(&d.win, id).next().unwrap();
+                    (e.absolute_position().x, e.absolute_position().x + e.size().width)
+                };
+                let [tail, domain] = ["AddressLine::tail", "AddressLine::whole"].map(one);
+                let near = |a: f32, b: f32| (a - b).abs() < 1.;
+                assert!(tail.0 >= 0. && tail.1 <= 640., "{name} {address}: {tail:?}");
+                assert!(near(domain.1, tail.1), "{name} {address}: its end shows: {domain:?} in {tail:?}");
+                assert_eq!(near(domain.0, tail.0), *fits, "{name} {address}: {domain:?} in {tail:?}");
+                if *fits {
+                    let width = tail.1 - tail.0;
+                    assert!(width > 50. && near(*whole.get_or_insert(width), width), "{name} {address}: {width}");
+                }
+                // What is picked is the whole address.
+                handle_pick_autocomplete(d.id, field as usize, address);
+                assert!(combined(&d, field as usize).contains(address.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
 fn suggestions_stay_with_their_draft_in_the_pane() {
     let _lock = lock_ui_test();
     slint::platform::set_platform(Box::new(Headless)).ok();

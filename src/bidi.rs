@@ -248,6 +248,14 @@ pub fn safe_address(addr: &str) -> String {
     }
 }
 
+/// The two parts of an address, each made safe: before the last `@`, and from
+/// it on, which tells where mail really goes or comes from.
+pub fn address_parts(addr: &str) -> (String, String) {
+    let clean = strip_bidi_controls(addr);
+    let (local, domain) = clean.split_at(clean.rfind('@').unwrap_or(clean.len()));
+    (safe_address(local), safe_address(domain))
+}
+
 /// Sanitizes and isolates each sender in a `"; "`-joined conversation sender list.
 pub fn safe_sender_list(text: &str) -> String {
     if text.is_empty() {
