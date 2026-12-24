@@ -537,7 +537,8 @@ fn the_server_is_offered_only_while_mail_is_missing_and_searched_only_when_asked
     v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")],"more":false})), &v.ui).unwrap();
     assert_eq!(v.ui.get_server_search(), "done");
     assert!(v.ui.get_server_note().contains("On the server, not on this computer"));
-    let shown: Vec<_> = v.ui.get_server_mail().iter().map(|m| (m.sender.to_string(), m.subject.to_string(), m.unread)).collect();
+    let plain = crate::bidi::strip_bidi_controls;
+    let shown: Vec<_> = v.ui.get_server_mail().iter().map(|m| (plain(&m.sender), plain(&m.subject), m.unread)).collect();
     assert_eq!(shown, [("Ann".to_owned(), "Launch budget".to_owned(), true)]);
 
     // Another search starts over, and a late answer is not taken for it.
@@ -602,6 +603,11 @@ fn a_message_opened_from_the_server_is_read_even_when_the_list_leaves_it_out() {
         assert_eq!(v.ui.get_subject(), subject);
         assert_eq!(v.ui.get_server_mail().row_count(), 0);
         assert_eq!(v.rows().contains(&"n".to_owned()), subject.contains("Launch"));
+        // It stays open when the same list is read again.
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!((v.w.selected_id.as_str(), v.ui.get_subject().as_str()), ("n", subject));
         // Another message of the list is opened as always.
         let other = v.w.entries.iter().position(|e| e.id == "a").unwrap();
         v.w.pick(other, &v.ui).unwrap();

@@ -6222,7 +6222,7 @@ impl Workspace {
         let mut v = v;
         let force_retranslate = std::mem::take(&mut self.retranslating_detail);
         let retained = i == usize::MAX
-            && self.retained_open_mail()
+            && (self.retained_open_mail() || self.awaited_from_server(&v))
             && v.is_object()
             && !val(&v, "/id").is_empty();
         let has_target = self.entries.get(i).is_some() || retained;

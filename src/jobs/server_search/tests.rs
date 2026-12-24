@@ -114,7 +114,7 @@ fn only_the_headers_of_the_newest_fifty_of_all_folders_are_read() {
     assert_eq!((remotes(&found).len(), &found["more"], &found["partly"]), (50, &json!(true), &json!(false)));
     // The folder looked in last has the newest mail.
     let newest: HashSet<String> =
-        (200..240).map(|uid| remote_key("Archive", 42, uid)).chain((130..140).map(|uid| remote_key("INBOX", 42, uid))).collect();
+        (200..240).map(|uid| remote_key("Archive", 99, uid)).chain((130..140).map(|uid| remote_key("INBOX", 42, uid))).collect();
     assert_eq!(remotes(&found).into_iter().collect::<HashSet<_>>(), newest);
     let server = state.lock().unwrap();
     let read: usize = server
@@ -141,8 +141,8 @@ fn old_mail_moved_into_a_folder_lately_hides_no_newer_mail() {
     stop(token);
     let remotes = remotes(&found);
     assert_eq!((remotes.len(), &found["more"]), (50, &json!(true)));
-    assert_eq!(remotes[0], remote_key("Archive", 42, 5));
-    assert!(remotes.contains(&remote_key("Archive", 42, 449)) && !remotes.contains(&remote_key("Archive", 42, 300)));
+    assert_eq!(remotes[0], remote_key("Archive", 99, 5));
+    assert!(remotes.contains(&remote_key("Archive", 99, 449)) && !remotes.contains(&remote_key("Archive", 99, 300)));
 }
 
 #[test]

@@ -268,6 +268,19 @@ impl Workspace {
         true
     }
 
+    /// Whether `v` is the message opened from the server that the reading pane
+    /// waits for, without a row in the list.
+    pub(super) fn awaited_from_server(&self, v: &Value) -> bool {
+        let id = &self.on_server.opened;
+        !id.is_empty()
+            && self.section == "Mail"
+            && v["id"] == *id
+            && self.selected_id == *id
+            && self.auto_read_keep.as_ref().is_some_and(|(account, kept, page, _)| {
+                *account == self.current().id && kept == id && *page == self.page
+            })
+    }
+
     fn draw_on_server(&self, ui: &Desktop) {
         let found = &self.on_server;
         let hits = found.hits.len() as i64;
