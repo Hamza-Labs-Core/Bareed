@@ -314,15 +314,19 @@ fn an_older_answer_never_replaces_a_later_one() {
 
 /// Ann's weekly meeting in a zone only her file knows, with one date moved.
 fn series(sequence: i64) -> String {
+    weekly("REQUEST", sequence, &[("20270309T100000", "RRULE:FREQ=WEEKLY;COUNT=6\r\n"),
+        ("20270317T150000", "RECURRENCE-ID;TZID=Ann's own:20270316T100000\r\n")])
+}
+/// A file about that meeting: the start of each part, and its own lines.
+fn weekly(method: &str, sequence: i64, parts: &[(&str, &str)]) -> String {
     let zone = "BEGIN:VTIMEZONE\r\nTZID:Ann's own\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n\
         BEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n";
     let part = |start: &str, more: &str| {
         format!("BEGIN:VEVENT\r\nUID:weekly@example.test\r\nSEQUENCE:{sequence}\r\nDTSTART;TZID=Ann's own:{start}\r\nDURATION:PT1H\r\nSUMMARY:Weekly\r\n{more}\
             ORGANIZER:mailto:ann@example.test\r\nATTENDEE:mailto:sam@example.test\r\nEND:VEVENT\r\n")
     };
-    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n{zone}{}{}END:VCALENDAR\r\n",
-        part("20270309T100000", "RRULE:FREQ=WEEKLY;COUNT=6\r\n"),
-        part("20270317T150000", "RECURRENCE-ID;TZID=Ann's own:20270316T100000\r\n"))
+    let parts: String = parts.iter().map(|(start, more)| part(start, more)).collect();
+    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\n{zone}{parts}END:VCALENDAR\r\n")
 }
 /// The starts of what the calendar shows in March and April 2027, UTC.
 fn shown(b: &Mailbox) -> Vec<String> {
@@ -350,6 +354,43 @@ fn a_series_keeps_its_hour_across_a_clock_change_and_its_moved_date() {
     assert_eq!((shown(&b).len(), b.s.events(&b.id).unwrap().len()), (6, 2));
     b.answer(json!({"message":update,"response":"decline"})).unwrap();
     assert!(b.s.events(&b.id).unwrap().is_empty());
+}
+
+/// The series with one date moved to the next day and one cancelled.
+fn changed_series() -> Mailbox {
+    let b = mailbox();
+    let mail = b.receive("m1", "ann@example.test", &series(0));
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    let off = weekly("CANCEL", 0, &[("20270323T100000", "RECURRENCE-ID;TZID=Ann's own:20270323T100000\r\n")]);
+    let mail = b.receive("m2", "ann@example.test", &off);
+    b.answer(json!({"message":mail,"response":"remove"})).unwrap();
+    assert_eq!(shown(&b), ["03-09 09:00", "03-17 14:00", "03-30 08:00", "04-06 08:00", "04-13 08:00"]);
+    b
+}
+
+#[test]
+fn a_series_that_only_ends_at_another_time_keeps_its_changed_dates() {
+    let b = changed_series();
+    let update = |sequence: i64, end: &str| {
+        let file = weekly("REQUEST", sequence, &[("20270309T100000", &format!("RRULE:FREQ=WEEKLY;{end}\r\n"))]);
+        let mail = b.receive(&format!("u{sequence}"), "ann@example.test", &file);
+        b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+        shown(&b)
+    };
+    assert_eq!(update(1, "COUNT=4"), ["03-09 09:00", "03-17 14:00", "03-30 08:00"]);
+    assert_eq!(update(2, "UNTIL=20270406T080000Z"), ["03-09 09:00", "03-17 14:00", "03-30 08:00", "04-06 08:00"]);
+    // Ending before them, the series has neither any more.
+    assert_eq!(update(3, "UNTIL=20270312T090000Z"), ["03-09 09:00"]);
+    assert_eq!(b.s.events(&b.id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_series_moved_to_another_hour_drops_its_changed_dates() {
+    let b = changed_series();
+    let file = weekly("REQUEST", 1, &[("20270309T110000", "RRULE:FREQ=WEEKLY;COUNT=4\r\n")]);
+    let mail = b.receive("u1", "ann@example.test", &file);
+    b.answer(json!({"message":mail,"response":"accept"})).unwrap();
+    assert_eq!(shown(&b), ["03-09 10:00", "03-16 10:00", "03-23 10:00", "03-30 09:00"]);
 }
 
 #[test]

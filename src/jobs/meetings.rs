@@ -450,12 +450,25 @@ fn keep(s: &Store, account: &str, m: &Meeting, old: Option<Value>, message: &str
         }
     }
     // Moved to other times, the series has none of the dates changed before.
-    let moved = old.as_ref().is_some_and(|old| ["start", "recurrence", "isAllDay"].iter().any(|f| old[*f] != event[*f]));
-    let id = s.save_item(account, "calendar", event)?;
+    // Only ending sooner or later, it keeps those it still has.
+    let rule = |v: &Value| {
+        let mut rule = v["recurrence"].clone();
+        if let Some(range) = rule.get_mut("range").and_then(Value::as_object_mut) {
+            for end in ["type", "endDate", "numberOfOccurrences"] {
+                range.remove(end);
+            }
+        }
+        rule
+    };
+    let moved = old.as_ref().is_some_and(|old| ["start", "isAllDay"].iter().any(|f| old[*f] != event[*f]) || rule(old) != rule(&event));
+    let ends = old.as_ref().is_some_and(|old| old["recurrence"] != event["recurrence"]);
+    let id = s.save_item(account, "calendar", event.clone())?;
     if m.occurrence.is_none() {
         let series = json!({"id":id,"subject":m.subject});
         for e in s.events(account)? {
-            if val(&e, "/seriesMasterId") == id && (moved || e["leftOut"] == true) {
+            if val(&e, "/seriesMasterId") == id
+                && (moved || e["leftOut"] == true || ends && !crate::calendar::has_date(&event, &e))
+            {
                 s.remove(account, "calendar", &val(&e, "/id"))?;
             }
         }

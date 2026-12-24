@@ -1606,6 +1606,50 @@ fn proton_native_refuses_if_empty_folder_delete_without_deleting_label() {
     assert!(deletes.is_empty(), "native Proton must not issue DELETE on ifEmpty: {deletes:?}");
 }
 
+/// The answer to an invitation, from the button to the upload: programs only
+/// take the file as an answer when its type says so.
+#[test]
+fn an_answered_invitation_uploads_a_calendar_file_that_says_reply() {
+    let secret = test_key("abc");
+    let private = secret.to_armored_string(Default::default()).unwrap();
+    let public = secret.to_public_key().to_armored_string(Default::default()).unwrap();
+    let (base, log) = fixtures::http(move |r| {
+        let key = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":private});
+        let reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({"Code":1000,"User":{"ID":"user","Keys":[key]}}),
+            ("GET", "/core/v4/addresses") => json!({"Code":1000,"Addresses":[{"ID":"address","Email":"test@example.test",
+                "DisplayName":"Test","Order":1,"Status":1,"Send":1,"Keys":[key]}]}),
+            ("GET", p) if p.starts_with("/core/v4/keys?Email=") => json!({"Code":1000,"RecipientType":1,"Keys":[{"Flags":3,"PublicKey":public}]}),
+            ("POST", "/mail/v4/messages") => json!({"Code":1000,"Message":{"ID":"draft","Attachments":[]}}),
+            ("PUT", "/mail/v4/messages/draft") => json!({"Code":1000,"Message":{"ID":"draft","Attachments":[]}}),
+            ("POST", "/mail/v4/attachments") => json!({"Code":1000,"Attachment":{"ID":"file"}}),
+            ("POST", "/mail/v4/messages/draft") => json!({"Code":1000,"Sent":{"ID":"sent"}}),
+            _ => return (404, "{}".into()),
+        };
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    let invitation = "From: ann@example.test\r\nTo: test@example.test\r\nSubject: Plan\r\nMIME-Version: 1.0\r\n\
+        Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+        BEGIN:VEVENT\r\nUID:plan@example.test\r\nSEQUENCE:0\r\nDTSTAMP:20261201T080000Z\r\nDTSTART:20270309T090000Z\r\n\
+        DTEND:20270309T100000Z\r\nSUMMARY:Plan\r\nORGANIZER:mailto:ann@example.test\r\nATTENDEE;RSVP=TRUE:mailto:test@example.test\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let mut mail = mime::read(invitation.as_bytes(), chrono::Utc::now().fixed_offset());
+    mail["folder"] = json!("0");
+    store.merge_remote("a", "m1", &mail, &[]).unwrap();
+    let id = store.remote_id("a", "m1").unwrap().unwrap();
+    let answered = jobs::execute(&store, "a", json!({"op":"rsvp","body":{"message":id,"response":"accept"}})).unwrap();
+    assert_eq!(answered["ok"], true, "{answered}");
+    let log = log.lock().unwrap();
+    let files: Vec<&str> = log.iter().filter(|r| r.path == "/mail/v4/attachments").map(|r| r.body.as_str()).collect();
+    assert_eq!(files.len(), 1);
+    let field = |name: &str, value: &str| files[0].contains(&format!("name=\"{name}\"\r\n\r\n{value}\r\n"));
+    assert!(field("MIMEType", "text/calendar; method=REPLY; charset=utf-8"));
+    assert!(field("Filename", "invite.ics") && field("Disposition", "attachment"));
+}
+
 #[test]
 fn recipient_key_pinning_blocks_changes_across_compose_scheduled_and_outbox() {
     use std::sync::{
