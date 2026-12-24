@@ -50,13 +50,22 @@ fn the_form_scrolls_by_a_bar_that_covers_no_field_in_either_direction() {
     }
 }
 
+/// A folder of 60 messages, more than fit in the list.
+fn long_folder() -> View {
+    let mail: Vec<(String, Value)> = (0..60)
+        .map(|i| (format!("m{i:02}"), message(&format!("Item {i}"), "Ann", "2026-12-09T09:00:00Z", &format!("<m{i}@x>"), "")))
+        .collect();
+    let mail: Vec<(&str, Value)> = mail.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+    View::new(false, &mail)
+}
+
 /// The message list keeps its bar at its own edge: on the left in Arabic.
 #[test]
 fn the_message_list_has_its_bar_at_the_end_of_the_lines() {
     for rtl in [false, true] {
-        let v = View::new(false, &[("a", message("First", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let v = long_folder();
         v.ui.show().unwrap();
-        v.ui.window().set_size(slint::PhysicalSize::new(1400, 900));
+        v.ui.window().set_size(slint::PhysicalSize::new(1400, 700));
         dressed(&v, false, rtl);
         let (left, right) = sides(&ElementHandle::find_by_element_id(&v.ui, "Desktop::list-scroll").next().expect("the list"));
         let there = ElementHandle::find_by_element_type_name(&v.ui, "ScrollBar").any(|b| {
@@ -87,25 +96,24 @@ fn to_the_end(v: &View, e: &ElementHandle) {
 #[test]
 fn a_list_that_gets_shorter_comes_back_into_view() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
-    let mail: Vec<(String, Value)> = (0..60)
-        .map(|i| (format!("m{i:02}"), message(&format!("Item {i}"), "Ann", "2026-12-09T09:00:00Z", &format!("<m{i}@x>"), "")))
-        .collect();
-    let mail: Vec<(&str, Value)> = mail.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
-    let v = View::new(false, &mail);
+    let v = long_folder();
     v.ui.show().unwrap();
     v.ui.window().set_size(slint::PhysicalSize::new(1400, 700));
     dressed(&v, false, false);
     assert!(v.ui.get_rows().row_count() > 30);
     let list = ElementHandle::find_by_element_id(&v.ui, "Desktop::list-scroll").next().expect("the list");
-    let first = || ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next().expect("a row").absolute_position().y;
-    let (top, before) = (list.absolute_position().y, first());
+    // The test window finds only the rows in view.
+    let rows = || -> Vec<ElementHandle> { ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect() };
+    let labels = || -> Vec<_> { rows().iter().filter_map(|r| r.accessible_label()).collect() };
+    let (top, before, at_first) = (list.absolute_position().y, rows()[0].absolute_position().y, labels());
     assert!((before - top).abs() < 40., "the first row at {before}, the list at {top}");
     to_the_end(&v, &list);
-    assert!(first() < top - 500., "the list did not scroll");
+    assert!(!at_first.is_empty() && labels().iter().all(|l| !at_first.contains(l)), "the list did not scroll: {at_first:?}, then {:?}", labels());
     let few: Vec<_> = v.ui.get_rows().iter().take(3).collect();
     v.ui.set_rows(model(few));
     settled(&v);
-    assert!((first() - before).abs() < 1., "three rows left, the first at {} instead of {before}", first());
+    let now: Vec<f32> = rows().iter().map(|r| r.absolute_position().y).collect();
+    assert!(now.len() == 3 && (now[0] - before).abs() < 1., "three rows left, in view at {now:?}, the first belongs at {before}");
     v.ui.hide().unwrap();
 }
 
@@ -123,17 +131,17 @@ fn a_form_that_gets_shorter_comes_back_into_view() {
     dressed(&v, false, false);
     let form = || ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll").next().expect("the form");
     let name = v.ui.get_fields().row_data(0).unwrap().label;
-    // How far below the top of the form its first field is.
+    // How far below the top of the form its first field is, while it is in view.
     let first = || {
-        let field = ElementHandle::find_by_accessible_label(&v.ui, &name).next().expect("the first field");
-        field.absolute_position().y - form().absolute_position().y
+        let field = ElementHandle::find_by_accessible_label(&v.ui, &name).next()?;
+        Some(field.absolute_position().y - form().absolute_position().y)
     };
-    let before = first();
+    let before = first().expect("the first field");
     to_the_end(&v, &form());
-    assert!(first() < before - 100., "the form did not scroll");
+    assert!(first().is_none_or(|y| y < before - 100.), "the form did not scroll");
     let few: Vec<_> = v.ui.get_fields().iter().take(2).collect();
     v.ui.set_fields(model(few));
     settled(&v);
-    assert!((first() - before).abs() < 1., "two fields left, the first at {} instead of {before}", first());
+    assert!(first().is_some_and(|y| (y - before).abs() < 1.), "two fields left, the first at {:?} instead of {before}", first());
     v.ui.hide().unwrap();
 }
