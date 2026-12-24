@@ -662,3 +662,506 @@ fn quitting_from_any_window_goes_through_the_close_question() {
     wait();
     assert_eq!(closes.get(), 2);
 }
+
+/// The end of the session, with a store that answers each job by `answer`.
+fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
+    let heard = Cell::new(0);
+    keep_for_shutdown(
+        Duration::from_secs(30),
+        || jobs.borrow().len() > heard.get(),
+        || loop {
+            let next = jobs.borrow().get(heard.get()).map(|j| (j.0, j.2.clone(), j.4));
+            let Some((id, request, autosave)) = next else {
+                break;
+            };
+            heard.set(heard.get() + 1);
+            on_job_done(id, "draft", autosave, answer(&request));
+        },
+    )
+}
+
+fn stored(_: &Value) -> std::result::Result<Value, String> {
+    Ok(json!({"id": "draft-1", "revision": 1}))
+}
+
+/// The same with a store so fast that every job has ended when anyone asks: none ever
+/// seems to run, and one that starts while others are heard is told in the next round.
+fn session_ends_with_a_fast_store(jobs: &CapturedJobList) -> bool {
+    let heard = Cell::new(0);
+    keep_for_shutdown(
+        Duration::from_secs(30),
+        || false,
+        || {
+            let ended = jobs.borrow().len();
+            while heard.get() < ended {
+                let (id, request, autosave) = {
+                    let jobs = jobs.borrow();
+                    let job = &jobs[heard.get()];
+                    (job.0, job.2.clone(), job.4)
+                };
+                heard.set(heard.get() + 1);
+                on_job_done(id, request["op"].as_str().unwrap(), autosave, stored(&request));
+            }
+        },
+    )
+}
+
+/// Send was chosen while the draft was still being saved.
+#[test]
+fn a_waiting_send_goes_out_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "On its way");
+    handle_action(id, "save", "");
+    handle_action(id, "send", "");
+    assert_eq!(jobs.borrow().len(), 1, "it waits for the save");
+    assert!(session_ends_with_a_fast_store(&jobs));
+    let ops: Vec<_> = jobs.borrow().iter().map(|j| j.2["op"].clone()).collect();
+    assert_eq!(ops, ["draft", "send"]);
+    assert!(with_session(id, |_| ()).is_none(), "the end of the send was heard too");
+}
+
+/// Save draft on the question, while an automatic save with older text still runs.
+#[test]
+fn the_last_save_before_closing_is_done_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Early");
+    left_alone(id);
+    tick_autosave();
+    handle_field_edited(id, "subject", "Latest");
+    handle_action(id, "discard", "");
+    handle_action(id, "discard-save", "");
+    assert_eq!(jobs.borrow().len(), 1, "it waits for the running save");
+    assert!(session_ends_with_a_fast_store(&jobs));
+    let subjects: Vec<_> = jobs.borrow().iter().map(|j| j.2["body"]["subject"].clone()).collect();
+    assert_eq!(subjects, ["Early", "Latest"]);
+    assert!(with_session(id, |_| ()).is_none(), "the end of the last save was heard too");
+}
+
+/// A reply has a recipient and a subject before anyone writes in it.
+#[test]
+fn a_reply_nobody_wrote_in_is_no_draft_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    assert!(session_ends(&jobs, stored), "nothing of the user is missing");
+    assert!(jobs.borrow().is_empty());
+    handle_field_edited(id, "subject", "Written in");
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().len(), 1);
+}
+
+#[test]
+fn the_question_stays_open_when_an_unfinished_word_is_saved() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    with_session(id, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.ime_preedit(" مؤقت", None);
+    });
+    ask(id);
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap());
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().last().unwrap().2["body"]["body"], "Hello مؤقت");
+    assert!(asked(id), "the shutdown was called off, and nobody has answered");
+}
+
+fn unsaved_for_long(id: u64) {
+    with_session(id, |s| s.unsaved_since = Some(Instant::now() - AUTOSAVE_LIMIT * 2));
+}
+
+/// Someone types on and on. The save takes neither the caret nor the keyboard away.
+fn typing_on_is_saved<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    jobs.borrow_mut().clear();
+    w.click_in("Message body");
+    w.type_text("qz");
+    tick_autosave();
+    assert!(jobs.borrow().is_empty(), "not after every key");
+    unsaved_for_long(id);
+    w.type_text("xj");
+    // The input method is not interrupted.
+    with_session(id, |s| s.doc.ime_preedit("vv", None));
+    tick_autosave();
+    assert!(jobs.borrow().is_empty());
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap());
+    with_session(id, |s| s.doc.ime_cancel());
+
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 1);
+    assert!(jobs.borrow()[0].4, "an automatic save");
+    let saved = jobs.borrow()[0].2["body"]["body"].clone();
+    assert!(saved.as_str().unwrap().contains("qzxj"), "{saved}");
+    w.type_text("kw");
+    on_job_done(id, "draft", true, stored(&json!({})));
+    w.type_text("bn");
+    assert!(body(id).contains("qzxjkwbn"), "{:?}", body(id));
+
+    // The next one counts from the first change after that save.
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 1);
+    unsaved_for_long(id);
+    w.type_text("m");
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 2);
+    on_job_done(id, "draft", true, stored(&json!({})));
+
+    // The same in the subject.
+    w.click_in("Subject");
+    w.type_text("qz");
+    unsaved_for_long(id);
+    w.type_text("xj");
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 3);
+    on_job_done(id, "draft", true, stored(&json!({})));
+    w.type_text("kw");
+    let subject = with_session(id, |s| s.subject.clone()).unwrap();
+    assert!(subject.contains("qzxjkw"), "{subject:?}");
+}
+
+#[test]
+fn typing_without_a_pause_is_saved_in_the_main_window() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    typing_on_is_saved(&ui, id, &jobs);
+}
+
+#[test]
+fn typing_without_a_pause_is_saved_in_its_own_window() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    typing_on_is_saved(&win, id, &jobs);
+}
+
+/// Shutdown and sign-out do not wait for a pause in the typing.
+#[test]
+fn drafts_are_saved_at_once_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    assert!(session_ends(&jobs, stored), "nothing is open");
+    let first = open_draft(draft(), None);
+    let second = open_draft(draft(), None);
+    handle_field_edited(first, "subject", "One");
+    handle_field_edited(second, "subject", "Two");
+    assert!(jobs.borrow().is_empty());
+    assert!(session_ends(&jobs, stored));
+    let subjects: Vec<_> = jobs
+        .borrow()
+        .iter()
+        .map(|job| job.2["body"]["subject"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(subjects.len(), 2, "{subjects:?}");
+    assert!(subjects.contains(&"One".into()) && subjects.contains(&"Two".into()));
+    assert!(!asked(first) && !asked(second), "nobody is there to answer");
+    assert!(!has_unsaved_drafts());
+    // The shutdown was called off: the drafts are still open, and a second one is quiet.
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().len(), 2);
+}
+
+/// Discard with the mouse, once the question can be read.
+fn discard_with_a_click<W: Writing>(w: &W, id: u64) {
+    ask(id);
+    // The question is on the screen from here on, and its time to be read begins. In a
+    // test nothing draws the window: it is made when someone looks for it.
+    let names: Vec<_> = buttons(w).into_iter().map(|b| b.0).collect();
+    assert_eq!(names, ["Save draft", "Keep editing", "Discard"]);
+    w.click(middle_of(w, 2));
+    assert!(asked(id), "nobody has read it yet");
+    wait();
+    w.click(middle_of(w, 2));
+    assert!(with_session(id, |_| ()).is_none(), "Discard was the answer");
+}
+
+/// The last save, after the event loop, must not bring back what was given up.
+#[test]
+fn a_discarded_draft_is_not_saved_at_the_end() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let kept = open_draft(draft(), None);
+    handle_field_edited(kept, "subject", "Kept");
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    discard_with_a_click(&ui, id);
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    update_timers_and_animations();
+    discard_with_a_click(&win, id);
+    assert!(session_ends(&jobs, stored));
+    let subjects: Vec<_> = jobs.borrow().iter().map(|j| j.2["body"]["subject"].clone()).collect();
+    assert_eq!(subjects, ["Kept"]);
+}
+
+#[test]
+fn what_was_written_during_a_save_is_saved_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Early");
+    handle_action(id, "save", "");
+    handle_field_edited(id, "subject", "Late");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert!(session_ends(&jobs, stored));
+    let last = jobs.borrow().last().unwrap().2["body"]["subject"].clone();
+    assert_eq!(last, "Late");
+    assert!(!has_unsaved_drafts());
+}
+
+#[test]
+fn an_unfinished_word_is_saved_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    with_session(id, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.ime_preedit(" مؤقت", None);
+    });
+    assert!(session_ends(&jobs, stored));
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].2["body"]["body"], "Hello مؤقت");
+    assert!(!with_session(id, |s| s.doc.is_composing()).unwrap());
+    assert_eq!(body(id), "Hello مؤقت");
+}
+
+#[test]
+fn a_draft_that_cannot_be_saved_is_missing_when_the_session_ends() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    handle_field_edited(id, "subject", "Kept here");
+    assert!(!session_ends(&jobs, |_| Err("disk full".into())));
+    assert_eq!(jobs.borrow().len(), 1, "it is not tried again and again");
+    assert_eq!(with_session(id, |s| s.left_behind()).unwrap(), Some("it could not be saved"));
+    assert_eq!(with_session(id, |s| s.subject.clone()).unwrap(), "Kept here");
+    assert!(has_unsaved_drafts());
+}
+
+/// The composition the input method has in the field with the keyboard, or its end.
+fn compose_in_field<W: Writing>(w: &W, unfinished: &str, finished: &str) {
+    use i_slint_core::input::{InternalKeyEvent, KeyEventType};
+    let mut e = InternalKeyEvent::default();
+    e.event_type = if finished.is_empty() { KeyEventType::UpdateComposition } else { KeyEventType::CommitComposition };
+    e.preedit_text = unfinished.into();
+    e.key_event.text = finished.into();
+    w.window().dispatch_event(WindowEvent::internal(e));
+    update_timers_and_animations();
+}
+
+/// The unfinished word in the field that has the keyboard.
+fn unfinished<W: Writing>(w: &W) -> String {
+    let field = i_slint_core::window::WindowInner::from_pub(w.window()).focus_item.borrow().upgrade();
+    let input = field.and_then(|item| item.downcast::<i_slint_core::items::TextInput>());
+    input.expect("a field has the keyboard").as_pin_ref().preedit_text().to_string()
+}
+
+/// With the first save the account cannot be changed any more. The fields and the text
+/// stay where they are, as someone may be typing.
+fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    jobs.borrow_mut().clear();
+    w.click_in("Message body");
+    w.type_text("qz");
+    let places = || ["To", "Subject", "Message body"].map(|label| w.named(label).absolute_position().y);
+    let before = places();
+    assert!(with_session(id, |s| s.can_switch_account && s.draft_id.is_none()).unwrap());
+    left_alone(id);
+    tick_autosave();
+    update_timers_and_animations();
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(places(), before, "while it is saved");
+    on_job_done(id, "draft", true, stored(&json!({})));
+    update_timers_and_animations();
+    assert!(!with_session(id, |s| s.can_switch_account).unwrap());
+    assert_eq!(places(), before, "after it");
+}
+
+#[test]
+fn the_text_does_not_move_when_the_first_save_begins() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    nothing_moves_with_the_first_save(&ui, id, &jobs);
+    remove_session(id);
+
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    update_timers_and_animations();
+    nothing_moves_with_the_first_save(&win, id, &jobs);
+}
+
+/// Each save writes the attached files again, so with large ones fewer are made while
+/// someone types. The save after a pause comes as soon as ever.
+#[test]
+fn large_files_are_saved_less_often_while_typing_goes_on() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let unsaved_for = |id: u64, seconds: u64| {
+        handle_field_edited(id, "subject", &format!("After {seconds} seconds"));
+        with_session(id, |s| s.unsaved_since = Some(Instant::now() - Duration::from_secs(seconds)));
+        tick_autosave();
+    };
+    for (size, large) in [(LARGE_FILES, false), (LARGE_FILES + 1, true)] {
+        jobs.borrow_mut().clear();
+        let id = open_draft(draft(), None);
+        let file = Arc::new(Picked { id: "f1".into(), name: "a.txt".into(), bytes: vec![b'a'; size as usize] });
+        with_session(id, |s| s.attaching += 1);
+        finish_files_attach(id, vec![file], vec![]);
+        assert_eq!(with_session(id, |s| s.bytes), Some(size));
+
+        unsaved_for(id, 20);
+        assert_eq!(jobs.borrow().len(), usize::from(!large), "{size} bytes");
+        if large {
+            unsaved_for(id, 50);
+            assert!(jobs.borrow().is_empty());
+            unsaved_for(id, 56);
+            assert_eq!(jobs.borrow().len(), 1);
+        }
+        on_job_done(id, "draft", true, stored(&json!({})));
+
+        handle_field_edited(id, "subject", "A pause");
+        tick_autosave();
+        assert_eq!(jobs.borrow().len(), 1);
+        left_alone(id);
+        tick_autosave();
+        assert_eq!(jobs.borrow().len(), 2);
+        on_job_done(id, "draft", true, stored(&json!({})));
+    }
+}
+
+/// With an input method one word follows the other, and every look at the drafts can
+/// fall into one of them.
+#[test]
+fn a_save_that_waited_for_a_word_follows_it_at_once() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    let word = |text: &str| with_session(id, |s| s.doc.ime_preedit(text, None));
+    with_session(id, |s| s.doc.move_doc_end(false));
+    handle_field_edited(id, "subject", "Words");
+
+    // Nothing was due: the word is no reason to save.
+    word(" one");
+    tick_autosave();
+    ime_committed(id, " one");
+    assert!(jobs.borrow().is_empty());
+
+    unsaved_for_long(id);
+    word(" tw");
+    tick_autosave();
+    assert!(jobs.borrow().is_empty());
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap());
+    // The input method takes the unfinished word away just before it hands over the word.
+    word("");
+    ime_committed(id, " two");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert!(jobs.borrow()[0].4, "an automatic save");
+    assert_eq!(jobs.borrow()[0].2["body"]["body"], "Hello one two");
+    word(" thr");
+    on_job_done(id, "draft", true, stored(&json!({})));
+    assert!(with_session(id, |s| s.doc.is_composing()).unwrap(), "the next word goes on");
+
+    // It was one save, not one after every word.
+    ime_committed(id, " three");
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(body(id), "Hello one two three");
+
+    // A word that was given up leaves the save to the next look.
+    unsaved_for_long(id);
+    word(" fo");
+    tick_autosave();
+    word("");
+    assert_eq!(jobs.borrow().len(), 1);
+    tick_autosave();
+    assert_eq!(jobs.borrow().len(), 2);
+    on_job_done(id, "draft", true, stored(&json!({})));
+    ime_committed(id, " four");
+    assert_eq!(jobs.borrow().len(), 2);
+}
+
+/// The subject and the addresses are fields of their own, with their own unfinished word.
+fn a_word_in_a_field_is_left_alone<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    for (label, at) in [("Subject", 0), ("To", 1)] {
+        jobs.borrow_mut().clear();
+        w.click_in(label);
+        w.type_text("q");
+        compose_in_field(w, "سار", "");
+        assert_eq!(unfinished(w), "سار", "{label}");
+        unsaved_for_long(id);
+        tick_autosave();
+        update_timers_and_animations();
+        assert_eq!(jobs.borrow().len(), 1, "{label}");
+        // To look for the field also brings the rows around it up to date.
+        w.named(label);
+        assert_eq!(unfinished(w), "سار", "{label}, while it is saved");
+        on_job_done(id, "draft", true, stored(&json!({})));
+        update_timers_and_animations();
+        w.named(label);
+        assert_eq!(unfinished(w), "سار", "{label}, after it");
+        compose_in_field(w, "", "سارة");
+        w.type_text("k");
+        assert_eq!(unfinished(w), "", "{label}");
+        let typed = with_session(id, |s| [s.subject.clone(), s.recipient_inputs[0].clone()][at].clone()).unwrap();
+        assert_eq!(typed.matches("qسارةk").count(), 1, "{label}: {typed:?}");
+        assert_eq!(typed.matches("سار").count(), 1, "{label}: {typed:?}");
+    }
+    assert_eq!(body(id), "Hello");
+}
+
+#[test]
+fn a_save_leaves_the_unfinished_word_of_a_field_alone_in_both_windows() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    a_word_in_a_field_is_left_alone(&ui, id, &jobs);
+    remove_session(id);
+
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    a_word_in_a_field_is_left_alone(&win, id, &jobs);
+}

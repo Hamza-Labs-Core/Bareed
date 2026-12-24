@@ -60,6 +60,12 @@ use std::time::{Duration, Instant};
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Minimum idle pause after the last edit before autosave writes.
 const AUTOSAVE_IDLE: Duration = Duration::from_secs(3);
+/// Someone who types without such a pause is not left unsaved for longer than this,
+/// and the time to the next check: a crash takes about 15 seconds of typing at most.
+const AUTOSAVE_LIMIT: Duration = Duration::from_secs(10);
+/// The same for a draft with more than `LARGE_FILES` attached: each save writes them all again.
+const AUTOSAVE_LIMIT_LARGE: Duration = Duration::from_secs(55);
+const LARGE_FILES: u64 = 5 << 20;
 /// Idle debounce window before queuing a background document spellcheck.
 const SPELL_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -550,6 +556,9 @@ pub struct DraftSession {
     pub provider: String,
     pub accounts: Vec<ComposeAccountChoice>,
     pub can_switch_account: bool,
+    /// The draft was opened with a choice of accounts. Their row keeps its height when
+    /// the choice ends, so that the text does not move under someone who types.
+    from_row: bool,
     pub draft_id: Option<String>,
     pub draft_base: Value,
     pub committed_recipients: [Vec<String>; 3],
@@ -592,6 +601,10 @@ pub struct DraftSession {
     pub pending_send_after_attach: Option<PendingSend>,
     pub lifecycle: DraftLifecycle,
     pub last_edit: Instant,
+    /// Since when there are changes that no save has taken along.
+    unsaved_since: Option<Instant>,
+    /// A save was due while the input method had an unfinished word: it follows the word.
+    save_after_word: bool,
     pub autosave_note: String,
     pub status: String,
     pub scheduling: bool,
@@ -692,6 +705,7 @@ impl DraftSession {
             provider: init.provider,
             accounts: init.accounts,
             can_switch_account: init.can_switch_account,
+            from_row: init.can_switch_account,
             draft_id: init.draft_id,
             draft_base: init.draft_base,
             committed_recipients: [to_c, cc_c, bcc_c],
@@ -732,6 +746,8 @@ impl DraftSession {
             pending_send_after_attach: None,
             lifecycle: DraftLifecycle::default(),
             last_edit: Instant::now(),
+            unsaved_since: None,
+            save_after_word: false,
             autosave_note: String::new(),
             status: init.initial_status,
             scheduling: false,
@@ -821,14 +837,37 @@ impl DraftSession {
         }
     }
 
-    /// True if discarding this draft would lose user input or attachments (including
-    /// files currently being read/attached off-thread, Q5).
-    pub fn would_lose_content(&self) -> bool {
-        if self.lifecycle.is_dirty()
+    /// True if something of the user is not stored yet: a change, a file that is still
+    /// read, or what a running job or an open question about a key is about.
+    fn has_unsaved_work(&self) -> bool {
+        self.lifecycle.is_dirty()
             || self.lifecycle.has_active_io()
             || self.attaching > 0
             || self.key_change.is_some()
-        {
+    }
+
+    /// Why the end of the session leaves something of this draft behind, if it does.
+    /// It goes to the log, so it says nothing about the message.
+    fn left_behind(&self) -> Option<&'static str> {
+        if !self.has_unsaved_work() {
+            None
+        } else if self.lifecycle.has_active_io() {
+            Some("it was still being saved")
+        } else if self.key_change.is_some() {
+            Some("it waits for an answer about a changed key")
+        } else if self.lifecycle.is_dirty() && self.is_signature() {
+            Some("a signature is only saved by its author")
+        } else if self.lifecycle.is_dirty() {
+            Some("it could not be saved")
+        } else {
+            Some("a file was still being attached")
+        }
+    }
+
+    /// True if discarding this draft would lose user input or attachments (including
+    /// files currently being read/attached off-thread, Q5).
+    pub fn would_lose_content(&self) -> bool {
+        if self.has_unsaved_work() {
             return true;
         }
         if self.draft_id.is_some() || self.is_signature() {
@@ -845,10 +884,52 @@ impl DraftSession {
     }
 
     pub fn mark_dirty(&mut self) {
+        let now = Instant::now();
+        if self.unsaved_since.is_none() || !self.lifecycle.is_dirty() {
+            self.unsaved_since = Some(now);
+        }
         self.lifecycle.mark_edited();
-        self.last_edit = Instant::now();
+        self.last_edit = now;
         self.autosave_note = i18n::tr("Unsaved changes").to_owned();
         self.discard_confirm = false;
+    }
+
+    /// A save has just taken all changes along.
+    fn changes_taken(&mut self) {
+        self.unsaved_since = None;
+        self.save_after_word = false;
+    }
+
+    /// Whether it is time to save by itself: after a pause, or when changes have waited long.
+    fn autosave_due(&self) -> bool {
+        let limit = if self.bytes > LARGE_FILES { AUTOSAVE_LIMIT_LARGE } else { AUTOSAVE_LIMIT };
+        self.last_edit.elapsed() >= AUTOSAVE_IDLE
+            || self.unsaved_since.is_some_and(|since| since.elapsed() >= limit)
+    }
+
+    /// Begins an automatic save, unless the draft waits for something else.
+    fn begin_autosave(&mut self) -> Option<(u64, String, Value, Vec<Arc<Picked>>)> {
+        if self.key_change.is_some()
+            || self.is_signature()
+            || self.pending_close_after_attach
+            || self.pending_send_after_attach.is_some()
+            || !self.lifecycle.can_start_autosave(self.attaching, self.discard_confirm, false)
+        {
+            return None;
+        }
+        if self.doc.is_composing() {
+            self.save_after_word = true;
+            return None;
+        }
+        // N3: always reconcile inline picture references before every attachment plan.
+        self.sync_inline_pictures();
+        let (req, new_file_ids) = self.build_job("draft", true, None);
+        if !self.lifecycle.begin_save(true, self.account.clone(), self.account_gen, new_file_ids, false) {
+            return None;
+        }
+        self.changes_taken();
+        self.autosave_note = i18n::tr("Saving…").to_owned();
+        Some((self.id, self.account.clone(), req, self.held_files()))
     }
 
     pub fn held_files(&self) -> Vec<Arc<Picked>> {
@@ -1747,22 +1828,7 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Commit(text) => {
-                        let committed_ok = with_session(id, |s| match s.doc.try_ime_commit(text) {
-                            Ok(()) => {
-                                s.sync_inline_pictures();
-                                s.mark_dirty();
-                                true
-                            }
-                            Err(e) => {
-                                s.status = i18n::tr(e).to_owned();
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                        refresh_session(id);
-                        if committed_ok {
-                            queue_spell_debounced(id);
-                        }
+                        ime_committed(id, text);
                         EventResult::PreventDefault
                     }
                     winit::event::Ime::Disabled => {
@@ -1776,6 +1842,33 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
             _ => EventResult::Propagate,
         }
     });
+}
+
+/// The input method has finished a word. A save that waited for it follows at once: the
+/// next word may have begun before the next look at the drafts.
+fn ime_committed(id: u64, text: &str) {
+    let save_now = with_session(id, |s| match s.doc.try_ime_commit(text) {
+        Ok(()) => {
+            s.sync_inline_pictures();
+            s.mark_dirty();
+            Some(std::mem::take(&mut s.save_after_word))
+        }
+        Err(e) => {
+            s.status = i18n::tr(e).to_owned();
+            None
+        }
+    })
+    .flatten();
+    refresh_session(id);
+    if save_now.is_some() {
+        queue_spell_debounced(id);
+    }
+    if save_now == Some(true) {
+        if let Some((id, account, req, files)) = with_session(id, |s| s.begin_autosave()).flatten() {
+            refresh_session(id);
+            run_job(id, account, req, files, true);
+        }
+    }
 }
 
 /// Opens a new draft inline in the reading pane (keeping any existing drafts open as tabs).
@@ -1970,6 +2063,153 @@ pub fn save_all_dirty_for_close(close_after_save: bool) -> usize {
         }
     }
     started
+}
+
+/// The word that the input method has not finished is typed text too. False if one does
+/// not fit in its draft any more.
+fn finish_compositions() -> bool {
+    let mut fits = true;
+    let mut finished = Vec::new();
+    SESSIONS.with(|s| {
+        for session in s.borrow_mut().iter_mut() {
+            if session.is_signature() || session.is_frozen() {
+                continue;
+            }
+            match session.doc.ime_finish() {
+                Ok(true) => {
+                    session.sync_inline_pictures();
+                    // An open question about unsaved changes stays open.
+                    let asked = session.discard_confirm;
+                    session.mark_dirty();
+                    session.discard_confirm = asked;
+                    finished.push((session.id, session.window.as_ref().map(|w| w.clone_strong())));
+                }
+                Ok(false) => {}
+                Err(_) => fits = false,
+            }
+        }
+    });
+    for (id, window) in finished {
+        // The input method starts anew. Else it types the word a second time when the
+        // shutdown is called off.
+        let restart = |w: &slint::Window| {
+            let _ = w.with_winit_window(|ww| {
+                ww.set_ime_allowed(false);
+                ww.set_ime_allowed(true);
+            });
+        };
+        match window {
+            Some(window) => restart(window.window()),
+            None => {
+                if let Some(ui) = main_ui() {
+                    restart(ui.window());
+                }
+            }
+        }
+        refresh_session(id);
+    }
+    fits
+}
+
+/// Starts an automatic save of every draft whose changes are nowhere yet, without
+/// waiting for a pause in the typing. `tried` has the states that were sent before,
+/// so that one that fails is not sent again. Returns how many were started.
+fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
+    let jobs: Vec<_> = SESSIONS.with(|s| {
+        let Ok(mut list) = s.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        for session in list.iter_mut() {
+            let state = (session.id, session.lifecycle.edit_gen);
+            // A signature is in use as soon as it is saved: only its author saves it.
+            // A draft that waits for an answer about a key is not touched either, and
+            // a reply or forward that nobody wrote in is no draft yet.
+            if session.is_signature()
+                || session.key_change.is_some()
+                || session.lifecycle.has_active_io()
+                || !session.lifecycle.is_dirty()
+                || tried.contains(&state)
+            {
+                continue;
+            }
+            tried.push(state);
+            session.sync_inline_pictures();
+            let (req, new_file_ids) = session.build_job("draft", true, None);
+            if session.lifecycle.begin_save(
+                true,
+                session.account.clone(),
+                session.account_gen,
+                new_file_ids,
+                false,
+            ) {
+                session.changes_taken();
+                jobs.push((session.id, session.account.clone(), req, session.held_files()));
+            }
+        }
+        jobs
+    });
+    let started = jobs.len();
+    for (id, account, req, files) in jobs {
+        refresh_session(id);
+        run_job(id, account, req, files, true);
+    }
+    started
+}
+
+/// The session of the computer ends: every draft is in Drafts when this returns, or
+/// `left` is over. Whether nothing is missing. It asks nothing, and the window can go
+/// on after it. `running` says whether a job of a draft still runs; `hear` tells the
+/// drafts about those that ended, which the event loop does at other times.
+pub fn keep_for_shutdown(left: Duration, running: impl Fn() -> bool, hear: impl Fn()) -> bool {
+    let start = Instant::now();
+    // In the middle of a command, the last automatic save is what is left.
+    if SESSIONS.with(|s| s.try_borrow_mut().is_err()) {
+        note("the open drafts were in use");
+        return false;
+    }
+    let fits = finish_compositions();
+    let mut in_time = true;
+    let mut tried = Vec::new();
+    loop {
+        // Asked first: a job that ends after this is heard in the next round.
+        let busy = running();
+        hear();
+        // A draft that was being saved may have newer changes.
+        let started = save_unsaved_now(&mut tried);
+        // To hear of a save can start the next job: a Send that waited for it, or the
+        // last save before a draft closes.
+        if !busy && started == 0 && !any_job_open() {
+            break;
+        }
+        if start.elapsed() >= left {
+            note(&format!("the time was over after {} ms", start.elapsed().as_millis()));
+            in_time = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !fits {
+        note("an unfinished word made a draft too large");
+    }
+    let behind: Vec<_> = SESSIONS.with(|s| s.borrow().iter().filter_map(DraftSession::left_behind).collect());
+    for why in &behind {
+        note(&format!("a draft is not in Drafts: {why}"));
+    }
+    fits && in_time && behind.is_empty()
+}
+
+/// Writes to standard error, for whoever looks into a draft that was lost. Never what is
+/// in a message, an address or a path. Standard error may be closed, and `eprintln!`
+/// would panic then.
+pub fn note(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "Bareed E_DRAFT: {what}.");
+}
+
+/// Whether a draft has a job whose end it has not heard of.
+fn any_job_open() -> bool {
+    SESSIONS.with(|s| s.borrow().iter().any(|d| d.lifecycle.has_active_io()))
 }
 
 /// True if any open draft has unsaved changes that would be lost on app exit.
@@ -2689,40 +2929,7 @@ fn remove_session(id: u64) {
 pub(crate) fn tick_autosave() {
     let candidates: Vec<(u64, String, Value, Vec<Arc<Picked>>)> = SESSIONS.with(|s| {
         let mut list = s.borrow_mut();
-        let mut jobs = Vec::new();
-        for session in list.iter_mut() {
-            if session.key_change.is_none()
-                && !session.is_signature()
-                && !session.pending_close_after_attach
-                && session.pending_send_after_attach.is_none()
-                && session.lifecycle.can_start_autosave(
-                    session.attaching,
-                    session.discard_confirm,
-                    session.doc.is_composing(),
-                )
-                && session.last_edit.elapsed() >= AUTOSAVE_IDLE
-            {
-                // N3: always reconcile inline picture references before every attachment plan.
-                session.sync_inline_pictures();
-                let (req, new_file_ids) = session.build_job("draft", true, None);
-                if session.lifecycle.begin_save(
-                    true,
-                    session.account.clone(),
-                    session.account_gen,
-                    new_file_ids,
-                    false,
-                ) {
-                    session.autosave_note = i18n::tr("Saving…").to_owned();
-                    jobs.push((
-                        session.id,
-                        session.account.clone(),
-                        req,
-                        session.held_files(),
-                    ));
-                }
-            }
-        }
-        jobs
+        list.iter_mut().filter(|s| s.autosave_due()).filter_map(DraftSession::begin_autosave).collect()
     });
 
     for (id, account, req, files) in candidates {
@@ -2841,6 +3048,7 @@ fn trigger_save(id: u64, close_after_save: bool) {
         ) {
             return None;
         }
+        s.changes_taken();
         s.autosave_note = i18n::tr("Saving…").to_owned();
         s.discard_confirm = false;
         Some((s.account.clone(), req, s.held_files()))
@@ -5154,6 +5362,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             can_switch_account: s.can_switch_account
                 && s.draft_id.is_none()
                 && !s.lifecycle.has_active_io(),
+            from_row: s.from_row,
             account_index,
             to: s.recipient_inputs[0].as_str().into(),
             cc: s.recipient_inputs[1].as_str().into(),

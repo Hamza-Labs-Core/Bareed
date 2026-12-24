@@ -453,6 +453,169 @@ impl Drop for Pending {
         PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
+/// Counts the jobs of drafts that run now.
+static COMPOSE_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ComposeRunning;
+impl ComposeRunning {
+    fn new() -> Self {
+        COMPOSE_RUNNING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ComposeRunning {
+    fn drop(&mut self) {
+        COMPOSE_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+/// A job of a draft that ended, and that the window does not know of yet.
+struct ComposeDone {
+    session_id: u64,
+    op: String,
+    account: String,
+    autosave: bool,
+    result: std::result::Result<Value, String>,
+    pending: Pending,
+}
+static COMPOSE_DONE: Mutex<std::collections::VecDeque<ComposeDone>> =
+    Mutex::new(std::collections::VecDeque::new());
+fn compose_done() -> std::sync::MutexGuard<'static, std::collections::VecDeque<ComposeDone>> {
+    COMPOSE_DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// The window has gone, and the last save of the drafts is over: nobody hears of a job now.
+static NOBODY_HEARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Runs each job of a draft on a thread of its own, and tells the window when it ended.
+fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
+    let weak = ui.as_weak();
+    Rc::new(move |session_id, account, mut req, files, autosave| {
+        let Some(store) = DB.with(|db| db.borrow().clone()) else {
+            compose_pane::on_job_done(
+                session_id,
+                req["op"].as_str().unwrap_or("draft"),
+                autosave,
+                Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
+            );
+            return;
+        };
+        let op = req["op"].as_str().unwrap_or("draft").to_owned();
+        if op == "send" && req["body"]["afterReply"].is_object() {
+            req["replyOrder"] = json!(store::undo_order());
+        }
+        // Include compose writes in main's pending-write accounting (Pending + writes_pending).
+        let pending_guard = Pending::new();
+        with_state(|w| w.writes_pending += 1);
+        let weak = weak.clone();
+        let running = ComposeRunning::new();
+        std::thread::spawn(move || {
+            let _held = files;
+            let _hold = store.holders.hold(holders::Holder::BackgroundTask);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs::execute(&store, &account, req)
+            }))
+            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
+            .map_err(|e| {
+                compose_pane::note(&format!("a save or send failed: {}", failure_kind(e.as_ref())));
+                e.to_string()
+            });
+            compose_done().push_back(ComposeDone {
+                session_id,
+                op,
+                account,
+                autosave,
+                result,
+                pending: pending_guard,
+            });
+            drop(running);
+            // Usually told by the event loop. At the end of the session it
+            // stands still or is over, and `keep_drafts_now` tells it instead.
+            if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err()
+                && NOBODY_HEARS.load(std::sync::atomic::Ordering::Acquire)
+            {
+                compose_done().clear();
+            }
+        });
+    })
+}
+/// What went wrong with a job of a draft, for the log. The error itself can name a file or
+/// an address, so only its kind and texts that are always the same are told.
+fn failure_kind(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if error.is::<rocksdb::Error>() {
+        return "the mailbox database refused it";
+    }
+    if error.is::<std::io::Error>() {
+        return "local storage refused it";
+    }
+    let text = error.to_string();
+    for known in [
+        "Account not found",
+        "Draft no longer exists.",
+        store::STALE_DRAFT,
+        "Malformed draft.",
+        "Background task failed unexpectedly.",
+    ] {
+        if text == i18n::tr_str(known) {
+            return known;
+        }
+    }
+    "another reason, which the window shows"
+}
+#[test]
+fn the_log_tells_why_a_draft_was_not_saved_and_nothing_private() {
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+    let gone = store::terminal_err(i18n::tr("Account not found"));
+    assert_eq!(failure_kind(gone.as_ref()), "Account not found");
+    let private: Box<dyn std::error::Error> = "Cannot reach ann@example.test".into();
+    assert!(!failure_kind(private.as_ref()).contains("ann"));
+    let path: Box<dyn std::error::Error> = std::io::Error::other("/home/ann/mail").into();
+    assert_eq!(failure_kind(path.as_ref()), "local storage refused it");
+}
+/// Tells the window about the jobs of drafts that ended, in their order.
+fn tell_compose_done(ui: &Desktop) {
+    loop {
+        // The lock is not held while the window is told: that can start the next job.
+        let next = compose_done().pop_front();
+        let Some(ComposeDone { session_id, op, account, autosave, result, pending }) = next else {
+            return;
+        };
+        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+            SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        drop(pending);
+        with_state(|w| {
+            w.writes_pending = w.writes_pending.saturating_sub(1);
+            if let Ok(v) = &result {
+                if let (Some(id), Some(rev)) = (
+                    v["id"].as_str().or_else(|| v["draftId"].as_str()),
+                    v["revision"].as_u64(),
+                ) {
+                    w.draft_written(id, rev);
+                }
+                if op == "signature" {
+                    w.account_setting_saved(&account, &op, v, ui);
+                }
+            }
+            if op == "send" || !autosave {
+                let _ = w.refresh(ui);
+            }
+        });
+        compose_pane::on_job_done(session_id, &op, autosave, result);
+    }
+}
+/// The computer shuts down or the user signs out: every open draft goes to Drafts at
+/// once. Whether nothing is missing when this returns, after no longer than `left`.
+fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    // In the middle of a command, the last automatic save is what is left.
+    // To wait does not help: that command is further down on this same thread, and goes on
+    // only after this returns. Windows asks a second time.
+    if STATE.with(|cell| cell.try_borrow_mut().is_err()) {
+        compose_pane::note("a command of the app was still running");
+        return false;
+    }
+    compose_pane::keep_for_shutdown(
+        left,
+        || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
+        || tell_compose_done(ui),
+    )
+}
 /// Shows how the user likes to write in Settings, and uses it from now on.
 fn show_writing(ui: &Desktop, w: signature::Writing) {
     ui.set_writing_font(w.font.as_str().into());
@@ -3425,62 +3588,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     viewer_pane::install(&ui, send.clone());
     ui.global::<Keys>().on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
     compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
-        run_job: {
-            let weak = ui.as_weak();
-            Rc::new(move |session_id, account, mut req, files, autosave| {
-                let Some(store) = DB.with(|db| db.borrow().clone()) else {
-                    compose_pane::on_job_done(
-                        session_id,
-                        req["op"].as_str().unwrap_or("draft"),
-                        autosave,
-                        Err(i18n::tr("Mailbox store is not open yet.").to_owned()),
-                    );
-                    return;
-                };
-                let op = req["op"].as_str().unwrap_or("draft").to_owned();
-                if op == "send" && req["body"]["afterReply"].is_object() {
-                    req["replyOrder"] = json!(store::undo_order());
-                }
-                // Include compose writes in main's pending-write accounting (Pending + writes_pending).
-                let pending_guard = Pending::new();
-                with_state(|w| w.writes_pending += 1);
-                let weak = weak.clone();
-                let owner = account.clone();
-                std::thread::spawn(move || {
-                    let _held = files;
-                    let _hold = store.holders.hold(holders::Holder::BackgroundTask);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        jobs::execute(&store, &account, req)
-                    }))
-                    .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
-                    .map_err(|e| e.to_string());
-                    let _ = weak.upgrade_in_event_loop(move |ui| {
-                        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
-                            SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
-                        }
-                        drop(pending_guard);
-                        with_state(|w| {
-                            w.writes_pending = w.writes_pending.saturating_sub(1);
-                            if let Ok(v) = &result {
-                                if let (Some(id), Some(rev)) = (
-                                    v["id"].as_str().or_else(|| v["draftId"].as_str()),
-                                    v["revision"].as_u64(),
-                                ) {
-                                    w.draft_written(id, rev);
-                                }
-                                if op == "signature" {
-                                    w.account_setting_saved(&owner, &op, v, &ui);
-                                }
-                            }
-                            if op == "send" || !autosave {
-                                let _ = w.refresh(&ui);
-                            }
-                        });
-                        compose_pane::on_job_done(session_id, &op, autosave, result);
-                    });
-                });
-            })
-        },
+        run_job: compose_runner(&ui),
         submit_autocomplete: Rc::new(move |session_id, acct, field, query| {
             LAST_COMPOSE_AC_SESSION.with(|c| c.set(Some(session_id)));
             AUTOCOMPLETE.with(|c| c.borrow().as_ref().map(|worker| worker.submit(acct, field, query)))
@@ -4695,7 +4803,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         #[cfg(unix)]
         unix::sync_theme(&ui);
     }
+    // Shutdown, sign-out and Quit from the Dock do not close the window.
+    maktab_kit::session::install(&ui, keep_drafts_now, |ui| {
+        // The Outbox has a question of its own.
+        ui.get_form() == workspace::UNSAVED_DRAFTS
+            || ui.get_form() == "Exit Bareed?"
+            || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
+    });
     let ran = slint::run_event_loop();
+    // The window can end by itself, for example when a Wayland desktop takes the display
+    // away. On X11 its library ends the app at once, and nothing after this line runs.
+    // Every way out of the app closes the drafts first, so what is open here is not saved.
+    keep_drafts_now(&ui, Duration::from_secs(10));
+    NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
+    compose_done().clear();
     viewer_pane::close_all();
     compose_pane::close_all();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);

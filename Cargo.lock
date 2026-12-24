@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.83"
+version = "0.6.84"
 dependencies = [
  "ammonia",
  "arboard",
@@ -4724,13 +4724,15 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.24"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=e810dd5ce0f2d68206df1c2c8521648b261b95f6#e810dd5ce0f2d68206df1c2c8521648b261b95f6"
+version = "0.9.41"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.41#c675a4742ce707a87a80d2ee6c404077e7bdb1cd"
 dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "semver",
  "serde",
  "serde_json",
@@ -4739,9 +4741,12 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
