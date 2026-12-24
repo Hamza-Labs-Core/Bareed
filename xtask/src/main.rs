@@ -115,6 +115,20 @@ fn version() -> Result<String> {
         .ok_or_else(|| "No package version in Cargo.toml".into())
 }
 
+/// The version being released: the tag's in a release run, else Cargo.toml's.
+/// The release job checks out main, which may already be a version further.
+fn release_version() -> Result<String> {
+    let tag = env::var("GITHUB_REF_TYPE").is_ok_and(|t| t == "tag").then(|| env::var("GITHUB_REF_NAME").ok()).flatten();
+    match tag {
+        Some(tag) => tag_version(&tag),
+        None => version(),
+    }
+}
+
+fn tag_version(tag: &str) -> Result<String> {
+    tag.strip_prefix('v').filter(|v| is_version(v)).map(str::to_owned).ok_or_else(|| format!("{tag} is not a release tag").into())
+}
+
 fn is_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
@@ -1306,7 +1320,7 @@ fn sign(key: &SigningKey, public: &str, dir: &Path, feed: &str) -> Result {
     if key.verifying_key() != public_key(public)? {
         return Err(format!("The signing key does not match {public}").into());
     }
-    let body = manifest(dir, &version()?)?;
+    let body = manifest(dir, &release_version()?)?;
     if feed == FEED {
         // The release job checks out main. Authenticate its live feed before
         // replacing it, even when deliberately publishing an older version.
@@ -1600,6 +1614,14 @@ mod tests {
             assert!(!footer.contains("src=\"http"), "{page}");
         }
         assert!(fs::metadata(root.join("website/fonts/OFL.txt")).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn a_release_tag_names_the_version_to_sign() {
+        assert_eq!(tag_version("v0.6.68").unwrap(), "0.6.68");
+        for bad in ["0.6.68", "v0.6", "main", "v0.6.68-rc1"] {
+            assert!(tag_version(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
