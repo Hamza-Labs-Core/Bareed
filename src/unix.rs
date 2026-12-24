@@ -194,6 +194,22 @@ pub fn notify(title: &str, text: &str) -> bool {
     notify_rust::Notification::new().appname("Bareed").summary(title).body(text).show().is_ok()
 }
 
+/// After several crashes macOS asks at the next start whether to reopen the
+/// windows. Until someone answers, Bareed cannot hear a setup that asks it to
+/// close, and the update stops. Bareed opens its own window every time, so
+/// there is nothing to ask. Only this process sees the value; none is saved.
+#[cfg(target_os = "macos")]
+pub fn start_without_reopen_question() {
+    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
+    let key = NSString::from_str("ApplePersistenceIgnoreState");
+    let yes = NSNumber::new_bool(true);
+    // SAFETY: the keys are strings and the value is a property-list number.
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .registerDefaults(&NSDictionary::from_slices(&[&*key], &[(*yes).as_ref()]));
+    }
+}
+
 /// Desired soft file-descriptor ceiling on Unix.
 const NOFILE_TARGET: u64 = 4096;
 
