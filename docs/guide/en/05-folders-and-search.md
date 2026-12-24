@@ -47,7 +47,7 @@ Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to 
 2. Type words. Every word must appear in the subject, the sender, a recipient, the body, or the name or text of an attachment.
 3. Press <kbd>Esc</kbd> to leave the search.
 
-Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear.
+Bareed searches the mail that is on this computer. While a folder is still being downloaded, you can also search on the mail server, as described below.
 
 Choose **Search filters** above the list for more:
 
@@ -107,6 +107,18 @@ Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, P
 ### Search every mailbox
 
 With **All mailboxes**, the results of all your accounts are in one list, newest first. The colored dot and the address show which mailbox a result is in. Open a result to switch to its mailbox; the search stays. Until you open it, a result in another mailbox can't be selected, moved or deleted.
+
+### Search on the mail server
+
+When a folder you search is not fully downloaded yet, a note above the results says that some mail is not on this computer. Choose **Search on the server** to look for the rest. Bareed asks the server only when you choose this, and only about those folders.
+
+What it finds is in a list of its own above the results, marked as on the server and not on this computer. Click a message, or press <kbd>Tab</kbd> to reach the list, then the arrow keys and <kbd>Enter</kbd>. Bareed then downloads that message, opens it, and keeps it like any other.
+
+- For each search, the server's list shows up to 50 messages, the newest first. Add words to find older ones.
+- Servers compare words in their own way. They may miss Arabic words with other diacritics or another spelling of alef, and some find only whole words.
+- Servers other than Microsoft's can't search by attachment, file name, category or importance. Bareed tells you when a filter has to be taken out.
+- Proton's server can't read your mail, so it can't search it. Bareed still tells you that mail is missing. With Proton Mail Bridge, the search works, because Bridge runs on your computer.
+- Without a connection, Bareed tells you that it can't reach the server. Choose **Search the server again** when you are online.
 
 ### Save a search
 

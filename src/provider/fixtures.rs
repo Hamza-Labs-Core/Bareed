@@ -606,6 +606,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             })
                             .collect()
                     });
+                    let words = ["TEXT", "SUBJECT", "FROM", "BODY"].iter().any(|key| upper.starts_with(&format!("SEARCH {key} ")));
                     let wanted = rest
                         .split_once('"')
                         .and_then(|(_, t)| t.rsplit_once('"'))
@@ -622,7 +623,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                                 || uid_filter.as_ref().is_some_and(|set| set.contains(&m.1))
                                 || wanted.as_ref().is_some_and(|w| {
                                     let text = String::from_utf8_lossy(&m.2);
-                                    text.lines().any(|line| {
+                                    words && text.to_ascii_lowercase().contains(w.as_str()) || text.lines().any(|line| {
                                         line.split_once(':').is_some_and(|(k, v)| {
                                             k.eq_ignore_ascii_case("message-id")
                                                 && v.to_ascii_lowercase().contains(w.as_str())

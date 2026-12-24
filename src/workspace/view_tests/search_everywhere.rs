@@ -19,6 +19,7 @@ fn two_mailboxes() -> View {
     let folders: Vec<Value> =
         ["inbox", "trash"].iter().map(|r| json!({"id":title(r),"name":title(r),"role":r})).collect();
     v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"imap","folders":folders})).unwrap();
+    v.store.note_all_whole("z");
     v.store.ingest("z", "a", message("Launch party", "Sam", LATER, "<z@y>", ""), &[]).unwrap();
     v.store.ingest("z", "e", message("Other", "Sam", LATER, "<e@y>", ""), &[]).unwrap();
     v.w.refresh(&v.ui).unwrap();
@@ -406,6 +407,109 @@ fn a_click_on_marked_words_opens_the_row() {
     v.ui.hide().unwrap();
 }
 
+/// What the server says of one mailbox.
+fn answer(asked: &Value, found: Value) -> std::result::Result<Value, String> {
+    Ok(json!({"token":asked["token"],"found":[found]}))
+}
+fn hit(remote: &str, subject: &str) -> Value {
+    json!({"remote":remote,"folder":"Inbox","subject":subject,"isRead":false,
+        "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},"receivedDateTime":"2026-02-01T09:00:00Z"})
+}
+
+#[test]
+fn the_server_is_offered_only_while_mail_is_missing_and_searched_only_when_asked() {
+    let mut v = two_mailboxes();
+    find(&mut v, "", "launch");
+    assert_eq!((v.ui.get_server_search().as_str(), v.ui.get_server_note().as_str()), ("", ""));
+
+    v.store.note_unfinished("a", "Archive");
+    find(&mut v, "", "launch");
+    assert_eq!(v.ui.get_server_search(), "", "the folder searched is whole");
+    v.store.note_unfinished("a", "Inbox");
+    find(&mut v, "", "launch");
+    assert_eq!(v.ui.get_server_search(), "offer");
+    assert!(v.ui.get_server_note().contains("not on this computer yet"));
+
+    let (account, asked) = v.w.search_on_server(&v.ui).unwrap();
+    assert_eq!((account.as_str(), asked["query"].as_str(), &asked["accounts"]), ("a", Some("launch"), &json!(["a"])));
+    assert_eq!(v.ui.get_server_search(), "searching");
+    assert!(v.w.search_on_server(&v.ui).is_none(), "one at a time");
+    v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")],"more":false})), &v.ui).unwrap();
+    assert_eq!(v.ui.get_server_search(), "done");
+    assert!(v.ui.get_server_note().contains("On the server, not on this computer"));
+    let shown: Vec<_> = v.ui.get_server_mail().iter().map(|m| (m.sender.to_string(), m.subject.to_string(), m.unread)).collect();
+    assert_eq!(shown, [("Ann".to_owned(), "Launch budget".to_owned(), true)]);
+
+    // Another search starts over, and a late answer is not taken for it.
+    find(&mut v, "", "lunch");
+    assert_eq!(v.ui.get_server_search(), "offer");
+    assert_eq!(v.ui.get_server_mail().row_count(), 0);
+    v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", "Launch budget")]})), &v.ui).unwrap();
+    assert_eq!((v.ui.get_server_search().as_str(), v.ui.get_server_mail().row_count()), ("offer", 0));
+    find(&mut v, "", "");
+    assert_eq!(v.ui.get_server_search(), "");
+}
+
+#[test]
+fn a_failed_search_on_the_server_says_so_and_can_be_repeated() {
+    let mut v = two_mailboxes();
+    v.store.note_unfinished("a", "Inbox");
+    find(&mut v, "", "launch");
+    let failures = [
+        (Err("Background workers are busy.".to_owned()), "Background workers are busy."),
+        (Ok(json!({"account":"a","error":"No route","offline":true})), "can't reach the mail server"),
+        (Ok(json!({"account":"a","error":"Too long","offline":false})), "Too long"),
+        (Ok(json!({"account":"a","hits":[],"partly":true})), "refused to search some folders"),
+    ];
+    for (result, said) in failures {
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        let result = result.and_then(|found| answer(&asked, found));
+        v.w.server_answered("a", &asked, result, &v.ui).unwrap();
+        assert_eq!(v.ui.get_server_search(), "failed", "{said}");
+        assert!(v.ui.get_server_note().contains(said), "{}", v.ui.get_server_note());
+    }
+    // Nothing new, with or without more to look at.
+    for (more, said) in [(true, "already on this computer"), (false, "Nothing more was found")] {
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[],"more":more})), &v.ui).unwrap();
+        assert_eq!(v.ui.get_server_search(), "done");
+        assert!(v.ui.get_server_note().contains(said), "{}", v.ui.get_server_note());
+    }
+}
+
+#[test]
+fn a_message_opened_from_the_server_is_read_even_when_the_list_leaves_it_out() {
+    for subject in ["Launch budget", "Figures for the rocket"] {
+        let mut v = two_mailboxes();
+        v.store.note_unfinished("a", "Inbox");
+        find(&mut v, "", "launch");
+        let (_, asked) = v.w.search_on_server(&v.ui).unwrap();
+        v.w.server_answered("a", &asked, answer(&asked, json!({"account":"a","hits":[hit("r1", subject)]})), &v.ui).unwrap();
+        let (account, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        assert_eq!((account.as_str(), &asked["remote"]), ("a", &json!("r1")));
+        assert!(v.w.open_from_server(0, &v.ui).is_none(), "asked for once");
+        // Refused: it stays in the list, and the reader is told why.
+        v.w.server_answered("a", &asked, Err("Gone".into()), &v.ui).unwrap();
+        assert!(v.ui.get_status().contains("Gone"));
+        assert_eq!(v.ui.get_server_mail().row_count(), 1);
+
+        let (_, asked) = v.w.open_from_server(0, &v.ui).unwrap();
+        v.store.ingest("a", "n", message(subject, "Ann", "2026-02-01T09:00:00Z", "<n@x>", ""), &[]).unwrap();
+        v.w.server_answered("a", &asked, Ok(json!({"opened":"n"})), &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id, "n", "{subject}");
+        assert_eq!(v.ui.get_subject(), subject);
+        assert_eq!(v.ui.get_server_mail().row_count(), 0);
+        assert_eq!(v.rows().contains(&"n".to_owned()), subject.contains("Launch"));
+        // Another message of the list is opened as always.
+        let other = v.w.entries.iter().position(|e| e.id == "a").unwrap();
+        v.w.pick(other, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        assert_eq!(v.w.selected_id, "a");
+    }
+}
+
 /// A search of bodies, folders and mailboxes over 200,000 messages. The times
 /// are far above what an ordinary computer needs.
 #[test]
@@ -419,6 +523,7 @@ fn searches_of_two_hundred_thousand_messages_stay_quick() {
         {"id":"Work/Old","name":"Work/Old","role":""}]);
     for id in ["a", "z"] {
         s.save_config(id, &json!({"id":id,"email":format!("{id}@x.test"),"provider":"imap","folders":folders})).unwrap();
+        s.note_all_whole(id);
     }
     let n = 200_000usize;
     let mail = |i: usize| {

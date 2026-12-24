@@ -53,6 +53,19 @@ impl Store {
         Ok(self.db.put(key(&[FAMILY, account, folder]), b"")?)
     }
 
+    /// A mailbox downloaded whole, for the tests.
+    #[cfg(test)]
+    pub fn note_all_whole(&self, account: &str) {
+        for f in self.config(account).unwrap()["folders"].as_array().into_iter().flatten() {
+            self.note_whole_folder(account, &val(f, "/id")).unwrap();
+        }
+    }
+    /// A folder still being downloaded, for the tests.
+    #[cfg(test)]
+    pub fn note_unfinished(&self, account: &str, folder: &str) {
+        self.db.delete(key(&[FAMILY, account, folder])).unwrap();
+    }
+
     /// Notes the folders an earlier version downloaded whole, before a sync
     /// takes the other signs of it away.
     pub fn note_whole_folders(&self, account: &str) -> Result<()> {

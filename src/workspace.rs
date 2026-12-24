@@ -16140,6 +16140,7 @@ mod view_tests {
             let folders: Vec<Value> =
                 ["inbox", "trash", "archive"].iter().map(|r| json!({"id":title(r),"name":title(r),"role":r})).collect();
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
+            store.note_all_whole("a");
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
             ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));

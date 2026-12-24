@@ -269,6 +269,10 @@ impl Workspace {
             } else {
                 crate::i18n::tr("On the server, not on this computer.").to_owned()
             });
+        } else if found.state == State::Done && found.more {
+            lines.push(
+                crate::i18n::tr("The newest mail the server found is already on this computer. Add words to the search to find older mail.").to_owned(),
+            );
         } else if found.state == State::Done {
             lines.push(crate::i18n::tr("Nothing more was found on the server.").to_owned());
         }

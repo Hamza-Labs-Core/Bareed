@@ -18,6 +18,7 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     };
     let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Trash","name":"Trash","role":"trash"}]);
     v.store.save_config("z", &json!({"id":"z","email":"studio@example.test","provider":"imap","folders":folders})).unwrap();
+    v.store.note_all_whole("z");
     let mut mail = message(subject, sender, "2026-05-12T19:30:00Z", "<z@example.test>", "");
     mail["from"]["emailAddress"]["address"] = json!("grants@example.com");
     mail["body"]["content"] = json!(body);
@@ -63,4 +64,30 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     assert_eq!(v.w.entries.len(), 1);
     assert!(v.w.entries[0].preview.contains(word), "{}", v.w.entries[0].preview);
     save(v.ui.window(), out, &format!("search-in-files-{theme}"));
+
+    // A mailbox still being downloaded, and what its server found.
+    v.store.note_unfinished("z", "Inbox");
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.ui.get_server_search(), "offer");
+    save(v.ui.window(), out, &format!("search-server-offer-{theme}"));
+    let (account, asked) = v.w.search_on_server(&v.ui).unwrap();
+    let found = if theme.starts_with("ar") {
+        [("سلمى الورّاق", "عرض أسعار أفران الخزف", false), (sender, "صور معرض الخزف", true)]
+    } else {
+        [("Orla Fenwick", "Quote for the pottery kiln", false), (sender, "Photos of the pottery fair", true)]
+    };
+    let hits: Vec<Value> = found
+        .iter()
+        .enumerate()
+        .map(|(i, (name, subject, read))| {
+            json!({"remote":format!("s{i}"),"folder":"Inbox","subject":subject,"isRead":read,
+                "from":{"emailAddress":{"name":name,"address":"someone@example.com"}},"receivedDateTime":format!("2026-02-1{i}T10:00:00Z")})
+        })
+        .collect();
+    let answer = json!({"token":asked["token"],"found":[{"account":"z","hits":hits,"more":false}]});
+    v.w.server_answered(&account, &asked, Ok(answer), &v.ui).unwrap();
+    assert_eq!(v.ui.get_server_mail().row_count(), 2);
+    save(v.ui.window(), out, &format!("search-server-{theme}"));
 }
