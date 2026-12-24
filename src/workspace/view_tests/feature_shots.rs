@@ -8,6 +8,7 @@ use super::*;
 use slint::ComponentHandle;
 use std::path::Path;
 
+mod filters;
 mod local_items;
 mod picking;
 mod shared_look;
@@ -16,7 +17,7 @@ mod sorting;
 
 /// Draws one feature into the folder; the last argument ends each file's name.
 type Shoot = fn(&mut View, &Path, &str);
-const FEATURES: &[Shoot] = &[list, local_items::draw, sorting::draw, picking::draw, shared_look::draw, signing::draw];
+const FEATURES: &[Shoot] = &[list, local_items::draw, sorting::draw, picking::draw, shared_look::draw, signing::draw, filters::draw];
 
 #[test]
 fn feature_shots() {

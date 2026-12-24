@@ -1,0 +1,144 @@
+// The parts of searching mail: the chips of the filters on, and the
+// suggestions under the search box.
+import { LineEdit } from "std-widgets.slint";
+import { Colors, Dir, Label, Modal } from "widgets.slint";
+import { Icons } from "@maktab_kit/kit.slint";
+
+// A filter that is on: `at` is its place in the query.
+export struct FilterChip { at: int, text: string }
+export struct SearchHint { kind: string, text: string, detail: string }
+
+// A filter that is on. A click, Enter, Space or Delete takes it away.
+export component FilterChipButton inherits FocusScope {
+    in property <string> text;
+    callback remove();
+    width: min(230px, label.preferred-width + 34px);
+    height: 24px;
+    enabled: !Modal.open;
+    accessible-role: button;
+    accessible-label: @tr("Remove filter {}", root.text);
+    accessible-action-default => { root.remove(); }
+    key-pressed(e) => {
+        if (e.text == Key.Return || e.text == " " || e.text == Key.Delete || e.text == Key.Backspace) {
+            root.remove();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 12px;
+        background: hit.has-hover ? Colors.hover : Colors.chip;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? Colors.accent : Colors.edge;
+        label := Text {
+            x: Dir.rtl ? 24px : 10px;
+            width: parent.width - 34px;
+            text: root.text;
+            color: Colors.chip-ink;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            horizontal-alignment: Dir.start;
+            overflow: elide;
+            accessible-role: none;
+        }
+        Text {
+            x: Dir.rtl ? 8px : parent.width - 18px;
+            width: 10px;
+            text: "×";
+            color: Colors.chip-ink;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.remove(); } }
+}
+
+// A field of the filter panel. Enter, or leaving it, applies what it says.
+export component FilterField inherits LineEdit {
+    in property <string> label;
+    // What the empty field shows, when the label is too long for it.
+    in property <string> short: root.label;
+    in property <string> value;
+    callback set(string);
+    property <string> shown: root.value;
+    height: 28px;
+    horizontal-stretch: 1;
+    min-width: 60px;
+    preferred-width: 120px;
+    enabled: !Modal.open;
+    horizontal-alignment: Dir.start;
+    placeholder-text: root.short;
+    accessible-label: root.label;
+    text: root.value;
+    changed shown => { if (root.text != root.shown) { root.text = root.shown; } }
+    accepted(text) => { if (text != root.value) { root.set(text); } }
+    changed has-focus => { if (!root.has-focus && root.text != root.value) { root.set(root.text); } }
+}
+
+export component SearchHints inherits Rectangle {
+    in property <[SearchHint]> items;
+    in-out property <int> current: -1;
+    callback pick(int);
+    callback forget(int);
+    height: root.items.length * 32px + 8px;
+    background: Colors.list;
+    border-width: 1px;
+    border-color: Colors.edge;
+    border-radius: 6px;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: #0004;
+    accessible-role: list;
+    accessible-label: @tr("Search suggestions");
+    accessible-item-count: root.items.length;
+    // Read out as the arrow keys move, while the focus stays in the search box.
+    Rectangle {
+        width: 0px; height: 0px; clip: true;
+        accessible-role: text;
+        accessible-live-region: polite;
+        accessible-label: root.current >= 0 && root.current < root.items.length
+            ? root.items[root.current].text + " " + root.items[root.current].detail : "";
+    }
+    // The space around the rows takes clicks too.
+    TouchArea { }
+    for item[i] in root.items: row := Rectangle {
+        x: 4px; y: 4px + i * 32px; width: parent.width - 8px; height: 32px;
+        border-radius: 4px;
+        background: i == root.current || hit.has-hover || drop.has-hover ? Colors.hover : transparent;
+        accessible-role: list-item;
+        accessible-label: item.text + (item.detail != "" ? " " + item.detail : "");
+        accessible-item-index: i;
+        accessible-item-selected: i == root.current;
+        accessible-item-selectable: true;
+        accessible-action-default => { root.pick(i); }
+        hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } }
+        Image {
+            x: Dir.rtl ? parent.width - 24px : 8px; width: 16px; height: 16px; y: 8px;
+            source: item.kind == "recent" ? Icons.clock : item.kind == "person" ? Icons.people
+                : item.kind == "forget" ? Icons.clear : Icons.rules;
+            colorize: Colors.muted;
+        }
+        FlexboxLayout {
+            x: Dir.rtl ? 30px : 32px; width: parent.width - 62px; height: parent.height;
+            flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
+            Label { text: item.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: item.detail == "" ? 1 : 0; min-width: 40px; }
+            if item.detail != "": Label { text: item.detail; color: Colors.muted; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: 1; min-width: 40px; }
+        }
+        if item.kind == "recent": drop-box := Rectangle {
+            x: Dir.rtl ? 4px : parent.width - 28px; y: 4px; width: 24px; height: 24px;
+            accessible-role: button;
+            accessible-label: @tr("Forget this search");
+            accessible-action-default => { root.forget(i); }
+            Text { text: "×"; color: drop.has-hover ? Colors.ink : Colors.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+        }
+        // Over the row's own click, only where the cross is.
+        drop := TouchArea {
+            x: Dir.rtl ? 4px : parent.width - 28px; y: 4px; width: 24px; height: 24px;
+            enabled: item.kind == "recent";
+            mouse-cursor: pointer;
+            clicked => { root.forget(i); }
+        }
+    }
+}

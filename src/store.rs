@@ -205,6 +205,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "pending",
     "pending-message",
     "queued",
+    "recent-searches",
     "recheck",
     "record",
     "refby",
@@ -1197,6 +1198,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
 mod folders;
 pub mod local;
 mod mail_sorts;
+mod recents;
 mod ribbon;
 pub(crate) use ribbon::PickedIn;
 pub use mail_sorts::FolderSorts;
@@ -8486,6 +8488,14 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Entry>, bool)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
+        let mine;
+        let filter = if filter.to_me && filter.own.is_empty() {
+            let own = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
+            mine = crate::search::Filter { own, ..filter.clone() };
+            &mine
+        } else {
+            filter
+        };
         let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
         let body_ready = self.search_body_ready.load(Ordering::Acquire);
         let mut legacy_tokens = BTreeSet::new();
@@ -9094,7 +9104,8 @@ impl Store {
         whole: &dyn Fn(&str) -> Result<Option<Value>>,
     ) -> Result<bool> {
         let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
-            && (!f.flagged || v["flagged"] == true);
+            && (!f.flagged || v["flagged"] == true)
+            && (!f.important || crate::list_sort::parse_importance(&val(v, "/importance")) == 1);
         if ok && (from.is_some() || until.is_some()) {
             let stamp = DateTime::parse_from_rfc3339(&val(v, "/date"))
                 .map_or(0, |d| d.timestamp_micros())
@@ -9110,7 +9121,7 @@ impl Store {
             } else {
                 (String::new(), String::new())
             };
-            ok = f.from.iter().all(|w| sender.contains(w) || address.contains(w))
+            ok = f.from.iter().all(|w| crate::search::is_from(w, &sender, &address))
                 && f.subject.iter().all(|w| title.contains(w));
         }
         if ok && (!f.words.is_empty() || !f.body.is_empty()) {
@@ -9151,11 +9162,12 @@ impl Store {
                 }
             }
         }
-        if !ok || (f.to.is_empty() && f.cc.is_empty() && !f.attachment) {
+        let to_asked = f.to_me || !f.to.is_empty();
+        if !ok || (!to_asked && f.cc.is_empty() && !f.attachment) {
             return Ok(ok);
         }
         let need_whole_attach = f.attachment && v.get("attach").is_none();
-        let need_whole_to = !f.to.is_empty() && v.get("to").is_none();
+        let need_whole_to = to_asked && v.get("to").is_none();
         let need_whole_cc = !f.cc.is_empty() && v.get("cc").is_none();
         if need_whole_attach || need_whole_to || need_whole_cc {
             if loaded_whole.is_none() {
@@ -9174,13 +9186,14 @@ impl Store {
         if f.attachment && !attach {
             return Ok(false);
         }
-        if !f.to.is_empty() {
+        if to_asked {
             let to = if need_whole_to {
                 whole_ref.map_or_else(String::new, |m| crate::search::normalize(&recipients(m)))
             } else {
                 norm("/to")
             };
-            if !f.to.iter().all(|w| to.contains(w)) {
+            let among = |w: &String| crate::search::is_among(w, &to);
+            if !f.to.iter().all(among) || f.to_me && !f.own.iter().any(among) {
                 return Ok(false);
             }
         }
@@ -9190,7 +9203,7 @@ impl Store {
             } else {
                 norm("/cc")
             };
-            if !f.cc.iter().all(|w| cc.contains(w)) {
+            if !f.cc.iter().all(|w| crate::search::is_among(w, &cc)) {
                 return Ok(false);
             }
         }
