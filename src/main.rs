@@ -4508,6 +4508,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move || {
             if let Some(ui) = weak.upgrade() {
+                let asked_in = compose_pane::quit_asked_in();
                 if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
                 let confirmed = EXIT_CONFIRMED.with(Cell::get);
                 let across = |count: fn(&store::Store, &str) -> usize| {
@@ -4555,6 +4556,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         compose_pane::CloseSafety::UnsavedDrafts => {
                             compose_pane::surface_dirty_draft(None);
                             with_state(|w| {
+                                w.exit_asked_in = asked_in;
                                 w.confirm_exit_with_unsaved_drafts(&ui);
                             });
                             bring_forward(&ui);

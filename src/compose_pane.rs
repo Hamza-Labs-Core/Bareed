@@ -776,6 +776,12 @@ impl DraftSession {
             || is_account_removing(&self.account)
     }
 
+    /// Nothing in the message may change now: it is on its way, or the question
+    /// about unsaved changes is open.
+    pub fn is_locked(&self) -> bool {
+        self.is_frozen() || self.discard_confirm
+    }
+
     /// True if any To/Cc/Bcc field holds an invalid committed chip or invalid non-empty input.
     /// Uses `mime::trim_mailbox_edge` so tabs and prohibited whitespace are never stripped (T9).
     pub fn has_invalid_recipients(&self) -> bool {
@@ -1187,7 +1193,7 @@ impl DraftSession {
     pub fn switch_account(&mut self, idx: usize) -> bool {
         if !self.can_switch_account
             || self.draft_id.is_some()
-            || self.is_frozen()
+            || self.is_locked()
             || self.lifecycle.has_active_io()
         {
             return false;
@@ -1533,7 +1539,7 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
     ui.on_compose_set_value(|v| {
         if let Some(id) = ACTIVE_INLINE.with(Cell::get) {
             let changed = with_session(id, |s| {
-                if s.is_frozen() {
+                if s.is_locked() {
                     return false;
                 }
                 match s.doc.try_accessible_set_value(v.as_str()) {
@@ -1997,6 +2003,38 @@ pub fn surface_dirty_draft(account: Option<&str>) {
             focus_inline_session(sid);
         }
     }
+}
+
+thread_local! {
+    /// The draft whose own window was asked to quit Bareed just now.
+    static QUIT_ASKED_IN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The draft in whose own window Quit was chosen, told once.
+pub fn quit_asked_in() -> Option<u64> {
+    QUIT_ASKED_IN.with(Cell::take)
+}
+
+/// After Keep editing on the question about closing Bareed: brings back the
+/// window of the draft `asked_in`, where the keyboard still is in its place.
+/// When no draft is open in the main window, that of an unsaved one. False when
+/// writing goes on in the main window.
+pub fn back_to_own_window(asked_in: Option<u64>) -> bool {
+    let main = INLINE_VISIBLE.with(Cell::get) && ACTIVE_INLINE.with(Cell::get).is_some();
+    let window = SESSIONS.with(|s| {
+        let list = s.borrow();
+        let own = |d: &&DraftSession| d.window.is_some();
+        list.iter()
+            .filter(own)
+            .find(|d| Some(d.id) == asked_in)
+            .or_else(|| list.iter().filter(own).find(|d| !main && d.would_lose_content()))
+            .and_then(|d| d.window.as_ref().map(|w| w.clone_strong()))
+    });
+    let Some(window) = window else { return false };
+    let _ = window.show();
+    window.window().set_minimized(false);
+    let _ = window.window().with_winit_window(|win| win.focus_window());
+    true
 }
 
 /// Shows the inline draft pane again if any inline drafts are open (e.g. from a pill).
@@ -2527,6 +2565,17 @@ pub fn prompt_proton_key_change_for_draft(account: &str, result: &Value) -> bool
     true
 }
 
+/// Closes the open lists of the window that shows the draft: they would stay on
+/// top of a question, and keep the keyboard.
+fn close_lists(id: u64) {
+    let own = with_session(id, |s| s.window.as_ref().map(|w| w.clone_strong())).flatten();
+    if let Some(win) = own {
+        crate::drop_down::close_lists(win.window());
+    } else if let Some(ui) = main_ui() {
+        crate::drop_down::close_lists(ui.window());
+    }
+}
+
 /// Handles a pop-out window's OS close request (`X` button or `Alt+F4`).
 /// Always keeps the window open while sending, attaching files (Q5), removing the
 /// account (Q1), or while unsaved changes exist — a second close click NEVER silently
@@ -2549,6 +2598,7 @@ pub fn handle_popout_close_request(id: u64) -> slint::CloseRequestResponse {
     })
     .unwrap_or(false);
     if keep {
+        close_lists(id);
         refresh_session(id);
         slint::CloseRequestResponse::KeepWindowShown
     } else {
@@ -2909,6 +2959,7 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             })
             .unwrap_or((false, false));
             if outcome.0 {
+                close_lists(id);
                 refresh_session(id);
             } else {
                 remove_session(id);
@@ -3245,7 +3296,7 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
     let mut refresh_avatars = false;
 
     with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return;
         }
         match field {
@@ -3351,7 +3402,7 @@ fn handle_recipient_focus(id: u64, field_idx: i32, focused: bool) {
 
 fn handle_remove_recipient(id: u64, field_idx: usize, address: &str) {
     let removed = with_session(id, |s| {
-        if s.is_frozen() || field_idx >= 3 {
+        if s.is_locked() || field_idx >= 3 {
             return false;
         }
         // R1: match valid chips by normalized address and invalid chips verbatim as two
@@ -3388,7 +3439,7 @@ fn handle_remove_recipient(id: u64, field_idx: usize, address: &str) {
 
 fn handle_pick_autocomplete(id: u64, field_idx: usize, address: &str) {
     let picked = with_session(id, |s| {
-        if s.is_frozen() || field_idx >= 3 {
+        if s.is_locked() || field_idx >= 3 {
             return false;
         }
         // The suggestions are for the text being typed, never for a finished recipient.
@@ -3527,7 +3578,7 @@ fn handle_recipient_key(
 
     if is_key(Key::Return) && !ctrl {
         let action = with_session(id, |s| {
-            if s.is_frozen() {
+            if s.is_locked() {
                 return (None, false, false);
             }
             if s.recipients.autocomplete_field == field_idx as i32
@@ -3559,7 +3610,7 @@ fn handle_recipient_key(
 
     if is_key(Key::Tab) && !ctrl && !shift {
         let action = with_session(id, |s| {
-            if s.is_frozen() {
+            if s.is_locked() {
                 return (None, false);
             }
             if s.recipients.autocomplete_field == field_idx as i32
@@ -3591,7 +3642,7 @@ fn handle_recipient_key(
 
     if is_key(Key::Backspace) && !ctrl && !shift {
         let removed = with_session(id, |s| {
-            if s.is_frozen()
+            if s.is_locked()
                 || !s.recipient_inputs[field_idx].is_empty()
                 || s.committed_recipients[field_idx].is_empty()
             {
@@ -3981,7 +4032,7 @@ fn handle_focus_changed(id: u64, focused: bool) {
 
 fn handle_remove_file(id: u64, file_id: &str) {
     let changed = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return false;
         }
         if let Some(pos) = s.files.iter().position(|f| f.id == file_id) {
@@ -4010,7 +4061,7 @@ fn handle_remove_file(id: u64, file_id: &str) {
 
 fn handle_apply_spell(id: u64, suggestion: &str) {
     let outcome = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return (false, false);
         }
         let Some((hit, expected_rev, _)) = s.active_spell.take() else {
@@ -4101,7 +4152,7 @@ fn copy_to_clipboard(id: u64, is_cut: bool) {
 /// the replacement exceeds the document limit (N10).
 pub(crate) fn paste_plain_text_into_session(id: u64, text: &str) -> bool {
     let ok = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return false;
         }
         match s.doc.try_paste_plain(text) {
@@ -4130,7 +4181,7 @@ pub(crate) fn paste_plain_text_into_session(id: u64, text: &str) -> bool {
 /// document size atomically before staging any pictures (N10).
 pub(crate) fn paste_rich_entry_into_session(id: u64, entry: &RichClipboardEntry) -> bool {
     with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return false;
         }
         if s.doc.plain_text_mode || entry.payload.blocks.is_empty() {
@@ -4265,7 +4316,7 @@ fn paste_from_clipboard(id: u64, plain_only: bool) {
         // N11: paste sanitized HTML from external apps (Word, Outlook, browsers).
         if let Some(html) = sys_html.as_deref().filter(|h| !h.trim().is_empty()) {
             let outcome = with_session(id, |s| {
-                if s.is_frozen() {
+                if s.is_locked() {
                     return Some(Ok(false));
                 }
                 let res = s.doc.try_paste_external_html(html);
@@ -4308,7 +4359,7 @@ fn paste_from_clipboard(id: u64, plain_only: bool) {
 fn handle_dropped_file(id: u64, path: PathBuf) {
     let Some((in_body, plain_text, used, count)) = with_session(id, |s| {
         // Nothing changes behind the question about unsaved changes.
-        if s.is_frozen() || s.discard_confirm {
+        if s.is_locked() {
             return None;
         }
         s.attaching += 1;
@@ -4341,7 +4392,7 @@ fn handle_dropped_file(id: u64, path: PathBuf) {
 
 fn pick_files_for_session(id: u64) {
     let Some((used, count, dialog)) = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return None;
         }
         let handle = s
@@ -4371,7 +4422,7 @@ fn pick_files_for_session(id: u64) {
 
 fn pick_picture_for_session(id: u64, paste: bool) {
     let Some(dialog) = with_session(id, |s| {
-        if s.is_frozen() {
+        if s.is_locked() {
             return None;
         }
         let dialog = (!paste).then(|| {
@@ -4595,7 +4646,8 @@ pub(crate) fn pop_out_session(id: u64) {
     crate::drop_down::install(&win.global::<crate::DropDownKeys>());
     // Quit closes the main window, which asks about every draft.
     win.set_app_menu(cfg!(target_os = "macos"));
-    win.on_ask_to_quit(|| {
+    win.on_ask_to_quit(move || {
+        QUIT_ASKED_IN.with(|q| q.set(Some(id)));
         if let Some(ui) = main_ui() {
             ui.invoke_ask_to_quit();
         }
@@ -4640,7 +4692,7 @@ pub(crate) fn pop_out_session(id: u64) {
     win.on_editor_focus_changed(move |f| handle_focus_changed(id, f));
     win.on_editor_set_value(move |v| {
         let changed = with_session(id, |s| {
-            if s.is_frozen() {
+            if s.is_locked() {
                 return false;
             }
             match s.doc.try_accessible_set_value(v.as_str()) {

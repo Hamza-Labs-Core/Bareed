@@ -855,6 +855,8 @@ pub struct Workspace {
     /// Snapshot of dirty compose sessions `(session_id, edit_gen)` captured when
     /// the "Exit Bareed?" dialog opened so edits in a pop-out are caught before exit (N12).
     exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
+    /// The draft in whose own window Quit was chosen: Keep editing goes back there.
+    pub exit_asked_in: Option<u64>,
     /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
     pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
@@ -1130,6 +1132,7 @@ impl Workspace {
             contact_photo_picking: false,
             compose_recipients: ComposeRecipientState::default(),
             exit_unsaved_snapshot: None,
+            exit_asked_in: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
             viewport_top: 0.0,
@@ -8881,7 +8884,9 @@ impl Workspace {
                     return Ok(None);
                 }
             }
-            ui.set_back_to_draft(ui.get_form() == UNSAVED_DRAFTS);
+            let kept_drafts = ui.get_form() == UNSAVED_DRAFTS;
+            let own_window = kept_drafts && crate::compose_pane::back_to_own_window(self.exit_asked_in.take());
+            ui.set_back_to_draft(kept_drafts && !own_window);
             self.close_form(ui);
             ui.set_status("".into());
             self.refresh(ui)?;
@@ -10198,6 +10203,8 @@ impl Workspace {
     fn ask_about_unsaved_drafts(&mut self, ui: &Desktop) {
         self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
         let (drafts, signatures) = crate::compose_pane::unsaved_counts();
+        // An open list would stay on top of the question.
+        crate::drop_down::close_lists(ui.window());
         let save = if drafts == 0 { "Save" } else { "Save draft" };
         self.dialog(ui, UNSAVED_DRAFTS, vec![], None, &[save, "Keep editing", "Discard"]);
         let title = if drafts == 0 {

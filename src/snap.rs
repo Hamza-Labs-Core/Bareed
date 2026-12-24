@@ -2,7 +2,7 @@
 //! For resizable windows Slint enables MAXIMIZE and winit sets WS_MAXIMIZEBOX
 //! and WS_SIZEBOX (WS_THICKFRAME). Leave WM_NCCALCSIZE to winit, including
 //! its frameless shadow and maximized monitor work-area handling.
-use crate::{Desktop, MaximizeBounds};
+use crate::{drop_down::close_lists, Desktop, MaximizeBounds};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{winit_030::WinitWindowAccessor, ComponentHandle};
 use std::{cell::Cell, rc::Rc};
@@ -21,16 +21,9 @@ use windows_sys::Win32::{
     },
 };
 
-fn dismiss_popups(window: &slint::Window) {
-    // Native clicks bypass Slint's outside-click dismissal. In pinned Slint 1.19
-    // neither Window nor the standard ComboBox exposes a public close action.
-    // Keep the version-specific call here until a public API is available.
-    slint::private_unstable_api::re_exports::WindowInner::from_pub(window).close_all_popups();
-}
-
 pub fn toggle_maximize(ui: &Desktop) {
     let window = ui.window();
-    dismiss_popups(window);
+    close_lists(window);
     window.set_maximized(!window.is_maximized());
 }
 
@@ -176,7 +169,7 @@ impl State {
                 if toggle {
                     ui.invoke_chrome("maximize".into());
                 } else {
-                    dismiss_popups(ui.window());
+                    close_lists(ui.window());
                 }
             }
         });
