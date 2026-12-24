@@ -115,7 +115,8 @@ fn the_choices_in_settings_are_the_shared_ones() {
     shared.change(&look(Theme::Light, Language::English)).unwrap();
     let mut v = View::new(false, &[]);
     v.ui.show().unwrap();
-    v.ui.window().set_size(slint::PhysicalSize::new(1440, 1400));
+    // The whole page: only what is in view is found by its label.
+    v.ui.window().set_size(slint::PhysicalSize::new(1440, 4000));
     v.command("Settings").unwrap();
     v.run(Lane::List);
     settled(&v);
