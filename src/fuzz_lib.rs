@@ -15,6 +15,7 @@ mod categories;
 mod compose;
 mod compose_pane;
 mod compose_recipients;
+mod drop_down;
 mod focused;
 mod hijri;
 mod holders;
