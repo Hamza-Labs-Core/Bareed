@@ -402,6 +402,84 @@ fn a_click_on_a_button_beside_a_draft_leaves_the_keyboard_with_the_draft() {
 }
 
 #[test]
+fn a_button_pressed_by_a_screen_reader_leaves_the_keyboard_with_the_draft() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    let cmds = a_mail_behind(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ElementHandle::find_by_accessible_label(&ui, "Delete (Del)")
+        .next()
+        .unwrap()
+        .invoke_accessible_default_action();
+    update_timers_and_animations();
+    assert_eq!(*cmds.borrow(), ["Trash"]);
+    ui.type_text("a b");
+    assert_eq!(*cmds.borrow(), ["Trash"]);
+    assert!(body(id).contains("a b"), "{:?}", body(id));
+    assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+}
+
+#[test]
+fn a_click_on_an_empty_place_of_the_folders_leaves_the_keyboard_with_the_draft() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let _ran = listening(&ui);
+    let _cmds = a_mail_behind(&ui);
+    let keys = Ran::default();
+    let noted = keys.clone();
+    ui.on_folder_key(move |_, key| noted.borrow_mut().push(key.to_string()));
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    let folders = ElementHandle::find_by_element_id(&ui, "Desktop::fkeys")
+        .next()
+        .unwrap();
+    let (p, s) = (folders.absolute_position(), folders.size());
+    let empty = slint::LogicalPosition::new(p.x + 60., p.y + s.height - 12.);
+    ui.click(empty);
+    press(&ui, Key::Delete);
+    assert!(keys.borrow().is_empty(), "{:?}", keys.borrow());
+    assert_eq!(body(id), "ello");
+    // From the list, the same click gives the folders the keyboard, as before.
+    ui.click_in("Ann Trip");
+    ui.click(empty);
+    press(&ui, Key::Delete);
+    assert_eq!(*keys.borrow(), ["Delete"]);
+    assert_eq!(body(id), "ello");
+}
+
+#[test]
+fn the_settings_have_the_keys_of_the_window_while_a_draft_is_open() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let ran = listening(&ui);
+    ui.set_has_account(true);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.type_text("x");
+    assert_eq!(body(id), "xHello");
+    ui.click_in("Settings");
+    ui.set_mode("Settings".into());
+    wait();
+    ui.with_control("1");
+    assert_eq!(*ran.borrow(), ["Mail"]);
+    // Back at the mail, the draft goes on.
+    ui.set_mode("Mail".into());
+    wait();
+    ui.named("Subject");
+    wait();
+    ui.type_text("y");
+    assert_eq!(body(id), "xyHello");
+}
+
+#[test]
 fn the_calendar_has_its_keys_while_a_draft_is_open() {
     let _lock = lock_ui_test();
     ensure_headless_slint();

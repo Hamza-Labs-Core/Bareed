@@ -1557,7 +1557,7 @@ export component Desktop inherits Window {
             root.draft-waits = -1;
         } else if (root.compose-view.open && root.draft-last) {
             root.draft-waits = root.compose-view.session-id;
-            if (root.mode == "Calendar") { shortcuts.focus(); }
+            shortcuts.focus();
         }
     }
     // The draft had the keyboard last, not the list or the search box. The keys
@@ -3064,6 +3064,8 @@ export component Desktop inherits Window {
                             FlexboxLayout {
                                 flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                                 main := Action {
+                                    // A screen reader presses it without press().
+                                    preserve-focus: root.keys-in-draft;
                                     focus-id: name;
                                     joined: name == "Compose" || name == "Forward" || name == "Toggle star" || name == "Trash";
                                     enabled: root.command-enabled(name);
@@ -3091,6 +3093,7 @@ export component Desktop inherits Window {
                                     background: !unit.hot ? transparent : main.primary ? Colors.paper.transparentize(0.5) : Colors.edge;
                                 }
                                 arrow := Action {
+                                    preserve-focus: root.keys-in-draft;
                                     visible: main.joined; joined: true; chevron: true; enabled: main.enabled;
                                     width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
                                     icon: Icons.drop; hint: @tr("{} options", root.caption(name));
@@ -3249,10 +3252,11 @@ export component Desktop inherits Window {
                             return reject;
                         }
                     // Behind the folders: a click on an empty place gives the pane the
-                    // keyboard, and a second one doesn't take it away again.
+                    // keyboard, and a second one doesn't take it away again. Not while a
+                    // draft is being written: Delete would then delete the folder.
                     TouchArea {
                         width: parent.width; height: parent.height;
-                        pointer-event(e) => { if (e.kind == PointerEventKind.down) { fkeys.focus(); } }
+                        pointer-event(e) => { if (e.kind == PointerEventKind.down && !root.keys-in-draft) { fkeys.focus(); } }
                     }
                     // While dragging near an end of the pane, its folders scroll by.
                     Timer {
