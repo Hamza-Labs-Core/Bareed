@@ -7998,6 +7998,27 @@ msgstr "وضع النص العادي: سيُستبعد التنسيق عند ا�
 msgid "You have unsaved drafts. Save them before closing Bareed?"
 msgstr "لديك مسودات غير محفوظة. هل تريد حفظها قبل إغلاق بريد؟"
 
+msgid "Save {} draft before closing Bareed?"
+msgid_plural "Save {} drafts before closing Bareed?"
+msgstr[0] "هل تريد حفظ المسودات قبل إغلاق بريد؟"
+msgstr[1] "هل تريد حفظ مسودة واحدة قبل إغلاق بريد؟"
+msgstr[2] "هل تريد حفظ مسودتين قبل إغلاق بريد؟"
+msgstr[3] "هل تريد حفظ {} مسودات قبل إغلاق بريد؟"
+msgstr[4] "هل تريد حفظ {} مسودة قبل إغلاق بريد؟"
+msgstr[5] "هل تريد حفظ {} مسودة قبل إغلاق بريد؟"
+
+msgid "Save your signature before closing Bareed?"
+msgstr "هل تريد حفظ توقيعك قبل إغلاق بريد؟"
+
+msgid "Unsaved changes will be lost if you discard them."
+msgstr "إذا اخترت التجاهل، فُقدت التغييرات غير المحفوظة."
+
+msgid "Unsaved drafts"
+msgstr "مسودات غير محفوظة"
+
+msgid "Quit Bareed"
+msgstr "إنهاء بريد"
+
 msgid "This draft is too large to open in the editor."
 msgstr "هذه المسودة أكبر من أن تُفتح في المحرّر."
 

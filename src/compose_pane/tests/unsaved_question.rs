@@ -228,3 +228,209 @@ fn an_automatic_save_does_not_stand_in_for_save_draft() {
     let (_, next) = draft.finish_save(true, 0);
     assert_eq!(next, SaveCompletion::SaveAgainAndClose);
 }
+
+/// Letters, Ctrl+S and Ctrl+Enter wait for the answer.
+fn nothing_goes_past_the_question<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
+    w.click_in("Message body");
+    ask(id);
+    let before = body(id);
+    // Drawn, so the question has the keyboard.
+    assert_eq!(buttons(w).len(), 3);
+    update_timers_and_animations();
+    w.type_text("lost");
+    w.with_control("s");
+    w.with_control(Key::Return);
+    // The Send button of the toolbar and a click into the text do not either.
+    handle_action(id, "send", "");
+    w.click_in("Message body");
+    w.type_text("lost");
+    w.with_control(Key::Return);
+    assert!(asked(id));
+    assert_eq!(body(id), before);
+    assert!(jobs.borrow().is_empty());
+
+    // Tab goes back to the question, and Enter saves.
+    tap(w, Key::Tab);
+    hold(w, Key::Return);
+    assert!(asked(id) && jobs.borrow().is_empty());
+    tap(w, Key::Return);
+    assert!(!asked(id));
+    assert_eq!(jobs.borrow().len(), 1);
+    assert_eq!(jobs.borrow()[0].2["op"], "draft");
+    // A save that fails goes back to the message, and typing with it.
+    on_job_done(id, "draft", false, Err("disk full".into()));
+    update_timers_and_animations();
+    w.type_text("qz");
+    assert!(body(id).contains("qz"), "{:?}", body(id));
+}
+
+#[test]
+fn nothing_goes_past_the_question_in_the_main_window() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    nothing_goes_past_the_question(&ui, id, &jobs);
+}
+
+#[test]
+fn nothing_goes_past_the_question_in_its_own_window() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    pop_out_session(id);
+    let win = draft_window(id);
+    win.window().set_size(slint::PhysicalSize::new(1000, 700));
+    nothing_goes_past_the_question(&win, id, &jobs);
+}
+
+#[test]
+fn keep_editing_goes_back_to_the_subject() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let id = open_draft(draft(), None);
+    update_timers_and_animations();
+    ui.click_in("Subject");
+    ui.type_text("s");
+    handle_action(id, "discard", "");
+    assert_eq!(buttons(&ui).len(), 3);
+    update_timers_and_animations();
+    let subject = || with_session(id, |s| s.subject.clone()).unwrap();
+    let before = subject();
+    ui.type_text("lost");
+    assert_eq!(subject(), before);
+    tap(&ui, Key::Escape);
+    ui.type_text("qz");
+    assert!(subject().contains("qz"), "{:?}", subject());
+    assert_eq!(body(id), "Hello");
+}
+
+fn left_alone(id: u64) {
+    with_session(id, |s| s.last_edit = Instant::now() - Duration::from_secs(10));
+}
+
+#[test]
+fn other_drafts_are_still_saved_while_a_question_is_open() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, jobs, _) = install_controlled_host(&ui);
+    let other = open_draft(draft(), None);
+    handle_field_edited(other, "subject", "Saved by itself");
+    let id = open_draft(draft(), None);
+    ask(id);
+    left_alone(id);
+    left_alone(other);
+    tick_autosave();
+    let saved: Vec<_> = jobs.borrow().iter().map(|j| j.2["body"]["subject"].clone()).collect();
+    assert_eq!(saved, ["Saved by itself"]);
+    assert!(asked(id));
+}
+
+#[test]
+fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let mut ws = Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+    let [first, second] = ["One", "Two"].map(|subject| {
+        let id = open_draft(draft(), None);
+        handle_field_edited(id, "subject", subject);
+        id
+    });
+    assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
+    assert_eq!(ui.get_form_title(), "Save 2 drafts before closing Bareed?");
+    let actions: Vec<_> = slint::Model::iter(&ui.get_form_actions()).collect();
+    assert_eq!(actions, ["Save draft", "Keep editing", "Discard"]);
+
+    let (told, answers) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
+    ui.on_submit({
+        let answers = answers.clone();
+        move |answer| answers.borrow_mut().push(answer)
+    });
+    ui.on_shortcut({
+        let told = told.clone();
+        move |key, _, _, _, _| {
+            told.borrow_mut().push(key);
+            "".into()
+        }
+    });
+    let place = |label: &str| {
+        let found = ElementHandle::find_by_accessible_label(&ui, label)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .max_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
+        let button = found.unwrap_or_else(|| panic!("no {label}"));
+        let (p, s) = (button.absolute_position(), button.size());
+        slint::LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.)
+    };
+    assert!(place("Save draft").x < place("Keep editing").x);
+    assert!(place("Keep editing").x < place("Discard").x);
+    update_timers_and_animations();
+    // Nobody has read it yet, and keys held down are no answer.
+    ui.click(place("Discard"));
+    hold(&ui, Key::Return);
+    hold(&ui, Key::Escape);
+    ui.with_control(Key::Return);
+    assert!(answers.borrow().is_empty(), "{:?}", answers.borrow());
+    wait();
+    ui.click(place("Discard"));
+    tap(&ui, Key::Escape);
+    assert_eq!(*answers.borrow(), ["Discard", "Cancel"]);
+
+    // Keep editing leaves everything as it was.
+    assert_eq!(ws.submit("Keep editing", &ui).unwrap(), None);
+    assert!(ui.get_form().is_empty());
+    assert_eq!(unsaved_counts(), (2, 0));
+
+    // A draft saved by itself meanwhile is no reason to ask again.
+    assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
+    with_session(first, |s| {
+        s.draft_id = Some("saved-1".into());
+        s.lifecycle.saved_gen = s.lifecycle.edit_gen;
+    });
+    assert_eq!(unsaved_counts(), (1, 0));
+    let leave = json!({"op":"exit-app","allowUnsavedDrafts":true});
+    assert_eq!(ws.submit("Discard", &ui).unwrap(), Some(leave));
+    // One that was written in is.
+    handle_field_edited(second, "subject", "Two and more");
+    assert!(ws.submit("Discard", &ui).is_err());
+    assert_eq!(ui.get_form(), crate::workspace::UNSAVED_DRAFTS);
+    assert_eq!(ui.get_form_title(), "Save 1 draft before closing Bareed?");
+    ws.close_form(&ui);
+}
+
+/// Cmd+Q on macOS ends in `ask-to-quit`, from the app menu of any window.
+#[test]
+fn quitting_from_any_window_goes_through_the_close_question() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    crate::wire_quit(&ui);
+    let closes = Rc::new(Cell::new(0));
+    ui.window().on_close_requested({
+        let closes = closes.clone();
+        move || {
+            closes.set(closes.get() + 1);
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    });
+    let id = open_draft(draft(), None);
+    ui.invoke_ask_to_quit();
+    wait();
+    assert_eq!(closes.get(), 1);
+    pop_out_session(id);
+    draft_window(id).invoke_ask_to_quit();
+    wait();
+    assert_eq!(closes.get(), 2);
+}

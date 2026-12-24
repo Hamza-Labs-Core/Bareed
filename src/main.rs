@@ -640,6 +640,28 @@ fn close_hint(ui: &Desktop) {
         "Choose Cancel to close the sign-in form before closing Bareed.");
 }
 
+/// Quit in the app menu of macOS closes the main window as its close button
+/// does, so the same questions are asked. A moment later: the menu is still in
+/// use while it tells.
+fn wire_quit(ui: &Desktop) {
+    ui.set_app_menu(cfg!(target_os = "macos"));
+    let weak = ui.as_weak();
+    ui.on_ask_to_quit(move || {
+        let weak = weak.clone();
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+    });
+}
+
+/// A question in the main window must not stay behind a draft's own window.
+fn bring_forward(ui: &Desktop) {
+    ui.window().set_minimized(false);
+    let _ = ui.window().with_winit_window(|win| win.focus_window());
+}
+
 fn setup_hint(ui: &Desktop) {
     form_hint(ui, "Bareed Setup is waiting to update. Save or cancel the open editor.",
         "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
@@ -2250,6 +2272,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     message_view::install_clipboard(&ui);
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
+    wire_quit(&ui);
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -4510,6 +4533,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         return slint::CloseRequestResponse::KeepWindowShown;
                     }
                 }
+                if ui.get_form() == workspace::UNSAVED_DRAFTS {
+                    // Already asked.
+                    bring_forward(&ui);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 if !ui.get_form().is_empty() && !ui.get_busy() {
                     close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
@@ -4529,7 +4557,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             with_state(|w| {
                                 w.confirm_exit_with_unsaved_drafts(&ui);
                             });
-                            ui.window().set_minimized(false);
+                            bring_forward(&ui);
                             return slint::CloseRequestResponse::KeepWindowShown;
                         }
                         compose_pane::CloseSafety::Safe => {}

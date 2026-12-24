@@ -1100,6 +1100,13 @@ impl DraftSession {
         true
     }
 
+    /// Opens the question about unsaved changes. It takes the keyboard: an
+    /// address still being typed is finished first, not behind the question.
+    fn ask_about_changes(&mut self) {
+        self.leave_recipient_field();
+        self.discard_confirm = true;
+    }
+
     fn close_suggestions(&mut self) {
         self.recipients.clear_autocomplete();
         self.pending_ac_gen = None;
@@ -1715,7 +1722,7 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                 EventResult::PreventDefault
             }
             winit::event::WindowEvent::Ime(ime) => {
-                let allowed = with_session(id, |s| s.editor_focused && !s.is_frozen())
+                let allowed = with_session(id, |s| s.editor_focused && !s.is_frozen() && !s.discard_confirm)
                     .unwrap_or(false);
                 if !allowed {
                     return EventResult::Propagate;
@@ -1914,6 +1921,16 @@ pub fn dirty_fingerprint() -> Vec<(u64, u64)> {
             .collect();
         out.sort_unstable();
         out
+    })
+}
+
+/// How many drafts, and how many signatures, have unsaved changes.
+pub fn unsaved_counts() -> (usize, usize) {
+    SESSIONS.with(|s| {
+        let list = s.borrow();
+        let unsaved = || list.iter().filter(|d| d.would_lose_content());
+        let signatures = unsaved().filter(|d| d.is_signature()).count();
+        (unsaved().count() - signatures, signatures)
     })
 }
 
@@ -2525,7 +2542,7 @@ pub fn handle_popout_close_request(id: u64) -> slint::CloseRequestResponse {
             return true;
         }
         if s.would_lose_content() {
-            s.discard_confirm = true;
+            s.ask_about_changes();
             return true;
         }
         false
@@ -2829,6 +2846,13 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
 }
 
 fn handle_action(id: u64, name: &str, arg: &str) {
+    // Nothing is sent, saved or changed behind the question about unsaved
+    // changes: it is answered first.
+    let beside_it = name.starts_with("discard")
+        || matches!(name, "hide-inline" | "new-draft" | "popout" | "dock");
+    if !beside_it && with_session(id, |s| s.discard_confirm).unwrap_or(false) {
+        return;
+    }
     match name {
         "key-change-cancel" => {
             with_session(id, |s| {
@@ -2877,7 +2901,7 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                     return (true, true);
                 }
                 if s.would_lose_content() {
-                    s.discard_confirm = true;
+                    s.ask_about_changes();
                     (true, true)
                 } else {
                     (false, false)
@@ -3599,6 +3623,9 @@ fn handle_recipient_key(
 }
 
 fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if with_session(id, |s| s.discard_confirm).unwrap_or(false) {
+        return true;
+    }
     let frozen = with_session(id, |s| s.is_frozen()).unwrap_or(true);
     let mac = cfg!(target_os = "macos");
 
@@ -4566,6 +4593,13 @@ pub(crate) fn pop_out_session(id: u64) {
         win.set_rtl(ui.get_rtl());
     }
     crate::drop_down::install(&win.global::<crate::DropDownKeys>());
+    // Quit closes the main window, which asks about every draft.
+    win.set_app_menu(cfg!(target_os = "macos"));
+    win.on_ask_to_quit(|| {
+        if let Some(ui) = main_ui() {
+            ui.invoke_ask_to_quit();
+        }
+    });
 
     win.on_action(move |name, arg| handle_action(id, name.as_str(), arg.as_str()));
     win.on_switch_account(move |idx| {

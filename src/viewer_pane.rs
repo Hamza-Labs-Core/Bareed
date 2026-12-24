@@ -1067,6 +1067,12 @@ fn pop_out(id: u32) {
     close(id);
     let id = next() as u32;
     window.on_action(move |name| action(id, name.as_str()));
+    window.set_app_menu(cfg!(target_os = "macos"));
+    window.on_ask_to_quit(|| {
+        if let Some((ui, _)) = main_window() {
+            ui.invoke_ask_to_quit();
+        }
+    });
     window.on_tab(move |i| tab(id, i));
     window.on_scroll(move |dx, dy| scroll(id, dx, dy));
     window.on_click(move |x, y| click(id, x, y));

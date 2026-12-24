@@ -56,6 +56,14 @@ fn click_on(v: &View, e: &Element) {
     click(v, slint::LogicalPosition::new(p.x + 20., p.y + s.height / 2.));
     settled(v);
 }
+/// Clicks a choice in the open list. `absolute_position` is the place inside
+/// the list; this click knows where in the window the list is.
+fn pick(v: &View, choice: &str) {
+    Element::find_by_element_id(&v.ui, "DropDown::row")
+        .find(|r| r.accessible_label().as_deref() == Some(choice)).expect("the choice")
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    settled(v);
+}
 /// The searches asked for from now on.
 fn asked(v: &View) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
     let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
@@ -163,9 +171,7 @@ fn a_choice_is_picked_with_the_mouse_and_once() {
     let (_lang, v) = filters(crate::i18n::Lang::En, false);
     let asked = asked(&v);
     click_on(&v, &combo(&v, "Received"));
-    let row = Element::find_by_element_id(&v.ui, "DropDown::row")
-        .find(|r| r.accessible_label().as_deref() == Some("Last 7 days")).expect("the choice");
-    click_on(&v, &row);
+    pick(&v, "Last 7 days");
     assert!(!is_open(&v, "Received"));
     assert_eq!(asked.borrow().as_slice(), ["Last 7 days"]);
     assert_eq!(shown(&v, "Received"), "Last 7 days");
@@ -269,9 +275,7 @@ fn a_list_left_without_moving_the_highlight_asks_for_nothing() {
     assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
     // A click says which one is wanted, also the one there is.
     click_on(&v, &combo(&v, "Received"));
-    let row = Element::find_by_element_id(&v.ui, "DropDown::row")
-        .find(|r| r.accessible_label().as_deref() == Some("Any time")).expect("the choice");
-    click_on(&v, &row);
+    pick(&v, "Any time");
     assert_eq!(asked.borrow().as_slice(), ["Any time"]);
     v.ui.hide().unwrap();
 }

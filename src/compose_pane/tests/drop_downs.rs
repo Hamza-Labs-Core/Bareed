@@ -4,7 +4,8 @@
 use super::empty_clicks::{body, desktop, draft, Writing};
 use super::*;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use slint::platform::{update_timers_and_animations, WindowEvent};
+use i_slint_core::window::{PopupWindowLocation, WindowInner};
+use slint::platform::{update_timers_and_animations, PointerEventButton, WindowEvent};
 use slint::LogicalPosition;
 
 fn font(id: u64) -> String {
@@ -42,6 +43,21 @@ fn row<W: Writing>(w: &W, choice: &str) -> ElementHandle {
         .find(|r| r.accessible_label().as_deref() == Some(choice));
     found.unwrap_or_else(|| panic!("{choice} is not in view"))
 }
+/// Clicks a choice in the open list. `absolute_position` is the place inside
+/// the list; this click knows where in the window the list is.
+fn pick<W: Writing>(w: &W, choice: &str) {
+    row(w, choice).mock_single_click(PointerEventButton::Left);
+    update_timers_and_animations();
+}
+/// Where the open list starts in the window.
+fn list_top<W: Writing>(w: &W) -> f32 {
+    let window = WindowInner::from_pub(w.window());
+    let popups = window.active_popups();
+    match popups.last().expect("an open list").location {
+        PopupWindowLocation::ChildWindow(at) => at.y,
+        PopupWindowLocation::TopLevel(_) => panic!("the list has a window of its own"),
+    }
+}
 /// A message in its own window.
 fn window(height: u32) -> (u64, ComposeWindow) {
     let id = open_draft(draft(), None);
@@ -53,6 +69,17 @@ fn window(height: u32) -> (u64, ComposeWindow) {
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
     update_timers_and_animations();
     (id, win)
+}
+
+/// The editor keeps only fonts it knows: one that is offered has to be one.
+#[test]
+fn every_font_on_offer_can_be_used() {
+    for font in crate::signature::FONTS {
+        assert_eq!(
+            crate::rich_editor::sanitize_font_family(font).as_deref(),
+            Some(font)
+        );
+    }
 }
 
 #[test]
@@ -105,7 +132,7 @@ fn after_a_pick_with_the_mouse_typing_goes_on_in_the_message() {
     {
         win.click_in("Message body");
         open_list(&win, label);
-        click_on(&win, &row(&win, choice));
+        pick(&win, choice);
         assert_eq!(
             combo(&win, label).accessible_expanded(),
             Some(false),
@@ -194,7 +221,12 @@ fn a_long_list_near_the_edge_shows_the_highlighted_choice() {
             press(&win, key);
             update_timers_and_animations();
             let row = row(&win, choice);
-            let (top, tall) = (row.absolute_position().y, row.size().height);
+            let (inside, tall) = (row.absolute_position().y, row.size().height);
+            assert!(
+                inside >= 0. && inside + tall <= 8. * tall + 8.,
+                "{choice} at {inside} of the list"
+            );
+            let top = list_top(&win) + inside;
             assert!(
                 top >= 0. && top + tall <= height as f32,
                 "{choice} at {top} of {height}"
@@ -202,7 +234,7 @@ fn a_long_list_near_the_edge_shows_the_highlighted_choice() {
         }
         press(&win, Key::End);
         update_timers_and_animations();
-        click_on(&win, &row(&win, "36"));
+        pick(&win, "36");
         assert_eq!(size(id), 36, "window {height} high");
         assert_eq!(body(id), "Hello");
     }
@@ -219,7 +251,7 @@ fn a_refused_account_is_not_shown_as_chosen() {
     let label = |place: usize| with_session(id, |s| s.accounts[place].label.clone()).unwrap();
     let choose = |choice: &str| {
         open_list(&ui, "From account");
-        click_on(&ui, &row(&ui, choice));
+        pick(&ui, choice);
     };
     choose(&label(1));
     assert_eq!(account(id), "acct2");
@@ -260,7 +292,7 @@ fn typing_after_a_pick_goes_to_the_message_and_not_to_another_account() {
     update_timers_and_animations();
     let account = |id: u64| with_session(id, |s| s.account.clone()).unwrap();
     open_list(&ui, "From account");
-    click_on(&ui, &row(&ui, &second));
+    pick(&ui, &second);
     ui.type_text("h m ");
     assert_eq!(account(id), "acct2");
     assert!(body(id).contains("h m "), "{:?}", body(id));
