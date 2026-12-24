@@ -148,21 +148,39 @@ jobs:
           path: ${{ runner.temp }}/features/*.png
           if-no-files-found: error
       - run: cargo xtask package ${{ matrix.platform }}
-      # Kept by certum-cache.yml on main, and only read here. The next step checks
-      # what comes from it, and downloads the installer when there is none.
+      # Kept by certum-cache.yml on main, and only read here. The installer itself is
+      # checked before it is installed, and downloaded when there is none.
       - name: Find the place of the SimplySign installer
         id: simplysign
         if: env.SIGN == 'true'
         shell: pwsh
-        run: ./packaging/simplysign.ps1 locate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./packaging/simplysign.ps1 locate
+          $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+          "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Take the installer from the cache
         if: env.SIGN == 'true'
         continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.simplysign.outputs.folder }}
           key: ${{ steps.simplysign.outputs.key }}
           restore-keys: ${{ steps.simplysign.outputs.key }}-
+      # A cache is unpacked with full paths, so an altered entry could write other
+      # files of this runner too. This sees a change to the signing scripts, and to
+      # nothing else.
+      - name: Check that the cache did not change the signing scripts
+        if: env.SIGN == 'true'
+        shell: pwsh
+        env:
+          SCRIPTS: ${{ steps.simplysign.outputs.scripts }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+          if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The signing scripts are not what they were before the cache was restored' }
       - name: Install SimplySign Desktop for Authenticode signing
         if: env.SIGN == 'true'
         shell: pwsh

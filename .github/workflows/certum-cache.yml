@@ -28,7 +28,7 @@ jobs:
     name: Keep the SimplySign installer
     # The same as in the Desktop workflow: a cache is found only by the same system.
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +42,8 @@ jobs:
       # This also marks the entry as used, or GitHub would delete it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
         with:
           path: ${{ steps.place.outputs.folder }}
           key: ${{ steps.place.outputs.key }}
@@ -56,3 +58,12 @@ jobs:
         with:
           path: ${{ steps.place.outputs.folder }}
           key: ${{ steps.place.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # Saving only warns when it fails. Green has to mean that the entry is there.
+      - name: Look up the saved entry
+        if: steps.fetch.outputs.source == 'download' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
