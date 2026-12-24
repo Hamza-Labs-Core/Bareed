@@ -44,7 +44,7 @@ Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to 
 ## Search
 
 1. Press <kbd>Ctrl+E</kbd> or <kbd>F3</kbd>, or click the search box in the title bar.
-2. Type words. Every word must appear in the subject, the sender, the address, the body or an attachment.
+2. Type words. Every word must appear in the subject, the sender, a recipient, the body, or the name or text of an attachment.
 3. Press <kbd>Esc</kbd> to leave the search.
 
 Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear.
@@ -60,6 +60,8 @@ Choose **Search filters** above the list for more:
 Each filter that is on shows as a chip above the list. Click a chip to take that filter away, or choose **Clear filters**.
 
 While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
+
+Above the mail found, **People** shows up to three people whose name or address has the words you typed: your contacts, and people who wrote to you. Click one, or press <kbd>Tab</kbd> to reach it and then <kbd>Enter</kbd>, to see all mail from and to that person.
 
 Right-click a message and choose **Find mail from this sender** or **Find related messages** to search all folders.
 
@@ -100,7 +102,7 @@ Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, P
 - Microsoft and Proton attachments that you have not downloaded yet can't be read. Open the message and download them first.
 - Pictures, scanned pages, files with a password and the older .doc, .xls and .ppt files are not read. From a very long file, only the first part is.
 - Until every file has been read, a note above the results says that some mail may be missing.
-- `body:` and `subject:` don't look inside attachments. `filename:` looks for the name of one.
+- `body:` and `subject:` don't look inside attachments. `filename:` looks only for the name of one.
 
 ### Search every mailbox
 
@@ -112,6 +114,8 @@ With **All mailboxes**, the results of all your accounts are in one list, newest
 2. Type a name and choose **Save**.
 
 The search is now under **Saved searches** below the folders. Click it to run it again. Right-click it to rename or delete it; **Undo** brings a deleted one back. Saving another search under the same name replaces it. **Unread mail** and **Large mail** are always there. Each mailbox has its own saved searches, and they stay on this computer.
+
+Plain words don't find your own address among the recipients, because nearly all of your mail has it. Use `to:me` for that.
 
 Search ignores Arabic diacritics, and treats the spellings of alef, yeh and ta marbuta as the same. You can type Arabic-Indic digits.
 

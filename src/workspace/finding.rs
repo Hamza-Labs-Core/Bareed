@@ -27,6 +27,13 @@ fn chip_text(text: &str) -> String {
     format!("{}{text}{}", crate::bidi::FSI, crate::bidi::PDI)
 }
 
+fn person_row(name: &str, address: &str) -> SearchHint {
+    let address = crate::bidi::safe_address(address);
+    let name = crate::bidi::safe_identity(name);
+    let (text, detail) = if name.is_empty() || name == address { (address, String::new()) } else { (name, address) };
+    SearchHint { kind: "person".into(), text: text.into(), detail: detail.into() }
+}
+
 impl Workspace {
     /// The mailbox's folders by the name a search calls them: the name shown,
     /// or the full path when two folders have the same one.
@@ -226,11 +233,7 @@ impl Workspace {
             .map(|h| {
                 let (kind, text, detail) = match h {
                     Hint::Recent(q) => ("recent", crate::bidi::safe_identity(q), String::new()),
-                    Hint::Person { name, address } => {
-                        let address = crate::bidi::safe_address(address);
-                        let name = crate::bidi::safe_identity(name);
-                        if name.is_empty() || name == address { ("person", address, String::new()) } else { ("person", name, address) }
-                    }
+                    Hint::Person { name, address } => return person_row(name, address),
                     Hint::Filter(key) => ("filter", key.clone(), String::new()),
                     Hint::Forget => ("forget", crate::i18n::tr("Clear recent searches").to_owned(), String::new()),
                 };
@@ -238,6 +241,28 @@ impl Workspace {
             })
             .collect();
         ui.set_search_hints(model(rows));
+    }
+
+    /// Shows the people a search may mean above the mail it found.
+    pub(super) fn show_people(&mut self, people: Vec<(String, String)>, ui: &Desktop) {
+        // The same ones stay as they are, with the focus on them.
+        if people != self.people_found {
+            ui.set_search_people(model(people.iter().map(|(name, address)| person_row(name, address)).collect()));
+            self.people_found = people;
+        }
+    }
+
+    /// Finds all mail from and to one of those people.
+    pub fn pick_person(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let Some((_, address)) = self.people_found.get(i) else { return Ok(()) };
+        let query = search::set_field("", "participants", address.trim());
+        if ui.get_search_scope() != "All mailboxes" {
+            ui.set_search_scope("All folders".into());
+        }
+        ui.set_search(query.into());
+        self.remember_search(ui);
+        self.hide_hints(ui);
+        self.search(ui)
     }
 
     /// Takes a row under the search box.

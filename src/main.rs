@@ -4370,6 +4370,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         ui.set_status(e.to_string().into());
                     }
                 }
+                "person" => {
+                    if let Err(e) = w.pick_person(i.max(0) as usize, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                }
                 "forget" => w.forget_hint(i.max(0) as usize, &ui),
                 "used" => {
                     w.remember_search(&ui);

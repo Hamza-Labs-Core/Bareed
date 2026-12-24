@@ -8475,3 +8475,9 @@ msgstr[2] "نسخ رسالتين إلى {1}"
 msgstr[3] "نسخ {0} رسائل إلى {1}"
 msgstr[4] "نسخ {0} رسالة إلى {1}"
 msgstr[5] "نسخ {0} رسالة إلى {1}"
+
+msgid "Show the mail from and to this person"
+msgstr "عرض الرسائل الواردة من هذا الشخص والمرسلة إليه"
+
+msgid "People found: {}"
+msgstr "الأشخاص الذين وُجدوا: {}"

@@ -25,6 +25,8 @@ type Read<'a> = &'a dyn Fn(Kind, &str, Vec<u8>) -> Result<(String, bool), Refusa
 const LOOK: Duration = Duration::from_secs(5);
 const LATER: Duration = Duration::from_secs(60);
 const LATEST: Duration = Duration::from_secs(30 * 60);
+/// Older messages indexed again in one go.
+const NAMES: usize = 16;
 /// How long the person must have done nothing in Bareed.
 const QUIET: Duration = Duration::from_secs(3);
 /// The longest rest after a file.
@@ -78,6 +80,22 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
+    // First what is known already: recipients and file names in mail that an
+    // earlier version indexed without them.
+    loop {
+        quiet();
+        let Some(db) = store.upgrade().filter(|_| !cancelled()) else { return };
+        let _hold = db.holders.hold(Holder::SearchIndex);
+        let since = Instant::now();
+        match db.index_names(NAMES) {
+            Ok(true) => took.set(since.elapsed()),
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!("older mail could not be indexed again: {error}");
+                break;
+            }
+        }
+    }
     let mut later = LATER;
     loop {
         let pause = match round(&|| store.upgrade(), &read, &quiet, cancelled) {

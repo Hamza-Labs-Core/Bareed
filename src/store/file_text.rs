@@ -128,12 +128,12 @@ impl Store {
         if old["pendingPurge"].is_string()
             || msg["pendingPurge"].is_string()
             || !old["attachments"].is_array()
-            || ["body", "html", "attachments"].iter().any(|field| old[*field] != msg[*field])
+            || ["body", "html", "attachments", "toRecipients", "ccRecipients", "bccRecipients"].iter().any(|field| old[*field] != msg[*field])
         {
             return Ok(None);
         }
         let Some(k) = self.body_search_keys(account, id, old).into_iter().next() else { return Ok(None) };
-        Ok(tx.get(k)?.filter(|bloom| crate::body_index::covers_files(bloom)))
+        Ok(tx.get(k)?.filter(|bloom| crate::body_index::covers_files(bloom) && crate::body_index::covers_names(bloom)))
     }
 
     pub(super) fn drop_file_text(&self, tx: &Tx, account: &str, id: &str) -> Result<()> {
@@ -315,6 +315,7 @@ impl Store {
         let mark = [&[u8::from(!files.is_empty())][..], waiting.mark.as_bytes()].concat();
         let packed = (!files.is_empty()).then(|| self.pack(&json!({"files":files})));
         let base = crate::body_index::base_hmac(&self.search_key);
+        let own = self.account_meta(&mut WriteBatchCtx::default(), account).own_addresses.clone();
         let lock = crate::jobs::account_lock(&self.root, account);
         let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
         self.retrying(|| {
@@ -338,7 +339,7 @@ impl Store {
                 if let Some(brief) = tx.get(key(&["brief", account, id]))? {
                     let tag = crate::body_index::brief_fingerprint(&brief);
                     let text = self.indexed_file_text(&tx, account, id, &msg)?;
-                    let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, text.as_deref(), tag);
+                    let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, text.as_deref(), &own, tag);
                     for k in self.body_search_keys(account, id, &msg) {
                         tx.put(k, &bloom)?;
                     }

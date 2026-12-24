@@ -893,6 +893,8 @@ pub struct Workspace {
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
     /// The latest searches of each account, newest first.
+    /// The people above the mail found, by name and address.
+    people_found: Vec<(String, String)>,
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
     pub recents_save: Vec<String>,
@@ -1102,6 +1104,7 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            people_found: vec![],
             recent_searches: Default::default(),
             recents_save: vec![],
             saved_searches: Default::default(),
@@ -5839,6 +5842,7 @@ impl Workspace {
         }
     }
     /// A list read answered: shows it if it is the one the view waits on.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_list(
         &mut self,
         token: u64,
@@ -5847,6 +5851,7 @@ impl Workspace {
         local: Vec<Category>,
         unread: (u64, u64),
         missing: crate::store::Missing,
+        people: Vec<(String, String)>,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -5854,6 +5859,7 @@ impl Workspace {
         }
         ui.set_search_error("".into());
         show_missing(missing, ui);
+        self.show_people(people, ui);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -5887,6 +5893,7 @@ impl Workspace {
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
         show_missing(Default::default(), ui);
+        self.show_people(vec![], ui);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);

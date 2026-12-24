@@ -242,6 +242,52 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
 }
 
 #[test]
+fn people_stand_above_the_results_and_one_shows_the_mail_with_them() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut sent = message("Reply", "Me", "2026-06-01T09:00:00Z", "<s@x>", "");
+    sent["toRecipients"] = json!([{"emailAddress":{"name":"Ann","address":"ann@x.test"}}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "s", sent, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    let shown = |v: &View| -> Vec<String> {
+        slint::platform::update_timers_and_animations();
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+            .map(|e| e.accessible_label().unwrap_or_default().to_string())
+            .collect()
+    };
+    find(&mut v, "This folder", "ann");
+    let people = shown(&v);
+    assert_eq!(people.len(), 1, "{people:?}");
+    assert!(people[0].contains("Ann") && people[0].contains("ann@x.test"), "{people:?}");
+    // The button asks for the person of its row.
+    let asked = Rc::new(std::cell::RefCell::new(vec![]));
+    let heard = asked.clone();
+    v.ui.on_search_hint(move |what, i| heard.borrow_mut().push((what.to_string(), i)));
+    i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+        .next()
+        .unwrap()
+        .invoke_accessible_default_action();
+    assert!(asked.borrow().contains(&("person".to_owned(), 0)), "{:?}", asked.borrow());
+    v.w.pick_person(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.ui.get_search(), "participants:ann@x.test");
+    assert_eq!(v.ui.get_search_scope(), "All folders");
+    assert_eq!(titles(&v), ["Reply", "Lunch", "Launch plan"]);
+    assert!(shown(&v).is_empty());
+    // A search that fails or is cleared leaves none behind.
+    find(&mut v, "All folders", "ann");
+    assert_eq!(shown(&v).len(), 1);
+    find(&mut v, "All folders", "is:nothing");
+    assert!(shown(&v).is_empty());
+    find(&mut v, "All folders", "");
+    assert!(shown(&v).is_empty());
+    v.ui.hide().unwrap();
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();

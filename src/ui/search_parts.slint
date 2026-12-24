@@ -55,6 +55,43 @@ export component FilterChipButton inherits FocusScope {
     hit := TouchArea { mouse-cursor: pointer; clicked => { root.remove(); } }
 }
 
+// A person the search may mean, above the mail found. A click, Enter or Space
+// shows the mail from and to them.
+export component PersonFound inherits FocusScope {
+    in property <SearchHint> person;
+    callback pick();
+    height: 34px;
+    enabled: !Modal.open;
+    accessible-role: button;
+    accessible-label: root.person.text + (root.person.detail != "" ? " " + root.person.detail : "");
+    accessible-description: @tr("Show the mail from and to this person");
+    accessible-action-default => { root.pick(); }
+    key-pressed(e) => {
+        if (e.text == Key.Return || e.text == " ") {
+            root.pick();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 6px;
+        background: hit.has-hover ? Colors.hover : transparent;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Colors.accent;
+        Image {
+            x: Dir.rtl ? parent.width - 24px : 8px; y: 9px; width: 16px; height: 16px;
+            source: Icons.people; colorize: Colors.muted; accessible-role: none;
+        }
+        FlexboxLayout {
+            x: Dir.rtl ? 8px : 32px; width: parent.width - 40px; height: parent.height;
+            flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 8px;
+            Label { text: root.person.text; color: Colors.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: root.person.detail == "" ? 1 : 0; min-width: 40px; accessible-role: none; }
+            if root.person.detail != "": Label { text: root.person.detail; color: Colors.muted; font-size: 11.5px; overflow: elide; vertical-alignment: center; horizontal-alignment: Dir.start; horizontal-stretch: 1; min-width: 40px; accessible-role: none; }
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } }
+}
+
 // A field of the filter panel. Enter, or leaving it, applies what it says.
 export component FilterField inherits LineEdit {
     in property <string> label;
