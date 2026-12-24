@@ -67,7 +67,7 @@ impl Store {
                 out.push((name, address));
             }
         };
-        for (name, address) in self.autocomplete_people(account, &f.words.join(" "), PEOPLE + own.len())? {
+        for (name, address, _) in self.autocomplete_people_with_eligibility(account, &f.words.join(" "), PEOPLE + own.len())? {
             add(name, address);
         }
         for row in rows.iter().filter(|r| !r.suspicious && !is_junk_folder_in_config(&config, &r.folder)) {
