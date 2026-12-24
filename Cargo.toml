@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.69"
+version = "0.6.70"
 edition = "2021"
 rust-version = "1.95"
 publish = false
