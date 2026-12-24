@@ -9,8 +9,12 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     calendar_week(v, theme.starts_with("ar"));
     // One calendar is hidden and still reminds; the other is shown and does not.
     let ids: Vec<String> = v.ui.get_cal_sources().iter().map(|c| c.id.to_string()).collect();
-    v.w.toggle_calendar(&ids[0], &v.ui).unwrap();
-    v.w.toggle_calendar_reminders(&ids[1], &v.ui).unwrap();
+    for job in [v.w.toggle_calendar(&ids[0], &v.ui), v.w.toggle_calendar_reminders(&ids[1], &v.ui)] {
+        crate::jobs::execute(&v.store, "a", job.unwrap().unwrap()).unwrap();
+    }
+    // As after any change: the events of the hidden calendar go.
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
     save(v.ui.window(), out, &format!("calendar-reminders-{theme}"));
     v.command("Add account").unwrap();
     v.w.submit("Advanced setup", &v.ui).unwrap();

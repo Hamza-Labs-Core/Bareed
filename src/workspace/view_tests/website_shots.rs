@@ -13,22 +13,30 @@ pub(super) fn size(window: &slint::Window, scale_factor: f32) {
 }
 
 pub(super) fn save(window: &slint::Window, out: &Path, name: &str) {
+    let size = window.size().to_logical(window.scale_factor());
+    assert_eq!((size.width, size.height), (1440., 900.));
+    save_any(window, out, name);
+}
+
+/// Saves the window at whatever size it has.
+pub(super) fn save_any(window: &slint::Window, out: &Path, name: &str) {
     for _ in 0..3 {
         slint::platform::update_timers_and_animations();
         window.take_snapshot().unwrap();
     }
     let pixels = window.take_snapshot().unwrap();
-    let (suffix, width, height) = match window.scale_factor() {
-        1. => ("", 1440, 900),
-        2. => ("@2x", 2880, 1800),
+    let suffix = match window.scale_factor() {
+        1. => "",
+        2. => "@2x",
         scale => panic!("Unexpected scale {scale}"),
     };
-    assert_eq!((pixels.width(), pixels.height()), (width, height));
+    let size = window.size();
+    assert_eq!((pixels.width(), pixels.height()), (size.width, size.height));
     image::save_buffer(
         out.join(format!("{name}{suffix}.png")),
         pixels.as_bytes(),
-        width,
-        height,
+        size.width,
+        size.height,
         image::ColorType::Rgba8,
     )
     .unwrap();
@@ -462,6 +470,7 @@ pub(super) fn mailbox(rtl: bool, dark: bool, scale: f32) -> View {
     v.ui.show().unwrap();
     size(v.ui.window(), scale);
     dressed(&v, dark, rtl);
+    v.ui.set_theme_mode(if dark { "Dark" } else { "Light" }.into());
     inbox(&mut v, rtl, dark);
     v
 }

@@ -1,4 +1,5 @@
-//! Bareed's own drop-down, and the colours a dark window must not lose.
+//! Bareed's own drop-down, the choices marked in Settings, and the colour of
+//! the zoom bar.
 use super::*;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle as Element};
 use slint::platform::{Key, WindowEvent};
@@ -8,8 +9,7 @@ fn filters(lang: crate::i18n::Lang, dark: bool) -> (crate::i18n::test_support::S
     let guard = crate::i18n::test_support::ScopedLang::new(lang);
     let mail = message("Summer cover", "Otis", "2026-05-12T09:00:00Z", "<a@example.com>", "");
     let mut v = View::new(false, &[("a", mail)]);
-    crate::i18n::apply_ui_lang(&v.ui);
-    v.ui.set_dark(dark);
+    dressed(&v, dark, lang == crate::i18n::Lang::Ar);
     v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
     v.ui.show().unwrap();
     v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -132,5 +132,27 @@ fn the_zoom_bar_is_dark_in_the_dark_theme() {
     assert_eq!(bar, colors.get_toolbar());
     assert!(contrast(bar, slint::Color::from_rgb_u8(255, 255, 255)) > 10., "{bar:?} is not dark");
     assert!(contrast(bar, colors.get_body()) >= 4.5);
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn settings_say_which_theme_and_language_are_chosen() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = View::new(false, &[]);
+    dressed(&v, false, false);
+    v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
+    v.ui.show().unwrap();
+    v.command("Settings").unwrap();
+    v.run(Lane::List);
+    for mode in ["System", "Light", "Dark"] {
+        v.ui.set_theme_mode(mode.into());
+        settled(&v);
+        for (name, label) in [("Light", "Light"), ("Dark", "Dark"), ("System", "Follow system")] {
+            // The theme's "Follow system" comes before the language's.
+            let button = Element::find_by_accessible_label(&v.ui, label).next().unwrap_or_else(|| panic!("no {label}"));
+            assert_eq!(button.accessible_checkable(), Some(true), "{label}");
+            assert_eq!(button.accessible_checked(), Some(name == mode), "{label} with {mode}");
+        }
+    }
     v.ui.hide().unwrap();
 }

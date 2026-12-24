@@ -1,0 +1,119 @@
+// Scrolling the way Bareed reads: the bar stands at the end of the lines, so
+// on the left in Arabic, and beside what it scrolls instead of over it.
+import { BareedTheme as Colors, BareedTheme as Dir } from "@maktab_kit/kit.slint";
+
+// How wide the strip that takes the pointer is; the bar in it is thinner.
+export global ScrollMetrics {
+    out property <length> strip: 10px;
+}
+
+export component ScrollBar inherits Rectangle {
+    in property <bool> horizontal;
+    // How much of the content shows, and how much there is.
+    in property <length> page;
+    in property <length> full;
+    // Where the content is: 0 at its start, below 0 further on. It is only
+    // read here, and `moved` asks to change it: a two-way link would leave a
+    // binding on the view's position, and Slint pulls content that got
+    // shorter back into view only when there is none.
+    in property <length> value;
+    in property <ScrollBarPolicy> policy: as-needed;
+    callback moved(to: length);
+
+    property <length> over: max(0px, root.full - root.page);
+    property <length> track: (root.horizontal ? root.width : root.height) - 4px;
+    property <length> grip-length: min(root.track, max(24px, root.track * (root.page / max(1px, root.full))));
+    property <length> travel: root.track - root.grip-length;
+    property <length> grip-at: 2px + (root.over > 0px ? root.travel * clamp(-root.value / root.over, 0, 1) : 0px);
+    property <length> thick: hit.has-hover || hit.pressed ? 6px : 4px;
+
+    visible: root.policy != ScrollBarPolicy.always-off && root.over > 0.5px;
+    grip := Rectangle {
+        x: root.horizontal ? root.grip-at : (root.width - self.width) / 2;
+        y: root.horizontal ? (root.height - self.height) / 2 : root.grip-at;
+        width: root.horizontal ? root.grip-length : root.thick;
+        height: root.horizontal ? root.thick : root.grip-length;
+        border-radius: root.thick / 2;
+        background: Colors.muted.transparentize(hit.has-hover || hit.pressed ? 0.15 : 0.45);
+    }
+    hit := TouchArea {
+        // Where the grip was taken; a press beside it brings its middle there.
+        property <length> hold;
+        property <length> at: root.horizontal ? self.mouse-x : self.mouse-y;
+        function follow() {
+            if (root.travel > 0px) {
+                root.moved(-root.over * clamp((self.at - self.hold - 2px) / root.travel, 0, 1));
+            }
+        }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                self.hold = self.at >= root.grip-at && self.at <= root.grip-at + root.grip-length
+                    ? self.at - root.grip-at : root.grip-length / 2;
+                self.follow();
+            }
+        }
+        moved => { if (self.pressed) { self.follow(); } }
+        scroll-event(e) => {
+            let by = root.horizontal ? e.delta-x : e.delta-y;
+            if (by == 0px) { return reject; }
+            root.moved(clamp(root.value + by, -root.over, 0px));
+            return accept;
+        }
+    }
+}
+
+export component ScrollView {
+    out property <length> visible-width <=> pane.width;
+    out property <length> visible-height <=> pane.height;
+    in-out property <length> content-width <=> pane.content-width;
+    in-out property <length> content-height <=> pane.content-height;
+    in-out property <length> content-x <=> pane.content-x;
+    in-out property <length> content-y <=> pane.content-y;
+    in property <ScrollBarPolicy> vertical-scrollbar-policy: as-needed;
+    in property <ScrollBarPolicy> horizontal-scrollbar-policy: as-needed;
+    // How far the bar stands out into the empty margin beside the view. For
+    // content that keeps clear of its own edge, 0.
+    in property <length> outside;
+    callback scrolled <=> pane.flicked;
+
+    min-width: 50px;
+    min-height: 50px;
+    preferred-width: 100%;
+    preferred-height: 100%;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    pane := Flickable {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        mouse-drag-pan-enabled: false;
+        @children
+    }
+    down := ScrollBar {
+        policy: root.vertical-scrollbar-policy;
+        x: Dir.rtl ? -root.outside : root.width - self.width + root.outside;
+        y: 0px;
+        width: ScrollMetrics.strip;
+        height: root.height - (along.visible ? ScrollMetrics.strip : 0px);
+        page: pane.height;
+        full: pane.content-height;
+        value: pane.content-y;
+        moved(to) => { pane.content-y = to; root.scrolled(); }
+    }
+    along := ScrollBar {
+        policy: root.horizontal-scrollbar-policy;
+        horizontal: true;
+        // The corner where both would be belongs to neither.
+        x: Dir.rtl && down.visible ? self.corner : 0px;
+        y: root.height - self.height;
+        width: root.width - (down.visible ? self.corner : 0px);
+        height: ScrollMetrics.strip;
+        property <length> corner: max(0px, ScrollMetrics.strip - root.outside);
+        page: pane.width;
+        full: pane.content-width;
+        value: pane.content-x;
+        moved(to) => { pane.content-x = to; root.scrolled(); }
+    }
+}
