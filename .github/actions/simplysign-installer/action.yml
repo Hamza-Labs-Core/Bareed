@@ -1,0 +1,55 @@
+name: SimplySign installer
+description: >
+  Takes the installer of SimplySign Desktop from the Actions cache, when it is not
+  there yet. certum-cache.yml keeps it there on main; here it is only read. It
+  installs nothing and gets no secrets: packaging/simplysign.ps1 checks the
+  installer again right before it installs it.
+inputs:
+  prepare:
+    description: >
+      Also check it, and download it when it is not in the cache. For the start of
+      the job. When it fails, the job goes on, and signing tries again.
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: place
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        ./packaging/simplysign.ps1 locate
+        $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+    - name: Take the installer from the cache
+      if: steps.place.outputs.needed == 'true'
+      continue-on-error: true
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.place.outputs.folder }}
+        key: ${{ steps.place.outputs.key }}
+        restore-keys: ${{ steps.place.outputs.key }}-
+    # A cache is unpacked with full paths, so an altered entry could write other
+    # files of this runner too. This sees a change to the signing scripts, and to
+    # nothing else.
+    - name: Check that the cache did not change the signing scripts
+      if: steps.place.outputs.needed == 'true'
+      shell: pwsh
+      env:
+        SCRIPTS: ${{ steps.place.outputs.scripts }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $scripts = (Get-ChildItem packaging/simplysign*.ps1 | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The signing scripts are not what they were before the cache was restored' }
+    - name: Have the installer ready
+      if: inputs.prepare == 'true'
+      shell: pwsh
+      run: |
+        try {
+          ./packaging/simplysign.ps1 fetch -Minutes 3
+          if ($env:BAREED_INSTALLER_FROM -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache, so Certum had to answer. See the Certum cache workflow' }
+        } catch { Write-Host "::warning::The SimplySign installer is neither in the cache nor to be had from Certum now. Signing tries again. $($_.Exception.Message)" }
+        # Or the step would fail with what curl ended with.
+        $global:LASTEXITCODE = 0
