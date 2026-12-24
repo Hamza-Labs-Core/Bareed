@@ -33,6 +33,16 @@ fn press(ui: &Desktop, key: impl Into<SharedString>) {
     update_timers_and_animations();
 }
 
+/// End leaves the caret alone on macOS. Cmd with an arrow moves it there, and Slint calls
+/// that key Control.
+fn to_line_end(ui: &Desktop) {
+    if cfg!(target_os = "macos") {
+        ui.with_control(Key::RightArrow);
+    } else {
+        press(ui, Key::End);
+    }
+}
+
 fn wait() {
     mock_elapsed_time(std::time::Duration::from_millis(600));
     update_timers_and_animations();
@@ -464,7 +474,7 @@ fn the_calendar_has_its_keys_while_a_draft_is_open() {
     let id = open_draft(draft(), None);
     update_timers_and_animations();
     ui.click_in("Subject");
-    press(&ui, Key::End);
+    to_line_end(&ui);
     ui.type_text("x");
     assert_eq!(subject(id), "Lunchx");
 
@@ -497,7 +507,7 @@ fn the_calendar_has_its_keys_while_a_draft_is_open() {
     wait();
     ui.named("Subject");
     wait();
-    press(&ui, Key::End);
+    to_line_end(&ui);
     ui.type_text("y");
     assert_eq!(subject(id), "Lunchxy", "text {:?}", body(id));
     no_mail_command(&ui, &ran, "back from the calendar");
