@@ -5437,7 +5437,7 @@ export component Desktop inherits Window {
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px; height: 32px;
                                 proxy-input := LineEdit {
-                                    horizontal-stretch: 1;
+                                    enabled: !Modal.open; horizontal-stretch: 1;
                                     text <=> root.picture-proxy;
                                     placeholder-text: @tr("Proxy URL (empty to turn off)");
                                     horizontal-alignment: left;
