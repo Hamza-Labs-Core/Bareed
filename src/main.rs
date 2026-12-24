@@ -41,6 +41,8 @@ mod search;
 #[cfg(test)]
 mod fuzz_corpus_tests;
 #[cfg(test)]
+mod local_items_tests;
+#[cfg(test)]
 mod sec09_corpus_tests;
 #[cfg(test)]
 mod sec_b5_review_tests;
@@ -1657,7 +1659,7 @@ fn workers(
                                         Some("tentativelyAccept") => i18n::tr("Answered tentatively.").to_owned(),
                                         _ => i18n::tr("Meeting accepted.").to_owned(),
                                     },
-                                    "calendar-visibility" => String::new(),
+                                    "calendar-visibility" | "calendar-reminders" => String::new(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
@@ -3902,6 +3904,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         dispatch(&send, w, &ui, result);
                     })
                 }
+            }
+        }
+    });
+    ui.on_toggle_calendar_reminders({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |id| {
+            let Some(ui) = weak.upgrade() else { return };
+            if workspace_available(&ui) {
+                with_state(|w| {
+                    let result = w.toggle_calendar_reminders(&id, &ui);
+                    dispatch(&send, w, &ui, result);
+                })
             }
         }
     });

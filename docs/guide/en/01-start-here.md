@@ -10,7 +10,7 @@ Run Bareed Setup, choose **Install**, then **Launch Bareed**. You do not need ad
 
 Bareed starts with no account. To read mail, add an account first. See [Accounts](02-accounts.md).
 
-Without an account, **Calendar**, **People** and **Tasks** work on this computer. What you add there does not move to an account that you connect later, and those views then show the account's own items. If you plan to use an account, connect it before you add events, contacts or tasks.
+Without an account, **Calendar**, **People** and **Tasks** work on this computer. What you add there stays in view beside the items of an account that you connect later. It stays on this computer and does not move to the account.
 
 ## The side rail
 
