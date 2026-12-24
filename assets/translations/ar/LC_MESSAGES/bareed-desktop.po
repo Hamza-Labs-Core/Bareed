@@ -1185,12 +1185,6 @@ msgstr "نوع الحساب"
 msgid "Action"
 msgstr "الإجراء"
 
-msgid "Add to new messages"
-msgstr "الإضافة إلى الرسائل الجديدة"
-
-msgid "Add to replies and forwards"
-msgstr "الإضافة إلى الردود وإعادة التوجيه"
-
 msgid "Bcc"
 msgstr "نسخة مخفية"
 
@@ -1425,9 +1419,6 @@ msgstr "جارٍ البحث عن إعدادات هذا العنوان..."
 
 msgid "Reading automatic replies for {}..."
 msgstr "جارٍ قراءة الردود التلقائية لحساب {}..."
-
-msgid "Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text."
-msgstr "نص عادي. يضيفه بريد أسفل ما تكتبه بعد سطر \"-- \" وفوق النص المقتبس."
 
 msgid "Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets."
 msgstr "اكتب الرد الذي يتلقاه الأشخاص داخل مؤسستك في المربع أدناه. الأوقات بالمنطقة الزمنية المعروضة ما لم يذكر الوقت منطقته الخاصة بين قوسين."
@@ -7958,6 +7949,87 @@ msgstr "تم تحديد المستلم {}. اضغط Backspace لإزالته."
 
 msgid "Remove the Cc and Bcc recipients to hide these fields."
 msgstr "أزِل مستلمي النسخة والنسخة المخفية لإخفاء هذين الحقلين."
+
+msgid "New messages"
+msgstr "الرسائل الجديدة"
+
+msgid "Replies and forwards"
+msgstr "الردود وإعادة التوجيه"
+
+msgid "Edit or delete"
+msgstr "تحرير أو حذف"
+
+msgid "Delete signature"
+msgstr "حذف التوقيع"
+
+msgid "New signature"
+msgstr "توقيع جديد"
+
+msgid "No signature"
+msgstr "بلا توقيع"
+
+msgid "Signature deleted."
+msgstr "تم حذف التوقيع."
+
+msgid "Save signature"
+msgstr "حفظ التوقيع"
+
+msgid "Name this signature"
+msgstr "سمِّ هذا التوقيع"
+
+msgid "Discard changes"
+msgstr "تجاهل التغييرات"
+
+msgid "Save or discard this signature? Unsaved changes will be lost."
+msgstr "هل تريد حفظ هذا التوقيع أم تجاهله؟ ستُفقد التغييرات غير المحفوظة."
+
+msgid "Choose a signature first."
+msgstr "اختر توقيعًا أولًا."
+
+msgid "Write the signature first."
+msgstr "اكتب التوقيع أولًا."
+
+msgid "There are too many signatures. Delete one first."
+msgstr "عدد التواقيع كبير جدًا. احذف واحدًا أولًا."
+
+msgid "The signature was changed in this message. Choose again to replace the selected text."
+msgstr "عُدِّل التوقيع في هذه الرسالة. اختر مرة أخرى لاستبدال النص المحدد."
+
+msgid "The pictures of a signature can be 1 MB together at most."
+msgstr "يمكن أن تبلغ صور التوقيع معًا 1 ميغابايت على الأكثر."
+
+msgid "A signature can hold pictures, but no other files."
+msgstr "يمكن أن يضم التوقيع صورًا، لا ملفات أخرى."
+
+msgid "Delete the signature {}? Messages that already have it keep it."
+msgstr "هل تريد حذف التوقيع {}؟ تبقى الرسائل التي تحمله كما هي."
+
+msgid "Bareed adds the signature below what you write, after a \"-- \" line, and above quoted text."
+msgstr "يضيف بريد التوقيع أسفل ما تكتبه بعد سطر \"-- \" وفوق النص المقتبس."
+
+msgid "Writing"
+msgstr "الكتابة"
+
+msgid "How new messages, replies and forwards start, in every mailbox. Signatures are under Accounts."
+msgstr "كيف تبدأ الرسائل الجديدة والردود وإعادة التوجيه في كل صناديق البريد. تجد التواقيع ضمن الحسابات."
+
+msgid "Message format"
+msgstr "تنسيق الرسالة"
+
+msgid "Formatted"
+msgstr "منسّق"
+
+msgid "Plain text"
+msgstr "نص عادي"
+
+msgid "First way to reply"
+msgstr "خيار الرد الأول"
+
+msgid "Write in"
+msgstr "الكتابة في"
+
+msgid "A separate window"
+msgstr "نافذة مستقلة"
 
 msgid "Select {}"
 msgstr "تحديد {}"
