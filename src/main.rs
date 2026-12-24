@@ -1766,6 +1766,7 @@ pub(crate) fn handle_shortcut(
         form: &form,
         typing,
         searching: !search.is_empty(),
+        selecting: ui.get_list_checks(),
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
@@ -3725,6 +3726,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_tick_row({
+        let weak = ui.as_weak();
+        move |i, shift| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    if let Err(e) = w.tick_row(i.max(0) as usize, shift, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+            }
+        }
+    });
     nav!(on_select_folder, pick_folder);
     nav!(on_select_favorite_folder, pick_favorite_folder);
     ui.on_toggle_favorite_folder({
@@ -3834,6 +3847,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |row| {
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| w.begin_row_drag(row.max(0) as usize, &ui));
+            }
+        }
+    });
+    ui.on_row_drag_over({
+        let weak = ui.as_weak();
+        move |onto, copy| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.drag_over(&onto, copy, &ui));
             }
         }
     });

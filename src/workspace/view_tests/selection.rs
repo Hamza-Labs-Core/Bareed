@@ -38,7 +38,7 @@ fn ctrl_and_shift_pick_rows_and_the_toolbar_acts_on_all_of_them() {
     // Ctrl adds a row, and takes it out again.
     v.w.pick_with(2, true, false, &v.ui).unwrap();
     assert_eq!(picked(&v), [false, false, true]);
-    assert_eq!(v.ui.get_status(), "2 items selected.");
+    assert_eq!(v.ui.get_status(), "2 messages selected.");
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     assert_eq!(picked(&v), [false, false, true]);

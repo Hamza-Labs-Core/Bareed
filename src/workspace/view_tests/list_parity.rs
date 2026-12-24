@@ -36,7 +36,7 @@ fn ctrl_a_selects_all_mail_rows_and_clears_mail_active() {
     v.w.shortcut("Select all", &v.ui).unwrap();
     assert!(!v.ui.get_mail_active());
     assert_eq!(picked(&v), [false, true, true]);
-    assert_eq!(v.ui.get_status(), "3 items selected.");
+    assert_eq!(v.ui.get_status(), "3 messages selected.");
     assert!(v.ui.get_ribbon_multi());
     assert!(!v.ui.invoke_command_enabled("Reply".into()));
     assert!(!v.ui.invoke_command_enabled("Reply all".into()));
@@ -443,7 +443,7 @@ fn right_click_menu_respects_virtual_folder_multi_pick_blocked_sender_and_divide
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     let multi_menu = v.w.row_context(0);
     for hidden in [
-        "Reply", "Reply all", "Copy to", "Sweep", "Create rule from this message",
+        "Reply", "Reply all", "Sweep", "Create rule from this message",
         "Block sender", "Unblock sender", "Report phishing", "Print", "View message source",
     ] {
         assert!(!multi_menu.contains(&hidden), "multi-pick must hide {hidden}: {multi_menu:?}");
@@ -908,7 +908,7 @@ fn s4_changing_sort_preserves_selected_messages_landing_outside_first_page() {
     assert!(v.run(Lane::Detail));
     v.w.pick_with(1, true, false, &v.ui).unwrap();
     v.w.pick_with(2, true, false, &v.ui).unwrap();
-    assert_eq!(v.ui.get_status(), "3 items selected.");
+    assert_eq!(v.ui.get_status(), "3 messages selected.");
 
     // Switch sort to Size Desc: m62 is first on page 0 (size 7200), while m64 and m63 land on page 1!
     v.command("Mail sort:size").unwrap();
@@ -917,7 +917,7 @@ fn s4_changing_sort_preserves_selected_messages_landing_outside_first_page() {
     assert!(!v.rows().contains(&"m64".to_owned()) && !v.rows().contains(&"m63".to_owned()));
     // True count must still report 3 items selected, and acting must include ALL 3 (even off-page m64 & m63)!
     assert!(v.ui.get_ribbon_multi(), "off-page selection must remain active after sort change");
-    assert_eq!(v.ui.get_status(), "3 items selected.", "status must show true count including off-page items");
+    assert_eq!(v.ui.get_status(), "3 messages selected.", "status must show true count including off-page items");
     let flag_job = v.command("Toggle star").unwrap().unwrap();
     let mut flagged: Vec<String> = flag_job["body"]["messages"]
         .as_array()
@@ -1030,6 +1030,9 @@ fn v2_selection_summary_persists_across_status_updates_in_english_and_arabic() {
             ar_summary.contains('3') && ar_summary.contains('2') && ar_summary != "3 selected, 2 not on this page",
             "expected translated Arabic off-page selection summary, got: {ar_summary:?}"
         );
+        // The rows read again in Arabic leave the selection as it was.
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_selection_summary(), ar_summary);
     }
 }
 

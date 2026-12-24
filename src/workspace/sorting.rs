@@ -2,7 +2,7 @@
 use super::*;
 use crate::list_sort::MailSort;
 
-/// "Use this order in every folder" of the sort menu.
+/// "Use in every folder" of the sort menu.
 const EVERY: &str = "Mail sort:every";
 
 impl Workspace {
