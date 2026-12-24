@@ -1,6 +1,7 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
-import { LineEdit, TextEdit, ScrollView, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
+import { LineEdit, TextEdit, ListView, ComboBox, Palette, AboutSlint } from "std-widgets.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
@@ -468,6 +469,7 @@ component ConflictPane inherits Rectangle {
         ScrollView {
             vertical-stretch: 1;
             content-width: self.width;
+            outside: 8px;
             VerticalLayout {
                 alignment: start;
                 spacing: 2px;
@@ -3024,7 +3026,7 @@ export component Desktop inherits Window {
                             }
                             return reject;
                         }
-                    ScrollView { width: parent.width; height: parent.height; content-width:self.width;
+                    ScrollView { width: parent.width; height: parent.height; content-width:self.width; outside:12px;
                         VerticalLayout { alignment:start; spacing:2px;
                             if root.favorites.length > 0: favhdr-row := Rectangle { height:28px; border-radius:6px;
                                 property <bool> drop-hit: root.drag-kind == "folder" && root.drag-from != "" && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -3148,7 +3150,7 @@ export component Desktop inherits Window {
                     }
                     }
                     Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
-                    ScrollView { content-width: self.visible-width; height: min(144px, root.account-names.length * 36px);
+                    ScrollView { content-width: self.visible-width; outside: 12px; height: min(144px, root.account-names.length * 36px);
                         VerticalLayout { alignment: start; spacing: 2px;
                             for name[i] in root.account-names: mailbox := Rectangle {
                                 height: 34px; border-radius: 6px;
@@ -3843,13 +3845,13 @@ export component Desktop inherits Window {
                         // Calendar visibility toggles
                         if root.cal-sources.length > 0: VerticalLayout { vertical-stretch:1; spacing:4px;
                             Label { text:@tr("Calendars"); font-size:12px; font-weight:600; color:Colors.muted; height:22px; }
-                            ScrollView { vertical-stretch:1; content-width:self.width;
+                            ScrollView { vertical-stretch:1; content-width:self.width; outside:8px;
                                 VerticalLayout { alignment:start; spacing:2px;
                                     for c in root.cal-sources: Rectangle { height:28px;
                                         // Reminders have a switch of their own: hiding a calendar only hides it.
-                                        ToolbarToggle { x: Dir.rtl ? 0px : parent.width - self.width; width:28px; height:28px; command:"Reminders";
+                                        ToolbarToggle { x: Dir.rtl ? 0px : parent.width - self.width; width:28px; height:28px; command: c.reminds ? "Reminders" : "Reminders off";
                                             name: @tr("Reminders from {}", c.name); hint: @tr("Reminders from {}", c.name);
-                                            selected: c.reminds; trigger => { root.toggle-calendar-reminders(c.id); } }
+                                            selected: c.reminds; tint: c.reminds ? Colors.accent : Colors.muted; trigger => { root.toggle-calendar-reminders(c.id); } }
                                         Rectangle { x: Dir.rtl ? 30px : 0px; width: parent.width - 30px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
                                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:8px;
                                             Rectangle { width:14px; height:14px; border-radius:3px; border-width:1.5px;
@@ -4002,7 +4004,7 @@ export component Desktop inherits Window {
                                     Rectangle { width:54px; }
                                     for c[ci] in root.cal-cols: Rectangle {
                                         // Use the grid's equal columns regardless of weekday label length.
-                                        width: (time-scroll.width - 54px) / max(1, root.cal-cols.length);
+                                        width: (time-scroll.width - ScrollMetrics.strip - 54px) / max(1, root.cal-cols.length);
                                         background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
                                         Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                         accessible-role: button;
@@ -4036,7 +4038,8 @@ export component Desktop inherits Window {
                                     }
                                     ScrollView { horizontal-stretch:1; content-width:self.width;
                                         ad-area := Rectangle {
-                                            width: parent.width;
+                                            x: Dir.rtl ? ScrollMetrics.strip : 0px;
+                                            width: parent.width - ScrollMetrics.strip;
                                             height: max(28px, root.cal-allday-lanes * 22px + 6px);
                                             clip: true;
                                             property <length> cw: self.width / max(1, root.cal-cols.length);
@@ -4085,7 +4088,7 @@ export component Desktop inherits Window {
                                 init => {
                                     self.content-y = -root.cal-scroll-y;
                                 }
-                                Rectangle { height: 24 * 52px; width: parent.width; background: Colors.paper;
+                                Rectangle { x: Dir.rtl ? ScrollMetrics.strip : 0px; height: 24 * 52px; width: parent.width - ScrollMetrics.strip; background: Colors.paper;
                                     // Hour labels (00:00 .. 23:00; left gutter in LTR, right gutter in RTL)
                                     for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
                                         x: Dir.rtl ? parent.width - 54px : 0px; y: h * 52px; width: 54px; height: 52px;
@@ -4388,78 +4391,82 @@ export component Desktop inherits Window {
                                 Label { x: 14px; width: parent.width - 28px; text: @tr("No matching rules"); color: Colors.muted; }
                             }
                             // Only the rows in view are made, so a thousand rules scroll smoothly.
-                            if root.rule-rows.length > 0 && !root.rule-pick-collapsed: rules-list := ListView { vertical-stretch: 1;
-                                // Keeps the rule picked (moved to with the keyboard, or moved
-                                // up or down) in view.
-                                property <int> at: root.rule-picked;
-                                changed at => {
-                                    if (self.at >= 0) {
-                                        if (self.at * 54px < -self.content-y) {
-                                            self.content-y = -self.at * 54px;
-                                        } else if ((self.at + 1) * 54px > -self.content-y + self.visible-height) {
-                                            self.content-y = min(0px, -((self.at + 1) * 54px - self.visible-height));
-                                        }
-                                    }
-                                }
-                                for r in root.rule-rows: rule-row := Rectangle {
-                                    height: 54px;
-                                    background: r.index == root.picked ? Colors.paper : r.marked ? Colors.chip.transparentize(Colors.dark ? 0.35 : 0.2) : rule-hit.has-hover ? Colors.hover : Colors.list;
-                                    if r.marked && r.index != root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent.transparentize(0.5); }
-                                    if r.index == root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent; }
-                                    rule-hit := TouchArea {
-                                        mouse-cursor: pointer;
-                                        property <bool> ctrl;
-                                        property <bool> shift;
-                                        pointer-event(e) => {
-                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                                self.ctrl = e.modifiers.control || e.modifiers.meta;
-                                                self.shift = e.modifiers.shift;
-                                            }
-                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
-                                                root.show-row-menu(r.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                            }
-                                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                                root.drag-rule(r.index, round((self.mouse-y - self.pressed-y) / 54px));
+                            if root.rule-rows.length > 0 && !root.rule-pick-collapsed: Rectangle { vertical-stretch: 1;
+                                rules-list := ListView { width: 100%; height: 100%; vertical-scrollbar-policy: always-off;
+                                    // Keeps the rule picked (moved to with the keyboard, or moved
+                                    // up or down) in view.
+                                    property <int> at: root.rule-picked;
+                                    changed at => {
+                                        if (self.at >= 0) {
+                                            if (self.at * 54px < -self.content-y) {
+                                                self.content-y = -self.at * 54px;
+                                            } else if ((self.at + 1) * 54px > -self.content-y + self.visible-height) {
+                                                self.content-y = min(0px, -((self.at + 1) * 54px - self.visible-height));
                                             }
                                         }
-                                        clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, self.ctrl, self.shift); }
-                                        double-clicked => { root.kb-nav = false; shortcuts.focus(); Modal.opener = ""; Modal.pending-restore = ""; root.open-rule(r.index); }
                                     }
-                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
-                                        padding-left: 14px; padding-right: 14px; spacing: 12px;
-                                        // Where the rule runs in the order.
-                                        Label { width: 34px; text: r.order; font-size: 12px; color: Colors.muted; horizontal-alignment: center; accessible-role: none; }
-                                        Rectangle { width: 20px; height: 20px;
-                                            // On or off, as an icon; clicking it turns the rule the other way.
-                                            if r.switch >= 0: StateButton { size: 20px;
-                                                kind: r.switch == 1 ? "on" : "off";
-                                                tip: r.switch == 1 ? @tr("Enabled — click to turn off") : @tr("Disabled — click to turn on");
-                                                clicked => { root.kb-nav = false; shortcuts.focus(); if (!root.modal-open) { root.toggle-rule-row(r.index); } } }
-                                            // Always on (a Gmail filter), or a script that is or isn't the active one.
-                                            if r.switch < 0 && (r.kind == "on" || r.kind == "off"): StateIcon { size: 20px;
+                                    for r in root.rule-rows: rule-row := Rectangle {
+                                        height: 54px;
+                                        background: r.index == root.picked ? Colors.paper : r.marked ? Colors.chip.transparentize(Colors.dark ? 0.35 : 0.2) : rule-hit.has-hover ? Colors.hover : Colors.list;
+                                        if r.marked && r.index != root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent.transparentize(0.5); }
+                                        if r.index == root.picked: Rectangle { width: 3px; x: Dir.rtl ? parent.width - self.width : 0px; background: Colors.accent; }
+                                        rule-hit := TouchArea {
+                                            mouse-cursor: pointer;
+                                            property <bool> ctrl;
+                                            property <bool> shift;
+                                            pointer-event(e) => {
+                                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                    self.ctrl = e.modifiers.control || e.modifiers.meta;
+                                                    self.shift = e.modifiers.shift;
+                                                }
+                                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                                    root.show-row-menu(r.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                }
+                                                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                                    root.drag-rule(r.index, round((self.mouse-y - self.pressed-y) / 54px));
+                                                }
+                                            }
+                                            clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, self.ctrl, self.shift); }
+                                            double-clicked => { root.kb-nav = false; shortcuts.focus(); Modal.opener = ""; Modal.pending-restore = ""; root.open-rule(r.index); }
+                                        }
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
+                                            padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                            // Where the rule runs in the order.
+                                            Label { width: 34px; text: r.order; font-size: 12px; color: Colors.muted; horizontal-alignment: center; accessible-role: none; }
+                                            Rectangle { width: 20px; height: 20px;
+                                                // On or off, as an icon; clicking it turns the rule the other way.
+                                                if r.switch >= 0: StateButton { size: 20px;
+                                                    kind: r.switch == 1 ? "on" : "off";
+                                                    tip: r.switch == 1 ? @tr("Enabled — click to turn off") : @tr("Disabled — click to turn on");
+                                                    clicked => { root.kb-nav = false; shortcuts.focus(); if (!root.modal-open) { root.toggle-rule-row(r.index); } } }
+                                                // Always on (a Gmail filter), or a script that is or isn't the active one.
+                                                if r.switch < 0 && (r.kind == "on" || r.kind == "off"): StateIcon { size: 20px;
+                                                    kind: r.kind; tip: r.status;
+                                                    clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); } }
+                                            }
+                                            VerticalLayout { horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                                Label { text: r.title; font-weight: 600; color: r.switch == 0 ? Colors.muted : Colors.ink; accessible-role: none; }
+                                                if r.summary != "": Label { text: r.summary; font-size: 12px; color: Colors.muted; accessible-role: none; }
+                                            }
+                                            if r.kind != "on" && r.kind != "off": StateIcon {
                                                 kind: r.kind; tip: r.status;
-                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); } }
+                                                clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); }
+                                            }
                                         }
-                                        VerticalLayout { horizontal-stretch: 1; spacing: 2px; alignment: center;
-                                            Label { text: r.title; font-weight: 600; color: r.switch == 0 ? Colors.muted : Colors.ink; accessible-role: none; }
-                                            if r.summary != "": Label { text: r.summary; font-size: 12px; color: Colors.muted; accessible-role: none; }
-                                        }
-                                        if r.kind != "on" && r.kind != "off": StateIcon {
-                                            kind: r.kind; tip: r.status;
-                                            clicked => { root.kb-nav = false; shortcuts.focus(); root.rule-click(r.index, false, false); }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; y: parent.height - 1px; background: Colors.edge; }
-                                    accessible-role: button;
-                                    accessible-label: r.title + ", " + r.status + (r.summary != "" ? ", " + r.summary : "") + (r.marked ? ", " + @tr("Selected") : "");
-                                    accessible-action-default => {
-                                        if (!root.modal-open) {
-                                            root.kb-nav = false;
-                                            shortcuts.focus();
-                                            root.select-row(r.index);
+                                        Rectangle { height: 1px; y: parent.height - 1px; background: Colors.edge; }
+                                        accessible-role: button;
+                                        accessible-label: r.title + ", " + r.status + (r.summary != "" ? ", " + r.summary : "") + (r.marked ? ", " + @tr("Selected") : "");
+                                        accessible-action-default => {
+                                            if (!root.modal-open) {
+                                                root.kb-nav = false;
+                                                shortcuts.focus();
+                                                root.select-row(r.index);
+                                            }
                                         }
                                     }
                                 }
+                                ScrollBar { x: Dir.rtl ? 0px : parent.width - self.width; y: 0px; width: ScrollMetrics.strip; height: 100%;
+                                    page: rules-list.visible-height; full: rules-list.content-height; value <=> rules-list.content-y; }
                             }
                             // The pager: first, previous, where the page is, next, last.
                             if !root.rule-pick-collapsed && root.rule-shown > 0: Rectangle { height: 38px;
@@ -5905,7 +5912,7 @@ export component Desktop inherits Window {
                     Label { text:@tr("Manage categories"); font-size:20px; font-weight:600; height:30px; }
                     if root.cat-manage-account != "": Label { text:root.cat-manage-account; font-size:12px; color:Colors.muted; height:18px; }
                 }
-                ScrollView { vertical-stretch:1; content-width:self.width;
+                ScrollView { vertical-stretch:1; content-width:self.width; outside:14px;
                     VerticalLayout { alignment:start; spacing:4px;
                         if root.cat-manage-list.length == 0: Text { text:@tr("No categories yet. Create one below."); color:Colors.muted; font-size:12px; horizontal-alignment:Dir.start; }
                         for c in root.cat-manage-list: Rectangle { height:34px; border-radius:6px;
@@ -6026,7 +6033,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if !inspect.source && root.message-fields.length > 0: ScrollView {
-                    content-width: self.visible-width; vertical-stretch: 1;
+                    content-width: self.visible-width; vertical-stretch: 1; outside: 14px;
                     VerticalLayout { spacing: 6px; alignment: start;
                         if root.reconstructed: Label {
                             text: @tr("Reconstructed from the local copy"); horizontal-alignment: Dir.start;
@@ -6180,7 +6187,7 @@ export component Desktop inherits Window {
             background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding-left:20px;padding-right:20px;padding-top:20px;padding-bottom:formcard.rule-editor-form ? 14px : 20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
-                form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;
+                form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-editor-account != "" && (root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now"): Label {
                             text: root.rule-editor-account;
@@ -6499,7 +6506,7 @@ export component Desktop inherits Window {
                                         content-width: self.width;
                                         VerticalLayout {
                                             alignment: start;
-                                            padding-right: 12px;
+                                            padding-left: Dir.rtl ? 12px : 0px; padding-right: Dir.rtl ? 0px : 12px;
                                             advanced-code := StyledText {
                                                 text: root.highlight-sieve(field.value);
                                                 default-color: Colors.body;
@@ -7170,7 +7177,7 @@ export component Desktop inherits Window {
                                 IconAction {modal:true;preserve-focus:true;command:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
                             }
                             Rectangle {border-width:1px;border-color:writer.has-focus ? Colors.accent : Colors.edge;border-radius:5px;height:174px;
-                                edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;
+                                edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;outside:7px;
                                     writer := TextInput {width:parent.width; height:max(158px,self.preferred-height);single-line:false;wrap:word-wrap;
                                         horizontal-alignment:Dir.start;
                                         text<=>root.editor-body;color:Colors.ink;font-size:14px;accessible-label:@tr("Message body");
@@ -7350,7 +7357,7 @@ export component Desktop inherits Window {
                             VerticalLayout {
                                 alignment: start;
                                 spacing: 2px;
-                                padding-right: 12px;
+                                padding-left: Dir.rtl ? 12px : 0px; padding-right: Dir.rtl ? 0px : 12px;
                                 if root.rule-preview-items.length == 0: Label {
                                     text: root.rule-preview-empty != "" ? root.rule-preview-empty : @tr("None of the checked recent messages matched.");
                                     color: Colors.muted;
@@ -7558,7 +7565,7 @@ export component Desktop inherits Window {
                     text: @tr("These invitations are kept out of your calendar and reminders until you accept them. Nothing is changed on the server until you choose an answer.");
                     color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start;
                 }
-                ScrollView { content-width: self.width; vertical-stretch: 1;
+                ScrollView { content-width: self.width; vertical-stretch: 1; outside: 14px;
                     VerticalLayout { alignment: start; spacing: 8px;
                         for inv in root.cal-held-invites: Rectangle { border-radius: 6px; background: Colors.list; border-width: 1px; border-color: Colors.edge;
                             VerticalLayout { padding: 10px; spacing: 6px;
@@ -7590,7 +7597,7 @@ export component Desktop inherits Window {
                     Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
                     Action{modal:true;text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;shortcuts.focus();}}
                 }
-                ScrollView{content-width:self.width;vertical-stretch:1;
+                ScrollView{content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{alignment:start;spacing:6px;
                         for k in root.shortcut-help: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:14px;
                             accessible-role:text;accessible-label:k.keys + ": " + k.action;
@@ -7621,34 +7628,38 @@ export component Desktop inherits Window {
                 VerticalLayout{padding:20px;spacing:10px;
                     Label{text:@tr("Save all attachments");font-size:20px;font-weight:600;height:30px;}
                     Label{text:@tr("Choose the files to save.");color:Colors.muted;height:18px;}
-                    ListView { vertical-stretch:1; accessible-label:@tr("Files to save");
-                        for f[i] in root.save-all-files: Rectangle { height:36px;
-                            Rectangle { y:1px; height:34px; border-radius:5px;
-                                background: pick-hit.has-hover ? Colors.hover : transparent;
-                                border-width: pick-keys.has-focus ? 2px : 0px; border-color: Colors.accent;
-                                accessible-role: checkbox;
-                                accessible-checkable: true;
-                                accessible-checked: f.picked;
-                                accessible-label: f.name;
-                                accessible-action-default => { root.save-all-toggle(i); }
-                                forward-focus: pick-keys;
-                                pick-keys := FocusScope {
-                                    key-pressed(e) => {
-                                        if (e.text == " ") { root.save-all-toggle(i); return accept; }
-                                        return reject;
+                    Rectangle { vertical-stretch: 1;
+                        files-list := ListView { width: 100%; height: 100%; vertical-scrollbar-policy: always-off; accessible-label:@tr("Files to save");
+                            for f[i] in root.save-all-files: Rectangle { height:36px;
+                                Rectangle { y:1px; height:34px; border-radius:5px;
+                                    background: pick-hit.has-hover ? Colors.hover : transparent;
+                                    border-width: pick-keys.has-focus ? 2px : 0px; border-color: Colors.accent;
+                                    accessible-role: checkbox;
+                                    accessible-checkable: true;
+                                    accessible-checked: f.picked;
+                                    accessible-label: f.name;
+                                    accessible-action-default => { root.save-all-toggle(i); }
+                                    forward-focus: pick-keys;
+                                    pick-keys := FocusScope {
+                                        key-pressed(e) => {
+                                            if (e.text == " ") { root.save-all-toggle(i); return accept; }
+                                            return reject;
+                                        }
                                     }
+                                    pick-hit := TouchArea { clicked => { pick-keys.focus(); root.save-all-toggle(i); } }
+                                    Rectangle {
+                                        x: Dir.rtl ? parent.width - 8px - self.width : 8px; y: 9px; width: 16px; height: 16px;
+                                        border-radius: 4px; border-width: 1.5px;
+                                        border-color: f.picked ? Colors.accent : Colors.muted;
+                                        background: f.picked ? Colors.accent : transparent;
+                                        if f.picked: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    Label { x: Dir.rtl ? 8px : 34px; width: max(0px, parent.width - 42px); height: parent.height; text: f.name; horizontal-alignment: Dir.rtl ? right : left; }
                                 }
-                                pick-hit := TouchArea { clicked => { pick-keys.focus(); root.save-all-toggle(i); } }
-                                Rectangle {
-                                    x: Dir.rtl ? parent.width - 8px - self.width : 8px; y: 9px; width: 16px; height: 16px;
-                                    border-radius: 4px; border-width: 1.5px;
-                                    border-color: f.picked ? Colors.accent : Colors.muted;
-                                    background: f.picked ? Colors.accent : transparent;
-                                    if f.picked: Text { text: "✓"; color: Colors.dark ? #1d1633 : white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                                Label { x: Dir.rtl ? 8px : 34px; width: max(0px, parent.width - 42px); height: parent.height; text: f.name; horizontal-alignment: Dir.rtl ? right : left; }
                             }
                         }
+                        ScrollBar { x: Dir.rtl ? -14px : parent.width - self.width + 14px; y: 0px; width: ScrollMetrics.strip; height: 100%;
+                            page: files-list.visible-height; full: files-list.content-height; value <=> files-list.content-y; }
                     }
                     FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
                         Action{modal:true;text:@tr("Select all");hint:@tr("Tick every file");trigger=>{root.save-all-every(true);}}
@@ -7691,8 +7702,12 @@ export component Desktop inherits Window {
                     Action{modal:true;text:@tr("Close");hint:@tr("Close open-source licences");trigger=>{root.notices-open = false;shortcuts.focus();}}
                 }
                 // The texts are English, so they read left to right in every language.
-                notice-list := ListView { vertical-stretch:1; accessible-label:@tr("Open-source licences");
-                    for line in root.notices: Text{text:line;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-alignment:left;min-height:4px;}
+                Rectangle { vertical-stretch: 1;
+                    notice-list := ListView { width: 100%; height: 100%; vertical-scrollbar-policy: always-off; accessible-label:@tr("Open-source licences");
+                        for line in root.notices: Text{text:line;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-alignment:left;min-height:4px;}
+                    }
+                    ScrollBar { x: Dir.rtl ? -14px : parent.width - self.width + 14px; y: 0px; width: ScrollMetrics.strip; height: 100%;
+                        page: notice-list.visible-height; full: notice-list.content-height; value <=> notice-list.content-y; }
                 }
             }
         }

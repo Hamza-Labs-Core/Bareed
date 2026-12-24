@@ -1,4 +1,5 @@
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
+import { ScrollView } from "scroller.slint";
 import { Colors, Dir, Label, Action } from "widgets.slint";
 import { Icons } from "@maktab_kit/kit.slint";
 
@@ -257,6 +258,7 @@ export component PickerOverlay inherits Rectangle {
                 height: root.list-height;
                 content-width: self.width;
                 content-y <=> root.list-y;
+                outside: 6px;
                 VerticalLayout {
                     spacing: 2px;
                     alignment: start;

@@ -17,7 +17,7 @@ Bareed syncs the calendar of Microsoft accounts, from about 4 months back to abo
 
 Under **Calendars**, click a calendar to show or hide its events. A hidden calendar still reminds you of its events.
 
-The clock button beside a calendar turns its reminders on or off. Calendars you had hidden before version 0.6.67 start with their reminders off.
+The bell beside a calendar turns its reminders on or off. A struck-through bell means they are off. Calendars you had hidden before version 0.6.67 start with their reminders off.
 
 **On this computer** holds the events you made without an account. They stay in view beside the account's events, and only on this computer. With a Microsoft account, you can add another one there: choose it as the **Calendar** of a new event.
 

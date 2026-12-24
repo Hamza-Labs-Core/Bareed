@@ -15913,6 +15913,7 @@ mod view_tests {
     mod kit_shots;
     mod list_parity;
     mod outbox;
+    mod scrolling;
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
