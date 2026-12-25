@@ -481,12 +481,20 @@ export component AddressLine inherits Rectangle {
     // The room it takes with nothing left of the part before the @.
     out property <length> least: whole.preferred-width + (root.local == "" ? 0px : dots.preferred-width);
     property <bool> cut: whole.preferred-width > root.width;
-    preferred-width: front.preferred-width + whole.preferred-width;
+    property <bool> short: all.preferred-width > root.width;
+    // As wide as the address in one piece: the widths of its two parts are each
+    // rounded up, which together may be a pixel more.
+    preferred-width: all.preferred-width;
     preferred-height: whole.preferred-height;
     clip: true;
+    all := Label {
+        x: 0px; y: 0px; visible: false;
+        text: root.local + root.domain; font-size: root.size; accessible-role: none;
+    }
     front := Label {
-        x: Dir.rtl ? parent.width - self.width - tail.width : 0px;
-        width: root.cut ? 0px : min(self.preferred-width, root.width - tail.width); height: parent.height;
+        x: Dir.rtl ? max(0px, parent.width - self.width - tail.width) : 0px;
+        // With room for all of it, that pixel is no reason to shorten it.
+        width: root.cut ? 0px : root.short ? min(self.preferred-width, root.width - tail.width) : self.preferred-width; height: parent.height;
         visible: !root.cut;
         text: root.local; color: root.ink; font-size: root.size; overflow: elide; vertical-alignment: center; horizontal-alignment: left; accessible-role: none;
     }
@@ -495,7 +503,7 @@ export component AddressLine inherits Rectangle {
         text: "…"; color: root.ink; font-size: root.size; vertical-alignment: center; accessible-role: none;
     }
     tail := Rectangle {
-        x: Dir.rtl || root.cut ? parent.width - self.width : front.width;
+        x: Dir.rtl || root.cut ? parent.width - self.width : min(front.width, parent.width - self.width);
         width: root.cut ? max(0px, root.width - dots.preferred-width) : whole.preferred-width; height: parent.height;
         clip: true;
         whole := Label {

@@ -132,7 +132,7 @@ fn some_job_waits() -> bool {
 struct GaveWay;
 impl std::fmt::Display for GaveWay {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Another job goes first")
+        f.write_str(crate::i18n::tr("Another job goes first."))
     }
 }
 impl std::error::Error for GaveWay {}
@@ -571,7 +571,7 @@ fn checked(v: Value) -> Result<Value> {
             return Err(Box::new(Offline(crate::i18n::tr_str(e))));
         }
         if let Some(pause) = v["pause"].as_u64() {
-            let (challenge, refused) = (v["challenge"] == true, v["refused"] == true);
+            let (challenge, refused) = (v["challenge"] == true, v["forbidden"] == true);
             return Err(Box::new(NotNow { why: crate::i18n::tr_str(e), pause, challenge, refused }));
         }
         if v["declined"] == true {

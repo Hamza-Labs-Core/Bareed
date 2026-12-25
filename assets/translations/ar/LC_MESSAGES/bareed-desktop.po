@@ -7519,6 +7519,9 @@ msgstr "تعذر التحقق من قواعد الخادم للمجلد القد
 msgid "The mail server returned an unexpected renamed folder."
 msgstr "أعاد خادم البريد مجلداً مُعاداً تسميته غير متوقع."
 
+msgid "Another job goes first."
+msgstr "مهمة أخرى تسبقها."
+
 msgid "Another message already uses the destination folder's server identity."
 msgstr "تستخدم رسالة أخرى بالفعل معرّف الخادم الخاص بالمجلد الوجهة."
 

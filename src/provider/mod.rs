@@ -477,7 +477,8 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "status":graph::status_of(e),
         "declined":declined(e),
         "pause":pause_of(e),
-        "refused":proton::refused(e),
+        // Not `refused`, which tells the queue that a change is refused for good.
+        "forbidden":proton::refused(e),
         "challenge":e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,

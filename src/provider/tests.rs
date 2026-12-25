@@ -5249,7 +5249,9 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
         ("Proton rejected the request (HTTP 404, code 2501).", Value::Null),
     ] {
         let told = provider_error(&smtp::Permanent(why.into()));
-        assert_eq!((&told["pause"], &told["refused"]), (&pause, &json!(why.contains("403"))), "{why}");
+        assert_eq!((&told["pause"], &told["forbidden"]), (&pause, &json!(why.contains("403"))), "{why}");
+        // A change waiting in the queue is tried again, not dropped.
+        assert_eq!(super::failure(&smtp::Permanent(why.into())).get("refused"), None, "{why}");
     }
     let expired: Box<dyn std::error::Error> = oauth::EXPIRED.into();
     assert_eq!(provider_error(expired.as_ref())["pause"], 900);

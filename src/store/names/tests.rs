@@ -263,9 +263,11 @@ fn a_result_says_which_recipient_or_file_name_has_the_word() {
         // Nothing is said about what the row shows anyway.
         assert!(shown("plans").iter().all(|r| !r.2 && r.1 == "See you"));
         // Someone else's Bcc is not told.
-        mail("4", &person("Ann", "ann@example.test"));
-        assert_eq!(ids(&s, "quentin"), ["4"]);
-        assert!(shown("quentin").iter().all(|r| !r.2 && !r.1.contains("Quentin")));
+        mail("5", &person("Ann", "ann@example.test"));
+        assert_eq!(ids(&s, "quentin"), ["4", "5"]);
+        let (own, others): (Vec<_>, Vec<_>) = shown("quentin").into_iter().partition(|r| r.0 == "4");
+        assert_eq!(own, one("4", "Bcc: Quentin Roe <quentin@example.test>"));
+        assert!(others.len() == 1 && others.iter().all(|r| !r.2 && !r.1.contains("Quentin")), "{others:?}");
     }
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
     assert_eq!(shown("zephyr"), one("1", "إلى: Zephyr Quill <zq@example.test>"));
