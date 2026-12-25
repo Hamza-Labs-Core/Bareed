@@ -2089,7 +2089,8 @@ mod tests {
         crate::CLOCK.with(|c| *c.borrow_mut() = Some(clock));
         let (queue, jobs) = std::sync::mpsc::sync_channel(8);
         let renames = crate::rename_worker(store.clone(), weak.clone());
-        crate::workers(renames, store.clone(), jobs, weak.clone(), 2);
+        // One queue for all here, so also for what goes to the servers.
+        crate::workers(renames, store.clone(), jobs, weak.clone(), 2, true);
         crate::QUEUES.with(|q| {
             *q.borrow_mut() = Some(crate::WorkQueues {
                 sign_in: queue.clone(),

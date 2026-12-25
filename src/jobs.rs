@@ -110,7 +110,7 @@ static WAITING_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 #[cfg(not(test))]
 pub(crate) fn job_waits(begins: bool) {
     use std::sync::atomic::Ordering::SeqCst;
-    let _ = WAITING_JOBS.fetch_update(SeqCst, SeqCst, |n| Some(if begins { n + 1 } else { n.saturating_sub(1) }));
+    let _ = WAITING_JOBS.try_update(SeqCst, SeqCst, |n| Some(if begins { n + 1 } else { n.saturating_sub(1) }));
 }
 #[cfg(not(test))]
 fn some_job_waits() -> bool {

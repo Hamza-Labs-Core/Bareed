@@ -28316,7 +28316,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
+            platform::{Key, WindowEvent, update_timers_and_animations},
         };
         // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
         // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down
