@@ -897,6 +897,8 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
+    /// The people above the mail found, by name and address.
+    people_found: Vec<(String, String)>,
     /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
@@ -1107,6 +1109,7 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            people_found: vec![],
             recent_searches: Default::default(),
             recents_save: vec![],
             saved_searches: Default::default(),
@@ -2447,10 +2450,13 @@ impl Workspace {
                         let policy = self.recipient_chip_avatar_policy(fi, &address);
                         let av = self.resolve_ui_avatar(&acct, &name, &address, &policy);
                         to_fetch.push((name.clone(), address.clone()));
+                        let (local, domain) = crate::bidi::address_parts(&address);
                         RecipientChip {
                             field_index: fi as i32,
                             name: name.into(),
                             address: address.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: av.photo.is_some(),
                             avatar_initials: av.initials.as_str().into(),
@@ -2471,10 +2477,13 @@ impl Workspace {
                             continue;
                         }
                         let av = ResolvedAvatar::initials_only("", trimmed);
+                        let (local, domain) = crate::bidi::address_parts(trimmed);
                         RecipientChip {
                             field_index: fi as i32,
                             name: "".into(),
                             address: trimmed.into(),
+                            local: local.into(),
+                            domain: domain.into(),
                             avatar_photo: av.slint_image(),
                             has_avatar_photo: false,
                             avatar_initials: av.initials.as_str().into(),
@@ -2538,9 +2547,12 @@ impl Workspace {
             .map(|(name, addr, eligible)| {
                 let pol = self.autocomplete_avatar_policy(addr, *eligible);
                 let av = self.resolve_ui_avatar(&acct, name, addr, &pol);
+                let (local, domain) = crate::bidi::address_parts(addr);
                 AutocompleteItem {
                     name: name.clone().into(),
                     address: addr.clone().into(),
+                    local: local.into(),
+                    domain: domain.into(),
                     avatar_photo: av.slint_image(),
                     has_avatar_photo: av.photo.is_some(),
                     avatar_initials: av.initials.as_str().into(),
@@ -4972,6 +4984,7 @@ impl Workspace {
                     };
                     Row {
                         marked,
+                        found: e.found,
                         title_marked: plain(&row_title, title_marked),
                         subtitle_marked: plain(&row_subtitle, subtitle_marked),
                         preview_marked: plain(&row_preview, preview_marked),
@@ -5848,6 +5861,7 @@ impl Workspace {
         }
     }
     /// A list read answered: shows it if it is the one the view waits on.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_list(
         &mut self,
         token: u64,
@@ -5856,6 +5870,7 @@ impl Workspace {
         local: Vec<Category>,
         unread: (u64, u64),
         missing: crate::store::Missing,
+        people: Vec<(String, String)>,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -5863,6 +5878,7 @@ impl Workspace {
         }
         ui.set_search_error("".into());
         show_missing(missing, ui);
+        self.show_people(people, ui);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -5896,6 +5912,7 @@ impl Workspace {
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
         show_missing(Default::default(), ui);
+        self.show_people(vec![], ui);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
@@ -28299,7 +28316,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
+            platform::{Key, WindowEvent, update_timers_and_animations},
         };
         // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
         // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down

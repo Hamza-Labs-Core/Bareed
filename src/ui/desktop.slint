@@ -1,8 +1,8 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
-import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
-import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
+import { AddressLine, Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, PersonFound, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
 import { DropDown } from "dropdown.slint";
@@ -40,6 +40,8 @@ export struct Row {
     mailbox: int,
     // What a search found is marked in these.
     marked: bool, title-marked: styled-text, subtitle-marked: styled-text, preview-marked: styled-text,
+    // The preview tells where a search found the message.
+    found: bool,
 }
 // One rule in the Rules pane's list: its row in `rows` (index), its place
 // in the order it runs, what it does, its state, and its on/off box (-1
@@ -2547,9 +2549,12 @@ export component Desktop inherits Window {
     // Mail left out of a search by size or file name because that is not known yet.
     in property <bool> search-sizes-unknown;
     in property <bool> search-files-unknown;
+    in property <int> search-files-listing;
     // Files whose text Bareed has not read yet.
     in property <bool> search-files-unread;
     in property <bool> search-files-unreadable;
+    // The people a search may mean, shown above the mail found.
+    in property <[SearchHint]> search-people;
     // Files that are not opened, as the headers of their messages are not here.
     in property <bool> search-files-unjudged;
     property <bool> filters-open;
@@ -3595,11 +3600,16 @@ export component Desktop inherits Window {
                     if root.search-sizes-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("Results may be incomplete: the size of some messages is not known yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
-                    if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    if (root.search-files-unknown || root.search-files-listing > 0) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-files-listing > 0 ? @tr("Results may be incomplete: Bareed is still fetching file names of older mail. Messages left: {}", root.search-files-listing) : @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if (root.search-files-unread || root.search-files-unreadable || root.search-files-unjudged) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : root.search-files-unreadable ? @tr("Words inside attachments are not found: this computer does not let Bareed open files safely.") : @tr("Some attachments are not searched: Bareed could not check yet whether their messages are suspicious. It checks when the mailbox syncs, or when you open a Microsoft or Proton message."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    }
+                    if root.search-people.length > 0 && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:6px; padding-right:6px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: @tr("People"); font-size:11.5px; font-weight:600; color:Colors.muted; height:22px; vertical-alignment:center; horizontal-alignment:Dir.start;
+                            accessible-label: @tr("People found: {}", root.search-people.length); accessible-live-region: polite; }
+                        for one[i] in root.search-people: PersonFound { person: one; pick => { root.search-hint("person", i); shortcuts.focus(); } }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
@@ -3696,7 +3706,8 @@ export component Desktop inherits Window {
                                     + (r.importance < 0 ? @tr("Low importance") + ", " : "")
                                     + (r.has-attachments ? @tr("Has attachments") + ", " : "")
                                     + r.meta;
-                                property <string> base-accessible-label: r.verified ? (
+                                property <string> base-accessible-label: root.mode == "Mail" && r.found ? mailrow.message-label + ", " + r.preview : mailrow.message-label;
+                                property <string> message-label: r.verified ? (
                                     r.count > 1 ? (
                                         r.verified-org != "" ? @tr("{}, verified brand {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
                                                              : @tr("{}, verified sender, {}, {} messages", r.subtitle, r.title, r.count)
@@ -4010,7 +4021,7 @@ export component Desktop inherits Window {
                                     y: (parent.height - (r.child ? 28px : 36px)) / 2 - 4px;
                                     shown: root.list-checks || mailrow.row-hovered;
                                     checked: root.list-checks && mailrow.row-selected;
-                                    label: @tr("Select {}", mailrow.base-accessible-label);
+                                    label: @tr("Select {}", mailrow.message-label);
                                     toggled(shift) => { root.kb-nav = false; shortcuts.focus(); root.tick-row(mailrow.i, shift); }
                                     context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                 }
@@ -6798,7 +6809,7 @@ export component Desktop inherits Window {
                                             }
                                             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 0px;
                                                 Label { text: sug.name; font-size: 12px; font-weight: 600; horizontal-alignment: root.rtl ? right : left; }
-                                                Label { text: sug.address; font-size: 11px; color: Colors.muted; horizontal-alignment: root.rtl ? right : left; }
+                                                AddressLine { local: sug.local; domain: sug.domain; size: 11px; ink: Colors.muted; }
                                             }
                                             if root.rtl: VerticalLayout { alignment: center;
                                                 Avatar {

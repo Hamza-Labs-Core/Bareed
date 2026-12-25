@@ -5,8 +5,9 @@
 //! kept, encrypted, in `filetext`, and joins the message's own index entry.
 //! `filemark` tells which files were read, so that new ones are read again,
 //! and whether they had any words. A message whose headers are not here yet
-//! is noted in `fileunjudged` instead, with the time they were asked for in
-//! vain: its files are not opened before Bareed knows whether it is suspicious.
+//! is noted in `fileunjudged` instead, with the time the server refused them,
+//! or else when they were last asked for in vain (see `Asked`). Without
+//! headers its files are not opened before Bareed knows whether it is suspicious.
 use super::*;
 use crate::viewers::Kind;
 
@@ -21,6 +22,10 @@ const TRIES: u8 = 2;
 const AGAIN: i64 = 4 * 60 * 60 * 1_000_000;
 /// How long after the headers of a message did not come they are asked for again.
 const ASK_AGAIN: i64 = 24 * 60 * 60 * 1_000_000;
+/// How long the server may fail on one message, time after time, before it is
+/// not asked about it any more, and how often it has to fail in that time.
+const FAILING: i64 = 2 * ASK_AGAIN;
+const FAILURES: u8 = 5;
 /// How often Bareed may end without a word while the files of a message are
 /// read, before they are left out: they may bring the whole computer down.
 const UNFINISHED: u8 = 3;
@@ -47,6 +52,56 @@ const SOME_WORDS: u8 = 2;
 
 fn has_words(mark: &[u8]) -> bool {
     matches!(mark.first(), Some(&(WORDS | SOME_WORDS)))
+}
+
+/// What is noted about a message the server is asked about after a sync.
+#[derive(Default)]
+pub(super) struct Asked {
+    /// In `fileunjudged`, when the server refused the headers; in
+    /// `fileunlisted`, when the message came.
+    pub at: i64,
+    /// When it was last asked about in vain, and since when that goes on.
+    pub tried: i64,
+    pub since: i64,
+    pub state: u8,
+    /// How often the server failed on it.
+    pub failures: u8,
+}
+impl Asked {
+    /// The answer took too long: it is tried once more, with more time.
+    pub const SLOW: u8 = 1;
+    /// It is not asked about again, unless someone opens the message.
+    pub const GIVEN_UP: u8 = 2;
+
+    pub fn read(value: &[u8]) -> Self {
+        let byte = |at: usize| value.get(at).copied().unwrap_or(0);
+        Self { at: stamp(value, 0), tried: stamp(value, 8), since: stamp(value, 16), state: byte(24), failures: byte(25) }
+    }
+    pub fn value(&self) -> Vec<u8> {
+        let mut out = [self.at.to_be_bytes(), self.tried.to_be_bytes(), self.since.to_be_bytes()].concat();
+        out.extend([self.state, self.failures]);
+        out
+    }
+    /// Others go first the next time. That the server was busy or refused the
+    /// sign-in is no failure.
+    pub fn passed_over(&mut self) {
+        self.tried = chrono::Utc::now().timestamp_micros();
+    }
+    /// The server failed, maybe for no fault of the message: others go first.
+    pub fn failed(&mut self) {
+        self.passed_over();
+        // It was not slow this time.
+        if self.state == Self::SLOW {
+            self.state = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.since == 0 {
+            self.since = self.tried;
+        }
+        if self.failures >= FAILURES && self.tried - self.since >= FAILING {
+            self.state = Self::GIVEN_UP;
+        }
+    }
 }
 
 /// Whether the files of a message are read for the search.
@@ -316,13 +371,13 @@ impl Store {
         let mut found = vec![];
         for row in self.rows(key(&["fileunjudged", account])) {
             let (k, value) = row?;
-            let asked = stamp(&value, 0);
+            let asked = Asked::read(&value);
             // A clock set back makes nobody wait longer.
-            if asked > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked)) {
+            if asked.state != 0 || asked.at > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked.at)) {
                 continue;
             }
             if let [_, _, id] = split_key(&k).as_slice() {
-                found.push((asked, String::from_utf8_lossy(id).into_owned()));
+                found.push((asked.at.max(asked.tried), String::from_utf8_lossy(id).into_owned()));
             }
         }
         found.sort_by_key(|f| f.0);
@@ -330,13 +385,62 @@ impl Store {
         Ok(found.into_iter().map(|f| f.1).collect())
     }
 
-    /// The headers of a message whose files wait for them did not come.
+    /// The server does not give the headers of a message whose files wait
+    /// for them: it is asked again a day later, and then no more.
     pub fn headers_did_not_come(&self, account: &str, id: &str) -> Result<()> {
-        let k = key(&["fileunjudged", account, id]);
+        self.note_asked("fileunjudged", account, id, |asked| {
+            asked.state = if asked.at > 0 { Asked::GIVEN_UP } else { 0 };
+            asked.at = chrono::Utc::now().timestamp_micros();
+        })
+    }
+
+    /// The headers did not come, maybe for no fault of the message: others
+    /// are asked for first the next time.
+    pub fn ask_for_headers_last(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, Asked::failed)
+    }
+
+    /// The server was busy, or refused the sign-in: the message is only asked
+    /// for after the others.
+    pub fn headers_not_now(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, Asked::passed_over)
+    }
+
+    /// The headers took too long: `slow_one` finds the message, once.
+    pub fn headers_are_slow(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, |asked| asked.state = Asked::SLOW)
+    }
+
+    /// They took too long again: its files are not searched, and no note says so.
+    pub fn give_up_headers(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, |asked| asked.state = Asked::GIVEN_UP)
+    }
+
+    /// A message to be asked about once more, with more time.
+    pub(super) fn slow_one(&self, ns: &str, account: &str) -> Result<Option<String>> {
+        for row in self.rows(key(&[ns, account])) {
+            let (k, value) = row?;
+            if let ([_, _, id], Asked::SLOW) = (split_key(&k).as_slice(), Asked::read(&value).state) {
+                return Ok(Some(String::from_utf8_lossy(id).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A message whose headers took too long once.
+    pub fn slow_unjudged(&self, account: &str) -> Result<Option<String>> {
+        self.slow_one("fileunjudged", account)
+    }
+
+    /// Changes what is noted about a message, if it still waits.
+    pub(super) fn note_asked(&self, ns: &str, account: &str, id: &str, change: impl Fn(&mut Asked)) -> Result<()> {
+        let k = key(&[ns, account, id]);
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(&k, true)?.is_some() {
-                tx.put(&k, chrono::Utc::now().timestamp_micros().to_be_bytes())?;
+            if let Some(value) = tx.get_for_update(&k, true)? {
+                let mut asked = Asked::read(&value);
+                change(&mut asked);
+                tx.put(&k, asked.value())?;
             }
             Ok(tx.commit()?)
         })
@@ -403,7 +507,7 @@ impl Store {
         if old["pendingPurge"].is_string()
             || msg["pendingPurge"].is_string()
             || !old["attachments"].is_array()
-            || ["body", "html", "attachments"].iter().any(|field| old[*field] != msg[*field])
+            || ["body", "html", "attachments", "fileNames", "toRecipients", "ccRecipients", "bccRecipients"].iter().any(|field| old[*field] != msg[*field])
         {
             return Ok(None);
         }
@@ -412,11 +516,11 @@ impl Store {
             return Ok(None);
         }
         let Some(k) = self.body_search_keys(account, id, old).into_iter().next() else { return Ok(None) };
-        Ok(tx.get(k)?.filter(|bloom| crate::body_index::covers_files(bloom)))
+        Ok(tx.get(k)?.filter(|bloom| crate::body_index::covers_files(bloom) && crate::body_index::covers_names(bloom)))
     }
 
     pub(super) fn drop_file_text(&self, tx: &Tx, account: &str, id: &str) -> Result<()> {
-        for ns in ["filemark", "filetext", "filequeue", "fileunjudged"] {
+        for ns in ["filemark", "filetext", "filequeue", "fileunjudged", "fileunlisted"] {
             tx.delete(key(&[ns, account, id]))?;
         }
         Ok(())
@@ -445,8 +549,9 @@ impl Store {
         Ok(stored.map(|v| Self::texts_of(&v)).unwrap_or_default())
     }
 
-    /// Shows in a result's preview line the place in a file that a word was
-    /// found, when the line and the headers do not have the word themselves.
+    /// Shows in a result's preview line where a word was found, when the line
+    /// and the headers do not have the word themselves: the place in a file,
+    /// or else the recipient or the name of the file.
     pub(super) fn show_file_found(
         &self,
         get: &dyn Fn(Vec<u8>) -> Result<Option<Vec<u8>>>,
@@ -462,6 +567,7 @@ impl Store {
         if words.is_empty() {
             return Ok(());
         }
+        let plain = words.clone();
         let forms: Vec<String> = words.iter().map(|w| crate::search::in_files(w)).collect();
         words.extend(forms.into_iter().filter(|w| !w.is_empty()));
         for (name, text) in self.file_texts(get, account, &entry.id)? {
@@ -470,8 +576,20 @@ impl Store {
             }
             if let Some(part) = around(&text, &words) {
                 entry.preview = crate::i18n::tr2("In {}: {}", &crate::bidi::safe_identity(&name), &part);
-                break;
+                entry.found = true;
+                return Ok(());
             }
+        }
+        if cancelled() {
+            return Ok(());
+        }
+        let Some(msg) = get(Self::record_key(account, "Mail", &entry.id))?.and_then(|b| self.unpack(&b).ok()) else {
+            return Ok(());
+        };
+        let shown = names::where_found(&msg, &filter.own, &plain);
+        if !shown.is_empty() {
+            entry.preview = shown;
+            entry.found = true;
         }
         Ok(())
     }
@@ -492,7 +610,9 @@ impl Store {
     pub(super) fn files_missing(&self, account: &str) -> (bool, bool, bool) {
         let waiting = self.files_waiting(account);
         let unable = self.files_unable.load(Ordering::Acquire);
-        let unjudged = self.rows(key(&["fileunjudged", account])).next().is_some();
+        let unjudged = self
+            .rows(key(&["fileunjudged", account]))
+            .any(|row| row.map_or(true, |(_, value)| Asked::read(&value).state != Asked::GIVEN_UP));
         (waiting && !unable, waiting && unable, unjudged)
     }
 
@@ -721,10 +841,10 @@ impl Store {
             // It is gone, it has no such files, they were read or are not to
             // be, or not before its headers are here.
             tx.delete(&k)?;
-            if verdict == Verdict::Unjudged {
-                tx.put(&unjudged, b"")?;
-            } else {
+            if verdict != Verdict::Unjudged {
                 tx.delete(&unjudged)?;
+            } else if tx.get(&unjudged)?.is_none() {
+                tx.put(&unjudged, b"")?;
             }
             tx.commit()?;
             Ok(None)
@@ -798,13 +918,14 @@ impl Store {
         let mark = [&[state][..], waiting.mark.as_bytes()].concat();
         let packed = (!files.is_empty()).then(|| self.pack(&json!({"files":files,"again":again})));
         let base = crate::body_index::base_hmac(&self.search_key);
+        let own = self.account_meta(&mut WriteBatchCtx::default(), account).own_addresses.clone();
         let lock = crate::jobs::account_lock(&self.root, account);
         let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
         // Made before the message is locked, as it takes long for long files.
         let before = if packed.is_some() { self.mail_record(account, id)? } else { None };
         let ready = before.map(|msg| {
-            let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), Default::default());
-            (msg["body"].clone(), msg["html"].clone(), bloom)
+            let bloom = crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), &own, Default::default());
+            (msg["body"].clone(), msg["html"].clone(), crate::body_index::names_text(&msg, &own), bloom)
         });
         self.retrying(|| {
             let tx = self.tx();
@@ -831,10 +952,12 @@ impl Store {
                 tx.put(key(&["filetext", account, id]), packed)?;
                 if let Some(brief) = tx.get(key(&["brief", account, id]))? {
                     let tag = crate::body_index::brief_fingerprint(&brief);
-                    let same = ready.as_ref().filter(|(body, html, _)| *body == msg["body"] && *html == msg["html"]);
-                    let bloom = same.and_then(|(_, _, bloom)| crate::body_index::retag(bloom.clone(), tag));
+                    let same = ready.as_ref().filter(|(body, html, names, _)| {
+                        *body == msg["body"] && *html == msg["html"] && *names == crate::body_index::names_text(&msg, &own)
+                    });
+                    let bloom = same.and_then(|(_, _, _, bloom)| crate::body_index::retag(bloom.clone(), tag));
                     let bloom = bloom.unwrap_or_else(|| {
-                        crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), tag)
+                        crate::body_index::build_mail_bloom(&base, account, id, &msg, Some(&kept), &own, tag)
                     });
                     for k in self.body_search_keys(account, id, &msg) {
                         tx.put(k, &bloom)?;
@@ -855,7 +978,7 @@ impl Store {
     /// Deletes file text whose message an earlier version deleted. `known`
     /// tells whether a message, by the end of its keys, is still there.
     pub(super) fn drop_lost_file_text(&self, known: &dyn Fn(&[u8]) -> bool) -> Result<()> {
-        for (prefix, row) in ["filemark", "fileunjudged"].into_iter().flat_map(|ns| {
+        for (prefix, row) in ["filemark", "fileunjudged", "fileunlisted"].into_iter().flat_map(|ns| {
             let prefix = key(&[ns]);
             self.rows(prefix.clone()).map(move |row| (prefix.clone(), row))
         }) {

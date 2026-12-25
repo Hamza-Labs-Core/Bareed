@@ -5242,6 +5242,19 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     // The answer the desktop reads carries the same verdict.
     let answer = provider_error(&net::Unreachable("offline".into()));
     assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(true), json!(false)));
+    // The mailbox is left alone after a refused sign-in, not after a refused message.
+    for (why, pause) in [
+        ("Proton rejected the request (HTTP 403, code 1).", json!(900)),
+        ("Proton sign-in expired. Reconnect the mailbox.", json!(900)),
+        ("Proton rejected the request (HTTP 404, code 2501).", Value::Null),
+    ] {
+        let told = provider_error(&smtp::Permanent(why.into()));
+        assert_eq!((&told["pause"], &told["forbidden"]), (&pause, &json!(why.contains("403"))), "{why}");
+        // A change waiting in the queue is tried again, not dropped.
+        assert_eq!(super::failure(&smtp::Permanent(why.into())).get("refused"), None, "{why}");
+    }
+    let expired: Box<dyn std::error::Error> = oauth::EXPIRED.into();
+    assert_eq!(provider_error(expired.as_ref())["pause"], 900);
     let answer = provider_error(&smtp::Permanent("535 authentication failed".into()));
     assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(false), json!(true)));
 }
@@ -5346,4 +5359,22 @@ fn t8_oversized_graph_message_refused_before_network_and_draft_kept() {
     let still_there = store.record(&acct, "drafts", &draft_id).unwrap();
     assert!(still_there["serverSent"].is_null());
     assert_eq!(val(&still_there, "/subject"), "Huge Outlook mail");
+}
+
+#[test]
+fn what_is_gone_or_refused_is_told_apart_from_a_busy_server() {
+    let declined = |e: Box<dyn std::error::Error>| provider_error(e.as_ref())["declined"] == true;
+    let graph = |status: u16, code: &str| declined(Box::new(graph::Status(status, code.into())));
+    for status in [400, 403, 404, 410] {
+        assert!(graph(status, "ErrorItemNotFound"), "{status}");
+    }
+    for status in [401, 408, 429, 500, 503, 504] {
+        assert!(!graph(status, "ServiceUnavailable"), "{status}");
+    }
+    assert!(!graph(403, "TooManyRequests"));
+    let proton = |text: &str| declined(Box::new(smtp::Permanent(text.into())));
+    assert!(proton("Proton rejected the request (HTTP 422, code 2501)."));
+    assert!(!proton("Proton rejected the request (HTTP 403, code 9101)."));
+    assert!(!proton("Proton sign-in expired or credentials were rejected."));
+    assert!(!declined("The mail provider took too long to respond.".into()));
 }

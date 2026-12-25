@@ -1,5 +1,6 @@
 //! Sizes Microsoft does not tell while mail is listed. Messages without one
 //! wait in `sizeless`, and are asked about after a sync.
+use super::file_text::Asked;
 use super::*;
 
 /// Summaries looked at in one go for mail stored by an earlier version.
@@ -9,9 +10,14 @@ impl Store {
     /// Up to `limit` messages whose size is not known, as (ID, remote ID).
     pub fn unsized_mail(&self, account: &str, limit: usize) -> Result<Vec<(String, String)>> {
         self.queue_older_mail(account)?;
+        let now = chrono::Utc::now().timestamp_micros();
         let mut out = vec![];
         for row in self.rows(key(&["sizeless", account])) {
-            let (k, _) = row?;
+            let (k, value) = row?;
+            let tried = Asked::read(&value).tried;
+            if tried > 0 && (0..super::unlisted::LET_OTHERS).contains(&now.saturating_sub(tried)) {
+                continue;
+            }
             let parts = split_key(&k);
             let Some(id) = parts.get(2).and_then(|id| std::str::from_utf8(id).ok()) else { continue };
             let msg = self.db.get(Self::record_key(account, "Mail", id))?.and_then(|b| self.unpack(&b).ok());
@@ -62,6 +68,26 @@ impl Store {
         }
         // Empty: the whole mailbox was gone through.
         Ok(self.db.put(&place, b"")?)
+    }
+
+    /// The server failed on these messages: others are asked about first. When
+    /// it does so for days, they are not asked about again until they change.
+    pub fn sizes_failed(&self, account: &str, ids: &[String]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            for id in ids {
+                let k = key(&["sizeless", account, id]);
+                let Some(value) = tx.get_for_update(&k, true)? else { continue };
+                let mut asked = Asked::read(&value);
+                asked.failed();
+                if asked.state == Asked::GIVEN_UP {
+                    tx.delete(k)?;
+                } else {
+                    tx.put(k, asked.value())?;
+                }
+            }
+            Ok(tx.commit()?)
+        })
     }
 
     /// Keeps the sizes the server told. A message it told nothing about
@@ -117,7 +143,7 @@ mod tests {
         (rows.into_iter().map(|e| e.id).collect(), missing)
     }
     const NO_SIZE: Missing =
-        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
+        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false, listing: 0 };
 
     #[test]
     fn mail_of_an_unknown_size_is_told_about_until_the_server_says_it() {
@@ -125,10 +151,13 @@ mod tests {
         s.ingest("a", "1", listed("r1"), &[]).unwrap();
         // Neither found nor silently left out, whichever way it is asked.
         for query in ["size:>5mb", "size:<100kb", "-size:>5mb", "lunch OR size:>5mb", "-size:>5mb size:<100kb"] {
-            assert_eq!(find(&s, query), (vec![], NO_SIZE), "{query}");
+            // A plain word also looks at the names of files, which are not here.
+            let missing = Missing { listing: usize::from(query.contains("lunch")), ..NO_SIZE };
+            assert_eq!(find(&s, query), (vec![], missing), "{query}");
         }
         // What the size cannot change is not held up by it.
-        assert_eq!(find(&s, "plans OR size:>5mb"), (vec!["1".to_owned()], Missing::default()));
+        let no_files = Missing { listing: 1, ..Default::default() };
+        assert_eq!(find(&s, "plans OR size:>5mb"), (vec!["1".to_owned()], no_files));
         assert_eq!(find(&s, "from:bo size:>5mb"), (vec![], Missing::default()));
 
         assert_eq!(s.unsized_mail("a", 9).unwrap(), [("1".to_owned(), "r1".to_owned())]);

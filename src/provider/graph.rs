@@ -4,7 +4,7 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
-mod sizes;
+pub(super) mod sizes;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
@@ -69,14 +69,8 @@ pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> 
 }
 /// Parses a `Retry-After` header value (delta seconds or RFC 2822 HTTP-date).
 pub(crate) fn parse_retry_after(raw: Option<&str>, attempt: usize) -> std::time::Duration {
-    if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(secs) = text.parse::<u64>() {
-            return std::time::Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
-        }
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(text) {
-            let delta = (dt.to_utc() - chrono::Utc::now()).num_seconds().max(0) as u64;
-            return std::time::Duration::from_secs(delta.min(MAX_RETRY_AFTER_SECS));
-        }
+    if let Some(secs) = raw.and_then(retry_after_secs) {
+        return std::time::Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
     }
     #[cfg(test)]
     {
@@ -87,6 +81,15 @@ pub(crate) fn parse_retry_after(raw: Option<&str>, attempt: usize) -> std::time:
     {
         std::time::Duration::from_secs((1u64 << attempt.min(4)).min(MAX_RETRY_AFTER_SECS))
     }
+}
+/// The seconds a `Retry-After` header names, however many.
+pub(super) fn retry_after_secs(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if let Ok(secs) = text.parse::<u64>() {
+        return Some(secs);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(text).ok()?;
+    Some((at.to_utc() - chrono::Utc::now()).num_seconds().max(0) as u64)
 }
 /// Finds a header value case-insensitively inside a Graph `$batch` sub-response `headers` object.
 fn batch_header(resp: &Value, name: &str) -> Option<String> {
@@ -142,6 +145,12 @@ pub struct Graph {
     token: String,
     /// The body format Graph returns: "text", or "html" for mail sync.
     body: &'static str,
+    /// The longest a busy server is waited for before one more try.
+    pub longest_wait: Option<std::time::Duration>,
+    /// How long one request may take.
+    limit: std::time::Duration,
+    /// The `Retry-After` of the last answer that had one, in seconds.
+    retry_after: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
 }
 type Response = ureq::http::Response<ureq::Body>;
 fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
@@ -278,6 +287,9 @@ impl Graph {
             base: env.graph.clone(),
             token: token.to_owned(),
             body: "text",
+            longest_wait: None,
+            limit: std::time::Duration::from_secs(seconds),
+            retry_after: Default::default(),
         }
     }
     /// The same connection, asking for message bodies as HTML.
@@ -469,6 +481,7 @@ impl Graph {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) = retry_after.as_deref().and_then(retry_after_secs);
             if replay_safe
                 && (status == 429 || (status == 503 && (retry_after.is_some() || method == "GET" && path.contains("/messages/delta"))))
                 && attempt < MAX_THROTTLE_RETRIES
@@ -483,7 +496,7 @@ impl Graph {
                             true
                         }
                     }
-                    None => true,
+                    None => self.longest_wait.is_none_or(|most| wait <= most),
                 };
                 if allowed {
                     drop(r);

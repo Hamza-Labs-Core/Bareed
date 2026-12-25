@@ -37,6 +37,8 @@ pub const FLAG_TRUNCATED: u8 = 0x10;
 pub const FLAG_EMPTY: u8 = 0x20;
 /// Header flag: the record covers the text of the message's files too.
 pub const FLAG_FILES: u8 = 0x40;
+/// The record covers the recipients and the names of files.
+pub const FLAG_NAMES: u8 = 0x80;
 
 /// Computes the 8-byte fingerprint of a raw (already-encrypted) `brief` value.
 /// Because Fernet uses a fresh random IV on every write, any older Bareed build
@@ -65,6 +67,9 @@ pub const MAX_BODY_BLOOM_TRIGRAMS: usize = 32_768;
 /// The same two caps for the text of a message's files.
 pub const MAX_FILE_BLOOM_CHARS: usize = 1 << 20;
 pub const MAX_FILE_BLOOM_TRIGRAMS: usize = 65_536;
+/// And for its recipients and the names of its files.
+pub const MAX_NAMES_BLOOM_CHARS: usize = 65_536;
+pub const MAX_NAMES_BLOOM_TRIGRAMS: usize = 16_384;
 
 /// Pre-initialized HMAC-SHA256 base keyed with the profile's `search_key`,
 /// reusable across thousands of messages without repeating ipad/opad setup.
@@ -238,27 +243,66 @@ pub fn build_body_bloom(
     encode_bloom(base, account, id, &trigrams, truncated, brief_tag)
 }
 
-/// As [`build_body_bloom`], with the text of the message's files, if any were read.
+/// The names of a message's files, whether they were downloaded or only
+/// listed. Pictures inside the text have names nobody gave them.
+pub fn file_names(msg: &Value) -> impl Iterator<Item = &str> {
+    ["attachments", "fileNames"]
+        .into_iter()
+        .flat_map(move |field| msg[field].as_array().into_iter().flatten())
+        .filter(|f| f["isInline"] != true)
+        .map(|f| f["name"].as_str().unwrap_or(""))
+}
+
+/// The recipients of a message other than the mailbox itself (`own`,
+/// normalized), and the names of its files, for a search of plain words.
+pub fn names_text(msg: &Value, own: &[String]) -> String {
+    let mut out = String::new();
+    for list in ["toRecipients", "ccRecipients", "bccRecipients"] {
+        for one in msg[list].as_array().into_iter().flatten() {
+            let part = |field: &str| one["emailAddress"][field].as_str().unwrap_or("");
+            let address = crate::search::normalize(part("address").trim());
+            if !own.contains(&address) {
+                out.push_str(&format!("{}\n{address}\n", part("name")));
+            }
+        }
+    }
+    for name in file_names(msg) {
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
+}
+
+/// As [`build_body_bloom`], with [`names_text`] and the text of the
+/// message's files, if any were read.
 pub fn build_mail_bloom(
     base: &SearchHmac,
     account: &str,
     id: &str,
     msg: &Value,
     files: Option<&str>,
+    own: &[String],
     brief_tag: [u8; BRIEF_TAG_LEN],
 ) -> Vec<u8> {
-    let Some(files) = files.filter(|_| !msg["pendingPurge"].is_string()) else {
+    if msg["pendingPurge"].is_string() {
         return build_body_bloom(base, account, id, msg, brief_tag);
-    };
-    let (mut trigrams, cut) =
+    }
+    let (mut trigrams, mut cut) =
         collect_trigrams(&extract_body_text(msg), MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
-    let (more, files_cut) = collect_trigrams(files, MAX_FILE_BLOOM_CHARS, MAX_FILE_BLOOM_TRIGRAMS);
+    let names = names_text(msg, own);
+    let (more, names_cut) = collect_trigrams(&names, MAX_NAMES_BLOOM_CHARS, MAX_NAMES_BLOOM_TRIGRAMS);
     trigrams.extend(more);
+    cut |= names_cut;
+    if let Some(files) = files {
+        let (more, files_cut) = collect_trigrams(files, MAX_FILE_BLOOM_CHARS, MAX_FILE_BLOOM_TRIGRAMS);
+        trigrams.extend(more);
+        cut |= files_cut;
+    }
     trigrams.sort_unstable();
     trigrams.dedup();
-    let mut out = encode_bloom(base, account, id, &trigrams, cut || files_cut, brief_tag);
+    let mut out = encode_bloom(base, account, id, &trigrams, cut, brief_tag);
     if let Some(header) = out.first_mut() {
-        *header |= FLAG_FILES;
+        *header |= FLAG_NAMES | if files.is_some() { FLAG_FILES } else { 0 };
     }
     out
 }
@@ -274,6 +318,11 @@ pub fn retag(mut record: Vec<u8>, brief_tag: [u8; BRIEF_TAG_LEN]) -> Option<Vec<
 /// True if the record covers the text of the message's files.
 pub fn covers_files(record: &[u8]) -> bool {
     record.first().is_some_and(|header| header & FLAG_FILES != 0)
+}
+
+/// True if the record covers the recipients and the names of files.
+pub fn covers_names(record: &[u8]) -> bool {
+    record.first().is_some_and(|header| header & FLAG_NAMES != 0)
 }
 
 /// Encodes a set of unique trigrams, truncation flag, and 8-byte encrypted-brief

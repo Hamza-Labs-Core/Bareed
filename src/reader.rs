@@ -76,8 +76,17 @@ pub enum Query {
     },
 }
 pub enum Data {
-    /// Last, the picked messages no longer in the list.
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), crate::store::Missing, Vec<String>),
+    /// Last, the picked messages no longer in the list, and the people a
+    /// search may mean, by name and address.
+    List(
+        Vec<Entry>,
+        Vec<Account>,
+        Vec<crate::categories::Category>,
+        (u64, u64),
+        crate::store::Missing,
+        Vec<String>,
+        Vec<(String, String)>,
+    ),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     PeekDetail(String, Value),
     EditDraft(Value),
@@ -312,9 +321,9 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, local, unread, missing, gone))) => {
+        (_, Ok(Data::List(entries, accounts, local, unread, missing, gone, people))) => {
             w.drop_gone(generation, &gone);
-            w.present_list(generation, entries, accounts, local, unread, missing, ui)
+            w.present_list(generation, entries, accounts, local, unread, missing, people, ui)
         }
         (_, Ok(Data::Month(account, month, accounts, local))) => {
             w.present_month(generation, &account, month, accounts, local, ui)
@@ -776,6 +785,7 @@ fn read_selected(
             };
             let accounts = store.accounts()?;
             let mut missing = Default::default();
+            let mut people = vec![];
             let rows = match kind.as_str() {
                 "Settings" | "none" => vec![],
                 "Accounts" => accounts
@@ -803,6 +813,9 @@ fn read_selected(
                     let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
                     let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
                     missing = why;
+                    if page == 0 && !cancelled() {
+                        people = store.people_beside(&account, &query, &rows);
+                    }
                     rows
                 }
                 "Mail" => store.mail_sorted(
@@ -849,7 +862,7 @@ fn read_selected(
             // A search of more folders lists more than the folder shown.
             let view = if reach != crate::search::Reach::Folder && !query.trim().is_empty() { "" } else { &folder };
             let gone = store.left_the_list(&account, view, &picked)?;
-            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, missing, gone))
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, missing, gone, people))
         }
     }
 }

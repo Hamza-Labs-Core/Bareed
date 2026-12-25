@@ -82,6 +82,94 @@ const IPC_GRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short IPC deadline for background contact/directory photo fetches.
 const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
+/// Short IPC deadline for headers nobody waits for (`quick`). Two workers
+/// serve all of an account's jobs: a busy server that asks for a long wait
+/// must not hold one of them while a message is to be sent.
+const IPC_QUICK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same for the sizes of many messages. The worker itself stops well
+/// before that and tells the sizes it has.
+const IPC_SIZES_TIMEOUT: Duration = Duration::from_secs(30);
+/// For a message that took longer than `IPC_QUICK_TIMEOUT`, once, and only
+/// while no other job waits for a worker.
+const IPC_PATIENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long to wait for what is fetched of one message.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Usual,
+    /// Nobody waits for it.
+    Quick,
+    /// The same, for one that was too slow for that.
+    Patient,
+}
+
+/// The jobs other than syncs that wait for one of the workers of the mail
+/// servers. Each test thread has its own.
+#[cfg(not(test))]
+static WAITING_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(not(test))]
+pub(crate) fn job_waits(begins: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _ = WAITING_JOBS.try_update(SeqCst, SeqCst, |n| Some(if begins { n + 1 } else { n.saturating_sub(1) }));
+}
+#[cfg(not(test))]
+fn some_job_waits() -> bool {
+    WAITING_JOBS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+#[cfg(test)]
+thread_local! { static WAITING_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn job_waits(begins: bool) {
+    WAITING_JOBS.set(if begins { WAITING_JOBS.get() + 1 } else { WAITING_JOBS.get().saturating_sub(1) });
+}
+#[cfg(test)]
+fn some_job_waits() -> bool {
+    WAITING_JOBS.get() > 0
+}
+/// A patient request was given up as another job waits. That says nothing
+/// about the message.
+#[derive(Debug)]
+struct GaveWay;
+impl std::fmt::Display for GaveWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(crate::i18n::tr("Another job goes first."))
+    }
+}
+impl std::error::Error for GaveWay {}
+/// The server is busy, refuses the sign-in or wants a person to prove they are
+/// one: the mailbox is left alone for a while with what nobody waits for. That
+/// says nothing about the message asked for.
+#[derive(Debug)]
+struct NotNow {
+    why: String,
+    /// In seconds.
+    pause: u64,
+    challenge: bool,
+    /// Proton refused the request. As the mailbox was just synced, that may be
+    /// about the one message.
+    refused: bool,
+}
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+impl std::error::Error for NotNow {}
+fn is_refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<NotNow>().is_some_and(|n| n.refused)
+}
+/// How long to leave the mailbox alone, when an error says so.
+fn pause_after(e: &(dyn std::error::Error + 'static)) -> Option<u64> {
+    let expired = e.is::<crate::store::TerminalError>();
+    e.downcast_ref::<NotNow>().map(|n| n.pause).or(expired.then_some(15 * 60))
+}
+/// The same when the server said so beside its answers.
+fn unless_busy(told: &Value) -> Result<()> {
+    match told["busy"].as_u64() {
+        Some(pause) => Err(Box::new(NotNow { why: "The mail server is busy.".into(), pause, challenge: false, refused: false })),
+        None => Ok(()),
+    }
+}
 
 /// The mail process ended, hung or sent nonsense, rather than answering.
 #[derive(Debug)]
@@ -140,10 +228,19 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     if let Some(ms) = config["testEnv"]["ipcTimeoutMs"].as_u64() {
         return Duration::from_millis(ms.max(1));
     }
+    #[cfg(test)]
+    if let (Some(ms), true) =
+        (config["testEnv"]["quickTimeoutMs"].as_u64(), request["quick"] == true || request["patient"] == true)
+    {
+        return Duration::from_millis(ms.max(1));
+    }
     let _ = config;
     match val(request, "/op").as_str() {
         "contact-photo" => IPC_AVATAR_TIMEOUT,
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
+        "policy-headers" | "body" | "file-names" if request["patient"] == true => IPC_PATIENT_TIMEOUT,
+        "policy-headers" | "body" | "file-names" | "list-names" if request["quick"] == true => IPC_QUICK_TIMEOUT,
+        "message-sizes" | "file-names" => IPC_SIZES_TIMEOUT,
         "send" | "attachments" | "message-source" => IPC_TRANSFER_TIMEOUT,
         "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
         "connect" => IPC_CONNECT_TIMEOUT,
@@ -180,6 +277,10 @@ struct Transport<'a> {
     input: Box<dyn Write>,
     lines: mpsc::Receiver<IpcLine>,
     read_timeout: Duration,
+    /// Stops when another job waits for a worker.
+    gives_way: bool,
+    /// Nobody waits for it, so it must not open a window either.
+    background: bool,
     #[cfg(not(test))]
     child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
@@ -278,6 +379,8 @@ impl<'a> Transport<'a> {
             input: Box::new(input),
             lines: spawn_ipc_reader(Box::new(reader)),
             read_timeout,
+            gives_way: request.0["patient"] == true,
+            background: request.0["quick"] == true || request.0["patient"] == true,
             child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             _job: job,
@@ -309,6 +412,8 @@ impl<'a> Transport<'a> {
             input: Box::new(to_worker),
             lines: spawn_ipc_reader(Box::new(BufReader::new(from_worker))),
             read_timeout,
+            gives_way: request.0["patient"] == true,
+            background: request.0["quick"] == true || request.0["patient"] == true,
         };
         io.start(config, request.0)?;
         Ok(io)
@@ -354,7 +459,10 @@ impl<'a> Transport<'a> {
             if interruptible && crate::updating() {
                 return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
             }
-            let wait = provider_wait(remaining, cancel.is_some(), interruptible);
+            if self.gives_way && refresh_guard.is_none() && some_job_waits() {
+                return Err(Box::new(GaveWay));
+            }
+            let wait = provider_wait(remaining, cancel.is_some(), interruptible || self.gives_way);
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -371,11 +479,13 @@ impl<'a> Transport<'a> {
             };
             let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
             if event["refreshProton"] == true {
-                let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
+                let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref(), self.background)
                 {
                     Ok(next) => next,
                     Err(e) => {
-                        self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}))?;
+                        let not_now = e.downcast_ref::<NotNow>();
+                        self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>(),
+                            "pause":not_now.map(|n| n.pause),"challenge":not_now.is_some_and(|n| n.challenge)}))?;
                         continue;
                     }
                 };
@@ -427,6 +537,16 @@ impl std::fmt::Display for Offline {
     }
 }
 impl std::error::Error for Offline {}
+/// The server answered that it does not give what was asked for: it is gone
+/// or refused. That says nothing about the next thing asked for.
+#[derive(Debug)]
+struct Declined(String);
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Declined {}
 fn checked(v: Value) -> Result<Value> {
     if v["notApplied"] == true
         || v["outcomeUnknown"] == true
@@ -450,6 +570,13 @@ fn checked(v: Value) -> Result<Value> {
         if v["unreachable"] == true {
             return Err(Box::new(Offline(crate::i18n::tr_str(e))));
         }
+        if let Some(pause) = v["pause"].as_u64() {
+            let (challenge, refused) = (v["challenge"] == true, v["forbidden"] == true);
+            return Err(Box::new(NotNow { why: crate::i18n::tr_str(e), pause, challenge, refused }));
+        }
+        if v["declined"] == true {
+            return Err(Box::new(Declined(crate::i18n::tr_str(e))));
+        }
         return Err(crate::i18n::tr_str(e).into());
     }
     Ok(v)
@@ -469,7 +596,7 @@ pub fn microsoft_client_id() -> Result<String> {
     Ok(id.to_owned())
 }
 // Only hold a lock during rotation. Other workers can still read mail.
-fn refresh_proton(s: &Store, account: &str, previous: Option<&str>) -> Result<Value> {
+fn refresh_proton(s: &Store, account: &str, previous: Option<&str>, background: bool) -> Result<Value> {
     use std::sync::{Arc, LazyLock, Mutex, Weak};
     type Locks = std::collections::HashMap<(std::path::PathBuf, String), Weak<Mutex<()>>>;
     static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Default::default);
@@ -489,7 +616,7 @@ fn refresh_proton(s: &Store, account: &str, previous: Option<&str>) -> Result<Va
         return Err(crate::i18n::tr("Invalid refresh request").into());
     }
     if c["oauth"]["refreshToken"].as_str() == previous {
-        call(s, &c, json!({"op":"refresh"}))?;
+        call(s, &c, json!({"op":"refresh","quick":background}))?;
     }
     Ok(s.config(account)?["oauth"].take())
 }
@@ -749,6 +876,19 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         ipc_read_timeout(&json!({}), &json!({"op":"attachments","inline":true})),
         Duration::from_secs(30),
     );
+    // What is asked for in the background after a sync gives way soon.
+    for op in ["policy-headers", "body"] {
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":true})), Duration::from_secs(15));
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":false})), Duration::from_secs(180));
+    }
+    for op in ["policy-headers", "body", "file-names"] {
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":false,"patient":true})), Duration::from_secs(60));
+    }
+    for op in ["file-names", "list-names"] {
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":true})), Duration::from_secs(15));
+    }
+    assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":"file-names"})), Duration::from_secs(30));
+    assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":"message-sizes"})), Duration::from_secs(30));
     assert_eq!(
         ipc_read_timeout(
             &json!({"testEnv":{"ipcTimeoutMs":250}}),
@@ -2844,58 +2984,309 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
-        let _ = read_sizes(s, account);
-        let _ = fetch_headers_for_files(s, account);
+        if !s.asking_paused(account) {
+            if let Some(pause) = ask_for_the_rest(s, account).err().and_then(|e| pause_after(e.as_ref())) {
+                let _ = s.pause_asking(account, pause);
+            }
+        }
     }
     synced
 }
+/// Asks for what the server does not tell with the mail and the search needs.
+/// An error means that the server is away or busy, or Bareed closes.
+fn ask_for_the_rest(s: &Store, account: &str) -> Result<()> {
+    match read_sizes(s, account) {
+        Ok(false) => return Ok(()),
+        // A server that is too slow, away or busy is not asked for more now.
+        Err(e) if e.is::<WorkerLost>() || e.is::<Offline>() || pause_after(e.as_ref()).is_some() => return Err(e),
+        _ => {}
+    }
+    let headers = fetch_headers_for_files(s, account)?;
+    let names = list_file_names(s, account)?;
+    // A server that is slow or busy now is not given a longer try as well.
+    if headers && names && !crate::updating() && !some_job_waits() {
+        try_a_slow_one(s, account)?;
+    }
+    Ok(())
+}
 /// Sizes asked for after one sync, so the next one is not held up.
 const SIZES_AT_ONCE: usize = 200;
-/// Asks Microsoft for the sizes it leaves out when it lists mail.
-fn read_sizes(s: &Store, account: &str) -> Result<()> {
+/// Asks Microsoft for the sizes it leaves out when it lists mail. False when
+/// the server was slow.
+fn read_sizes(s: &Store, account: &str) -> Result<bool> {
     let config = s.config(account)?;
     if config["provider"] != "outlook" {
-        return Ok(());
+        return Ok(true);
     }
     let waiting = s.unsized_mail(account, SIZES_AT_ONCE)?;
     if waiting.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
-    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
-    let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
+    let told = ask_microsoft(s, &config, account, "message-sizes", &waiting)?;
+    let failed: Vec<String> = failed_of(&told, &waiting).into_iter().map(|w| w.0.clone()).collect();
     let sizes: Vec<_> = waiting
         .into_iter()
         .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
         .collect();
-    s.save_sizes(account, &sizes)
+    s.save_sizes(account, &sizes)?;
+    s.sizes_failed(account, &failed)?;
+    unless_busy(&told)?;
+    Ok(told["slow"] != true)
+}
+/// Asks about each of these messages, as many at a time as the server had
+/// time for before.
+fn ask_microsoft(s: &Store, config: &Value, account: &str, op: &str, waiting: &[(String, String)]) -> Result<Value> {
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let told = call(s, config, json!({"op":op,"remotes":remotes,"chain":s.asking_chain(account)}))?;
+    if let Some(chain) = told["chain"].as_u64().and_then(|n| u8::try_from(n).ok()) {
+        s.save_asking_chain(account, chain)?;
+    }
+    Ok(told)
+}
+/// The messages, as (ID, remote ID), that the server failed on.
+fn failed_of<'a>(told: &Value, waiting: &'a [(String, String)]) -> Vec<&'a (String, String)> {
+    let failed: HashSet<&str> = told["failed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    waiting.iter().filter(|w| failed.contains(w.1.as_str())).collect()
 }
 /// How long the headers of messages with files are asked for after one sync.
 const HEADERS_FOR: Duration = Duration::from_secs(20);
 /// Fetches the headers of a few messages whose files wait for them, as those
 /// downloaded with an earlier version do: the files are read for the search
-/// only once it is known whether their message is suspicious.
-fn fetch_headers_for_files(s: &Store, account: &str) -> Result<()> {
-    let at_once = match s.config(account)?["provider"].as_str() {
-        Some("outlook") => 10,
-        // Proton sends the whole message with them.
-        Some("proton-native") => 3,
-        _ => return Ok(()),
+/// only once it is known whether their message is suspicious. False when the
+/// server was slow or failed.
+fn fetch_headers_for_files(s: &Store, account: &str) -> Result<bool> {
+    let proton = match s.config(account)?["provider"].as_str() {
+        Some("outlook") => false,
+        Some("proton-native") => true,
+        _ => return Ok(true),
     };
+    // Proton sends the whole message with them.
+    let at_once = if proton { 3 } else { 10 };
+    let mut well = true;
+    let mut away = None;
     let since = std::time::Instant::now();
     let mut judged = false;
     for id in s.unjudged_mail(account, at_once)? {
         if crate::updating() || since.elapsed() >= HEADERS_FOR {
             break;
         }
-        match policy_headers_locked(s, account, &id, None, None, false) {
+        // It cannot be asked for without its ID on the server.
+        if val(&s.record(account, "Mail", &id).unwrap_or_default(), "/remote").is_empty() {
+            s.headers_did_not_come(account, &id)?;
+            continue;
+        }
+        match policy_headers_locked(s, account, &id, None, None, false, Wait::Quick) {
             Ok(_) => judged = true,
-            Err(e) if e.is::<Offline>() || crate::updating() => break,
-            // Others go first the next time.
-            Err(_) => s.headers_did_not_come(account, &id)?,
+            Err(e) if e.is::<Offline>() || crate::updating() => {
+                away = Some(e);
+                break;
+            }
+            // It says nothing about the message, unless that is refused again
+            // a day later. The others come first until then.
+            Err(e) if pause_after(e.as_ref()).is_some() => {
+                if is_refused(e.as_ref()) {
+                    s.headers_did_not_come(account, &id)?;
+                } else if !e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge) {
+                    s.headers_not_now(account, &id)?;
+                }
+                away = Some(e);
+                break;
+            }
+            // Only this message is gone or refused.
+            Err(e) if e.is::<Declined>() || e.is::<crate::store::PolicyTargetGone>() => s.headers_did_not_come(account, &id)?,
+            // Likely a large message, as Proton sends all of it.
+            Err(e) if proton && e.is::<WorkerLost>() => {
+                s.headers_are_slow(account, &id)?;
+                well = false;
+                break;
+            }
+            // The server fails or is slow: the others would fail as well. They
+            // go first after the next sync, in case it was this message after all.
+            Err(_) => {
+                s.ask_for_headers_last(account, &id)?;
+                well = false;
+                break;
+            }
         }
     }
     if judged {
         s.files_were_read();
+    }
+    away.map_or(Ok(well), Err)
+}
+/// Messages whose files are listed after one sync. Proton sends the whole
+/// message with them, so it is asked for a few at most, and for none before
+/// its list of mail was gone through, a few pages at a time.
+const NAMES_AT_ONCE: usize = 200;
+const PROTON_NAMES_AT_ONCE: usize = 5;
+const PROTON_PAGES_AT_ONCE: usize = 5;
+/// So many messages with files and without their names tell that Proton's list
+/// has none.
+const NAMELESS: u64 = 20;
+/// No other answer is waited for after this long.
+const NAMES_FOR: Duration = Duration::from_secs(10);
+/// Asks for the names of attachments, never what is in them: plain words find
+/// them without anyone opening the message. False when the server was slow
+/// or failed.
+fn list_file_names(s: &Store, account: &str) -> Result<bool> {
+    let config = s.config(account)?;
+    let proton = match config["provider"].as_str() {
+        Some("outlook") => false,
+        Some("proton-native") => true,
+        _ => return Ok(true),
+    };
+    if proton && s.has_unlisted(account) && s.names_place(account)["done"] != true {
+        return go_through_proton_list(s, &config, account);
+    }
+    let waiting = s.unlisted_mail(account, if proton { PROTON_NAMES_AT_ONCE } else { NAMES_AT_ONCE })?;
+    if waiting.is_empty() || crate::updating() {
+        return Ok(true);
+    }
+    if proton {
+        return list_proton_names(s, &config, account, waiting, Wait::Quick);
+    }
+    let told = match ask_microsoft(s, &config, account, "file-names", &waiting) {
+        Ok(told) => told,
+        Err(e) if e.is::<Offline>() || crate::updating() || pause_after(e.as_ref()).is_some() => return Err(e),
+        // The same are asked about after the next sync.
+        Err(_) => return Ok(false),
+    };
+    let names: Vec<_> = waiting
+        .iter()
+        .filter_map(|(id, remote)| told["names"].get(remote).map(|names| (id.clone(), remote.clone(), names.clone())))
+        .collect();
+    s.save_file_names(account, &names)?;
+    for (id, remote) in failed_of(&told, &waiting) {
+        s.file_names_failed(account, id, remote)?;
+    }
+    unless_busy(&told)?;
+    Ok(names.len() == waiting.len())
+}
+/// Proton may tell the names along with its list of mail, a hundred messages
+/// at a time. Older mail was listed before Bareed kept them, so the list is
+/// gone through once more, a few pages after each sync.
+fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bool> {
+    let mut place = s.names_place(account);
+    let request = json!({"op":"list-names","index":place["index"],"end":place["end"],"pages":PROTON_PAGES_AT_ONCE,"quick":true});
+    let since = Instant::now();
+    let mut transport = Transport::open(s, config, request)?;
+    for _ in 0..PROTON_PAGES_AT_ONCE {
+        if crate::updating() || since.elapsed() >= NAMES_FOR {
+            break;
+        }
+        let page = match transport.read().and_then(checked) {
+            Ok(page) => page,
+            Err(e) => {
+                let refused = e.is::<Declined>() || is_refused(e.as_ref());
+                let not_now = pause_after(e.as_ref()).is_some();
+                if e.is::<Offline>() || crate::updating() || not_now && !refused {
+                    return Err(e);
+                }
+                // The message it stopped at may be gone: the folder is begun
+                // once more. Refused again, or failing again and again, it
+                // goes on without the list.
+                let failures = place["failures"].as_u64().unwrap_or(0) + 1;
+                let folder = json!(place["index"].as_u64().unwrap_or(0));
+                let again = refused && place["again"] != folder;
+                place["failures"] = json!(failures);
+                if again {
+                    place["again"] = folder;
+                    place["end"] = json!("");
+                }
+                let done = refused && !again || failures >= 5;
+                place["done"] = json!(done);
+                s.save_names_place(account, &place)?;
+                if done {
+                    s.files_were_read();
+                }
+                return if not_now { Err(e) } else { Ok(false) };
+            }
+        };
+        s.save_listed_names(account, &page["names"])?;
+        let sum = |field: &str, more: u64| place[field].as_u64().unwrap_or(0) + more;
+        let (pages, files) = (sum("pages", 1), sum("files", page["files"].as_u64().unwrap_or(0)));
+        let named = sum("named", page["names"].as_array().map_or(0, Vec::len) as u64);
+        // The newest mail comes first: when none of it has names, none has.
+        let nameless = pages >= PROTON_PAGES_AT_ONCE as u64 && files >= NAMELESS && named == 0;
+        let done = page["done"] == true || nameless;
+        place = json!({"index":page["index"],"end":page["end"],"pages":pages,"files":files,"named":named,"done":done,"again":place["again"]});
+        s.save_names_place(account, &place)?;
+        if done {
+            // What is too old for more counts no longer.
+            s.files_were_read();
+            break;
+        }
+    }
+    Ok(true)
+}
+/// The names Proton did not tell in its list, from one message at a time.
+fn list_proton_names(s: &Store, config: &Value, account: &str, waiting: Vec<(String, String)>, wait: Wait) -> Result<bool> {
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let request = json!({"op":"file-names","remotes":remotes,"quick":wait == Wait::Quick,"patient":wait == Wait::Patient});
+    let since = Instant::now();
+    let mut transport = Transport::open(s, config, request)?;
+    let (mut told, mut stopped) = (vec![], None);
+    for (id, remote) in waiting {
+        if crate::updating() || since.elapsed() >= NAMES_FOR {
+            break;
+        }
+        match transport.read().and_then(checked) {
+            Ok(mut answer) => told.push((id, remote, answer["names"].take())),
+            Err(e) => {
+                stopped = Some((id, remote, e));
+                break;
+            }
+        }
+    }
+    drop(transport);
+    s.save_file_names(account, &told)?;
+    let Some((id, remote, e)) = stopped else { return Ok(true) };
+    if is_refused(e.as_ref()) {
+        // Others go first for an hour. When it goes on for days while the
+        // mailbox syncs, it is about this message.
+        s.file_names_failed(account, &id, &remote)?;
+    }
+    if e.is::<Offline>() || crate::updating() || pause_after(e.as_ref()).is_some() {
+        return Err(e);
+    }
+    if e.is::<GaveWay>() {
+        // It is tried again after another sync.
+    } else if !e.is::<WorkerLost>() {
+        s.file_names_failed(account, &id, &remote)?;
+    } else if wait == Wait::Quick {
+        s.file_names_are_slow(account, &id)?;
+    } else {
+        // Its names cannot be searched, and no note waits for them.
+        s.save_file_names(account, &[(id, remote, Value::Null)])?;
+    }
+    Ok(false)
+}
+/// Gives one Proton message that took too long a longer try, and after that
+/// gives it up: it cannot be searched, and no note waits for it.
+fn try_a_slow_one(s: &Store, account: &str) -> Result<()> {
+    let config = s.config(account)?;
+    if config["provider"] != "proton-native" {
+        return Ok(());
+    }
+    if let Some(id) = s.slow_unjudged(account)? {
+        match policy_headers_locked(s, account, &id, None, None, false, Wait::Patient) {
+            Ok(_) => s.files_were_read(),
+            Err(e) if e.is::<Offline>() || pause_after(e.as_ref()).is_some() => {
+                if is_refused(e.as_ref()) {
+                    s.headers_did_not_come(account, &id)?;
+                }
+                return Err(e);
+            }
+            Err(e) if e.is::<GaveWay>() || crate::updating() => {}
+            Err(e) if e.is::<Declined>() || e.is::<crate::store::PolicyTargetGone>() => s.headers_did_not_come(account, &id)?,
+            Err(e) if e.is::<WorkerLost>() => {
+                s.give_up_headers(account, &id)?;
+                s.files_were_read();
+            }
+            Err(_) => s.ask_for_headers_last(account, &id)?,
+        }
+    } else if let Some(one) = s.slow_unlisted(account)? {
+        list_proton_names(s, &config, account, vec![one], Wait::Patient)?;
     }
     Ok(())
 }
@@ -3158,6 +3549,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             for old in proton_folders.drain() {
                 s.prune_snapshot(account, &old, "proton")?;
             }
+            // The whole list was just gone through, with its names of files.
+            s.save_names_place(account, &json!({"done":true}))?;
         } else if let Some(remote) = event["protonRemoved"].as_str() {
             if let Some(id) = s.remote_id(account, remote)? {
                 let msg = s.record(account, "Mail", &id)?;
@@ -3834,8 +4227,9 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-    policy_headers_locked(s, account, id, Some(selection), None, false)
+    policy_headers_locked(s, account, id, Some(selection), None, false, Wait::Usual)
 }
+/// `quick`: nobody waits for them, so a slow server is not waited for.
 fn policy_headers_locked(
     s: &Store,
     account: &str,
@@ -3843,6 +4237,7 @@ fn policy_headers_locked(
     selection: Option<Selection<'_>>,
     fetched_headers: Option<(&str, &str)>,
     require_loop_headers: bool,
+    wait: Wait,
 ) -> Result<Value> {
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
@@ -3882,7 +4277,8 @@ fn policy_headers_locked(
     } else {
         "policy-headers"
     };
-    let mut transport = Transport::open(s, &config, json!({"op": op, "remote": remote}))?;
+    let request = json!({"op": op, "remote": remote, "quick": wait == Wait::Quick, "patient": wait == Wait::Patient});
+    let mut transport = Transport::open(s, &config, request)?;
     #[cfg(not(test))]
     let _stop = selection
         .map(|current| {
@@ -4166,7 +4562,7 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     // message is suspicious. Asked for now, whether contact photos are shown
     // or not, and after the files are kept, as the answer may never come:
     // then the search says so, and it is asked for again after a sync.
-    if searched && policy_headers_locked(s, account, id, None, None, false).is_err() {
+    if searched && policy_headers_locked(s, account, id, None, None, false, Wait::Quick).is_err() {
         tracing::info!("the headers of a message were not fetched with its files");
     }
     let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
@@ -4599,7 +4995,7 @@ pub(crate) fn run_with_clock(
                     || message["loopHeaders"].as_u64()
                         != Some(crate::rules::LOOP_HEADERS_VERSION))
             {
-                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true)?;
+                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true, Wait::Usual)?;
             }
             return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
                 s.trusted_auth_host(account)?.as_deref());
@@ -7573,7 +7969,7 @@ fn send_for_rules(
                 || msg["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
             && !val(&msg, "/remote").is_empty()
         {
-            match policy_headers_locked(s, account, msg_id, None, None, true) {
+            match policy_headers_locked(s, account, msg_id, None, None, true, Wait::Usual) {
                 Ok(updated) if updated.is_object() => msg = updated,
                 Ok(_) => {}
                 Err(e) => {

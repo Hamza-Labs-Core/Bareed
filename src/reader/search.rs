@@ -125,6 +125,9 @@ fn one(
         (None, _) => Scope::Folder(shown),
     };
     let (mut rows, missing) = store.search_mail_sorted(account, &scope, &filter, start, page, sort, cancelled)?;
+    // Told here, as a result of another mailbox is listed without its folder.
+    let only = if let Scope::Folder(folder) = &scope { folder.as_str() } else { "" };
+    store.mark_junk(account, only, &mut rows)?;
     if let Some(folder) = named {
         for row in rows.iter_mut().filter(|r| r.folder.is_empty()) {
             row.folder = folder.clone();

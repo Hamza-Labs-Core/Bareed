@@ -929,6 +929,14 @@ fn graph_mailbox(
     later: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
     message: impl Fn(&str, &str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, Log) {
+    graph_mailbox_with_batches(inbox, later, message, |_| graph_error(404, "ErrorItemNotFound"))
+}
+fn graph_mailbox_with_batches(
+    inbox: Vec<Value>,
+    later: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
+    message: impl Fn(&str, &str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    batch: impl Fn(&Value) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, Log) {
     graph_fixture(move |method, path, query, body, base| {
         let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
         match (method, path) {
@@ -945,6 +953,7 @@ fn graph_mailbox(
                 (200, json!({"value":later(p.rsplit('/').next().unwrap()),"@odata.deltaLink":format!("{base}{p}")}))
             }
             (m, p) if p.starts_with("/v1.0/me/messages/") => message(m, p.split('/').nth(4).unwrap(), query, body),
+            ("POST", "/v1.0/$batch") => batch(body),
             _ => graph_error(404, "ErrorItemNotFound"),
         }
     })
@@ -1596,6 +1605,195 @@ fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
     let query = crate::search::parse("zeppelin").unwrap();
     let (rows, missing) = s.search_mail_sorted(&account, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
     assert_eq!((rows.len(), missing.unjudged), (11, true));
+}
+
+#[test]
+fn a_busy_server_is_left_alone_and_costs_no_message_a_day_without_headers() {
+    use std::sync::{atomic::{AtomicU16, Ordering::SeqCst}, Arc};
+    let remotes: Vec<String> = (10..14).map(|n| format!("g{n}")).collect();
+    let answer = Arc::new(AtomicU16::new(200));
+    let now = answer.clone();
+    let (url, log) = graph_mailbox(
+        remotes.iter().map(|id| graph_mail(id)).collect(),
+        |_| vec![],
+        move |method, id, _, _| match (method, now.load(SeqCst)) {
+            ("GET", 200) => (200, json!({"id":id,"internetMessageHeaders":[]})),
+            ("GET", 429) => graph_error(429, "TooManyRequests"),
+            ("GET", status) => graph_error(status, "ServiceUnavailable"),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, &url);
+    // The messages whose headers one more sync asks for, each once.
+    let sync = |status: u16| -> Vec<String> {
+        answer.store(status, SeqCst);
+        // As if the time a busy server is left alone were over.
+        s.resume_asking(&account);
+        log.lock().unwrap().clear();
+        jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
+        let mut asked: Vec<String> = log.lock().unwrap().iter().map(call_of)
+            .filter(|c| c.0 == "GET" && c.2.contains("internetMessageHeaders"))
+            .filter_map(|c| c.1.strip_prefix("/v1.0/me/messages/").map(str::to_owned))
+            .collect();
+        asked.dedup();
+        asked
+    };
+    assert!(sync(200).is_empty(), "no files wait");
+    for remote in &remotes {
+        let local = s.remote_id(&account, remote).unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, remote, files, json!([])).unwrap();
+    }
+    // One is asked for, and another the next time, in case it was the message.
+    let mut failed = vec![];
+    for status in [429, 503, 500] {
+        let asked = sync(status);
+        assert_eq!(asked.len(), 1, "{status}");
+        failed.extend(asked);
+    }
+    let mut each = failed.clone();
+    each.sort();
+    each.dedup();
+    assert_eq!(each.len(), 3, "{failed:?}");
+    // The server is well again: none has to wait, and those go last.
+    let asked = sync(200);
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[1..], failed);
+    assert!(sync(200).is_empty());
+}
+
+/// Nobody has to open older mail for the names of its files.
+#[test]
+fn names_of_files_are_listed_after_each_sync_until_none_is_left() {
+    use std::sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc};
+    let mails: Vec<Value> = (0..260)
+        .map(|n| {
+            let mut m = graph_mail(&format!("n{n}"));
+            m["hasAttachments"] = json!(true);
+            m["receivedDateTime"] = json!(format!("2026-12-10T{:02}:{:02}:00Z", n / 60, n % 60));
+            m
+        })
+        .collect();
+    let busy = Arc::new(AtomicBool::new(true));
+    let now = busy.clone();
+    let (url, log) = graph_mailbox_with_batches(
+        mails,
+        |_| vec![],
+        |_, _, _, _| graph_error(404, "ErrorItemNotFound"),
+        move |body| {
+            let answers: Vec<Value> = body["requests"].as_array().unwrap().iter().map(|q| {
+                let url = val(q, "/url");
+                let (status, body) = if !url.contains("/attachments?") {
+                    // Its size, which Microsoft may leave out.
+                    (200, json!({}))
+                } else if now.load(SeqCst) {
+                    graph_error(429, "TooManyRequests")
+                } else if url.contains("/n7/") {
+                    graph_error(403, "ErrorAccessDenied")
+                } else {
+                    let n = url.split('/').nth(3).unwrap();
+                    (200, json!({"value":[{"id":"f","name":format!("Roof {n}.pdf"),"size":9,"contentType":"application/pdf","isInline":false}]}))
+                };
+                json!({"id":q["id"],"status":status,"body":body})
+            }).collect();
+            (200, json!({"responses":answers}))
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, &url);
+    // The messages one more sync asks about, and how many are left then.
+    let sync = |s: &Store| -> (Vec<String>, usize) {
+        log.lock().unwrap().clear();
+        jobs::execute(s, &account, json!({"op":"sync"})).unwrap();
+        let calls: Vec<Call> = log.lock().unwrap().iter().map(call_of).collect();
+        // Never what is in a file, nor a message by itself.
+        assert!(calls.iter().all(|c| !c.1.starts_with("/v1.0/me/messages/")));
+        let urls: Vec<String> = calls
+            .iter()
+            .filter(|c| c.1 == "/v1.0/$batch")
+            .flat_map(|c| c.3["requests"].as_array().unwrap().iter().map(|q| val(q, "/url")).collect::<Vec<_>>())
+            .filter(|url| url.contains("/attachments"))
+            .collect();
+        assert!(urls.iter().all(|url| url.ends_with("/attachments?$select=id,name,size,contentType,isInline")));
+        let query = crate::search::parse("drainpipe").unwrap();
+        let missing = s.search_mail_sorted(&account, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1;
+        (urls.iter().map(|url| url.split('/').nth(3).unwrap().to_owned()).collect(), missing.listing)
+    };
+    let newest = |from: usize, to: usize| (to..=from).rev().map(|n| format!("n{n}")).collect::<Vec<_>>();
+    // A busy server is left alone for a while, also by the next syncs.
+    assert_eq!(sync(&s), (newest(259, 255), 260));
+    assert!(s.asking_paused(&account));
+    assert_eq!(sync(&s), (vec![], 260));
+    s.resume_asking(&account);
+    busy.store(false, SeqCst);
+    assert_eq!(sync(&s), (newest(259, 60), 60));
+    // What was read is kept, and the rest follows after a restart.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(sync(&s), (newest(59, 0), 0));
+    assert_eq!(sync(&s), (vec![], 0));
+    let found = |query: &str| s.search_mail(&account, &crate::store::Scope::All, &crate::search::parse(query).unwrap(), 0, &|| false).unwrap();
+    for query in ["\"Roof n3.pdf\"", "filename:n3.pdf"] {
+        let rows = found(query);
+        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Message n3"], "{query}");
+    }
+    // The one the server refuses is told about no more.
+    assert!(found("filename:n7.pdf").is_empty());
+}
+
+/// Whether it says so for one message of a batch or for all of it.
+#[test]
+fn a_server_too_busy_for_sizes_is_not_asked_for_headers_or_names() {
+    for outer in [false, true] {
+        let mails: Vec<Value> = (0..3)
+            .map(|n| {
+                let mut m = graph_mail(&format!("n{n}"));
+                m["hasAttachments"] = json!(true);
+                m
+            })
+            .collect();
+        let (url, log) = graph_mailbox_with_batches(
+            mails,
+            |_| vec![],
+            |_, id, _, _| (200, json!({"id":id,"internetMessageHeaders":[]})),
+            move |body| {
+                if outer {
+                    return graph_error(429, "TooManyRequests");
+                }
+                let answers: Vec<Value> = body["requests"].as_array().unwrap().iter()
+                    .map(|q| json!({"id":q["id"],"status":429,"headers":{"Retry-After":"7200"},"body":{"error":{"code":"TooManyRequests"}}}))
+                    .collect();
+                (200, json!({"responses":answers}))
+            },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let account = outlook_account(&s, &url);
+        // Files that wait for their headers, once the mail is here.
+        let asked = |s: &Store| -> Vec<Call> {
+            log.lock().unwrap().clear();
+            jobs::execute(s, &account, json!({"op":"sync"})).unwrap();
+            let calls: Vec<Call> = log.lock().unwrap().iter().map(call_of).collect();
+            calls.into_iter().filter(|c| c.1 == "/v1.0/$batch" || c.1.starts_with("/v1.0/me/messages/")).collect()
+        };
+        asked(&s);
+        let local = s.remote_id(&account, "n1").unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, "n1", files, json!([])).unwrap();
+        s.resume_asking(&account);
+        let calls = asked(&s);
+        assert!(!calls.is_empty() && calls.iter().all(|c| c.1 == "/v1.0/$batch"), "{outer}: {calls:?}");
+        for q in calls.iter().flat_map(|c| c.3["requests"].as_array().unwrap()) {
+            assert!(!val(q, "/url").contains("/attachments"), "{outer}: {q}");
+        }
+        assert!(s.asking_paused(&account) && asked(&s).is_empty(), "{outer}");
+        s.resume_asking(&account);
+        assert_eq!(s.unlisted_mail(&account, 9).unwrap().len(), 2, "none was marked");
+        assert_eq!(s.unjudged_mail(&account, 9).unwrap(), [local]);
+    }
 }
 
 #[test]

@@ -420,6 +420,50 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
     false
 }
 
+/// What nobody waits for is not to be asked for now, which says nothing about
+/// the message it was asked of.
+#[derive(Debug)]
+pub(super) struct NotNow {
+    why: String,
+    /// Seconds before the mailbox is asked for such things again.
+    pause: u64,
+    /// The server wants a person to prove they are one. Nobody asked for this.
+    challenge: bool,
+}
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+impl std::error::Error for NotNow {}
+/// After an expired or refused sign-in, unless the server says otherwise.
+const SIGN_IN_PAUSE: u64 = 15 * 60;
+fn pause_of(e: &(dyn std::error::Error + 'static)) -> Option<u64> {
+    let refused = e.to_string() == oauth::EXPIRED || graph::status_of(e) == Some(401) || proton::refuses_sign_in(e);
+    e.downcast_ref::<NotNow>().map(|n| n.pause).or(refused.then_some(SIGN_IN_PAUSE))
+}
+
+/// How many of them Microsoft is asked about in one batch.
+fn chain_of(data: &Value) -> usize {
+    data["chain"].as_u64().map_or(graph::sizes::CHAIN, |n| n as usize)
+}
+/// The messages a request is about.
+fn remotes_of(data: &Value) -> Vec<String> {
+    data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// An attachment as it is kept for the search before it is downloaded.
+fn listed_file(name: &str, size: &Value, inline: bool) -> Value {
+    let name: String = name.chars().filter(|&c| !c.is_control() && !crate::bidi::is_bidi_control(c)).take(120).collect();
+    json!({"name":name,"size":size.as_u64(),"isInline":inline})
+}
+
+/// Whether the server answered that this one thing is gone or refused, rather
+/// than being busy or refusing the sign-in.
+fn declined(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(graph::status_of(e), Some(400 | 403 | 404 | 410)) && !transient(e) || proton::declined(e)
+}
+
 /// Shown when a message went out but its copy for the Sent folder didn't.
 pub const NO_SENT_COPY: &str = "Message sent, but saving a Sent copy failed. {}";
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
@@ -431,6 +475,11 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "transient":transient(e),
         "unreachable":unreachable(e),
         "status":graph::status_of(e),
+        "declined":declined(e),
+        "pause":pause_of(e),
+        // Not `refused`, which tells the queue that a change is refused for good.
+        "forbidden":proton::refused(e),
+        "challenge":e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
@@ -873,9 +922,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
-                // One background picture worker serves the whole reading pane.
-                graph::Graph::with_timeout(&token, env, 10)
+            let mut g = if (op == "attachments" && data["inline"] == true) || matches!(op.as_str(), "policy-headers" | "message-sizes" | "file-names") {
+                // One background picture worker serves the whole reading pane,
+                // and nobody waits for the sizes or the names of files.
+                let mut g = graph::Graph::with_timeout(&token, env, 10);
+                if data["quick"] == true {
+                    // The mailbox is left alone rather than waited for.
+                    g.longest_wait = Some(std::time::Duration::from_secs(1));
+                }
+                g
             } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
@@ -928,15 +983,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
-                "message-sizes" => {
-                    let remotes: Vec<String> =
-                        data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                    io.emit(&json!({"sizes":g.message_sizes(&remotes)?}))
-                }
+                "message-sizes" => io.emit(&g.message_sizes(&remotes_of(&data), chain_of(&data)).map_err(|e| g.not_now(e))?),
+                "file-names" => io.emit(&g.file_names(&remotes_of(&data), chain_of(&data)).map_err(|e| g.not_now(e))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),
-                "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
+                "policy-headers" => {
+                    let policy = g.policy_headers(&val(&data, "/remote"));
+                    let policy = if data["quick"] == true { policy.map_err(|e| g.not_now(e)) } else { policy };
+                    io.emit(&json!({"policy": policy?}))
+                }
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;

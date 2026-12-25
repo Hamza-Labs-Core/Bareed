@@ -1814,6 +1814,9 @@ msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرس
 msgid "Results may be incomplete: the attachments of some messages are not listed yet."
 msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
 
+msgid "Results may be incomplete: Bareed is still fetching file names of older mail. Messages left: {}"
+msgstr "قد تكون النتائج غير مكتملة: ما زال بريد يجلب أسماء مرفقات الرسائل الأقدم. الرسائل المتبقية: {}"
+
 msgid "Results may be incomplete: Bareed has not read the text of some attachments yet."
 msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد نص بعض المرفقات بعد."
 
@@ -7516,6 +7519,9 @@ msgstr "تعذر التحقق من قواعد الخادم للمجلد القد
 msgid "The mail server returned an unexpected renamed folder."
 msgstr "أعاد خادم البريد مجلداً مُعاداً تسميته غير متوقع."
 
+msgid "Another job goes first."
+msgstr "مهمة أخرى تسبقها."
+
 msgid "Another message already uses the destination folder's server identity."
 msgstr "تستخدم رسالة أخرى بالفعل معرّف الخادم الخاص بالمجلد الوجهة."
 
@@ -8299,6 +8305,9 @@ msgstr "نسخة مخفية: {}"
 msgid "From or to: {}"
 msgstr "من أو إلى: {}"
 
+msgid "File: {}"
+msgstr "الملف: {}"
+
 msgid "File name: {}"
 msgstr "اسم الملف: {}"
 
@@ -8505,3 +8514,9 @@ msgstr[2] "نسخ رسالتين إلى {1}"
 msgstr[3] "نسخ {0} رسائل إلى {1}"
 msgstr[4] "نسخ {0} رسالة إلى {1}"
 msgstr[5] "نسخ {0} رسالة إلى {1}"
+
+msgid "Show the mail from and to this person"
+msgstr "عرض الرسائل الواردة من هذا الشخص والمرسلة إليه"
+
+msgid "People found: {}"
+msgstr "الأشخاص الذين وُجدوا: {}"

@@ -164,6 +164,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "auto-replies",
     "avatar",
     "avatar-purge-rev",
+    "asking-chain",
+    "asking-paused",
     "backfill",
     "picture-sync",
     "brief",
@@ -182,6 +184,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filequeue",
     "filetext",
     "fileunjudged",
+    "fileunlisted",
+    "file-names-place",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -806,6 +810,11 @@ pub struct Entry {
     /// Whether the message (or any member in a conversation) carries hard-junk,
     /// auth-failure, impersonation, or spam-flag evidence.
     pub suspicious: bool,
+    /// A search result that is in Junk, also when `folder` does not say so.
+    pub junk: bool,
+    /// The preview says where the search found the message, which nothing
+    /// else in the row tells.
+    pub found: bool,
     /// Whether the message's picture-policy evidence is complete (so remote avatar
     /// lookups are permitted when not suspicious/junk/blocked).
     pub verdict_known: bool,
@@ -1225,10 +1234,12 @@ pub use file_text::{FileText, Waiting, WaitingFile};
 mod folders;
 pub mod local;
 mod mail_sorts;
+mod names;
 mod recents;
 pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
+mod unlisted;
 use search_more::Told;
 pub use search_more::Missing;
 mod ribbon;
@@ -1258,6 +1269,8 @@ pub struct Store {
     search_v2_ready: AtomicBool,
     search_body_ready: AtomicBool,
     body_audit_done: AtomicBool,
+    /// Messages indexed without their recipients and file names (see `names`).
+    nameless: Mutex<Vec<(String, String)>>,
     /// Attachments cannot be read safely on this computer; see `file_text`.
     files_unable: AtomicBool,
     /// This start noted that a file is being read; see `file_text`.
@@ -2030,6 +2043,7 @@ impl Store {
             search_v2_ready: AtomicBool::new(false),
             search_body_ready: AtomicBool::new(false),
             body_audit_done: AtomicBool::new(false),
+            nameless: Default::default(),
             files_unable: AtomicBool::new(false),
             reading_noted: Mutex::new(false),
             #[cfg(test)]
@@ -2124,6 +2138,7 @@ impl Store {
                 search_v2_ready,
                 search_body_ready,
                 body_audit_done,
+                nameless,
                 files_unable,
                 reading_noted,
                 #[cfg(test)]
@@ -2207,6 +2222,7 @@ impl Store {
                 search_v2_ready,
                 search_body_ready,
                 body_audit_done,
+                nameless,
                 files_unable,
                 reading_noted,
                 #[cfg(test)]
@@ -4299,7 +4315,8 @@ impl Store {
         let Some(raw) = tx.get(primary)?.filter(|raw| crate::body_index::bloom_brief_tag(raw) == Some(expected_tag)) else {
             return Ok(false);
         };
-        Ok(crate::body_index::covers_files(&raw) || !self.has_file_text(tx, account, id)?)
+        Ok(crate::body_index::covers_names(&raw)
+            && (crate::body_index::covers_files(&raw) || !self.has_file_text(tx, account, id)?))
     }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
@@ -5461,6 +5478,7 @@ impl Store {
             locked.push((*account, *id, self.unpack(&data)?));
         }
         let base = crate::body_index::base_hmac(&self.search_key);
+        let mut ctx = WriteBatchCtx::default();
         for (account, id, msg) in &locked {
             let summary_key = key(&["brief", account, id]);
             let Some(mut brief_raw) = tx.get(&summary_key)? else {
@@ -5507,7 +5525,10 @@ impl Store {
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
                 let files = self.indexed_file_text(&tx, account, id, msg)?;
-                let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag);
+                let provider = self.account_meta(&mut ctx, account).provider.clone();
+                self.note_unlisted(&tx, account, id, msg, provider.as_deref())?;
+                let own = &self.account_meta(&mut ctx, account).own_addresses;
+                let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), own, brief_tag);
                 for k in body_keys {
                     tx.put(k, &bloom)?;
                 }
@@ -5594,6 +5615,7 @@ impl Store {
         let mut cur_l = next_list(&mut list_it)?;
         let mut cur_s = next_sb(&mut sb_it)?;
         let mut dirty: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut nameless: BTreeSet<(String, String)> = BTreeSet::new();
         let mut orphans: Vec<Box<[u8]>> = Vec::new();
         let mut lookup_buf: Vec<u8> = Vec::with_capacity(128);
         let mut steps = 0usize;
@@ -5635,6 +5657,12 @@ impl Store {
                                     String::from_utf8_lossy(parts[1]).into_owned(),
                                     String::from_utf8_lossy(parts[4]).into_owned(),
                                 ));
+                            } else if !crate::body_index::covers_names(sv) {
+                                // Still right for what it covers: done later, unhurried.
+                                nameless.insert((
+                                    String::from_utf8_lossy(parts[1]).into_owned(),
+                                    String::from_utf8_lossy(parts[4]).into_owned(),
+                                ));
                             }
                         }
                         cur_l = next_list(&mut list_it)?;
@@ -5661,6 +5689,7 @@ impl Store {
         drop(list_it);
         drop(sb_it);
         drop(snap);
+        self.note_nameless(nameless);
         self.notice_earlier_version()?;
 
         let mut changed = false;
@@ -7541,18 +7570,22 @@ impl Store {
         if meta.provider.as_deref() == Some("outlook") {
             let unsized_key = key(&["sizeless", account, id]);
             if brief["sized"] == false && !val(msg, "/remote").is_empty() {
-                tx.put(unsized_key, b"")?;
+                // What is noted about earlier tries stays.
+                if tx.get(&unsized_key)?.is_none() {
+                    tx.put(unsized_key, b"")?;
+                }
             } else {
                 tx.delete(unsized_key)?;
             }
         }
         let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
         let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
+        self.note_unlisted(tx, account, id, msg, meta.provider.as_deref())?;
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let bloom = kept_bloom.unwrap_or_else(|| {
                 let base = crate::body_index::base_hmac(&self.search_key);
-                crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag)
+                crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), &meta.own_addresses, brief_tag)
             });
             for k in body_keys {
                 tx.put(k, &bloom)?;
@@ -8599,8 +8632,10 @@ impl Store {
     ) -> Result<(Vec<Entry>, Missing)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let mine;
-        let filter = if filter.asks_for_me() && filter.own.is_empty() {
-            let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
+        let filter = if (filter.asks_for_me() || filter.searches_words()) && filter.own.is_empty() {
+            let known = self.own_addresses(account);
+            let known = if filter.asks_for_me() { known? } else { known.unwrap_or_default() };
+            let own: Vec<String> = known.iter().map(|a| crate::search::normalize(a)).collect();
             let mut asked = filter.clone();
             asked.sent_from(&own);
             mine = asked;
@@ -8785,14 +8820,16 @@ impl Store {
         // heap rather than falling back to a full folder scan.
         let (reading, unreadable, unjudged) = if filter.searches_words() { self.files_missing(account) } else { Default::default() };
         let mut missing = Missing {
-            indexing: !body_ready && filter.searches_body(),
+            indexing: !body_ready && filter.searches_body() || filter.searches_words() && self.has_nameless(account),
             reading,
             unreadable,
             unjudged,
+            listing: if filter.searches_words() { self.unlisted_count(account) } else { 0 },
             ..Default::default()
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
         let files = |id: &str| self.file_texts(&stored, account, id);
+        let names_end = self.names_end(account);
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -9003,7 +9040,7 @@ impl Store {
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
                             // One that can't be told is counted below.
-                            let look = search_more::Look { whole: &whole, files: &files, guesses };
+                            let look = search_more::Look { whole: &whole, files: &files, guesses, names_end };
                             if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
@@ -9096,7 +9133,7 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses })?;
+            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses, names_end })?;
             if told == Told::No {
                 continue;
             }
@@ -9317,8 +9354,17 @@ impl Store {
             } else {
                 crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
             };
+            let people = if f.words.is_empty() || pending_purge {
+                String::new()
+            } else {
+                names::others(&format!("{}, {}", norm("/to"), norm("/cc")), &f.own)
+            };
             let in_brief = |w: &String| {
-                title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
+                title.contains(w)
+                    || sender.contains(w)
+                    || address.contains(w)
+                    || preview.contains(w)
+                    || people.contains(w)
             };
             let in_files = |files: &[String], w: &String| {
                 files.iter().any(|t| t.contains(w)) || !files.is_empty() && {
@@ -9350,10 +9396,12 @@ impl Store {
                         ok = false;
                     } else {
                         let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        let names = crate::search::normalize(&crate::body_index::names_text(m, &f.own));
                         ok = f.words.iter().all(|w| {
                             title.contains(w)
                                 || sender.contains(w)
                                 || address.contains(w)
+                                || names.contains(w)
                                 || body.contains(w)
                                 || in_files(&files, w)
                         }) && f.body.iter().all(|w| body.contains(w));
@@ -9924,8 +9972,19 @@ impl Store {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, bool)>> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() || limit == 0 {
+        self.people_like(account, query, limit, &|_| false)
+    }
+    /// The same without the addresses, normalized, that are `left_out`. A
+    /// contact or summary that cannot be read is passed over.
+    fn people_like(
+        &self,
+        account: &str,
+        query: &str,
+        limit: usize,
+        left_out: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, bool)>> {
+        let words: Vec<String> = crate::search::normalize(query).split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() || limit == 0 {
             return Ok(vec![]);
         }
         let mut out: Vec<(String, String, bool)> = Vec::new();
@@ -9935,17 +9994,21 @@ impl Store {
         } else {
             vec![account, crate::calendar::LOCAL]
         };
+        let mut unreadable = 0usize;
         for scope in scopes {
             for hit in self.rows(key(&["record", scope, "people"])) {
-                let v = self.unpack(&hit?.1)?;
+                let Ok(v) = self.unpack(&hit?.1) else {
+                    unreadable += 1;
+                    continue;
+                };
                 let name = val(&v, "/displayName");
                 for e in v["emailAddresses"].as_array().into_iter().flatten() {
                     let addr = val(e, "/address").trim().to_owned();
                     let norm = crate::avatar::normalize_email(&addr);
-                    if norm.is_empty() || seen.contains(&norm) {
+                    if norm.is_empty() || seen.contains(&norm) || left_out(&norm) {
                         continue;
                     }
-                    if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                    if names::is_person(&words, &name, &norm) {
                         seen.insert(norm);
                         out.push((
                             if name.is_empty() { addr.clone() } else { name.clone() },
@@ -9959,6 +10022,9 @@ impl Store {
                 }
             }
         }
+        if unreadable > 0 {
+            tracing::warn!("{unreadable} contacts could not be read and are not suggested");
+        }
         // Supplement with recent senders from non-Junk, non-suspicious mail briefs.
         // Never drop unclassified/unverified Outlook senders from the candidate list;
         // gate ONLY their avatar eligibility (`avatar_eligible`) on classified + verdictKnown + Signed.
@@ -9971,8 +10037,9 @@ impl Store {
                     junk_folders.insert(val(f, "/id"));
                 }
             }
-            for hit in self.rows(key(&["brief", account])).take(400) {
-                let v = self.unpack(&hit?.1)?;
+            let junk = |f: &String| junk_folders.contains(f) || crate::pictures::is_junk_folder(f, "", recv_provider);
+            let folders: Vec<String> = self.mail_folders(account, &|| false)?.into_iter().filter(|f| !junk(f)).collect();
+            for v in self.newest_briefs(account, &folders, 400)? {
                 if v["suspicious"] == true {
                     continue;
                 }
@@ -9984,14 +10051,14 @@ impl Store {
                 }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
-                if norm.is_empty() || seen.contains(&norm) {
+                if norm.is_empty() || seen.contains(&norm) || left_out(&norm) {
                     continue;
                 }
                 if self.is_blocked_sender(account, &norm).unwrap_or(false) {
                     continue;
                 }
                 let name = val(&v, "/sender");
-                if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                if names::is_person(&words, &name, &norm) {
                     let picture_blocked = self.is_picture_blocked(account, &norm).unwrap_or(false);
                     let authorship = crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship"));
                     let avatar_eligible = !picture_blocked
@@ -13348,6 +13415,7 @@ impl Store {
                 "protonRefused",
                 "protonSignature",
                 "attachments",
+                "fileNames",
                 "hasAttachments",
                 "authHeaders",
                 "authResults",
@@ -16669,6 +16737,7 @@ impl Store {
             "pictureHtml",
             "attachments",
             "attachmentsSkipped",
+            "fileNames",
             "protonRefused",
             "protonSignature",
             "authHeaders",
@@ -16736,6 +16805,10 @@ impl Store {
                     msg.as_object_mut().unwrap().remove(*field);
                 }
             }
+        }
+        // The files of a draft written elsewhere may be others by now.
+        if meta.provider.as_deref() == Some("outlook") && msg["isDraft"] == true {
+            msg.as_object_mut().unwrap().remove("fileNames");
         }
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);

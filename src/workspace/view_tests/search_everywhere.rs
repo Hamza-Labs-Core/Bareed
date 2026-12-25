@@ -218,6 +218,65 @@ fn what_is_not_known_yet_is_said_beside_the_results() {
     assert_eq!((v.rows().len(), notes(&v)), (0, (false, true, false)));
     find(&mut v, "All folders", "drawings");
     assert_eq!((v.rows().len(), notes(&v)), (1, (false, false, false)));
+    // Plain words look at the names of files too. Microsoft lists them apart,
+    // and the note says how many messages are left.
+    let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"}]);
+    v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"outlook","folders":folders})).unwrap();
+    let mut m = message("Drawings two", "Sam", LATER, "<d@y>", "");
+    m["hasAttachments"] = json!(true);
+    m["remote"] = json!("r9");
+    v.store.ingest("z", "r", m, &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    find(&mut v, "All mailboxes", "drawings");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (2, 1));
+    find(&mut v, "All mailboxes", "subject:drawings");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (2, 0));
+    v.store.save_file_names("z", &[("r".into(), "r9".into(), json!([{"name":"Roof.pdf"}]))]).unwrap();
+    find(&mut v, "All mailboxes", "roof");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (1, 0));
+}
+
+#[test]
+fn why_a_result_was_found_is_read_out() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut m = message("Schedule", "Ann", "2026-06-01T09:00:00Z", "<w@x>", "");
+    m["toRecipients"] = json!([{"emailAddress":{"name":"Zephyr Quill","address":"zq@x.test"}}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "w", m, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    let label = |v: &View| {
+        slint::platform::update_timers_and_animations();
+        let row = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next().unwrap();
+        crate::bidi::strip_bidi_controls(&row.accessible_label().unwrap_or_default())
+    };
+    find(&mut v, "This folder", "zephyr");
+    assert_eq!(v.rows().len(), 1);
+    assert!(label(&v).contains("Schedule, To: Zephyr Quill <zq@x.test>"), "{}", label(&v));
+    find(&mut v, "This folder", "schedule");
+    assert!(label(&v).contains("Schedule") && !label(&v).contains("Zephyr"), "{}", label(&v));
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn nobody_from_the_junk_of_another_mailbox_is_shown_as_a_person() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"F9","name":"Unwanted","role":"junk"}]);
+    v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"imap","folders":folders})).unwrap();
+    let mut prize = message("Prize", "Annabel", LATER, "<p@y>", "");
+    prize["folder"] = json!("F9");
+    v.store.ingest("z", "p", prize, &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    let people = |v: &View| v.w.people_found.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+    find(&mut v, "All mailboxes", "annabel");
+    assert_eq!(titles(&v), ["Prize"]);
+    assert!(v.w.entries[0].junk && people(&v).is_empty(), "{:?}", people(&v));
+    find(&mut v, "All mailboxes", "sam");
+    assert_eq!(people(&v), ["sam@x.test"]);
 }
 
 #[test]
@@ -244,6 +303,148 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
     assert!(row(&v).marked);
     find(&mut v, "This folder", "pottery");
     assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
+}
+
+#[test]
+fn people_stand_above_the_results_and_one_shows_the_mail_with_them() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut sent = message("Reply", "Me", "2026-06-01T09:00:00Z", "<s@x>", "");
+    sent["toRecipients"] = json!([{"emailAddress":{"name":"Ann","address":"ann@x.test"}}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "s", sent, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    let shown = |v: &View| -> Vec<String> {
+        slint::platform::update_timers_and_animations();
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+            .map(|e| e.accessible_label().unwrap_or_default().to_string())
+            .collect()
+    };
+    find(&mut v, "This folder", "ann");
+    let people = shown(&v);
+    assert_eq!(people.len(), 1, "{people:?}");
+    assert!(people[0].contains("Ann") && people[0].contains("ann@x.test"), "{people:?}");
+    // The button asks for the person of its row.
+    let asked = Rc::new(std::cell::RefCell::new(vec![]));
+    let heard = asked.clone();
+    v.ui.on_search_hint(move |what, i| heard.borrow_mut().push((what.to_string(), i)));
+    i_slint_backend_testing::ElementHandle::find_by_element_type_name(&v.ui, "PersonFound")
+        .next()
+        .unwrap()
+        .invoke_accessible_default_action();
+    assert!(asked.borrow().contains(&("person".to_owned(), 0)), "{:?}", asked.borrow());
+    v.w.pick_person(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.ui.get_search(), "participants:ann@x.test");
+    assert_eq!(v.ui.get_search_scope(), "All folders");
+    assert_eq!(titles(&v), ["Reply", "Lunch", "Launch plan"]);
+    assert!(shown(&v).is_empty());
+    // A search that fails or is cleared leaves none behind.
+    find(&mut v, "All folders", "ann");
+    assert_eq!(shown(&v).len(), 1);
+    find(&mut v, "All folders", "is:nothing");
+    assert!(shown(&v).is_empty());
+    find(&mut v, "All folders", "");
+    assert!(shown(&v).is_empty());
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn a_long_name_leaves_the_address_of_a_person_in_view() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let name = "Ann from the Helpful Support Team of Your Bank ".repeat(6);
+    let mut mail = message("Hello", name.trim(), "2026-06-01T09:00:00Z", "<l@x>", "");
+    mail["from"]["emailAddress"]["address"] = json!("someone.unknown@example.test");
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "l", mail, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    find(&mut v, "All folders", "helpful");
+    for rtl in [false, true] {
+        v.ui.set_rtl(rtl);
+        v.ui.global::<crate::Dir>().set_rtl(rtl);
+        slint::platform::update_timers_and_animations();
+        let one = |id: &str| i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+        let [line, name, address] = ["PersonLine::line", "PersonLine::name", "PersonLine::address"].map(one);
+        let (w, n, a) = (line.size().width, name.size().width, address.size().width);
+        assert!(a >= 120. && n > 30. && n + a <= w, "{w}: name {n}, address {a}");
+        let (first, last) = if rtl { (&address, &name) } else { (&name, &address) };
+        assert!(first.absolute_position().x + first.size().width <= last.absolute_position().x);
+    }
+    v.ui.hide().unwrap();
+}
+
+fn focus_search_box(v: &View) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    if !v.ui.get_search_focused() {
+        let search = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::search-input").next().unwrap();
+        let (at, size) = (search.absolute_position(), search.size());
+        let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+        v.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        v.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        slint::platform::update_timers_and_animations();
+    }
+    assert!(v.ui.get_search_focused());
+}
+
+#[test]
+fn the_domain_of_a_person_is_never_cut_away() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let bank = "security.bank.example.".repeat(12);
+    let long_name = "Your Helpful Bank ".repeat(12);
+    let addresses = [
+        ("a@evil-domain.test".to_owned(), true),
+        (format!("{}@evil-domain.test", "security.bank.example.team.".repeat(8).trim_end_matches('.')), true),
+        // The end of a domain is what counts.
+        (format!("a@{bank}evil-domain.test"), false),
+    ];
+    for name in [long_name.trim(), ""] {
+        let mut whole = None;
+        for (address, fits) in &addresses {
+            let mut v = two_mailboxes();
+            let mut mail = message("Hello", name, "2026-06-01T09:00:00Z", "<l@x>", "");
+            mail["from"]["emailAddress"]["address"] = json!(address);
+            let id = v.w.current().id.clone();
+            v.store.ingest(&id, "l", mail, &[]).unwrap();
+            v.ui.show().unwrap();
+            v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+            // Above the results, and among the suggestions under the search box.
+            for (place, rtl) in [("result", false), ("result", true), ("suggestion", false), ("suggestion", true)] {
+                if place == "result" {
+                    find(&mut v, "All folders", "evil");
+                } else {
+                    find(&mut v, "All folders", "");
+                    v.ui.set_search("evil".into());
+                    focus_search_box(&v);
+                    let people = vec![(name.to_owned(), address.clone())];
+                    v.w.hint_people(&id, "evil", people, &v.ui);
+                    assert_eq!(v.ui.get_search_hints().row_count(), 1);
+                }
+                v.ui.set_rtl(rtl);
+                v.ui.global::<crate::Dir>().set_rtl(rtl);
+                slint::platform::update_timers_and_animations();
+                let one = |id: &str| {
+                    let e = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, id).next().unwrap();
+                    (e.absolute_position().x, e.absolute_position().x + e.size().width)
+                };
+                let [line, tail, domain] = ["PersonLine::line", "AddressLine::tail", "AddressLine::whole"].map(one);
+                let near = |a: f32, b: f32| (a - b).abs() < 1.;
+                assert!(tail.0 >= line.0 - 1. && tail.1 <= line.1 + 1., "{address}: {tail:?} in {line:?}");
+                assert!(near(domain.1, tail.1), "{address}: its end shows: {domain:?} in {tail:?}");
+                assert_eq!(near(domain.0, tail.0), *fits, "{address}: {domain:?} in {tail:?}");
+                if *fits {
+                    // As wide as for the short address: nothing of it is missing.
+                    let width = tail.1 - tail.0;
+                    assert!(width > 50. && near(*whole.get_or_insert(width), width), "{address}: {width}");
+                }
+            }
+            v.ui.hide().unwrap();
+        }
+    }
 }
 
 #[test]

@@ -36,6 +36,14 @@ pub(super) fn draw(v: &mut View, out: &Path, theme: &str) {
     v.run(Lane::Detail);
     save(v.ui.window(), out, &format!("search-everywhere-{theme}"));
 
+    // Part of a name: the person, and the mail.
+    v.ui.set_search(sender.split(' ').next().unwrap_or(sender).into());
+    v.w.search(&v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert!(v.ui.get_search_people().row_count() > 0);
+    save(v.ui.window(), out, &format!("search-people-{theme}"));
+
     // A word that is only inside an attachment.
     let (word, subject, body, name, text) = if theme.starts_with("ar") {
         ("الخزف", "جدول الورش", "الجدول مرفق.", "الجدول.txt", "ورشة الخزف مساء الثلاثاء في القاعة الثانية، وورشة الخط صباح الخميس.")

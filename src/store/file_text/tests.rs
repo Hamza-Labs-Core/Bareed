@@ -62,12 +62,13 @@ fn words_inside_files_find_the_message_and_the_result_shows_where() {
     put(&s, "1", message("Plans", "See the file", &[file("notes.txt", "nothing"), file("trip.txt", &long)]));
     put(&s, "2", message("Zeppelin", "By name", &[file("trip.txt", "a zeppelin")]));
     put(&s, "3", message("Photos", "Here", &[file("zeppelin.png", "a zeppelin")]));
-    // Not read yet: said beside the results, and only for words.
-    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["2".to_owned()], true));
+    // Not read yet: said beside the results, and only for words. The name of
+    // a file is known without reading it.
+    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["2".to_owned(), "3".to_owned()], true));
     assert!(!find(&s, "from:ann").1);
     assert_eq!(kept(&s, "3"), [false; 3]);
     assert_eq!(read(&s), Round::Done);
-    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["1".to_owned(), "2".to_owned()], false));
+    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["1".to_owned(), "2".to_owned(), "3".to_owned()], false));
     let (rows, _) = find(&s, "zeppelin");
     let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
     let shown = crate::bidi::strip_bidi_controls(&row("1").preview);
@@ -78,7 +79,8 @@ fn words_inside_files_find_the_message_and_the_result_shows_where() {
     assert_eq!(ids(&s, "plans monday"), ["1"]);
     assert_eq!(ids(&s, "\"zeppelin lands\" from:ann"), ["1"]);
     assert_eq!(ids(&s, "zeppelin OR photos"), ["1", "2", "3"]);
-    assert_eq!(ids(&s, "ann -zeppelin"), ["3"]);
+    assert!(ids(&s, "ann -zeppelin").is_empty());
+    assert_eq!(ids(&s, "ann -monday"), ["2", "3"]);
     assert!(ids(&s, "body:zeppelin").is_empty() && ids(&s, "subject:monday").is_empty());
     assert!(ids(&s, "\"nothing before\"").is_empty(), "two files are not one text");
 }
@@ -815,4 +817,47 @@ fn long_arabic_files_are_searched_in_time_and_a_search_can_be_given_up() {
     // Given up while the second lines are looked for.
     let all = calls.get();
     assert!(search(all - 5).is_empty());
+}
+
+#[test]
+fn headers_that_never_come_are_given_up_and_the_note_goes_away() {
+    let (_tmp, s) = with_junk();
+    let told = || {
+        s.search_mail_sorted("a", &Scope::All, &parse("zeppelin").unwrap(), 0, 0, Default::default(), &|| false).unwrap().1.unjudged
+    };
+    let long_ago = |hours: i64| chrono::Utc::now().timestamp_micros() - hours * 60 * 60 * 1_000_000;
+    let note = |asked: Asked| s.db.put(key(&["fileunjudged", "a", "1"]), asked.value()).unwrap();
+    let mut m = message("Plans", "See", &[file("a.txt", "zeppelin")]);
+    m.as_object_mut().unwrap().remove("policyEvidenceVersion");
+    put(&s, "1", m);
+    // Too slow once: others are asked for, and this one gets a longer try.
+    s.headers_are_slow("a", "1").unwrap();
+    assert!(told() && s.unjudged_mail("a", 9).unwrap().is_empty());
+    assert_eq!(s.slow_unjudged("a").unwrap().as_deref(), Some("1"));
+    s.give_up_headers("a", "1").unwrap();
+    // Writing the message does not bring the note back.
+    change(&s, "1", |m| m["isRead"] = json!(true));
+    assert!(!told() && s.unjudged_mail("a", 9).unwrap().is_empty() && s.slow_unjudged("a").unwrap().is_none());
+    // Refused a second time, a day later.
+    note(Asked { at: long_ago(25), ..Default::default() });
+    assert_eq!((told(), s.unjudged_mail("a", 9).unwrap()), (true, vec!["1".to_owned()]));
+    s.headers_did_not_come("a", "1").unwrap();
+    assert!(!told());
+    // The server failed on it for days.
+    for (hours, failures, still) in [(47, 9, true), (49, 3, true), (49, 4, false)] {
+        let failing = || Asked { tried: long_ago(1), since: long_ago(hours), failures, ..Default::default() };
+        // However often it was busy, or refused the sign-in.
+        note(failing());
+        for _ in 0..9 {
+            s.headers_not_now("a", "1").unwrap();
+        }
+        assert!(told());
+        note(failing());
+        s.ask_for_headers_last("a", "1").unwrap();
+        assert_eq!(told(), still, "{hours} {failures}");
+    }
+    // Opening the message brings its headers, and its files are read after all.
+    s.cache_policy_headers("a", "1", "r1", &json!({"policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION})).unwrap();
+    read(&s);
+    assert_eq!(ids(&s, "zeppelin"), ["1"]);
 }
