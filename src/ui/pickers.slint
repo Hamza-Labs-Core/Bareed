@@ -179,10 +179,7 @@ export component PickerOverlay inherits Rectangle {
     // The full-window shield consumes the entire outside click.
     TouchArea { clicked => { root.close(); } }
     // Measure the unfiltered labels so typing never shifts the list sideways.
-    // The place is there for all around it: what has none counts in the least
-    // size of its parent, even when it is not visible. See `Desktop`.
     measure := VerticalLayout {
-        x: 0px; y: 0px;
         visible: false;
         for choice in root.choices: Label { text: choice; font-weight: 600; }
     }

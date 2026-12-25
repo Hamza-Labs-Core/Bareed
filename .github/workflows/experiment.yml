@@ -1,0 +1,49 @@
+# Throwaway: the new tests must fail without the fix. Never to be merged.
+name: Experiment
+on:
+  push:
+    branches: [experiment/folder-list-tests]
+permissions:
+  contents: read
+jobs:
+  unfixed:
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env:
+      CXXFLAGS: -g0 -O1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      BAREED_GOOGLE_CLIENT_ID: ""
+      BAREED_GOOGLE_CLIENT_SECRET: ""
+      BAREED_REAL_WINDOW: test
+      RUST_MIN_STACK: "8388608"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Compile
+        run: cargo test --release --locked --bin bareed-desktop --no-run
+      - name: Each of these must fail without the fix
+        timeout-minutes: 20
+        run: |
+          bad=0
+          for name in no_list_or_menu_changes_the_size_of_the_window_or_of_its_content \
+              a_folder_is_chosen_from_a_long_list_inside_the_window a_real_window_stays_as_it_is_when_a_list_opens; do
+            log="$RUNNER_TEMP/$name.log"
+            code=0; cargo test --release --locked --bin bareed-desktop "$name" -- --nocapture > "$log" 2>&1 || code=$?
+            echo "=== $name ended with $code"
+            grep -a -A3 "panicked at\|^test result\|^before" "$log" || true
+            if [ $code = 0 ] || ! grep -aq "panicked at" "$log"; then echo "::error::$name did not fail as it should"; bad=1; fi
+          done
+          # What Slint does with rows without a place is the same with and without the fix.
+          cargo test --release --locked --bin bareed-desktop hidden_rows_without_a_place -- --nocapture || bad=1
+          exit $bad

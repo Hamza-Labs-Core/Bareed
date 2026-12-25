@@ -8121,12 +8121,6 @@ export component Desktop inherits Window {
         pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
     }
     if root.picker-open && root.picker-owner == root.picker-context && root.form != "" && !root.other-modal: PickerOverlay {
-        // As this window has a MenuBar, Slint puts all that is in it in a
-        // layout, which gives it at least the size it asks for. What has no
-        // place of its own is asked too: the hidden rows of a list of hundreds
-        // of folders made all of it thousands of pixels high in a window that
-        // stayed as it was, and the dialog in the middle went out of sight.
-        x: 0px; y: 0px;
         anchor: root.picker-anchor;
         rtl: root.rtl;
         filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
