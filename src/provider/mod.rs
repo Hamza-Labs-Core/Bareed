@@ -443,6 +443,10 @@ fn pause_of(e: &(dyn std::error::Error + 'static)) -> Option<u64> {
     e.downcast_ref::<NotNow>().map(|n| n.pause).or(refused.then_some(SIGN_IN_PAUSE))
 }
 
+/// How many of them Microsoft is asked about in one batch.
+fn chain_of(data: &Value) -> usize {
+    data["chain"].as_u64().map_or(graph::sizes::CHAIN, |n| n as usize)
+}
 /// The messages a request is about.
 fn remotes_of(data: &Value) -> Vec<String> {
     data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
@@ -473,6 +477,7 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "status":graph::status_of(e),
         "declined":declined(e),
         "pause":pause_of(e),
+        "refused":proton::refused(e),
         "challenge":e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
@@ -919,9 +924,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             let mut g = if (op == "attachments" && data["inline"] == true) || matches!(op.as_str(), "policy-headers" | "message-sizes" | "file-names") {
                 // One background picture worker serves the whole reading pane,
                 // and nobody waits for the sizes or the names of files.
-                // Messages of a batch are read one after another.
-                let seconds = if matches!(op.as_str(), "message-sizes" | "file-names") { 18 } else { 10 };
-                let mut g = graph::Graph::with_timeout(&token, env, seconds);
+                let mut g = graph::Graph::with_timeout(&token, env, 10);
                 if data["quick"] == true {
                     // The mailbox is left alone rather than waited for.
                     g.longest_wait = Some(std::time::Duration::from_secs(1));
@@ -979,8 +982,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
-                "message-sizes" => io.emit(&g.message_sizes(&remotes_of(&data)).map_err(|e| g.not_now(e))?),
-                "file-names" => io.emit(&g.file_names(&remotes_of(&data)).map_err(|e| g.not_now(e))?),
+                "message-sizes" => io.emit(&g.message_sizes(&remotes_of(&data), chain_of(&data)).map_err(|e| g.not_now(e))?),
+                "file-names" => io.emit(&g.file_names(&remotes_of(&data), chain_of(&data)).map_err(|e| g.not_now(e))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),

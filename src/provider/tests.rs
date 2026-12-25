@@ -5248,7 +5248,8 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
         ("Proton sign-in expired. Reconnect the mailbox.", json!(900)),
         ("Proton rejected the request (HTTP 404, code 2501).", Value::Null),
     ] {
-        assert_eq!(provider_error(&smtp::Permanent(why.into()))["pause"], pause, "{why}");
+        let told = provider_error(&smtp::Permanent(why.into()));
+        assert_eq!((&told["pause"], &told["refused"]), (&pause, &json!(why.contains("403"))), "{why}");
     }
     let expired: Box<dyn std::error::Error> = oauth::EXPIRED.into();
     assert_eq!(provider_error(expired.as_ref())["pause"], 900);

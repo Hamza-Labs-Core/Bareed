@@ -1724,7 +1724,7 @@ fn names_of_files_are_listed_after_each_sync_until_none_is_left() {
     };
     let newest = |from: usize, to: usize| (to..=from).rev().map(|n| format!("n{n}")).collect::<Vec<_>>();
     // A busy server is left alone for a while, also by the next syncs.
-    assert_eq!(sync(&s), (newest(259, 240), 260));
+    assert_eq!(sync(&s), (newest(259, 255), 260));
     assert!(s.asking_paused(&account));
     assert_eq!(sync(&s), (vec![], 260));
     s.resume_asking(&account);

@@ -4,7 +4,7 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
-mod sizes;
+pub(super) mod sizes;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
@@ -147,6 +147,8 @@ pub struct Graph {
     body: &'static str,
     /// The longest a busy server is waited for before one more try.
     pub longest_wait: Option<std::time::Duration>,
+    /// How long one request may take.
+    limit: std::time::Duration,
     /// The `Retry-After` of the last answer that had one, in seconds.
     retry_after: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
 }
@@ -286,6 +288,7 @@ impl Graph {
             token: token.to_owned(),
             body: "text",
             longest_wait: None,
+            limit: std::time::Duration::from_secs(seconds),
             retry_after: Default::default(),
         }
     }

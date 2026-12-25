@@ -164,6 +164,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "auto-replies",
     "avatar",
     "avatar-purge-rev",
+    "asking-chain",
     "asking-paused",
     "backfill",
     "picture-sync",
@@ -7569,7 +7570,10 @@ impl Store {
         if meta.provider.as_deref() == Some("outlook") {
             let unsized_key = key(&["sizeless", account, id]);
             if brief["sized"] == false && !val(msg, "/remote").is_empty() {
-                tx.put(unsized_key, b"")?;
+                // What is noted about earlier tries stays.
+                if tx.get(&unsized_key)?.is_none() {
+                    tx.put(unsized_key, b"")?;
+                }
             } else {
                 tx.delete(unsized_key)?;
             }

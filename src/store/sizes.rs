@@ -1,5 +1,6 @@
 //! Sizes Microsoft does not tell while mail is listed. Messages without one
 //! wait in `sizeless`, and are asked about after a sync.
+use super::file_text::Asked;
 use super::*;
 
 /// Summaries looked at in one go for mail stored by an earlier version.
@@ -13,8 +14,8 @@ impl Store {
         let mut out = vec![];
         for row in self.rows(key(&["sizeless", account])) {
             let (k, value) = row?;
-            let failed = <[u8; 8]>::try_from(&*value).map_or(0, i64::from_be_bytes);
-            if failed > 0 && (0..super::unlisted::LET_OTHERS).contains(&now.saturating_sub(failed)) {
+            let tried = Asked::read(&value).tried;
+            if tried > 0 && (0..super::unlisted::LET_OTHERS).contains(&now.saturating_sub(tried)) {
                 continue;
             }
             let parts = split_key(&k);
@@ -69,14 +70,20 @@ impl Store {
         Ok(self.db.put(&place, b"")?)
     }
 
-    /// The server failed on these messages: others are asked about first.
+    /// The server failed on these messages: others are asked about first. When
+    /// it does so for days, they are not asked about again until they change.
     pub fn sizes_failed(&self, account: &str, ids: &[String]) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
             for id in ids {
                 let k = key(&["sizeless", account, id]);
-                if tx.get_for_update(&k, true)?.is_some() {
-                    tx.put(k, chrono::Utc::now().timestamp_micros().to_be_bytes())?;
+                let Some(value) = tx.get_for_update(&k, true)? else { continue };
+                let mut asked = Asked::read(&value);
+                asked.failed();
+                if asked.state == Asked::GIVEN_UP {
+                    tx.delete(k)?;
+                } else {
+                    tx.put(k, asked.value())?;
                 }
             }
             Ok(tx.commit()?)

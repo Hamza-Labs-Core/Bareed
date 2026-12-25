@@ -141,7 +141,7 @@ fn open(path: &Path, directory: bool, extra: u32) -> Result<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)?;
     if !directory {
-        super::meanwhile(true, path);
+        super::meanwhile(super::Moment::Opened, path);
     }
     validate(&file, directory)?;
     Ok(file)
@@ -167,17 +167,19 @@ fn validate(file: &File, directory: bool) -> Result<()> {
         return Err("Unsafe storage path".into());
     }
     if !directory {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.nNumberOfLinks > 1
-        {
-            return Err("Unverifiable storage file".into());
-        }
-        if info.nNumberOfLinks == 0 {
-            return Err(super::deleted());
+        match links(file) {
+            Some(1) => {}
+            Some(0) => return Err(super::deleted()),
+            _ => return Err("Unverifiable storage file".into()),
         }
     }
     Ok(())
+}
+/// How many names an open file has.
+fn links(file: &File) -> Option<u32> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let told = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    told.then_some(info.nNumberOfLinks)
 }
 
 fn is_admin(sid: PSID) -> bool {
@@ -374,13 +376,24 @@ pub(super) fn create(path: &Path) -> Result<()> {
 }
 
 pub(super) fn secure(path: &Path, directory: bool) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
     let mut file = open(path, directory, 0)?;
+    if !directory {
+        super::meanwhile(super::Moment::Checked, path);
+    }
+    let result = secure_open(&mut file, path, directory);
+    // Windows refuses much of the above on a file deleted since.
+    if result.is_err() && !directory && links(&file) == Some(0) {
+        return Err(super::deleted());
+    }
+    result
+}
+fn secure_open(file: &mut File, path: &Path, directory: bool) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
     let mut normalize = false;
-    if !check(&file, directory, &mut normalize)? || normalize {
+    if !check(file, directory, &mut normalize)? || normalize {
         let rights = WRITE_DAC | if normalize { WRITE_OWNER } else { 0 };
-        file = open(path, directory, rights)?;
-        check(&file, directory, &mut normalize)?;
+        *file = open(path, directory, rights)?;
+        check(file, directory, &mut normalize)?;
         // Set only this handle's descriptor. Each descendant is checked separately.
         with_acl(directory, |acl, sid| {
             let mut descriptor = SECURITY_DESCRIPTOR::default();
@@ -401,7 +414,7 @@ pub(super) fn secure(path: &Path, directory: bool) -> Result<()> {
             }
             Ok(())
         })?;
-        if !check(&file, directory, &mut normalize)? || normalize {
+        if !check(file, directory, &mut normalize)? || normalize {
             return Err("Cannot verify private permissions".into());
         }
     }

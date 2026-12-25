@@ -103,7 +103,8 @@ jobs:
       # THIRD-PARTY-NOTICES.txt must match Cargo.lock, and every shipped
       # dependency's licence must be on the MPL-compatible allowlist.
       - run: cargo xtask notices --check
-      - run: cargo build --release --locked
+      - id: build
+        run: cargo build --release --locked
       # The nightly fuzz targets build this library, which lists the app's
       # modules a second time. Compile it here so a new module cannot break them.
       - if: runner.os == 'Linux'
@@ -114,26 +115,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
-          dbus-run-session -- bash -ec '
-            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
-            xvfb-run -a cargo xtask smoke
-          '
       - if: runner.os == 'macOS'
         run: |
           cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
-          cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
-          cargo xtask smoke
-      # The two timing tests run on their own: other tests running beside them skew the clock.
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
       - if: runner.os == 'Windows'
         run: |
           cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
-          cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
-          cargo xtask smoke
+      # The next two steps run also after a failed test above, so that one run
+      # reports all tests. The job stays failed.
+      # The two timing tests run on their own: other tests running beside them skew the clock.
+      - name: Timing tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+      - name: Vault tests and smoke test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            dbus-run-session -- bash -ec '
+              eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+              cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
+              xvfb-run -a cargo xtask smoke
+            '
+          else
+            cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
+            cargo xtask smoke
+          fi
       # The app in a program of its own, ended by the signal of a shutdown just after
       # something was written in a draft. Another program then looks for the draft.
       # This and the pictures below also run after a failed test above: they do not

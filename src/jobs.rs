@@ -145,6 +145,9 @@ struct NotNow {
     /// In seconds.
     pause: u64,
     challenge: bool,
+    /// Proton refused the request. As the mailbox was just synced, that may be
+    /// about the one message.
+    refused: bool,
 }
 impl std::fmt::Display for NotNow {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -152,6 +155,9 @@ impl std::fmt::Display for NotNow {
     }
 }
 impl std::error::Error for NotNow {}
+fn is_refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<NotNow>().is_some_and(|n| n.refused)
+}
 /// How long to leave the mailbox alone, when an error says so.
 fn pause_after(e: &(dyn std::error::Error + 'static)) -> Option<u64> {
     let expired = e.is::<crate::store::TerminalError>();
@@ -160,7 +166,7 @@ fn pause_after(e: &(dyn std::error::Error + 'static)) -> Option<u64> {
 /// The same when the server said so beside its answers.
 fn unless_busy(told: &Value) -> Result<()> {
     match told["busy"].as_u64() {
-        Some(pause) => Err(Box::new(NotNow { why: "The mail server is busy.".into(), pause, challenge: false })),
+        Some(pause) => Err(Box::new(NotNow { why: "The mail server is busy.".into(), pause, challenge: false, refused: false })),
         None => Ok(()),
     }
 }
@@ -565,7 +571,8 @@ fn checked(v: Value) -> Result<Value> {
             return Err(Box::new(Offline(crate::i18n::tr_str(e))));
         }
         if let Some(pause) = v["pause"].as_u64() {
-            return Err(Box::new(NotNow { why: crate::i18n::tr_str(e), pause, challenge: v["challenge"] == true }));
+            let (challenge, refused) = (v["challenge"] == true, v["refused"] == true);
+            return Err(Box::new(NotNow { why: crate::i18n::tr_str(e), pause, challenge, refused }));
         }
         if v["declined"] == true {
             return Err(Box::new(Declined(crate::i18n::tr_str(e))));
@@ -2989,6 +2996,7 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
 /// An error means that the server is away or busy, or Bareed closes.
 fn ask_for_the_rest(s: &Store, account: &str) -> Result<()> {
     match read_sizes(s, account) {
+        Ok(false) => return Ok(()),
         // A server that is too slow, away or busy is not asked for more now.
         Err(e) if e.is::<WorkerLost>() || e.is::<Offline>() || pause_after(e.as_ref()).is_some() => return Err(e),
         _ => {}
@@ -3003,18 +3011,18 @@ fn ask_for_the_rest(s: &Store, account: &str) -> Result<()> {
 }
 /// Sizes asked for after one sync, so the next one is not held up.
 const SIZES_AT_ONCE: usize = 200;
-/// Asks Microsoft for the sizes it leaves out when it lists mail.
-fn read_sizes(s: &Store, account: &str) -> Result<()> {
+/// Asks Microsoft for the sizes it leaves out when it lists mail. False when
+/// the server was slow.
+fn read_sizes(s: &Store, account: &str) -> Result<bool> {
     let config = s.config(account)?;
     if config["provider"] != "outlook" {
-        return Ok(());
+        return Ok(true);
     }
     let waiting = s.unsized_mail(account, SIZES_AT_ONCE)?;
     if waiting.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
-    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
-    let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
+    let told = ask_microsoft(s, &config, account, "message-sizes", &waiting)?;
     let failed: Vec<String> = failed_of(&told, &waiting).into_iter().map(|w| w.0.clone()).collect();
     let sizes: Vec<_> = waiting
         .into_iter()
@@ -3022,7 +3030,18 @@ fn read_sizes(s: &Store, account: &str) -> Result<()> {
         .collect();
     s.save_sizes(account, &sizes)?;
     s.sizes_failed(account, &failed)?;
-    unless_busy(&told)
+    unless_busy(&told)?;
+    Ok(told["slow"] != true)
+}
+/// Asks about each of these messages, as many at a time as the server had
+/// time for before.
+fn ask_microsoft(s: &Store, config: &Value, account: &str, op: &str, waiting: &[(String, String)]) -> Result<Value> {
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let told = call(s, config, json!({"op":op,"remotes":remotes,"chain":s.asking_chain(account)}))?;
+    if let Some(chain) = told["chain"].as_u64().and_then(|n| u8::try_from(n).ok()) {
+        s.save_asking_chain(account, chain)?;
+    }
+    Ok(told)
 }
 /// The messages, as (ID, remote ID), that the server failed on.
 fn failed_of<'a>(told: &Value, waiting: &'a [(String, String)]) -> Vec<&'a (String, String)> {
@@ -3062,9 +3081,12 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<bool> {
                 away = Some(e);
                 break;
             }
-            // It says nothing about the message.
+            // It says nothing about the message, unless that is refused again
+            // a day later. The others come first until then.
             Err(e) if pause_after(e.as_ref()).is_some() => {
-                if !e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge) {
+                if is_refused(e.as_ref()) {
+                    s.headers_did_not_come(account, &id)?;
+                } else if !e.downcast_ref::<NotNow>().is_some_and(|n| n.challenge) {
                     s.headers_not_now(account, &id)?;
                 }
                 away = Some(e);
@@ -3098,6 +3120,9 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<bool> {
 const NAMES_AT_ONCE: usize = 200;
 const PROTON_NAMES_AT_ONCE: usize = 5;
 const PROTON_PAGES_AT_ONCE: usize = 5;
+/// So many messages with files and without their names tell that Proton's list
+/// has none.
+const NAMELESS: u64 = 20;
 /// No other answer is waited for after this long.
 const NAMES_FOR: Duration = Duration::from_secs(10);
 /// Asks for the names of attachments, never what is in them: plain words find
@@ -3120,8 +3145,7 @@ fn list_file_names(s: &Store, account: &str) -> Result<bool> {
     if proton {
         return list_proton_names(s, &config, account, waiting, Wait::Quick);
     }
-    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
-    let told = match call(s, &config, json!({"op":"file-names","remotes":remotes})) {
+    let told = match ask_microsoft(s, &config, account, "file-names", &waiting) {
         Ok(told) => told,
         Err(e) if e.is::<Offline>() || crate::updating() || pause_after(e.as_ref()).is_some() => return Err(e),
         // The same are asked about after the next sync.
@@ -3152,14 +3176,30 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
         }
         let page = match transport.read().and_then(checked) {
             Ok(page) => page,
-            Err(e) if e.is::<Offline>() || crate::updating() || pause_after(e.as_ref()).is_some() => return Err(e),
             Err(e) => {
-                // Refused, or failing again and again: it goes on without the list.
+                let refused = e.is::<Declined>() || is_refused(e.as_ref());
+                let not_now = pause_after(e.as_ref()).is_some();
+                if e.is::<Offline>() || crate::updating() || not_now && !refused {
+                    return Err(e);
+                }
+                // The message it stopped at may be gone: the folder is begun
+                // once more. Refused again, or failing again and again, it
+                // goes on without the list.
                 let failures = place["failures"].as_u64().unwrap_or(0) + 1;
+                let folder = json!(place["index"].as_u64().unwrap_or(0));
+                let again = refused && place["again"] != folder;
                 place["failures"] = json!(failures);
-                place["done"] = json!(e.is::<Declined>() || failures >= 5);
+                if again {
+                    place["again"] = folder;
+                    place["end"] = json!("");
+                }
+                let done = refused && !again || failures >= 5;
+                place["done"] = json!(done);
                 s.save_names_place(account, &place)?;
-                return Ok(false);
+                if done {
+                    s.files_were_read();
+                }
+                return if not_now { Err(e) } else { Ok(false) };
             }
         };
         s.save_listed_names(account, &page["names"])?;
@@ -3167,9 +3207,9 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
         let (pages, files) = (sum("pages", 1), sum("files", page["files"].as_u64().unwrap_or(0)));
         let named = sum("named", page["names"].as_array().map_or(0, Vec::len) as u64);
         // The newest mail comes first: when none of it has names, none has.
-        let nameless = pages >= PROTON_PAGES_AT_ONCE as u64 && files > 0 && named == 0;
+        let nameless = pages >= PROTON_PAGES_AT_ONCE as u64 && files >= NAMELESS && named == 0;
         let done = page["done"] == true || nameless;
-        place = json!({"index":page["index"],"end":page["end"],"pages":pages,"files":files,"named":named,"done":done});
+        place = json!({"index":page["index"],"end":page["end"],"pages":pages,"files":files,"named":named,"done":done,"again":place["again"]});
         s.save_names_place(account, &place)?;
         if done {
             // What is too old for more counts no longer.
@@ -3201,6 +3241,11 @@ fn list_proton_names(s: &Store, config: &Value, account: &str, waiting: Vec<(Str
     drop(transport);
     s.save_file_names(account, &told)?;
     let Some((id, remote, e)) = stopped else { return Ok(true) };
+    if is_refused(e.as_ref()) {
+        // Others go first for an hour. When it goes on for days while the
+        // mailbox syncs, it is about this message.
+        s.file_names_failed(account, &id, &remote)?;
+    }
     if e.is::<Offline>() || crate::updating() || pause_after(e.as_ref()).is_some() {
         return Err(e);
     }
@@ -3226,7 +3271,12 @@ fn try_a_slow_one(s: &Store, account: &str) -> Result<()> {
     if let Some(id) = s.slow_unjudged(account)? {
         match policy_headers_locked(s, account, &id, None, None, false, Wait::Patient) {
             Ok(_) => s.files_were_read(),
-            Err(e) if e.is::<Offline>() || pause_after(e.as_ref()).is_some() => return Err(e),
+            Err(e) if e.is::<Offline>() || pause_after(e.as_ref()).is_some() => {
+                if is_refused(e.as_ref()) {
+                    s.headers_did_not_come(account, &id)?;
+                }
+                return Err(e);
+            }
             Err(e) if e.is::<GaveWay>() || crate::updating() => {}
             Err(e) if e.is::<Declined>() || e.is::<crate::store::PolicyTargetGone>() => s.headers_did_not_come(account, &id)?,
             Err(e) if e.is::<WorkerLost>() => {

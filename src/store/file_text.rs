@@ -90,6 +90,10 @@ impl Asked {
     /// The server failed, maybe for no fault of the message: others go first.
     pub fn failed(&mut self) {
         self.passed_over();
+        // It was not slow this time.
+        if self.state == Self::SLOW {
+            self.state = 0;
+        }
         self.failures = self.failures.saturating_add(1);
         if self.since == 0 {
             self.since = self.tried;

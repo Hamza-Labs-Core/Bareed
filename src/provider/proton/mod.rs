@@ -24,12 +24,15 @@ impl std::error::Error for HttpStatus {}
 /// prove they are one, in seconds.
 const BUSY: u64 = 60 * 60;
 const CHALLENGED: u64 = 6 * 60 * 60;
+/// Whether Proton refused a request with 403. That is mostly about the session.
+/// When only one message gets it time after time, it is about that one.
+pub(super) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.is::<super::smtp::Permanent>() && e.to_string().starts_with("Proton rejected the request (HTTP 403,")
+}
 /// Whether Proton refuses the sign-in, or Bareed as a whole.
 pub(super) fn refuses_sign_in(e: &(dyn std::error::Error + 'static)) -> bool {
     let text = e.to_string();
-    text == REFUSED
-        || e.is::<super::smtp::Permanent>()
-            && (text.starts_with("Proton sign-in expired") || text.starts_with("Proton rejected the request (HTTP 403,"))
+    text == REFUSED || refused(e) || e.is::<super::smtp::Permanent>() && text.starts_with("Proton sign-in expired")
 }
 /// The names of some files, never what is in them.
 fn names_of(files: &[Value]) -> Value {
@@ -54,8 +57,8 @@ fn listed_names(m: &Value) -> Option<Value> {
 pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<HttpStatus>().map(|s| s.0)
 }
-/// Whether Proton refused only what was asked for. A 403 is about the session,
-/// so it would refuse everything else too.
+/// Whether Proton refused only what was asked for. A 403 is mostly about
+/// the session: `refused` tells.
 pub(super) fn declined(e: &(dyn std::error::Error + 'static)) -> bool {
     e.is::<super::smtp::Permanent>()
         && [400, 404, 422].iter().any(|n| e.to_string().starts_with(&format!("Proton rejected the request (HTTP {n},")))

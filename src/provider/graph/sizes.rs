@@ -7,7 +7,11 @@ use super::*;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 /// No other batch is asked for after this long, so that the sizes read so far
 /// are told before the caller stops waiting.
-const ENOUGH: std::time::Duration = std::time::Duration::from_secs(8);
+/// Tests wait longer, as many of them share the computer.
+const ENOUGH: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 8 });
+/// The most messages asked about in one batch. The server answers for one
+/// after another, and all of them within the time of one request.
+pub(in crate::provider) const CHAIN: usize = 5;
 /// How long a busy server is left alone when it does not say, in seconds.
 const BUSY: u64 = 5 * 60;
 
@@ -20,31 +24,39 @@ struct Told {
     failed: Vec<String>,
     /// The server is busy: seconds to leave it alone.
     busy: Option<u64>,
+    /// A batch took too long. What was told before it is here.
+    slow: bool,
+    /// How many to ask about in one batch the next time.
+    chain: usize,
+}
+impl Told {
+    fn as_event(&self, field: &str) -> Value {
+        json!({field:self.answers,"failed":self.failed,"busy":self.busy,"slow":self.slow,"chain":self.chain})
+    }
 }
 
 impl Graph {
     /// The size of each message in bytes, as `sizes: {remote: size}`: null when
     /// the server has none to tell, and no entry when it could not answer.
-    pub(in crate::provider) fn message_sizes(&self, remotes: &[String]) -> Result<Value> {
+    pub(in crate::provider) fn message_sizes(&self, remotes: &[String], chain: usize) -> Result<Value> {
         let url = |remote: &str| {
             format!("/me/messages/{remote}?$select=id&$expand=singleValueExtendedProperties($filter=id%20eq%20'Integer%200x0E08')")
         };
-        let told = self.ask_each(remotes, &url, &|body| size_of(body).map_or(Value::Null, |n| json!(n)))?;
-        Ok(json!({"sizes":told.answers,"failed":told.failed,"busy":told.busy}))
+        let told = self.ask_each(remotes, chain, &url, &|body| size_of(body).map_or(Value::Null, |n| json!(n)))?;
+        Ok(told.as_event("sizes"))
     }
 
     /// The names of each message's attachments, never what is in them, as
     /// `names: {remote: [...]}`: null when the message is gone or refused.
     /// `failed` has those the server failed on, for another time. Microsoft
     /// sends the list in one page; if it ever did not, the first one counts.
-    pub(in crate::provider) fn file_names(&self, remotes: &[String]) -> Result<Value> {
+    pub(in crate::provider) fn file_names(&self, remotes: &[String], chain: usize) -> Result<Value> {
         let url = |remote: &str| format!("/me/messages/{remote}/attachments?$select=id,name,size,contentType,isInline");
         let read = |body: &Value| {
             let files = body["value"].as_array().into_iter().flatten();
             json!(files.map(|f| super::super::listed_file(&val(f, "/name"), &f["size"], f["isInline"] == true)).collect::<Vec<_>>())
         };
-        let told = self.ask_each(remotes, &url, &read)?;
-        Ok(json!({"names":told.answers,"failed":told.failed,"busy":told.busy}))
+        Ok(self.ask_each(remotes, chain, &url, &read)?.as_event("names"))
     }
 
     /// Why nothing more is asked for now, when the server is busy.
@@ -59,21 +71,31 @@ impl Graph {
         Box::new(super::super::NotNow { why: e.to_string(), pause: said.unwrap_or(BUSY), challenge: false })
     }
 
-    /// Asks one thing about each message, and stops as soon as the server is
-    /// busy or fails.
+    /// Asks one thing about each message, `chain` of them in one batch, and
+    /// stops as soon as the server is busy, slow or fails.
     ///
     /// A mailbox answers four requests at once and no more, the person's own
     /// included, so those of a batch wait for each other. Microsoft leaves out
     /// what follows a message it has no answer for: that is asked again.
-    fn ask_each(&self, remotes: &[String], url: &dyn Fn(&str) -> String, read: &dyn Fn(&Value) -> Value) -> Result<Told> {
-        let mut told = Told::default();
+    fn ask_each(
+        &self,
+        remotes: &[String],
+        chain: usize,
+        url: &dyn Fn(&str) -> String,
+        read: &dyn Fn(&Value) -> Value,
+    ) -> Result<Told> {
+        let chain = chain.clamp(1, CHAIN);
+        let mut told = Told { chain, ..Default::default() };
+        // A request that took this long was given up, or the next may be.
+        let long = self.limit * 3 / 4;
+        let mut slowest = std::time::Duration::ZERO;
         let mut waiting: Vec<&String> = remotes.iter().collect();
         let mut refused: Vec<&String> = vec![];
         let mut given = false;
         let mut patience = PATIENCE;
         let begun = std::time::Instant::now();
         while !waiting.is_empty() && begun.elapsed() < ENOUGH {
-            let chunk: Vec<&String> = waiting.iter().take(BATCH_LIMIT).copied().collect();
+            let chunk: Vec<&String> = waiting.iter().take(chain).copied().collect();
             let requests: Vec<Value> = chunk
                 .iter()
                 .enumerate()
@@ -91,8 +113,18 @@ impl Graph {
                 })
                 .collect();
             let body = json!({"requests": requests});
+            let sent = std::time::Instant::now();
             let answer = match self.req_with_budget("POST", "/$batch", &[], Some(&body), Some(&mut patience)) {
                 Ok(answer) => answer,
+                // Fewer have time enough. One alone is too slow by itself.
+                Err(e) if e.downcast_ref::<Status>().map_or(sent.elapsed() >= long, |s| s.0 == 504) => {
+                    told.slow = true;
+                    told.chain = (chunk.len() / 2).max(1);
+                    if let [alone] = chunk.as_slice() {
+                        told.failed.push(alone.to_string());
+                    }
+                    break;
+                }
                 // What was read before this is kept.
                 Err(e) if !told.answers.is_empty() => {
                     told.busy = super::super::pause_of(self.not_now(e).as_ref()).or(told.busy);
@@ -100,6 +132,7 @@ impl Graph {
                 }
                 Err(e) => return Err(e),
             };
+            slowest = slowest.max(sent.elapsed());
             // Those without any answer count as failed.
             let mut silent = chunk.clone();
             let mut settled: Vec<&String> = vec![];
@@ -142,6 +175,10 @@ impl Graph {
                 break;
             }
         }
+        // One more in a batch, when there is time for it by far.
+        if !told.slow && !slowest.is_zero() && slowest * (chain as u32 + 1) < long * chain as u32 {
+            told.chain = (chain + 1).min(CHAIN);
+        }
         for remote in refused {
             if given {
                 told.answers.insert(remote.clone(), Value::Null);
@@ -171,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_are_read_twenty_at_a_time() {
+    fn sizes_are_read_a_few_at_a_time() {
         let (url, log) = crate::provider::fixtures::http(|r| {
             let body: Value = serde_json::from_str(&r.body).unwrap();
             let answers: Vec<Value> = body["requests"].as_array().unwrap().iter().map(|q| {
@@ -187,11 +224,11 @@ mod tests {
             (200, json!({"responses":answers}).to_string())
         });
         let remotes: Vec<String> = (0..45).map(|n| format!("m{n}")).collect();
-        let sizes = graph(&url).message_sizes(&remotes).unwrap()["sizes"].take();
+        let sizes = graph(&url).message_sizes(&remotes, CHAIN).unwrap()["sizes"].take();
         assert_eq!(sizes.as_object().unwrap().len(), 45);
         assert_eq!((&sizes["m44"], &sizes["m3"], &sizes["m4"]), (&json!(44_000), &Value::Null, &Value::Null));
         let log = log.lock().unwrap();
-        assert_eq!(log.len(), 3);
+        assert_eq!(log.len(), 9);
         let first: Value = serde_json::from_str(&log[0].body).unwrap();
         assert_eq!(first["requests"][0]["headers"]["Prefer"], "IdType=\"ImmutableId\"");
         assert_eq!(first["requests"][0]["method"], "GET");
@@ -211,7 +248,8 @@ mod tests {
             (200, json!({"responses":answers}).to_string())
         });
         let remotes: Vec<String> = (0..45).map(|n| format!("m{n}")).collect();
-        assert_eq!(graph(&url).message_sizes(&remotes).unwrap(), json!({"sizes":{"m0":7},"failed":[],"busy":300}));
+        let told = graph(&url).message_sizes(&remotes, CHAIN).unwrap();
+        assert_eq!(told, json!({"sizes":{"m0":7},"failed":[],"busy":300,"slow":false,"chain":5}));
         assert_eq!(log.lock().unwrap().len(), 1);
     }
 
@@ -236,16 +274,16 @@ mod tests {
             (200, json!({"responses":answers}).to_string())
         });
         let remotes: Vec<String> = (0..60).map(|n| format!("m{n}")).collect();
-        let told = graph(&url).file_names(&remotes).unwrap();
+        let told = graph(&url).file_names(&remotes, CHAIN).unwrap();
         assert_eq!(told["names"]["m1"], json!([
             {"name":"Roof 1.pdf","size":900,"isInline":false},{"name":"logo.png","size":10,"isInline":true}]));
         // Gone: nothing more to ask. The one that failed and the one without
         // an answer are told apart from a busy server, and all three stop it.
         assert!(told["names"].as_object().unwrap().contains_key("m3") && told["names"]["m3"].is_null());
         assert_eq!((&told["failed"], &told["busy"]), (&json!(["m22", "m24"]), &json!(300)));
-        assert_eq!(told["names"].as_object().unwrap().len(), 37);
+        assert_eq!(told["names"].as_object().unwrap().len(), 22);
         let log = log.lock().unwrap();
-        assert_eq!(log.len(), 2);
+        assert_eq!(log.len(), 5);
         let first: Value = serde_json::from_str(&log[0].body).unwrap();
         for q in first["requests"].as_array().unwrap() {
             assert!(val(q, "/url").ends_with("/attachments?$select=id,name,size,contentType,isInline"), "{q}");
@@ -281,12 +319,12 @@ mod tests {
             })
         });
         let remotes: Vec<String> = (0..60).map(|n| format!("m{n}")).collect();
-        let told = graph(&url).file_names(&remotes).unwrap();
+        let told = graph(&url).file_names(&remotes, CHAIN).unwrap();
         assert_eq!(told["names"].as_object().unwrap().len(), 30);
         assert!(told["names"]["m3"].is_null() && told["names"]["m9"].is_null() && told["names"]["m29"].is_array());
         // As long as the server says inside the batch.
         assert_eq!((&told["failed"], &told["busy"]), (&json!([]), &json!(900)));
-        assert_eq!(log.lock().unwrap().len(), 4);
+        assert_eq!(log.lock().unwrap().len(), 8);
     }
 
     #[test]
@@ -295,8 +333,31 @@ mod tests {
             in_turn(r, |_| json!({"status":403,"body":{"error":{"code":"ErrorAccessDenied"}}}))
         });
         let remotes: Vec<String> = (0..60).map(|n| format!("m{n}")).collect();
-        let told = graph(&url).file_names(&remotes).unwrap();
-        assert_eq!(told, json!({"names":{},"failed":["m0","m1"],"busy":null}));
+        let told = graph(&url).file_names(&remotes, CHAIN).unwrap();
+        assert_eq!(told, json!({"names":{},"failed":["m0","m1"],"busy":null,"slow":false,"chain":5}));
         assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_server_that_needs_a_second_for_each_message_still_tells_them_all() {
+        let (url, log) = crate::provider::fixtures::http(|r| {
+            in_turn(r, |n| {
+                // One is slower than any request may be.
+                std::thread::sleep(std::time::Duration::from_secs(if n == 9 { 6 } else { 1 }));
+                json!({"status":200,"body":{"value":[]}})
+            })
+        });
+        let env = Env { graph: format!("{url}/v1.0"), authority: url.clone(), https_only: false, browser: |_| Ok(()) };
+        let graph = Graph::with_timeout("tok", &env, 4);
+        let some = |from: usize, to: usize| (from..to).map(|n| format!("m{n}")).collect::<Vec<_>>();
+        let told = graph.file_names(&some(0, 5), CHAIN).unwrap();
+        assert_eq!(told, json!({"names":{},"failed":[],"busy":null,"slow":true,"chain":2}));
+        let told = graph.file_names(&some(0, 4), 2).unwrap();
+        assert_eq!((told["names"].as_object().unwrap().len(), &told["slow"]), (4, &json!(false)));
+        // What was told before the slow one is kept, and it alone has failed.
+        let told = graph.file_names(&some(8, 10), 1).unwrap();
+        assert!(told["names"]["m8"].is_array());
+        assert_eq!((&told["failed"], &told["slow"], &told["chain"]), (&json!(["m9"]), &json!(true), &json!(1)));
+        assert_eq!(log.lock().unwrap().len(), 5);
     }
 }

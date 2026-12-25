@@ -147,7 +147,7 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
         )
         .open(path)?;
     if !directory {
-        meanwhile(true, path);
+        meanwhile(Moment::Opened, path);
     }
     let m = file.metadata()?;
     if m.uid() != unsafe { libc::geteuid() } || (!directory && (!m.is_file() || m.nlink() > 1)) {
@@ -155,6 +155,9 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
     }
     if !directory && m.nlink() == 0 {
         return Err(deleted());
+    }
+    if !directory {
+        meanwhile(Moment::Checked, path);
     }
     no_acl(&file, true)?;
     if file.metadata()?.mode() & 0o7777 != mode {
@@ -173,21 +176,28 @@ fn deleted() -> Box<dyn std::error::Error> {
     std::io::Error::from(std::io::ErrorKind::NotFound).into()
 }
 
-/// For tests: what somebody else does to a file just before it is opened for
-/// the check, or once it is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moment {
+    /// Seen in its folder.
+    Listed,
+    Opened,
+    /// Its links were counted, and its permissions come next.
+    Checked,
+}
+/// For tests: what somebody else does to a file at one moment of its check.
 #[cfg(test)]
 thread_local! {
-    static MEANWHILE: std::cell::Cell<Option<(bool, fn(&Path))>> = const { std::cell::Cell::new(None) };
+    static MEANWHILE: std::cell::Cell<Option<(Moment, fn(&Path))>> = const { std::cell::Cell::new(None) };
 }
 #[cfg(test)]
-fn meanwhile(open: bool, path: &Path) {
-    if let Some((_, act)) = MEANWHILE.get().filter(|(when, _)| *when == open) {
+fn meanwhile(now: Moment, path: &Path) {
+    if let Some((_, act)) = MEANWHILE.get().filter(|(when, _)| *when == now) {
         MEANWHILE.set(None);
         act(path);
     }
 }
 #[cfg(not(test))]
-fn meanwhile(_open: bool, _path: &Path) {}
+fn meanwhile(_now: Moment, _path: &Path) {}
 
 /// Whether there is such a file, which is then private. The database deletes
 /// files of its own while they are looked at: one that is gone by now is no
@@ -197,7 +207,7 @@ pub fn existing_file(path: &Path) -> Result<bool> {
     if !plain(path, false)? {
         return Ok(false);
     }
-    meanwhile(false, path);
+    meanwhile(Moment::Listed, path);
     let Err(error) = secure(path, false) else {
         return Ok(true);
     };
@@ -344,25 +354,25 @@ mod tests {
         fs::hard_link(&a, dir.path().join("b")).unwrap();
         assert!(existing_file(&a).is_err());
     }
-    fn act_meanwhile(open: bool, act: fn(&Path)) {
-        MEANWHILE.set(Some((open, act)));
+    fn act_meanwhile(when: Moment, act: fn(&Path)) {
+        MEANWHILE.set(Some((when, act)));
     }
     /// As the database does right after it was opened, while its folder is checked.
     #[test]
     fn a_file_deleted_while_it_is_checked_is_gone_and_not_foreign() {
-        for open in [false, true] {
+        for when in [Moment::Listed, Moment::Opened] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("mail.rocks");
             directory(&root).unwrap();
             let file = root.join("000012.sst");
             fs::write(&file, b"mail").unwrap();
-            act_meanwhile(open, |path| fs::remove_file(path).unwrap());
-            assert!(!existing_file(&file).unwrap(), "{open}");
-            assert!(MEANWHILE.get().is_none() && !file.exists(), "{open}");
+            act_meanwhile(when, |path| fs::remove_file(path).unwrap());
+            assert!(!existing_file(&file).unwrap(), "{when:?}");
+            assert!(MEANWHILE.get().is_none() && !file.exists(), "{when:?}");
             fs::write(&file, b"mail").unwrap();
-            act_meanwhile(open, |path| fs::remove_file(path).unwrap());
+            act_meanwhile(when, |path| fs::remove_file(path).unwrap());
             database(&root).unwrap();
-            assert!(MEANWHILE.get().is_none() && !file.exists(), "{open}");
+            assert!(MEANWHILE.get().is_none() && !file.exists(), "{when:?}");
         }
     }
     #[test]
@@ -373,20 +383,38 @@ mod tests {
         for other in ["b", "c"] {
             fs::hard_link(&a, dir.path().join(other)).unwrap();
         }
-        act_meanwhile(true, |path| fs::remove_file(path).unwrap());
+        act_meanwhile(Moment::Opened, |path| fs::remove_file(path).unwrap());
         assert!(existing_file(&a).is_err());
         assert!(MEANWHILE.get().is_none() && !a.exists());
     }
-    #[cfg(unix)]
+    /// Later than its links were counted, whether or not its permissions have
+    /// to be changed: outside a private folder, Windows opens it once more.
+    #[test]
+    fn a_file_deleted_late_in_its_check_is_no_error() {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("mail.rocks");
+            fs::create_dir(&root).unwrap();
+            if private {
+                directory(&root).unwrap();
+            }
+            let file = root.join("000012.sst");
+            fs::write(&file, b"mail").unwrap();
+            act_meanwhile(Moment::Checked, |path| fs::remove_file(path).unwrap());
+            existing_file(&file).unwrap();
+            assert!(MEANWHILE.get().is_none() && !file.exists(), "{private}");
+        }
+    }
     #[test]
     fn a_file_replaced_while_it_is_checked_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a");
-        let replaced: [fn(&Path); 2] = [
+        let replaced: &[fn(&Path)] = &[
             |path| {
                 fs::remove_file(path).unwrap();
                 fs::write(path, b"other").unwrap();
             },
+            #[cfg(unix)]
             |path| {
                 fs::remove_file(path).unwrap();
                 std::os::unix::fs::symlink("/etc/hosts", path).unwrap();
@@ -394,7 +422,7 @@ mod tests {
         ];
         for by in replaced {
             fs::write(&a, b"mail").unwrap();
-            act_meanwhile(true, by);
+            act_meanwhile(Moment::Opened, *by);
             assert!(existing_file(&a).is_err());
             assert!(MEANWHILE.get().is_none());
             fs::remove_file(&a).unwrap();

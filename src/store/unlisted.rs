@@ -81,6 +81,18 @@ impl Store {
         self.save_file_names(account, &told)
     }
 
+    /// How many messages the server is asked about in one batch, once a batch
+    /// took too long.
+    pub fn asking_chain(&self, account: &str) -> Option<u8> {
+        self.db.get(key(&["asking-chain", account])).ok().flatten()?.first().copied()
+    }
+    pub fn save_asking_chain(&self, account: &str, chain: u8) -> Result<()> {
+        if self.asking_chain(account) != Some(chain) {
+            self.db.put(key(&["asking-chain", account]), [chain])?;
+        }
+        Ok(())
+    }
+
     /// Leaves the server alone for some time with what nobody waits for.
     pub fn pause_asking(&self, account: &str, seconds: u64) -> Result<()> {
         let pause = i64::try_from(seconds.max(60)).unwrap_or(DAY).saturating_mul(1_000_000).min(DAY);
@@ -303,7 +315,7 @@ mod tests {
         }
         s.pause_asking("a", u64::MAX).unwrap();
         assert!(s.asking_paused("a"));
-        for family in ["asking-paused", "file-names-place", "fileunlisted"] {
+        for family in ["asking-chain", "asking-paused", "file-names-place", "fileunlisted"] {
             assert!(ACCOUNT_FAMILIES.contains(&family), "{family}");
         }
     }
@@ -316,8 +328,13 @@ mod tests {
         s.sizes_failed("a", &["1".to_owned(), "gone".to_owned()]).unwrap();
         assert_eq!(s.unsized_mail("a", 9).unwrap(), [("2".to_owned(), "r2".to_owned())]);
         let earlier = chrono::Utc::now().timestamp_micros() - LET_OTHERS;
-        s.db.put(key(&["sizeless", "a", "1"]), earlier.to_be_bytes()).unwrap();
-        assert_eq!(s.unsized_mail("a", 9).unwrap().len(), 2);
+        for (days, failures, left) in [(1, 9, true), (3, 2, true), (3, 4, false)] {
+            let asked = Asked { tried: earlier, since: earlier - days * DAY, failures, ..Default::default() };
+            s.db.put(key(&["sizeless", "a", "1"]), asked.value()).unwrap();
+            assert_eq!(s.unsized_mail("a", 9).unwrap().len(), 2);
+            s.sizes_failed("a", &["1".to_owned()]).unwrap();
+            assert_eq!(s.db.get(key(&["sizeless", "a", "1"])).unwrap().is_some(), left, "{days} {failures}");
+        }
     }
 
     #[test]

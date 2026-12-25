@@ -2364,24 +2364,12 @@ fn names_in_a_list_count_only_when_all_are_there() {
 fn proton_names_come_with_the_list_of_mail_which_is_gone_through_once() {
     // Seven full pages of All Mail, then Trash and Spam.
     let (base, log) = quiet(|r| {
-        if (r.method.as_str(), r.path.as_str()) != ("POST", "/mail/v4/messages") {
-            return None;
-        }
-        let query: Value = serde_json::from_str(&r.body).unwrap();
-        let from = query["EndID"].as_str().map_or(0, |end| end[1..].parse::<usize>().unwrap() + 1);
-        let to = if query["LabelID"] == "5" { (from + 100).min(620) } else { from };
-        let items: Vec<Value> = (from..to)
-            .map(|n| {
-                let files = json!([{"ID":"f","Name":format!("Roof{n}.pdf"),"Size":9,"MIMEType":"application/pdf","Disposition":"attachment"}]);
-                match n {
-                    0 | 610 => json!({"ID":format!("m{n}"),"NumAttachments":1,"AttachmentsMetadata":files}),
-                    // Proton does not say all of them.
-                    1 | 611 => json!({"ID":format!("m{n}"),"NumAttachments":2,"AttachmentsMetadata":files}),
-                    _ => json!({"ID":format!("m{n}"),"NumAttachments":0}),
-                }
-            })
-            .collect();
-        Some((200, json!({"Messages":items})))
+        page_of(r, 620, |n| {
+            let files = json!([{"ID":"f","Name":format!("Roof{n}.pdf"),"Size":9,"MIMEType":"application/pdf","Disposition":"attachment"}]);
+            // Proton does not say all of the files of two.
+            let count = match n { 0 | 610 => 1, 1 | 611 => 2, _ => 0 };
+            json!({"ID":format!("m{n}"),"NumAttachments":count,"AttachmentsMetadata":files})
+        })
     });
     let (_tmp, store) = quiet_store(&base, 15_000);
     let first = unlisted(&store, "m0", 1);
@@ -2419,6 +2407,82 @@ fn proton_names_are_fetched_a_few_at_a_time_when_the_list_has_none() {
     assert_eq!(asked(&store, &log), (messages(&["m0", "m1", "m2", "m3", "m4"]), 2));
     assert_eq!(asked(&store, &log), (messages(&["m5", "m6"]), 0));
     assert_eq!(asked(&store, &log), (vec![], 0));
+}
+
+/// The page of a list of `total` messages that a request asks for.
+fn page_of(r: &fixtures::Request, total: usize, item: impl Fn(usize) -> Value) -> Option<(u16, Value)> {
+    if (r.method.as_str(), r.path.as_str()) != ("POST", "/mail/v4/messages") {
+        return None;
+    }
+    let query: Value = serde_json::from_str(&r.body).unwrap();
+    let from = query["EndID"].as_str().map_or(0, |end| end[1..].parse::<usize>().unwrap() + 1);
+    let to = if query["LabelID"] == "5" { (from + 100).min(total) } else { from };
+    Some((200, json!({"Messages":(from..to).map(item).collect::<Vec<_>>()})))
+}
+
+#[test]
+fn a_few_messages_without_names_do_not_end_the_way_through_the_list() {
+    let (base, log) = quiet(|r| {
+        page_of(r, 750, |n| {
+            let files = json!([{"ID":"f","Name":format!("Roof{n}.pdf"),"Size":9,"MIMEType":"application/pdf"}]);
+            let count = match n { 510 => 2, 720 => 1, _ => 0 };
+            json!({"ID":format!("m{n}"),"NumAttachments":count,"AttachmentsMetadata":files})
+        })
+    });
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    unlisted(&store, "m510", 500);
+    let old = unlisted(&store, "m720", 800);
+    assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 5], 2));
+    // Three pages more, Trash and Spam.
+    assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 5], 0));
+    assert_eq!(found(&store, "roof720"), [old]);
+}
+
+#[test]
+fn a_refused_page_begins_its_folder_once_more_before_the_list_is_left() {
+    for lasting in [false, true] {
+        let refusals = std::sync::atomic::AtomicUsize::new(0);
+        let (base, log) = quiet(move |r| {
+            let first = refusals.load(std::sync::atomic::Ordering::SeqCst) == 0;
+            if r.path == "/mail/v4/messages" && r.body.contains("m99") && (first || lasting) {
+                refusals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Some((422, json!({"Code":2501})));
+            }
+            page_of(r, 150, |n| {
+                let files = json!([{"ID":"f","Name":format!("Roof{n}.pdf"),"Size":9,"MIMEType":"application/pdf"}]);
+                json!({"ID":format!("m{n}"),"NumAttachments":1,"AttachmentsMetadata":files})
+            })
+        });
+        let (_tmp, store) = quiet_store(&base, 15_000);
+        unlisted(&store, "m120", 1);
+        assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 2], 1));
+        if lasting {
+            assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 2], 1));
+            assert_eq!(asked(&store, &log), (messages(&["m120"]), 0));
+        } else {
+            assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 4], 0));
+        }
+    }
+}
+
+#[test]
+fn a_message_proton_always_refuses_does_not_keep_the_others_waiting() {
+    let (base, log) = quiet(|r| r.path.contains("/messages/no").then(|| (403, json!({"Code":2011}))));
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    store.save_names_place("a", &json!({"done":true})).unwrap();
+    // One without its headers, and three without the names of their files.
+    let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+    let id = unlisted(&store, "no-headers", 1);
+    store.set_attachments("a", &id, "no-headers", files, json!([])).unwrap();
+    unlisted(&store, "no-names", 2);
+    unlisted(&store, "m1", 3);
+    unlisted(&store, "m2", 4);
+    for (paths, left) in [(vec!["no-headers"], 3), (vec!["no-names"], 3), (vec!["m1", "m2"], 1), (vec![], 1)] {
+        assert_eq!(asked(&store, &log), (messages(&paths), left));
+        // The mailbox is left alone after a refusal.
+        assert_eq!(store.asking_paused("a"), paths.first().is_some_and(|p| p.starts_with("no")));
+        store.resume_asking("a");
+    }
 }
 
 #[test]
