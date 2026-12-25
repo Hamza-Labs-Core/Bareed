@@ -119,7 +119,8 @@ jobs:
         run: |
           cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
-      - if: runner.os == 'Windows'
+      - id: windows-tests
+        if: runner.os == 'Windows'
         run: |
           cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
       # The next two steps run also after a failed test above, so that one run
@@ -141,6 +142,21 @@ jobs:
             cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
             cargo xtask smoke
           fi
+      # The tests above draw without a window of the system. This one needs a desktop, but
+      # nobody at it. Like the steps below, it also runs after a failed test above.
+      - name: Open a long folder list in a real window
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows-tests.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          BAREED_REAL_WINDOW: test
+          # The window runs in the thread of a test. It gets the stack it has as a program.
+          RUST_MIN_STACK: "8388608"
+        run: |
+          log="$RUNNER_TEMP/real-window.log"
+          cargo test --release --locked --bin bareed-desktop \
+            a_real_window_stays_as_it_is_when_a_list_opens -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -q 'the real window stayed as it was' "$log"
       # The app in a program of its own, ended by the signal of a shutdown just after
       # something was written in a draft. Another program then looks for the draft.
       # This and the pictures below also run after a failed test above: they do not
