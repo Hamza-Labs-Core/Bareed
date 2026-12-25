@@ -21774,6 +21774,7 @@ fn keeping_the_latest_follows_new_mail_between_passes() {
 
 /// 1,000 rules over 200,000 messages. The first pass goes over every
 /// message once; the next ones only over what changed or has just grown old.
+/// CI runs it on its own: other tests running beside it skew the clock.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "times an optimized build")]
 fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
@@ -21829,10 +21830,9 @@ fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
     // Stopped by a sender's rule: stays. No rule before it: archived.
     assert_eq!(rv_folder(&s, "m000440"), "Inbox", "p440's news stops the later rules");
     assert_eq!(rv_folder(&s, "m001001"), "Archive");
-    // First pass genuinely archives >100k messages across 200k records under
-    // concurrent CI test load (ingest alone is ~70s on shared runners); keep a
-    // generous ceiling for the one-time full move while enforcing tight bounds
-    // on incremental passes.
+    // First pass genuinely archives >100k messages across 200k records on a
+    // shared runner; keep a generous ceiling for the one-time full move while
+    // enforcing tight bounds on incremental passes.
     assert!(first < Duration::from_secs(300), "{first:?}");
     assert!(again < Duration::from_secs(2), "{again:?}");
     assert!(after_new_mail < Duration::from_secs(5), "{after_new_mail:?}");
