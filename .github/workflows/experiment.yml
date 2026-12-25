@@ -12,7 +12,7 @@ jobs:
       matrix:
         variant: [unfixed, fixed]
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       CXXFLAGS: -g0 -O1
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -34,17 +34,41 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
-      - run: cargo test --release --locked --bin bareed-desktop --no-run
+      - name: Compile once
+        timeout-minutes: 80
+        run: |
+          cargo test --release --locked --bin bareed-desktop --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          program=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | .executable' "$RUNNER_TEMP/build.json" | tr -d '\r' | tail -1)
+          test -n "$program"
+          echo "PROGRAM=$(cygpath -u "$program")" >> "$GITHUB_ENV"
       - shell: powershell
         run: ./experiment/screen.ps1
-      - name: The app at scale 1 and 1.5
+      # The compiled program itself: cargo would compile again, as the scale is
+      # one of the settings it watches.
+      - name: Every case, at 100% and 150%
+        timeout-minutes: 65
         run: |
           failed=0
-          for scale in 1 1.5; do
-            export BAREED_EXPERIMENT="$RUNNER_TEMP/shots/$scale" SLINT_SCALE_FACTOR=$scale RUST_MIN_STACK=8388608 MAKTAB_SETTINGS_DIR="$RUNNER_TEMP/shared-$scale"
-            mkdir -p "$BAREED_EXPERIMENT" "$MAKTAB_SETTINGS_DIR"
-            echo "=== scale $scale, ${{ matrix.variant }}"
-            timeout 300 cargo test --release --locked --bin bareed-desktop the_real_app_with_a_long_folder_list -- --nocapture 2>&1 | tee "$BAREED_EXPERIMENT/log.txt" || failed=1
+          for scale in 100 150-by-setting 150; do
+            case $scale in
+              100) setting=1;;
+              150-by-setting) setting=1.5;;
+              150)
+                setting=
+                if ! powershell -NoProfile -ExecutionPolicy Bypass -File experiment/dpi.ps1 -Percent 150; then
+                  echo "::warning::this machine does not take a real 150%"
+                  continue
+                fi
+                sleep 3;;
+            esac
+            for lang in ar en; do
+              export BAREED_EXPERIMENT="$RUNNER_TEMP/shots/$scale-$lang" BAREED_EXPERIMENT_LANG=$lang RUST_MIN_STACK=8388608 MAKTAB_SETTINGS_DIR="$RUNNER_TEMP/shared-$scale-$lang"
+              if [ -n "$setting" ]; then export SLINT_SCALE_FACTOR=$setting; else unset SLINT_SCALE_FACTOR; fi
+              mkdir -p "$BAREED_EXPERIMENT" "$MAKTAB_SETTINGS_DIR"
+              echo "=== $scale, $lang, ${{ matrix.variant }}"
+              timeout -k 10 600 "$PROGRAM" the_real_app_with_a_long_folder_list --nocapture > "$BAREED_EXPERIMENT/log.txt" 2>&1 || { echo "ended with $?"; failed=1; }
+              grep -a "^RESULT\|^MISMATCH\|^monitor\|panicked" "$BAREED_EXPERIMENT/log.txt" | head -150 || true
+            done
           done
           exit $failed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

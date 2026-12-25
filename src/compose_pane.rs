@@ -1684,11 +1684,27 @@ pub fn uninstall_for_test() {
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
 }
 
+// Throwaway: what the experiment with the real window reads.
+#[cfg(test)]
+thread_local! {
+    pub static DRAWN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    pub static TOLD: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+}
+
 /// Installs OS drag-and-drop (`DroppedFile`, `HoveredFile`) and IME (`WindowEvent::Ime`)
 /// hooks on either the main `Desktop` window (`session_override == None`) or a popped-out
 /// `ComposeWindow` (`session_override == Some(id)`).
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
+        #[cfg(test)]
+        if session_override.is_none() {
+            use winit::event::WindowEvent as E;
+            match event {
+                E::RedrawRequested => DRAWN.with(|d| d.set((_win.size().width, _win.size().height))),
+                E::Resized(_) | E::ScaleFactorChanged { .. } | E::Focused(_) | E::Occluded(_) => TOLD.with(|t| t.borrow_mut().push(format!("{event:?}"))),
+                _ => {}
+            }
+        }
         crate::physical_key::note(event);
         // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
         // The ribbon letters that shows must not wait for the user to come back.
