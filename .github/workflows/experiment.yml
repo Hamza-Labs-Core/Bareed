@@ -36,13 +36,15 @@ jobs:
         timeout-minutes: 20
         run: |
           bad=0
+          # Each for the reason it is there for, not for any other.
           for name in no_list_or_menu_changes_the_size_of_the_window_or_of_its_content \
               a_folder_is_chosen_from_a_long_list_inside_the_window a_real_window_stays_as_it_is_when_a_list_opens; do
             log="$RUNNER_TEMP/$name.log"
             code=0; cargo test --release --locked --bin bareed-desktop "$name" -- --nocapture > "$log" 2>&1 || code=$?
             echo "=== $name ended with $code"
             grep -a -A3 "panicked at\|^test result\|^before" "$log" || true
-            if [ $code = 0 ] || ! grep -aq "panicked at" "$log"; then echo "::error::$name did not fail as it should"; bad=1; fi
+            case $name in a_real*) why="the dialog moved";; *) why=" in a window of ";; esac
+            if [ $code = 0 ] || ! grep -aq "$why" "$log"; then echo "::error::$name did not fail as it should"; bad=1; fi
           done
           # What Slint does with rows without a place is the same with and without the fix.
           cargo test --release --locked --bin bareed-desktop hidden_rows_without_a_place -- --nocapture || bad=1
