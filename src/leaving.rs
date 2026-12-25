@@ -8,7 +8,10 @@ use crate::{
 use slint::{CloseRequestResponse, ComponentHandle, Timer};
 use std::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -35,19 +38,40 @@ thread_local! {
     pub static GONE: RefCell<Vec<Leave>> = const { RefCell::new(Vec::new()) };
 }
 
-static FILE_SAVES: AtomicUsize = AtomicUsize::new(0);
-/// A "Save as" window is open, or its file waits to be written or is being written.
-pub struct FileSave;
+thread_local! {
+    /// How many there are of `FileSave`. Other threads give theirs back here.
+    static FILE_SAVES: Arc<AtomicUsize> = Arc::default();
+    /// The user closes the main window, not the system at the end of the session.
+    static USER_CLOSES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A window of the system for files is open, or a file that was chosen in one waits to
+/// be written or is being written. Begun on the thread of the windows, over any of them.
+pub struct FileSave(Arc<AtomicUsize>);
 impl FileSave {
     pub fn begin() -> Self {
-        FILE_SAVES.fetch_add(1, Ordering::AcqRel);
-        FileSave
+        let count = FILE_SAVES.with(Arc::clone);
+        count.fetch_add(1, Ordering::AcqRel);
+        FileSave(count)
     }
 }
 impl Drop for FileSave {
     fn drop(&mut self) {
-        FILE_SAVES.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Whether there is a `FileSave`. No window may be hidden under its window for files:
+/// macOS would never tell that it closed, and everything would wait for it forever.
+pub fn choosing_file() -> bool {
+    FILE_SAVES.with(|count| count.load(Ordering::Acquire) != 0)
+}
+
+/// The close button, the keyboard, the tray or the app menu closes the main window next.
+/// Only then may closing again be the answer to "close again to exit now": the end of
+/// the session sends the same request, and nobody chose that.
+pub fn user_closes() {
+    USER_CLOSES.set(true);
 }
 
 /// Whether a save or a send runs or waits for its turn, or a "Save as" window is open.
@@ -55,7 +79,7 @@ impl Drop for FileSave {
 pub fn at_work(ui: &Desktop) -> bool {
     ui.get_busy()
         || crate::pending_writes()
-        || FILE_SAVES.load(Ordering::Acquire) != 0
+        || choosing_file()
         || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
 }
 
@@ -88,6 +112,9 @@ fn form_unsaved(ui: &Desktop) -> bool {
 /// The close button, Alt+F4, the tray and Quit in the app menu.
 pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     let asked_in = compose_pane::quit_asked_in();
+    if !USER_CLOSES.take() {
+        with_state(|w| w.forget_exit_warning());
+    }
     if ui.is_some_and(|ui| may_leave(ui, &Leave::Close, asked_in) != Answer::Go) {
         return CloseRequestResponse::KeepWindowShown;
     }
@@ -169,6 +196,14 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
             bring_forward(ui);
             return Answer::Asked;
         }
+    }
+    // Save was the answer, and what comes of it is not known yet.
+    if SAVING_FIRST.get() && !ui.get_busy() {
+        return Answer::Wait;
+    }
+    if ends_bareed(way) && choosing_file() {
+        wait_for_file(ui);
+        return Answer::Wait;
     }
     if !ui.get_form().is_empty() || ui.get_cat_manage_open() {
         if ui.get_busy() {
@@ -254,8 +289,42 @@ fn later(ui: &Desktop, then: impl FnOnce(&Desktop) + 'static) {
     });
 }
 
+fn ends_bareed(way: &Leave) -> bool {
+    !way.stays_inside() && way.account().is_none()
+}
+
+fn wait_for_file(ui: &Desktop) {
+    ui.set_status(
+        i18n::tr("Finish choosing the file, or wait until it is saved, before closing Bareed.")
+            .into(),
+    );
+    ui.window().set_minimized(false);
+}
+
+/// The answer was given while a window for files was open: goes on after it.
+fn go_after_file(ui: &Desktop, way: Leave) {
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::from_millis(100), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if choosing_file() {
+            go_after_file(&ui, way);
+        } else if form_unsaved(&ui)
+            || compose_pane::check_close_safety(None) != compose_pane::CloseSafety::Safe
+        {
+            // Something was written in the meantime.
+            leave(&ui, way);
+        } else {
+            go(&ui, way);
+        }
+    });
+}
+
 /// Nothing is unsaved any more: does what the user wanted.
 pub fn go(ui: &Desktop, way: Leave) {
+    if ends_bareed(&way) && choosing_file() {
+        wait_for_file(ui);
+        return go_after_file(ui, way);
+    }
     #[cfg(test)]
     {
         GONE.with(|g| g.borrow_mut().push(way.clone()));

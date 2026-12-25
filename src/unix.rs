@@ -33,6 +33,7 @@ pub fn chrome(ui: &Desktop, action: &str) {
             let weak = ui.as_weak();
             Timer::single_shot(Duration::ZERO, move || {
                 if let Some(ui) = weak.upgrade() {
+                    crate::leaving::user_closes();
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                 }
             });

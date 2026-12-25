@@ -911,6 +911,7 @@ fn wire_quit(ui: &Desktop) {
         let weak = weak.clone();
         Timer::single_shot(Duration::ZERO, move || {
             if let Some(ui) = weak.upgrade() {
+                leaving::user_closes();
                 ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
             }
         });
@@ -3130,7 +3131,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_choose_profile({
         let weak = ui.as_weak();
         move || {
-            let Some(path) = rfd::FileDialog::new().pick_folder() else { return };
+            let panel = leaving::FileSave::begin();
+            let picked = rfd::FileDialog::new().pick_folder();
+            drop(panel);
+            let Some(path) = picked else { return };
             if let Some(ui) = weak.upgrade() {
                 leaving::leave(&ui, workspace::Leave::ChooseProfile(path));
             }
@@ -3490,7 +3494,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 .set_parent(&ui.window().window_handle())
                 .pick_file();
             let weak = ui.as_weak();
+            let panel = leaving::FileSave::begin();
             std::thread::spawn(move || {
+                let _panel = panel;
                 use base64::Engine;
                 use std::io::Read;
                 let Some(file) = attachments::block_on(dialog) else {
@@ -3813,7 +3819,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let form = w.form_version;
                 w.attaching += 1;
                 let weak = ui.as_weak();
+                let panel = leaving::FileSave::begin();
                 std::thread::spawn(move || {
+                    let _panel = panel;
                     let result = pictures::guard_insert(|| match dialog {
                         None => pictures::insert(None).map(Some),
                         Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
@@ -3848,8 +3856,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 w.attaching += 1;
                 let (form, (used, count)) = (w.form_version, w.compose_size());
                 let weak = ui.as_weak();
+                let panel = leaving::FileSave::begin();
                 // Files are read here, off the UI thread.
                 std::thread::spawn(move || {
+                    let _panel = panel;
                     let picked = attachments::block_on(dialog).unwrap_or_default();
                     let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
                     let (files, problems) = attachments::read_picked(&paths, used, count);
@@ -4819,7 +4829,7 @@ fn setup_asks(ui: &Desktop, asked: &std::sync::atomic::AtomicBool, tell: bool, p
     use std::sync::atomic::Ordering::Relaxed;
     // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
     let safety = compose_pane::check_close_safety(None);
-    let busy = ui.get_busy();
+    let busy = ui.get_busy() || leaving::choosing_file();
     let idle = app_idle_for_setup(workspace_available(ui), busy, pending, safety);
     if can_close_for_setup(idle, updating()) {
         leaving::go(ui, workspace::Leave::Setup);

@@ -598,6 +598,8 @@ pub struct DraftSession {
     pub bytes: u64,
     pub attaching: usize,
     pub pending_close_after_attach: bool,
+    /// Back to the main window, once no window for files is over this one.
+    pub pending_dock_after_attach: bool,
     pub pending_send_after_attach: Option<PendingSend>,
     pub lifecycle: DraftLifecycle,
     pub last_edit: Instant,
@@ -743,6 +745,7 @@ impl DraftSession {
             bytes,
             attaching: 0,
             pending_close_after_attach: false,
+            pending_dock_after_attach: false,
             pending_send_after_attach: None,
             lifecycle: DraftLifecycle::default(),
             last_edit: Instant::now(),
@@ -1690,6 +1693,9 @@ pub fn uninstall_for_test() {
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
         crate::physical_key::note(event);
+        if session_override.is_none() && matches!(event, winit::event::WindowEvent::CloseRequested) {
+            crate::leaving::user_closes();
+        }
         // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
         // The ribbon letters that shows must not wait for the user to come back.
         if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false)) {
@@ -2855,6 +2861,11 @@ fn close_lists(id: u64) {
 /// discards unsaved work!
 pub fn handle_popout_close_request(id: u64) -> slint::CloseRequestResponse {
     let keep = with_session(id, |s| {
+        // Already asked. Closing again is no answer, also when the draft was
+        // saved in the meantime.
+        if s.discard_confirm {
+            return true;
+        }
         if s.is_frozen() {
             s.status = i18n::tr("Wait for this message to finish sending.").to_owned();
             return true;
@@ -4720,6 +4731,24 @@ fn pick_picture_for_session(id: u64, paste: bool) {
     });
 }
 
+/// The way back to the main window that waited for the files.
+fn dock_after_attach(id: u64) {
+    let docks = with_session(id, |s| {
+        let docks = s.attaching == 0 && s.pending_dock_after_attach;
+        if docks {
+            s.pending_dock_after_attach = false;
+            // Said while it waited, unless something else was said since.
+            if s.status == i18n::tr("Wait for the files to finish attaching.") {
+                s.status.clear();
+            }
+        }
+        docks
+    });
+    if docks == Some(true) {
+        dock_session(id);
+    }
+}
+
 fn finish_files_attach(id: u64, files: Vec<Arc<Picked>>, mut problems: Vec<String>) {
     let mut resume_close = false;
     let mut resume_send: Option<PendingSend> = None;
@@ -4781,6 +4810,7 @@ fn finish_files_attach(id: u64, files: Vec<Arc<Picked>>, mut problems: Vec<Strin
         }
     });
     refresh_session(id);
+    dock_after_attach(id);
     if resume_close {
         trigger_save(id, true);
     } else if let Some(kind) = resume_send {
@@ -4869,6 +4899,7 @@ fn finish_picture_insert_decoded(
         }
     });
     refresh_session(id);
+    dock_after_attach(id);
     if resume_close {
         trigger_save(id, true);
     } else if let Some(kind) = resume_send {
@@ -5016,6 +5047,19 @@ pub(crate) fn pop_out_session(id: u64) {
 }
 
 fn dock_session(id: u64) {
+    let waits = with_session(id, |s| {
+        // On macOS nobody would hear from a window for files whose own window
+        // is gone, and the draft would wait for its files forever.
+        s.pending_dock_after_attach = s.window.is_some() && s.attaching > 0;
+        if s.pending_dock_after_attach {
+            s.status = i18n::tr("Wait for the files to finish attaching.").to_owned();
+        }
+        s.pending_dock_after_attach
+    })
+    .unwrap_or(false);
+    if waits {
+        return refresh_session(id);
+    }
     leave_recipient_field(id);
     let win = with_session(id, |s| {
         s.last_chips_rev = 0;

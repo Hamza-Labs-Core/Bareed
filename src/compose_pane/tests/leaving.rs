@@ -134,6 +134,11 @@ impl App {
         self.settle();
     }
     fn close(&self) -> slint::CloseRequestResponse {
+        leaving::user_closes();
+        self.asked_to_close()
+    }
+    /// The request that the end of the session sends: nobody clicked anything.
+    fn asked_to_close(&self) -> slint::CloseRequestResponse {
         let answer = leaving::close_requested(Some(&self.ui));
         self.settle();
         answer
@@ -206,6 +211,115 @@ fn an_open_save_window_counts_as_work() {
     assert!(leaving::still_leaving(&app.ui));
     drop(saving);
     assert!(!leaving::anything_unsaved(&app.ui));
+}
+
+/// The end of the session asks the window to close, perhaps more than once. That is
+/// never an answer, and opens no second question.
+#[test]
+fn a_request_to_close_from_the_system_is_never_an_answer() {
+    let app = App::new();
+    app.typed_folder();
+    assert_eq!(app.close(), KeepWindowShown);
+    let asked = app.ui.get_leave_asked();
+    for _ in 0..3 {
+        assert_eq!(app.asked_to_close(), KeepWindowShown);
+    }
+    assert!(app.ui.get_leave_open());
+    assert_eq!(app.ui.get_leave_asked(), asked, "the same question");
+    // Save was chosen, and it runs, or its answer is about to be shown.
+    app.press(Key::Return);
+    assert!(app.ui.get_busy());
+    for busy in [true, true, false, false] {
+        app.ui.set_busy(busy);
+        assert_eq!(app.asked_to_close(), KeepWindowShown);
+        assert!(!app.ui.get_leave_open(), "no second question");
+        assert_eq!(app.ui.get_form(), "New folder");
+    }
+    // It could not be saved: Bareed stays, as after any other Save.
+    app.pass(2100);
+    assert!(gone().is_empty());
+}
+
+/// The same for the question about drafts.
+#[test]
+fn a_request_to_close_from_the_system_keeps_the_question_about_drafts() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    for _ in 0..3 {
+        assert_eq!(app.asked_to_close(), KeepWindowShown);
+        assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    }
+    assert!(is_open(id) && gone().is_empty() && !app.ui.get_leave_open());
+}
+
+/// Closing again goes ahead while a form is being saved, but only for the user.
+#[test]
+fn only_the_user_can_close_again_over_a_form_that_is_being_saved() {
+    let app = App::new();
+    app.typed_folder();
+    app.ui.set_busy(true);
+    assert_eq!(app.close(), KeepWindowShown);
+    for _ in 0..3 {
+        assert_eq!(app.asked_to_close(), KeepWindowShown);
+    }
+    assert_eq!(app.ui.get_form(), "New folder");
+    assert_eq!(app.close(), HideWindow, "the hint says so");
+}
+
+/// A draft in its own window: its question stays, also when it was saved meanwhile.
+#[test]
+fn closing_a_draft_window_again_is_no_answer() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    pop_out_session(id);
+    assert_eq!(handle_popout_close_request(id), KeepWindowShown);
+    with_session(id, |s| {
+        s.draft_id = Some("d1".into());
+        s.lifecycle.saved_gen = s.lifecycle.edit_gen;
+        assert!(!s.would_lose_content());
+    });
+    assert_eq!(handle_popout_close_request(id), KeepWindowShown);
+    assert_eq!(with_session(id, |s| s.discard_confirm), Some(true));
+}
+
+/// Bareed stays while a window for files is open, and goes on after an answer.
+#[test]
+fn bareed_waits_for_the_window_for_files() {
+    let app = App::new();
+    let panel = leaving::FileSave::begin();
+    for _ in 0..2 {
+        assert_eq!(app.close(), KeepWindowShown);
+        assert!(app.ui.get_status().contains("choosing the file"));
+    }
+    leaving::leave(&app.ui, Leave::Update);
+    leaving::go(&app.ui, Leave::Close);
+    app.pass(700);
+    assert!(gone().is_empty());
+    drop(panel);
+    app.pass(280);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+/// On macOS a window for files is never heard of again when its own window is hidden.
+#[test]
+fn a_draft_goes_back_to_the_main_window_after_its_files() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    pop_out_session(id);
+    let own_window = || with_session(id, |s| s.window.is_some()).unwrap();
+    with_session(id, |s| s.attaching = 2);
+    handle_action(id, "dock", "");
+    assert!(own_window());
+    finish_files_attach(id, vec![], vec![]);
+    assert!(own_window(), "another one is still open");
+    finish_picture_insert(id, Ok(None));
+    assert!(!own_window() && is_open(id));
+    assert_eq!(with_session(id, |s| s.status.clone()), Some(String::new()));
+    // Without files it goes back at once, and never by itself.
+    pop_out_session(id);
+    assert!(own_window());
+    handle_action(id, "dock", "");
+    assert!(!own_window());
 }
 
 /// After "Save as" the file waits in the queue of the jobs. It counts there as well,

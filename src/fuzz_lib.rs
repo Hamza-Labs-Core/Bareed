@@ -106,6 +106,7 @@ pub(crate) fn background(_account: &str, _request: serde_json::Value) -> bool {
 }
 pub(crate) fn update_sign_in_countdown(_ui: &Desktop, _seconds: u64) {}
 mod leaving {
+    pub fn user_closes() {}
     pub fn for_update(_ui: &crate::Desktop) -> bool {
         true
     }

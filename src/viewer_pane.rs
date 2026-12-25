@@ -59,6 +59,9 @@ const MAX_MARKS: usize = 600;
 struct Surface {
     id: u32,
     window: Option<FileWindow>,
+    /// "Save as" is open over this window, and whether it closes after that.
+    panel: bool,
+    closes: bool,
     source: Source,
     /// Which opening this is: answers from an earlier one are dropped.
     run: u64,
@@ -256,6 +259,8 @@ impl Surface {
         Surface {
             id,
             window,
+            panel: false,
+            closes: false,
             source,
             run,
             kind: None,
@@ -911,7 +916,9 @@ pub(crate) fn sync_look() {
 fn action(id: u32, name: &str) {
     let scale = scale_of(id);
     match name {
-        "back" => close(id),
+        "back" => {
+            close(id);
+        }
         "prev" | "next" | "first" | "last" => {
             with_surface(id, |s| {
                 let to = match name {
@@ -1049,12 +1056,21 @@ fn resized(id: u32, width: f32, height: f32) {
     }
 }
 
-fn close(id: u32) {
+/// Closes one preview. A window under an open "Save as" waits for it: on macOS nobody
+/// would hear from that any more. Returns false then.
+fn close(id: u32) -> bool {
+    let waits = with_surface(id, |s| {
+        s.closes = s.panel;
+        s.panel
+    });
+    if waits == Some(true) {
+        return false;
+    }
     let Some(surface) = SURFACES.with(|s| {
         let mut all = s.try_borrow_mut().ok()?;
         all.iter().position(|s| s.id == id).map(|at| all.remove(at))
     }) else {
-        return;
+        return true;
     };
     if let Some(window) = &surface.window {
         let _ = window.hide();
@@ -1063,6 +1079,18 @@ fn close(id: u32) {
         slint::Timer::single_shot(std::time::Duration::from_millis(0), move || drop(surface));
     } else {
         clear_pane();
+    }
+    true
+}
+
+/// "Save as" over this window was answered or cancelled.
+fn panel_ended(id: u32) {
+    let closes = with_surface(id, |s| {
+        s.panel = false;
+        s.closes
+    });
+    if closes == Some(true) {
+        close(id);
     }
 }
 
@@ -1092,8 +1120,11 @@ fn pop_out(id: u32) {
     window.on_find(move |text| find(id, text.as_str()));
     window.on_resized(move |w, h| resized(id, w, h));
     window.window().on_close_requested(move || {
-        close(id);
-        slint::CloseRequestResponse::HideWindow
+        if close(id) {
+            slint::CloseRequestResponse::HideWindow
+        } else {
+            slint::CloseRequestResponse::KeepWindowShown
+        }
     });
     if let Some((ui, _)) = main_window() {
         window.set_dark(ui.get_dark());
@@ -1135,6 +1166,9 @@ fn save(id: u32) {
         return;
     }
     let Some((ui, _)) = main_window() else { return };
+    if window.is_some() && with_surface(id, |s| std::mem::replace(&mut s.panel, true)) != Some(false) {
+        return; // It is open already.
+    }
     let dialog = rfd::AsyncFileDialog::new().set_title(i18n::tr("Save attachment")).set_file_name(&source.name);
     // Started here, on the UI thread (macOS needs that), and awaited on another.
     let dialog = match &window {
@@ -1143,11 +1177,13 @@ fn save(id: u32) {
     };
     let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
-        let Some(file) = attachments::block_on(dialog) else { return };
-        let path = file.path().to_string_lossy().into_owned();
+        let file = attachments::block_on(dialog);
         let _ = slint::invoke_from_event_loop(move || {
             // Until the job in the queue counts by itself.
             let _saving = saving;
+            panel_ended(id);
+            let Some(file) = file else { return };
+            let path = file.path().to_string_lossy().into_owned();
             let mut job = job("save-attachment", &source);
             job["path"] = path.into();
             run_job(job);

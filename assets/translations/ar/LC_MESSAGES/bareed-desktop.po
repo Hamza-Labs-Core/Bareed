@@ -7902,6 +7902,9 @@ msgstr "انتظر حتى ينتهي إرسال هذه الرسالة."
 msgid "Wait for open drafts to finish saving or sending before closing Bareed."
 msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إغلاق بريد."
 
+msgid "Finish choosing the file, or wait until it is saved, before closing Bareed."
+msgstr "أنهِ اختيار الملف، أو انتظر حتى يُحفظ، قبل إغلاق بريد."
+
 msgid "Wait for open drafts to finish saving or sending before removing this account."
 msgstr "انتظر حتى ينتهي حفظ المسودات المفتوحة أو إرسالها قبل إزالة هذا الحساب."
 
