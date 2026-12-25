@@ -340,15 +340,23 @@ mod tests {
 
     #[test]
     fn a_server_that_needs_a_second_for_each_message_still_tells_them_all() {
+        // The seconds are only added up, so a busy computer changes nothing:
+        // what fits in the time of a request is answered at once, and the rest
+        // long after the request was given up.
+        const LIMIT: u64 = 4;
         let (url, log) = crate::provider::fixtures::http(|r| {
-            in_turn(r, |n| {
-                // One is slower than any request may be.
-                std::thread::sleep(std::time::Duration::from_secs(if n == 9 { 6 } else { 1 }));
-                json!({"status":200,"body":{"value":[]}})
-            })
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            let asked = body["requests"].as_array().unwrap().iter();
+            // One is slower than any request may be.
+            let seconds: u64 = asked.map(|q| if val(q, "/url").contains("/m9/") { 99 } else { 1 }).sum();
+            if seconds > LIMIT {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            in_turn(r, |_| json!({"status":200,"body":{"value":[]}}))
         });
         let env = Env { graph: format!("{url}/v1.0"), authority: url.clone(), https_only: false, browser: |_| Ok(()) };
-        let graph = Graph::with_timeout("tok", &env, 4);
+        // Twice that for the real request, all of it for the computer.
+        let graph = Graph::with_timeout("tok", &env, 2 * LIMIT);
         let some = |from: usize, to: usize| (from..to).map(|n| format!("m{n}")).collect::<Vec<_>>();
         let told = graph.file_names(&some(0, 5), CHAIN).unwrap();
         assert_eq!(told, json!({"names":{},"failed":[],"busy":null,"slow":true,"chain":2}));

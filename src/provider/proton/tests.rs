@@ -2467,7 +2467,18 @@ fn a_refused_page_begins_its_folder_once_more_before_the_list_is_left() {
 
 #[test]
 fn a_message_proton_always_refuses_does_not_keep_the_others_waiting() {
-    let (base, log) = quiet(|r| r.path.contains("/messages/no").then(|| (403, json!({"Code":2011}))));
+    // The keys are unlocked before a message is asked for its headers.
+    let private = test_key("abc").to_armored_string(Default::default()).unwrap();
+    let (base, log) = quiet(move |r| {
+        let keys = json!([{"ID":"key","Primary":1,"Active":1,"PrivateKey":private}]);
+        match r.path.as_str() {
+            "/core/v4/users" => Some((200, json!({"User":{"ID":"user","Keys":keys}}))),
+            "/core/v4/addresses" => Some((200, json!({"Addresses":[{"ID":"address","Email":"test@example.test",
+                "DisplayName":"Test","Order":1,"Status":1,"Send":1,"Keys":keys}]}))),
+            p if p.contains("/messages/no") => Some((403, json!({"Code":2011}))),
+            _ => None,
+        }
+    });
     let (_tmp, store) = quiet_store(&base, 15_000);
     store.save_names_place("a", &json!({"done":true})).unwrap();
     // One without its headers, and three without the names of their files.
