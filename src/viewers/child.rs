@@ -15,6 +15,7 @@ use super::{
     Engine, Facts, Frame, Kind, Mark, Opener, Refusal, Spot, Target, View, DRAW_TIMEOUT, FIND_LIMIT, MAX_BYTES,
     MAX_PIXELS, OPEN_TIMEOUT, TEXT_LIMIT, TEXT_TIMEOUT,
 };
+use super::reading::{Rest, READ_LIMIT, READ_TIMEOUT};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -56,6 +57,7 @@ const HIT: u8 = 3;
 const SELECT: u8 = 4;
 const FIND: u8 = 5;
 const CANCEL: u8 = 6;
+const WORDS: u8 = 7;
 
 /// A message being written: four bytes of length, one of kind, the rest.
 struct Out(Vec<u8>);
@@ -506,6 +508,20 @@ fn answer(
                 put_marks(&mut out, hit);
             }
         }
+        WORDS => {
+            let engine = engine.as_ref()?;
+            match catch_unwind(AssertUnwindSafe(|| engine.words(cancel))).unwrap_or(Err(Refusal::Unreadable)) {
+                Ok((text, rest)) => {
+                    out.flag(true);
+                    out.u8(rest.cut_if(text.len() > READ_LIMIT).code());
+                    out.bytes(clipped(&text, READ_LIMIT).as_bytes());
+                }
+                Err(refusal) => {
+                    out.flag(false);
+                    put_refusal(&mut out, refusal);
+                }
+            }
+        }
         _ => return None,
     }
     Some(out)
@@ -698,6 +714,14 @@ fn shut_in() -> bool {
         let fenced = !told("unfenced") && fence_files();
         if !fenced {
             wall_in();
+        }
+        // No core dump, also where the system hands one to a program of its
+        // own, for which the limit set in `spawn` says nothing. Nobody looks
+        // into this process through /proc either. After the walls, which are
+        // put up through a namespace; the filter lets no one undo it. A test
+        // leaves this out, to see that the walls of another hold without it.
+        if !told("dumpable") {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
         }
         filter_calls(!fenced)
     }
@@ -1008,13 +1032,25 @@ pub struct Options {
     pub closed: Arc<AtomicBool>,
     /// Set once the process is known to be gone.
     pub gone: Arc<AtomicBool>,
+    /// Set when the process ended, or stopped making sense, before it
+    /// answered: it broke on the file, or something else ended it.
+    pub died: Arc<AtomicBool>,
     /// Which engines the process the tests start should have.
     pub mode: &'static str,
+    /// Work nobody waits for: the process gives way to everything else.
+    pub background: bool,
 }
 
 impl Options {
     pub fn new(closed: Arc<AtomicBool>) -> Options {
-        Options { limits: Limits::default(), closed, gone: Arc::new(AtomicBool::new(false)), mode: "real" }
+        Options {
+            limits: Limits::default(),
+            closed,
+            gone: Arc::new(AtomicBool::new(false)),
+            died: Arc::new(AtomicBool::new(false)),
+            mode: "real",
+            background: false,
+        }
     }
 }
 
@@ -1022,6 +1058,9 @@ impl Options {
 pub fn opener(options: Options) -> Opener {
     Box::new(move |kind, name, bytes| {
         let pipes = start(options.mode)?;
+        if let Some(process) = pipes.process.as_ref().filter(|_| options.background) {
+            process.give_way();
+        }
         let limits = options.limits;
         let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;
         let again = Again { options: options.clone(), kind, name: name.to_owned(), bytes, left: std::cell::Cell::new(1) };
@@ -1123,6 +1162,18 @@ pub struct Process {
 }
 
 impl Process {
+    /// Lets every other program have the processor first. One that cannot
+    /// be told so works as usual.
+    fn give_way(&self) {
+        #[cfg(unix)]
+        unsafe {
+            // It leads a group of its own, so this reaches all its threads.
+            libc::setpriority(libc::PRIO_PGRP, self.child.id(), 10);
+        }
+        #[cfg(windows)]
+        jail::give_way(&self.handle);
+    }
+
     /// Ends it now, and anything it started, and waits until it is gone.
     fn end(&mut self) {
         #[cfg(target_os = "macos")]
@@ -1190,6 +1241,10 @@ fn spawn(mode: &str) -> std::io::Result<Pipes> {
     }
     unsafe {
         command.pre_exec(move || {
+            // What it reads is not written to disk when it crashes. On Linux
+            // see `shut_in` too.
+            let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::setrlimit(libc::RLIMIT_CORE, &none);
             #[cfg(target_os = "linux")]
             {
                 // It ends when Bareed does, also when Bareed is killed;
@@ -1331,7 +1386,7 @@ mod jail {
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList,
-        OpenProcess, OpenProcessToken, ResumeThread,
+        OpenProcess, OpenProcessToken, ResumeThread, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
         TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES,
@@ -1755,6 +1810,12 @@ mod jail {
         }
     }
 
+    pub fn give_way(process: &OwnedHandle) {
+        unsafe {
+            SetPriorityClass(process.as_raw_handle(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+    }
+
     pub fn end(process: &OwnedHandle) {
         unsafe {
             TerminateProcess(process.as_raw_handle(), 1);
@@ -1979,6 +2040,7 @@ struct Wire {
     /// Why the process is gone, once it is.
     dead: Option<Refusal>,
     gone: Arc<AtomicBool>,
+    died: Arc<AtomicBool>,
 }
 
 impl Wire {
@@ -1990,6 +2052,13 @@ impl Wire {
         self.to = None;
         end_shared(&self.process);
         self.gone.store(true, Ordering::Relaxed);
+    }
+
+    /// The process ended by itself, or is not to be believed.
+    fn lost(&mut self) -> Refusal {
+        self.died.store(true, Ordering::Relaxed);
+        self.kill(Refusal::Unreadable);
+        Refusal::Unreadable
     }
 
     /// Hands one message to the writing thread. False if the process is gone.
@@ -2037,8 +2106,7 @@ impl Wire {
         let kind = request.0[4];
         self.awaiting.store(true, Ordering::SeqCst);
         if !self.send(request) {
-            self.kill(Refusal::Unreadable);
-            return Err(Refusal::Unreadable);
+            return Err(self.lost());
         }
         let hard = Instant::now() + limit;
         let mut told = false;
@@ -2046,16 +2114,12 @@ impl Wire {
             match self.answers.recv_timeout(Duration::from_millis(20)) {
                 Ok(answer) if answer[0] == kind => return Ok(answer),
                 // An answer to something else: the process is not to be believed.
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.kill(Refusal::Unreadable);
-                    return Err(Refusal::Unreadable);
-                }
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
             if self.unsent.load(Ordering::Relaxed) {
-                self.kill(Refusal::Unreadable);
-                return Err(Refusal::Unreadable);
+                return Err(self.lost());
             }
             if closed.load(Ordering::Relaxed) {
                 self.kill(Refusal::Cancelled);
@@ -2140,7 +2204,7 @@ fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]
             }
         }
     });
-    let mut wire = Wire { to: Some(send), unsent, answers, awaiting, process, dead: None, gone: options.gone.clone() };
+    let mut wire = Wire { to: Some(send), unsent, answers, awaiting, process, dead: None, gone: options.gone.clone(), died: options.died.clone() };
     if listening.is_err() || sending.is_err() {
         wire.kill(Refusal::Unreadable);
         return Err(Refusal::Unreadable);
@@ -2165,7 +2229,8 @@ fn connect(pipes: Pipes, options: &Options, kind: Kind, name: &str, bytes: &[u8]
 }
 
 impl Remote {
-    /// A file opened over pipes that are already there.
+    /// A file opened over pipes that are already there, for the tests.
+    #[cfg(test)]
     pub fn open(pipes: Pipes, options: Options, kind: Kind, name: &str, bytes: Vec<u8>) -> Result<Box<dyn Engine>, Refusal> {
         let limits = options.limits;
         let (wire, facts) = connect(pipes, &options, kind, name, &bytes)?;
@@ -2284,6 +2349,19 @@ impl Engine for Remote {
             Some((hits, more))
         })();
         read.or_else(|| self.distrust().ok()).unwrap_or_default()
+    }
+
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        let answer = self.ask(Out::new(WORDS), READ_TIMEOUT + GRACE, Some(cancel))?;
+        let mut input = In(&answer[1..]);
+        match input.flag() {
+            Some(true) => match (input.u8().and_then(Rest::of), input.text()) {
+                (Some(rest), Some(text)) => Ok((clipped(text, READ_LIMIT).to_owned(), rest.cut_if(text.len() > READ_LIMIT))),
+                _ => self.distrust(),
+            },
+            Some(false) => Err(get_refusal(&mut input).unwrap_or(Refusal::Unreadable)),
+            None => self.distrust(),
+        }
     }
 }
 

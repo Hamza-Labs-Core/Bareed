@@ -6287,7 +6287,8 @@ impl Worker {
                                 ReceivingProvider::Microsoft | ReceivingProvider::Proton
                             )
                             && !policy.has_policy_evidence
-                            && store.show_contact_photos().unwrap_or(true)
+                            && (store.show_contact_photos().unwrap_or(true)
+                                || store.files_await_headers(&job.account, &job.id))
                             && !stale();
                         let enrichment_spawned = if fetch_evidence {
                             spawn_policy_headers_fetch(

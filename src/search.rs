@@ -79,6 +79,15 @@ pub fn normalize(text: &str) -> String {
     out
 }
 
+/// A normalized word as the text of files has it. That is kept in its plainest
+/// form (NFKC, see `viewers::reading`): `m2` for `m²`, and Arabic letters as
+/// they are typed, not as they are drawn.
+pub fn in_files(word: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let plain: String = word.nfkc().collect();
+    crate::body_index::collapse_whitespace(&normalize(&plain))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
     /// Free text: every word must appear in the subject, sender, address, or body.
@@ -143,6 +152,10 @@ impl Filter {
     /// Un-normalized lowercased terms for legacy v1 `"search"` index lookups.
     pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.raw_indexed.iter()
+    }
+    /// Whether free words are asked for, which are looked for inside files too.
+    pub fn searches_words(&self) -> bool {
+        !self.words.is_empty() || self.nested().any(Filter::searches_words)
     }
     /// Whether this filter searches inside message bodies (free words or `body:`).
     pub fn searches_body(&self) -> bool {

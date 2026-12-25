@@ -221,6 +221,32 @@ fn what_is_not_known_yet_is_said_beside_the_results() {
 }
 
 #[test]
+fn a_word_inside_an_attachment_is_marked_in_the_result() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut m = message("Schedule", "Ann", "2026-06-01T09:00:00Z", "<f@x>", "");
+    m["hasAttachments"] = json!(true);
+    m["attachments"] = json!([{"name":"plan.txt","contentBytes":"cG90dGVyeSBvbiBUdWVzZGF5"}]);
+    m["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "f", m, &[]).unwrap();
+    find(&mut v, "All folders", "pottery");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (0, true));
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
+    crate::file_search::round(&|| Some(&v.store), &plain, &|| (), &|| false).unwrap();
+    find(&mut v, "All folders", "");
+    find(&mut v, "All folders", "pottery");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_unread()), (1, false));
+    let row = |v: &View| v.ui.get_rows().row_data(0).unwrap();
+    let shown = |v: &View| crate::bidi::strip_bidi_controls(&row(v).preview).to_string();
+    // The folder is named only where more than one is searched.
+    assert_eq!(shown(&v), "In Inbox · In plan.txt: pottery on Tuesday");
+    assert!(row(&v).marked);
+    find(&mut v, "This folder", "pottery");
+    assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
+}
+
+#[test]
 fn searches_are_saved_renamed_run_and_deleted() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();

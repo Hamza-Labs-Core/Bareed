@@ -2845,6 +2845,7 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
         let _ = read_sizes(s, account);
+        let _ = fetch_headers_for_files(s, account);
     }
     synced
 }
@@ -2867,6 +2868,36 @@ fn read_sizes(s: &Store, account: &str) -> Result<()> {
         .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
         .collect();
     s.save_sizes(account, &sizes)
+}
+/// How long the headers of messages with files are asked for after one sync.
+const HEADERS_FOR: Duration = Duration::from_secs(20);
+/// Fetches the headers of a few messages whose files wait for them, as those
+/// downloaded with an earlier version do: the files are read for the search
+/// only once it is known whether their message is suspicious.
+fn fetch_headers_for_files(s: &Store, account: &str) -> Result<()> {
+    let at_once = match s.config(account)?["provider"].as_str() {
+        Some("outlook") => 10,
+        // Proton sends the whole message with them.
+        Some("proton-native") => 3,
+        _ => return Ok(()),
+    };
+    let since = std::time::Instant::now();
+    let mut judged = false;
+    for id in s.unjudged_mail(account, at_once)? {
+        if crate::updating() || since.elapsed() >= HEADERS_FOR {
+            break;
+        }
+        match policy_headers_locked(s, account, &id, None, None, false) {
+            Ok(_) => judged = true,
+            Err(e) if e.is::<Offline>() || crate::updating() => break,
+            // Others go first the next time.
+            Err(_) => s.headers_did_not_come(account, &id)?,
+        }
+    }
+    if judged {
+        s.files_were_read();
+    }
+    Ok(())
 }
 /// Bareed's own Sent copies, where the server's copy arrived after Bareed
 /// stopped looking for it: Bareed's goes, never the server's.
@@ -4124,12 +4155,20 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Err(crate::i18n::tr("The provider returned an incomplete attachment list.").into());
     };
     crate::attachments::ensure_ids(&mut files);
+    let searched = Store::has_readable_files(&files);
     let count = files.len();
     let skipped = match found.get_mut("skipped").map(Value::take) {
         Some(Value::Array(s)) => s,
         _ => vec![],
     };
     s.set_attachments(account, id, &remote, Value::Array(files), json!(skipped))?;
+    // Files are read for the search only once it is known whether their
+    // message is suspicious. Asked for now, whether contact photos are shown
+    // or not, and after the files are kept, as the answer may never come:
+    // then the search says so, and it is asked for again after a sync.
+    if searched && policy_headers_locked(s, account, id, None, None, false).is_err() {
+        tracing::info!("the headers of a message were not fetched with its files");
+    }
     let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
     for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         note.push(' ');

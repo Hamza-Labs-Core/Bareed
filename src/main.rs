@@ -12,6 +12,7 @@ mod compose;
 mod compose_pane;
 mod compose_recipients;
 mod drop_down;
+mod file_search;
 mod focused;
 mod hijri;
 mod holders;
@@ -603,6 +604,12 @@ fn tell_compose_done(ui: &Desktop) {
 /// The computer shuts down or the user signs out: every open draft goes to Drafts at
 /// once. Whether nothing is missing when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    file_search::make_way();
+    // The thread that reads files may not come to say so itself. After
+    // `make_way` it begins no other.
+    if let Some(store) = DB.with(|db| db.try_borrow().ok().and_then(|db| db.clone())) {
+        let _ = store.reading_ended();
+    }
     // In the middle of a command, the last automatic save is what is left.
     // To wait does not help: that command is further down on this same thread, and goes on
     // only after this returns. Windows asks a second time.
@@ -2809,6 +2816,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             }
                         }
                     }
+                    file_search::run(&indexer, &cancelled);
                 });
                 let settings_store = Arc::downgrade(&store);
                 let settings_ui = ui.as_weak();

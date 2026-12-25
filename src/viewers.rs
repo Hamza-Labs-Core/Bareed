@@ -16,6 +16,7 @@ pub mod engines;
 #[cfg(windows)]
 mod leftovers;
 pub mod msg;
+pub mod reading;
 pub mod text;
 
 /// The largest file Bareed shows.
@@ -533,6 +534,11 @@ pub trait Engine {
     fn find(&self, _query: &str, _cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
         (Vec::new(), false)
     }
+    /// All the words of the file, for the search, and what they lack. See
+    /// [`reading`].
+    fn words(&self, _cancel: &AtomicBool) -> Result<(String, reading::Rest), Refusal> {
+        Ok((String::new(), reading::Rest::All))
+    }
 }
 
 /// Opens a file of a kind. Runs on the engine thread.
@@ -646,6 +652,11 @@ fn engines_room() -> &'static Room {
     ENGINES.get_or_init(|| Room::new(memory_limit(child::physical_memory()), Duration::from_secs(2)))
 }
 
+/// Whether a file is being shown or printed now.
+pub fn any_open() -> bool {
+    engines_room().busy()
+}
+
 impl Room {
     pub const fn new(limit: u64, wait: Duration) -> Room {
         Room { limit, wait, used: Mutex::new(0), freed: Condvar::new() }
@@ -665,6 +676,11 @@ impl Room {
         }
         *used = used.saturating_add(weight);
         Some(Pass { room: self, weight })
+    }
+
+    /// Whether any file is open now.
+    fn busy(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) > 0
     }
 
     /// What the files open now are counted as using.

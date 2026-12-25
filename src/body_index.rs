@@ -35,6 +35,8 @@ pub const BRIEF_TAG_LEN: usize = 8;
 pub const FLAG_TRUNCATED: u8 = 0x10;
 /// Header flag: body had no 3-character trigrams (indexed empty marker).
 pub const FLAG_EMPTY: u8 = 0x20;
+/// Header flag: the record covers the text of the message's files too.
+pub const FLAG_FILES: u8 = 0x40;
 
 /// Computes the 8-byte fingerprint of a raw (already-encrypted) `brief` value.
 /// Because Fernet uses a fresh random IV on every write, any older Bareed build
@@ -60,6 +62,9 @@ pub const MIN_BLOOM_BYTES: usize = 8;
 pub const MAX_BODY_BLOOM_CHARS: usize = 262_144;
 /// Generous unique-trigram cap per message before setting `FLAG_TRUNCATED` (~40 KB max filter).
 pub const MAX_BODY_BLOOM_TRIGRAMS: usize = 32_768;
+/// The same two caps for the text of a message's files.
+pub const MAX_FILE_BLOOM_CHARS: usize = 1 << 20;
+pub const MAX_FILE_BLOOM_TRIGRAMS: usize = 65_536;
 
 /// Pre-initialized HMAC-SHA256 base keyed with the profile's `search_key`,
 /// reusable across thousands of messages without repeating ipad/opad setup.
@@ -233,6 +238,44 @@ pub fn build_body_bloom(
     encode_bloom(base, account, id, &trigrams, truncated, brief_tag)
 }
 
+/// As [`build_body_bloom`], with the text of the message's files, if any were read.
+pub fn build_mail_bloom(
+    base: &SearchHmac,
+    account: &str,
+    id: &str,
+    msg: &Value,
+    files: Option<&str>,
+    brief_tag: [u8; BRIEF_TAG_LEN],
+) -> Vec<u8> {
+    let Some(files) = files.filter(|_| !msg["pendingPurge"].is_string()) else {
+        return build_body_bloom(base, account, id, msg, brief_tag);
+    };
+    let (mut trigrams, cut) =
+        collect_trigrams(&extract_body_text(msg), MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
+    let (more, files_cut) = collect_trigrams(files, MAX_FILE_BLOOM_CHARS, MAX_FILE_BLOOM_TRIGRAMS);
+    trigrams.extend(more);
+    trigrams.sort_unstable();
+    trigrams.dedup();
+    let mut out = encode_bloom(base, account, id, &trigrams, cut || files_cut, brief_tag);
+    if let Some(header) = out.first_mut() {
+        *header |= FLAG_FILES;
+    }
+    out
+}
+
+/// The same record for a message whose summary was written again.
+pub fn retag(mut record: Vec<u8>, brief_tag: [u8; BRIEF_TAG_LEN]) -> Option<Vec<u8>> {
+    bloom_brief_tag(&record)?;
+    let at = if record[0] & FLAG_EMPTY != 0 { 1 } else { 2 };
+    record[at..at + BRIEF_TAG_LEN].copy_from_slice(&brief_tag);
+    Some(record)
+}
+
+/// True if the record covers the text of the message's files.
+pub fn covers_files(record: &[u8]) -> bool {
+    record.first().is_some_and(|header| header & FLAG_FILES != 0)
+}
+
 /// Encodes a set of unique trigrams, truncation flag, and 8-byte encrypted-brief
 /// fingerprint into a compact Bloom record.
 pub fn encode_bloom(
@@ -281,7 +324,7 @@ pub fn encode_bloom(
 }
 
 /// True if `record` is a valid current-version Bloom record (including the empty marker).
-#[inline]
+#[cfg(test)]
 pub fn is_current_bloom(record: &[u8]) -> bool {
     bloom_brief_tag(record).is_some()
 }

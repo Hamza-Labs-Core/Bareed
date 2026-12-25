@@ -116,7 +116,8 @@ mod tests {
             .unwrap();
         (rows.into_iter().map(|e| e.id).collect(), missing)
     }
-    const NO_SIZE: Missing = Missing { indexing: false, sizes: true, files: false };
+    const NO_SIZE: Missing =
+        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
 
     #[test]
     fn mail_of_an_unknown_size_is_told_about_until_the_server_says_it() {
@@ -184,7 +185,7 @@ mod tests {
     fn a_file_name_is_told_about_until_the_files_are_listed() {
         let (_tmp, s) = outlook();
         s.ingest("a", "1", listed("r1"), &[]).unwrap();
-        let no_files = Missing { indexing: false, sizes: false, files: true };
+        let no_files = Missing { files: true, ..Default::default() };
         assert_eq!(find(&s, "filename:roof"), (vec![], no_files));
         assert_eq!(find(&s, "from:bo filename:roof"), (vec![], Missing::default()));
         let files = json!([{"id":"f1","name":"Roof.pdf","size":900}]);
