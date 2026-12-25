@@ -1141,7 +1141,9 @@ fn save(id: u32) {
         Some(window) => dialog.set_parent(&window.window().window_handle()).save_file(),
         None => dialog.set_parent(&ui.window().window_handle()).save_file(),
     };
+    let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
+        let _saving = saving;
         let Some(file) = attachments::block_on(dialog) else { return };
         let path = file.path().to_string_lossy().into_owned();
         let _ = slint::invoke_from_event_loop(move || {
@@ -1210,7 +1212,9 @@ fn save_all_done(save: bool) {
         .set_title(i18n::tr("Save all attachments"))
         .set_parent(&ui.window().window_handle())
         .pick_folder();
+    let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
+        let _saving = saving;
         let Some(folder) = attachments::block_on(dialog) else { return };
         let folder = folder.path().to_owned();
         let (missed, marked) = save_files(&sources, &folder, |source| load(&store, source));

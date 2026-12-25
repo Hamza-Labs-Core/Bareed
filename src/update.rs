@@ -829,7 +829,7 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 if ui.get_form() == "New message" {
                     ui.invoke_submit("Save draft".into());
                 } else if compose == crate::compose_pane::CloseSafety::UnsavedDrafts {
-                    crate::compose_pane::save_all_dirty_for_close(false);
+                    crate::compose_pane::save_all_dirty_for_close(None, false);
                 }
             }
             let weak = ui.as_weak();
@@ -1174,6 +1174,22 @@ fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
     });
 }
 
+/// Restarts Bareed into the downloaded update. Nothing unsaved is open any more.
+pub fn install_now(ui: &Desktop) {
+    if ui.get_update_busy() || STAGED.with(|s| s.borrow().is_none()) {
+        return;
+    }
+    ui.set_update_busy(true);
+    crate::UPDATING.store(true, std::sync::atomic::Ordering::Release);
+    set_status_state(ui, StatusState::Closing);
+    restart(
+        ui,
+        false,
+        crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire),
+        std::time::Instant::now(),
+    );
+}
+
 pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
     ui.set_release_version(CURRENT.into());
     ui.set_updates_enabled(installed);
@@ -1194,15 +1210,10 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
             if STAGED.with(|s| s.borrow().is_none()) {
                 return;
             }
-            ui.set_update_busy(true);
-            crate::UPDATING.store(true, std::sync::atomic::Ordering::Release);
-            set_status_state(&ui, StatusState::Closing);
-            restart(
-                &ui,
-                false,
-                crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire),
-                std::time::Instant::now(),
-            );
+            // The question comes first: nothing can be answered once the update runs.
+            if crate::leaving::for_update(&ui) {
+                install_now(&ui);
+            }
             return;
         }
         check(&ui, manual_cache.clone(), true);

@@ -5,6 +5,7 @@
 mod drop_downs;
 mod empty_clicks;
 mod keys_beside_the_list;
+mod leaving;
 mod recipients;
 mod session_end;
 mod signing;

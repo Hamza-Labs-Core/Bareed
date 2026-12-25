@@ -2200,7 +2200,9 @@ fn command(ui: &crate::Desktop, name: &str) {
                     .set_parent(&ui.window().window_handle())
                     .save_file();
                 let weak = ui.as_weak();
+                let saving = crate::leaving::FileSave::begin();
                 std::thread::spawn(move || {
+                    let _saving = saving;
                     let Some(file) = crate::attachments::block_on(dialog) else {
                         return;
                     };

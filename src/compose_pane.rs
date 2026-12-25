@@ -2022,12 +2022,13 @@ pub fn check_close_safety(account: Option<&str>) -> CloseSafety {
 /// Returns a deterministic snapshot of all currently dirty compose sessions
 /// `(session_id, edit_gen)` so Exit confirmation can detect edits made in a
 /// pop-out window while the main window's exit prompt was open (N12).
-pub fn dirty_fingerprint() -> Vec<(u64, u64)> {
+/// Only the drafts of `account`, if there is one.
+pub fn dirty_fingerprint(account: Option<&str>) -> Vec<(u64, u64)> {
     SESSIONS.with(|s| {
         let mut out: Vec<(u64, u64)> = s
             .borrow()
             .iter()
-            .filter(|d| d.would_lose_content())
+            .filter(|d| account.is_none_or(|a| d.account == a) && d.would_lose_content())
             .map(|d| (d.id, d.lifecycle.edit_gen))
             .collect();
         out.sort_unstable();
@@ -2036,10 +2037,13 @@ pub fn dirty_fingerprint() -> Vec<(u64, u64)> {
 }
 
 /// How many drafts, and how many signatures, have unsaved changes.
-pub fn unsaved_counts() -> (usize, usize) {
+pub fn unsaved_counts(account: Option<&str>) -> (usize, usize) {
     SESSIONS.with(|s| {
         let list = s.borrow();
-        let unsaved = || list.iter().filter(|d| d.would_lose_content());
+        let unsaved = || {
+            list.iter()
+                .filter(|d| account.is_none_or(|a| d.account == a) && d.would_lose_content())
+        };
         let signatures = unsaved().filter(|d| d.is_signature()).count();
         (unsaved().count() - signatures, signatures)
     })
@@ -2047,10 +2051,11 @@ pub fn unsaved_counts() -> (usize, usize) {
 
 /// Triggers a manual save on every dirty idle compose session (used by update
 /// restart and Exit "Save draft"). Returns the number of saves started.
-pub fn save_all_dirty_for_close(close_after_save: bool) -> usize {
+pub fn save_all_dirty_for_close(account: Option<&str>, close_after_save: bool) -> usize {
     let ids: Vec<u64> = SESSIONS.with(|s| {
         s.borrow()
             .iter()
+            .filter(|d| account.is_none_or(|a| d.account == a))
             .filter(|d| d.would_lose_content() && !d.lifecycle.has_active_io() && d.attaching == 0)
             .map(|d| d.id)
             .collect()

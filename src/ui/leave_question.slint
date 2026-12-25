@@ -1,0 +1,126 @@
+// The question about unsaved changes in a form: Save, Keep editing, Discard changes.
+// It lies over the form, which stays as it is. A form that cannot be saved has the
+// last two only.
+import { Colors, Dir, Action } from "widgets.slint";
+
+export component LeaveQuestion inherits FocusScope {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> can-save;
+    /// Counts the questions: a new one can take the place of another.
+    in property <int> asked;
+    /// "save", "keep" or "discard".
+    callback answer(string);
+
+    // The button with the keyboard: 0 Save, 1 Keep editing, 2 Discard changes.
+    property <int> at: root.can-save ? 0 : 1;
+    property <int> moved;
+    // The second click of a double-click must not answer what nobody has read.
+    property <bool> readable;
+    focus-on-click: false;
+    Timer {
+        interval: 500ms;
+        running: !root.readable;
+        triggered => { root.readable = true; }
+    }
+    changed asked => {
+        root.readable = false;
+        root.at = root.can-save ? 0 : 1;
+        root.moved += 1;
+    }
+    function step(back: bool) {
+        if (back) { root.at = root.at == 2 ? 1 : (root.at == 1 && root.can-save) ? 0 : 2; }
+        else { root.at = root.at == 0 ? 1 : root.at == 1 ? 2 : root.can-save ? 0 : 1; }
+        root.moved += 1;
+    }
+    // Nothing below may see a key while the question is open, and a key held down
+    // is no answer.
+    capture-key-pressed(e) => {
+        if (e.text == Key.Tab || e.text == Key.Backtab) {
+            root.step(e.text == Key.Backtab || e.modifiers.shift);
+            return accept;
+        }
+        if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+            root.step((e.text == Key.LeftArrow) != Dir.rtl);
+            return accept;
+        }
+        if (e.text == Key.Escape) {
+            if (!e.repeat) { root.answer("keep"); }
+            return accept;
+        }
+        if ((e.text == Key.Return || e.text == " ") && !e.repeat && !e.modifiers.control && !e.modifiers.alt) {
+            return reject;
+        }
+        return accept;
+    }
+    Rectangle { background: #0006; TouchArea {} }
+    card := Rectangle {
+        width: min(460px, parent.width - 40px);
+        height: heading.height + message.height + 94px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Colors.paper;
+        border-radius: 8px;
+        border-color: Colors.edge;
+        border-width: 1px;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.text;
+        TouchArea {}
+        heading := Text {
+            x: 20px; y: 20px;
+            width: parent.width - 40px;
+            height: self.preferred-height;
+            text: root.title;
+            wrap: word-wrap;
+            color: Colors.ink;
+            font-size: 18px;
+            font-weight: 600;
+            horizontal-alignment: Dir.start;
+        }
+        message := Text {
+            x: 20px; y: heading.y + heading.height + 8px;
+            width: parent.width - 40px;
+            height: self.preferred-height;
+            text: root.text;
+            wrap: word-wrap;
+            color: Colors.body;
+            font-size: 13px;
+            horizontal-alignment: Dir.start;
+        }
+        FlexboxLayout {
+            x: 20px; y: parent.height - 52px;
+            width: parent.width - 40px;
+            height: 32px;
+            flex-direction: Dir.row;
+            flex-wrap: no-wrap;
+            alignment: end;
+            spacing: 8px;
+            if root.can-save: Action {
+                modal: true; primary: true;
+                text: @tr("Save");
+                description: root.title + " " + root.text;
+                property <int> moved: root.moved;
+                init => { if (root.at == 0) { self.focus(); } }
+                changed moved => { if (root.at == 0) { self.focus(); } }
+                trigger => { if (root.readable || !self.hovered) { root.answer("save"); } }
+            }
+            Action {
+                modal: true; primary: !root.can-save;
+                text: @tr("Keep editing");
+                description: root.can-save ? "" : root.title + " " + root.text;
+                property <int> moved: root.moved;
+                init => { if (root.at == 1) { self.focus(); } }
+                changed moved => { if (root.at == 1) { self.focus(); } }
+                trigger => { if (root.readable || !self.hovered) { root.answer("keep"); } }
+            }
+            Action {
+                modal: true;
+                text: @tr("Discard changes");
+                property <int> moved: root.moved;
+                changed moved => { if (root.at == 2) { self.focus(); } }
+                trigger => { if (root.readable || !self.hovered) { root.answer("discard"); } }
+            }
+        }
+    }
+}

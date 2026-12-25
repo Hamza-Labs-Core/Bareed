@@ -493,6 +493,8 @@ mod rules_view;
 mod meetings;
 mod rules_import;
 mod rules_link;
+mod unsaved_form;
+pub use unsaved_form::Leave;
 pub(crate) mod signatures;
 pub(crate) mod sweep;
 pub(crate) mod folders;
@@ -857,6 +859,10 @@ pub struct Workspace {
     exit_unsaved_snapshot: Option<Vec<(u64, u64)>>,
     /// The draft in whose own window Quit was chosen: Keep editing goes back there.
     pub exit_asked_in: Option<u64>,
+    /// What the open question about unsaved drafts stands in the way of.
+    pub leaving: Leave,
+    /// The open form as it was when it was shown.
+    form_base: Option<unsaved_form::FormBase>,
     /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
     pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
@@ -1133,6 +1139,8 @@ impl Workspace {
             compose_recipients: ComposeRecipientState::default(),
             exit_unsaved_snapshot: None,
             exit_asked_in: None,
+            leaving: Leave::Close,
+            form_base: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
             viewport_top: 0.0,
@@ -7061,6 +7069,7 @@ impl Workspace {
         }
         self.editor = Default::default();
         self.form_version += 1;
+        self.form_base = None;
         ui.set_preview_blocks(model(vec![]));
         ui.set_has_quote(false);
         ui.set_busy(false);
@@ -8225,7 +8234,10 @@ impl Workspace {
                         return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
                     }
                     crate::compose_pane::CloseSafety::UnsavedDrafts => {
-                        crate::compose_pane::surface_dirty_draft(Some(&acc.id));
+                        let account = acc.id.clone();
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        self.leaving = Leave::RemoveAccount(account);
+                        self.ask_about_unsaved_drafts(ui);
                         return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
                     }
                     crate::compose_pane::CloseSafety::Safe => {}
@@ -8891,8 +8903,13 @@ impl Workspace {
             let kept_drafts = ui.get_form() == UNSAVED_DRAFTS;
             let own_window = kept_drafts && crate::compose_pane::back_to_own_window(self.exit_asked_in.take());
             ui.set_back_to_draft(kept_drafts && !own_window);
+            let stood_in_the_way = std::mem::take(&mut self.leaving);
             self.close_form(ui);
-            ui.set_status("".into());
+            ui.set_status(if kept_drafts && stood_in_the_way == Leave::Setup {
+                crate::leaving::setup_still_waits().into()
+            } else {
+                "".into()
+            });
             self.refresh(ui)?;
             return Ok(None);
         }
@@ -9241,6 +9258,8 @@ impl Workspace {
                     }
                     crate::compose_pane::CloseSafety::UnsavedDrafts => {
                         crate::compose_pane::surface_dirty_draft(Some(&account));
+                        self.leaving = Leave::RemoveAccount(account);
+                        self.ask_about_unsaved_drafts(ui);
                         return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
                     }
                     crate::compose_pane::CloseSafety::Safe => {
@@ -10205,20 +10224,37 @@ impl Workspace {
     }
     /// The same question as in every Maktab app: save, go on, lose.
     fn ask_about_unsaved_drafts(&mut self, ui: &Desktop) {
-        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint());
-        let (drafts, signatures) = crate::compose_pane::unsaved_counts();
+        let account = self.leaving.account().map(str::to_owned);
+        self.exit_unsaved_snapshot = Some(crate::compose_pane::dirty_fingerprint(account.as_deref()));
+        let (drafts, signatures) = crate::compose_pane::unsaved_counts(account.as_deref());
         // An open list would stay on top of the question.
         crate::drop_down::close_lists(ui.window());
         let save = if drafts == 0 { "Save" } else { "Save draft" };
         self.dialog(ui, UNSAVED_DRAFTS, vec![], None, &[save, "Keep editing", "Discard"]);
-        let title = if drafts == 0 {
-            crate::i18n::tr("Save your signature before closing Bareed?").to_owned()
-        } else {
-            crate::i18n::tr_n(
+        let all = (drafts + signatures) as i64;
+        let title = match (&self.leaving, drafts) {
+            (Leave::RemoveAccount(_), 0) => {
+                crate::i18n::tr("Save your signature before removing this account?").to_owned()
+            }
+            (Leave::RemoveAccount(_), _) => crate::i18n::tr_n(
+                "Save {} draft before removing this account?",
+                "Save {} drafts before removing this account?",
+                all,
+            ),
+            (Leave::Setup | Leave::Update, 0) => {
+                crate::i18n::tr("Save your signature before Bareed updates?").to_owned()
+            }
+            (Leave::Setup | Leave::Update, _) => crate::i18n::tr_n(
+                "Save {} draft before Bareed updates?",
+                "Save {} drafts before Bareed updates?",
+                all,
+            ),
+            (_, 0) => crate::i18n::tr("Save your signature before closing Bareed?").to_owned(),
+            _ => crate::i18n::tr_n(
                 "Save {} draft before closing Bareed?",
                 "Save {} drafts before closing Bareed?",
-                (drafts + signatures) as i64,
-            )
+                all,
+            ),
         };
         ui.set_form_title(title.into());
         ui.set_status(crate::i18n::tr("Unsaved changes will be lost if you discard them.").into());
@@ -10229,17 +10265,19 @@ impl Workspace {
     /// draft in its own window can be written in meanwhile. One that was saved
     /// by itself since then is no reason to ask again.
     fn exit_now(&mut self, ui: &Desktop) -> Result<Option<Value>> {
-        if crate::compose_pane::check_close_safety(None) == crate::compose_pane::CloseSafety::ActiveWork {
-            crate::compose_pane::surface_dirty_draft(None);
+        let account = self.leaving.account().map(str::to_owned);
+        let account = account.as_deref();
+        if crate::compose_pane::check_close_safety(account) == crate::compose_pane::CloseSafety::ActiveWork {
+            crate::compose_pane::surface_dirty_draft(account);
             return Err(crate::i18n::tr(
                 "Wait for open drafts to finish saving or sending before closing Bareed.",
             )
             .into());
         }
-        let unsaved = crate::compose_pane::dirty_fingerprint();
+        let unsaved = crate::compose_pane::dirty_fingerprint(account);
         let asked = self.exit_unsaved_snapshot.as_deref().unwrap_or(&[]);
         if unsaved.iter().any(|draft| !asked.contains(draft)) {
-            crate::compose_pane::surface_dirty_draft(None);
+            crate::compose_pane::surface_dirty_draft(account);
             self.ask_about_unsaved_drafts(ui);
             return Err(crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into());
         }

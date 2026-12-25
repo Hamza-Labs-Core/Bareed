@@ -8505,3 +8505,48 @@ msgstr[2] "نسخ رسالتين إلى {1}"
 msgstr[3] "نسخ {0} رسائل إلى {1}"
 msgstr[4] "نسخ {0} رسالة إلى {1}"
 msgstr[5] "نسخ {0} رسالة إلى {1}"
+
+msgid "Save your signature before Bareed updates?"
+msgstr "هل تريد حفظ توقيعك قبل تحديث بريد؟"
+
+msgid "Save your signature before removing this account?"
+msgstr "هل تريد حفظ توقيعك قبل إزالة هذا الحساب؟"
+
+msgid "Save {} draft before Bareed updates?"
+msgid_plural "Save {} drafts before Bareed updates?"
+msgstr[0] "هل تريد حفظ المسودات قبل تحديث بريد؟"
+msgstr[1] "هل تريد حفظ مسودة واحدة قبل تحديث بريد؟"
+msgstr[2] "هل تريد حفظ مسودتين قبل تحديث بريد؟"
+msgstr[3] "هل تريد حفظ {} مسودات قبل تحديث بريد؟"
+msgstr[4] "هل تريد حفظ {} مسودة قبل تحديث بريد؟"
+msgstr[5] "هل تريد حفظ {} مسودة قبل تحديث بريد؟"
+
+msgid "Save {} draft before removing this account?"
+msgid_plural "Save {} drafts before removing this account?"
+msgstr[0] "هل تريد حفظ المسودات قبل إزالة هذا الحساب؟"
+msgstr[1] "هل تريد حفظ مسودة واحدة قبل إزالة هذا الحساب؟"
+msgstr[2] "هل تريد حفظ مسودتين قبل إزالة هذا الحساب؟"
+msgstr[3] "هل تريد حفظ {} مسودات قبل إزالة هذا الحساب؟"
+msgstr[4] "هل تريد حفظ {} مسودة قبل إزالة هذا الحساب؟"
+msgstr[5] "هل تريد حفظ {} مسودة قبل إزالة هذا الحساب؟"
+
+msgid "Save changes to “{}”?"
+msgstr "هل تريد حفظ التغييرات في «{}»؟"
+
+msgid "Discard changes to “{}”?"
+msgstr "هل تريد تجاهل التغييرات في «{}»؟"
+
+msgid "Bareed is about to close. Unsaved changes will be lost if you discard them."
+msgstr "بريد على وشك أن يُغلق. إذا اخترت التجاهل، فُقدت التغييرات غير المحفوظة."
+
+msgid "Bareed restarts for the update. Unsaved changes will be lost if you discard them."
+msgstr "سيُعاد تشغيل بريد من أجل التحديث. إذا اخترت التجاهل، فُقدت التغييرات غير المحفوظة."
+
+msgid "Bareed Setup is waiting to update Bareed, which closes for it. Unsaved changes will be lost if you discard them."
+msgstr "مثبّت بريد بانتظار التحديث، ويُغلق بريد من أجل ذلك. إذا اخترت التجاهل، فُقدت التغييرات غير المحفوظة."
+
+msgid "Bareed stays open. Setup goes on when your changes are saved or discarded, or cancel it there."
+msgstr "يبقى بريد مفتوحًا. يتابع المثبّت عندما تُحفظ تغييراتك أو تُتجاهل، ويمكنك إلغاؤه من نافذته."
+
+msgid "Bareed is still saving the open form. Wait a moment, or close again to exit now."
+msgstr "ما زال بريد يحفظ النموذج المفتوح. انتظر لحظة، أو أغلقه مرة أخرى للخروج الآن."

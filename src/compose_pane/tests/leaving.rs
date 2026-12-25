@@ -1,0 +1,580 @@
+//! Every way out of Bareed asks about what is not saved (Maktab-Kit#121), and none asks
+//! when there is nothing to lose. All names and mail are made up.
+
+use super::empty_clicks::{desktop, draft, Writing};
+use super::*;
+use crate::leaving::{self, GONE};
+use crate::workspace::{Leave, UNSAVED_DRAFTS};
+use i_slint_backend_testing::{mock_elapsed_time, ElementHandle};
+use slint::platform::{update_timers_and_animations, WindowEvent};
+use slint::CloseRequestResponse::{HideWindow, KeepWindowShown};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+
+/// Bareed with a mailbox, wired as far as these questions need it.
+struct App {
+    ui: Desktop,
+    jobs: CapturedJobList,
+    queues: crate::WorkQueues,
+    work: mpsc::Receiver<crate::Work>,
+    store: Store,
+    _tmp: tempfile::TempDir,
+    _host: HostGuard,
+    _lang: crate::i18n::test_support::ScopedLang,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        crate::STATE.with(|s| s.borrow_mut().take());
+        crate::RULES_UI.with(|c| c.borrow_mut().take());
+        crate::EXIT_CONFIRMED.set(false);
+        gone();
+    }
+}
+
+/// What Bareed did since the last look.
+fn gone() -> Vec<Leave> {
+    GONE.with(|g| std::mem::take(&mut *g.borrow_mut()))
+}
+
+impl App {
+    fn new() -> Self {
+        Self::speaking(crate::i18n::Lang::En)
+    }
+    fn speaking(lang: crate::i18n::Lang) -> Self {
+        let lang = crate::i18n::test_support::ScopedLang::new(lang);
+        ensure_headless_slint();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.seed().unwrap();
+        let ui = desktop();
+        crate::i18n::apply_ui_lang(&ui);
+        let (host, jobs, _) = install_controlled_host(&ui);
+        let ws =
+            Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
+        crate::STATE.with(|s| *s.borrow_mut() = Some(ws));
+        crate::RULES_UI.with(|c| *c.borrow_mut() = Some(ui.as_weak()));
+        crate::EXIT_CONFIRMED.set(false);
+        gone();
+        let (queue, work) = mpsc::sync_channel(16);
+        let queues = crate::WorkQueues {
+            sign_in: queue.clone(),
+            local: queue.clone(),
+            provider: queue.clone(),
+            inspect: queue.clone(),
+            toggles: queue,
+        };
+        leaving::wire(&ui);
+        ui.on_change_field({
+            let weak = ui.as_weak();
+            move |i, value| {
+                let ui = weak.unwrap();
+                crate::with_edit(|w| {
+                    w.handle_compose_field_change(i as usize, value, &ui);
+                });
+            }
+        });
+        ui.on_submit({
+            let (weak, queues) = (ui.as_weak(), queues.clone());
+            move |action| {
+                let ui = weak.unwrap();
+                crate::with_state(|w| {
+                    w.form_submitted(&action);
+                    let result = w.submit(&action, &ui);
+                    crate::dispatch(&queues, w, &ui, result);
+                });
+            }
+        });
+        ui.on_close_category_dialog({
+            let weak = ui.as_weak();
+            move || {
+                let ui = weak.unwrap();
+                crate::with_state(|w| w.close_category_dialog(&ui));
+            }
+        });
+        Self {
+            ui,
+            jobs,
+            queues,
+            work,
+            store,
+            _tmp: tmp,
+            _host: host,
+            _lang: lang,
+        }
+    }
+    fn command(&self, name: &str) {
+        crate::with_state(|w| {
+            let result = w.command(name, &self.ui);
+            crate::dispatch(&self.queues, w, &self.ui, result);
+        });
+        self.settle();
+    }
+    /// The window shows what changed, and new parts of it take the keyboard.
+    fn settle(&self) {
+        for _ in 0..3 {
+            update_timers_and_animations();
+            let _ = ElementHandle::find_by_accessible_label(&self.ui, "Keep editing").count();
+        }
+    }
+    fn pass(&self, milliseconds: u64) {
+        for _ in 0..milliseconds.div_ceil(70) {
+            mock_elapsed_time(Duration::from_millis(70));
+            self.settle();
+        }
+    }
+    fn press(&self, key: impl Into<SharedString>) {
+        let text = key.into();
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        self.settle();
+    }
+    fn close(&self) -> slint::CloseRequestResponse {
+        let answer = leaving::close_requested(Some(&self.ui));
+        self.settle();
+        answer
+    }
+    /// A form that can be saved, with something typed.
+    fn typed_folder(&self) {
+        self.command("New folder");
+        assert_eq!(self.ui.get_form(), "New folder", "{}", self.ui.get_status());
+        self.ui.invoke_change_field(0, "Projects".into());
+        self.settle();
+    }
+    fn typed(&self) -> String {
+        let mut value = String::new();
+        crate::with_state(|w| {
+            value = w
+                .fields
+                .first()
+                .map(|f| f.value.to_string())
+                .unwrap_or_default()
+        });
+        value
+    }
+    fn unsaved_draft(&self, account: &str, subject: &str) -> u64 {
+        let init = DraftInit {
+            subject: "Lunch".into(),
+            ..sample_init(account, "imap")
+        };
+        let id = open_draft(
+            DraftInit {
+                to: "bob@example.test".into(),
+                ..init
+            },
+            None,
+        );
+        handle_field_edited(id, "subject", subject);
+        self.settle();
+        id
+    }
+}
+
+fn is_open(id: u64) -> bool {
+    with_session(id, |_| ()).is_some()
+}
+
+#[test]
+fn a_form_that_was_only_opened_closes_without_a_question() {
+    let app = App::new();
+    assert!(!leaving::anything_unsaved(&app.ui));
+    app.command("New folder");
+    assert_eq!(app.ui.get_form(), "New folder");
+    assert!(!leaving::anything_unsaved(&app.ui));
+    // Typed and taken back is no change either.
+    app.ui.invoke_change_field(0, "Projects".into());
+    assert!(leaving::anything_unsaved(&app.ui));
+    app.ui.invoke_change_field(0, "".into());
+    assert!(!leaving::anything_unsaved(&app.ui));
+    assert_eq!(app.close(), HideWindow);
+    assert!(!app.ui.get_leave_open());
+    assert!(
+        leaving::still_leaving(&app.ui),
+        "the window was told to close"
+    );
+}
+
+/// What the end of the session asks: a running "Save as" counts like a save.
+#[test]
+fn an_open_save_window_counts_as_work() {
+    let app = App::new();
+    let saving = leaving::FileSave::begin();
+    assert!(leaving::still_leaving(&app.ui));
+    drop(saving);
+    assert!(!leaving::anything_unsaved(&app.ui));
+}
+
+#[test]
+fn closing_over_a_changed_form_asks_and_keeps_it() {
+    let app = App::new();
+    app.typed_folder();
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(app.ui.get_leave_open() && app.ui.get_leave_can_save());
+    assert_eq!(app.ui.get_leave_title(), "Save changes to “New folder”?");
+    assert!(
+        app.ui.get_leave_text().contains("about to close"),
+        "{}",
+        app.ui.get_leave_text()
+    );
+    assert_eq!(
+        app.ui.get_form(),
+        "New folder",
+        "the form is still there, under the question"
+    );
+    // Closing once more is no answer.
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(app.ui.get_leave_open());
+
+    app.press(Key::Escape);
+    assert!(!app.ui.get_leave_open());
+    assert_eq!(
+        (app.ui.get_form().as_str(), app.typed().as_str()),
+        ("New folder", "Projects")
+    );
+    assert!(gone().is_empty() && !crate::EXIT_CONFIRMED.get());
+
+    // Save, Keep editing, Discard changes: Tab goes round them, both ways.
+    app.close();
+    for _ in 0..4 {
+        app.press(Key::Tab);
+    }
+    app.press(Key::Return);
+    assert!(!app.ui.get_leave_open(), "Keep editing");
+    assert_eq!(app.typed(), "Projects");
+    app.close();
+    app.press(Key::Backtab);
+    app.press(Key::Return);
+    assert!(app.ui.get_form().is_empty());
+    assert_eq!(gone(), [Leave::Close], "Discard changes goes on by itself");
+    assert!(app.work.try_recv().is_err(), "nothing was saved");
+}
+
+#[test]
+fn save_in_a_form_closes_bareed_only_when_it_is_saved() {
+    let app = App::new();
+    app.typed_folder();
+    app.close();
+    assert!(leaving::still_leaving(&app.ui), "a question is open");
+    app.press(Key::Return);
+    assert!(leaving::still_leaving(&app.ui), "it saves first");
+    let job = app
+        .work
+        .try_recv()
+        .expect("Save has the keyboard first")
+        .request;
+    assert_eq!(
+        (job["op"].as_str(), job["body"]["name"].as_str()),
+        (Some("folder"), Some("Projects"))
+    );
+    app.pass(700);
+    assert!(
+        app.ui.get_busy() && gone().is_empty(),
+        "it is still being saved"
+    );
+    // It could not be saved: Bareed and the form stay.
+    app.ui.set_busy(false);
+    app.pass(2100);
+    assert!(gone().is_empty());
+    assert_eq!(
+        (app.ui.get_form().as_str(), app.typed().as_str()),
+        ("New folder", "Projects")
+    );
+
+    app.close();
+    app.press(Key::Return);
+    assert!(app.work.try_recv().is_ok());
+    crate::with_state(|w| w.close_form(&app.ui));
+    app.pass(200);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+#[test]
+fn a_form_that_is_being_saved_is_waited_for_once() {
+    let app = App::new();
+    app.typed_folder();
+    app.ui.set_busy(true);
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(!app.ui.get_leave_open());
+    assert!(
+        app.ui.get_status().contains("still saving"),
+        "{}",
+        app.ui.get_status()
+    );
+    assert_eq!(app.close(), HideWindow, "closing again goes ahead");
+}
+
+/// A sign-in cannot be kept half way: there is no Save, and Enter is the safe answer.
+#[test]
+fn a_form_that_cannot_be_saved_has_two_answers() {
+    let app = App::new();
+    app.command("Add account");
+    assert!(!app.ui.get_form().is_empty());
+    let form = app.ui.get_form();
+    app.ui.invoke_change_field(0, "ann@example.test".into());
+    app.close();
+    assert!(app.ui.get_leave_open() && !app.ui.get_leave_can_save());
+    assert!(
+        app.ui.get_leave_title().starts_with("Discard changes to"),
+        "{}",
+        app.ui.get_leave_title()
+    );
+    app.press(Key::Return);
+    assert!(!app.ui.get_leave_open());
+    assert_eq!(
+        (app.ui.get_form(), app.typed().as_str()),
+        (form, "ann@example.test")
+    );
+    assert!(gone().is_empty());
+    app.close();
+    app.press(Key::Tab);
+    app.press(Key::Return);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+#[test]
+fn escape_in_a_form_asks_only_about_changes() {
+    let app = App::new();
+    app.command("New folder");
+    app.press(Key::Escape);
+    assert!(app.ui.get_form().is_empty() && !app.ui.get_leave_open());
+
+    app.typed_folder();
+    app.press(Key::Escape);
+    assert!(app.ui.get_leave_open());
+    assert_eq!(app.ui.get_form(), "New folder");
+    app.press(Key::Escape);
+    assert!(!app.ui.get_leave_open());
+    // Still held down from that answer.
+    app.ui
+        .window()
+        .dispatch_event(WindowEvent::KeyPressRepeated {
+            text: Key::Escape.into(),
+        });
+    app.settle();
+    assert!(!app.ui.get_leave_open());
+    assert_eq!(app.typed(), "Projects");
+
+    // The window is closed while that question is open: now it is about Bareed.
+    app.press(Key::Escape);
+    let before = app.ui.get_leave_text();
+    app.close();
+    assert!(app.ui.get_leave_open());
+    assert_ne!(app.ui.get_leave_text(), before);
+    app.press(Key::Escape);
+
+    app.press(Key::Escape);
+    app.press(Key::Backtab);
+    app.press(Key::Return);
+    assert!(app.ui.get_form().is_empty(), "the form closes");
+    assert!(gone().is_empty(), "and Bareed does not");
+}
+
+#[test]
+fn a_double_click_does_not_answer() {
+    let app = App::new();
+    app.typed_folder();
+    app.close();
+    app.ui.click_in("Discard changes");
+    assert!(app.ui.get_leave_open());
+    app.pass(600);
+    app.ui.click_in("Discard changes");
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+#[test]
+fn every_way_out_asks_about_unsaved_drafts() {
+    let app = App::new();
+    let ways = [
+        (Leave::Close, "Save 2 drafts before closing Bareed?"),
+        (Leave::Setup, "Save 2 drafts before Bareed updates?"),
+        (Leave::Update, "Save 2 drafts before Bareed updates?"),
+        (
+            Leave::ChooseProfile("other".into()),
+            "Save 2 drafts before closing Bareed?",
+        ),
+    ];
+    for (way, title) in ways {
+        crate::EXIT_CONFIRMED.set(false);
+        leaving::leave(&app.ui, way.clone());
+        app.settle();
+        assert_eq!(gone(), [way.clone()], "nothing is unsaved");
+        crate::EXIT_CONFIRMED.set(false);
+
+        let drafts = [
+            app.unsaved_draft("sample", "One"),
+            app.unsaved_draft("a1", "Two"),
+        ];
+        assert!(leaving::anything_unsaved(&app.ui));
+        leaving::leave(&app.ui, way.clone());
+        app.settle();
+        assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS, "{way:?}");
+        assert_eq!(app.ui.get_form_title(), title);
+        app.ui.invoke_submit("Keep editing".into());
+        app.settle();
+        assert!(
+            gone().is_empty() && drafts.iter().all(|d| is_open(*d)),
+            "{way:?}"
+        );
+        let waits = app.ui.get_status().contains("Setup goes on");
+        assert_eq!(waits, way == Leave::Setup, "{}", app.ui.get_status());
+
+        leaving::leave(&app.ui, way.clone());
+        app.settle();
+        app.ui.invoke_submit("Discard".into());
+        app.settle();
+        assert_eq!(gone(), [way.clone()]);
+        assert!(!drafts.iter().any(|d| is_open(*d)), "{way:?}");
+    }
+    assert!(app.jobs.borrow().is_empty());
+}
+
+#[test]
+fn an_update_goes_on_when_the_drafts_are_saved() {
+    let app = App::new();
+    assert!(leaving::for_update(&app.ui));
+    let id = app.unsaved_draft("sample", "One");
+    assert!(!leaving::for_update(&app.ui));
+    app.settle();
+    assert!(!app.ui.get_update_busy(), "the question can be answered");
+    app.ui.invoke_submit("Save draft".into());
+    assert_eq!(app.jobs.borrow()[0].2["op"], "draft");
+    app.pass(200);
+    assert!(gone().is_empty());
+    on_job_done(id, "draft", false, Err("disk full".into()));
+    app.pass(200);
+    assert!(
+        gone().is_empty() && is_open(id),
+        "what could not be saved stays"
+    );
+
+    assert!(!leaving::for_update(&app.ui));
+    app.ui.invoke_submit("Save draft".into());
+    on_job_done(id, "draft", false, Ok(json!({"id": "d1", "revision": 1})));
+    app.pass(200);
+    assert_eq!(gone(), [Leave::Update]);
+}
+
+#[test]
+fn removing_an_account_asks_about_its_own_drafts_only() {
+    let app = App::new();
+    let own = app.unsaved_draft("sample", "One");
+    let other = app.unsaved_draft("a1", "Two");
+    app.command("Accounts");
+    crate::with_state(|w| pump_reader(w, &app.ui, &app.store));
+    app.command("Remove account");
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS, "{}", app.ui.get_status());
+    assert_eq!(
+        app.ui.get_form_title(),
+        "Save 1 draft before removing this account?"
+    );
+    app.ui.invoke_submit("Discard".into());
+    app.settle();
+    assert!(!is_open(own) && is_open(other));
+    assert_eq!(
+        app.ui.get_form(),
+        "Remove account",
+        "the usual question follows"
+    );
+    assert_eq!(gone(), [Leave::RemoveAccount("sample".into())]);
+}
+
+#[test]
+fn the_dialog_of_the_categories_asks_too() {
+    let app = App::new();
+    let open = || crate::with_state(|w| w.open_category_dialog(false, &app.ui));
+    open();
+    assert_eq!(app.close(), HideWindow, "nothing was typed");
+    open();
+    app.ui.set_cat_edit_name("Journeys".into());
+    app.settle();
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(app.ui.get_leave_can_save());
+    app.press(Key::Escape);
+    assert_eq!(app.ui.get_cat_edit_name(), "Journeys");
+    // Another one is chosen for editing.
+    assert!(leaving::asks_before_category(&app.ui, "other"));
+    app.settle();
+    app.press(Key::Escape);
+    assert!(app.ui.get_cat_manage_open());
+
+    app.ui.on_save_category({
+        let weak = app.ui.as_weak();
+        move || weak.unwrap().set_cat_edit_name("".into())
+    });
+    app.close();
+    app.press(Key::Return);
+    app.pass(200);
+    assert_eq!(gone(), [Leave::Close]);
+    assert!(!app.ui.get_cat_manage_open());
+}
+
+#[test]
+fn a_waiting_setup_asks_once_and_goes_on_when_nothing_is_unsaved() {
+    let app = App::new();
+    app.typed_folder();
+    let asked = AtomicBool::new(false);
+    let look = || {
+        crate::setup_asks(&app.ui, &asked, false, false);
+        app.settle();
+    };
+    look();
+    assert!(app.ui.get_leave_open());
+    assert!(
+        app.ui.get_leave_text().contains("Setup"),
+        "{}",
+        app.ui.get_leave_text()
+    );
+    app.press(Key::Escape);
+    assert!(
+        app.ui.get_status().contains("Setup goes on"),
+        "{}",
+        app.ui.get_status()
+    );
+    look();
+    assert!(!app.ui.get_leave_open(), "not again and again");
+    assert!(gone().is_empty());
+    app.ui.invoke_submit("Cancel".into());
+    look();
+    assert_eq!(gone(), [Leave::Setup]);
+}
+
+/// The button of the title bar, and Quit in the tray menu.
+#[cfg(unix)]
+#[test]
+fn the_close_button_asks_on_macos_and_linux() {
+    let app = App::new();
+    app.ui.window().on_close_requested({
+        let weak = app.ui.as_weak();
+        move || leaving::close_requested(weak.upgrade().as_ref())
+    });
+    app.unsaved_draft("sample", "One");
+    crate::unix::chrome(&app.ui, "close");
+    app.pass(70);
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+}
+
+#[test]
+fn the_question_is_in_arabic_too() {
+    let app = App::speaking(crate::i18n::Lang::Ar);
+    app.typed_folder();
+    app.close();
+    assert!(
+        app.ui.get_leave_title().contains('«'),
+        "{}",
+        app.ui.get_leave_title()
+    );
+    let place = |name: &str| {
+        let mut found = ElementHandle::find_by_accessible_label(&app.ui, name);
+        found
+            .next()
+            .unwrap_or_else(|| panic!("no {name}"))
+            .absolute_position()
+            .x
+    };
+    let (keep, discard) = (place("متابعة التحرير"), place("تجاهل التغييرات"));
+    assert!(keep > discard, "from right to left");
+}

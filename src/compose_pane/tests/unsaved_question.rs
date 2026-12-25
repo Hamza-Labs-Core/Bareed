@@ -525,7 +525,7 @@ fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
     // Keep editing leaves everything as it was.
     assert_eq!(ws.submit("Keep editing", &ui).unwrap(), None);
     assert!(ui.get_form().is_empty());
-    assert_eq!(unsaved_counts(), (2, 0));
+    assert_eq!(unsaved_counts(None), (2, 0));
 
     // A draft saved by itself meanwhile is no reason to ask again.
     assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
@@ -533,7 +533,7 @@ fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
         s.draft_id = Some("saved-1".into());
         s.lifecycle.saved_gen = s.lifecycle.edit_gen;
     });
-    assert_eq!(unsaved_counts(), (1, 0));
+    assert_eq!(unsaved_counts(None), (1, 0));
     let leave = json!({"op":"exit-app","allowUnsavedDrafts":true});
     assert_eq!(ws.submit("Discard", &ui).unwrap(), Some(leave));
     // One that was written in is.

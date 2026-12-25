@@ -46,6 +46,8 @@ Closing the window closes the app. While it is closed, Bareed does not check for
 
 If you are still writing, Bareed says how many drafts have unsaved changes. **Save draft** saves them all and then closes. **Keep editing** or <kbd>Esc</kbd> goes back to your message. **Discard** closes without the latest changes. If a draft cannot be saved, Bareed stays open. On a Mac, **Quit Bareed** (<kbd>Cmd+Q</kbd>) and **Quit** in the Dock ask the same.
 
+An open form with changes, such as an event or a contact, gets the same kind of question: **Save**, **Keep editing** or **Discard changes**. A form that cannot be saved half way, such as a sign-in, has only the last two. Bareed also asks before it updates, before a waiting setup program closes it, and before it removes an account whose drafts have unsaved changes.
+
 If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once. A file that is still being attached is not included, and neither a draft that waits for your answer about a changed key nor a signature you are editing is saved.
 
 ## Read next

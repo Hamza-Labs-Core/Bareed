@@ -26,6 +26,7 @@ mod system_libraries;
 mod jobs;
 mod junk;
 mod keyboard_layout;
+mod leaving;
 mod list_sort;
 mod lookalike;
 mod physical_key;
@@ -349,7 +350,14 @@ thread_local! {
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
         if let Some(w) = cell.borrow_mut().as_mut() {
+            let ui = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade()));
+            if let Some(ui) = &ui {
+                w.before_work(ui);
+            }
             f(w);
+            if let Some(ui) = &ui {
+                w.after_work(ui);
+            }
             // Every command, pick, sign-in and refresh passes here: send the
             // server rules lists the Rules view queued to load by themselves.
             submit_server_rule_loads(w);
@@ -357,6 +365,13 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
             viewer_pane::follow_selection(|file| w.shows_message(&file.account, &file.kind, &file.id));
         }
     })
+}
+/// `with_state` for what the user changes in the open form.
+fn with_edit(f: impl FnOnce(&mut Workspace)) {
+    with_state(|w| {
+        w.form_edited();
+        f(w);
+    });
 }
 /// Sends the background server rules lists the workspace queued. A list
 /// that can't be queued now is no longer shown as loading: Rules says so.
@@ -874,7 +889,7 @@ fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
 }
 
 fn close_hint(ui: &Desktop) {
-    form_hint(ui, "Save or cancel the open editor before closing Bareed.",
+    form_hint(ui, "Bareed is still saving the open form. Wait a moment, or close again to exit now.",
         "Choose Cancel to close the sign-in form before closing Bareed.");
 }
 
@@ -940,32 +955,26 @@ fn dispatch_held_invite_rsvp(
     }
 }
 
-fn finish_exit_after_save(ui: &Desktop, failures: usize, started: std::time::Instant) {
+fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, started: std::time::Instant) {
     if SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
         || started.elapsed() > Duration::from_secs(30)
     {
-        compose_pane::surface_dirty_draft(None);
+        compose_pane::surface_dirty_draft(way.account());
         ui.set_status(i18n::tr("Save failed").into());
         return;
     }
-    match compose_pane::check_close_safety(None) {
+    match compose_pane::check_close_safety(way.account()) {
         compose_pane::CloseSafety::ActiveWork => {
             let weak = ui.as_weak();
             Timer::single_shot(Duration::from_millis(60), move || {
                 if let Some(ui) = weak.upgrade() {
-                    finish_exit_after_save(&ui, failures, started);
+                    finish_exit_after_save(&ui, way, failures, started);
                 }
             });
         }
-        compose_pane::CloseSafety::Safe => {
-            EXIT_CONFIRMED.with(|c| c.set(true));
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            let _ = ui.hide();
-            let _ = slint::quit_event_loop();
-        }
+        compose_pane::CloseSafety::Safe => leaving::go(ui, way),
         compose_pane::CloseSafety::UnsavedDrafts => {
-            compose_pane::surface_dirty_draft(None);
+            compose_pane::surface_dirty_draft(way.account());
             ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
         }
     }
@@ -975,17 +984,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
     let category_toggle = w.take_last_category_toggle();
     match req {
         Ok(Some(request)) if request["op"] == "exit-save-drafts" => {
+            let way = std::mem::take(&mut w.leaving);
             w.close_form(ui);
             let failures = SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
-            compose_pane::save_all_dirty_for_close(true);
-            finish_exit_after_save(ui, failures, std::time::Instant::now());
+            compose_pane::save_all_dirty_for_close(way.account(), true);
+            finish_exit_after_save(ui, way, failures, std::time::Instant::now());
         }
         Ok(Some(request)) if request["op"] == "exit-app" => {
             // N12: recheck compose sessions right before final exit.
-            let safety = compose_pane::check_close_safety(None);
+            let way = std::mem::take(&mut w.leaving);
+            let safety = compose_pane::check_close_safety(way.account());
             if safety == compose_pane::CloseSafety::ActiveWork {
                 w.close_form(ui);
-                compose_pane::surface_dirty_draft(None);
+                compose_pane::surface_dirty_draft(way.account());
                 ui.set_status(
                     i18n::tr(
                         "Wait for open drafts to finish saving or sending before closing Bareed.",
@@ -998,16 +1009,18 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 && request["allowUnsavedDrafts"] != true
             {
                 w.close_form(ui);
-                compose_pane::surface_dirty_draft(None);
+                compose_pane::surface_dirty_draft(way.account());
+                w.leaving = way;
                 w.confirm_exit_with_unsaved_drafts(ui);
                 return;
             }
-            EXIT_CONFIRMED.with(|c| c.set(true));
             w.close_form(ui);
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            let _ = ui.hide();
-            let _ = slint::quit_event_loop();
+            // The answer was to give the changes up.
+            match way.account() {
+                Some(account) => compose_pane::close_account(account),
+                None => compose_pane::close_all(),
+            }
+            leaving::go(ui, way);
         }
         Ok(Some(request)) => {
             let browser = request["op"] == "account"
@@ -3103,12 +3116,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         });
     });
-    ui.on_choose_profile(|| {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            let result = env::current_exe().and_then(|exe| {
-                maktab_kit::update::command_without_console(exe).arg("--data-dir").arg(path).spawn()
-            });
-            if result.is_ok() { let _ = slint::quit_event_loop(); }
+    leaving::wire(&ui);
+    ui.on_choose_profile({
+        let weak = ui.as_weak();
+        move || {
+            let Some(path) = rfd::FileDialog::new().pick_folder() else { return };
+            if let Some(ui) = weak.upgrade() {
+                leaving::leave(&ui, workspace::Leave::ChooseProfile(path));
+            }
         }
     });
     ui.on_chrome({
@@ -3395,7 +3410,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         worker.clear();
                     }
                 });
-                with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
+                with_edit(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
             }
         }
     });
@@ -3404,7 +3419,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |addr| {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_busy() {
-                    with_state(|w| {
+                    with_edit(|w| {
                         w.add_alias(&addr, &ui);
                     });
                 }
@@ -3416,7 +3431,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |addr| {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_busy() {
-                    with_state(|w| w.remove_alias(&addr, &ui));
+                    with_edit(|w| w.remove_alias(&addr, &ui));
                 }
             }
         }
@@ -3425,7 +3440,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |field_idx, addr| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
+                with_edit(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
             }
         }
     });
@@ -3450,11 +3465,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 return;
             }
             if !choose {
-                with_state(|w| w.set_contact_photo(None, &ui));
+                with_edit(|w| w.set_contact_photo(None, &ui));
                 return;
             }
             let mut pick_token = None;
-            with_state(|w| {
+            with_edit(|w| {
                 pick_token = w.begin_contact_photo_pick(&ui);
             });
             let Some((form_ver, photo_gen)) = pick_token else { return };
@@ -3527,7 +3542,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let sweep_ui = ui.as_weak();
     ui.on_sweep_change(move |kind, val| {
         if let Some(ui) = sweep_ui.upgrade() {
-            with_state(|w| {
+            with_edit(|w| {
                 w.sweep_change(kind.as_str(), val.as_str(), &ui);
             });
         }
@@ -3535,7 +3550,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let rule_opt_ui = ui.as_weak();
     ui.on_rule_option_changed(move || {
         if let Some(ui) = rule_opt_ui.upgrade() {
-            with_state(|w| {
+            with_edit(|w| {
                 w.rule_option_changed(&ui);
             });
         }
@@ -3545,7 +3560,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let idx = i.max(0) as usize;
             let mut query_job: Option<(String, String)> = None;
             let mut next = None;
-            with_state(|w| {
+            with_edit(|w| {
                 query_job = w.handle_compose_field_change(idx, v, &ui);
                 if w.rule_edited(i, &ui).is_some() {
                     next = Some(w.form_version);
@@ -3749,7 +3764,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let weak = ui.as_weak();
                 let send = send.clone();
                 let (view, id) = (w.view_version, w.selected_id());
+                let saving = leaving::FileSave::begin();
                 std::thread::spawn(move || {
+                    let _saving = saving;
                     let Some(file) = attachments::block_on(dialog) else { return };
                     let path = file.path().to_string_lossy().into_owned();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -3811,7 +3828,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if ui.get_form().is_empty() || ui.get_cat_manage_open() {
                 return;
             }
-            with_state(|w| {
+            with_edit(|w| {
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_title(i18n::tr("Attach files"))
                     .set_parent(&ui.window().window_handle())
@@ -3849,7 +3866,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |i| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| w.remove_file(i.max(0) as usize, &ui))
+                with_edit(|w| w.remove_file(i.max(0) as usize, &ui))
             }
         }
     });
@@ -3994,6 +4011,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| {
                     let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
                     if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {
+                        w.form_submitted(&s);
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -4423,7 +4441,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |id| {
             if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
-                with_state(|w| w.start_edit_category(&id, &ui));
+                if !leaving::asks_before_category(&ui, &id) {
+                    with_state(|w| w.start_edit_category(&id, &ui));
+                }
             }
         }
     });
@@ -4697,85 +4717,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.window().on_close_requested({
         let weak = ui.as_weak();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                let asked_in = compose_pane::quit_asked_in();
-                if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
-                let confirmed = EXIT_CONFIRMED.with(Cell::get);
-                let across = |count: fn(&store::Store, &str) -> usize| {
-                    let mut total = 0;
-                    with_state(|w| {
-                        total = DB.with(|db| {
-                            db.borrow().as_ref().map_or(0, |s| w.accounts.iter().map(|a| count(s, &a.id)).sum::<usize>())
-                        });
-                    });
-                    total
-                };
-                // The message on its way is the one in the open form: say so once.
-                if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
-                    let sending = across(store::Store::sending_count);
-                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
-                    let mut warned = false;
-                    with_state(|w| {
-                        warned = w.warn_exit_while_sending(sending, &ui)
-                            || w.warn_exit_while_saving_sent(saving, &ui);
-                    });
-                    if warned {
-                        ui.window().set_minimized(false);
-                        return slint::CloseRequestResponse::KeepWindowShown;
-                    }
-                }
-                if ui.get_form() == workspace::UNSAVED_DRAFTS {
-                    // Already asked.
-                    bring_forward(&ui);
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                if !ui.get_form().is_empty() && !ui.get_busy() {
-                    close_hint(&ui);
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                if !confirmed {
-                    match compose_pane::check_close_safety(None) {
-                        compose_pane::CloseSafety::ActiveWork => {
-                            compose_pane::surface_dirty_draft(None);
-                            ui.set_status(
-                                i18n::tr("Wait for open drafts to finish saving or sending before closing Bareed.").into(),
-                            );
-                            ui.window().set_minimized(false);
-                            return slint::CloseRequestResponse::KeepWindowShown;
-                        }
-                        compose_pane::CloseSafety::UnsavedDrafts => {
-                            compose_pane::surface_dirty_draft(None);
-                            with_state(|w| {
-                                w.exit_asked_in = asked_in;
-                                w.confirm_exit_with_unsaved_drafts(&ui);
-                            });
-                            bring_forward(&ui);
-                            return slint::CloseRequestResponse::KeepWindowShown;
-                        }
-                        compose_pane::CloseSafety::Safe => {}
-                    }
-                }
-                // Like Outlook: closing with mail still waiting in the Outbox asks first.
-                if !confirmed {
-                    let waiting = across(store::Store::unsent_count);
-                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
-                    let mut warned = false;
-                    with_state(|w| {
-                        warned = w.confirm_exit_with_outbox(waiting, &ui)
-                            || w.confirm_exit_while_saving_sent(saving, &ui);
-                    });
-                    if warned {
-                        ui.window().set_minimized(false);
-                        return slint::CloseRequestResponse::KeepWindowShown;
-                    }
-                }
-            }
-            // File and compose windows belong to this one: they do not outlive it.
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            slint::CloseRequestResponse::HideWindow
-        }
+        move || leaving::close_requested(weak.upgrade().as_ref())
     });
     #[cfg(windows)]
     let _tray = {
@@ -4812,12 +4754,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         unix::sync_theme(&ui);
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
-    maktab_kit::session::install(&ui, keep_drafts_now, |ui| {
-        // The Outbox has a question of its own.
-        ui.get_form() == workspace::UNSAVED_DRAFTS
-            || ui.get_form() == "Exit Bareed?"
-            || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
-    });
+    maktab_kit::session::install(&ui, keep_drafts_now, leaving::still_leaving);
     let ran = slint::run_event_loop();
     // The window can end by itself, for example when a Wayland desktop takes the display
     // away. On X11 its library ends the app at once, and nothing after this line runs.
@@ -4835,39 +4772,54 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     Ok(())
 }
 /// Setup asks the installed copy to close so it can replace it. Close as if
-/// the user had, unless an editor is open: then say why and keep asking.
+/// the user had. What is not saved is asked about, once for each time setup
+/// waits: a setup that the user keeps waiting goes on when nothing is unsaved.
 fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let Ok(request) = install_paths::destination().map(|d| install_paths::quit_request(&d)) else {
         return;
     };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let mut told = false;
-        while !closing.load(std::sync::atomic::Ordering::Relaxed) {
+        let asked = Arc::new(AtomicBool::new(false));
+        while !closing.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             if !setup_waiting(&request) {
                 told = false;
+                asked.store(false, Relaxed);
                 continue;
             }
             let tell = !told;
             told = true;
-            let request = request.clone();
+            let (request, asked) = (request.clone(), asked.clone());
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
-                let idle = app_idle_for_setup(
-                    workspace_available(&ui),
-                    ui.get_busy(),
-                    pending_writes(),
-                    compose_pane::check_close_safety(None),
-                );
-                if can_close_for_setup(idle, updating()) && setup_waiting(&request) {
-                    let _ = slint::quit_event_loop();
-                } else if !updating() && !idle && tell && setup_waiting(&request) {
-                    setup_hint(&ui);
+                if setup_waiting(&request) {
+                    setup_asks(&ui, &asked, tell, pending_writes());
                 }
             });
         }
     });
+}
+/// One look at a waiting setup. `asked`: the user knows of this one.
+fn setup_asks(ui: &Desktop, asked: &std::sync::atomic::AtomicBool, tell: bool, pending: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
+    let safety = compose_pane::check_close_safety(None);
+    let busy = ui.get_busy();
+    let idle = app_idle_for_setup(workspace_available(ui), busy, pending, safety);
+    if can_close_for_setup(idle, updating()) {
+        leaving::go(ui, workspace::Leave::Setup);
+    } else if updating() || asked.load(Relaxed) {
+        // It goes on by itself once nothing is unsaved.
+    } else if busy || pending || safety == compose_pane::CloseSafety::ActiveWork {
+        if tell {
+            setup_hint(ui);
+        }
+    } else {
+        asked.store(leaving::anything_unsaved(ui), Relaxed);
+        leaving::leave(ui, workspace::Leave::Setup);
+    }
 }
 /// A waiting setup holds an exclusive lock on the request file. The file
 /// itself may be left over; only a live lock means a setup is waiting now.

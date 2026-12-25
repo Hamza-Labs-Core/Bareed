@@ -28,12 +28,14 @@ pub fn chrome(ui: &Desktop, action: &str) {
     use ResizeDirection::*;
     match action {
         "close" => {
-            if ui.get_restarting() { return; }
-            if !ui.get_form().is_empty() && !ui.get_busy() {
-                crate::close_hint(ui);
-            } else {
-                let _ = ui.hide();
-            }
+            // Asks the same as the close button of the system, a moment later: the
+            // click or the menu that chose this is not done yet.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                }
+            });
         }
         "minimize" => ui.window().set_minimized(true),
         "maximize" => ui.window().set_maximized(!ui.window().is_maximized()),

@@ -498,7 +498,9 @@ impl Source {
             let export = export.clone();
             let cancel = cancel.clone();
             let weak = weak.clone();
+            let saving = crate::leaving::FileSave::begin();
             std::thread::spawn(move || {
+                let _saving = saving;
                 let result = attachments::block_on(dialog)
                     .map(|file| export.save(file.path(), &cancel).map_err(|e| e.to_string()));
                 let _ = weak.upgrade_in_event_loop(move |ui| {
