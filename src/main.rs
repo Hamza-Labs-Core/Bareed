@@ -897,7 +897,7 @@ fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
 }
 
 fn close_hint(ui: &Desktop) {
-    form_hint(ui, "Bareed is still saving the open form. Wait a moment, or close again to exit now.",
+    form_hint(ui, "Bareed is still saving the open form. Wait a moment.",
         "Choose Cancel to close the sign-in form before closing Bareed.");
 }
 
@@ -965,6 +965,10 @@ fn dispatch_held_invite_rsvp(
 }
 
 fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, started: std::time::Instant) {
+    if leaving::waits() {
+        // Closed once more meanwhile: that waits for the same, and goes on.
+        return;
+    }
     if SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
         || started.elapsed() > Duration::from_secs(30)
     {
@@ -1003,7 +1007,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             // N12: recheck compose sessions right before final exit.
             let way = std::mem::take(&mut w.leaving);
             let safety = compose_pane::check_close_safety(way.account());
-            if safety == compose_pane::CloseSafety::ActiveWork {
+            if safety == compose_pane::CloseSafety::ActiveWork && !leaving::cut_off() {
                 w.close_form(ui);
                 compose_pane::surface_dirty_draft(way.account());
                 ui.set_status(

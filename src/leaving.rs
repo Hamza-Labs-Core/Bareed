@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod waiting;
+pub use waiting::waits;
+
 /// What became of a wish to leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -22,7 +25,7 @@ pub enum Answer {
     Go,
     /// A question is open. Its answer goes on, or not.
     Asked,
-    /// Something is being saved or sent, and Bareed says so.
+    /// Something has to end first, and Bareed says so.
     Wait,
 }
 
@@ -43,6 +46,13 @@ thread_local! {
     static FILE_SAVES: Arc<AtomicUsize> = Arc::default();
     /// The user closes the main window, not the system at the end of the session.
     static USER_CLOSES: Cell<bool> = const { Cell::new(false) };
+    /// "Close now" was the answer: running work holds nothing up on this way out.
+    static CUT_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the user chose to close although something still runs.
+pub fn cut_off() -> bool {
+    CUT_OFF.get()
 }
 
 /// A window of the system for files is open, or a file that was chosen in one waits to
@@ -68,8 +78,8 @@ pub fn choosing_file() -> bool {
 }
 
 /// The close button, the keyboard, the tray or the app menu closes the main window next.
-/// Only then may closing again be the answer to "close again to exit now": the end of
-/// the session sends the same request, and nobody chose that.
+/// After "Keep waiting" that shows the question again. The end of the session sends the
+/// same request, and nobody chose that.
 pub fn user_closes() {
     USER_CLOSES.set(true);
 }
@@ -89,6 +99,7 @@ pub fn still_leaving(ui: &Desktop) -> bool {
     LEFT.get()
         || EXIT_CONFIRMED.with(Cell::get)
         || SAVING_FIRST.get()
+        || waits()
         || ui.get_leave_open()
         // The Outbox has a question of its own.
         || ui.get_form() == workspace::UNSAVED_DRAFTS
@@ -112,9 +123,14 @@ fn form_unsaved(ui: &Desktop) -> bool {
 /// The close button, Alt+F4, the tray and Quit in the app menu.
 pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     let asked_in = compose_pane::quit_asked_in();
-    if !USER_CLOSES.take() {
-        with_state(|w| w.forget_exit_warning());
+    let by_user = USER_CLOSES.take();
+    if let Some(ui) = ui.filter(|_| waits() && !EXIT_CONFIRMED.with(Cell::get)) {
+        if by_user {
+            waiting::again(ui);
+        }
+        return CloseRequestResponse::KeepWindowShown;
     }
+    CUT_OFF.set(false);
     if ui.is_some_and(|ui| may_leave(ui, &Leave::Close, asked_in) != Answer::Go) {
         return CloseRequestResponse::KeepWindowShown;
     }
@@ -127,11 +143,18 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
 
 /// Before the update restarts Bareed. False: it goes on by itself after the answer.
 pub fn for_update(ui: &Desktop) -> bool {
+    CUT_OFF.set(false);
     may_leave(ui, &Leave::Update, None) == Answer::Go
 }
 
 /// Leaves, or asks first and leaves then.
 pub fn leave(ui: &Desktop, way: Leave) {
+    CUT_OFF.set(false);
+    proceed(ui, way);
+}
+
+/// The same after an answer: "Close now" still holds.
+fn proceed(ui: &Desktop, way: Leave) {
     if may_leave(ui, &way, None) == Answer::Go {
         go(ui, way);
     }
@@ -197,6 +220,9 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
             return Answer::Asked;
         }
     }
+    if ends_bareed(way) && waits() {
+        return Answer::Wait;
+    }
     // Save was the answer, and what comes of it is not known yet.
     if SAVING_FIRST.get() && !ui.get_busy() {
         return Answer::Wait;
@@ -205,26 +231,14 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
         wait_for_file(ui);
         return Answer::Wait;
     }
+    // An update can wait for this without a question: it closes nothing before that.
+    let closes = matches!(way, Leave::Close | Leave::ChooseProfile(_));
+    if closes && !cut_off() && waiting::begins(ui, way) {
+        return Answer::Asked;
+    }
     if !ui.get_form().is_empty() || ui.get_cat_manage_open() {
         if ui.get_busy() {
-            // The message on its way is the one in the open form: say so once.
-            if !ui.get_form().is_empty() {
-                let (sending, saving) = (across(store::Store::sending_count), saving_sent());
-                let mut warned = false;
-                with_state(|w| {
-                    warned = w.warn_exit_while_sending(sending, ui)
-                        || w.warn_exit_while_saving_sent(saving, ui);
-                });
-                if warned {
-                    ui.window().set_minimized(false);
-                    return Answer::Wait;
-                }
-            }
-            let mut wait = *way != Leave::Close;
-            if !wait && form_unsaved(ui) {
-                with_state(|w| wait = w.warn_exit_while_form_saves());
-            }
-            if wait {
+            if *way != Leave::Close && !cut_off() {
                 close_hint(ui);
                 ui.window().set_minimized(false);
                 return Answer::Wait;
@@ -237,7 +251,18 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
         close_form(ui);
     }
     let account = way.account();
-    match compose_pane::check_close_safety(account) {
+    let safety = match compose_pane::check_close_safety(account) {
+        compose_pane::CloseSafety::ActiveWork if cut_off() => {
+            // That was about the running work, not about changes beside it.
+            if compose_pane::has_changes() {
+                compose_pane::CloseSafety::UnsavedDrafts
+            } else {
+                compose_pane::CloseSafety::Safe
+            }
+        }
+        safety => safety,
+    };
+    match safety {
         compose_pane::CloseSafety::ActiveWork => {
             compose_pane::surface_dirty_draft(account);
             ui.set_status(
@@ -262,7 +287,12 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
     // Like Outlook: closing with mail still waiting in the Outbox asks first. After an
     // update Bareed is back at once, and sends it then.
     if matches!(way, Leave::Close | Leave::ChooseProfile(_)) {
-        let (waiting, saving) = (across(store::Store::unsent_count), saving_sent());
+        let (waiting, saving) = if cut_off() {
+            // The question before told what becomes of the mail that is being sent.
+            (across(store::Store::outbox_count), 0)
+        } else {
+            (across(store::Store::unsent_count), saving_sent())
+        };
         let mut asked = false;
         with_state(|w| {
             asked = w.confirm_exit_with_outbox(waiting, ui)
@@ -312,7 +342,7 @@ fn go_after_file(ui: &Desktop, way: Leave) {
             || compose_pane::check_close_safety(None) != compose_pane::CloseSafety::Safe
         {
             // Something was written in the meantime.
-            leave(&ui, way);
+            proceed(&ui, way);
         } else {
             go(&ui, way);
         }
@@ -408,6 +438,7 @@ pub fn show(ui: &Desktop, way: &Leave, name: &str, can_save: bool) {
     ui.set_leave_title(title.into());
     ui.set_leave_text(text.into());
     ui.set_leave_can_save(can_save);
+    ui.set_leave_waits(false);
     ui.set_leave_asked(ui.get_leave_asked().wrapping_add(1));
     ui.set_leave_open(true);
 }
@@ -438,6 +469,9 @@ pub fn wire(ui: &Desktop) {
     let weak = ui.as_weak();
     ui.on_leave_answer(move |answer| {
         let Some(ui) = weak.upgrade() else { return };
+        if waiting::answered(&ui, &answer) {
+            return;
+        }
         let Some(way) = ASKED_FOR.with(|a| a.borrow_mut().take()) else {
             return;
         };
@@ -467,7 +501,7 @@ fn go_on(ui: &Desktop, way: Leave) {
     match way {
         Leave::Form => {}
         Leave::EditCategory(id) => with_state(|w| w.start_edit_category(&id, ui)),
-        way => leave(ui, way),
+        way => proceed(ui, way),
     }
 }
 
@@ -494,6 +528,11 @@ fn go_on_when_saved(
     started: Instant,
     quiet: u32,
 ) {
+    if waits() {
+        // Closed once more meanwhile: that waits for the same, and goes on.
+        SAVING_FIRST.set(false);
+        return;
+    }
     let open = ui.get_form();
     let saved = if form.is_empty() {
         !ui.get_busy() && !form_unsaved(ui)

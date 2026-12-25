@@ -252,18 +252,147 @@ fn a_request_to_close_from_the_system_keeps_the_question_about_drafts() {
     assert!(is_open(id) && gone().is_empty() && !app.ui.get_leave_open());
 }
 
-/// Closing again goes ahead while a form is being saved, but only for the user.
+/// The question while something still runs, as `leaving::waiting` shows it.
+fn waits_shown(app: &App) -> bool {
+    app.ui.get_leave_open() && app.ui.get_leave_waits()
+}
+
+fn sending(app: &App, subject: &str) -> u64 {
+    let id = app.unsaved_draft("sample", subject);
+    with_session(id, |s| {
+        let (account, gen) = (s.account.clone(), s.account_gen);
+        s.lifecycle
+            .request_send(PendingSend::SendNow, account, gen, vec![])
+    });
+    id
+}
+
+/// A message on its way: Bareed asks, waits, and closes by itself. No second request to
+/// close is an answer, whoever sends it.
 #[test]
-fn only_the_user_can_close_again_over_a_form_that_is_being_saved() {
+fn closing_while_a_message_is_sent_asks_and_then_waits() {
     let app = App::new();
-    app.typed_folder();
-    app.ui.set_busy(true);
+    let id = sending(&app, "One");
     assert_eq!(app.close(), KeepWindowShown);
+    assert!(leaving::still_leaving(&app.ui));
+    app.pass(700);
+    assert!(waits_shown(&app));
+    let text = app.ui.get_leave_text();
+    // Nothing is stored of this one, and the question does not say that it is.
+    assert!(text.contains("may not be sent"), "{text}");
+    assert!(!text.contains("Outbox"), "{text}");
+    let asked = app.ui.get_leave_asked();
     for _ in 0..3 {
+        assert_eq!(app.close(), KeepWindowShown);
         assert_eq!(app.asked_to_close(), KeepWindowShown);
     }
-    assert_eq!(app.ui.get_form(), "New folder");
-    assert_eq!(app.close(), HideWindow, "the hint says so");
+    assert_eq!(app.ui.get_leave_asked(), asked, "the same question");
+    assert!(waits_shown(&app) && gone().is_empty() && is_open(id));
+
+    // Keep waiting has the keyboard.
+    app.press(Key::Return);
+    assert!(!app.ui.get_leave_open());
+    assert!(app.ui.get_status().contains("closes by itself"));
+    app.pass(700);
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert!(
+        !app.ui.get_leave_open(),
+        "the system gets no second question"
+    );
+    // The user can change their mind.
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(waits_shown(&app) && gone().is_empty());
+    app.press(Key::Escape);
+    assert!(!app.ui.get_leave_open());
+
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+/// The question goes away by itself when the work is done before anybody answers.
+#[test]
+fn bareed_closes_when_the_work_is_done_also_without_an_answer() {
+    let app = App::new();
+    let id = sending(&app, "One");
+    app.close();
+    app.pass(700);
+    assert!(waits_shown(&app));
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    assert!(!app.ui.get_leave_open());
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+/// Work that is over at once does not flash a question.
+#[test]
+fn quick_work_is_waited_for_without_a_question() {
+    let app = App::new();
+    let id = sending(&app, "One");
+    let asked = app.ui.get_leave_asked();
+    assert_eq!(app.close(), KeepWindowShown);
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    assert_eq!(gone(), [Leave::Close]);
+    assert_eq!(app.ui.get_leave_asked(), asked);
+}
+
+#[test]
+fn a_send_that_fails_while_bareed_waits_keeps_it_open() {
+    for answers in [false, true] {
+        let app = App::new();
+        let id = sending(&app, "One");
+        app.close();
+        app.pass(700);
+        assert!(waits_shown(&app));
+        if answers {
+            app.press(Key::Return);
+        }
+        on_job_done(id, "send", false, Err("No connection".into()));
+        app.pass(700);
+        assert!(gone().is_empty() && is_open(id));
+        assert!(!app.ui.get_leave_open());
+        let status = app.ui.get_status();
+        assert!(status.contains("No connection"), "{status}");
+        // Closing after that is a new start: now the draft is what is unsaved.
+        assert_eq!(app.close(), KeepWindowShown);
+        assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    }
+}
+
+/// Close now ends the running work, and nothing else that is unsaved.
+#[test]
+fn close_now_cuts_off_only_what_runs() {
+    let app = App::new();
+    sending(&app, "One");
+    app.close();
+    app.pass(700);
+    app.press(Key::Tab);
+    app.press(Key::Return);
+    assert_eq!(gone(), [Leave::Close]);
+    drop(app);
+
+    let app = App::new();
+    sending(&app, "One");
+    let other = app.unsaved_draft("sample", "Two");
+    app.close();
+    app.pass(700);
+    assert!(waits_shown(&app));
+    app.press(Key::Tab);
+    app.press(Key::Return);
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    assert!(gone().is_empty() && is_open(other));
+    // Keep editing takes "Close now" back as well.
+    app.ui.invoke_submit("Keep editing".into());
+    app.settle();
+    app.close();
+    app.pass(700);
+    assert!(waits_shown(&app) && gone().is_empty());
+    app.press(Key::Tab);
+    app.press(Key::Return);
+    app.ui.invoke_submit("Discard".into());
+    app.settle();
+    assert_eq!(gone(), [Leave::Close]);
 }
 
 /// A draft in its own window: its question stays, also when it was saved meanwhile.
@@ -456,18 +585,98 @@ fn save_in_a_form_closes_bareed_only_when_it_is_saved() {
 }
 
 #[test]
-fn a_form_that_is_being_saved_is_waited_for_once() {
+fn closing_while_a_form_is_saved_asks_and_then_waits() {
     let app = App::new();
     app.typed_folder();
     app.ui.set_busy(true);
     assert_eq!(app.close(), KeepWindowShown);
-    assert!(!app.ui.get_leave_open());
-    assert!(
-        app.ui.get_status().contains("still saving"),
-        "{}",
-        app.ui.get_status()
-    );
-    assert_eq!(app.close(), HideWindow, "closing again goes ahead");
+    app.pass(700);
+    assert!(waits_shown(&app));
+    let text = app.ui.get_leave_text();
+    assert!(text.contains("still being saved"), "{text}");
+    for _ in 0..3 {
+        assert_eq!(app.close(), KeepWindowShown);
+        assert_eq!(app.asked_to_close(), KeepWindowShown);
+    }
+    assert_eq!(app.ui.get_form(), "New folder");
+    // It could not be saved: the form stays, with what it says about that.
+    app.ui.set_busy(false);
+    app.ui.set_status("This name is taken.".into());
+    app.pass(2100);
+    assert!(!app.ui.get_leave_open() && gone().is_empty());
+    assert_eq!(app.typed(), "Projects");
+    assert_eq!(app.ui.get_status(), "This name is taken.");
+
+    // This time it is saved.
+    app.ui.set_busy(true);
+    app.close();
+    app.pass(700);
+    app.press(Key::Return);
+    crate::with_state(|w| w.close_form(&app.ui));
+    app.ui.set_busy(false);
+    app.pass(210);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+/// The question promises only what holds, in both languages.
+#[test]
+fn the_question_tells_what_closing_now_means() {
+    use leaving::waiting::{text, Running};
+    let none = Running::default();
+    let kinds = [
+        (
+            Running {
+                stored: true,
+                ..none
+            },
+            "stays in the Outbox",
+        ),
+        (
+            Running {
+                copies: true,
+                ..none
+            },
+            "copy may be missing",
+        ),
+        (
+            Running {
+                unsure: true,
+                ..none
+            },
+            "may not be sent",
+        ),
+        (
+            Running {
+                saves: true,
+                ..none
+            },
+            "they may be lost",
+        ),
+        (
+            Running {
+                sign_in: true,
+                ..none
+            },
+            "may not be connected",
+        ),
+    ];
+    {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for (running, says) in kinds {
+            let text = text(&running);
+            assert!(text.contains(says), "{text}");
+            assert!(
+                text.ends_with("closes by itself when this is done."),
+                "{text}"
+            );
+            assert_eq!(text.split("\n\n").count(), 2, "{text}");
+        }
+    }
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    for (running, _) in kinds {
+        let text = text(&running);
+        assert!(!text.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+    }
 }
 
 /// A sign-in cannot be kept half way: there is no Save, and Enter is the safe answer.

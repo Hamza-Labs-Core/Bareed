@@ -723,7 +723,6 @@ pub struct Workspace {
     /// ones whose form was cancelled.
     pub writes_pending: usize,
     /// The form (by version) whose send was already pointed out when closing.
-    exit_warned: Option<u64>,
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
@@ -1054,7 +1053,6 @@ impl Workspace {
             proton_key_change_compose: None,
             attaching: 0,
             writes_pending: 0,
-            exit_warned: None,
             syncing: Default::default(),
             sync_note: Default::default(),
             category_ops: Vec::new(),
@@ -10191,28 +10189,6 @@ impl Workspace {
         self.picked_account = account.to_owned();
         self.ask_remove_account(account, &email, unsent, ui);
     }
-    pub fn warn_exit_while_sending(&mut self, sending: usize, ui: &Desktop) -> bool {
-        if sending == 0 || self.exit_warned == Some(self.form_version) {
-            return false;
-        }
-        self.exit_warned = Some(self.form_version);
-        ui.set_status(
-            crate::i18n::tr("Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.").into(),
-        );
-        true
-    }
-    /// Bareed is closing right after the server accepted the message, while
-    /// the Sent copy is still being saved. Warn once; closing again goes ahead.
-    pub fn warn_exit_while_saving_sent(&mut self, saving: usize, ui: &Desktop) -> bool {
-        if saving == 0 || self.exit_warned == Some(self.form_version) {
-            return false;
-        }
-        self.exit_warned = Some(self.form_version);
-        ui.set_status(
-            crate::i18n::tr("Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.").into(),
-        );
-        true
-    }
     /// Bareed is closing with unsaved compose drafts: ask first and offer to
     /// save them, matching Outlook and the shared close-safety check (N4 & N12).
     pub fn confirm_exit_with_unsaved_drafts(&mut self, ui: &Desktop) -> bool {
@@ -10267,7 +10243,9 @@ impl Workspace {
     fn exit_now(&mut self, ui: &Desktop) -> Result<Option<Value>> {
         let account = self.leaving.account().map(str::to_owned);
         let account = account.as_deref();
-        if crate::compose_pane::check_close_safety(account) == crate::compose_pane::CloseSafety::ActiveWork {
+        if crate::compose_pane::check_close_safety(account) == crate::compose_pane::CloseSafety::ActiveWork
+            && !crate::leaving::cut_off()
+        {
             crate::compose_pane::surface_dirty_draft(account);
             return Err(crate::i18n::tr(
                 "Wait for open drafts to finish saving or sending before closing Bareed.",

@@ -601,6 +601,8 @@ pub struct DraftSession {
     /// Back to the main window, once no window for files is over this one.
     pub pending_dock_after_attach: bool,
     pub pending_send_after_attach: Option<PendingSend>,
+    /// The last save or send of this draft failed.
+    pub failed: bool,
     pub lifecycle: DraftLifecycle,
     pub last_edit: Instant,
     /// Since when there are changes that no save has taken along.
@@ -747,6 +749,7 @@ impl DraftSession {
             pending_close_after_attach: false,
             pending_dock_after_attach: false,
             pending_send_after_attach: None,
+            failed: false,
             lifecycle: DraftLifecycle::default(),
             last_edit: Instant::now(),
             unsaved_since: None,
@@ -2042,6 +2045,52 @@ pub fn dirty_fingerprint(account: Option<&str>) -> Vec<(u64, u64)> {
     })
 }
 
+/// The drafts and signatures that are being saved or sent.
+#[derive(Default)]
+pub struct RunningJobs {
+    pub drafts: Vec<u64>,
+    pub saves: bool,
+    pub sends: usize,
+    /// One of the sends is for a later time.
+    pub schedules: bool,
+}
+
+pub fn running_jobs() -> RunningJobs {
+    let mut jobs = RunningJobs::default();
+    SESSIONS.with(|s| {
+        for d in s.borrow().iter() {
+            let send = match &d.lifecycle.io {
+                DraftIoState::Idle => continue,
+                DraftIoState::Saving { queued_send, .. } => *queued_send,
+                DraftIoState::Sending { kind, .. } => Some(*kind),
+            };
+            jobs.drafts.push(d.id);
+            match send {
+                Some(kind) => {
+                    jobs.sends += 1;
+                    jobs.schedules |= kind == PendingSend::Schedule;
+                }
+                None => jobs.saves = true,
+            }
+        }
+    });
+    jobs
+}
+
+/// Shows the first of these drafts whose last save or send failed, and gives what it says
+/// about that. None: none of them failed.
+pub fn show_failed(drafts: &[u64]) -> Option<String> {
+    let id = *drafts.iter().find(|id| with_session(**id, |s| s.failed) == Some(true))?;
+    let window = with_session(id, |s| s.window.as_ref().map(|w| w.clone_strong())).flatten();
+    match window {
+        Some(window) => {
+            let _ = window.show();
+        }
+        None => focus_inline_session(id),
+    }
+    with_session(id, |s| s.status.clone())
+}
+
 /// Whether an open draft has changes that no running save or send takes with it.
 pub fn has_changes() -> bool {
     SESSIONS.with(|s| {
@@ -2621,6 +2670,7 @@ pub fn on_job_done(
         if !s.lifecycle.matches_account(&s.account, s.account_gen) {
             return;
         }
+        s.failed = result.as_ref().map_or(true, |v| v["error"].is_string());
         match (op, result) {
             ("draft", Ok(v)) => {
                 let had_error = v["error"].is_string();

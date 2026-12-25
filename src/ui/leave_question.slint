@@ -1,12 +1,15 @@
 // The question about unsaved changes in a form: Save, Keep editing, Discard changes.
 // It lies over the form, which stays as it is. A form that cannot be saved has the
-// last two only.
+// last two only. While something is still being saved or sent, the question is whether to
+// wait for it: Keep waiting, Close now.
 import { Colors, Dir, Action } from "widgets.slint";
 
 export component LeaveQuestion inherits FocusScope {
     in property <string> title;
     in property <string> text;
     in property <bool> can-save;
+    /// It is about running work: "keep" waits for it, "discard" closes now.
+    in property <bool> waits;
     /// Counts the questions: a new one can take the place of another.
     in property <int> asked;
     /// "save", "keep" or "discard".
@@ -107,7 +110,7 @@ export component LeaveQuestion inherits FocusScope {
             }
             Action {
                 modal: true; primary: !root.can-save;
-                text: @tr("Keep editing");
+                text: root.waits ? @tr("Keep waiting") : @tr("Keep editing");
                 description: root.can-save ? "" : root.title + " " + root.text;
                 property <int> moved: root.moved;
                 init => { if (root.at == 1) { self.focus(); } }
@@ -116,7 +119,7 @@ export component LeaveQuestion inherits FocusScope {
             }
             Action {
                 modal: true;
-                text: @tr("Discard changes");
+                text: root.waits ? @tr("Close now") : @tr("Discard changes");
                 property <int> moved: root.moved;
                 changed moved => { if (root.at == 2) { self.focus(); } }
                 trigger => { if (root.readable || !self.hovered) { root.answer("discard"); } }

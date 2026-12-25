@@ -7247,14 +7247,8 @@ msgstr "إرسال مرة أخرى"
 msgid "This message may already have been sent. Send it again anyway?"
 msgstr "ربما أُرسلت هذه الرسالة بالفعل. هل تريد إرسالها مرة أخرى على أي حال؟"
 
-msgid "Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now."
-msgstr "أُرسلت الرسالة؛ لا يزال بريد يحفظ نسخة في العناصر المرسلة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن."
-
 msgid "Message sent; Bareed is still saving a copy to Sent. Exit now?"
 msgstr "أُرسلت الرسالة؛ لا يزال بريد يحفظ نسخة في العناصر المرسلة. هل تريد الخروج الآن؟"
-
-msgid "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox."
-msgstr "لا يزال بريد يرسل هذه الرسالة. انتظر قليلًا، أو أغلق مرة أخرى للخروج الآن: ستجدها في صندوق الصادر."
 
 msgid "{} message in the Outbox will be deleted without being sent."
 msgid_plural "{} messages in the Outbox will be deleted without being sent."
@@ -8551,5 +8545,32 @@ msgstr "مثبّت بريد بانتظار التحديث، ويُغلق بري�
 msgid "Bareed stays open. Setup goes on when your changes are saved or discarded, or cancel it there."
 msgstr "يبقى بريد مفتوحًا. يتابع المثبّت عندما تُحفظ تغييراتك أو تُتجاهل، ويمكنك إلغاؤه من نافذته."
 
-msgid "Bareed is still saving the open form. Wait a moment, or close again to exit now."
-msgstr "ما زال بريد يحفظ النموذج المفتوح. انتظر لحظة، أو أغلقه مرة أخرى للخروج الآن."
+msgid "Bareed is still saving the open form. Wait a moment."
+msgstr "ما زال بريد يحفظ النموذج المفتوح. انتظر لحظة."
+
+msgid "Bareed is not finished yet"
+msgstr "لم ينتهِ بريد بعد"
+
+msgid "Keep waiting"
+msgstr "متابعة الانتظار"
+
+msgid "Close now"
+msgstr "إغلاق الآن"
+
+msgid "Mail is still on its way out and may not be stored yet. If you close now, it may not be sent, and your latest changes to it may be lost."
+msgstr "ما زال بريدك في طريقه إلى الإرسال، وربما لم يُحفظ بعد. إذا أغلقت الآن، فقد لا يُرسل، وقد تضيع آخر تغييراتك عليه."
+
+msgid "Mail is still being sent. If you close now, it stays in the Outbox. What has not left yet is sent when Bareed is open again. What may have left already is not sent again by itself."
+msgstr "ما زال الإرسال جاريًا. إذا أغلقت الآن، تبقى الرسائل في صندوق الصادر. ما لم يخرج بعد يُرسل عند فتح بريد مرة أخرى، وما قد يكون خرج بالفعل لا يُرسل مرة أخرى تلقائيًا."
+
+msgid "Your mail was sent, but its copy for Sent is still being saved. If you close now, that copy may be missing."
+msgstr "أُرسل بريدك، لكن نسخته في العناصر المرسلة ما زالت تُحفظ. إذا أغلقت الآن، فقد لا تجد هذه النسخة."
+
+msgid "Changes are still being saved. If you close now, they may be lost. What was saved before stays."
+msgstr "ما زالت التغييرات تُحفظ. إذا أغلقت الآن، فقد تضيع. ويبقى ما حُفظ من قبل."
+
+msgid "A sign-in is still running. If you close now, the account may not be connected."
+msgstr "ما زال تسجيل الدخول جاريًا. إذا أغلقت الآن، فقد لا يُربط الحساب."
+
+msgid "Bareed closes by itself when this is done."
+msgstr "يُغلق بريد تلقائيًا عند الانتهاء من ذلك."

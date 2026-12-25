@@ -48,6 +48,8 @@ If you are still writing, Bareed says how many drafts have unsaved changes. **Sa
 
 An open form with changes, such as an event or a contact, gets the same kind of question: **Save**, **Keep editing** or **Discard changes**. A form that cannot be saved half way, such as a sign-in, has only the last two. Bareed also asks before it updates, before a waiting setup program closes it, and before it removes an account whose drafts have unsaved changes.
 
+If a save or a send still runs, Bareed says what it is and what closing now would mean for it. **Keep waiting** or <kbd>Esc</kbd> lets it finish, and Bareed then closes by itself. If it fails, Bareed stays open and shows why. **Close now** does not wait. Closing the window a second time is no answer.
+
 If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once. A file that is still being attached is not included, and neither a draft that waits for your answer about a changed key nor a signature you are editing is saved.
 
 ## Read next

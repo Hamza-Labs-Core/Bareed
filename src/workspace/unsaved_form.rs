@@ -204,17 +204,6 @@ impl Workspace {
         }
         state.finish()
     }
-    /// The open form is still being saved while Bareed closes. True the first time:
-    /// say so and wait. Closing again goes ahead.
-    pub fn warn_exit_while_form_saves(&mut self) -> bool {
-        let first = self.exit_warned != Some(self.form_version);
-        self.exit_warned = Some(self.form_version);
-        first
-    }
-    /// The next request to close is a first one: it warns, and does not go ahead.
-    pub fn forget_exit_warning(&mut self) {
-        self.exit_warned = None;
-    }
     /// The dialog of the categories goes away and nothing takes its place.
     pub fn drop_category_dialog(&mut self, ui: &Desktop) {
         self.cancel_edit_category(ui);

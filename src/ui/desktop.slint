@@ -2475,6 +2475,7 @@ export component Desktop inherits Window {
     in property <string> leave-title;
     in property <string> leave-text;
     in property <bool> leave-can-save;
+    in-out property <bool> leave-waits;
     in-out property <int> leave-asked;
     callback leave-answer(string);
     // Asks if the open form or dialog has unsaved changes. False: it can close.
@@ -8158,6 +8159,7 @@ export component Desktop inherits Window {
         title: root.leave-title;
         text: root.leave-text;
         can-save: root.leave-can-save;
+        waits: root.leave-waits;
         asked: root.leave-asked;
         answer(chosen) => { root.leave-open = false; root.leave-answer(chosen); }
     }
