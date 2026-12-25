@@ -1,5 +1,5 @@
-//! Nothing that opens over the main window may change the size the window asks
-//! the system for: the system then resizes the window under the user's hands.
+//! Nothing that opens over the main window may change its size, nor the size
+//! of what is in it: a dialog in the middle of that then goes out of sight.
 use super::*;
 use i_slint_backend_testing::ElementHandle as Element;
 use i_slint_core::window::WindowInner;
@@ -12,7 +12,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-/// Hidden rows over a window, without and with a place of their own.
+/// Hidden rows over a window with a menu bar, as the windows of Bareed have for
+/// macOS, without and with a place of their own.
 mod probe {
     slint::slint! {
         #[edition = "1.19"]
@@ -28,6 +29,10 @@ mod probe {
             min-width: 870px; min-height: 510px;
             in property <[string]> rows;
             in property <int> kind;
+            in property <bool> app-menu;
+            out property <length> content: all.height;
+            if root.app-menu: MenuBar { Menu { title: "Probe"; MenuItem { title: "Quit"; } } }
+            all := Rectangle { }
             if root.kind == 1: Unplaced { rows: root.rows; }
             if root.kind == 2: Placed { rows: root.rows; }
         }
@@ -122,10 +127,22 @@ fn sweep() -> View {
     v
 }
 
-/// Slint counts an element without a place in the least size of all around it,
-/// up to the window, and that wins over the window's own `min-height`.
+/// What is in the window is as large as the window itself.
+fn assert_fills(v: &View, what: &str) {
+    let window = v.ui.window();
+    let size = window.size().to_logical(window.scale_factor());
+    let content = by_id(v, "Desktop::shortcuts").size();
+    assert!(
+        (content.width - size.width).abs() < 1. && (content.height - size.height).abs() < 1.,
+        "{what}: {content:?} in a window of {size:?}"
+    );
+}
+
+/// Slint counts an element without a place in the least size of its parent. The
+/// window asks for no more, as it has a `min-height`, but the layout that holds
+/// what is in a window with a menu bar gives it that size.
 #[test]
-fn hidden_rows_without_a_place_make_a_window_ask_for_more() {
+fn hidden_rows_without_a_place_make_the_content_larger_than_the_window() {
     slint::platform::set_platform(Box::new(AskingPlatform)).unwrap();
     let ui = probe::OverlayProbe::new().unwrap();
     ui.set_rows(model(folders()));
@@ -133,15 +150,18 @@ fn hidden_rows_without_a_place_make_a_window_ask_for_more() {
     let before = asked(ui.window());
     let least = before.min.unwrap();
     assert_eq!((least.width, least.height), (870., 510.));
+    let height = ui.window().size().to_logical(ui.window().scale_factor()).height;
+    assert_eq!(ui.get_content(), height);
     ui.set_kind(1);
-    let least = asked(ui.window()).min.unwrap();
-    assert!(least.height > 2000., "{least:?}");
+    assert_eq!(asked(ui.window()), before);
+    assert!(ui.get_content() > height + 2000., "{} in {height}", ui.get_content());
     ui.set_kind(2);
     assert_eq!(asked(ui.window()), before);
+    assert_eq!(ui.get_content(), height);
 }
 
 #[test]
-fn no_list_or_menu_changes_the_size_the_window_asks_for() {
+fn no_list_or_menu_changes_the_size_of_the_window_or_of_its_content() {
     slint::platform::set_platform(Box::new(AskingPlatform)).unwrap();
     crate::i18n::register_bundled_fonts();
     for (lang, rtl) in [(crate::i18n::Lang::En, false), (crate::i18n::Lang::Ar, true)] {
@@ -153,10 +173,13 @@ fn no_list_or_menu_changes_the_size_the_window_asks_for() {
         let names = folders();
         let stays = |what: &str, open: &dyn Fn(), close: &dyn Fn()| {
             let before = asked(v.ui.window());
+            assert_fills(&v, &format!("before {what}, right to left: {rtl}"));
             open();
             assert_eq!(asked(v.ui.window()), before, "{what}, right to left: {rtl}");
+            assert_fills(&v, &format!("{what}, right to left: {rtl}"));
             close();
             assert_eq!(asked(v.ui.window()), before, "{what} closed, right to left: {rtl}");
+            assert_fills(&v, &format!("{what} closed, right to left: {rtl}"));
         };
         let listed = || {
             settled(&v);
@@ -209,11 +232,12 @@ fn a_folder_is_chosen_from_a_long_list_inside_the_window() {
         let name = crate::i18n::tr_str("Destination folder");
         let combo = || find(&v, &name, i_slint_backend_testing::AccessibleRole::Combobox);
         let card = by_id(&v, "Desktop::formcard");
-        // In a small window the field is further down the form.
+        // In a small window the field is further down the form, which scrolls
+        // above the lines and buttons at the foot of the dialog.
         let in_view = || {
             combo().is_some_and(|c| {
-                let (top, height) = (card.absolute_position().y, card.size().height);
-                (top + 60. ..top + height - 80.).contains(&middle(&c).y)
+                let ((form, room), (field, size)) = (bounds(&by_id(&v, "Desktop::form-scroll")), bounds(&c));
+                field.y >= form.y && field.y + size.height <= form.y + room.height
             })
         };
         for _ in 0..40 {
@@ -245,6 +269,7 @@ fn a_folder_is_chosen_from_a_long_list_inside_the_window() {
         click(&v, middle(&combo().unwrap()));
         settled(&v);
         assert_eq!(v.ui.get_open_combo_id(), "sweep-local-dest", "{at}");
+        assert_fills(&v, &at);
         inside(&names[0]);
         // Several folders at a time, not a slit.
         inside(&names[2]);
@@ -324,31 +349,36 @@ async fn look(v: View) {
         v.ui.window().set_maximized(maximized);
         pause(1500).await;
         let before = place(&window);
-        println!("before: {before:?}");
+        let card = bounds(&by_id(&v, "Desktop::formcard"));
+        println!("before: {before:?}, the dialog at {card:?}");
+        assert_fills(&v, "before");
         assert_eq!(before.2, maximized, "the system did not maximise the window");
         v.ui.set_open_combo_id("sweep-local-dest".into());
         pause(1000).await;
-        let first = choice(&v, &names[0]).expect("the list is not open");
         assert_eq!(place(&window), before, "with the list open");
+        assert_eq!(bounds(&by_id(&v, "Desktop::formcard")), card, "the dialog moved");
+        assert_fills(&v, "with the list open");
+        let first = choice(&v, &names[0]).expect("the list is not open");
         first.invoke_accessible_default_action();
         pause(500).await;
         assert_eq!(v.ui.get_open_combo_id(), "");
         assert_eq!(place(&window), before, "after a choice");
     }
-    // The same rows without a place do change a window here, so what was
-    // compared above can tell the difference.
+    // The same rows without a place do change what is in a window here, so what
+    // was compared above can tell the difference.
     let probe = probe::OverlayProbe::new().unwrap();
     probe.set_rows(model(names));
     probe.show().unwrap();
     let window = probe.window().winit_window().await.unwrap();
     pause(1000).await;
-    let before = place(&window);
+    let before = (place(&window), probe.get_content());
     probe.set_kind(2);
     pause(1000).await;
-    assert_eq!(place(&window), before, "rows with a place");
+    assert_eq!((place(&window), probe.get_content()), before, "rows with a place");
     probe.set_kind(1);
     pause(1000).await;
-    let after = place(&window);
+    let after = (place(&window), probe.get_content());
     println!("rows without a place: {before:?} became {after:?}");
-    assert!(after.1 .1 > before.1 .1 + 100, "{before:?} {after:?}");
+    assert_eq!(after.0, before.0, "the window itself");
+    assert!(after.1 > before.1 + 2000., "{before:?} {after:?}");
 }

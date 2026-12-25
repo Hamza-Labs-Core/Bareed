@@ -135,7 +135,7 @@ jobs:
           cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
-      # Only a real window has a size that the system changes. It needs a desktop, but
+      # The tests above draw without a window of the system. This one needs a desktop, but
       # nobody at it. Like the steps below, it also runs after a failed test above.
       - name: Open a long folder list in a real window
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows-tests.outcome != 'skipped' }}
