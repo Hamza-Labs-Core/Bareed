@@ -1,0 +1,29 @@
+diff --git a/src/ui/desktop.slint b/src/ui/desktop.slint
+index 8cd9aaf..7b60bb1 100644
+--- a/src/ui/desktop.slint
++++ b/src/ui/desktop.slint
+@@ -8121,6 +8121,8 @@ export component Desktop inherits Window {
+         pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
+     }
+     if root.picker-open && root.picker-owner == root.picker-context && root.form != "" && !root.other-modal: PickerOverlay {
++        // It lies over the window, and has no say in the window's size.
++        x: 0px; y: 0px;
+         anchor: root.picker-anchor;
+         rtl: root.rtl;
+         filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
+diff --git a/src/ui/pickers.slint b/src/ui/pickers.slint
+index 6786520..ae23839 100644
+--- a/src/ui/pickers.slint
++++ b/src/ui/pickers.slint
+@@ -179,7 +179,11 @@ export component PickerOverlay inherits Rectangle {
+     // The full-window shield consumes the entire outside click.
+     TouchArea { clicked => { root.close(); } }
+     // Measure the unfiltered labels so typing never shifts the list sideways.
++    // The place is there for the window: what has none counts in the least size
++    // of all around it, even when it is not visible. With hundreds of folders
++    // the window then asked the system for a height of thousands of pixels.
+     measure := VerticalLayout {
++        x: 0px; y: 0px;
+         visible: false;
+         for choice in root.choices: Label { text: choice; font-weight: 600; }
+     }
