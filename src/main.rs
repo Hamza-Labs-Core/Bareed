@@ -718,6 +718,18 @@ impl WorkQueues {
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
             _ => false,
         };
+        // A background request that takes long makes room for what waits here.
+        let to_server = |work: Work| {
+            let counts = work.request["op"] != "sync";
+            if counts {
+                jobs::job_waits(true);
+            }
+            let sent = self.provider.try_send(work).is_ok();
+            if counts && !sent {
+                jobs::job_waits(false);
+            }
+            sent
+        };
         if work.request["op"] == "due" {
             // Submissions and completion callbacks both run on the UI thread.
             // A full channel leaves the request in the timer's local queue.
@@ -727,16 +739,14 @@ impl WorkQueues {
                     return true;
                 }
                 let account = work.account.clone();
-                if self.provider.try_send(work).is_err() {
+                if !to_server(work) {
                     return false;
                 }
                 pending.insert(account);
                 true
             });
         }
-        (if network { &self.provider } else { &self.local })
-            .try_send(work)
-            .is_ok()
+        if network { to_server(work) } else { self.local.try_send(work).is_ok() }
     }
 }
 fn schedule_rule_check(
@@ -1335,6 +1345,7 @@ fn workers(
     rx: mpsc::Receiver<Work>,
     weak: slint::Weak<Desktop>,
     count: usize,
+    for_servers: bool,
 ) {
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..count {
@@ -1345,6 +1356,9 @@ fn workers(
         std::thread::spawn(move || loop {
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(mut work) = work else { break };
+            if for_servers && work.request["op"] != "sync" {
+                jobs::job_waits(false);
+            }
             let Some(store) = store.upgrade() else { break };
             let _hold = store.holders.hold(match work.request["op"].as_str() {
                 Some("sync") => holders::Holder::AccountSync,
@@ -2982,11 +2996,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let _ = renames.send(a.id.clone());
                 }
                 let _ = renames.send(calendar::LOCAL.to_owned());
-                workers(renames.clone(), store.clone(), sign_in_rx, ui.as_weak(), 1);
-                workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2);
-                workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
-                workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1);
-                workers(renames, store.clone(), rx, ui.as_weak(), 2);
+                workers(renames.clone(), store.clone(), sign_in_rx, ui.as_weak(), 1, false);
+                workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2, true);
+                workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1, false);
+                workers(renames.clone(), store.clone(), inspect_rx, ui.as_weak(), 1, false);
+                workers(renames, store.clone(), rx, ui.as_weak(), 2, false);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 let bimi_ui = ui.as_weak();
                 let bimi_worker = Arc::new(bimi::Worker::new(

@@ -1236,6 +1236,7 @@ mod recents;
 pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
+mod unlisted;
 use search_more::Told;
 pub use search_more::Missing;
 mod ribbon;
@@ -5521,7 +5522,8 @@ impl Store {
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
                 let files = self.indexed_file_text(&tx, account, id, msg)?;
-                self.note_unlisted(&tx, account, id, msg)?;
+                let provider = self.account_meta(&mut ctx, account).provider.clone();
+                self.note_unlisted(&tx, account, id, msg, provider.as_deref())?;
                 let own = &self.account_meta(&mut ctx, account).own_addresses;
                 let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), own, brief_tag);
                 for k in body_keys {
@@ -7572,7 +7574,7 @@ impl Store {
         }
         let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
         let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
-        self.note_unlisted(tx, account, id, msg)?;
+        self.note_unlisted(tx, account, id, msg, meta.provider.as_deref())?;
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let bloom = kept_bloom.unwrap_or_else(|| {
@@ -8816,7 +8818,7 @@ impl Store {
             reading,
             unreadable,
             unjudged,
-            files: filter.searches_words() && self.has_unlisted(account),
+            listing: if filter.searches_words() { self.unlisted_count(account) } else { 0 },
             ..Default::default()
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
@@ -16727,6 +16729,7 @@ impl Store {
             "pictureHtml",
             "attachments",
             "attachmentsSkipped",
+            "fileNames",
             "protonRefused",
             "protonSignature",
             "authHeaders",
@@ -16794,6 +16797,10 @@ impl Store {
                     msg.as_object_mut().unwrap().remove(*field);
                 }
             }
+        }
+        // The files of a draft written elsewhere may be others by now.
+        if meta.provider.as_deref() == Some("outlook") && msg["isDraft"] == true {
+            msg.as_object_mut().unwrap().remove("fileNames");
         }
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);

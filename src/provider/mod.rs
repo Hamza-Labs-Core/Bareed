@@ -420,6 +420,17 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
     false
 }
 
+/// The messages a request is about.
+fn remotes_of(data: &Value) -> Vec<String> {
+    data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// An attachment as it is kept for the search before it is downloaded.
+fn listed_file(name: &str, size: &Value, inline: bool) -> Value {
+    let name: String = name.chars().filter(|&c| !c.is_control() && !crate::bidi::is_bidi_control(c)).take(120).collect();
+    json!({"name":name,"size":size.as_u64(),"isInline":inline})
+}
+
 /// Whether the server answered that this one thing is gone or refused, rather
 /// than being busy or refusing the sign-in.
 fn declined(e: &(dyn std::error::Error + 'static)) -> bool {
@@ -880,9 +891,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if (op == "attachments" && data["inline"] == true) || matches!(op.as_str(), "policy-headers" | "message-sizes") {
+            let mut g = if (op == "attachments" && data["inline"] == true) || matches!(op.as_str(), "policy-headers" | "message-sizes" | "file-names") {
                 // One background picture worker serves the whole reading pane,
-                // and nobody waits for the sizes.
+                // and nobody waits for the sizes or the names of files.
                 graph::Graph::with_timeout(&token, env, 10)
             } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
                 graph::Graph::with_timeout(&token, env, 900)
@@ -936,11 +947,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     res
                 }
                 "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
-                "message-sizes" => {
-                    let remotes: Vec<String> =
-                        data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                    io.emit(&json!({"sizes":g.message_sizes(&remotes)?}))
-                }
+                "message-sizes" => io.emit(&json!({"sizes":g.message_sizes(&remotes_of(&data))?})),
+                "file-names" => io.emit(&g.file_names(&remotes_of(&data))?),
                 "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),

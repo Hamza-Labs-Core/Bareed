@@ -490,6 +490,28 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         let headers = reply["Message"]["Header"].as_str().ok_or(crate::i18n::tr("Missing Proton message headers."))?;
         return io.emit(&json!({"headers":format!("{}\r\n\r\n", headers.trim_end())}));
     }
+    if op == "file-names" {
+        // One answer for each, so that those before a slow one are kept.
+        // Proton tells the names with the message, and what is in the files
+        // only when they are asked for.
+        for remote in super::remotes_of(data) {
+            let names = match api.get(&format!("/mail/v4/messages/{}", quote(&remote))) {
+                Ok(reply) => {
+                    let files = reply["Message"]["Attachments"].as_array().into_iter().flatten();
+                    json!(files
+                        .map(|f| {
+                            let shown = val(f, "/Disposition") == "inline" && val(f, "/MIMEType").starts_with("image/");
+                            super::listed_file(&val(f, "/Name"), &f["Size"], shown)
+                        })
+                        .collect::<Vec<_>>())
+                }
+                Err(e) if declined(e.as_ref()) => Value::Null,
+                Err(e) => return Err(e),
+            };
+            io.emit(&json!({"names":names}))?;
+        }
+        return Ok(());
+    }
     let users = api.get("/core/v4/users")?;
     match op.as_str() {
         "sync" => api.sync(io, &data["cursors"], c),

@@ -117,7 +117,7 @@ mod tests {
         (rows.into_iter().map(|e| e.id).collect(), missing)
     }
     const NO_SIZE: Missing =
-        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
+        Missing { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false, listing: 0 };
 
     #[test]
     fn mail_of_an_unknown_size_is_told_about_until_the_server_says_it() {
@@ -126,11 +126,11 @@ mod tests {
         // Neither found nor silently left out, whichever way it is asked.
         for query in ["size:>5mb", "size:<100kb", "-size:>5mb", "lunch OR size:>5mb", "-size:>5mb size:<100kb"] {
             // A plain word also looks at the names of files, which are not here.
-            let missing = Missing { files: query.contains("lunch"), ..NO_SIZE };
+            let missing = Missing { listing: usize::from(query.contains("lunch")), ..NO_SIZE };
             assert_eq!(find(&s, query), (vec![], missing), "{query}");
         }
         // What the size cannot change is not held up by it.
-        let no_files = Missing { files: true, ..Default::default() };
+        let no_files = Missing { listing: 1, ..Default::default() };
         assert_eq!(find(&s, "plans OR size:>5mb"), (vec!["1".to_owned()], no_files));
         assert_eq!(find(&s, "from:bo size:>5mb"), (vec![], Missing::default()));
 

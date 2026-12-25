@@ -6,8 +6,8 @@
 //! `filemark` tells which files were read, so that new ones are read again,
 //! and whether they had any words. A message whose headers are not here yet
 //! is noted in `fileunjudged` instead, with the time the server refused them,
-//! or else when they were last asked for in vain. One whose files are not
-//! listed yet is noted in `fileunlisted`. Without headers its files are not opened before Bareed knows whether it is suspicious.
+//! or else when they were last asked for in vain (see `Asked`). Without
+//! headers its files are not opened before Bareed knows whether it is suspicious.
 use super::*;
 use crate::viewers::Kind;
 
@@ -22,6 +22,9 @@ const TRIES: u8 = 2;
 const AGAIN: i64 = 4 * 60 * 60 * 1_000_000;
 /// How long after the headers of a message did not come they are asked for again.
 const ASK_AGAIN: i64 = 24 * 60 * 60 * 1_000_000;
+/// How long the server may fail on one message, time after time, before it is
+/// not asked about it any more.
+const FAILING: i64 = 2 * ASK_AGAIN;
 /// How often Bareed may end without a word while the files of a message are
 /// read, before they are left out: they may bring the whole computer down.
 const UNFINISHED: u8 = 3;
@@ -48,6 +51,43 @@ const SOME_WORDS: u8 = 2;
 
 fn has_words(mark: &[u8]) -> bool {
     matches!(mark.first(), Some(&(WORDS | SOME_WORDS)))
+}
+
+/// What is noted about a message the server is asked about after a sync.
+#[derive(Default)]
+pub(super) struct Asked {
+    /// In `fileunjudged`, when the server refused the headers; in
+    /// `fileunlisted`, when the message came.
+    pub at: i64,
+    /// When it was last asked about in vain, and since when that goes on.
+    pub tried: i64,
+    pub since: i64,
+    pub state: u8,
+}
+impl Asked {
+    /// The answer took too long: it is tried once more, with more time.
+    pub const SLOW: u8 = 1;
+    /// It is not asked about again, unless someone opens the message.
+    pub const GIVEN_UP: u8 = 2;
+
+    pub fn read(value: &[u8]) -> Self {
+        Self { at: stamp(value, 0), tried: stamp(value, 8), since: stamp(value, 16), state: value.get(24).copied().unwrap_or(0) }
+    }
+    pub fn value(&self) -> Vec<u8> {
+        let mut out = [self.at.to_be_bytes(), self.tried.to_be_bytes(), self.since.to_be_bytes()].concat();
+        out.push(self.state);
+        out
+    }
+    /// The server failed, maybe for no fault of the message: others go first.
+    pub fn failed(&mut self) {
+        self.tried = chrono::Utc::now().timestamp_micros();
+        if self.since == 0 {
+            self.since = self.tried;
+        }
+        if self.tried - self.since >= FAILING {
+            self.state = Self::GIVEN_UP;
+        }
+    }
 }
 
 /// Whether the files of a message are read for the search.
@@ -317,13 +357,13 @@ impl Store {
         let mut found = vec![];
         for row in self.rows(key(&["fileunjudged", account])) {
             let (k, value) = row?;
-            let (asked, tried) = (stamp(&value, 0), stamp(&value, 8));
+            let asked = Asked::read(&value);
             // A clock set back makes nobody wait longer.
-            if asked > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked)) {
+            if asked.state != 0 || asked.at > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked.at)) {
                 continue;
             }
             if let [_, _, id] = split_key(&k).as_slice() {
-                found.push((asked.max(tried), String::from_utf8_lossy(id).into_owned()));
+                found.push((asked.at.max(asked.tried), String::from_utf8_lossy(id).into_owned()));
             }
         }
         found.sort_by_key(|f| f.0);
@@ -332,23 +372,55 @@ impl Store {
     }
 
     /// The server does not give the headers of a message whose files wait
-    /// for them: it is not asked again for a day.
+    /// for them: it is asked again a day later, and then no more.
     pub fn headers_did_not_come(&self, account: &str, id: &str) -> Result<()> {
-        self.note_headers_asked(account, id, &chrono::Utc::now().timestamp_micros().to_be_bytes())
+        self.note_asked("fileunjudged", account, id, |asked| {
+            asked.state = if asked.at > 0 { Asked::GIVEN_UP } else { 0 };
+            asked.at = chrono::Utc::now().timestamp_micros();
+        })
     }
 
     /// The headers did not come, maybe for no fault of the message: others
     /// are asked for first the next time.
     pub fn ask_for_headers_last(&self, account: &str, id: &str) -> Result<()> {
-        self.note_headers_asked(account, id, &[[0; 8], chrono::Utc::now().timestamp_micros().to_be_bytes()].concat())
+        self.note_asked("fileunjudged", account, id, Asked::failed)
     }
 
-    fn note_headers_asked(&self, account: &str, id: &str, value: &[u8]) -> Result<()> {
-        let k = key(&["fileunjudged", account, id]);
+    /// The headers took too long: `slow_one` finds the message, once.
+    pub fn headers_are_slow(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, |asked| asked.state = Asked::SLOW)
+    }
+
+    /// They took too long again: its files are not searched, and no note says so.
+    pub fn give_up_headers(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, |asked| asked.state = Asked::GIVEN_UP)
+    }
+
+    /// A message to be asked about once more, with more time.
+    pub(super) fn slow_one(&self, ns: &str, account: &str) -> Result<Option<String>> {
+        for row in self.rows(key(&[ns, account])) {
+            let (k, value) = row?;
+            if let ([_, _, id], Asked::SLOW) = (split_key(&k).as_slice(), Asked::read(&value).state) {
+                return Ok(Some(String::from_utf8_lossy(id).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A message whose headers took too long once.
+    pub fn slow_unjudged(&self, account: &str) -> Result<Option<String>> {
+        self.slow_one("fileunjudged", account)
+    }
+
+    /// Changes what is noted about a message, if it still waits.
+    pub(super) fn note_asked(&self, ns: &str, account: &str, id: &str, change: impl Fn(&mut Asked)) -> Result<()> {
+        let k = key(&[ns, account, id]);
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(&k, true)?.is_some() {
-                tx.put(&k, value)?;
+            if let Some(value) = tx.get_for_update(&k, true)? {
+                let mut asked = Asked::read(&value);
+                change(&mut asked);
+                tx.put(&k, asked.value())?;
             }
             Ok(tx.commit()?)
         })
@@ -415,7 +487,7 @@ impl Store {
         if old["pendingPurge"].is_string()
             || msg["pendingPurge"].is_string()
             || !old["attachments"].is_array()
-            || ["body", "html", "attachments", "toRecipients", "ccRecipients", "bccRecipients"].iter().any(|field| old[*field] != msg[*field])
+            || ["body", "html", "attachments", "fileNames", "toRecipients", "ccRecipients", "bccRecipients"].iter().any(|field| old[*field] != msg[*field])
         {
             return Ok(None);
         }
@@ -432,23 +504,6 @@ impl Store {
             tx.delete(key(&[ns, account, id]))?;
         }
         Ok(())
-    }
-
-    /// Notes whether the names of a message's files are still to come, as the
-    /// message joins the index. To be called after `indexed_file_text`.
-    pub(super) fn note_unlisted(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
-        let k = key(&["fileunlisted", account, id]);
-        if search_more::has_unlisted_files(msg) {
-            tx.put(k, b"")?;
-        } else if tx.get(&k)?.is_some() {
-            tx.delete(k)?;
-        }
-        Ok(())
-    }
-
-    /// Whether plain words may miss mail of the mailbox for the names of its files.
-    pub(super) fn has_unlisted(&self, account: &str) -> bool {
-        self.rows(key(&["fileunlisted", account])).next().is_some()
     }
 
     /// Whether the index entry of a message must say it covers its files.
@@ -535,7 +590,9 @@ impl Store {
     pub(super) fn files_missing(&self, account: &str) -> (bool, bool, bool) {
         let waiting = self.files_waiting(account);
         let unable = self.files_unable.load(Ordering::Acquire);
-        let unjudged = self.rows(key(&["fileunjudged", account])).next().is_some();
+        let unjudged = self
+            .rows(key(&["fileunjudged", account]))
+            .any(|row| row.map_or(true, |(_, value)| Asked::read(&value).state != Asked::GIVEN_UP));
         (waiting && !unable, waiting && unable, unjudged)
     }
 
@@ -764,10 +821,10 @@ impl Store {
             // It is gone, it has no such files, they were read or are not to
             // be, or not before its headers are here.
             tx.delete(&k)?;
-            if verdict == Verdict::Unjudged {
-                tx.put(&unjudged, b"")?;
-            } else {
+            if verdict != Verdict::Unjudged {
                 tx.delete(&unjudged)?;
+            } else if tx.get(&unjudged)?.is_none() {
+                tx.put(&unjudged, b"")?;
             }
             tx.commit()?;
             Ok(None)

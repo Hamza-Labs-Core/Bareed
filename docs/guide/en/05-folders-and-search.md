@@ -78,7 +78,7 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | `body:` | the body matches |
 | `category:` | a color category with that name is set |
 | `has:attachment` | there are attachments |
-| `filename:` | an attachment has that name, once Bareed has read the message's list of attachments |
+| `filename:` | an attachment has that name, once Bareed has the message's list of attachments |
 | `size:` | the size fits, such as `size:>5mb`, `size:<100kb` or `size:1mb..5mb` |
 | `is:unread` or `is:read` | the message is unread, or read |
 | `is:flagged` | the message has a flag |
@@ -102,7 +102,7 @@ Bareed also finds words inside Word, Excel, PowerPoint and OpenDocument files, P
 
 - Bareed reads the files on this computer, in the background, soon after they arrive and while you don't type, click or scroll in Bareed. The newest mail comes first. Their text is stored encrypted with your mail, is deleted with the message and never leaves the computer.
 - Bareed doesn't open files in Junk, in suspicious messages or from blocked senders for the search, and waits until it knows whether a message is suspicious. It reads them once you move the message out, mark it as not junk or unblock the sender.
-- To know whether a message is suspicious, Bareed needs its headers. It gets them when the mailbox syncs. For Microsoft and Proton, it gets them when you open the message or download its attachments, and asks for a few of those still missing after each sync. While they are missing, a note above the results says that some attachments are not searched. In a mailbox that no longer syncs, the note can stay.
+- To know whether a message is suspicious, Bareed needs its headers. It gets them when the mailbox syncs. For Microsoft and Proton, it gets them when you open the message or download its attachments, and asks for a few of those still missing after each sync. While they are missing, a note above the results says that some attachments are not searched. If a Proton message is too large to fetch in 15 seconds, Bareed tries once more with 60 seconds. After that, or when the server refuses the headers twice, it gives up: the note goes away, and that message's attachments can't be searched until you open it. In a mailbox that no longer syncs, the note can stay.
 - Microsoft and Proton attachments that you have not downloaded yet can't be read. Open the message and download them first.
 - Pictures, scanned pages, files with a password and the older .doc, .xls and .ppt files are not read. Of each message, Bareed reads up to 20 files and keeps up to 1 MB of their text. When there is more, each file gets a share, and the end of the long ones is left out.
 - A file that takes too long is tried once more, some hours later. The message's other files are searched meanwhile. If the second try is too slow as well, or if Bareed or the computer stops three times while it reads a message's files, Bareed gives up on what is left. Damaged files are not read either. The note doesn't mention these files.
@@ -130,4 +130,4 @@ When you clear a search, Bareed goes back to the mailbox and folder you searched
 
 If the list says *Results may be incomplete while indexing*, wait a little and search again.
 
-Microsoft lists mail without the size of its attachments or their names. Bareed asks for the sizes after it syncs, a part at a time, and reads the names when you open a message. Until then, a search with `size:`, `filename:` or plain words says above the results that some mail may be missing. The note goes away once you have opened every message with attachments, so in a large mailbox it can stay.
+Microsoft lists mail without the size of its attachments or their names, and Proton without their names. Bareed asks for them after it syncs, a part at a time and the newest mail first. It asks for the names only, and downloads no attachment. Until it is done, a search with `size:`, `filename:` or plain words says above the results that some mail may be missing. For plain words it also says how many messages are left. In a large mailbox this can take hours, and it goes on where it stopped after you restart Bareed. Messages the server refuses to tell about are left out, so the note about names goes away by itself.

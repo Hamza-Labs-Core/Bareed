@@ -65,10 +65,8 @@ pub(super) fn where_found(msg: &Value, own: &[String], words: &[String]) -> Stri
             places.push((normalize(&format!("{name}\n{address}")), line));
         }
     }
-    // Pictures inside the text have names nobody gave them.
-    for file in msg["attachments"].as_array().into_iter().flatten().filter(|f| f["isInline"] != true) {
-        let name = val(file, "/name");
-        places.push((normalize(&name), tr1("File: {}", &safe_identity(&name))));
+    for name in crate::body_index::file_names(msg) {
+        places.push((normalize(name), tr1("File: {}", &safe_identity(name))));
     }
     let mut lines: Vec<&str> = vec![];
     for word in words.iter().filter(|w| !body.contains(w.as_str())) {

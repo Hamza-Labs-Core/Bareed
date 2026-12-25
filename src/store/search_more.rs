@@ -19,10 +19,14 @@ pub struct Missing {
     /// The headers of messages with files are not here, so their files are
     /// not opened.
     pub unjudged: bool,
+    /// The messages whose files are still to be listed by the server.
+    pub listing: usize,
 }
 impl Missing {
-    const SIZES: Self = Self { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false };
-    const FILES: Self = Self { indexing: false, sizes: false, files: true, reading: false, unreadable: false, unjudged: false };
+    const SIZES: Self =
+        Self { indexing: false, sizes: true, files: false, reading: false, unreadable: false, unjudged: false, listing: 0 };
+    const FILES: Self =
+        Self { indexing: false, sizes: false, files: true, reading: false, unreadable: false, unjudged: false, listing: 0 };
     pub fn with(self, other: Self) -> Self {
         Self {
             indexing: self.indexing || other.indexing,
@@ -31,6 +35,7 @@ impl Missing {
             reading: self.reading || other.reading,
             unreadable: self.unreadable || other.unreadable,
             unjudged: self.unjudged || other.unjudged,
+            listing: self.listing + other.listing,
         }
     }
     #[cfg(test)]
@@ -161,8 +166,9 @@ fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
     {
         return Ok(Told::No);
     }
-    let files = m["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let names: Vec<String> = files.iter().map(|a| norm(&val(a, "/name"))).collect();
+    let pictures = m["attachments"].as_array().into_iter().flatten().filter(|a| a["isInline"] == true);
+    let names: Vec<String> =
+        crate::body_index::file_names(&m).map(norm).chain(pictures.map(|a| norm(&val(a, "/name")))).collect();
     if f.filename.iter().all(|w| names.iter().any(|n| n.contains(w))) {
         return Ok(Told::Yes);
     }
@@ -174,7 +180,7 @@ pub(super) fn has_unlisted_files(m: &Value) -> bool {
     let files = m["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     let listed = files.iter().any(|a| a["isInline"] != true)
         && m["attachmentsSkipped"].as_array().is_none_or(|s| s.is_empty());
-    m["hasAttachments"] == true && !listed
+    m["hasAttachments"] == true && !listed && !m["fileNames"].is_array()
 }
 
 impl Store {

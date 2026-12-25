@@ -2283,3 +2283,100 @@ fn proton_refused_clears_on_draft_refresh_and_successful_body_cache() {
     );
     assert_eq!(persisted["body"]["content"], "Now readable body");
 }
+
+/// A mailbox whose sync brings nothing new. `slow` says which paths take
+/// longer than Bareed waits.
+fn quiet(slow: fn(&str) -> bool, pause: u64) -> (String, std::sync::Arc<std::sync::Mutex<Vec<fixtures::Request>>>) {
+    fixtures::http(move |r| {
+        if slow(&r.path) {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
+        let mut payload = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
+            "/core/v4/events/start" => json!({"EventID":"start","Messages":[]}),
+            "/mail/v4/messages/gone" => return (422, json!({"Code":2501}).to_string()),
+            p if p.starts_with("/mail/v4/messages/") => json!({"Message":{"Body":"armored","Attachments":[
+                {"ID":"f","Name":"Roof.pdf","Size":900,"MIMEType":"application/pdf"},
+                {"ID":"g","Name":"logo.png","Size":9,"MIMEType":"image/png","Disposition":"inline"}]}}),
+            _ => return (404, "{}".into()),
+        };
+        payload["Code"] = json!(1000);
+        (200, payload.to_string())
+    })
+}
+fn unlisted(store: &Store, remote: &str, day: u32) -> String {
+    store
+        .merge_remote(
+            "a",
+            remote,
+            &json!({"folder":"0","subject":"Plans","protonBody":true,"hasAttachments":true,
+                "receivedDateTime":format!("2026-03-{day:02}T09:00:00Z")}),
+            &[],
+        )
+        .unwrap();
+    store.remote_id("a", remote).unwrap().unwrap()
+}
+
+#[test]
+fn proton_names_are_listed_and_a_slow_message_gets_one_longer_try() {
+    // So slow that what is left of the first try asks nothing more meanwhile.
+    let (base, log) = quiet(|path| path == "/mail/v4/messages/huge", 30_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["testEnv"]["quickTimeoutMs"] = json!(1_500);
+    store.save_config("a", &c).unwrap();
+    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    unlisted(&store, "huge", 9);
+    unlisted(&store, "gone", 5);
+    let fine = unlisted(&store, "fine", 1);
+    // The messages one more sync asks about, and how many are left then.
+    let sync = || -> (Vec<String>, usize) {
+        log.lock().unwrap().clear();
+        jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+        let asked: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.path.strip_prefix("/mail/v4/").map(str::to_owned))
+            .collect();
+        let query = crate::search::parse("drainpipe").unwrap();
+        let missing =
+            store.search_mail_sorted("a", &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1;
+        (asked, missing.listing)
+    };
+    let paths = |ids: &[&str]| ids.iter().map(|id| format!("messages/{id}")).collect::<Vec<_>>();
+    assert_eq!(sync(), (paths(&["huge"]), 3));
+    // While another job waits for a worker, the slow one gets no longer try.
+    jobs::job_waits(true);
+    assert_eq!(sync(), (paths(&["gone", "fine"]), 1));
+    jobs::job_waits(false);
+    assert_eq!(sync(), (paths(&["huge"]), 0));
+    assert_eq!(sync(), (vec![], 0));
+    let query = crate::search::parse("roof").unwrap();
+    let rows = store.search_mail("a", &crate::store::Scope::All, &query, 0, &|| false).unwrap();
+    assert_eq!(rows.into_iter().map(|r| r.id).collect::<Vec<_>>(), [fine]);
+}
+
+#[test]
+fn proton_headers_that_take_too_long_twice_are_given_up() {
+    // The first thing asked for a message's headers is slow; a sync waits for it.
+    let (base, _log) = quiet(|path| path == "/core/v4/users", 2_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["testEnv"]["quickTimeoutMs"] = json!(700);
+    store.save_config("a", &c).unwrap();
+    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    let id = unlisted(&store, "m", 1);
+    let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+    store.set_attachments("a", &id, "m", files, json!([])).unwrap();
+    for still in [true, false] {
+        jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+        let query = crate::search::parse("zeppelin").unwrap();
+        let missing =
+            store.search_mail_sorted("a", &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1;
+        assert_eq!(missing.unjudged, still);
+    }
+}

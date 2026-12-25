@@ -1814,6 +1814,9 @@ msgstr "قد تكون النتائج غير مكتملة: حجم بعض الرس
 msgid "Results may be incomplete: the attachments of some messages are not listed yet."
 msgstr "قد تكون النتائج غير مكتملة: مرفقات بعض الرسائل لم تُقرأ قائمتها بعد."
 
+msgid "Results may be incomplete: Bareed is still fetching file names of older mail. Messages left: {}"
+msgstr "قد تكون النتائج غير مكتملة: ما زال بريد يجلب أسماء مرفقات الرسائل الأقدم. الرسائل المتبقية: {}"
+
 msgid "Results may be incomplete: Bareed has not read the text of some attachments yet."
 msgstr "قد تكون النتائج غير مكتملة: لم يقرأ بريد نص بعض المرفقات بعد."
 

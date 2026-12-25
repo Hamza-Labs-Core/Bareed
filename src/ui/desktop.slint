@@ -2549,6 +2549,7 @@ export component Desktop inherits Window {
     // Mail left out of a search by size or file name because that is not known yet.
     in property <bool> search-sizes-unknown;
     in property <bool> search-files-unknown;
+    in property <int> search-files-listing;
     // Files whose text Bareed has not read yet.
     in property <bool> search-files-unread;
     in property <bool> search-files-unreadable;
@@ -3599,8 +3600,8 @@ export component Desktop inherits Window {
                     if root.search-sizes-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: @tr("Results may be incomplete: the size of some messages is not known yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
-                    if root.search-files-unknown && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text: @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
+                    if (root.search-files-unknown || root.search-files-listing > 0) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-files-listing > 0 ? @tr("Results may be incomplete: Bareed is still fetching file names of older mail. Messages left: {}", root.search-files-listing) : @tr("Results may be incomplete: the attachments of some messages are not listed yet."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if (root.search-files-unread || root.search-files-unreadable || root.search-files-unjudged) && root.mode == "Mail" && root.has-account && root.search != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : root.search-files-unreadable ? @tr("Words inside attachments are not found: this computer does not let Bareed open files safely.") : @tr("Some attachments are not searched: Bareed could not check yet whether their messages are suspicious. It checks when the mailbox syncs, or when you open a Microsoft or Proton message."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }

@@ -216,11 +216,25 @@ fn what_is_not_known_yet_is_said_beside_the_results() {
     assert_eq!((v.rows().len(), notes(&v)), (0, (true, false, false)));
     find(&mut v, "All mailboxes", "filename:roof");
     assert_eq!((v.rows().len(), notes(&v)), (0, (false, true, false)));
-    // Plain words look at the names of files too.
     find(&mut v, "All folders", "drawings");
-    assert_eq!((v.rows().len(), notes(&v)), (1, (false, true, false)));
-    find(&mut v, "All folders", "subject:drawings");
     assert_eq!((v.rows().len(), notes(&v)), (1, (false, false, false)));
+    // Plain words look at the names of files too. Microsoft lists them apart,
+    // and the note says how many messages are left.
+    let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"}]);
+    v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"outlook","folders":folders})).unwrap();
+    let mut m = message("Drawings two", "Sam", LATER, "<d@y>", "");
+    m["hasAttachments"] = json!(true);
+    m["remote"] = json!("r9");
+    v.store.ingest("z", "r", m, &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    find(&mut v, "All mailboxes", "drawings");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (2, 1));
+    find(&mut v, "All mailboxes", "subject:drawings");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (2, 0));
+    v.store.save_file_names("z", &[("r".into(), "r9".into(), json!([{"name":"Roof.pdf"}]))]).unwrap();
+    find(&mut v, "All mailboxes", "roof");
+    assert_eq!((v.rows().len(), v.ui.get_search_files_listing()), (1, 0));
 }
 
 #[test]

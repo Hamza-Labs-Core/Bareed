@@ -243,6 +243,16 @@ pub fn build_body_bloom(
     encode_bloom(base, account, id, &trigrams, truncated, brief_tag)
 }
 
+/// The names of a message's files, whether they were downloaded or only
+/// listed. Pictures inside the text have names nobody gave them.
+pub fn file_names(msg: &Value) -> impl Iterator<Item = &str> {
+    ["attachments", "fileNames"]
+        .into_iter()
+        .flat_map(move |field| msg[field].as_array().into_iter().flatten())
+        .filter(|f| f["isInline"] != true)
+        .map(|f| f["name"].as_str().unwrap_or(""))
+}
+
 /// The recipients of a message other than the mailbox itself (`own`,
 /// normalized), and the names of its files, for a search of plain words.
 pub fn names_text(msg: &Value, own: &[String]) -> String {
@@ -256,9 +266,8 @@ pub fn names_text(msg: &Value, own: &[String]) -> String {
             }
         }
     }
-    // Pictures inside the text have names nobody gave them.
-    for file in msg["attachments"].as_array().into_iter().flatten().filter(|f| f["isInline"] != true) {
-        out.push_str(file["name"].as_str().unwrap_or(""));
+    for name in file_names(msg) {
+        out.push_str(name);
         out.push('\n');
     }
     out

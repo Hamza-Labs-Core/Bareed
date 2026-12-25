@@ -275,9 +275,10 @@ fn a_result_says_which_recipient_or_file_name_has_the_word() {
 #[test]
 fn plain_words_tell_of_files_that_are_not_listed_yet() {
     let (_tmp, s) = store();
+    s.save_config("a", &json!({"id":"a","email":"dee@example.test","provider":"outlook","folders":[]})).unwrap();
     filled(&s);
     let told = |query: &str| {
-        s.search_mail_sorted("a", &Scope::All, &parse(query).unwrap(), 0, 0, Default::default(), &|| false).unwrap().1.files
+        s.search_mail_sorted("a", &Scope::All, &parse(query).unwrap(), 0, 0, Default::default(), &|| false).unwrap().1.listing > 0
     };
     assert!(!told("lighthouse"));
     let listed = json!({"folder":"Inbox","subject":"Drawings","from":person("Bo", "bo@example.test"),"remote":"r7",
