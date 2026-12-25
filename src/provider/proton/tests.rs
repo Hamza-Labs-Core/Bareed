@@ -2284,99 +2284,236 @@ fn proton_refused_clears_on_draft_refresh_and_successful_body_cache() {
     assert_eq!(persisted["body"]["content"], "Now readable body");
 }
 
-/// A mailbox whose sync brings nothing new. `slow` says which paths take
-/// longer than Bareed waits.
-fn quiet(slow: fn(&str) -> bool, pause: u64) -> (String, std::sync::Arc<std::sync::Mutex<Vec<fixtures::Request>>>) {
+/// A mailbox whose sync brings nothing new. `answer` goes first.
+fn quiet(
+    answer: impl Fn(&fixtures::Request) -> Option<(u16, Value)> + Send + Sync + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<fixtures::Request>>>) {
     fixtures::http(move |r| {
-        if slow(&r.path) {
-            std::thread::sleep(std::time::Duration::from_millis(pause));
-        }
-        let mut payload = match r.path.as_str() {
-            "/core/v4/users" => json!({}),
-            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
-            "/core/v4/events/start" => json!({"EventID":"start","Messages":[]}),
-            "/mail/v4/messages/gone" => return (422, json!({"Code":2501}).to_string()),
-            p if p.starts_with("/mail/v4/messages/") => json!({"Message":{"Body":"armored","Attachments":[
+        let (status, mut payload) = answer(r).unwrap_or_else(|| match r.path.as_str() {
+            "/core/v4/users" => (200, json!({})),
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => (200, json!({"Labels":[]})),
+            "/core/v4/events/start" => (200, json!({"EventID":"start","Messages":[]})),
+            "/mail/v4/messages/gone" => (422, json!({"Code":2501})),
+            p if p.starts_with("/mail/v4/messages/") => (200, json!({"Message":{"Body":"armored","Attachments":[
                 {"ID":"f","Name":"Roof.pdf","Size":900,"MIMEType":"application/pdf"},
-                {"ID":"g","Name":"logo.png","Size":9,"MIMEType":"image/png","Disposition":"inline"}]}}),
-            _ => return (404, "{}".into()),
-        };
-        payload["Code"] = json!(1000);
-        (200, payload.to_string())
+                {"ID":"g","Name":"logo.png","Size":9,"MIMEType":"image/png","Disposition":"inline"}]}})),
+            _ => (404, json!({"Code":2000})),
+        });
+        if payload["Code"].is_null() {
+            payload["Code"] = json!(1000);
+        }
+        (status, payload.to_string())
     })
 }
-fn unlisted(store: &Store, remote: &str, day: u32) -> String {
+fn quiet_store(base: &str, timeout: u64) -> (tempfile::TempDir, Store) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(base);
+    c["testEnv"]["quickTimeoutMs"] = json!(timeout);
+    store.save_config("a", &c).unwrap();
+    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    (tmp, store)
+}
+/// Mail with files Bareed does not know the names of, as an earlier version left it.
+fn unlisted(store: &Store, remote: &str, days_ago: i64) -> String {
+    let at = chrono::Utc::now() - chrono::Duration::days(days_ago);
     store
         .merge_remote(
             "a",
             remote,
-            &json!({"folder":"0","subject":"Plans","protonBody":true,"hasAttachments":true,
-                "receivedDateTime":format!("2026-03-{day:02}T09:00:00Z")}),
+            &json!({"folder":"0","subject":"Plans","protonBody":true,"hasAttachments":true,"receivedDateTime":at.to_rfc3339()}),
             &[],
         )
         .unwrap();
     store.remote_id("a", remote).unwrap().unwrap()
 }
+/// What one more sync asks for besides changes, and how many messages the note counts then.
+fn asked(store: &Store, log: &std::sync::Mutex<Vec<fixtures::Request>>) -> (Vec<String>, usize) {
+    log.lock().unwrap().clear();
+    jobs::execute(store, "a", json!({"op":"sync"})).unwrap();
+    let paths = log.lock().unwrap().iter().filter_map(|r| r.path.strip_prefix("/mail/v4/").map(str::to_owned)).collect();
+    (paths, missing(store, "drainpipe").listing)
+}
+fn missing(store: &Store, query: &str) -> crate::store::Missing {
+    let query = crate::search::parse(query).unwrap();
+    store.search_mail_sorted("a", &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1
+}
+fn found(store: &Store, query: &str) -> Vec<String> {
+    let query = crate::search::parse(query).unwrap();
+    let rows = store.search_mail("a", &crate::store::Scope::All, &query, 0, &|| false).unwrap();
+    rows.into_iter().map(|r| r.id).collect()
+}
+fn messages(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| format!("messages/{id}")).collect()
+}
 
 #[test]
-fn proton_names_are_listed_and_a_slow_message_gets_one_longer_try() {
-    // So slow that what is left of the first try asks nothing more meanwhile.
-    let (base, log) = quiet(|path| path == "/mail/v4/messages/huge", 30_000);
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(tmp.path()).unwrap();
-    let mut c = config(&base);
-    c["testEnv"]["quickTimeoutMs"] = json!(1_500);
-    store.save_config("a", &c).unwrap();
-    store.set_cursor("a", "proton", &json!("start")).unwrap();
-    unlisted(&store, "huge", 9);
-    unlisted(&store, "gone", 5);
-    let fine = unlisted(&store, "fine", 1);
-    // The messages one more sync asks about, and how many are left then.
-    let sync = || -> (Vec<String>, usize) {
-        log.lock().unwrap().clear();
-        jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
-        let asked: Vec<String> = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r.path.strip_prefix("/mail/v4/").map(str::to_owned))
+fn names_in_a_list_count_only_when_all_are_there() {
+    let file = |name: &str| json!({"ID":"f","Name":name,"Size":9,"MIMEType":"application/pdf","Disposition":"attachment"});
+    let names = |m: Value| listed_names(&m).map(|n| n.as_array().unwrap().iter().map(|f| val(f, "/name")).collect::<Vec<_>>());
+    assert_eq!(names(json!({"NumAttachments":1,"AttachmentsMetadata":[file("a.pdf")]})), Some(vec!["a.pdf".to_owned()]));
+    assert_eq!(names(json!({"NumAttachments":2,"AttachmentsMetadata":[file("a.pdf")]})), None);
+    assert_eq!(names(json!({"NumAttachments":1,"AttachmentsMetadata":[{"ID":"f"}]})), None);
+    assert_eq!(names(json!({"NumAttachments":1})), None);
+    assert_eq!(names(json!({"NumAttachments":0,"AttachmentsMetadata":[]})), None);
+    // A whole message has them elsewhere.
+    assert_eq!(names(json!({"NumAttachments":1,"Attachments":[file("b.pdf")]})), Some(vec!["b.pdf".to_owned()]));
+}
+
+#[test]
+fn proton_names_come_with_the_list_of_mail_which_is_gone_through_once() {
+    // Seven full pages of All Mail, then Trash and Spam.
+    let (base, log) = quiet(|r| {
+        if (r.method.as_str(), r.path.as_str()) != ("POST", "/mail/v4/messages") {
+            return None;
+        }
+        let query: Value = serde_json::from_str(&r.body).unwrap();
+        let from = query["EndID"].as_str().map_or(0, |end| end[1..].parse::<usize>().unwrap() + 1);
+        let to = if query["LabelID"] == "5" { (from + 100).min(620) } else { from };
+        let items: Vec<Value> = (from..to)
+            .map(|n| {
+                let files = json!([{"ID":"f","Name":format!("Roof{n}.pdf"),"Size":9,"MIMEType":"application/pdf","Disposition":"attachment"}]);
+                match n {
+                    0 | 610 => json!({"ID":format!("m{n}"),"NumAttachments":1,"AttachmentsMetadata":files}),
+                    // Proton does not say all of them.
+                    1 | 611 => json!({"ID":format!("m{n}"),"NumAttachments":2,"AttachmentsMetadata":files}),
+                    _ => json!({"ID":format!("m{n}"),"NumAttachments":0}),
+                }
+            })
             .collect();
-        let query = crate::search::parse("drainpipe").unwrap();
-        let missing =
-            store.search_mail_sorted("a", &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1;
-        (asked, missing.listing)
-    };
-    let paths = |ids: &[&str]| ids.iter().map(|id| format!("messages/{id}")).collect::<Vec<_>>();
-    assert_eq!(sync(), (paths(&["huge"]), 3));
+        Some((200, json!({"Messages":items})))
+    });
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    let first = unlisted(&store, "m0", 1);
+    unlisted(&store, "m1", 2);
+    let old = unlisted(&store, "m610", 800);
+    let unknown = unlisted(&store, "m611", 801);
+    assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 5], 3));
+    // The end of All Mail, Trash and Spam. What is still unknown and older
+    // than a year is told about no more, however it is searched for.
+    assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 4], 1));
+    assert_eq!((found(&store, "roof0.pdf"), found(&store, "filename:roof610")), (vec![first], vec![old]));
+    // The recent one is fetched by itself, and the list is not gone through again.
+    assert_eq!(asked(&store, &log), (messages(&["m1"]), 0));
+    assert_eq!(asked(&store, &log), (vec![], 0));
+    assert!(!missing(&store, "filename:nowhere").files);
+    assert!(store.mail_record("a", &unknown).unwrap().unwrap()["fileNames"].is_null());
+}
+
+#[test]
+fn proton_names_are_fetched_a_few_at_a_time_when_the_list_has_none() {
+    let (base, log) = quiet(|r| {
+        (r.method == "POST" && r.path == "/mail/v4/messages").then(|| {
+            // Always another full page: it is not read to its end for nothing.
+            let query: Value = serde_json::from_str(&r.body).unwrap();
+            let from = query["EndID"].as_str().map_or(0, |end| end[1..].parse::<usize>().unwrap() + 1);
+            (200, json!({"Messages":(from..from + 100).map(|n| json!({"ID":format!("m{n}"),"NumAttachments":1})).collect::<Vec<_>>()}))
+        })
+    });
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    for n in 0..7 {
+        unlisted(&store, &format!("m{n}"), n + 1);
+    }
+    unlisted(&store, "m7", 400);
+    assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 5], 7));
+    assert_eq!(asked(&store, &log), (messages(&["m0", "m1", "m2", "m3", "m4"]), 2));
+    assert_eq!(asked(&store, &log), (messages(&["m5", "m6"]), 0));
+    assert_eq!(asked(&store, &log), (vec![], 0));
+}
+
+#[test]
+fn a_whole_message_a_sync_fetches_brings_its_names() {
+    let (base, log) = quiet(|r| match r.path.as_str() {
+        "/core/v4/events/start" => Some((200, json!({"EventID":"end","Messages":[{"ID":"m","Action":2}]}))),
+        "/core/v4/events/end" => Some((200, json!({"EventID":"end","Messages":[]}))),
+        "/mail/v4/messages/m" => Some((200, json!({"Message":{"ID":"m","Time":1700000000,"Subject":"Plans",
+            "Sender":{"Address":"sender@test.example"},"ConversationID":"c","LabelIDs":["0"],"NumAttachments":1,
+            "Attachments":[{"ID":"f","Name":"Roof.pdf","Size":9,"MIMEType":"application/pdf"}]}}))),
+        _ => None,
+    });
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    let id = unlisted(&store, "m", 1);
+    assert_eq!(asked(&store, &log), (messages(&["m"]), 0));
+    assert_eq!(found(&store, "roof"), [id]);
+    assert_eq!(asked(&store, &log), (vec![], 0));
+}
+
+#[test]
+fn a_background_request_never_asks_a_person_to_prove_anything() {
+    let challenge = || Some((422, json!({"Code":9001,"Details":{"HumanVerificationToken":"abc","HumanVerificationMethods":["captcha"]}})));
+    let (base, log) = quiet(move |r| if r.path.starts_with("/mail/v4/messages/") { challenge() } else { None });
+    // No window opens, and nothing else is tried.
+    let mut client = api(&config(&base));
+    client.background = true;
+    client.prompt = Some(|_, _| panic!("a window opened"));
+    let e = client.get("/mail/v4/messages/m").unwrap_err();
+    let told = crate::provider::provider_error(e.as_ref());
+    assert_eq!((&told["challenge"], &told["pause"], &told["declined"]), (&json!(true), &json!(6 * 60 * 60), &json!(false)));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    // After a sync: one request, then none, and nothing is held against the message.
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    store.save_names_place("a", &json!({"done":true})).unwrap();
+    unlisted(&store, "m1", 1);
+    unlisted(&store, "m2", 2);
+    let before = store.unlisted_mail("a", 9).unwrap();
+    assert_eq!(asked(&store, &log), (messages(&["m1"]), 2));
+    assert_eq!(asked(&store, &log), (vec![], 2));
+    assert!(store.asking_paused("a"));
+    assert_eq!((before.len(), store.unlisted_mail("a", 9).unwrap()), (2, before));
+}
+
+#[test]
+fn a_busy_proton_is_left_alone_and_nothing_is_held_against_the_message() {
+    let (base, log) = quiet(|r| r.path.starts_with("/mail/v4/messages/").then(|| (429, json!({"Code":2028}))));
+    let (_tmp, store) = quiet_store(&base, 15_000);
+    store.save_names_place("a", &json!({"done":true})).unwrap();
+    unlisted(&store, "m1", 1);
+    for _ in 0..6 {
+        store.resume_asking("a");
+        assert_eq!(asked(&store, &log), (messages(&["m1"]), 1));
+        assert_eq!(asked(&store, &log), (vec![], 1));
+    }
+}
+
+#[test]
+fn a_slow_proton_message_gets_one_longer_try() {
+    // So slow that what is left of the first try asks nothing more meanwhile.
+    let (base, log) = quiet(|r| {
+        if r.path == "/mail/v4/messages/huge" {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        None
+    });
+    let (_tmp, store) = quiet_store(&base, 1_500);
+    store.save_names_place("a", &json!({"done":true})).unwrap();
+    unlisted(&store, "huge", 1);
+    unlisted(&store, "gone", 5);
+    let fine = unlisted(&store, "fine", 9);
+    assert_eq!(asked(&store, &log), (messages(&["huge"]), 3));
     // While another job waits for a worker, the slow one gets no longer try.
     jobs::job_waits(true);
-    assert_eq!(sync(), (paths(&["gone", "fine"]), 1));
+    assert_eq!(asked(&store, &log), (messages(&["gone", "fine"]), 1));
     jobs::job_waits(false);
-    assert_eq!(sync(), (paths(&["huge"]), 0));
-    assert_eq!(sync(), (vec![], 0));
-    let query = crate::search::parse("roof").unwrap();
-    let rows = store.search_mail("a", &crate::store::Scope::All, &query, 0, &|| false).unwrap();
-    assert_eq!(rows.into_iter().map(|r| r.id).collect::<Vec<_>>(), [fine]);
+    assert_eq!(asked(&store, &log), (messages(&["huge"]), 0));
+    assert_eq!(asked(&store, &log), (vec![], 0));
+    assert_eq!(found(&store, "roof"), [fine]);
 }
 
 #[test]
 fn proton_headers_that_take_too_long_twice_are_given_up() {
     // The first thing asked for a message's headers is slow; a sync waits for it.
-    let (base, _log) = quiet(|path| path == "/core/v4/users", 2_000);
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(tmp.path()).unwrap();
-    let mut c = config(&base);
-    c["testEnv"]["quickTimeoutMs"] = json!(700);
-    store.save_config("a", &c).unwrap();
-    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    let (base, _log) = quiet(|r| {
+        if r.path == "/core/v4/users" {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        None
+    });
+    let (_tmp, store) = quiet_store(&base, 700);
     let id = unlisted(&store, "m", 1);
     let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
     store.set_attachments("a", &id, "m", files, json!([])).unwrap();
     for still in [true, false] {
         jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
-        let query = crate::search::parse("zeppelin").unwrap();
-        let missing =
-            store.search_mail_sorted("a", &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap().1;
-        assert_eq!(missing.unjudged, still);
+        assert_eq!(missing(&store, "zeppelin").unjudged, still);
     }
 }

@@ -164,6 +164,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "auto-replies",
     "avatar",
     "avatar-purge-rev",
+    "asking-paused",
     "backfill",
     "picture-sync",
     "brief",
@@ -183,6 +184,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filetext",
     "fileunjudged",
     "fileunlisted",
+    "file-names-place",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -8823,6 +8825,7 @@ impl Store {
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
         let files = |id: &str| self.file_texts(&stored, account, id);
+        let names_end = self.names_end(account);
         if !v2_ready {
             // Map woken message IDs to their promoted list sort key from the
             // tiny `woke` index so synthetic deferred/unmigrated candidates
@@ -9033,7 +9036,7 @@ impl Store {
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
                             // One that can't be told is counted below.
-                            let look = search_more::Look { whole: &whole, files: &files, guesses };
+                            let look = search_more::Look { whole: &whole, files: &files, guesses, names_end };
                             if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
@@ -9126,7 +9129,7 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses })?;
+            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses, names_end })?;
             if told == Told::No {
                 continue;
             }
@@ -13408,6 +13411,7 @@ impl Store {
                 "protonRefused",
                 "protonSignature",
                 "attachments",
+                "fileNames",
                 "hasAttachments",
                 "authHeaders",
                 "authResults",

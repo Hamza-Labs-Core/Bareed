@@ -844,10 +844,17 @@ fn headers_that_never_come_are_given_up_and_the_note_goes_away() {
     s.headers_did_not_come("a", "1").unwrap();
     assert!(!told());
     // The server failed on it for days.
-    for (hours, still) in [(47, true), (49, false)] {
-        note(Asked { tried: long_ago(1), since: long_ago(hours), ..Default::default() });
+    for (hours, failures, still) in [(47, 9, true), (49, 3, true), (49, 4, false)] {
+        let failing = || Asked { tried: long_ago(1), since: long_ago(hours), failures, ..Default::default() };
+        // However often it was busy, or refused the sign-in.
+        note(failing());
+        for _ in 0..9 {
+            s.headers_not_now("a", "1").unwrap();
+        }
+        assert!(told());
+        note(failing());
         s.ask_for_headers_last("a", "1").unwrap();
-        assert_eq!(told(), still, "{hours}");
+        assert_eq!(told(), still, "{hours} {failures}");
     }
     // Opening the message brings its headers, and its files are read after all.
     s.cache_policy_headers("a", "1", "r1", &json!({"policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION})).unwrap();

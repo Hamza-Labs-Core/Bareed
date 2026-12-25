@@ -20,6 +20,37 @@ impl std::fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+/// How long Proton is left alone after it was busy, or wanted a person to
+/// prove they are one, in seconds.
+const BUSY: u64 = 60 * 60;
+const CHALLENGED: u64 = 6 * 60 * 60;
+/// Whether Proton refuses the sign-in, or Bareed as a whole.
+pub(super) fn refuses_sign_in(e: &(dyn std::error::Error + 'static)) -> bool {
+    let text = e.to_string();
+    text == REFUSED
+        || e.is::<super::smtp::Permanent>()
+            && (text.starts_with("Proton sign-in expired") || text.starts_with("Proton rejected the request (HTTP 403,"))
+}
+/// The names of some files, never what is in them.
+fn names_of(files: &[Value]) -> Value {
+    json!(files
+        .iter()
+        .map(|f| {
+            let shown = val(f, "/Disposition") == "inline" && val(f, "/MIMEType").starts_with("image/");
+            super::listed_file(&val(f, "/Name"), &f["Size"], shown)
+        })
+        .collect::<Vec<_>>())
+}
+/// The names of a message's files, when Proton told all of them along with
+/// it: a whole message has them, and a list may.
+fn listed_names(m: &Value) -> Option<Value> {
+    let count = m["NumAttachments"].as_u64().filter(|n| *n > 0)?;
+    ["Attachments", "AttachmentsMetadata"]
+        .into_iter()
+        .filter_map(|field| m[field].as_array())
+        .find(|files| files.len() as u64 >= count && files.iter().all(|f| f["Name"].is_string()))
+        .map(|files| names_of(files))
+}
 pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<HttpStatus>().map(|s| s.0)
 }
@@ -58,6 +89,10 @@ pub(crate) struct Client {
     auth: std::cell::RefCell<Value>,
     channel: Option<Io>,
     legacy_pass: Option<Zeroizing<String>>,
+    /// Nobody asked for this: no window opens, and a busy server is left alone.
+    background: bool,
+    /// The `Retry-After` of the last answer, in seconds.
+    retry_after: std::cell::Cell<Option<u64>>,
     #[cfg(test)]
     prompt: Option<PromptFn>,
 }
@@ -96,6 +131,8 @@ impl Client {
             auth: c["oauth"].clone().into(),
             channel: None,
             legacy_pass: None,
+            background: false,
+            retry_after: Default::default(),
             #[cfg(test)]
             prompt: None,
         }
@@ -105,8 +142,17 @@ impl Client {
         let mut rotated = false;
         loop {
             let result = self.once(method, path, content, bytes, verified.as_ref())?;
+            let retry = self.retry_after.get();
+            if self.background && (result.0 == 429 || result.0 == 503 && retry.is_some()) {
+                let why = format!("Proton request failed (HTTP {}).", result.0);
+                return Err(super::NotNow { why, pause: retry.unwrap_or(0).max(BUSY), challenge: false }.into());
+            }
             if result.0 != 200 || content == "application/json" {
                 if let Ok(v) = serde_json::from_slice::<Value>(&result.1) {
+                    if v["Code"] == 9001 && self.background {
+                        let why = "Proton asks for human verification.".to_owned();
+                        return Err(super::NotNow { why, pause: CHALLENGED, challenge: true }.into());
+                    }
                     if v["Code"] == 9001 {
                         if verified.is_some() {
                             return Err(super::smtp::Permanent(
@@ -134,6 +180,10 @@ impl Client {
                 let next = self.exchange(json!({"refreshProton":true}))?;
                 if next["unreachable"] == true {
                     return Err(Box::new(net::Unreachable(val(&next, "/error"))));
+                }
+                if let (true, Some(pause)) = (self.background, next["pause"].as_u64()) {
+                    let why = val(&next, "/error");
+                    return Err(super::NotNow { why, pause, challenge: next["challenge"] == true }.into());
                 }
                 if next["error"].is_string() {
                     return Err(super::smtp::Permanent(
@@ -274,6 +324,8 @@ impl Client {
             req = req.method("POST").header("x-http-method-override", "GET");
         }
         let mut res = self.agent.run(req.body(bytes)?)?;
+        let retry = res.headers().get("retry-after").and_then(|v| v.to_str().ok());
+        self.retry_after.set(retry.and_then(super::graph::retry_after_secs));
         Ok((
             res.status().as_u16(),
             res.body_mut()
@@ -441,6 +493,7 @@ impl Client {
 pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     let c = &data["config"];
     let mut api = Client::new(c, env);
+    api.background = data["quick"] == true || data["patient"] == true;
     let op = val(data, "/op");
     match op.as_str() {
         "connect" => {
@@ -496,21 +549,16 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         // only when they are asked for.
         for remote in super::remotes_of(data) {
             let names = match api.get(&format!("/mail/v4/messages/{}", quote(&remote))) {
-                Ok(reply) => {
-                    let files = reply["Message"]["Attachments"].as_array().into_iter().flatten();
-                    json!(files
-                        .map(|f| {
-                            let shown = val(f, "/Disposition") == "inline" && val(f, "/MIMEType").starts_with("image/");
-                            super::listed_file(&val(f, "/Name"), &f["Size"], shown)
-                        })
-                        .collect::<Vec<_>>())
-                }
+                Ok(reply) => names_of(reply["Message"]["Attachments"].as_array().map(Vec::as_slice).unwrap_or_default()),
                 Err(e) if declined(e.as_ref()) => Value::Null,
                 Err(e) => return Err(e),
             };
             io.emit(&json!({"names":names}))?;
         }
         return Ok(());
+    }
+    if op == "list-names" {
+        return api.list_names(io, data);
     }
     let users = api.get("/core/v4/users")?;
     match op.as_str() {

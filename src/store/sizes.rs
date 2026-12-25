@@ -9,9 +9,14 @@ impl Store {
     /// Up to `limit` messages whose size is not known, as (ID, remote ID).
     pub fn unsized_mail(&self, account: &str, limit: usize) -> Result<Vec<(String, String)>> {
         self.queue_older_mail(account)?;
+        let now = chrono::Utc::now().timestamp_micros();
         let mut out = vec![];
         for row in self.rows(key(&["sizeless", account])) {
-            let (k, _) = row?;
+            let (k, value) = row?;
+            let failed = <[u8; 8]>::try_from(&*value).map_or(0, i64::from_be_bytes);
+            if failed > 0 && (0..super::unlisted::LET_OTHERS).contains(&now.saturating_sub(failed)) {
+                continue;
+            }
             let parts = split_key(&k);
             let Some(id) = parts.get(2).and_then(|id| std::str::from_utf8(id).ok()) else { continue };
             let msg = self.db.get(Self::record_key(account, "Mail", id))?.and_then(|b| self.unpack(&b).ok());
@@ -62,6 +67,20 @@ impl Store {
         }
         // Empty: the whole mailbox was gone through.
         Ok(self.db.put(&place, b"")?)
+    }
+
+    /// The server failed on these messages: others are asked about first.
+    pub fn sizes_failed(&self, account: &str, ids: &[String]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            for id in ids {
+                let k = key(&["sizeless", account, id]);
+                if tx.get_for_update(&k, true)?.is_some() {
+                    tx.put(k, chrono::Utc::now().timestamp_micros().to_be_bytes())?;
+                }
+            }
+            Ok(tx.commit()?)
+        })
     }
 
     /// Keeps the sizes the server told. A message it told nothing about

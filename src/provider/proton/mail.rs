@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::HashSet;
 
+/// All Mail, Trash and Spam: together they have every message.
+const LISTED: [&str; 3] = ["5", "3", "4"];
+
 fn address(a: &Value) -> Value {
     json!({"emailAddress":{"name":a["Name"],"address":a["Address"]}})
 }
@@ -37,12 +40,15 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
     let at =
         chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or(crate::i18n::tr("Missing message time."))?, 0)
             .ok_or(crate::i18n::tr("Invalid message date."))?;
-    let out = json!({"size":m["Size"],"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
+    let mut out = json!({"size":m["Size"],"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
  "from":address(&m["Sender"]),"toRecipients":recipients("ToList"),"ccRecipients":recipients("CCList"),"bccRecipients":recipients("BCCList"),
  "receivedDateTime":at.to_rfc3339(),"isRead":!yes(&m["Unread"]),"isDraft":has("8")||has("1"),
  "isJunk":m["SpamScore"].as_i64().is_some_and(|s| s >= 100),
  "protonSent":has("7"),"protonDraftFolder":has("8"),"flagged":has("10"),"categories":categories,
  "hasAttachments":m["NumAttachments"].as_u64().unwrap_or(0)>0,"protonBody":true});
+    if let Some(names) = listed_names(m) {
+        out["fileNames"] = names;
+    }
     Ok(out)
 }
 fn next_endpoint(items: &[Value], endpoints: &mut HashSet<String>) -> Result<String> {
@@ -69,6 +75,25 @@ impl Client {
             }
         }
         Err(crate::i18n::tr("Proton repeatedly returned a stale message page.").into())
+    }
+    /// Goes through the list of mail once more for the names of files, from
+    /// where it stopped, and tells each page with the place after it.
+    pub(super) fn list_names(&self, io: &mut Io, data: &Value) -> Result<()> {
+        let mut index = data["index"].as_u64().unwrap_or(0) as usize;
+        let mut end = val(data, "/end");
+        for _ in 0..data["pages"].as_u64().unwrap_or(1) {
+            let Some(folder) = LISTED.get(index) else { break };
+            let result = self.page(folder, &end)?;
+            let items = list(&result, "Messages")?;
+            end = next_endpoint(items, &mut HashSet::from([end.clone()]))?;
+            if end.is_empty() {
+                index += 1;
+            }
+            let files = items.iter().filter(|m| m["NumAttachments"].as_u64().unwrap_or(0) > 0).count();
+            let names: Vec<Value> = items.iter().filter_map(|m| Some(json!([m["ID"], listed_names(m)?]))).collect();
+            io.emit(&json!({"names":names,"files":files,"index":index,"end":end,"done":index >= LISTED.len()}))?;
+        }
+        Ok(())
     }
     // Restrict permanent deletion to messages still in Spam or Trash on the
     // server. Snapshot all IDs before deleting so paging cannot skip rows.
@@ -228,7 +253,7 @@ impl Client {
                     cursor = required(&self.get("/core/v4/events/latest")?, "/EventID")?;
                 }
                 io.emit(&json!({"begin":"proton","full":true,"resume":resume,"count":count}))?;
-                for (index, fid) in ["5", "3", "4"].into_iter().enumerate().skip(start) {
+                for (index, fid) in LISTED.into_iter().enumerate().skip(start) {
                     let mut endpoints = HashSet::from([prev.clone()]);
                     loop {
                         let result = self.page(fid, &prev)?;
@@ -326,7 +351,10 @@ impl Client {
                         "pathHints",
                         "policyEvidenceVersion",
                     ] {
-                        msg[field] = Value::Null;
+                        // The names came with the message just now.
+                        if field != "fileNames" || !msg[field].is_array() {
+                            msg[field] = Value::Null;
+                        }
                     }
                 }
                 io.emit(

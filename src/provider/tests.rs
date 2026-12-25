@@ -5242,6 +5242,16 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     // The answer the desktop reads carries the same verdict.
     let answer = provider_error(&net::Unreachable("offline".into()));
     assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(true), json!(false)));
+    // The mailbox is left alone after a refused sign-in, not after a refused message.
+    for (why, pause) in [
+        ("Proton rejected the request (HTTP 403, code 1).", json!(900)),
+        ("Proton sign-in expired. Reconnect the mailbox.", json!(900)),
+        ("Proton rejected the request (HTTP 404, code 2501).", Value::Null),
+    ] {
+        assert_eq!(provider_error(&smtp::Permanent(why.into()))["pause"], pause, "{why}");
+    }
+    let expired: Box<dyn std::error::Error> = oauth::EXPIRED.into();
+    assert_eq!(provider_error(expired.as_ref())["pause"], 900);
     let answer = provider_error(&smtp::Permanent("535 authentication failed".into()));
     assert_eq!((answer["transient"].clone(), answer["permanent"].clone()), (json!(false), json!(true)));
 }

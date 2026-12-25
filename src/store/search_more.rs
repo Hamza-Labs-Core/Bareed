@@ -87,6 +87,8 @@ pub(super) struct Look<'a> {
     pub files: &'a dyn Fn(&str) -> Result<Vec<(String, String)>>,
     /// Whether an older summary's size may be a guess.
     pub guesses: bool,
+    /// Bareed asks for the file names of mail received since (see `names_end`).
+    pub names_end: i64,
 }
 
 type Whole<'a> = &'a dyn Fn(&str) -> Result<Option<Value>>;
@@ -127,10 +129,10 @@ fn fits_size(f: &Filter, v: &Value, look: &Look) -> Result<Told> {
 /// Whether the message summarized by `v` has the size, people and files asked
 /// for. The whole message is read only when its summary cannot tell.
 pub(super) fn sizes_and_names(f: &Filter, v: &Value, look: &Look) -> Result<Told> {
-    fits_size(f, v, look)?.and(|| people_and_files(f, v, look.whole))
+    fits_size(f, v, look)?.and(|| people_and_files(f, v, look))
 }
 
-fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
+fn people_and_files(f: &Filter, v: &Value, look: &Look) -> Result<Told> {
     let norm = |text: &str| crate::search::normalize(text);
     if f.participants.is_empty() && f.bcc.is_empty() && f.filename.is_empty() {
         return Ok(Told::Yes);
@@ -157,7 +159,7 @@ fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
             return Ok(Told::No);
         }
     }
-    let Some(m) = whole(&val(v, "/id"))? else { return Ok(Told::No) };
+    let Some(m) = (look.whole)(&val(v, "/id"))? else { return Ok(Told::No) };
     let bcc = norm(&bcc_recipients(&m));
     let (to, cc) = (norm(&recipients(&m)), norm(&cc_recipients(&m)));
     let among = |w: &String, who: &str| crate::search::is_among(w, who);
@@ -172,7 +174,8 @@ fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
     if f.filename.iter().all(|w| names.iter().any(|n| n.contains(w))) {
         return Ok(Told::Yes);
     }
-    Ok(if has_unlisted_files(&m) { Told::Unknown(Missing::FILES) } else { Told::No })
+    let to_come = has_unlisted_files(&m) && received_micros(&m) >= look.names_end;
+    Ok(if to_come { Told::Unknown(Missing::FILES) } else { Told::No })
 }
 
 /// Whether the server said there are files, and Bareed has not listed them all.

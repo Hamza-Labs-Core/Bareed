@@ -1629,6 +1629,8 @@ fn a_busy_server_is_left_alone_and_costs_no_message_a_day_without_headers() {
     // The messages whose headers one more sync asks for, each once.
     let sync = |status: u16| -> Vec<String> {
         answer.store(status, SeqCst);
+        // As if the time a busy server is left alone were over.
+        s.resume_asking(&account);
         log.lock().unwrap().clear();
         jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
         let mut asked: Vec<String> = log.lock().unwrap().iter().map(call_of)
@@ -1721,9 +1723,11 @@ fn names_of_files_are_listed_after_each_sync_until_none_is_left() {
         (urls.iter().map(|url| url.split('/').nth(3).unwrap().to_owned()).collect(), missing.listing)
     };
     let newest = |from: usize, to: usize| (to..=from).rev().map(|n| format!("n{n}")).collect::<Vec<_>>();
-    // A busy server is asked nothing more until the next sync.
+    // A busy server is left alone for a while, also by the next syncs.
     assert_eq!(sync(&s), (newest(259, 240), 260));
-    assert_eq!(sync(&s), (newest(259, 240), 260));
+    assert!(s.asking_paused(&account));
+    assert_eq!(sync(&s), (vec![], 260));
+    s.resume_asking(&account);
     busy.store(false, SeqCst);
     assert_eq!(sync(&s), (newest(259, 60), 60));
     // What was read is kept, and the rest follows after a restart.
@@ -1738,6 +1742,58 @@ fn names_of_files_are_listed_after_each_sync_until_none_is_left() {
     }
     // The one the server refuses is told about no more.
     assert!(found("filename:n7.pdf").is_empty());
+}
+
+/// Whether it says so for one message of a batch or for all of it.
+#[test]
+fn a_server_too_busy_for_sizes_is_not_asked_for_headers_or_names() {
+    for outer in [false, true] {
+        let mails: Vec<Value> = (0..3)
+            .map(|n| {
+                let mut m = graph_mail(&format!("n{n}"));
+                m["hasAttachments"] = json!(true);
+                m
+            })
+            .collect();
+        let (url, log) = graph_mailbox_with_batches(
+            mails,
+            |_| vec![],
+            |_, id, _, _| (200, json!({"id":id,"internetMessageHeaders":[]})),
+            move |body| {
+                if outer {
+                    return graph_error(429, "TooManyRequests");
+                }
+                let answers: Vec<Value> = body["requests"].as_array().unwrap().iter()
+                    .map(|q| json!({"id":q["id"],"status":429,"headers":{"Retry-After":"7200"},"body":{"error":{"code":"TooManyRequests"}}}))
+                    .collect();
+                (200, json!({"responses":answers}))
+            },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let account = outlook_account(&s, &url);
+        // Files that wait for their headers, once the mail is here.
+        let asked = |s: &Store| -> Vec<Call> {
+            log.lock().unwrap().clear();
+            jobs::execute(s, &account, json!({"op":"sync"})).unwrap();
+            let calls: Vec<Call> = log.lock().unwrap().iter().map(call_of).collect();
+            calls.into_iter().filter(|c| c.1 == "/v1.0/$batch" || c.1.starts_with("/v1.0/me/messages/")).collect()
+        };
+        asked(&s);
+        let local = s.remote_id(&account, "n1").unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, "n1", files, json!([])).unwrap();
+        s.resume_asking(&account);
+        let calls = asked(&s);
+        assert!(!calls.is_empty() && calls.iter().all(|c| c.1 == "/v1.0/$batch"), "{outer}: {calls:?}");
+        for q in calls.iter().flat_map(|c| c.3["requests"].as_array().unwrap()) {
+            assert!(!val(q, "/url").contains("/attachments"), "{outer}: {q}");
+        }
+        assert!(s.asking_paused(&account) && asked(&s).is_empty(), "{outer}");
+        s.resume_asking(&account);
+        assert_eq!(s.unlisted_mail(&account, 9).unwrap().len(), 2, "none was marked");
+        assert_eq!(s.unjudged_mail(&account, 9).unwrap(), [local]);
+    }
 }
 
 #[test]

@@ -23,8 +23,9 @@ const AGAIN: i64 = 4 * 60 * 60 * 1_000_000;
 /// How long after the headers of a message did not come they are asked for again.
 const ASK_AGAIN: i64 = 24 * 60 * 60 * 1_000_000;
 /// How long the server may fail on one message, time after time, before it is
-/// not asked about it any more.
+/// not asked about it any more, and how often it has to fail in that time.
 const FAILING: i64 = 2 * ASK_AGAIN;
+const FAILURES: u8 = 5;
 /// How often Bareed may end without a word while the files of a message are
 /// read, before they are left out: they may bring the whole computer down.
 const UNFINISHED: u8 = 3;
@@ -63,6 +64,8 @@ pub(super) struct Asked {
     pub tried: i64,
     pub since: i64,
     pub state: u8,
+    /// How often the server failed on it.
+    pub failures: u8,
 }
 impl Asked {
     /// The answer took too long: it is tried once more, with more time.
@@ -71,20 +74,27 @@ impl Asked {
     pub const GIVEN_UP: u8 = 2;
 
     pub fn read(value: &[u8]) -> Self {
-        Self { at: stamp(value, 0), tried: stamp(value, 8), since: stamp(value, 16), state: value.get(24).copied().unwrap_or(0) }
+        let byte = |at: usize| value.get(at).copied().unwrap_or(0);
+        Self { at: stamp(value, 0), tried: stamp(value, 8), since: stamp(value, 16), state: byte(24), failures: byte(25) }
     }
     pub fn value(&self) -> Vec<u8> {
         let mut out = [self.at.to_be_bytes(), self.tried.to_be_bytes(), self.since.to_be_bytes()].concat();
-        out.push(self.state);
+        out.extend([self.state, self.failures]);
         out
+    }
+    /// Others go first the next time. That the server was busy or refused the
+    /// sign-in is no failure.
+    pub fn passed_over(&mut self) {
+        self.tried = chrono::Utc::now().timestamp_micros();
     }
     /// The server failed, maybe for no fault of the message: others go first.
     pub fn failed(&mut self) {
-        self.tried = chrono::Utc::now().timestamp_micros();
+        self.passed_over();
+        self.failures = self.failures.saturating_add(1);
         if self.since == 0 {
             self.since = self.tried;
         }
-        if self.tried - self.since >= FAILING {
+        if self.failures >= FAILURES && self.tried - self.since >= FAILING {
             self.state = Self::GIVEN_UP;
         }
     }
@@ -384,6 +394,12 @@ impl Store {
     /// are asked for first the next time.
     pub fn ask_for_headers_last(&self, account: &str, id: &str) -> Result<()> {
         self.note_asked("fileunjudged", account, id, Asked::failed)
+    }
+
+    /// The server was busy, or refused the sign-in: the message is only asked
+    /// for after the others.
+    pub fn headers_not_now(&self, account: &str, id: &str) -> Result<()> {
+        self.note_asked("fileunjudged", account, id, Asked::passed_over)
     }
 
     /// The headers took too long: `slow_one` finds the message, once.

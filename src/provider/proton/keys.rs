@@ -561,6 +561,9 @@ impl Client {
 }
 
 fn apply_proton_headers(m: &Value, patch: &mut Value) {
+    if let Some(names) = listed_names(m) {
+        patch["fileNames"] = names;
+    }
     if let Some(obj) = patch.as_object_mut() {
         for field in [
             "authHeaders",
