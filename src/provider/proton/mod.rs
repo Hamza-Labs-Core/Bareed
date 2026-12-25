@@ -23,6 +23,12 @@ impl std::error::Error for HttpStatus {}
 pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<HttpStatus>().map(|s| s.0)
 }
+/// Whether Proton refused only what was asked for. A 403 is about the session,
+/// so it would refuse everything else too.
+pub(super) fn declined(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.is::<super::smtp::Permanent>()
+        && [400, 404, 422].iter().any(|n| e.to_string().starts_with(&format!("Proton rejected the request (HTTP {n},")))
+}
 mod keys;
 mod mail;
 mod send;

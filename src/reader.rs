@@ -814,7 +814,7 @@ fn read_selected(
                     let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
                     missing = why;
                     if page == 0 && !cancelled() {
-                        people = store.people_found(&account, &query, &rows)?;
+                        people = store.people_beside(&account, &query, &rows);
                     }
                     rows
                 }

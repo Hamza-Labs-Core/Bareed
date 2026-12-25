@@ -178,3 +178,126 @@ fn a_sender_blocked_in_the_mailbox_of_the_mail_is_not_shown() {
     s.set_blocked_sender("b", "west@example.net", true).unwrap();
     assert_eq!(shown(), ["west@example.net"]);
 }
+
+fn contact(s: &Store, name: &str, address: &str) {
+    s.save_item("a", "people", json!({"displayName":name,"emailAddresses":[{"address":address}]})).unwrap();
+}
+
+#[test]
+fn a_contact_or_summary_that_cannot_be_read_hides_nobody_else() {
+    let (_tmp, s) = store();
+    filled(&s);
+    contact(&s, "Annika Holm", "annika@example.test");
+    // Before and after every other contact.
+    for id in [String::new(), "~".repeat(99)] {
+        s.db.put(key(&["record", "a", "people", &id]), b"damaged").unwrap();
+    }
+    s.db.put(key(&["brief", "a", "2"]), b"damaged").unwrap();
+    assert_eq!(people(&s, "ann"), ["annika@example.test", "ann@example.test"]);
+    assert_eq!(ids(&s, "zephyr"), ["1"]);
+    // Even when nobody can be looked up, there is no error to show instead
+    // of the mail found.
+    s.db.put(key(&["account", "a"]), b"damaged").unwrap();
+    assert!(s.people_found("a", "ann", &[]).is_err());
+    assert!(s.people_beside("a", "ann", &[]).is_empty());
+}
+
+#[test]
+fn a_blocked_contact_is_not_shown_and_takes_nobody_elses_place() {
+    let (_tmp, s) = store();
+    filled(&s);
+    for n in 0..5 {
+        contact(&s, "Annabel", &format!("annabel{n}@example.net"));
+        s.set_blocked_sender("a", &format!("annabel{n}@example.net"), true).unwrap();
+    }
+    contact(&s, "Annika Holm", "annika@example.test");
+    assert_eq!(people(&s, "ann"), ["annika@example.test", "ann@example.test"]);
+    // Writing to them is still possible.
+    assert_eq!(s.autocomplete_people("a", "annabel", 9).unwrap().len(), 5);
+    s.set_blocked_sender("a", "annabel3@example.net", false).unwrap();
+    assert_eq!(people(&s, "annabel"), ["annabel3@example.net"]);
+}
+
+#[test]
+fn someone_found_in_the_junk_folder_is_not_shown() {
+    let (_tmp, s) = store();
+    let row = Entry { sender_name: "Annabel".into(), address: "win@example.net".into(), ..Default::default() };
+    let mut rows = [row];
+    assert_eq!(s.people_found("a", "annabel", &rows).unwrap().len(), 1);
+    // A search of one folder does not name it in the rows.
+    s.mark_junk("a", "Inbox", &mut rows).unwrap();
+    assert!(!rows[0].junk);
+    s.mark_junk("a", "Junk", &mut rows).unwrap();
+    assert!(rows[0].junk && s.people_found("a", "annabel", &rows).unwrap().is_empty());
+    rows[0].folder = "Inbox".into();
+    s.mark_junk("a", "Junk", &mut rows).unwrap();
+    assert!(!rows[0].junk);
+}
+
+#[test]
+fn a_result_says_which_recipient_or_file_name_has_the_word() {
+    let (_tmp, s) = store();
+    filled(&s);
+    let dee = person("Dee Dove", "dee@example.test");
+    let mail = |id: &str, from: &Value| {
+        let msg = json!({"id":id,"folder":"Sent","subject":"Plans","from":from,"toRecipients":[person("Bo", "bo@example.test")],
+            "ccRecipients":[person("", "carol@example.test")],"bccRecipients":[person("Quentin Roe", "quentin@example.test")],
+            "receivedDateTime":"2026-05-01T09:00:00Z","body":{"contentType":"text","content":"See you"}});
+        s.ingest("a", id, msg, &[]).unwrap();
+    };
+    mail("4", &dee);
+    let shown = |query: &str| -> Vec<(String, String, bool)> {
+        let rows = s.search_mail("a", &Scope::All, &parse(query).unwrap(), 0, &|| false).unwrap();
+        rows.into_iter().map(|e| (e.id, crate::bidi::strip_bidi_controls(&e.preview), e.found)).collect()
+    };
+    let one = |id: &str, line: &str| vec![(id.to_owned(), line.to_owned(), true)];
+    {
+        let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        assert_eq!(shown("zephyr"), one("1", "To: Zephyr Quill <zq@example.test>"));
+        assert_eq!(shown("lighthouse"), one("2", "File: Lighthouse budget.xlsx"));
+        assert_eq!(shown("ميزانية"), one("3", "File: ميزانيّة المنارة.pdf"));
+        assert_eq!(shown("carol"), one("4", "Cc: carol@example.test"));
+        // A word that only someone in Bcc has.
+        assert_eq!(shown("quentin"), one("4", "Bcc: Quentin Roe <quentin@example.test>"));
+        assert_eq!(shown("quentin carol"), one("4", "Bcc: Quentin Roe <quentin@example.test> · Cc: carol@example.test"));
+        // Nothing is said about what the row shows anyway.
+        assert!(shown("plans").iter().all(|r| !r.2 && r.1 == "See you"));
+        // Someone else's Bcc is not told.
+        mail("4", &person("Ann", "ann@example.test"));
+        assert_eq!(ids(&s, "quentin"), ["4"]);
+        assert!(shown("quentin").iter().all(|r| !r.2 && !r.1.contains("Quentin")));
+    }
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    assert_eq!(shown("zephyr"), one("1", "إلى: Zephyr Quill <zq@example.test>"));
+    assert_eq!(shown("lighthouse"), one("2", "الملف: Lighthouse budget.xlsx"));
+}
+
+#[test]
+fn plain_words_tell_of_files_that_are_not_listed_yet() {
+    let (_tmp, s) = store();
+    filled(&s);
+    let told = |query: &str| {
+        s.search_mail_sorted("a", &Scope::All, &parse(query).unwrap(), 0, 0, Default::default(), &|| false).unwrap().1.files
+    };
+    assert!(!told("lighthouse"));
+    let listed = json!({"folder":"Inbox","subject":"Drawings","from":person("Bo", "bo@example.test"),"remote":"r7",
+        "receivedDateTime":"2026-05-01T09:00:00Z","body":{"content":"Here"},"hasAttachments":true});
+    s.ingest("a", "7", listed.clone(), &[]).unwrap();
+    assert!(told("lighthouse") && told("lighthouse OR roof") && !told("from:bo"));
+    s.set_attachments("a", "7", "r7", json!([{"name":"Roof.pdf"}]), Value::Null).unwrap();
+    assert!(!told("lighthouse"));
+    assert_eq!(ids(&s, "roof"), ["7"]);
+    // Mail of an earlier version, and mail that is deleted.
+    s.ingest("a", "8", listed, &[]).unwrap();
+    s.db.delete(key(&["fileunlisted", "a", "8"])).unwrap();
+    let msg = s.mail_record("a", "8").unwrap().unwrap();
+    for k in s.body_search_keys("a", "8", &msg) {
+        s.db.delete(k).unwrap();
+    }
+    s.forget_names_for_test(&[("a", "8")]);
+    assert!(!told("lighthouse"));
+    s.index_names(9).unwrap();
+    assert!(told("lighthouse"));
+    s.erase_mail_for_test("a", "8").unwrap();
+    assert!(!told("lighthouse"));
+}

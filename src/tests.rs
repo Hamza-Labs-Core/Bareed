@@ -1599,6 +1599,61 @@ fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
 }
 
 #[test]
+fn a_busy_server_is_left_alone_and_costs_no_message_a_day_without_headers() {
+    use std::sync::{atomic::{AtomicU16, Ordering::SeqCst}, Arc};
+    let remotes: Vec<String> = (10..14).map(|n| format!("g{n}")).collect();
+    let answer = Arc::new(AtomicU16::new(200));
+    let now = answer.clone();
+    let (url, log) = graph_mailbox(
+        remotes.iter().map(|id| graph_mail(id)).collect(),
+        |_| vec![],
+        move |method, id, _, _| match (method, now.load(SeqCst)) {
+            ("GET", 200) => (200, json!({"id":id,"internetMessageHeaders":[]})),
+            ("GET", 429) => graph_error(429, "TooManyRequests"),
+            ("GET", status) => graph_error(status, "ServiceUnavailable"),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, &url);
+    // The messages whose headers one more sync asks for, each once.
+    let sync = |status: u16| -> Vec<String> {
+        answer.store(status, SeqCst);
+        log.lock().unwrap().clear();
+        jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
+        let mut asked: Vec<String> = log.lock().unwrap().iter().map(call_of)
+            .filter(|c| c.0 == "GET" && c.2.contains("internetMessageHeaders"))
+            .filter_map(|c| c.1.strip_prefix("/v1.0/me/messages/").map(str::to_owned))
+            .collect();
+        asked.dedup();
+        asked
+    };
+    assert!(sync(200).is_empty(), "no files wait");
+    for remote in &remotes {
+        let local = s.remote_id(&account, remote).unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, remote, files, json!([])).unwrap();
+    }
+    // One is asked for, and another the next time, in case it was the message.
+    let mut failed = vec![];
+    for status in [429, 503, 500] {
+        let asked = sync(status);
+        assert_eq!(asked.len(), 1, "{status}");
+        failed.extend(asked);
+    }
+    let mut each = failed.clone();
+    each.sort();
+    each.dedup();
+    assert_eq!(each.len(), 3, "{failed:?}");
+    // The server is well again: none has to wait, and those go last.
+    let asked = sync(200);
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[1..], failed);
+    assert!(sync(200).is_empty());
+}
+
+#[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
         ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[

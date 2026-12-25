@@ -82,6 +82,13 @@ const IPC_GRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short IPC deadline for background contact/directory photo fetches.
 const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
+/// Short IPC deadline for headers nobody waits for (`quick`). Two workers
+/// serve all of an account's jobs: a busy server that asks for a long wait
+/// must not hold one of them while a message is to be sent.
+const IPC_QUICK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same for the sizes of many messages. The worker itself stops well
+/// before that and tells the sizes it has.
+const IPC_SIZES_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The mail process ended, hung or sent nonsense, rather than answering.
 #[derive(Debug)]
@@ -144,6 +151,8 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     match val(request, "/op").as_str() {
         "contact-photo" => IPC_AVATAR_TIMEOUT,
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
+        "policy-headers" | "body" if request["quick"] == true => IPC_QUICK_TIMEOUT,
+        "message-sizes" => IPC_SIZES_TIMEOUT,
         "send" | "attachments" | "message-source" => IPC_TRANSFER_TIMEOUT,
         "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
         "connect" => IPC_CONNECT_TIMEOUT,
@@ -427,6 +436,16 @@ impl std::fmt::Display for Offline {
     }
 }
 impl std::error::Error for Offline {}
+/// The server answered that it does not give what was asked for: it is gone
+/// or refused. That says nothing about the next thing asked for.
+#[derive(Debug)]
+struct Declined(String);
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Declined {}
 fn checked(v: Value) -> Result<Value> {
     if v["notApplied"] == true
         || v["outcomeUnknown"] == true
@@ -449,6 +468,9 @@ fn checked(v: Value) -> Result<Value> {
         }
         if v["unreachable"] == true {
             return Err(Box::new(Offline(crate::i18n::tr_str(e))));
+        }
+        if v["declined"] == true {
+            return Err(Box::new(Declined(crate::i18n::tr_str(e))));
         }
         return Err(crate::i18n::tr_str(e).into());
     }
@@ -749,6 +771,12 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         ipc_read_timeout(&json!({}), &json!({"op":"attachments","inline":true})),
         Duration::from_secs(30),
     );
+    // What is asked for in the background after a sync gives way soon.
+    for op in ["policy-headers", "body"] {
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":true})), Duration::from_secs(15));
+        assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":op,"quick":false})), Duration::from_secs(180));
+    }
+    assert_eq!(ipc_read_timeout(&json!({}), &json!({"op":"message-sizes"})), Duration::from_secs(30));
     assert_eq!(
         ipc_read_timeout(
             &json!({"testEnv":{"ipcTimeoutMs":250}}),
@@ -2844,8 +2872,11 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
-        let _ = read_sizes(s, account);
-        let _ = fetch_headers_for_files(s, account);
+        let sizes = read_sizes(s, account);
+        // A server that is too slow or away is not asked for more now.
+        if !sizes.is_err_and(|e| e.is::<WorkerLost>() || e.is::<Offline>()) {
+            let _ = fetch_headers_for_files(s, account);
+        }
     }
     synced
 }
@@ -2887,11 +2918,23 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<()> {
         if crate::updating() || since.elapsed() >= HEADERS_FOR {
             break;
         }
-        match policy_headers_locked(s, account, &id, None, None, false) {
+        // It cannot be asked for without its ID on the server.
+        if val(&s.record(account, "Mail", &id).unwrap_or_default(), "/remote").is_empty() {
+            s.headers_did_not_come(account, &id)?;
+            continue;
+        }
+        match policy_headers_locked(s, account, &id, None, None, false, true) {
             Ok(_) => judged = true,
             Err(e) if e.is::<Offline>() || crate::updating() => break,
-            // Others go first the next time.
-            Err(_) => s.headers_did_not_come(account, &id)?,
+            // Only this message is gone or refused.
+            Err(e) if e.is::<Declined>() || e.is::<crate::store::PolicyTargetGone>() => s.headers_did_not_come(account, &id)?,
+            // The server is busy or slow, or the sign-in expired: the others
+            // would fail as well. They go first after the next sync, in case
+            // it was this message after all.
+            Err(_) => {
+                s.ask_for_headers_last(account, &id)?;
+                break;
+            }
         }
     }
     if judged {
@@ -3834,8 +3877,9 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-    policy_headers_locked(s, account, id, Some(selection), None, false)
+    policy_headers_locked(s, account, id, Some(selection), None, false, false)
 }
+/// `quick`: nobody waits for them, so a slow server is not waited for.
 fn policy_headers_locked(
     s: &Store,
     account: &str,
@@ -3843,6 +3887,7 @@ fn policy_headers_locked(
     selection: Option<Selection<'_>>,
     fetched_headers: Option<(&str, &str)>,
     require_loop_headers: bool,
+    quick: bool,
 ) -> Result<Value> {
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
@@ -3882,7 +3927,7 @@ fn policy_headers_locked(
     } else {
         "policy-headers"
     };
-    let mut transport = Transport::open(s, &config, json!({"op": op, "remote": remote}))?;
+    let mut transport = Transport::open(s, &config, json!({"op": op, "remote": remote, "quick": quick}))?;
     #[cfg(not(test))]
     let _stop = selection
         .map(|current| {
@@ -4166,7 +4211,7 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     // message is suspicious. Asked for now, whether contact photos are shown
     // or not, and after the files are kept, as the answer may never come:
     // then the search says so, and it is asked for again after a sync.
-    if searched && policy_headers_locked(s, account, id, None, None, false).is_err() {
+    if searched && policy_headers_locked(s, account, id, None, None, false, true).is_err() {
         tracing::info!("the headers of a message were not fetched with its files");
     }
     let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
@@ -4599,7 +4644,7 @@ pub(crate) fn run_with_clock(
                     || message["loopHeaders"].as_u64()
                         != Some(crate::rules::LOOP_HEADERS_VERSION))
             {
-                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true)?;
+                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true, false)?;
             }
             return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
                 s.trusted_auth_host(account)?.as_deref());
@@ -7573,7 +7618,7 @@ fn send_for_rules(
                 || msg["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
             && !val(&msg, "/remote").is_empty()
         {
-            match policy_headers_locked(s, account, msg_id, None, None, true) {
+            match policy_headers_locked(s, account, msg_id, None, None, true, false) {
                 Ok(updated) if updated.is_object() => msg = updated,
                 Ok(_) => {}
                 Err(e) => {

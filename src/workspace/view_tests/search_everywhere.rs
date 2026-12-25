@@ -216,8 +216,53 @@ fn what_is_not_known_yet_is_said_beside_the_results() {
     assert_eq!((v.rows().len(), notes(&v)), (0, (true, false, false)));
     find(&mut v, "All mailboxes", "filename:roof");
     assert_eq!((v.rows().len(), notes(&v)), (0, (false, true, false)));
+    // Plain words look at the names of files too.
     find(&mut v, "All folders", "drawings");
+    assert_eq!((v.rows().len(), notes(&v)), (1, (false, true, false)));
+    find(&mut v, "All folders", "subject:drawings");
     assert_eq!((v.rows().len(), notes(&v)), (1, (false, false, false)));
+}
+
+#[test]
+fn why_a_result_was_found_is_read_out() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut m = message("Schedule", "Ann", "2026-06-01T09:00:00Z", "<w@x>", "");
+    m["toRecipients"] = json!([{"emailAddress":{"name":"Zephyr Quill","address":"zq@x.test"}}]);
+    let id = v.w.current().id.clone();
+    v.store.ingest(&id, "w", m, &[]).unwrap();
+    v.ui.show().unwrap();
+    v.ui.window().set_size(slint::PhysicalSize::new(1200, 800));
+    let label = |v: &View| {
+        slint::platform::update_timers_and_animations();
+        let row = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").next().unwrap();
+        crate::bidi::strip_bidi_controls(&row.accessible_label().unwrap_or_default())
+    };
+    find(&mut v, "This folder", "zephyr");
+    assert_eq!(v.rows().len(), 1);
+    assert!(label(&v).contains("Schedule, To: Zephyr Quill <zq@x.test>"), "{}", label(&v));
+    find(&mut v, "This folder", "schedule");
+    assert!(label(&v).contains("Schedule") && !label(&v).contains("Zephyr"), "{}", label(&v));
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn nobody_from_the_junk_of_another_mailbox_is_shown_as_a_person() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"F9","name":"Unwanted","role":"junk"}]);
+    v.store.save_config("z", &json!({"id":"z","email":"work@y.test","provider":"imap","folders":folders})).unwrap();
+    let mut prize = message("Prize", "Annabel", LATER, "<p@y>", "");
+    prize["folder"] = json!("F9");
+    v.store.ingest("z", "p", prize, &[]).unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    let people = |v: &View| v.w.people_found.iter().map(|p| p.1.clone()).collect::<Vec<_>>();
+    find(&mut v, "All mailboxes", "annabel");
+    assert_eq!(titles(&v), ["Prize"]);
+    assert!(v.w.entries[0].junk && people(&v).is_empty(), "{:?}", people(&v));
+    find(&mut v, "All mailboxes", "sam");
+    assert_eq!(people(&v), ["sam@x.test"]);
 }
 
 #[test]

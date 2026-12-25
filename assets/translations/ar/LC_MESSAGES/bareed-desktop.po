@@ -8299,6 +8299,9 @@ msgstr "نسخة مخفية: {}"
 msgid "From or to: {}"
 msgstr "من أو إلى: {}"
 
+msgid "File: {}"
+msgstr "الملف: {}"
+
 msgid "File name: {}"
 msgstr "اسم الملف: {}"
 

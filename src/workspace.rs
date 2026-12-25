@@ -4984,6 +4984,7 @@ impl Workspace {
                     };
                     Row {
                         marked,
+                        found: e.found,
                         title_marked: plain(&row_title, title_marked),
                         subtitle_marked: plain(&row_subtitle, subtitle_marked),
                         preview_marked: plain(&row_preview, preview_marked),

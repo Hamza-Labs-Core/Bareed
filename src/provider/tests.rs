@@ -5347,3 +5347,21 @@ fn t8_oversized_graph_message_refused_before_network_and_draft_kept() {
     assert!(still_there["serverSent"].is_null());
     assert_eq!(val(&still_there, "/subject"), "Huge Outlook mail");
 }
+
+#[test]
+fn what_is_gone_or_refused_is_told_apart_from_a_busy_server() {
+    let declined = |e: Box<dyn std::error::Error>| provider_error(e.as_ref())["declined"] == true;
+    let graph = |status: u16, code: &str| declined(Box::new(graph::Status(status, code.into())));
+    for status in [400, 403, 404, 410] {
+        assert!(graph(status, "ErrorItemNotFound"), "{status}");
+    }
+    for status in [401, 408, 429, 500, 503, 504] {
+        assert!(!graph(status, "ServiceUnavailable"), "{status}");
+    }
+    assert!(!graph(403, "TooManyRequests"));
+    let proton = |text: &str| declined(Box::new(smtp::Permanent(text.into())));
+    assert!(proton("Proton rejected the request (HTTP 422, code 2501)."));
+    assert!(!proton("Proton rejected the request (HTTP 403, code 9101)."));
+    assert!(!proton("Proton sign-in expired or credentials were rejected."));
+    assert!(!declined("The mail provider took too long to respond.".into()));
+}

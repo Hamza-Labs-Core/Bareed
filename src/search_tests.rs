@@ -125,7 +125,8 @@ fn searching_fifty_thousand_messages_stays_bounded() {
         .map(|i| {
             let folder = ["Inbox", "Inbox", "Inbox", "Archive", "Sent"][i % 5];
             let subject = if i % 1000 == 7 { format!("Needle {i}") } else { format!("Update {i}") };
-            let m = message(folder, &subject, ["Ann", "Bo", "Cy"][i % 3], "Dee", &at(i).to_rfc3339(), i % 2 == 0, i % 500 == 0, i % 100 == 0);
+            let to = if i % 1000 == 9 { "Zephyr" } else { "Dee" };
+            let m = message(folder, &subject, ["Ann", "Bo", "Cy"][i % 3], to, &at(i).to_rfc3339(), i % 2 == 0, i % 500 == 0, i % 100 == 0);
             (format!("{i:06}"), m)
         })
         .collect();
@@ -139,6 +140,20 @@ fn searching_fifty_thousand_messages_stays_bounded() {
     // Rare words read only their posting lists.
     let (rows, word) = timed("needle", 0);
     assert_eq!(rows.len(), PAGE, "fifty needles");
+    // So do words that only recipients have, which each row then names.
+    let (rows, recipient) = timed("zephyr", 0);
+    assert_eq!(rows.len(), PAGE);
+    assert!(rows.iter().all(|r| r.found && r.preview.contains("Zephyr")));
+    // The people above the results: among a thousand contacts and the newest mail.
+    for i in 0..1_000 {
+        let name = if i == 500 { "Ann Contact".to_owned() } else { format!("Contact {i}") };
+        s.save_item("a", "people", json!({"displayName":name,"emailAddresses":[{"address":format!("c{i}@x.test")}]})).unwrap();
+    }
+    let (rows, _) = timed("ann", 0);
+    let t = Instant::now();
+    let found = s.people_found("a", "ann", &rows).unwrap();
+    let people = t.elapsed();
+    assert_eq!(found.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["c500@x.test", "ann@x.test"]);
     // A common filter stops once a page is full.
     let (rows, common) = timed("has:attachment", 0);
     assert_eq!(rows.len(), PAGE + 1);
@@ -158,8 +173,10 @@ fn searching_fifty_thousand_messages_stays_bounded() {
     let (rows, _) = timed("before:2026-01-02 is:flagged", 0);
     let until = midnight("2026-01-02");
     assert_eq!(rows.len(), (0..n).filter(|&i| at(i).timestamp_micros() < until && i % 500 == 0).count());
-    println!("Search of {n} messages: word {word:?}, first page {common:?}, tenth page {deep:?}, no match {everything:?}, date range {ranged:?}");
+    println!("Search of {n} messages: word {word:?}, recipient {recipient:?}, people {people:?}, first page {common:?}, tenth page {deep:?}, no match {everything:?}, date range {ranged:?}");
     assert!(word < Duration::from_millis(250), "{word:?}");
+    assert!(recipient < Duration::from_millis(500), "{recipient:?}");
+    assert!(people < Duration::from_millis(500), "{people:?}");
     assert!(common < Duration::from_millis(250), "{common:?}");
     assert!(ranged < Duration::from_millis(250), "{ranged:?}");
     assert!(everything < Duration::from_secs(5), "{everything:?}");

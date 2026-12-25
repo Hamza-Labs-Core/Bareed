@@ -5,8 +5,9 @@
 //! kept, encrypted, in `filetext`, and joins the message's own index entry.
 //! `filemark` tells which files were read, so that new ones are read again,
 //! and whether they had any words. A message whose headers are not here yet
-//! is noted in `fileunjudged` instead, with the time they were asked for in
-//! vain: its files are not opened before Bareed knows whether it is suspicious.
+//! is noted in `fileunjudged` instead, with the time the server refused them,
+//! or else when they were last asked for in vain. One whose files are not
+//! listed yet is noted in `fileunlisted`. Without headers its files are not opened before Bareed knows whether it is suspicious.
 use super::*;
 use crate::viewers::Kind;
 
@@ -316,13 +317,13 @@ impl Store {
         let mut found = vec![];
         for row in self.rows(key(&["fileunjudged", account])) {
             let (k, value) = row?;
-            let asked = stamp(&value, 0);
+            let (asked, tried) = (stamp(&value, 0), stamp(&value, 8));
             // A clock set back makes nobody wait longer.
             if asked > 0 && (0..ASK_AGAIN).contains(&now.saturating_sub(asked)) {
                 continue;
             }
             if let [_, _, id] = split_key(&k).as_slice() {
-                found.push((asked, String::from_utf8_lossy(id).into_owned()));
+                found.push((asked.max(tried), String::from_utf8_lossy(id).into_owned()));
             }
         }
         found.sort_by_key(|f| f.0);
@@ -330,13 +331,24 @@ impl Store {
         Ok(found.into_iter().map(|f| f.1).collect())
     }
 
-    /// The headers of a message whose files wait for them did not come.
+    /// The server does not give the headers of a message whose files wait
+    /// for them: it is not asked again for a day.
     pub fn headers_did_not_come(&self, account: &str, id: &str) -> Result<()> {
+        self.note_headers_asked(account, id, &chrono::Utc::now().timestamp_micros().to_be_bytes())
+    }
+
+    /// The headers did not come, maybe for no fault of the message: others
+    /// are asked for first the next time.
+    pub fn ask_for_headers_last(&self, account: &str, id: &str) -> Result<()> {
+        self.note_headers_asked(account, id, &[[0; 8], chrono::Utc::now().timestamp_micros().to_be_bytes()].concat())
+    }
+
+    fn note_headers_asked(&self, account: &str, id: &str, value: &[u8]) -> Result<()> {
         let k = key(&["fileunjudged", account, id]);
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(&k, true)?.is_some() {
-                tx.put(&k, chrono::Utc::now().timestamp_micros().to_be_bytes())?;
+                tx.put(&k, value)?;
             }
             Ok(tx.commit()?)
         })
@@ -416,10 +428,27 @@ impl Store {
     }
 
     pub(super) fn drop_file_text(&self, tx: &Tx, account: &str, id: &str) -> Result<()> {
-        for ns in ["filemark", "filetext", "filequeue", "fileunjudged"] {
+        for ns in ["filemark", "filetext", "filequeue", "fileunjudged", "fileunlisted"] {
             tx.delete(key(&[ns, account, id]))?;
         }
         Ok(())
+    }
+
+    /// Notes whether the names of a message's files are still to come, as the
+    /// message joins the index. To be called after `indexed_file_text`.
+    pub(super) fn note_unlisted(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
+        let k = key(&["fileunlisted", account, id]);
+        if search_more::has_unlisted_files(msg) {
+            tx.put(k, b"")?;
+        } else if tx.get(&k)?.is_some() {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+
+    /// Whether plain words may miss mail of the mailbox for the names of its files.
+    pub(super) fn has_unlisted(&self, account: &str) -> bool {
+        self.rows(key(&["fileunlisted", account])).next().is_some()
     }
 
     /// Whether the index entry of a message must say it covers its files.
@@ -445,8 +474,9 @@ impl Store {
         Ok(stored.map(|v| Self::texts_of(&v)).unwrap_or_default())
     }
 
-    /// Shows in a result's preview line the place in a file that a word was
-    /// found, when the line and the headers do not have the word themselves.
+    /// Shows in a result's preview line where a word was found, when the line
+    /// and the headers do not have the word themselves: the place in a file,
+    /// or else the recipient or the name of the file.
     pub(super) fn show_file_found(
         &self,
         get: &dyn Fn(Vec<u8>) -> Result<Option<Vec<u8>>>,
@@ -462,6 +492,7 @@ impl Store {
         if words.is_empty() {
             return Ok(());
         }
+        let plain = words.clone();
         let forms: Vec<String> = words.iter().map(|w| crate::search::in_files(w)).collect();
         words.extend(forms.into_iter().filter(|w| !w.is_empty()));
         for (name, text) in self.file_texts(get, account, &entry.id)? {
@@ -470,8 +501,20 @@ impl Store {
             }
             if let Some(part) = around(&text, &words) {
                 entry.preview = crate::i18n::tr2("In {}: {}", &crate::bidi::safe_identity(&name), &part);
-                break;
+                entry.found = true;
+                return Ok(());
             }
+        }
+        if cancelled() {
+            return Ok(());
+        }
+        let Some(msg) = get(Self::record_key(account, "Mail", &entry.id))?.and_then(|b| self.unpack(&b).ok()) else {
+            return Ok(());
+        };
+        let shown = names::where_found(&msg, &filter.own, &plain);
+        if !shown.is_empty() {
+            entry.preview = shown;
+            entry.found = true;
         }
         Ok(())
     }
@@ -858,7 +901,7 @@ impl Store {
     /// Deletes file text whose message an earlier version deleted. `known`
     /// tells whether a message, by the end of its keys, is still there.
     pub(super) fn drop_lost_file_text(&self, known: &dyn Fn(&[u8]) -> bool) -> Result<()> {
-        for (prefix, row) in ["filemark", "fileunjudged"].into_iter().flat_map(|ns| {
+        for (prefix, row) in ["filemark", "fileunjudged", "fileunlisted"].into_iter().flat_map(|ns| {
             let prefix = key(&[ns]);
             self.rows(prefix.clone()).map(move |row| (prefix.clone(), row))
         }) {

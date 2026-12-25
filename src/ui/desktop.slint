@@ -40,6 +40,8 @@ export struct Row {
     mailbox: int,
     // What a search found is marked in these.
     marked: bool, title-marked: styled-text, subtitle-marked: styled-text, preview-marked: styled-text,
+    // The preview tells where a search found the message.
+    found: bool,
 }
 // One rule in the Rules pane's list: its row in `rows` (index), its place
 // in the order it runs, what it does, its state, and its on/off box (-1
@@ -3703,7 +3705,8 @@ export component Desktop inherits Window {
                                     + (r.importance < 0 ? @tr("Low importance") + ", " : "")
                                     + (r.has-attachments ? @tr("Has attachments") + ", " : "")
                                     + r.meta;
-                                property <string> base-accessible-label: r.verified ? (
+                                property <string> base-accessible-label: root.mode == "Mail" && r.found ? mailrow.message-label + ", " + r.preview : mailrow.message-label;
+                                property <string> message-label: r.verified ? (
                                     r.count > 1 ? (
                                         r.verified-org != "" ? @tr("{}, verified brand {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
                                                              : @tr("{}, verified sender, {}, {} messages", r.subtitle, r.title, r.count)
@@ -4017,7 +4020,7 @@ export component Desktop inherits Window {
                                     y: (parent.height - (r.child ? 28px : 36px)) / 2 - 4px;
                                     shown: root.list-checks || mailrow.row-hovered;
                                     checked: root.list-checks && mailrow.row-selected;
-                                    label: @tr("Select {}", mailrow.base-accessible-label);
+                                    label: @tr("Select {}", mailrow.message-label);
                                     toggled(shift) => { root.kb-nav = false; shortcuts.focus(); root.tick-row(mailrow.i, shift); }
                                     context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                 }

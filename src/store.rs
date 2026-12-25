@@ -182,6 +182,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filequeue",
     "filetext",
     "fileunjudged",
+    "fileunlisted",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -806,6 +807,11 @@ pub struct Entry {
     /// Whether the message (or any member in a conversation) carries hard-junk,
     /// auth-failure, impersonation, or spam-flag evidence.
     pub suspicious: bool,
+    /// A search result that is in Junk, also when `folder` does not say so.
+    pub junk: bool,
+    /// The preview says where the search found the message, which nothing
+    /// else in the row tells.
+    pub found: bool,
     /// Whether the message's picture-policy evidence is complete (so remote avatar
     /// lookups are permitted when not suspicious/junk/blocked).
     pub verdict_known: bool,
@@ -5515,6 +5521,7 @@ impl Store {
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
                 let files = self.indexed_file_text(&tx, account, id, msg)?;
+                self.note_unlisted(&tx, account, id, msg)?;
                 let own = &self.account_meta(&mut ctx, account).own_addresses;
                 let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), own, brief_tag);
                 for k in body_keys {
@@ -7565,6 +7572,7 @@ impl Store {
         }
         let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
         let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
+        self.note_unlisted(tx, account, id, msg)?;
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let bloom = kept_bloom.unwrap_or_else(|| {
@@ -8808,6 +8816,7 @@ impl Store {
             reading,
             unreadable,
             unjudged,
+            files: filter.searches_words() && self.has_unlisted(account),
             ..Default::default()
         };
         let stored = |k: Vec<u8>| -> Result<Option<Vec<u8>>> { Ok(snapshot.get(k)?) };
@@ -9954,6 +9963,17 @@ impl Store {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, bool)>> {
+        self.people_like(account, query, limit, &|_| false)
+    }
+    /// The same without the addresses, normalized, that are `left_out`. A
+    /// contact or summary that cannot be read is passed over.
+    fn people_like(
+        &self,
+        account: &str,
+        query: &str,
+        limit: usize,
+        left_out: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, bool)>> {
         let words: Vec<String> = crate::search::normalize(query).split_whitespace().map(str::to_owned).collect();
         if words.is_empty() || limit == 0 {
             return Ok(vec![]);
@@ -9965,14 +9985,18 @@ impl Store {
         } else {
             vec![account, crate::calendar::LOCAL]
         };
+        let mut unreadable = 0usize;
         for scope in scopes {
             for hit in self.rows(key(&["record", scope, "people"])) {
-                let v = self.unpack(&hit?.1)?;
+                let Ok(v) = self.unpack(&hit?.1) else {
+                    unreadable += 1;
+                    continue;
+                };
                 let name = val(&v, "/displayName");
                 for e in v["emailAddresses"].as_array().into_iter().flatten() {
                     let addr = val(e, "/address").trim().to_owned();
                     let norm = crate::avatar::normalize_email(&addr);
-                    if norm.is_empty() || seen.contains(&norm) {
+                    if norm.is_empty() || seen.contains(&norm) || left_out(&norm) {
                         continue;
                     }
                     if names::is_person(&words, &name, &norm) {
@@ -9988,6 +10012,9 @@ impl Store {
                     }
                 }
             }
+        }
+        if unreadable > 0 {
+            tracing::warn!("{unreadable} contacts could not be read and are not suggested");
         }
         // Supplement with recent senders from non-Junk, non-suspicious mail briefs.
         // Never drop unclassified/unverified Outlook senders from the candidate list;
@@ -10015,7 +10042,7 @@ impl Store {
                 }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
-                if norm.is_empty() || seen.contains(&norm) {
+                if norm.is_empty() || seen.contains(&norm) || left_out(&norm) {
                     continue;
                 }
                 if self.is_blocked_sender(account, &norm).unwrap_or(false) {

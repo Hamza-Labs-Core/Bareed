@@ -420,6 +420,12 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
     false
 }
 
+/// Whether the server answered that this one thing is gone or refused, rather
+/// than being busy or refusing the sign-in.
+fn declined(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(graph::status_of(e), Some(400 | 403 | 404 | 410)) && !transient(e) || proton::declined(e)
+}
+
 /// Shown when a message went out but its copy for the Sent folder didn't.
 pub const NO_SENT_COPY: &str = "Message sent, but saving a Sent copy failed. {}";
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
@@ -431,6 +437,7 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "transient":transient(e),
         "unreachable":unreachable(e),
         "status":graph::status_of(e),
+        "declined":declined(e),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
@@ -873,8 +880,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
-                // One background picture worker serves the whole reading pane.
+            let mut g = if (op == "attachments" && data["inline"] == true) || matches!(op.as_str(), "policy-headers" | "message-sizes") {
+                // One background picture worker serves the whole reading pane,
+                // and nobody waits for the sizes.
                 graph::Graph::with_timeout(&token, env, 10)
             } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
                 graph::Graph::with_timeout(&token, env, 900)

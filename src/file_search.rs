@@ -112,6 +112,40 @@ pub enum Round {
     Closed,
 }
 
+/// The mail that an earlier version indexed without recipients and file names.
+/// It is indexed again a part at a time, in turn with the files that are read:
+/// a large mailbox takes days, and new mail should not wait for that.
+struct Older {
+    more: Cell<bool>,
+    /// After an error it is left alone until then, longer each time.
+    until: Cell<Option<Instant>>,
+    pause: Cell<Duration>,
+}
+impl Older {
+    fn new() -> Self {
+        Self { more: Cell::new(true), until: Cell::new(None), pause: Cell::new(LATER) }
+    }
+    fn is_due(&self, now: Instant) -> bool {
+        self.more.get() && self.until.get().is_none_or(|until| now >= until)
+    }
+    /// `index` indexes one part, and tells whether more is left.
+    fn turn(&self, now: Instant, index: impl FnOnce() -> crate::Result<bool>) {
+        match index() {
+            Ok(more) => {
+                self.more.set(more);
+                self.until.set(None);
+                self.pause.set(LATER);
+            }
+            Err(error) => {
+                tracing::warn!("older mail could not be indexed again yet: {error}");
+                let pause = self.pause.get();
+                self.until.set(Some(now + pause));
+                self.pause.set((pause * 2).min(LATEST));
+            }
+        }
+    }
+}
+
 /// Reads what waits until `cancelled`. Runs on the indexing thread, which
 /// has nothing else left to do.
 pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
@@ -122,39 +156,51 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
     // All that is done from one rest to the next counts, also going through
     // the mail of an earlier version and adding text to the index.
     let begun_work = Cell::new(Instant::now());
-    let quiet = || {
+    let rest = || {
         let since = Instant::now();
-        let rest = since.duration_since(begun_work.get()).min(REST);
-        while !cancelled() && (since.elapsed() < rest || !person_is_quiet() || making_way()) {
+        let long = since.duration_since(begun_work.get()).min(REST);
+        while !cancelled() && (since.elapsed() < long || !person_is_quiet() || making_way()) {
             std::thread::sleep(Duration::from_millis(100));
         }
         begun_work.set(Instant::now());
     };
+    let nap = |long: Duration| {
+        std::thread::sleep(long);
+        begun_work.set(Instant::now());
+    };
+    let busy = || crate::viewers::any_open() || making_way();
     if let Some(db) = store.upgrade() {
         if let Err(error) = db.note_unfinished_reading() {
             tracing::warn!("a file whose reading never ended could not be noted: {error}");
         }
     }
-    // Then what is known already: recipients and file names in mail that an
-    // earlier version indexed without them.
-    loop {
-        quiet();
-        let Some(db) = store.upgrade().filter(|_| !cancelled()) else { return };
-        let _hold = db.holders.hold(Holder::SearchIndex);
-        match db.index_names(NAMES) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => {
-                tracing::warn!("older mail could not be indexed again: {error}");
-                break;
-            }
+    take_turns(store, &read, &rest, &nap, &busy, cancelled);
+}
+
+/// Reads files and indexes older mail in turn until `cancelled`. `rest`
+/// returns when it is time for the next work, and `nap` waits when there is none.
+fn take_turns(
+    store: &Weak<Store>,
+    read: Read,
+    rest: &dyn Fn(),
+    nap: &dyn Fn(Duration),
+    busy: &dyn Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
+) {
+    let older = Older::new();
+    // Before each file, one part of the older mail.
+    let quiet = || {
+        rest();
+        if cancelled() || !older.is_due(Instant::now()) {
+            return;
         }
-    }
+        let Some(db) = store.upgrade() else { return };
+        let _hold = db.holders.hold(Holder::SearchIndex);
+        older.turn(Instant::now(), || db.index_names(NAMES));
+    };
     let mut later = LATER;
     loop {
-        begun_work.set(Instant::now());
-        let busy = || crate::viewers::any_open() || making_way();
-        let pause = match round_beside(&|| store.upgrade(), &read, &quiet, &busy, cancelled) {
+        let pause = match round_beside(&|| store.upgrade(), read, &quiet, busy, cancelled) {
             Ok(Round::Closed) => return,
             Ok(Round::Done) => {
                 later = LATER;
@@ -176,7 +222,12 @@ pub fn run(store: &Weak<Store>, cancelled: &dyn Fn() -> bool) {
             if cancelled() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            // No file is to be read now, which leaves the time to older mail.
+            if older.is_due(Instant::now()) {
+                quiet();
+            } else {
+                nap(Duration::from_millis(500));
+            }
         }
     }
 }
@@ -383,6 +434,53 @@ mod tests {
         assert_eq!((db.unfinished_readings("a", "1"), db.is_reading_noted()), (1, false));
         run(&std::sync::Arc::downgrade(&db), &|| true);
         assert_eq!(db.unfinished_readings("a", "1"), 1);
+    }
+
+    #[test]
+    fn new_files_do_not_wait_for_all_of_the_older_mail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Store::open(tmp.path()).unwrap());
+        let ids: Vec<String> = (0..40).map(|n| format!("old{n}")).collect();
+        for id in &ids {
+            db.ingest("a", id, serde_json::json!({"folder":"Inbox","subject":"Plans","receivedDateTime":"2026-02-01T09:00:00Z",
+                "from":{"emailAddress":{"address":"ann@x.test"}},"body":{"content":"See"}}), &[]).unwrap();
+        }
+        db.ingest("a", "new", serde_json::json!({"folder":"Inbox","subject":"Plans","receivedDateTime":"2026-03-01T09:00:00Z",
+            "policyEvidenceVersion":crate::pictures::POLICY_EVIDENCE_VERSION,"attachments":[{"name":"a.txt","contentBytes":"aGk="}],
+            "from":{"emailAddress":{"address":"ann@x.test"}},"body":{"content":"See"}}), &[]).unwrap();
+        db.forget_names_for_test(&ids.iter().map(|id| ("a", id.as_str())).collect::<Vec<_>>());
+        // How much of the older mail was left when the file was read.
+        let left = Cell::new(None);
+        let read = |_: Kind, _: &str, _: Vec<u8>| {
+            left.set(Some(db.names_waiting()));
+            Ok(("words".to_owned(), Rest::All))
+        };
+        let done = || left.get().is_some() && db.names_waiting() == 0;
+        take_turns(&std::sync::Arc::downgrade(&db), &read, &|| (), &|_| (), &|| false, &done);
+        assert_eq!(left.get(), Some(40 - NAMES));
+        assert_eq!(db.names_waiting(), 0);
+    }
+
+    #[test]
+    fn older_mail_that_could_not_be_indexed_is_tried_again_later() {
+        let (older, now) = (Older::new(), Instant::now());
+        let fails = || -> crate::Result<bool> { Err("disk full".into()) };
+        assert!(older.is_due(now));
+        older.turn(now, fails);
+        assert!(!older.is_due(now + LATER / 2) && older.is_due(now + LATER));
+        older.turn(now, fails);
+        assert!(!older.is_due(now + LATER) && older.is_due(now + LATER * 2));
+        for _ in 0..20 {
+            older.turn(now, fails);
+        }
+        assert!(older.is_due(now + LATEST), "it never stops for good");
+        // One that works starts the pauses again.
+        older.turn(now, || Ok(true));
+        assert!(older.is_due(now));
+        older.turn(now, fails);
+        assert!(older.is_due(now + LATER));
+        older.turn(now, || Ok(false));
+        assert!(!older.is_due(now + LATEST));
     }
 
     #[test]

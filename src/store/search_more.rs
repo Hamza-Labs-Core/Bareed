@@ -166,10 +166,15 @@ fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
     if f.filename.iter().all(|w| names.iter().any(|n| n.contains(w))) {
         return Ok(Told::Yes);
     }
-    // The server said there are files, and Bareed has not listed them all.
+    Ok(if has_unlisted_files(&m) { Told::Unknown(Missing::FILES) } else { Told::No })
+}
+
+/// Whether the server said there are files, and Bareed has not listed them all.
+pub(super) fn has_unlisted_files(m: &Value) -> bool {
+    let files = m["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     let listed = files.iter().any(|a| a["isInline"] != true)
         && m["attachmentsSkipped"].as_array().is_none_or(|s| s.is_empty());
-    Ok(if m["hasAttachments"] == true && !listed { Told::Unknown(Missing::FILES) } else { Told::No })
+    m["hasAttachments"] == true && !listed
 }
 
 impl Store {

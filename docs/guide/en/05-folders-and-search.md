@@ -61,7 +61,7 @@ Each filter that is on shows as a chip above the list. Click a chip to take that
 
 While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
 
-Above the mail found, **People** shows up to three people whose name or address has the words you typed: your contacts, and people who wrote to you recently or whose mail was found. Click one, or press <kbd>Tab</kbd> to reach it and then <kbd>Enter</kbd>, to see all mail from and to that person.
+Above the mail found, **People** shows up to three people whose name or address has the words you typed: your contacts, and people who wrote to you recently or whose mail was found. Senders you blocked are left out. Click one, or press <kbd>Tab</kbd> to reach it and then <kbd>Enter</kbd>, to see all mail from and to that person.
 
 Right-click a message and choose **Find mail from this sender** or **Find related messages** to search all folders.
 
@@ -91,6 +91,8 @@ A complete address, such as `from:ann@example.com`, finds only that address. A p
 Put words in double quotes to find them together, such as `subject:"quarterly report"`.
 
 Every term must match. Write `OR` in capitals between two terms to accept either: `from:ann OR from:sam budget` finds mail about the budget from Ann or from Sam. Write `NOT` or a minus sign before a term to leave out what it matches: `budget -from:ann`.
+
+When a word is only in a recipient, in the name of an attachment or inside one, the result says so, such as **To:** or **File:** with the name. It names people in Bcc only in your own mail and drafts.
 
 Bareed marks what it found in the results and in the open message. Messages with simple formatting are not marked.
 
@@ -128,4 +130,4 @@ When you clear a search, Bareed goes back to the mailbox and folder you searched
 
 If the list says *Results may be incomplete while indexing*, wait a little and search again.
 
-Microsoft lists mail without the size of its attachments or their names. Bareed asks for the sizes after it syncs, a part at a time, and reads the names when you open a message. Until then, a search with `size:` or `filename:` says above the results that some mail may be missing.
+Microsoft lists mail without the size of its attachments or their names. Bareed asks for the sizes after it syncs, a part at a time, and reads the names when you open a message. Until then, a search with `size:`, `filename:` or plain words says above the results that some mail may be missing. The note goes away once you have opened every message with attachments, so in a large mailbox it can stay.

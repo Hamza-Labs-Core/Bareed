@@ -125,10 +125,13 @@ mod tests {
         s.ingest("a", "1", listed("r1"), &[]).unwrap();
         // Neither found nor silently left out, whichever way it is asked.
         for query in ["size:>5mb", "size:<100kb", "-size:>5mb", "lunch OR size:>5mb", "-size:>5mb size:<100kb"] {
-            assert_eq!(find(&s, query), (vec![], NO_SIZE), "{query}");
+            // A plain word also looks at the names of files, which are not here.
+            let missing = Missing { files: query.contains("lunch"), ..NO_SIZE };
+            assert_eq!(find(&s, query), (vec![], missing), "{query}");
         }
         // What the size cannot change is not held up by it.
-        assert_eq!(find(&s, "plans OR size:>5mb"), (vec!["1".to_owned()], Missing::default()));
+        let no_files = Missing { files: true, ..Default::default() };
+        assert_eq!(find(&s, "plans OR size:>5mb"), (vec!["1".to_owned()], no_files));
         assert_eq!(find(&s, "from:bo size:>5mb"), (vec![], Missing::default()));
 
         assert_eq!(s.unsized_mail("a", 9).unwrap(), [("1".to_owned(), "r1".to_owned())]);

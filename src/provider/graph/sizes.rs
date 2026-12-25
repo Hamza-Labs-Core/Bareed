@@ -5,6 +5,9 @@ use super::*;
 /// Time spent waiting on a busy server; what is left over is asked for after
 /// the next sync.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+/// No other batch is asked for after this long, so that the sizes read so far
+/// are told before the caller stops waiting.
+const ENOUGH: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl Graph {
     /// The size of each message in bytes, as `{remote: size}`: null when the
@@ -12,7 +15,11 @@ impl Graph {
     pub(in crate::provider) fn message_sizes(&self, remotes: &[String]) -> Result<Value> {
         let mut out = serde_json::Map::new();
         let mut patience = PATIENCE;
+        let begun = std::time::Instant::now();
         for chunk in remotes.chunks(BATCH_LIMIT) {
+            if begun.elapsed() >= ENOUGH {
+                break;
+            }
             let requests: Vec<Value> = chunk
                 .iter()
                 .enumerate()
