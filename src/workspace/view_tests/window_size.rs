@@ -13,7 +13,8 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// Hidden rows over a window with a menu bar, as the windows of Bareed have for
-/// macOS, without and with a place of their own.
+/// macOS, without and with a place of their own. Like those windows it says
+/// itself what size it would like: Slint would ask for room for the rows if not.
 mod probe {
     slint::slint! {
         #[edition = "1.19"]
@@ -26,6 +27,7 @@ mod probe {
             VerticalLayout { x: 0px; y: 0px; visible: false; for row in root.rows: Text { text: row; } }
         }
         export component OverlayProbe inherits Window {
+            preferred-width: 1180px; preferred-height: 740px;
             min-width: 870px; min-height: 510px;
             in property <[string]> rows;
             in property <int> kind;
@@ -118,8 +120,11 @@ fn by_id(v: &View, id: &str) -> Element {
     Element::find_by_element_id(&v.ui, id).next().unwrap_or_else(|| panic!("no {id}"))
 }
 
+/// Sweep, in the language of the test.
 fn sweep() -> View {
     let mut v = setup_account_view("sample", false, false, false);
+    // Slint can only be told the language once there is a component.
+    crate::i18n::apply_ui_lang(&v.ui);
     v.ui.show().unwrap();
     v.command("Sweep").unwrap();
     v.ui.set_sweep_destinations(model(folders()));
@@ -139,8 +144,9 @@ fn assert_fills(v: &View, what: &str) {
 }
 
 /// Slint counts an element without a place in the least size of its parent. The
-/// window asks for no more, as it has a `min-height`, but the layout that holds
-/// what is in a window with a menu bar gives it that size.
+/// window asks for no more, as it gives its own `min-height` and
+/// `preferred-height`, but the layout that holds what is in a window with a menu
+/// bar gives it that size.
 #[test]
 fn hidden_rows_without_a_place_make_the_content_larger_than_the_window() {
     slint::platform::set_platform(Box::new(AskingPlatform)).unwrap();
@@ -148,8 +154,9 @@ fn hidden_rows_without_a_place_make_the_content_larger_than_the_window() {
     ui.set_rows(model(folders()));
     ui.show().unwrap();
     let before = asked(ui.window());
-    let least = before.min.unwrap();
+    let (least, liked) = (before.min.unwrap(), before.preferred);
     assert_eq!((least.width, least.height), (870., 510.));
+    assert_eq!((liked.width, liked.height), (1180., 740.));
     let height = ui.window().size().to_logical(ui.window().scale_factor()).height;
     assert_eq!(ui.get_content(), height);
     ui.set_kind(1);
@@ -167,7 +174,7 @@ fn no_list_or_menu_changes_the_size_of_the_window_or_of_its_content() {
     for (lang, rtl) in [(crate::i18n::Lang::En, false), (crate::i18n::Lang::Ar, true)] {
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);
         let v = sweep();
-        v.ui.set_rtl(rtl);
+        assert_eq!(v.ui.get_rtl(), rtl);
         v.ui.set_sweep_folder_choices(model(folders()));
         v.ui.set_sweep_has_server(true);
         let names = folders();
@@ -224,13 +231,16 @@ fn a_folder_is_chosen_from_a_long_list_inside_the_window() {
         let v = sweep();
         v.ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
         v.ui.window().set_size(LogicalSize::new(width, height));
-        v.ui.set_rtl(lang == crate::i18n::Lang::Ar);
         settled(&v);
         let picked = Rc::new(RefCell::new(vec![]));
         let result = picked.clone();
         v.ui.on_sweep_change(move |key, value| result.borrow_mut().push((key.to_string(), value.to_string())));
         let name = crate::i18n::tr_str("Destination folder");
         let combo = || find(&v, &name, i_slint_backend_testing::AccessibleRole::Combobox);
+        // Near the top of the form. Without it the names below are not those in
+        // the window, and no scrolling would find them.
+        let first = crate::i18n::tr_str("Folder");
+        assert!(find(&v, &first, i_slint_backend_testing::AccessibleRole::Combobox).is_some(), "{at}: no field {first}");
         let card = by_id(&v, "Desktop::formcard");
         // In a small window the field is further down the form, which scrolls
         // above the lines and buttons at the foot of the dialog.
@@ -343,7 +353,7 @@ fn a_real_window_stays_as_it_is_when_a_list_opens() {
 async fn look(v: View) {
     use slint::winit_030::WinitWindowAccessor;
     let names = folders();
-    v.ui.set_rtl(true);
+    assert!(v.ui.get_rtl());
     let window = v.ui.window().winit_window().await.unwrap();
     for maximized in [false, true] {
         v.ui.window().set_maximized(maximized);
