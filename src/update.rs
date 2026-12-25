@@ -2306,6 +2306,7 @@ mod tests {
         queue
             .send(crate::Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account,
                 view: u64::MAX,

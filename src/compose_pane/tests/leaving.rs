@@ -208,6 +208,55 @@ fn an_open_save_window_counts_as_work() {
     assert!(!leaving::anything_unsaved(&app.ui));
 }
 
+/// After "Save as" the file waits in the queue of the jobs. It counts there as well,
+/// until the job is done or thrown away.
+#[test]
+fn a_file_that_waits_to_be_written_counts_as_work() {
+    let app = App::new();
+    crate::with_state(|w| {
+        let job =
+            json!({"op": "save-attachment", "kind": "Mail", "id": "m1", "file": "f", "path": "x"});
+        crate::dispatch(&app.queues, w, &app.ui, Ok(Some(job)));
+    });
+    // Only the job itself is looked at, not that the window is busy.
+    app.ui.set_busy(false);
+    let job = app.work.try_recv().unwrap();
+    assert!(job.saving.is_some());
+    assert!(job.pending.is_none(), "it changes no mail");
+    assert!(leaving::at_work(&app.ui));
+    assert!(leaving::still_leaving(&app.ui));
+    assert!(!leaving::anything_unsaved(&app.ui));
+}
+
+/// The end of the session says which of the two it is: changes, or only running work.
+#[test]
+fn changes_and_running_work_are_told_apart() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    assert!(leaving::anything_unsaved(&app.ui));
+
+    let save = |s: &mut DraftSession| {
+        s.lifecycle
+            .begin_save(false, "sample".into(), 0, vec![], false)
+    };
+    assert_eq!(with_session(id, save), Some(true));
+    assert!(leaving::at_work(&app.ui));
+    assert!(!leaving::anything_unsaved(&app.ui), "the save has it all");
+
+    with_session(id, |s| s.lifecycle.mark_edited());
+    assert!(leaving::at_work(&app.ui));
+    assert!(
+        leaving::anything_unsaved(&app.ui),
+        "typed after the save began"
+    );
+
+    with_session(id, |s| s.lifecycle.finish_save(false, 0));
+    assert!(
+        leaving::anything_unsaved(&app.ui),
+        "a failed save saved nothing"
+    );
+}
+
 #[test]
 fn closing_over_a_changed_form_asks_and_keeps_it() {
     let app = App::new();

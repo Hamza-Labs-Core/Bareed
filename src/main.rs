@@ -403,6 +403,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
                 .unwrap_or_default();
             let work = Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account,
                 view: w.view_version,
@@ -429,6 +430,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
             .unwrap_or_default();
         let work = Work {
             pending: None,
+            saving: None,
             sign_in: None,
             account: account.clone(),
             view: w.view_version,
@@ -673,6 +675,8 @@ impl SettingsSender {
 }
 struct Work {
     pending: Option<Pending>,
+    /// Set while this job writes a file the user asked for with "Save as".
+    saving: Option<leaving::FileSave>,
     sign_in: Option<jobs::SignIn>,
     account: String,
     view: u64,
@@ -697,6 +701,8 @@ impl WorkQueues {
         // All queues, including the scheduler and follow-up moves, converge here.
         work.pending = work.request["op"].as_str().filter(|op| mutates(op)).map(|_| Pending::new());
         if work.pending.is_none() && updating() { return false; }
+        // It changes nothing in the mailbox, but closing now would lose the file.
+        work.saving = (work.request["op"] == "save-attachment").then(leaving::FileSave::begin);
         if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
             work.request["replyOrder"] = json!(store::undo_order());
         }
@@ -781,6 +787,7 @@ fn schedule_rule_check(
                         queue.submit(
                             Work {
                                 pending: None,
+                                saving: None,
                                 account,
                                 request,
                                 view: w.view_version,
@@ -838,6 +845,7 @@ fn dispatch_server_refresh(
         queue.submit(
             Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account: account.clone(),
                 view,
@@ -1055,6 +1063,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             });
             let work = Work {
                 pending: None,
+                saving: None,
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
                 account: account.clone(),
@@ -1426,8 +1435,9 @@ fn workers(
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
             let resume_account = reconnect.map(str::to_owned).or_else(|| resume.then(|| work.account.clone()));
-            // The job is done with the picked files.
+            // The job is done with the picked files, and with the file it wrote.
             drop(work._files);
+            drop(work.saving);
             // Which calendars failed a calendar refresh (none when it worked).
             let failing: Option<Vec<String>> = match &result {
                 _ if !calendar_refresh => None,
@@ -3185,6 +3195,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 account: account.to_string(),
                 request: automatic_read(&id),
                 pending: None,
+                saving: None,
                 sign_in: None,
                 category_toggle: None,
                 view: 0,
@@ -3766,10 +3777,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let (view, id) = (w.view_version, w.selected_id());
                 let saving = leaving::FileSave::begin();
                 std::thread::spawn(move || {
-                    let _saving = saving;
                     let Some(file) = attachments::block_on(dialog) else { return };
                     let path = file.path().to_string_lossy().into_owned();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
+                        // Until the job in the queue counts by itself.
+                        let _saving = saving;
                         with_state(|w| {
                             // Save the file the dialog was opened for, not whatever is shown now.
                             if !workspace_available(&ui) {
@@ -4693,6 +4705,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             if !send.submit(
                                 Work {
                                     pending: None,
+                                    saving: None,
                                     sign_in: None,
                                     account: account.clone(),
                                     view: u64::MAX,
@@ -4836,7 +4849,7 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { pending: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
+            q.submit(Work { pending: None, saving: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
         })
     })
 }

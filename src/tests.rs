@@ -3496,6 +3496,7 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (provider, rx) = mpsc::sync_channel(2);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
     let submit = |account: &str, op: &str| queues.submit(Work { pending: None,
+        saving: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
         request: json!({"op":op}), category_toggle: None, _files: vec![],
@@ -8979,6 +8980,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
     let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
     let mk = || crate::Work { pending: None,
+        saving: None,
         sign_in: None,
         account: "a".into(),
         view: 1,
@@ -17097,7 +17099,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (toggles, rx) = mpsc::sync_channel(8);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
-        assert!(queues.submit(Work { pending: None, sign_in: None, account:"sample".into(), view:0, form:0,
+        assert!(queues.submit(Work { pending: None, saving: None, sign_in: None, account:"sample".into(), view:0, form:0,
             request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
@@ -18625,7 +18627,7 @@ fn inspection_source_does_not_block_send() {
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
     let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {pending:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 

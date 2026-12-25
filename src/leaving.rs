@@ -36,7 +36,7 @@ thread_local! {
 }
 
 static FILE_SAVES: AtomicUsize = AtomicUsize::new(0);
-/// A "Save as" window is open, or its file is being written.
+/// A "Save as" window is open, or its file waits to be written or is being written.
 pub struct FileSave;
 impl FileSave {
     pub fn begin() -> Self {
@@ -50,8 +50,9 @@ impl Drop for FileSave {
     }
 }
 
-/// Whether a save or a send runs, or a "Save as" window is open.
-fn at_work(ui: &Desktop) -> bool {
+/// Whether a save or a send runs or waits for its turn, or a "Save as" window is open.
+/// With `anything_unsaved` these are the two answers for the end of the session.
+pub fn at_work(ui: &Desktop) -> bool {
     ui.get_busy()
         || crate::pending_writes()
         || FILE_SAVES.load(Ordering::Acquire) != 0
@@ -71,10 +72,10 @@ pub fn still_leaving(ui: &Desktop) -> bool {
         || at_work(ui)
 }
 
-/// Whether something in Bareed would be lost if it ended now. Work that still runs
-/// is `still_leaving`.
+/// Whether something in Bareed has changes that nothing is saving or sending yet.
+/// What a running save or send takes with it is `at_work`, until that fails.
 pub fn anything_unsaved(ui: &Desktop) -> bool {
-    form_unsaved(ui) || compose_pane::check_close_safety(None) != compose_pane::CloseSafety::Safe
+    form_unsaved(ui) || compose_pane::has_changes()
 }
 
 /// The same for the open form or the dialog of the categories.

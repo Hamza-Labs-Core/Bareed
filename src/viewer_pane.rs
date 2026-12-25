@@ -1143,10 +1143,11 @@ fn save(id: u32) {
     };
     let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
-        let _saving = saving;
         let Some(file) = attachments::block_on(dialog) else { return };
         let path = file.path().to_string_lossy().into_owned();
         let _ = slint::invoke_from_event_loop(move || {
+            // Until the job in the queue counts by itself.
+            let _saving = saving;
             let mut job = job("save-attachment", &source);
             job["path"] = path.into();
             run_job(job);

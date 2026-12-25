@@ -2036,6 +2036,21 @@ pub fn dirty_fingerprint(account: Option<&str>) -> Vec<(u64, u64)> {
     })
 }
 
+/// Whether an open draft has changes that no running save or send takes with it.
+pub fn has_changes() -> bool {
+    SESSIONS.with(|s| {
+        s.borrow().iter().any(|d| {
+            let taken = match &d.lifecycle.io {
+                DraftIoState::Idle => false,
+                DraftIoState::Saving { edit_gen, .. } | DraftIoState::Sending { edit_gen, .. } => {
+                    *edit_gen == d.lifecycle.edit_gen
+                }
+            };
+            !taken && d.would_lose_content()
+        })
+    })
+}
+
 /// How many drafts, and how many signatures, have unsaved changes.
 pub fn unsaved_counts(account: Option<&str>) -> (usize, usize) {
     SESSIONS.with(|s| {
