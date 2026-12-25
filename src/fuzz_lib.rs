@@ -113,11 +113,14 @@ mod leaving {
     pub fn for_update(_ui: &crate::Desktop) -> bool {
         true
     }
+    pub fn stays() {}
     pub struct FileSave;
     impl FileSave {
         pub fn begin() -> Self {
             FileSave
         }
+        pub fn chosen(&mut self) {}
+        pub fn failed(&self) {}
     }
     pub fn setup_still_waits() -> &'static str {
         ""

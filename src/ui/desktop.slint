@@ -2477,6 +2477,8 @@ export component Desktop inherits Window {
     in property <bool> leave-can-save;
     in-out property <bool> leave-waits;
     in-out property <int> leave-asked;
+    // The question about leaving, this one or one of the forms, came by itself.
+    in-out property <bool> asked-by-itself;
     callback leave-answer(string);
     // Asks if the open form or dialog has unsaved changes. False: it can close.
     callback leave-asks() -> bool;
@@ -6500,14 +6502,21 @@ export component Desktop inherits Window {
         // about unsaved drafts before anybody has read it.
         property <bool> unsaved-question: root.form == "Unsaved drafts";
         property <bool> readable;
+        // It came by itself: whoever is typing just now must not answer it either.
+        property <bool> came-by-itself: root.asked-by-itself && (self.unsaved-question || root.form == "Exit Bareed?");
         property <int> asked: root.dialog-generation;
         changed asked => { form-modal.readable = false; }
-        Timer {
+        form-wait := Timer {
             interval: 500ms;
-            running: form-modal.unsaved-question && !form-modal.readable;
+            running: (form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable;
             triggered => { form-modal.readable = true; }
         }
         capture-key-pressed(e) => {
+            if (form-modal.came-by-itself && !form-modal.readable) {
+                // Half a second without a key comes first.
+                form-wait.restart();
+                return accept;
+            }
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
                 if (e.text == Key.Escape) {
                     root.dismiss-autocomplete();
@@ -7922,7 +7931,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (form-modal.unsaved-question && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
@@ -8161,6 +8170,7 @@ export component Desktop inherits Window {
         can-save: root.leave-can-save;
         waits: root.leave-waits;
         asked: root.leave-asked;
+        by-itself: root.asked-by-itself;
         answer(chosen) => { root.leave-open = false; root.leave-answer(chosen); }
     }
     // Keep the submitted compose snapshot stable until its worker replies.

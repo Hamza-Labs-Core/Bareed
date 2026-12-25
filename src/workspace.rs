@@ -722,7 +722,6 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
-    /// The form (by version) whose send was already pointed out when closing.
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
@@ -860,6 +859,9 @@ pub struct Workspace {
     pub exit_asked_in: Option<u64>,
     /// What the open question about unsaved drafts stands in the way of.
     pub leaving: Leave,
+    /// The form, by version, that asks about the drafts and says why. The error of the
+    /// command that led to it does not take the place of that.
+    pub asks_first: Option<u64>,
     /// The open form as it was when it was shown.
     form_base: Option<unsaved_form::FormBase>,
     /// Reader generation of an in-flight `Query::EditDraft` full-draft load (N9).
@@ -1138,6 +1140,7 @@ impl Workspace {
             exit_unsaved_snapshot: None,
             exit_asked_in: None,
             leaving: Leave::Close,
+            asks_first: None,
             form_base: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
@@ -2828,7 +2831,10 @@ impl Workspace {
         self.contact_photo_picking = false;
         ui.set_form_contact_photo_busy(false);
         match encoded {
-            Some(b64) => self.set_contact_photo(Some(b64), ui),
+            Some(b64) => {
+                self.form_edited();
+                self.set_contact_photo(Some(b64), ui)
+            }
             None => ui.set_status(
                 crate::i18n::tr("Choose a JPEG or PNG photo up to 256 KB.").into(),
             ),
@@ -8236,6 +8242,7 @@ impl Workspace {
                         crate::compose_pane::surface_dirty_draft(Some(&account));
                         self.leaving = Leave::RemoveAccount(account);
                         self.ask_about_unsaved_drafts(ui);
+                        self.asks_first = Some(self.form_version);
                         return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
                     }
                     crate::compose_pane::CloseSafety::Safe => {}
@@ -8899,6 +8906,9 @@ impl Workspace {
                 }
             }
             let kept_drafts = ui.get_form() == UNSAVED_DRAFTS;
+            if kept_drafts || ui.get_form() == "Exit Bareed?" {
+                crate::leaving::stays();
+            }
             let own_window = kept_drafts && crate::compose_pane::back_to_own_window(self.exit_asked_in.take());
             ui.set_back_to_draft(kept_drafts && !own_window);
             let stood_in_the_way = std::mem::take(&mut self.leaving);
@@ -9258,6 +9268,7 @@ impl Workspace {
                         crate::compose_pane::surface_dirty_draft(Some(&account));
                         self.leaving = Leave::RemoveAccount(account);
                         self.ask_about_unsaved_drafts(ui);
+                        self.asks_first = Some(self.form_version);
                         return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
                     }
                     crate::compose_pane::CloseSafety::Safe => {
@@ -10234,6 +10245,7 @@ impl Workspace {
         };
         ui.set_form_title(title.into());
         ui.set_status(crate::i18n::tr("Unsaved changes will be lost if you discard them.").into());
+        ui.set_asked_by_itself(false);
         ui.set_form_focus_target(save.into());
         ui.set_form_focus_tick(self.form_version as i32);
     }
@@ -10257,6 +10269,7 @@ impl Workspace {
         if unsaved.iter().any(|draft| !asked.contains(draft)) {
             crate::compose_pane::surface_dirty_draft(account);
             self.ask_about_unsaved_drafts(ui);
+            self.asks_first = Some(self.form_version);
             return Err(crate::i18n::tr("You have unsaved drafts. Save them before closing Bareed?").into());
         }
         Ok(Some(if unsaved.is_empty() {
@@ -13754,6 +13767,8 @@ impl Workspace {
             }
             self.compose_bytes += size;
             self.compose_files.push(ComposeFile { quoted_picture:false, id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
+            // It comes a while after the click, and is a change all the same.
+            self.form_edited();
         }
         if refused > 0 {
             problems.push(crate::i18n::tr2(

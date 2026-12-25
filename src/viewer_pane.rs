@@ -1251,10 +1251,14 @@ fn save_all_done(save: bool) {
         .pick_folder();
     let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
-        let _saving = saving;
+        let mut saving = saving;
         let Some(folder) = attachments::block_on(dialog) else { return };
+        saving.chosen();
         let folder = folder.path().to_owned();
         let (missed, marked) = save_files(&sources, &folder, |source| load(&store, source));
+        if !missed.is_empty() {
+            saving.failed();
+        }
         let message = save_report(&folder, sources.len(), &missed, marked);
         let _ = slint::invoke_from_event_loop(move || status(&message));
     });

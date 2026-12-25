@@ -8572,5 +8572,11 @@ msgstr "ما زالت التغييرات تُحفظ. إذا أغلقت الآن�
 msgid "A sign-in is still running. If you close now, the account may not be connected."
 msgstr "ما زال تسجيل الدخول جاريًا. إذا أغلقت الآن، فقد لا يُربط الحساب."
 
-msgid "Bareed closes by itself when this is done."
-msgstr "يُغلق بريد تلقائيًا عند الانتهاء من ذلك."
+msgid "Bareed closes by itself when this is done, unless you go on working in it."
+msgstr "يُغلق بريد تلقائيًا عند الانتهاء من ذلك، إلا إذا تابعت العمل فيه."
+
+msgid "Bareed stays open, because you are working in it again."
+msgstr "يبقى بريد مفتوحًا لأنك تعمل فيه من جديد."
+
+msgid "A file is still being saved. If you close now, it may be missing or incomplete."
+msgstr "ما زال ملف يُحفظ. إذا أغلقت الآن، فقد لا تجده أو تجده ناقصًا."

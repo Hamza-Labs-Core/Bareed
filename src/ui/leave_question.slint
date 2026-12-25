@@ -12,21 +12,25 @@ export component LeaveQuestion inherits FocusScope {
     in property <bool> waits;
     /// Counts the questions: a new one can take the place of another.
     in property <int> asked;
+    /// Nobody asked for it: whoever is typing just now must not answer it.
+    in property <bool> by-itself;
     /// "save", "keep" or "discard".
     callback answer(string);
 
     // The button with the keyboard: 0 Save, 1 Keep editing, 2 Discard changes.
     property <int> at: root.can-save ? 0 : 1;
     property <int> moved;
-    // The second click of a double-click must not answer what nobody has read.
+    // The second click of a double-click must not answer what nobody has read, nor
+    // may a word that was being typed when the question came.
     property <bool> readable;
     focus-on-click: false;
-    Timer {
+    wait := Timer {
         interval: 500ms;
         running: !root.readable;
         triggered => { root.readable = true; }
     }
     changed asked => {
+        if (!root.readable) { wait.restart(); }
         root.readable = false;
         root.at = root.can-save ? 0 : 1;
         root.moved += 1;
@@ -39,6 +43,11 @@ export component LeaveQuestion inherits FocusScope {
     // Nothing below may see a key while the question is open, and a key held down
     // is no answer.
     capture-key-pressed(e) => {
+        if (root.by-itself && !root.readable) {
+            // Half a second without a key comes first.
+            wait.restart();
+            return accept;
+        }
         if (e.text == Key.Tab || e.text == Key.Backtab) {
             root.step(e.text == Key.Backtab || e.modifiers.shift);
             return accept;

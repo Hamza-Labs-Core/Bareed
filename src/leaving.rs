@@ -16,7 +16,7 @@ use std::{
 };
 
 pub mod waiting;
-pub use waiting::waits;
+pub use waiting::{person_works, waits};
 
 /// What became of a wish to leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,11 +43,24 @@ thread_local! {
 
 thread_local! {
     /// How many there are of `FileSave`. Other threads give theirs back here.
-    static FILE_SAVES: Arc<AtomicUsize> = Arc::default();
+    static FILES: Files = Files::default();
     /// The user closes the main window, not the system at the end of the session.
     static USER_CLOSES: Cell<bool> = const { Cell::new(false) };
     /// "Close now" was the answer: running work holds nothing up on this way out.
     static CUT_OFF: Cell<bool> = const { Cell::new(false) };
+    /// The drafts are being saved, and what the user wanted goes on after that.
+    static DRAFTS_FIRST: Cell<bool> = const { Cell::new(false) };
+    /// What happens now comes from a click or a key. Otherwise a question that opens may
+    /// find somebody typing.
+    static BY_PERSON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does `work` as something that the user started, or that comes by itself.
+fn by_person<T>(is: bool, work: impl FnOnce() -> T) -> T {
+    let before = BY_PERSON.replace(is);
+    let done = work();
+    BY_PERSON.set(before);
+    done
 }
 
 /// Whether the user chose to close although something still runs.
@@ -55,26 +68,88 @@ pub fn cut_off() -> bool {
     CUT_OFF.get()
 }
 
+/// Bareed stays open: "Close now" was for this way out only.
+pub fn stays() {
+    CUT_OFF.set(false);
+    DRAFTS_FIRST.set(false);
+}
+
+/// The drafts are saved now, and Bareed leaves after that.
+pub fn saves_drafts_first() {
+    DRAFTS_FIRST.set(true);
+}
+
+#[derive(Clone, Default)]
+struct Files {
+    /// Windows of the system for files.
+    choosing: Arc<AtomicUsize>,
+    /// Files that wait to be written, or are being written.
+    writing: Arc<AtomicUsize>,
+    /// How many times one could not be written.
+    failed: Arc<AtomicUsize>,
+}
+
 /// A window of the system for files is open, or a file that was chosen in one waits to
 /// be written or is being written. Begun on the thread of the windows, over any of them.
-pub struct FileSave(Arc<AtomicUsize>);
+pub struct FileSave {
+    files: Files,
+    writes: bool,
+}
 impl FileSave {
+    /// The window for files opens.
     pub fn begin() -> Self {
-        let count = FILE_SAVES.with(Arc::clone);
-        count.fetch_add(1, Ordering::AcqRel);
-        FileSave(count)
+        Self::count(false)
+    }
+    /// The file was chosen before.
+    pub fn writing() -> Self {
+        Self::count(true)
+    }
+    fn count(writes: bool) -> Self {
+        let save = FileSave {
+            files: FILES.with(Files::clone),
+            writes,
+        };
+        save.counter().fetch_add(1, Ordering::AcqRel);
+        save
+    }
+    fn counter(&self) -> &AtomicUsize {
+        if self.writes {
+            &self.files.writing
+        } else {
+            &self.files.choosing
+        }
+    }
+    /// The window for files is closed, and the file is written next.
+    pub fn chosen(&mut self) {
+        if !self.writes {
+            self.files.writing.fetch_add(1, Ordering::AcqRel);
+            self.files.choosing.fetch_sub(1, Ordering::AcqRel);
+            self.writes = true;
+        }
+    }
+    pub fn failed(&self) {
+        self.files.failed.fetch_add(1, Ordering::AcqRel);
     }
 }
 impl Drop for FileSave {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.counter().fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Whether there is a `FileSave`. No window may be hidden under its window for files:
-/// macOS would never tell that it closed, and everything would wait for it forever.
+/// Whether a window for files is open. No window may be hidden under it: macOS would
+/// never tell that it closed, and everything would wait for it forever.
 pub fn choosing_file() -> bool {
-    FILE_SAVES.with(|count| count.load(Ordering::Acquire) != 0)
+    FILES.with(|files| files.choosing.load(Ordering::Acquire) != 0)
+}
+
+/// Whether a file that was chosen is not written yet.
+pub fn writing_file() -> bool {
+    FILES.with(|files| files.writing.load(Ordering::Acquire) != 0)
+}
+
+fn files_failed() -> usize {
+    FILES.with(|files| files.failed.load(Ordering::Acquire))
 }
 
 /// The close button, the keyboard, the tray or the app menu closes the main window next.
@@ -90,6 +165,7 @@ pub fn at_work(ui: &Desktop) -> bool {
     ui.get_busy()
         || crate::pending_writes()
         || choosing_file()
+        || writing_file()
         || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
 }
 
@@ -99,6 +175,7 @@ pub fn still_leaving(ui: &Desktop) -> bool {
     LEFT.get()
         || EXIT_CONFIRMED.with(Cell::get)
         || SAVING_FIRST.get()
+        || DRAFTS_FIRST.get()
         || waits()
         || ui.get_leave_open()
         // The Outbox has a question of its own.
@@ -126,12 +203,13 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     let by_user = USER_CLOSES.take();
     if let Some(ui) = ui.filter(|_| waits() && !EXIT_CONFIRMED.with(Cell::get)) {
         if by_user {
-            waiting::again(ui);
+            by_person(true, || waiting::again(ui));
         }
         return CloseRequestResponse::KeepWindowShown;
     }
     CUT_OFF.set(false);
-    if ui.is_some_and(|ui| may_leave(ui, &Leave::Close, asked_in) != Answer::Go) {
+    let asks = |ui| may_leave(ui, &Leave::Close, asked_in) != Answer::Go;
+    if ui.is_some_and(|ui| by_person(by_user, || asks(ui))) {
         return CloseRequestResponse::KeepWindowShown;
     }
     // File and compose windows belong to this one: they do not outlive it.
@@ -144,13 +222,42 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
 /// Before the update restarts Bareed. False: it goes on by itself after the answer.
 pub fn for_update(ui: &Desktop) -> bool {
     CUT_OFF.set(false);
-    may_leave(ui, &Leave::Update, None) == Answer::Go
+    by_person(true, || may_leave(ui, &Leave::Update, None)) == Answer::Go
 }
 
 /// Leaves, or asks first and leaves then.
 pub fn leave(ui: &Desktop, way: Leave) {
     CUT_OFF.set(false);
+    // Setup asks by itself.
+    let chosen = matches!(way, Leave::ChooseProfile(_));
+    by_person(chosen, || proceed(ui, way));
+}
+
+/// The drafts are saved. A form that was opened meanwhile has a question of its own, and
+/// so has the Outbox.
+pub fn go_after_drafts(ui: &Desktop, way: Leave) {
+    DRAFTS_FIRST.set(false);
+    if ends_bareed(&way) && choosing_file() {
+        wait_for_file(ui);
+        return go_after_file(ui, way);
+    }
     proceed(ui, way);
+}
+
+/// Whether a question about leaving Bareed is open. The answer to it comes first.
+pub fn question_open(ui: &Desktop) -> bool {
+    let form = ui.get_form();
+    if form == workspace::UNSAVED_DRAFTS || form == "Exit Bareed?" {
+        let mut one_account = false;
+        with_state(|w| one_account = w.leaving.account().is_some());
+        return !one_account;
+    }
+    ui.get_leave_open() && !about_the_form()
+}
+
+/// Whether the open question is about the form alone.
+fn about_the_form() -> bool {
+    ASKED_FOR.with(|a| a.borrow().as_ref().is_some_and(Leave::stays_inside))
 }
 
 /// The same after an answer: "Close now" still holds.
@@ -200,8 +307,7 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
         return Answer::Go;
     }
     // A question about the form alone becomes the one about leaving Bareed.
-    let about_the_form = ASKED_FOR.with(|a| a.borrow().as_ref().is_some_and(Leave::stays_inside));
-    if ui.get_leave_open() && !about_the_form {
+    if ui.get_leave_open() && !about_the_form() {
         bring_forward(ui);
         return Answer::Asked;
     }
@@ -227,12 +333,12 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
     if SAVING_FIRST.get() && !ui.get_busy() {
         return Answer::Wait;
     }
-    if ends_bareed(way) && choosing_file() {
+    // An update can wait for this without a question: it closes nothing before that.
+    let closes = matches!(way, Leave::Close | Leave::ChooseProfile(_));
+    if ends_bareed(way) && (choosing_file() || !closes && writing_file()) {
         wait_for_file(ui);
         return Answer::Wait;
     }
-    // An update can wait for this without a question: it closes nothing before that.
-    let closes = matches!(way, Leave::Close | Leave::ChooseProfile(_));
     if closes && !cut_off() && waiting::begins(ui, way) {
         return Answer::Asked;
     }
@@ -279,6 +385,7 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
                 w.exit_asked_in = asked_in;
                 w.confirm_exit_with_unsaved_drafts(ui);
             });
+            ui.set_asked_by_itself(!BY_PERSON.get());
             bring_forward(ui);
             return Answer::Asked;
         }
@@ -302,6 +409,7 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
             }
         });
         if asked {
+            ui.set_asked_by_itself(!BY_PERSON.get());
             ui.window().set_minimized(false);
             return Answer::Asked;
         }
@@ -336,7 +444,7 @@ fn go_after_file(ui: &Desktop, way: Leave) {
     let weak = ui.as_weak();
     Timer::single_shot(Duration::from_millis(100), move || {
         let Some(ui) = weak.upgrade() else { return };
-        if choosing_file() {
+        if choosing_file() || writing_file() && !cut_off() {
             go_after_file(&ui, way);
         } else if form_unsaved(&ui)
             || compose_pane::check_close_safety(None) != compose_pane::CloseSafety::Safe
@@ -351,7 +459,8 @@ fn go_after_file(ui: &Desktop, way: Leave) {
 
 /// Nothing is unsaved any more: does what the user wanted.
 pub fn go(ui: &Desktop, way: Leave) {
-    if ends_bareed(&way) && choosing_file() {
+    // One that hangs is asked about when Bareed is closed again.
+    if ends_bareed(&way) && (choosing_file() || writing_file() && !cut_off()) {
         wait_for_file(ui);
         return go_after_file(ui, way);
     }
@@ -439,6 +548,7 @@ pub fn show(ui: &Desktop, way: &Leave, name: &str, can_save: bool) {
     ui.set_leave_text(text.into());
     ui.set_leave_can_save(can_save);
     ui.set_leave_waits(false);
+    ui.set_asked_by_itself(!BY_PERSON.get());
     ui.set_leave_asked(ui.get_leave_asked().wrapping_add(1));
     ui.set_leave_open(true);
 }
@@ -449,7 +559,9 @@ pub fn asks_before_category(ui: &Desktop, id: &str) -> bool {
     if ui.get_cat_edit_id() == id || !form_unsaved(ui) {
         return false;
     }
-    ask_about_form(ui, &Leave::EditCategory(id.to_owned()));
+    by_person(true, || {
+        ask_about_form(ui, &Leave::EditCategory(id.to_owned()))
+    });
     true
 }
 
@@ -460,31 +572,50 @@ pub fn wire(ui: &Desktop) {
         let Some(ui) = weak.upgrade() else {
             return false;
         };
-        if ui.get_busy() || !form_unsaved(&ui) {
+        // Cancel goes back to the message behind this one, and loses nothing.
+        if ui.get_form() == "Recipient key changed" || !form_unsaved(&ui) {
             return false;
         }
-        ask_about_form(&ui, &Leave::Form);
+        if ui.get_busy() {
+            // It is not known yet whether what is typed can be saved. A sign-in is
+            // given up with this key.
+            let saves = ui.get_sign_in_status().is_empty();
+            if saves {
+                close_hint(&ui);
+            }
+            return saves;
+        }
+        by_person(true, || ask_about_form(&ui, &Leave::Form));
         true
     });
     let weak = ui.as_weak();
     ui.on_leave_answer(move |answer| {
-        let Some(ui) = weak.upgrade() else { return };
-        if waiting::answered(&ui, &answer) {
-            return;
-        }
-        let Some(way) = ASKED_FOR.with(|a| a.borrow_mut().take()) else {
-            return;
-        };
-        match answer.as_str() {
-            "save" => save_form(&ui, way),
-            "discard" => {
-                discard_form(&ui, &way);
-                go_on(&ui, way);
-            }
-            _ if way == Leave::Setup => ui.set_status(setup_still_waits().into()),
-            _ => {}
+        if let Some(ui) = weak.upgrade() {
+            by_person(true, || answered(&ui, &answer));
         }
     });
+}
+
+fn answered(ui: &Desktop, answer: &str) {
+    if waiting::answered(ui, answer) {
+        return;
+    }
+    let Some(way) = ASKED_FOR.with(|a| a.borrow_mut().take()) else {
+        return;
+    };
+    match answer {
+        "save" => save_form(ui, way),
+        "discard" => {
+            discard_form(ui, &way);
+            go_on(ui, way);
+        }
+        _ => {
+            stays();
+            if way == Leave::Setup {
+                ui.set_status(setup_still_waits().into());
+            }
+        }
+    }
 }
 
 fn discard_form(ui: &Desktop, way: &Leave) {
@@ -549,6 +680,7 @@ fn go_on_when_saved(
     // The list of the categories is read again a moment after one is saved.
     if replaced || quiet > 20 || started.elapsed() > Duration::from_secs(30) {
         SAVING_FIRST.set(false);
+        stays();
         return bring_forward(ui);
     }
     let weak = ui.as_weak();

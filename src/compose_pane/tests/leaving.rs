@@ -17,7 +17,7 @@ struct App {
     jobs: CapturedJobList,
     queues: crate::WorkQueues,
     work: mpsc::Receiver<crate::Work>,
-    store: Store,
+    store: std::sync::Arc<Store>,
     _tmp: tempfile::TempDir,
     _host: HostGuard,
     _lang: crate::i18n::test_support::ScopedLang,
@@ -27,6 +27,8 @@ impl Drop for App {
     fn drop(&mut self) {
         crate::STATE.with(|s| s.borrow_mut().take());
         crate::RULES_UI.with(|c| c.borrow_mut().take());
+        crate::DB.with(|d| d.borrow_mut().take());
+        leaving::stays();
         crate::EXIT_CONFIRMED.set(false);
         gone();
     }
@@ -45,7 +47,7 @@ impl App {
         let lang = crate::i18n::test_support::ScopedLang::new(lang);
         ensure_headless_slint();
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
+        let store = std::sync::Arc::new(Store::open(tmp.path()).unwrap());
         store.seed().unwrap();
         let ui = desktop();
         crate::i18n::apply_ui_lang(&ui);
@@ -132,6 +134,13 @@ impl App {
             .window()
             .dispatch_event(WindowEvent::KeyReleased { text });
         self.settle();
+    }
+    /// The question that is open came by itself: it takes a key only after a moment.
+    fn answer(&self, keys: &[SharedString]) {
+        self.pass(600);
+        for key in keys {
+            self.press(key.clone());
+        }
     }
     fn close(&self) -> slint::CloseRequestResponse {
         leaving::user_closes();
@@ -290,7 +299,7 @@ fn closing_while_a_message_is_sent_asks_and_then_waits() {
     assert!(waits_shown(&app) && gone().is_empty() && is_open(id));
 
     // Keep waiting has the keyboard.
-    app.press(Key::Return);
+    app.answer(&[Key::Return.into()]);
     assert!(!app.ui.get_leave_open());
     assert!(app.ui.get_status().contains("closes by itself"));
     app.pass(700);
@@ -346,7 +355,8 @@ fn a_send_that_fails_while_bareed_waits_keeps_it_open() {
         app.pass(700);
         assert!(waits_shown(&app));
         if answers {
-            app.press(Key::Return);
+            app.answer(&[Key::Return.into()]);
+            assert!(!app.ui.get_leave_open());
         }
         on_job_done(id, "send", false, Err("No connection".into()));
         app.pass(700);
@@ -367,8 +377,7 @@ fn close_now_cuts_off_only_what_runs() {
     sending(&app, "One");
     app.close();
     app.pass(700);
-    app.press(Key::Tab);
-    app.press(Key::Return);
+    app.answer(&[Key::Tab.into(), Key::Return.into()]);
     assert_eq!(gone(), [Leave::Close]);
     drop(app);
 
@@ -378,18 +387,18 @@ fn close_now_cuts_off_only_what_runs() {
     app.close();
     app.pass(700);
     assert!(waits_shown(&app));
-    app.press(Key::Tab);
-    app.press(Key::Return);
+    app.answer(&[Key::Tab.into(), Key::Return.into()]);
     assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
     assert!(gone().is_empty() && is_open(other));
+    assert!(leaving::cut_off());
     // Keep editing takes "Close now" back as well.
     app.ui.invoke_submit("Keep editing".into());
     app.settle();
+    assert!(!leaving::cut_off());
     app.close();
     app.pass(700);
     assert!(waits_shown(&app) && gone().is_empty());
-    app.press(Key::Tab);
-    app.press(Key::Return);
+    app.answer(&[Key::Tab.into(), Key::Return.into()]);
     app.ui.invoke_submit("Discard".into());
     app.settle();
     assert_eq!(gone(), [Leave::Close]);
@@ -611,7 +620,8 @@ fn closing_while_a_form_is_saved_asks_and_then_waits() {
     app.ui.set_busy(true);
     app.close();
     app.pass(700);
-    app.press(Key::Return);
+    app.answer(&[Key::Return.into()]);
+    assert!(!app.ui.get_leave_open());
     crate::with_state(|w| w.close_form(&app.ui));
     app.ui.set_busy(false);
     app.pass(210);
@@ -659,6 +669,7 @@ fn the_question_tells_what_closing_now_means() {
             },
             "may not be connected",
         ),
+        (Running { file: true, ..none }, "missing or incomplete"),
     ];
     {
         let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
@@ -666,7 +677,9 @@ fn the_question_tells_what_closing_now_means() {
             let text = text(&running);
             assert!(text.contains(says), "{text}");
             assert!(
-                text.ends_with("closes by itself when this is done."),
+                text.ends_with(
+                    "closes by itself when this is done, unless you go on working in it."
+                ),
                 "{text}"
             );
             assert_eq!(text.split("\n\n").count(), 2, "{text}");
@@ -839,6 +852,8 @@ fn removing_an_account_asks_about_its_own_drafts_only() {
     crate::with_state(|w| pump_reader(w, &app.ui, &app.store));
     app.command("Remove account");
     assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS, "{}", app.ui.get_status());
+    let why = app.ui.get_status();
+    assert!(why.contains("Unsaved changes will be lost"), "{why}");
     assert_eq!(
         app.ui.get_form_title(),
         "Save 1 draft before removing this account?"
@@ -900,7 +915,7 @@ fn a_waiting_setup_asks_once_and_goes_on_when_nothing_is_unsaved() {
         "{}",
         app.ui.get_leave_text()
     );
-    app.press(Key::Escape);
+    app.answer(&[Key::Escape.into()]);
     assert!(
         app.ui.get_status().contains("Setup goes on"),
         "{}",
@@ -949,4 +964,242 @@ fn the_question_is_in_arabic_too() {
     };
     let (keep, discard) = (place("متابعة التحرير"), place("تجاهل التغييرات"));
     assert!(keep > discard, "from right to left");
+}
+
+/// Saving the drafts takes a while, and the user goes on in a form meanwhile.
+#[test]
+fn a_form_typed_while_the_drafts_are_saved_is_asked_about() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    app.close();
+    app.ui.invoke_submit("Save draft".into());
+    app.settle();
+    assert!(leaving::still_leaving(&app.ui));
+    app.typed_folder();
+    app.pass(200);
+    assert!(gone().is_empty() && !app.ui.get_leave_open());
+    on_job_done(id, "draft", false, Ok(json!({"id": "d1", "revision": 1})));
+    app.pass(200);
+    assert!(gone().is_empty(), "the form is not saved");
+    assert!(app.ui.get_leave_open());
+    assert_eq!(app.ui.get_leave_title(), "Save changes to “New folder”?");
+    assert_eq!(app.typed(), "Projects");
+    app.answer(&[Key::Backtab.into(), Key::Return.into()]);
+    assert_eq!(gone(), [Leave::Close]);
+}
+
+/// Somebody is typing when a question opens by itself. No key of that answers it.
+#[test]
+fn typing_does_not_answer_a_question_that_opens_by_itself() {
+    let app = App::new();
+    app.typed_folder();
+    leaving::leave(&app.ui, Leave::Setup);
+    app.settle();
+    let typing = || {
+        for key in [" ", "a", " "] {
+            app.press(key);
+            app.pass(210);
+        }
+        app.press(Key::Return);
+        app.press(Key::Escape);
+    };
+    typing();
+    assert!(app.ui.get_leave_open());
+    assert!(app.work.try_recv().is_err(), "nothing was saved");
+    assert_eq!(app.typed(), "Projects");
+    app.answer(&[Key::Escape.into()]);
+    assert!(!app.ui.get_leave_open(), "after a moment without a key");
+    app.ui.invoke_submit("Cancel".into());
+    app.settle();
+
+    // The same for the question about drafts, which is a form.
+    let id = app.unsaved_draft("sample", "One");
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    typing();
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    assert!(app.jobs.borrow().is_empty() && is_open(id));
+    app.answer(&[Key::Escape.into()]);
+    assert!(app.ui.get_form().is_empty());
+
+    // Closed by the user: the keyboard answers at once, but not with a key that was
+    // held down before.
+    app.close();
+    app.ui
+        .window()
+        .dispatch_event(WindowEvent::KeyPressRepeated {
+            text: Key::Return.into(),
+        });
+    app.ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    app.settle();
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    app.press(Key::Escape);
+    assert!(app.ui.get_form().is_empty() && gone().is_empty());
+}
+
+/// Whoever works on after "Keep waiting" keeps Bareed.
+#[test]
+fn working_on_after_keep_waiting_keeps_bareed_open() {
+    let ways: [fn(&App, u64); 4] = [
+        |app, _| {
+            app.unsaved_draft("sample", "Three");
+        },
+        |_, other| handle_field_edited(other, "subject", "Changed"),
+        |app, _| app.command("New folder"),
+        // A message, a folder or a file is opened.
+        |_, _| leaving::person_works(),
+    ];
+    for (at, works) in ways.into_iter().enumerate() {
+        let app = App::new();
+        let id = sending(&app, "One");
+        let other = app.unsaved_draft("sample", "Two");
+        app.close();
+        app.pass(700);
+        assert!(waits_shown(&app));
+        // What was done before the answer does not count.
+        leaving::person_works();
+        app.answer(&[Key::Return.into()]);
+        app.pass(210);
+        assert!(leaving::waits(), "{at}");
+        works(&app, other);
+        app.pass(210);
+        assert!(!leaving::waits(), "{at}");
+        let status = app.ui.get_status();
+        assert!(status.contains("stays open"), "{at}: {status}");
+        on_job_done(id, "send", false, Ok(json!({})));
+        app.pass(2100);
+        assert!(gone().is_empty(), "{at}");
+        assert!(!app.ui.get_leave_open(), "{at}");
+    }
+}
+
+/// Setup looks twice a second. While another question is open it does not touch it, and
+/// it asks after that.
+#[test]
+fn a_waiting_setup_leaves_an_open_question_alone() {
+    let app = App::new();
+    crate::with_state(|w| assert!(w.confirm_exit_with_outbox(1, &app.ui)));
+    app.settle();
+    assert!(leaving::question_open(&app.ui));
+    let id = app.unsaved_draft("sample", "One");
+    let asked = AtomicBool::new(false);
+    let status = app.ui.get_status();
+    for look in 0..3 {
+        crate::setup_asks(&app.ui, &asked, look == 0, false);
+        app.settle();
+        assert_eq!(app.ui.get_form(), "Exit Bareed?");
+        assert_eq!(app.ui.get_status(), status);
+        assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    app.ui.invoke_submit("Cancel".into());
+    app.settle();
+    crate::setup_asks(&app.ui, &asked, false, false);
+    app.settle();
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    assert!(asked.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(is_open(id) && gone().is_empty());
+}
+
+#[test]
+fn escape_does_not_throw_away_a_form_that_is_being_saved() {
+    let app = App::new();
+    app.typed_folder();
+    app.ui.set_busy(true);
+    app.press(Key::Escape);
+    assert_eq!(app.ui.get_form(), "New folder");
+    assert_eq!(app.typed(), "Projects");
+    assert!(!app.ui.get_leave_open());
+    let status = app.ui.get_status();
+    assert!(status.contains("still saving the open form"), "{status}");
+    // A sign-in is given up with this key.
+    app.ui.set_sign_in_status("Waiting".into());
+    assert!(!app.ui.invoke_leave_asks());
+    app.ui.set_sign_in_status("".into());
+    app.ui.set_busy(false);
+    // This question goes back to its message, which is all still there.
+    assert!(leaving::anything_unsaved(&app.ui));
+    app.ui.set_form("Recipient key changed".into());
+    assert!(!app.ui.invoke_leave_asks());
+    assert!(!app.ui.get_leave_open());
+}
+
+/// A picture or a file arrives a while after it was chosen, as the answer of a job.
+#[test]
+fn a_file_put_in_a_form_is_a_change() {
+    let app = App::new();
+    app.command("New folder");
+    let file = crate::attachments::stage("map.png", vec![1, 2, 3]);
+    crate::with_state(|w| {
+        let form = w.form_version;
+        w.add_files(form, vec![file], vec![], &app.ui)
+    });
+    assert!(leaving::anything_unsaved(&app.ui));
+}
+
+/// A drive that does not answer must not hold Bareed for ever.
+#[test]
+fn a_file_that_is_being_written_can_be_cut_off() {
+    let app = App::new();
+    let mut file = leaving::FileSave::begin();
+    file.chosen();
+    assert!(!leaving::choosing_file() && leaving::writing_file());
+    assert!(leaving::at_work(&app.ui));
+    app.close();
+    app.pass(700);
+    assert!(waits_shown(&app));
+    let text = app.ui.get_leave_text();
+    assert!(text.contains("missing or incomplete"), "{text}");
+    app.answer(&[Key::Tab.into(), Key::Return.into()]);
+    assert_eq!(gone(), [Leave::Close]);
+    drop(file);
+    assert!(!leaving::writing_file());
+}
+
+#[test]
+fn bareed_closes_after_a_file_only_when_it_was_written() {
+    for fails in [true, false] {
+        let app = App::new();
+        let file = leaving::FileSave::writing();
+        app.close();
+        app.pass(700);
+        assert!(waits_shown(&app));
+        if fails {
+            file.failed();
+        }
+        drop(file);
+        app.pass(210);
+        assert!(!app.ui.get_leave_open());
+        assert_eq!(gone().is_empty(), fails);
+    }
+}
+
+/// The message is stored as `sending`, as it is before it leaves.
+#[test]
+fn a_stored_message_stays_in_the_outbox() {
+    let app = App::new();
+    crate::DB.with(|d| *d.borrow_mut() = Some(app.store.clone()));
+    let id = sending(&app, "One");
+    let message = json!({"to": "bob@example.test", "subject": "One", "delivery": "sending"});
+    let stored = app
+        .store
+        .store_item("sample", "drafts", message, true)
+        .unwrap();
+    assert_eq!(app.store.sending_count("sample"), 1);
+    app.close();
+    app.pass(700);
+    assert!(waits_shown(&app));
+    let text = app.ui.get_leave_text();
+    assert!(text.contains("it stays in the Outbox"), "{text}");
+    assert!(!text.contains("may not be sent"), "{text}");
+
+    let item = stored["id"].as_str().unwrap();
+    app.store
+        .finish_send("sample", item, "ok", json!({}))
+        .unwrap();
+    assert_eq!(app.store.sending_count("sample"), 0);
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    assert_eq!(gone(), [Leave::Close]);
 }

@@ -2077,6 +2077,11 @@ pub fn running_jobs() -> RunningJobs {
     jobs
 }
 
+/// The open drafts, with a number that grows with each change.
+pub fn edit_marks() -> Vec<(u64, u64)> {
+    SESSIONS.with(|s| s.borrow().iter().map(|d| (d.id, d.lifecycle.edit_gen)).collect())
+}
+
 /// Shows the first of these drafts whose last save or send failed, and gives what it says
 /// about that. None: none of them failed.
 pub fn show_failed(drafts: &[u64]) -> Option<String> {

@@ -117,6 +117,10 @@ impl Workspace {
             None => !self.fields.is_empty() || ui.get_has_body(),
         }
     }
+    /// Tells whether the open form is another one, or was changed.
+    pub fn form_mark(&self, ui: &Desktop) -> (u64, u64) {
+        (self.form_version, self.form_state(ui))
+    }
     fn category_changed(&self, ui: &Desktop) -> bool {
         let typed = ui.get_cat_edit_name();
         let name = typed.trim();
