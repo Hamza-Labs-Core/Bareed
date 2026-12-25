@@ -128,12 +128,28 @@ jobs:
           cargo xtask smoke
       # The two timing tests run on their own: other tests running beside them skew the clock.
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
-      - if: runner.os == 'Windows'
+      - id: windows-tests
+        if: runner.os == 'Windows'
         run: |
           cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
           cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      # Only a real window has a size that the system changes. It needs a desktop, but
+      # nobody at it. Like the steps below, it also runs after a failed test above.
+      - name: Open a long folder list in a real window
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows-tests.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          BAREED_REAL_WINDOW: test
+          # The window runs in the thread of a test. It gets the stack it has as a program.
+          RUST_MIN_STACK: "8388608"
+        run: |
+          log="$RUNNER_TEMP/real-window.log"
+          cargo test --release --locked --bin bareed-desktop \
+            a_real_window_stays_as_it_is_when_a_list_opens -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -q 'the real window stayed as it was' "$log"
       # The app in a program of its own, ended by the signal of a shutdown just after
       # something was written in a draft. Another program then looks for the draft.
       # This and the pictures below also run after a failed test above: they do not
