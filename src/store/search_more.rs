@@ -173,6 +173,41 @@ fn people_and_files(f: &Filter, v: &Value, whole: Whole) -> Result<Told> {
 }
 
 impl Store {
+    /// Resolve related mail once per read. Follow merges without the reader's display cap.
+    pub(super) fn resolve_conversations(&self, account: &str, f: &mut Filter, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        for nested in f.any.iter_mut().flatten().chain(&mut f.not) {
+            self.resolve_conversations(account, nested, cancelled)?;
+        }
+        let Some(anchor) = &f.conversation else { return Ok(()) };
+        f.members.clear();
+        let Some((mailbox, id)) = URL_SAFE_NO_PAD
+            .decode(anchor)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<(String, String)>(&bytes).ok())
+        else {
+            return Ok(());
+        };
+        if mailbox != account || id.contains('\0') {
+            return Ok(());
+        }
+        let Some(msg) = self.record_if_present(account, "Mail", &id)? else {
+            return Ok(());
+        };
+        let tag = self.tag(&conversation_of(&msg, &id));
+        let root = self.root_tag(|k| Ok(self.db.get(k)?), account, &tag)?;
+        for row in self.rows(key(&["members", account, &root])) {
+            if cancelled() {
+                break;
+            }
+            let (k, _) = row?;
+            if let Some(member) = split_key(&k).get(4) {
+                f.members.insert(String::from_utf8_lossy(member).into_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether one of each `OR` group matches, and nothing left out does.
     pub(super) fn matches_groups(&self, f: &Filter, v: &Value, look: &Look) -> Result<Told> {
         let mut all = Told::Yes;

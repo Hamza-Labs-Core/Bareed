@@ -5587,9 +5587,8 @@ impl Workspace {
             if !row_addr.is_empty() {
                 items.push(finding::FROM_SENDER);
             }
-            if !crate::store::topic(&row.title).0.is_empty() {
-                items.push(finding::RELATED);
-            }
+            // Thread membership does not depend on having a subject.
+            items.push(finding::RELATED);
             items.push("Print");
             items.push("View message source");
         }
