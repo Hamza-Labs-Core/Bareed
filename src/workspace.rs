@@ -918,6 +918,9 @@ pub struct Workspace {
     folder_tree: std::cell::RefCell<Option<(u64, std::rc::Rc<folders::FolderTree>)>>,
     /// Pending job returned by a deferred right-click action once its detail arrives.
     pending_deferred_job: Option<Value>,
+    calendar_requested: Option<Value>,
+    calendar_loading: bool,
+    calendar_loaded: Option<Value>,
     /// The latest searches of each account, newest first.
     pub recent_searches: std::collections::HashMap<String, Vec<String>>,
     /// Recent searches to save off the UI thread.
@@ -1127,6 +1130,9 @@ impl Workspace {
             row_drag: None,
             folder_tree: Default::default(),
             pending_deferred_job: None,
+            calendar_requested: None,
+            calendar_loading: false,
+            calendar_loaded: None,
             recent_searches: Default::default(),
             recents_save: vec![],
             saved_searches: Default::default(),
@@ -3452,6 +3458,30 @@ impl Workspace {
                 .collect(),
         ));
     }
+    pub fn take_calendar_request(&mut self) -> Option<Value> {
+        if self.calendar_loading || self.section != "Calendar" || self.calendar_requested == self.calendar_loaded {
+            return None;
+        }
+        let request = self.calendar_requested.clone()?;
+        self.calendar_loading = true;
+        Some(request)
+    }
+
+    pub fn calendar_loaded(&mut self, request: Value, ok: bool, ui: &Desktop) {
+        self.calendar_loading = false;
+        if self.section != "Calendar" || Some(&request) != self.calendar_requested.as_ref() {
+            return;
+        }
+        if ok {
+            self.calendar_loaded = Some(request);
+            let _ = self.refresh(ui);
+            ui.set_status(crate::i18n::tr("Calendar range loaded.").into());
+        } else {
+            self.calendar_requested = None;
+            ui.set_status(crate::i18n::tr("Could not load this date range. Refresh to try again.").into());
+        }
+    }
+
     fn update_calendar_banners(&self, ui: &Desktop) {
         let today = Local::now().date_naive();
         let title = self.cal_view.title(self.anchor, self.agenda_days);
@@ -3469,7 +3499,7 @@ impl Workspace {
             crate::i18n::tr1("No events scheduled for {}.", &title)
         };
         ui.set_cal_empty_agenda(empty_text.into());
-        let note = if self.connected() && self.current().provider == "outlook" {
+        let note = if self.connected() && self.current().provider == "outlook" && self.calendar_loaded.is_none() {
             let (hi_start, hi_end) = self.cal_view.highlight_range(self.anchor, self.agenda_days);
             calendar::sync_window_note(today, hi_start, hi_end).unwrap_or_default()
         } else {
@@ -3882,11 +3912,20 @@ impl Workspace {
                 crate::i18n::tr("On this computer").into()
             }.into());
             self.refresh_mini_picker_ui(ui);
-            self.update_calendar_banners(ui);
             let (start, end) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+            let today = chrono::Utc::now().date_naive();
+            let account = acc.id.clone();
+            self.calendar_requested = (acc.provider == "outlook"
+                && (start <= today - chrono::Duration::days(calendar::SYNC_WINDOW_BACK_DAYS)
+                    || end >= today + chrono::Duration::days(calendar::SYNC_WINDOW_AHEAD_DAYS)))
+            .then(|| json!({"op":"calendar-range","account":acc.id,"start":start.to_string(),"end":end.to_string()}));
+            if self.calendar_requested != self.calendar_loaded {
+                self.calendar_loaded = None;
+            }
+            self.update_calendar_banners(ui);
             let view = format!(
                 "Calendar\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{query}",
-                acc.id,
+                account,
                 self.cal_view.as_str(),
                 self.anchor,
                 start,
@@ -3894,7 +3933,7 @@ impl Workspace {
                 self.mini_anchor
             );
             let token = self.reader.request(crate::reader::Query::CalendarRange {
-                account: acc.id.clone(),
+                account,
                 view: self.cal_view,
                 anchor: self.anchor,
                 start,
@@ -4497,6 +4536,8 @@ impl Workspace {
         }
         sync_tools(ui, if picked.is_some() && !expanded {
             &["New event", "Edit", "Delete"]
+        } else if expanded {
+            &["New event", "Edit"]
         } else {
             &["New event"]
         });
@@ -7764,6 +7805,106 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn edit_calendar_master(&mut self, mut master: Value, ui: &Desktop) {
+        master["id"] = self.draft_base["seriesMasterId"].clone();
+        master["calendarId"] = self.draft_base["calendarId"].clone();
+        self.edit_calendar_event(master, ui);
+    }
+
+    fn edit_calendar_event(&mut self, v: Value, ui: &Desktop) {
+        self.editing = val(&v, "/id");
+        let new_event = self.editing.is_empty();
+        // Times are edited as local date + clock times, like Outlook.
+        let existing = calendar::event_in(&Local, v.clone());
+        let all_day = existing.as_ref().is_some_and(calendar::is_all_day);
+        let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+        let slot = self.new_event_slot.take();
+        let (date, start, end_date, end) = match &existing {
+            Some(e) => (
+                ymd(e.start.date()),
+                e.start.format("%H:%M").to_string(),
+                // All-day events end at midnight after their last day; show that day.
+                ymd(if all_day {
+                    e.end.date() - chrono::Duration::days(1)
+                } else {
+                    e.end.date()
+                }),
+                e.end.format("%H:%M").to_string(),
+            ),
+            None => match slot {
+                Some((d, hour)) if hour < 23 => (ymd(d), format!("{hour:02}:00"), ymd(d), format!("{:02}:00", hour + 1)),
+                Some((d, _)) => (ymd(d), "23:00".into(), ymd(d + chrono::Duration::days(1)), "00:00".into()),
+                None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
+            },
+        };
+        let mut fields = vec![
+            field("Subject", val(&v, "/subject")),
+            field("Start date (YYYY-MM-DD)", date),
+            field("Starts (HH:MM)", start),
+            field("End date (YYYY-MM-DD)", end_date),
+            field("Ends (HH:MM)", end),
+            field("Location", val(&v, "/location/displayName")),
+            choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
+        ];
+        let reminders: Vec<&str> = calendar::REMINDERS.iter().map(|r| r.0).collect();
+        fields.push(choose_value("Reminder", &reminders, calendar::reminder_choice(&v)));
+        // Only the organizer invites people; an attendee's copy has no say.
+        let attendees = calendar::attendee_line(&v);
+        if v["isOrganizer"] != false {
+            fields.push(field(INVITE, attendees.clone()));
+        }
+        self.draft_base = json!({"attendees":attendees});
+        // A new event goes to the calendar picked here; an existing one stays put.
+        // Labels never repeat, so the choice maps back to one
+        // calendar ID, and they are the sidebar's labels.
+        let writable = self
+            .cal_range
+            .as_ref()
+            .map(|r| calendar::writable_labels(&r.calendars))
+            .or_else(|| self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)))
+            .unwrap_or_default();
+        if new_event && writable.len() > 1 {
+            let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
+            let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
+            fields.push(choose_raw_value("Calendar", &names, writable[default].1.clone()));
+            self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
+            self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
+        }
+        if v["seriesMasterId"].is_string() {
+            self.draft_base["seriesMasterId"] = v["seriesMasterId"].clone();
+            self.draft_base["originalStart"] = if v["originalStart"].is_null() {
+                v["start"].clone()
+            } else {
+                v["originalStart"].clone()
+            };
+        } else {
+            let mut options = vec!["Daily", "Weekly", "Monthly", "Yearly"];
+            if calendar::is_series_master(&v) {
+                options.insert(0, "Keep current schedule");
+                self.draft_base["recurrence"] = v["recurrence"].clone();
+                self.draft_base["calendar"] = v["calendarId"].clone();
+                self.draft_base["date"] = json!(fields[1].value.to_string());
+                self.draft_base["start"] = v["start"].clone();
+                self.draft_base["end"] = v["end"].clone();
+            } else {
+                options.insert(0, "Does not repeat");
+            }
+            fields.push(choose("Repeat", &options));
+            let interval = v["recurrence"]["pattern"]["interval"].as_u64().unwrap_or(1);
+            fields.push(field(
+                "Custom interval (every N days, weeks, months or years)",
+                interval.to_string(),
+            ));
+            let until = if v["recurrence"]["range"]["type"] == "endDate" {
+                val(&v, "/recurrence/range/endDate")
+            } else {
+                String::new()
+            };
+            fields.push(field("Repeat until (YYYY-MM-DD, optional)", until));
+        }
+        self.dialog(ui, "Event", fields, None, &["Cancel", "Save"]);
+    }
+
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if matches!(action, "Mark unread" | "Toggle read" | "Mark read") {
             self.open_intent = None;
@@ -8046,6 +8187,24 @@ impl Workspace {
                     self.refresh(ui)?;
                 }
             }
+            "Next event" | "Previous event" if self.section == "Calendar" => {
+                let current = usize::try_from(ui.get_agenda_picked()).ok();
+                let movement = if action == "Next event" { "Next item" } else { "Previous item" };
+                let agenda = ui.get_agenda();
+                let Some(index) = crate::shortcuts::step(current, agenda.row_count(), movement) else {
+                    ui.set_status(crate::i18n::tr("No events scheduled.").into());
+                    return Ok(None);
+                };
+                if let Some(day) = self.cal_range.as_ref().and_then(|range| range.day(self.day)) {
+                    if let Some(event) = day.events.get(index) {
+                        let id = event.id.clone();
+                        self.pick_calendar_event(&id, &self.day.to_string(), ui)?;
+                        if let Some(row) = agenda.row_data(index) {
+                            ui.set_status(format!("{} {}", row.time, row.title).into());
+                        }
+                    }
+                }
+            }
             "Calendar day" => self.set_calendar_view(CalendarView::Day, ui)?,
             "Calendar work week" => self.set_calendar_view(CalendarView::WorkWeek, ui)?,
             "Calendar week" => self.set_calendar_view(CalendarView::Week, ui)?,
@@ -8306,7 +8465,11 @@ impl Workspace {
                 self.ask_remove_account(&account, &email, unsent, ui);
             }
             "Refresh" => {
+                self.calendar_loaded = None;
                 self.refresh(ui)?;
+                if self.section == "Calendar" && self.calendar_requested.is_some() {
+                    return Ok(None);
+                }
                 if self.connected() {
                     return Ok(Some(refresh_request(&self.section, &self.current().provider)));
                 }
@@ -8684,80 +8847,22 @@ impl Workspace {
             "New" | "Edit" => {
                 self.editing = if action == "Edit" { id } else { String::new() };
                 let v = if action == "Edit" { v } else { Value::Null };
-                if action == "Edit" && self.kind() == "calendar" {
-                    if calendar::is_expanded_occurrence(&v) {
-                        return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
+                if self.kind() == "calendar" {
+                    if v["seriesMasterId"].is_string() {
+                        self.draft_base = v;
+                        self.dialog(
+                            ui,
+                            "Edit recurring event",
+                            vec![choose("Apply changes to", &["This occurrence", "Entire series"])],
+                            None,
+                            &["Cancel", "Continue"],
+                        );
+                    } else {
+                        self.edit_calendar_event(v, ui);
                     }
-                    if v["recurrence"].is_object() || v["seriesMasterId"].is_string() {
-                        return Err(crate::i18n::tr("Recurring series need the existing calendar editor.").into());
-                    }
+                    return Ok(None);
                 }
-                // Times are edited as local date + clock times, like Outlook.
-                let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
-                let all_day = existing.as_ref().is_some_and(calendar::is_all_day);
-                let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
-                let slot = self.new_event_slot.take();
-                let (date, start, end_date, end) = match &existing {
-                    Some(e) => (
-                        ymd(e.start.date()),
-                        e.start.format("%H:%M").to_string(),
-                        // All-day events end at midnight after their last day; show that day.
-                        ymd(if all_day { e.end.date() - chrono::Duration::days(1) } else { e.end.date() }),
-                        e.end.format("%H:%M").to_string(),
-                    ),
-                    None => match slot {
-                        Some((d, hour)) if hour < 23 => (
-                            ymd(d),
-                            format!("{hour:02}:00"),
-                            ymd(d),
-                            format!("{:02}:00", hour + 1),
-                        ),
-                        Some((d, _)) => (
-                            ymd(d),
-                            "23:00".into(),
-                            ymd(d + chrono::Duration::days(1)),
-                            "00:00".into(),
-                        ),
-                        None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
-                    },
-                };
                 let (name, mut fields) = match self.kind() {
-                    "calendar" => {
-                        let mut fields = vec![
-                            field("Subject", val(&v, "/subject")),
-                            field("Start date (YYYY-MM-DD)", date),
-                            field("Starts (HH:MM)", start),
-                            field("End date (YYYY-MM-DD)", end_date),
-                            field("Ends (HH:MM)", end),
-                            field("Location", val(&v, "/location/displayName")),
-                            choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
-                        ];
-                        let reminders: Vec<&str> = calendar::REMINDERS.iter().map(|r| r.0).collect();
-                        fields.push(choose_value("Reminder", &reminders, calendar::reminder_choice(&v)));
-                        // Only the organizer invites people; an attendee's copy has no say.
-                        let attendees = calendar::attendee_line(&v);
-                        if v["isOrganizer"] != false {
-                            fields.push(field(INVITE, attendees.clone()));
-                        }
-                        self.draft_base = json!({"attendees":attendees});
-                        // A new event goes to the calendar picked here; an existing one stays put.
-                        // Labels never repeat, so the choice maps back to one
-                        // calendar ID, and they are the sidebar's labels.
-                        let writable = self
-                            .cal_range
-                            .as_ref()
-                            .map(|r| calendar::writable_labels(&r.calendars))
-                            .or_else(|| self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)))
-                            .unwrap_or_default();
-                        if action == "New" && writable.len() > 1 {
-                            let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
-                            let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
-                            fields.push(choose_raw_value("Calendar", &names, writable[default].1.clone()));
-                            self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
-                            self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
-                        }
-                        ("Event", fields)
-                    }
                     "people" => (
                         "Contact",
                         vec![
@@ -9043,6 +9148,14 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Edit recurring event" => {
+                if f(0) == "Entire series" {
+                    return Ok(Some(json!({"op":"calendar-master","id":self.draft_base["seriesMasterId"],
+                        "calendar":self.draft_base["calendarId"]})));
+                }
+                self.edit_calendar_event(self.draft_base.clone(), ui);
+                return Ok(None);
+            }
             "Manage quick steps" => {
                 let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or(crate::i18n::tr("Step no longer available."))?;
                 if action == "Delete" { return Ok(Some(json!({"op":"remove-step","id":step["id"]}))); }
@@ -9925,6 +10038,56 @@ impl Workspace {
                     match picked_calendar(&self.draft_base, &picked) {
                         Some(id) => event["calendar"] = json!(id),
                         None => return Err(crate::i18n::tr("Pick a calendar for the event.").into()),
+                    }
+                }
+                if let Some(choice) = named("Repeat") {
+                    if choice != "Does not repeat" {
+                        let day = f(1).trim().parse::<NaiveDate>()?;
+                        let every = named("Custom interval (every N days, weeks, months or years)").unwrap_or_default();
+                        let until = named("Repeat until (YYYY-MM-DD, optional)").unwrap_or_default();
+                        if choice == "Keep current schedule" {
+                            let old = &self.draft_base["recurrence"];
+                            let mut rule = old.clone();
+                            let validated = calendar::recurrence_rule("Daily", &every, day, &until)?;
+                            rule["pattern"]["interval"] = validated["pattern"]["interval"].clone();
+                            if f(1).trim() != val(&self.draft_base, "/date") {
+                                rule["range"]["startDate"] = json!(day.to_string());
+                            }
+                            let old_end = if old["range"]["type"] == "endDate" {
+                                val(old, "/range/endDate")
+                            } else {
+                                String::new()
+                            };
+                            if until.trim() != old_end {
+                                rule["range"]["type"] = validated["range"]["type"].clone();
+                                if let Some(range) = rule["range"].as_object_mut() {
+                                    range.remove("numberOfOccurrences");
+                                    range.remove("endDate");
+                                }
+                                if !until.trim().is_empty() {
+                                    rule["range"]["endDate"] = validated["range"]["endDate"].clone();
+                                }
+                            }
+                            event["keepSchedule"] = json!(&rule == old);
+                            event["recurrence"] = rule;
+                        } else {
+                            event["recurrence"] = calendar::recurrence_rule(&choice, &every, day, &until)?;
+                        }
+                    }
+                    if event["recurrence"].is_object() {
+                        let (lo, hi) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+                        if self.calendar_requested.is_some() {
+                            event["visible"] = json!({"start":lo.to_string(),"end":hi.to_string()});
+                        }
+                        if self.draft_base["recurrence"].is_object() {
+                            event["calendar"] = self.draft_base["calendar"].clone();
+                            event["previousStart"] = self.draft_base["start"].clone();
+                            event["previousEnd"] = self.draft_base["end"].clone();
+                        }
+                    }
+                } else if self.draft_base["seriesMasterId"].is_string() {
+                    for key in ["seriesMasterId", "originalStart"] {
+                        event[key] = self.draft_base[key].clone();
                     }
                 }
                 event
@@ -33388,6 +33551,13 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!((b0.cols, b1.cols), (2, 2));
         assert_ne!(b0.col, b1.col, "overlapping blocks placed side by side");
 
+        v.command("Next event").unwrap();
+        assert_eq!(v.ui.get_agenda_picked(), 0);
+        v.command("Next event").unwrap();
+        assert_eq!(v.ui.get_agenda_picked(), 1);
+        v.command("Previous event").unwrap();
+        assert_eq!(v.ui.get_agenda_picked(), 0);
+
         // Clicking a timed block opens the same event details as Month view
         v.w.pick_calendar_event(&b0.id, &b0.date, &v.ui).unwrap();
         assert_eq!(v.ui.get_cal_picked(), b0.id);
@@ -33544,7 +33714,25 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
-    fn actions_are_blocked_and_hidden_on_expanded_occurrences_including_first() {
+    fn arabic_calendar_choices_keep_canonical_recurrence_values() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        v.command("New event").unwrap();
+        v.w.edit_field(0, "Test".into(), &v.ui);
+        let repeat = v.w.fields.iter().position(|f| f.key == "Repeat").unwrap();
+        assert_ne!(v.w.fields[repeat].label, "Repeat");
+        v.w.edit_field(repeat, crate::i18n::tr("Weekly").into(), &v.ui);
+        v.w.edit_field(repeat + 1, "2".into(), &v.ui);
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["recurrence"]["pattern"]["type"], "weekly");
+        assert_eq!(job["body"]["recurrence"]["pattern"]["interval"], 2);
+    }
+
+    #[test]
+    fn expanded_occurrences_offer_scoped_edit_including_first() {
         let mut v = View::new(false, &[]);
         // Switch account provider to outlook in the store so RSVP would normally be eligible.
         let mut cfg = v.store.config("a").unwrap();
@@ -33584,10 +33772,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.w.pick_calendar_event(&expected_id, &day.format("%Y-%m-%d").to_string(), &v.ui).unwrap();
             assert_eq!(v.w.selected_id, expected_id, "never carries master ID silently");
             assert!(calendar::is_expanded_occurrence(&v.w.selected));
-            assert_eq!(v.tools(), vec!["New event"], "Edit and Delete hidden for expanded occurrence");
+            assert_eq!(v.tools(), vec!["New event", "Edit"]);
             assert!(!v.ui.get_cal_can_categorize(), "Categorize hidden for expanded occurrence");
             assert!(!v.ui.get_cal_invite(), "RSVP hidden for expanded occurrence");
-            for action in ["Edit", "Delete", "Categorize", "Accept", "Tentative", "Decline"] {
+            for action in ["Delete", "Categorize", "Accept", "Tentative", "Decline"] {
                 let err = v.command(action).unwrap_err();
                 assert!(err.contains("recurring series"), "{action}: {err}");
             }
@@ -33596,6 +33784,13 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert_eq!(v.ui.get_form(), "", "no modal opened for blocked actions");
             assert!(!v.ui.get_cat_menu_open());
         }
+        v.command("Edit").unwrap();
+        assert_eq!(v.ui.get_form(), "Edit recurring event");
+        v.w.submit("Continue", &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Event");
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["seriesMasterId"], "rec-master");
+        assert!(job["body"]["originalStart"].is_object());
         // Master record remains intact in store.
         assert!(v.store.record("a", "calendar", "rec-master").is_ok());
     }
@@ -33718,6 +33913,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.w.mini_pick_month(7, &v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert!(v.ui.get_cal_sync_note().contains("synced window"));
+        let request = v.w.take_calendar_request().unwrap();
+        assert!(v.w.take_calendar_request().is_none());
+        v.w.calendar_loaded(request, true, &v.ui);
+        assert!(v.run(Lane::List));
+        assert!(v.ui.get_cal_sync_note().is_empty());
+        assert!(v.w.take_calendar_request().is_none());
         assert!(v.ui.get_cal_empty_agenda().contains("No events scheduled for"));
         v.ui.set_search("nonexistent".into());
         v.w.search(&v.ui).unwrap();

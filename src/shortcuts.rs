@@ -153,6 +153,9 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
             // Outlook for Windows archives with Backspace.
             _ if is(t, Key::Backspace) && shiftless => only_mail("Archive"),
+            _ if calendar && shiftless && is(t, Key::F2) => Some("Edit"),
+            _ if calendar && p.shift && is(t, Key::UpArrow) => Some("Previous event"),
+            _ if calendar && p.shift && is(t, Key::DownArrow) => Some("Next event"),
             _ if calendar && shiftless && is(t, Key::LeftArrow) => {
                 Some(if crate::i18n::is_rtl() { "Next day" } else { "Previous day" })
             }
@@ -343,6 +346,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
+        (k("Shift+↑ / Shift+↓, F2"), tr("Calendar: select an event on the chosen day, then edit it")),
         (k("1..5 or Ctrl+Alt+1..5"), tr("Calendar views: Day, Work week, Week, Month, Agenda")),
         if crate::i18n::is_rtl() {
             ("→ ← ↑ ↓ PgUp PgDn T".into(), tr("Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"))
@@ -472,6 +476,9 @@ mod tests {
         }
         // Calendar moves dates with arrows / PageUp / PageDown and switches views with 1..5 or Ctrl+Alt+1..5.
         let c = Context { mode: "Calendar", ..Default::default() };
+        assert_eq!(command(press(&key(Key::F2), false, false), &c), Some("Edit"));
+        assert_eq!(command(press(&key(Key::DownArrow), false, true), &c), Some("Next event"));
+        assert_eq!(command(press(&key(Key::UpArrow), false, true), &c), Some("Previous event"));
         assert_eq!(command(press(&key(Key::LeftArrow), false, false), &c), Some("Previous day"));
         assert_eq!(command(press(&key(Key::RightArrow), false, false), &c), Some("Next day"));
         assert_eq!(command(press(&key(Key::UpArrow), false, false), &c), Some("Previous week"));

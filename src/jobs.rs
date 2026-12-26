@@ -3596,6 +3596,10 @@ impl std::error::Error for CalendarsFailed {}
 /// listed are removed, and calendars that failed are reported after the
 /// others are saved.
 fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
+    refresh_organizer_range(s, account, kind, None)
+}
+
+fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&Value>) -> Result<()> {
     if !matches!(kind, "calendar" | "people" | "tasks") {
         return Err(crate::i18n::tr("Unknown collection.").into());
     }
@@ -3610,10 +3614,28 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
     let mut seen = HashSet::new();
     // Calendar sync covers a window; only events starting inside it may be pruned.
     let now = Utc::now();
-    let window = (
-        now - chrono::Duration::days(crate::calendar::SYNC_WINDOW_BACK_DAYS),
-        now + chrono::Duration::days(crate::calendar::SYNC_WINDOW_AHEAD_DAYS),
-    );
+    let window = if let Some(range) = range {
+        let date = |key| {
+            val(range, key)
+                .parse::<NaiveDate>()
+                .ok()
+                .filter(|day| *day > NaiveDate::MIN && *day < NaiveDate::MAX)
+                .ok_or(crate::i18n::tr("Invalid calendar range."))
+        };
+        let (start, end) = (date("/start")?, date("/end")?);
+        if end <= start {
+            return Err(crate::i18n::tr("Invalid calendar range.").into());
+        }
+        tracing::debug!(days = (end - start).num_days(), "Loading visible calendar range");
+        // Pad UTC midnight boundaries for viewers on either side of UTC.
+        let midnight = |d: NaiveDate| d.and_time(chrono::NaiveTime::MIN).and_utc();
+        (midnight(start) - chrono::Duration::days(1), midnight(end) + chrono::Duration::days(1))
+    } else {
+        (
+            now - chrono::Duration::days(crate::calendar::SYNC_WINDOW_BACK_DAYS),
+            now + chrono::Duration::days(crate::calendar::SYNC_WINDOW_AHEAD_DAYS),
+        )
+    };
     let mut t = Transport::open(
         s,
         &config,
@@ -3655,7 +3677,7 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
     let in_window = |v: &Value| {
         crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
             let (start, end) = (e.start.and_utc(), e.end.and_utc());
-            end >= window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+            end > window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
                 && start < window.1.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
         })
     };
@@ -4520,6 +4542,23 @@ pub(crate) fn run_with_clock(
                 &json!({"provider":"lookup"}),
                 json!({"op":"autoconfig","email":email}),
             );
+        }
+        "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
+        "calendar-master" => {
+            let master = if account != crate::calendar::LOCAL && s.config(account)?["provider"] == "outlook" {
+                call(
+                    s,
+                    &s.config(account)?,
+                    json!({"op":"organizer","kind":"calendar","readMaster":true,
+                    "id":id,"calendar":req["calendar"]}),
+                )?
+            } else {
+                s.record(account, "calendar", &id)?
+            };
+            if !crate::calendar::is_series_master(&master) {
+                return Err(crate::i18n::tr("Could not load the recurring series.").into());
+            }
+            return Ok(master);
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
@@ -6365,6 +6404,8 @@ pub(crate) fn run_with_clock(
                         }
                     }
                     picked
+                } else if b["recurrence"].is_object() && b["calendar"].is_string() {
+                    val(b, "/calendar")
                 } else {
                     s.record(account, "calendar", &existing).map(|r| val(&r, "/calendarId")).unwrap_or_default()
                 }
@@ -6415,6 +6456,28 @@ pub(crate) fn run_with_clock(
                         };
                         let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
                         "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        if b["recurrence"].is_object() {
+                            if !outlook || b["keepSchedule"] != true {
+                                value["recurrence"] = b["recurrence"].clone();
+                                if !all_day && value["recurrence"]["range"]["recurrenceTimeZone"].is_null() {
+                                    if let Ok(zone) = iana_time_zone::get_timezone() {
+                                        value["recurrence"]["range"]["recurrenceTimeZone"] = json!(zone);
+                                        for (key, at) in [("start", start), ("end", end)] {
+                                            if let Some(local) = crate::zones::wall_clock(at.with_timezone(&Utc), &zone) {
+                                                value[key] = json!({"dateTime":local.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone});
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !outlook {
+                                value["type"] = json!("seriesMaster");
+                            }
+                        } else if b["seriesMasterId"].is_string() && !outlook {
+                            value["type"] = json!("exception");
+                            value["seriesMasterId"] = b["seriesMasterId"].clone();
+                            value["originalStart"] = b["originalStart"].clone();
+                        }
                         // Minutes before the start; a negative value turns the reminder off.
                         match b["reminder"].as_i64() {
                             Some(m) if m >= 0 => {
@@ -6461,7 +6524,35 @@ pub(crate) fn run_with_clock(
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
+                // Patching the schedule or start unnecessarily can reset exceptions.
+                if kind == "calendar" && b["keepSchedule"] == true {
+                    for (key, previous) in [("start", "previousStart"), ("end", "previousEnd")] {
+                        let instant = |time: &Value| crate::calendar::instants(&Utc, &json!({"start":time}));
+                        if instant(&b[previous]).is_some_and(|old| Some(old) == instant(&v[key])) {
+                            if let Some(body) = request["body"].as_object_mut() {
+                                body.remove(key);
+                            }
+                        }
+                    }
+                }
                 v = call(s, c, request)?;
+                if kind == "calendar" && op == "item" && b["recurrence"].is_object() {
+                    // Graph owns the expansion. Caching its master alongside calendarView
+                    // would resurrect cancellations and synthesize uneditable IDs.
+                    drop(_ev_lock);
+                    if refresh_organizer_range(s, account, "calendar", b.get("visible")).is_err() {
+                        return Ok(
+                            json!({"ok":true,"note":crate::i18n::tr("Series saved. Refresh to load the updated occurrences.")}),
+                        );
+                    }
+                    return Ok(json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}));
+                }
+                if kind == "calendar" && b["seriesMasterId"].is_string() {
+                    v["seriesMasterId"] = b["seriesMasterId"].clone();
+                    if v["originalStart"].is_null() {
+                        v["originalStart"] = b["originalStart"].clone();
+                    }
+                }
             }
             // Every other mailbox tells the people invited by mail.
             let mut warning = None;
@@ -6510,6 +6601,14 @@ pub(crate) fn run_with_clock(
             }
             if let Some(warning) = warning {
                 return Ok(json!({"ok":true,"note":warning}));
+            }
+            if kind == "calendar" && op == "item" {
+                if b["seriesMasterId"].is_string() {
+                    return Ok(json!({"ok":true,"note":crate::i18n::tr("Occurrence saved.")}));
+                }
+                if b["recurrence"].is_object() {
+                    return Ok(json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}));
+                }
             }
         }
         // "keep" writes a copy of the changes beside Drafts, see `store::unsaved_copy`.
