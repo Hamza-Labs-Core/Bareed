@@ -3343,6 +3343,11 @@ impl Workspace {
         self.navigate("Mail", ui)
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
+        self.navigate_mail_view(section, false, ui)
+    }
+
+    fn navigate_mail_view(&mut self, section: &str, combined: bool, ui: &Desktop) -> Result<()> {
+        ui.set_combined_inbox(combined);
         self.view_version += 1;
         // Sources folded shut stay so, and the page size chosen stays, for
         // the session.
@@ -3767,6 +3772,7 @@ impl Workspace {
                     .min(i32::MAX as u64) as i32
             })
             .collect();
+        ui.set_combined_unread(unread.iter().copied().fold(0, i32::saturating_add));
         if !ui.get_account_unread().iter().eq(unread.iter().copied()) {
             #[cfg(windows)]
             crate::tray::unread(unread.iter().map(|&n| n as u64).sum());
@@ -3878,7 +3884,11 @@ impl Workspace {
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
-        let in_inbox = self.in_inbox();
+        if !mail || self.accounts.len() < 2 || !ui.get_search().trim().is_empty() {
+            ui.set_combined_inbox(false);
+        }
+        let combined = ui.get_combined_inbox();
+        let in_inbox = self.in_inbox() && !combined;
         ui.set_is_inbox(in_inbox);
         ui.set_focused_enabled(self.focused_enabled);
         ui.set_inbox_tab(self.inbox_tab.clone().into());
@@ -3887,7 +3897,12 @@ impl Workspace {
             ui.set_other_unread(0);
         }
         ui.set_heading(
-            if mail || matches!(self.folder.as_str(), "@scheduled" | "@outbox") && self.section == "Drafts" {
+            if combined {
+                crate::i18n::tr("All inboxes").to_owned()
+            } else if mail
+                || matches!(self.folder.as_str(), "@scheduled" | "@outbox")
+                    && self.section == "Drafts"
+            {
                 folder
                     .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
                     .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
@@ -3944,15 +3959,25 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let reach = if mail { crate::search::reach(&ui.get_search_scope(), &query) } else { Default::default() };
+        let reach = if combined {
+            crate::search::Reach::Inboxes
+        } else if mail {
+            crate::search::reach(&ui.get_search_scope(), &query)
+        } else {
+            Default::default()
+        };
         // The results of every mailbox are listed by date.
-        let everywhere = self.searches_everywhere(ui);
+        let everywhere = combined || self.searches_everywhere(ui);
         let sort = if everywhere { Default::default() } else { self.mail_sort };
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
-        let tab = if query.trim().is_empty() { self.active_tab() } else { None };
+        let tab = if !combined && query.trim().is_empty() {
+            self.active_tab()
+        } else {
+            None
+        };
         let sort_key = sort.encode();
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
@@ -3970,7 +3995,13 @@ impl Workspace {
         }
         let shown = format!("{selection_view}\u{1}{sort_key}");
         // Opening a result switches mailboxes, not the page of the results.
-        let base = if everywhere { format!("everywhere\u{1}{query}") } else { shown.clone() };
+        let base = if combined {
+            "inboxes".to_owned()
+        } else if everywhere {
+            format!("everywhere\u{1}{query}")
+        } else {
+            shown.clone()
+        };
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -3995,7 +4026,7 @@ impl Workspace {
             label,
             // Proton's All Mail and Starred are secondary views of the same
             // message, so they share the single-message indexes.
-            conversations: self.conversations && mail && !proton_view,
+            conversations: self.conversations && mail && !proton_view && !combined,
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -6234,7 +6265,11 @@ impl Workspace {
         ui.set_ribbon_unplaced(self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty());
         let inbox = inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected);
         let row = self.picked_row().and_then(|i| self.entries.get(i));
-        let direction = inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row);
+        let direction = inbox_move_direction(
+            !ui.get_combined_inbox() && self.focused_enabled && ui.get_search().trim().is_empty(),
+            &self.inbox_tab,
+            row,
+        );
         ui.set_ribbon_inbox_tab(if inbox { direction } else { "" }.into());
         let recent = self.recent_folders();
         let ids = recent.iter().map(|f| SharedString::from(format!("Recent {}", f.0)));
@@ -7811,6 +7846,14 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "All inboxes" && self.section == "Mail" {
+            if self.accounts.len() > 1 {
+                let combined = !ui.get_combined_inbox();
+                self.folder = self.role("inbox").unwrap_or_default();
+                self.navigate_mail_view("Mail", combined, ui)?;
+            }
+            return Ok(None);
+        }
         if matches!(action, "Mark unread" | "Toggle read" | "Mark read") {
             self.open_intent = None;
         }
