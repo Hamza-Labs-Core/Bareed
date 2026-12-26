@@ -61,6 +61,8 @@ Each filter that is on shows as a chip above the list. Click a chip to take that
 
 While you type, Bareed suggests people and your recent searches in this account. The list of searches stays on this computer. Click the cross beside one to forget it, or choose **Clear recent searches**.
 
+Type a word after a filter to complete it from recent searches in this account. Use the arrow keys and Enter to choose a suggestion, or Delete to forget a selected search.
+
 Right-click a message and choose **Find mail from this sender** or **Find related messages** to search all folders.
 
 ### Terms you can type
@@ -80,6 +82,7 @@ Right-click a message and choose **Find mail from this sender** or **Find relate
 | `size:` | the size fits, such as `size:>5mb`, `size:<100kb` or `size:1mb..5mb` |
 | `is:unread` or `is:read` | the message is unread, or read |
 | `is:flagged` | the message has a flag |
+| `is:mentioned` | **Mentions me** finds an explicit `@handle` or `@address` for this account or its aliases in the locally available message text. Display names alone do not count. |
 | `is:important` | it was sent with high importance |
 | `folder:` | it is in the folder with that name |
 | `before:` and `after:` | it arrived before, or on and after, a date such as `2026-12-01` |
