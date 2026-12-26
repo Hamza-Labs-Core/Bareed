@@ -1708,6 +1708,7 @@ export component Desktop inherits Window {
     in property <bool> bimi-use-doh: false;
     callback toggle-bimi-doh(bool);
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
+    callback open-provider-settings(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
     callback attachment(string, int);
@@ -1777,6 +1778,7 @@ export component Desktop inherits Window {
     in property <bool> ribbon-unread;
     in property <bool> ribbon-flagged;
     in property <bool> ribbon-pinned;
+    in property <bool> can-unsubscribe;
     in property <bool> ribbon-junk;
     in property <bool> ribbon-virtual;
     in property <bool> can-create-rule;
@@ -2088,6 +2090,7 @@ export component Desktop inherits Window {
         if (name == "Tomorrow 08:00") { return @tr("Tomorrow 08:00"); }
         if (name == "Monday 08:00") { return @tr("Monday 08:00"); }
         if (name == "Block sender") { return @tr("Block sender"); }
+        if (name == "Unsubscribe") { return @tr("Unsubscribe"); }
         if (name == "Never block sender") { return @tr("Never block sender"); }
         if (name == "Junk email options…") { return @tr("Junk email options…"); }
         if (name == "Create rule from this message") { return @tr("Create rule from this message"); }
@@ -2694,6 +2697,10 @@ export component Desktop inherits Window {
         return @tr("Run order");
     }
     pure function tr-action(id: string) -> string {
+        if (id == "Unsubscribe") { return @tr("Unsubscribe"); }
+        if (id == "Open in browser") { return @tr("Open in browser"); }
+        if (id == "Open mail app") { return @tr("Open mail app"); }
+        if (id == "Provider settings") { return @tr("Provider settings"); }
         if (id == "Mail") { return @tr("Mail"); }
         if (id == "Calendar") { return @tr("Calendar"); }
         if (id == "People") { return @tr("People"); }
@@ -7070,7 +7077,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked;accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked || root.form=="Unsubscribe";accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-focus;
@@ -8076,7 +8083,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
