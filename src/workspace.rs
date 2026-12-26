@@ -15709,10 +15709,14 @@ pub(crate) fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate
         "Flag this week" => end,
         "Flag next week" => end + chrono::Duration::days(7),
         "Flag custom" => custom.ok_or(crate::i18n::tr("Choose a follow-up date."))?,
-        "Flag no date" => return Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged"}})),
+        key if key == "Flag no date" || key == crate::i18n::tr("Flag no date") => {
+            return Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged"}}))
+        }
         "Clear flag" => return Ok(json!({"type":"unflag"})),
-        "Mark complete" => return Ok(json!({"type":"unflag","followUp":{"flagStatus":"complete",
-            "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.0000000").to_string(),"timeZone":"UTC"}}})),
+        "Mark complete" => {
+            return Ok(json!({"type":"unflag","followUp":{"flagStatus":"complete",
+            "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.0000000").to_string(),"timeZone":"UTC"}}}))
+        }
         _ => return Err(crate::i18n::tr("Unknown follow-up action.").into()),
     };
     let date = |day: NaiveDate| json!({"dateTime":format!("{day}T00:00:00.0000000"),"timeZone":"UTC"});
@@ -21144,6 +21148,20 @@ mod view_tests {
         assert_eq!(view.store.record("a", "Mail", "one").unwrap()["flagged"], false);
         assert!(view.store.task_values("a", &|| false).unwrap().is_empty());
     }
+    #[test]
+    fn arabic_undated_task_flags_keep_the_mail_command() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let label = crate::i18n::tr("Flag no date");
+        assert_ne!(label, "Flag no date");
+        let today = Local::now().date_naive();
+        for action in ["Flag no date", label] {
+            assert_eq!(
+                follow_up(action, today, None).unwrap(),
+                json!({"type":"flag","followUp":{"flagStatus":"flagged"}})
+            );
+        }
+    }
+
     #[test]
     fn ribbon_flag_dates_and_undo_preserve_previous_deadline() {
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);

@@ -6527,7 +6527,7 @@ pub(crate) fn run_with_clock(
                 } else if v["status"] == "completed" {
                     "Mark complete"
                 } else if date.is_empty() {
-                    "Flag no date"
+                    crate::i18n::tr("Flag no date")
                 } else {
                     "Flag custom"
                 };
