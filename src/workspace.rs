@@ -800,6 +800,7 @@ pub struct Workspace {
     aliases_versions: std::collections::HashMap<String, u64>,
     /// Paged editor state while the Junk email settings dialog is open.
     junk_edit: Option<crate::junk::PagedSenders>,
+    unsubscribe_review: Option<(String, String, String)>,
     /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
     pub junk_saving: std::collections::HashSet<String>,
     /// Highest junk-senders version applied per account so out-of-order worker
@@ -1098,6 +1099,7 @@ impl Workspace {
             alias_saving: Default::default(),
             aliases_versions,
             junk_edit: None,
+            unsubscribe_review: None,
             junk_saving: Default::default(),
             junk_versions,
             auto_reply_versions: Default::default(),
@@ -1917,6 +1919,7 @@ impl Workspace {
         if self.kind() != "Mail" || !self.selected.is_object() {
             return;
         }
+        self.sync_unsubscribe(ui);
         let folder = val(&self.selected, "/folder");
         let role = self.folder_role_of(&folder).to_owned();
         let reason = ui.get_picture_block_reason().to_string();
@@ -6192,6 +6195,14 @@ impl Workspace {
     }
 
     // Account and list state can change while the reading pane stays identical.
+    pub(crate) fn sync_unsubscribe(&self, ui: &Desktop) {
+        ui.set_can_unsubscribe(
+            self.kind() == "Mail"
+                && self.extra_rows.is_empty()
+                && !self.selected_id.is_empty()
+                && crate::junk::newsletter::destination(&self.selected).is_some(),
+        );
+    }
     fn sync_ribbon(&self, ui: &Desktop) {
         if self.section != "Mail" { return; }
         self.sync_multi(ui);
@@ -6202,6 +6213,7 @@ impl Workspace {
         ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
         ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
         ui.set_ribbon_junk(self.in_junk() || self.selected_is_hard_junk());
+        self.sync_unsubscribe(ui);
         ui.set_ribbon_virtual(self.in_virtual_folder());
         ui.set_ribbon_unplaced(self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty());
         let inbox = inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected);
@@ -7136,6 +7148,7 @@ impl Workspace {
         ui.set_alias_input("".into());
     }
     pub fn close_form(&mut self, ui: &Desktop) {
+        self.unsubscribe_review = None;
         if matches!(ui.get_form().as_str(), "View message source" | "Message details") {
             crate::message_view::clear(ui);
         }
@@ -8443,6 +8456,18 @@ impl Workspace {
                 }
                 return Ok(Some(target.job(source, change)));
             }
+            "Unsubscribe" => {
+                let target = crate::junk::newsletter::destination(&self.selected)
+                    .filter(|_| self.kind() == "Mail" && !self.selected_id.is_empty() && self.extra_rows.is_empty())
+                    .ok_or(crate::i18n::tr(crate::junk::newsletter::CHANGED))?;
+                self.dialog(ui, "Unsubscribe", vec![multiline_field("Destination", crate::bidi::isolate_ltr(&target.url))],
+                    None, &["Cancel", target.action]);
+                self.unsubscribe_review = Some((self.current().id.clone(), self.selected_id.clone(), target.fingerprint()));
+                ui.set_form_message(crate::i18n::tr("Check the destination. Continuing may confirm your email address to the sender.").into());
+                ui.set_form_focus_target("Cancel".into());
+                ui.set_form_focus_tick(1);
+                return Ok(None);
+            }
             "Junk" | "Not junk" | "Block sender" | "Unblock sender" | "Never block sender" => return self.junk_command(action),
             "Retry placing" | "Discard waiting changes" => {
                 if self.kind() != "Mail" || unplaced_note(&self.selected).is_empty() {
@@ -9122,6 +9147,18 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Unsubscribe" => {
+                let target = crate::junk::newsletter::destination(&self.selected)
+                    .filter(|d| action == d.action)
+                    .ok_or(crate::i18n::tr(crate::junk::newsletter::CHANGED))?;
+                let review = target.fingerprint();
+                if self.unsubscribe_review.as_ref()
+                    != Some(&(self.current().id.clone(), id.clone(), review.clone()))
+                {
+                    return Err(crate::i18n::tr(crate::junk::newsletter::CHANGED).into());
+                }
+                return Ok(Some(json!({"op":"unsubscribe","id":id,"review":review})));
+            }
             "Manage quick steps" => {
                 let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or(crate::i18n::tr("Step no longer available."))?;
                 if action == "Delete" { return Ok(Some(json!({"op":"remove-step","id":step["id"]}))); }
@@ -9615,12 +9652,28 @@ impl Workspace {
                 if self.junk_saving.contains(&self.settings_account) {
                     return Err(crate::i18n::tr("Wait for the previous Junk email settings save to finish.").into());
                 }
+                if action == "Provider settings" {
+                    let url = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == self.settings_account)
+                        .and_then(|a| crate::junk::newsletter::settings(&a.provider, a.google))
+                        .ok_or(crate::i18n::tr("Account not found"))?;
+                    ui.invoke_open_provider_settings(url.into());
+                    return Ok(None);
+                }
                 let blocked_text = f(0);
                 let safe_text = f(1);
                 let Some(edit) = self.junk_edit.as_ref() else {
                     return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":blocked_text,"safe":safe_text}})));
                 };
-                match apply_junk_form_action(edit, action, &blocked_text, &safe_text)? {
+                let mut draft = edit.clone();
+                draft.policy = crate::junk::Policy {
+                    lists: crate::junk::Policy::parse_lists(&f(2)).map_err(crate::i18n::tr)?,
+                    contacts: f(3) == "Yes",
+                    safe_only: f(4) == "Yes",
+                };
+                match apply_junk_form_action(&draft, action, &blocked_text, &safe_text)? {
                     JunkFormOutcome::Page(next) => {
                         self.junk_edit = Some(next);
                         if let Some(acc) = self.accounts.iter().find(|a| a.id == self.settings_account).cloned() {
@@ -9632,7 +9685,7 @@ impl Workspace {
                         // Do not mutate self.junk_edit before the save succeeds;
                         // a failed/busy Save retry keeps the original page slice.
                         return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,
-                            "body":{"blocked":senders.blocked,"safe":senders.safe,"version":version}})));
+                            "body":{"blocked":senders.blocked,"safe":senders.safe,"policy":senders.policy,"version":version}})));
                     }
                 }
             }
@@ -10620,8 +10673,29 @@ impl Workspace {
         let fields = vec![
             multiline_field(&blocked_label, edit.blocked_page()),
             multiline_field(&safe_label, edit.safe_page()),
+            multiline_field(
+                "Safe mailing list IDs (one per line)",
+                edit.policy.lists.join("\n"),
+            ),
+            choose_value(
+                "Trust contacts for junk filtering",
+                &["No", "Yes"],
+                if edit.policy.contacts { "Yes" } else { "No" }.into(),
+            ),
+            choose_value(
+                "Move all other senders to Junk",
+                &["No", "Yes"],
+                if edit.policy.safe_only { "Yes" } else { "No" }.into(),
+            ),
         ];
         let mut actions = vec!["Cancel"];
+        let google = self
+            .accounts
+            .iter()
+            .any(|a| a.id == self.settings_account && a.google);
+        if crate::junk::newsletter::settings(provider, google).is_some() {
+            actions.push("Provider settings");
+        }
         if edit.page > 0 {
             actions.push("Previous");
         }
@@ -10630,6 +10704,7 @@ impl Workspace {
         }
         actions.push("Save");
         self.dialog(ui, "Junk email", fields, None, &actions);
+        ui.set_form_message(crate::i18n::tr("These lists are local to Bareed. Manage server lists in your provider’s webmail settings. Addresses override domains.").into());
         let shown_email = if crate::i18n::is_rtl() {
             crate::bidi::safe_address(email)
         } else {
@@ -14815,12 +14890,18 @@ pub fn install_ribbon_menus(ui: &Desktop) {
             "Junk" | "Not junk" => {
                 let mut items = vec![if ui.get_ribbon_junk() { "Not junk" } else { "Junk" }];
                 sender_actions(&mut items, ui.get_ribbon_virtual());
+                if ui.get_can_unsubscribe() {
+                    items.push("Unsubscribe");
+                }
                 strings(&items)
             }
             // Outlook's Report button: junk or not junk, phishing, then the sender lists.
             "Report" => {
                 let mut items = vec![if ui.get_ribbon_junk() { "Not junk" } else { "Junk" }, "Report phishing"];
                 sender_actions(&mut items, ui.get_ribbon_virtual());
+                if ui.get_can_unsubscribe() {
+                    items.push("Unsubscribe");
+                }
                 strings(&items)
             }
             "Forward" => strings(&["Forward", "Forward as attachment"]),
@@ -15007,6 +15088,9 @@ fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
         }
         items.push(if ui.get_ribbon_junk() { "Not junk" } else { "Junk" });
         sender_actions(&mut items, ui.get_ribbon_virtual());
+        if ui.get_can_unsubscribe() {
+            items.push("Unsubscribe");
+        }
         delete_actions(&mut items, ui);
         items.extend(["Message details", "View message source", "New folder", "Run on folder"]);
         if ui.get_can_create_rule() { items.push("Create rule from this message"); }
@@ -16684,6 +16768,7 @@ mod account_settings_tests {
             junk: crate::junk::Senders {
                 blocked: blocked.iter().map(|s| (*s).to_owned()).collect(),
                 safe: vec![],
+                ..Default::default()
             },
             junk_version: v,
             ..Default::default()
@@ -16707,7 +16792,14 @@ mod account_settings_tests {
     #[test]
     fn junk_form_action_clones_on_save_and_avoids_previous_double_decrement() {
         let blocked: Vec<String> = (0..250).map(|i| format!("b{i}@spam.test")).collect();
-        let edit = crate::junk::PagedSenders::new(&crate::junk::Senders { blocked, safe: vec![] }, 7);
+        let edit = crate::junk::PagedSenders::new(
+            &crate::junk::Senders {
+                blocked,
+                safe: vec![],
+                ..Default::default()
+            },
+            7,
+        );
         // Save applies to a clone without mutating `edit`: retrying Save after a
         // busy/failed attempt must never wipe page 1.
         let first = match apply_junk_form_action(&edit, "Save", "", "").unwrap() {
@@ -31756,6 +31848,72 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn newsletter_review_is_explicit_and_bound_to_selection() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(
+                false,
+                &[(
+                    "a",
+                    message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""),
+                )],
+            );
+            crate::i18n::apply_ui_lang(&v.ui);
+            assert!(!v.ui.get_can_unsubscribe());
+            v.w.selected["listUnsubscribeValues"] = json!(["<https://news.test/leave?key=123>"]);
+            v.w.selected["listUnsubscribePost"] = json!(["List-Unsubscribe=One-Click"]);
+            v.w.sync_ribbon(&v.ui);
+            assert!(v
+                .ui
+                .invoke_menu_items("Junk".into())
+                .iter()
+                .any(|item| item == "Unsubscribe"));
+            assert!(v.command("Unsubscribe").unwrap().is_none());
+            assert_eq!(v.ui.get_form_focus_target(), "Cancel");
+            assert!(v
+                .w
+                .form_value(0)
+                .contains("https://news.test/leave?key=123"));
+            assert!(v.w.submit("Cancel", &v.ui).unwrap().is_none());
+            v.run(Lane::List);
+            v.run(Lane::Detail);
+            v.w.selected["listUnsubscribeValues"] = json!(["<https://news.test/leave?key=123>"]);
+            v.w.selected["listUnsubscribePost"] = json!(["List-Unsubscribe=One-Click"]);
+            v.command("Unsubscribe").unwrap();
+            let req = v.w.submit("Unsubscribe", &v.ui).unwrap().unwrap();
+            assert_eq!(req["op"], "unsubscribe");
+            assert!(!req.to_string().contains("key=123"));
+            // The test changes only the window snapshot. The worker must reject
+            // the mismatch with the actual record without making a request.
+            let err = crate::jobs::execute(&v.store, "a", req)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, crate::i18n::tr(crate::junk::newsletter::CHANGED));
+            v.w.selected["listUnsubscribeValues"] = json!(["<https://different.test/>"]);
+            assert!(v.w.submit("Unsubscribe", &v.ui).is_err());
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.run(Lane::List);
+            v.run(Lane::Detail);
+            v.w.accounts[0].google = true;
+            v.command("Junk email options…").unwrap();
+            assert_eq!(
+                v.w.fields[3].label.as_str(),
+                crate::i18n::tr("Trust contacts for junk filtering")
+            );
+            v.w.edit_field(2, "news.example.org".into(), &v.ui);
+            let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = opened.clone();
+            v.ui.on_open_provider_settings(move |url| {
+                seen.set(url.as_str() == "https://mail.google.com/mail/u/0/#settings/filters");
+            });
+            assert!(v.w.submit("Provider settings", &v.ui).unwrap().is_none());
+            assert!(opened.get());
+            let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"]["policy"]["lists"], json!(["news.example.org"]));
+        }
+    }
+
+    #[test]
     fn ribbon_junk_routes_reports_and_sender_lists_through_account_controls() {
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         v.ui.invoke_open_menu("Junk".into(),0.);
@@ -33324,6 +33482,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 &crate::junk::Senders {
                     blocked: vec!["spam-a@x.test".into()],
                     safe: vec!["safe-a@x.test".into()],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -33339,6 +33498,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 &crate::junk::Senders {
                     blocked: vec!["spam-b@x.test".into()],
                     safe: vec!["safe-b@x.test".into()],
+                    ..Default::default()
                 },
             )
             .unwrap();

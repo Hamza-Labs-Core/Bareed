@@ -3582,8 +3582,7 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
     let id = junk_account(&s);
     let senders = crate::junk::Senders {
         blocked: vec!["spammer@bad.test".into(), "@bad.test".into(), "pal@friends.test".into()],
-        safe: vec!["boss@bad.test".into(), "pal@friends.test".into()],
-    };
+        safe: vec!["boss@bad.test".into(), "pal@friends.test".into()], ..Default::default() };
     s.set_junk_senders(&id, &senders).unwrap();
     // A rule that would put a safe sender's mail in Junk, and one that files a blocked sender's.
     let rules = [
@@ -3605,7 +3604,7 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
     let moves: Vec<Value> = s.pending(&id).unwrap().into_iter().map(|p| p.1["action"].clone()).filter(|a| a["value"] == "Spam").collect();
     assert_eq!(moves, [crate::junk::move_to("Spam", None), crate::junk::move_to("Spam", None)]);
     // Mail already stored is never moved again by a later sync.
-    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["a@ok.test".into()], safe: vec![] }).unwrap();
+    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["a@ok.test".into()], safe: vec![], ..Default::default() }).unwrap();
     s.merge_incoming(&id, "r5", &from("a@ok.test", "edited"), &rules, junk.as_deref()).unwrap();
     assert_eq!(folder_of(&s, &id, "r5"), "INBOX");
     // Running the rules by hand never moves a safe sender's mail to Junk either.
@@ -3617,13 +3616,73 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
 }
 
 #[test]
+fn safe_only_contacts_lists_and_explicit_blocks_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    s.save_item(
+        &id,
+        "people",
+        json!({"displayName":"Friend","emailAddresses":[{"address":"friend@x.test"}]}),
+    )
+    .unwrap();
+    jobs::execute(
+        &s,
+        &id,
+        json!({"op":"junk-senders","body":{
+            "blocked":"@blocked.test","safe":"friend@blocked.test",
+            "policy":{"contacts":true,"safe_only":true,"lists":["News.Example.org"]}
+        }}),
+    )
+    .unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let policy = s.junk_senders(&id).unwrap().policy;
+    assert!(policy.contacts && policy.safe_only);
+    assert_eq!(policy.lists, ["news.example.org"]);
+    for (remote, sender, list, expected) in [
+        ("unknown", "new@x.test", false, "Spam"),
+        ("friend", "friend@x.test", false, "INBOX"),
+        ("list", "new@x.test", true, "INBOX"),
+        ("blocked", "bad@blocked.test", true, "Spam"),
+        ("exception", "friend@blocked.test", false, "INBOX"),
+    ] {
+        let mut msg = from(sender, remote);
+        if list {
+            msg["listIdValue"] = json!("News <news.example.org>");
+        }
+        s.merge_incoming(&id, remote, &msg, &[], Some("Spam"))
+            .unwrap();
+        assert_eq!(folder_of(&s, &id, remote), expected);
+    }
+    assert!(!s.is_safe_sender(&id, "new@x.test").unwrap());
+    s.note_correspondents(&id, &["bad@blocked.test".into()]).unwrap();
+    assert!(!s.trusted_sender(&id, "bad@blocked.test").unwrap());
+    assert!(s.trusted_sender(&id, "friend@blocked.test").unwrap());
+    jobs::execute(
+        &s,
+        &id,
+        json!({"op":"junk-senders","body":{"blocked":"","safe":"","policy":{}}}),
+    )
+    .unwrap();
+    assert_eq!(
+        s.junk_senders(&id).unwrap(),
+        crate::junk::Senders::default()
+    );
+}
+
+#[test]
 fn sender_lists_persist_encrypted_and_go_with_the_account() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
     let saved = jobs::execute(&s, &id, json!({"op":"junk-senders","body":{"blocked":"Ads@Shop.test, @spam.test, nonsense","safe":"mom@family.test; ads@shop.test"}}))
         .unwrap();
-    let expected = crate::junk::Senders { blocked: vec!["@spam.test".into()], safe: vec!["mom@family.test".into(), "ads@shop.test".into()] };
+    let expected = crate::junk::Senders {
+        blocked: vec!["@spam.test".into()],
+        safe: vec!["mom@family.test".into(), "ads@shop.test".into()],
+        ..Default::default()
+    };
     assert_eq!(saved["junk"], serde_json::to_value(&expected).unwrap());
     drop(s);
     let s = Store::open(tmp.path()).unwrap();
@@ -3892,7 +3951,15 @@ fn a_message_moved_to_junk_once_is_not_moved_again_when_it_comes_back() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
-    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["bad@x.test".into()], safe: vec![] }).unwrap();
+    s.set_junk_senders(
+        &id,
+        &crate::junk::Senders {
+            blocked: vec!["bad@x.test".into()],
+            safe: vec![],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let junk = s.junk_folder(&id).unwrap();
     let offer = |subject: &str, message_id: &str| {
         let mut m = from("bad@x.test", subject);
@@ -3926,7 +3993,7 @@ fn never_block_on_a_conversation_moves_back_only_the_trusted_senders_mail() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
-    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["spam@x.test".into(), "other@x.test".into()], safe: vec![] }).unwrap();
+    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["spam@x.test".into(), "other@x.test".into()], safe: vec![], ..Default::default() }).unwrap();
     for (remote, address) in [("r1", "spam@x.test"), ("r2", "other@x.test"), ("r3", "Spam@X.test")] {
         let mut m = from(address, "Re: offer");
         m["folder"] = json!("Spam");
@@ -3947,7 +4014,7 @@ fn block_and_never_block_report_a_full_list_and_change_nothing() {
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
     let full: Vec<String> = (0..crate::junk::MAX_ENTRIES).map(|i| format!("b{i}@full.test")).collect();
-    let lists = crate::junk::Senders { blocked: full, safe: vec!["pal@x.test".into()] };
+    let lists = crate::junk::Senders { blocked: full, safe: vec!["pal@x.test".into()], ..Default::default() };
     s.set_junk_senders(&id, &lists).unwrap();
     let mut m = from("pal@x.test", "hi");
     m["folder"] = json!("INBOX");
@@ -4275,7 +4342,16 @@ fn a_sender_blocked_or_trusted_while_a_sync_runs_counts_for_the_mail_it_stores_a
         let (_tmp, store, id, _) = fixture_account(&server);
         let junk = store.junk_folder(&id).unwrap().unwrap();
         if !block {
-            store.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["promo@shop.test".into()], safe: vec![] }).unwrap();
+            store
+                .set_junk_senders(
+                    &id,
+                    &crate::junk::Senders {
+                        blocked: vec!["promo@shop.test".into()],
+                        safe: vec![],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
         }
         // The server holds its answer for the new message until the list changed.
         let (reached, wait) = std::sync::mpsc::channel();
@@ -4646,7 +4722,15 @@ fn junk_filtered_keys_use_hmac_and_migrate_legacy_unkeyed_hashes() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
-    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["bad@x.test".into()], safe: vec![] }).unwrap();
+    s.set_junk_senders(
+        &id,
+        &crate::junk::Senders {
+            blocked: vec!["bad@x.test".into()],
+            safe: vec![],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut legacy_msg = from("bad@x.test", "Old offer");
     legacy_msg["internetMessageId"] = json!("<legacy@x.test>");
     let legacy_hex = crate::junk::legacy_identity(&legacy_msg);
@@ -4714,7 +4798,7 @@ fn set_junk_senders_retries_lock_conflicts_and_guards_stale_overwrites() {
     let (_, v1) = s.change_junk_senders(&id, |list| list.block("bad@x.test")).unwrap();
     assert_eq!(v1, v0 + 1);
     // A settings save started at v0 is rejected instead of clobbering bad@x.test.
-    let stale = crate::junk::Senders { blocked: vec!["other@x.test".into()], safe: vec![] };
+    let stale = crate::junk::Senders { blocked: vec!["other@x.test".into()], safe: vec![], ..Default::default() };
     let err = s.set_junk_senders_checked(&id, &stale, Some(v0)).unwrap_err().to_string();
     assert_eq!(err, crate::store::STALE_JUNK_SENDERS);
     assert_eq!(s.junk_senders(&id).unwrap().blocked, ["bad@x.test"]);
@@ -10150,6 +10234,7 @@ fn junk_filtering_focused_inbox_tabs_migrations_and_classify_reconciliation_work
         &crate::junk::Senders {
             blocked: vec!["auto-blocked@bad.test".into()],
             safe: vec![],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -18478,6 +18563,7 @@ fn change_junk_senders_blocked_full_bumps_picture_policy_epoch() {
         &crate::junk::Senders {
             blocked: full_blocked,
             safe: full_safe,
+            ..Default::default()
         },
         None,
     )
