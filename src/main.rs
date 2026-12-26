@@ -3856,6 +3856,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 }
             })
         },
+        check_names: Rc::new(move |account, token| {
+            DB.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|s| s.autocomplete_people_with_eligibility(account, token, 10).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(display_name, email, _eligible)| send_guard::NameCandidate {
+                        display_name,
+                        email,
+                    })
+                    .collect()
+            })
+        }),
     });
     ui.on_compose_show_inline(|| {
         leaving::person_works();
