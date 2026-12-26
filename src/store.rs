@@ -1252,6 +1252,7 @@ mod recents;
 pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
+pub mod tasks;
 pub mod unsaved_copy;
 use search_more::Told;
 pub use search_more::Missing;
@@ -1815,6 +1816,7 @@ impl Drop for PendingBimiGuard<'_> {
 struct Tx<'a> {
     inner: Transaction<'a, TransactionDB>,
     store: &'a Store,
+    flags_changed: std::cell::Cell<bool>,
     pending_bimi_stamps: std::cell::RefCell<BTreeSet<(String, String)>>,
     pending_bimi_deletes: std::cell::RefCell<BTreeSet<(String, String)>>,
 }
@@ -1862,6 +1864,9 @@ impl<'a> Tx<'a> {
         // never briefly return a stale cached positive before its stamp bumps.
         let _pending = PendingBimiGuard::enter(self.store, &pending_keys);
         self.inner.commit()?;
+        if self.flags_changed.get() || !deletes.is_empty() {
+            self.store.calendar_changed();
+        }
         #[cfg(test)]
         if !pending_keys.is_empty() {
             if let Some((entered, release)) = AFTER_TX_COMMIT_BEFORE_BUMP_HOOK.take() {
@@ -3156,6 +3161,7 @@ impl Store {
         Tx {
             inner: self.db.transaction_opt(write, &options),
             store: self,
+            flags_changed: std::cell::Cell::new(false),
             pending_bimi_stamps: std::cell::RefCell::new(BTreeSet::new()),
             pending_bimi_deletes: std::cell::RefCell::new(BTreeSet::new()),
         }
@@ -4508,10 +4514,12 @@ impl Store {
                 if item["categories"].is_array() {
                     item["categories"] = json!(crate::categories::names_of(&item));
                 }
-                let old_val = tx
-                    .get_for_update(&k, true)?
-                    .map(|old| self.unpack(&old))
-                    .transpose()?;
+                let old_val = tx.get_for_update(&k, true)?.map(|old| self.unpack(&old)).transpose()?;
+                if kind == "tasks" {
+                    if let Some(old) = &old_val {
+                        tasks::restore_local(&mut item, old);
+                    }
+                }
                 let unchanged = if let Some(old_val) = &old_val {
                     if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
                         item["categories"] = json!(crate::categories::names_of(old_val));
@@ -4561,7 +4569,7 @@ impl Store {
         })
     }
     fn changed(&self, kind: &str) {
-        if kind == "calendar" || kind == "people" {
+        if matches!(kind, "calendar" | "people" | "tasks" | "flag-details") {
             self.calendar_changed();
         }
     }
@@ -7856,6 +7864,12 @@ impl Store {
         msg: &Value,
         ctx: &mut WriteBatchCtx,
     ) -> Result<()> {
+        // Wake the clock after commit, including sync, undo and rule changes.
+        if (msg["flagged"] == true || old.is_some_and(|m| m["flagged"] == true))
+            && old.is_none_or(|m| m["flagged"] != msg["flagged"] || m["flag"] != msg["flag"])
+        {
+            tx.flags_changed.set(true);
+        }
         let assigned;
         let msg = match self.assign_conversation(tx, account, id, msg)? {
             Some(conversation) => {

@@ -52,6 +52,9 @@ pub fn route(account: &str, mut req: Value) -> (&str, Value) {
 impl Store {
     /// A listed item in full, wherever it is kept.
     pub fn listed_record(&self, account: &str, kind: &str, id: &str) -> Result<Value> {
+        if kind == "tasks" && id.starts_with(tasks::FLAG) {
+            return self.flag_task(account, id);
+        }
         match own_id(id) {
             Some(own) if kind == "calendar" => Ok(marked_event(self.record(LOCAL, kind, own)?)),
             Some(own) => Ok(marked(self.record(LOCAL, kind, own)?)),
@@ -83,6 +86,9 @@ impl Store {
 
     /// Like [`Store::items`], with those kept on this computer after the mailbox's.
     pub fn listed_items(&self, account: &str, kind: &str, query: &str, page: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
+        if kind == "tasks" {
+            return self.task_page(account, query, page, cancelled);
+        }
         if account == LOCAL || !matches!(kind, "calendar" | "people" | "tasks") {
             return self.items(account, kind, query, page, cancelled);
         }

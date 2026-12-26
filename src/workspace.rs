@@ -931,6 +931,7 @@ pub struct Workspace {
     /// The one deleted last, with its mailbox and place, for Undo.
     pub(crate) deleted_search: Option<(String, usize, crate::store::SavedSearch)>,
     /// The mailbox and folder shown when the search began.
+    task_view: [String; 3],
     search_from: Option<(String, String)>,
     /// The rows shown under the search box.
     hints: Vec<finding::Hint>,
@@ -1133,6 +1134,7 @@ impl Workspace {
             searches_save: vec![],
             saved_search_named: String::new(),
             deleted_search: None,
+            task_view: ["All tasks".into(), String::new(), "Default".into()],
             search_from: None,
             hints: vec![],
             mail_sort: crate::list_sort::MailSort::default(),
@@ -3851,7 +3853,18 @@ impl Workspace {
             ui.set_other_unread(0);
         }
         ui.set_heading(
-            if mail || matches!(self.folder.as_str(), "@scheduled" | "@outbox") && self.section == "Drafts" {
+            if mail && self.folder.starts_with("@task-mail/") {
+                crate::i18n::tr("Flagged mail").to_owned()
+            } else if self.section == "Tasks" && (self.task_view[0] != "All tasks" || !self.task_view[1].is_empty()) {
+                [
+                    crate::i18n::tr_str(&self.task_view[0]),
+                    crate::bidi::safe_identity(&self.task_view[1]),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+            } else if mail || matches!(self.folder.as_str(), "@scheduled" | "@outbox") && self.section == "Drafts" {
                 folder
                     .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
                     .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
@@ -3954,7 +3967,11 @@ impl Workspace {
             account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
             folder: self.folder.clone(),
-            query: query.to_string(),
+            query: if self.section == "Tasks" {
+                format!("{}\u{1f}{query}", self.task_view.join("\u{1f}"))
+            } else {
+                query.to_string()
+            },
             page: self.page,
             label,
             // Proton's All Mail and Starred are secondary views of the same
@@ -6565,7 +6582,17 @@ impl Workspace {
                     }
                     "tasks" => {
                         title = crate::bidi::strip_bidi_controls(&title);
-                        body = crate::bidi::strip_bidi_controls(&val(&v, "/dueDateTime/dateTime"));
+                        body = [
+                            crate::store::tasks::date(&v),
+                            val(&v, "/listName"),
+                            val(&v, "/body/content"),
+                            task_steps(&v),
+                        ]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| crate::bidi::safe_identity(&s))
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     }
                     "Rules" => {
                         title = crate::store::display_rule_name(&v);
@@ -6839,30 +6866,56 @@ impl Workspace {
         let [first, second] = reply_actions();
         let mail_tools = [first, second, "Forward", "Categorize", "Archive", "Trash"];
         let junk_tools = [first, second, "Forward", "Not junk", "Trash"];
-        sync_tools(ui, match (self.section.as_str(), has) {
-            // Fewer mail actions for an invitation, so the answers fit the toolbar.
-            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
-            ("Mail", true) if self.in_junk() => &junk_tools,
-            ("Mail", true) => &mail_tools,
-            ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
-            ("Accounts", true) if dir_consent_missing => {
-                &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Back up account…", "Restore backup…", "Remove account"]
-            }
-            ("Accounts", true) => &["Add account", "Reconnect", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Back up account…", "Restore backup…", "Remove account"],
-            ("Accounts", false) => &["Add account", "Restore backup…"],
-            ("Rules", true) => rule_tools.as_slice(),
-            ("Rules", false) => &["New"],
-            ("Drafts", true) if self.folder == "@scheduled" => {
-                &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
-            }
-            ("Drafts", true) if self.folder == "@outbox" => &["Edit", "Retry", "Delete"],
-            ("Drafts", true) => &["Compose", "Edit", "Delete"],
-            ("Drafts", false) => &["Compose"],
-            ("Settings", _) => &[],
-            ("Tasks", true) => &["New", "Edit", "Complete", "Delete"],
-            (_, true) => &["New", "Edit", "Delete"],
-            (_, false) => &["New"],
-        });
+        sync_tools(
+            ui,
+            match (self.section.as_str(), has) {
+                // Fewer mail actions for an invitation, so the answers fit the toolbar.
+                ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
+                ("Mail", true) if self.in_junk() => &junk_tools,
+                ("Mail", true) => &mail_tools,
+                ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
+                ("Accounts", true) if dir_consent_missing => &[
+                    "Add account",
+                    "Reconnect",
+                    "Enable directory photos",
+                    "Sender name",
+                    "Aliases",
+                    "Signature",
+                    "Automatic replies",
+                    "Junk email",
+                    "Back up account…",
+                    "Restore backup…",
+                    "Remove account",
+                ],
+                ("Accounts", true) => &[
+                    "Add account",
+                    "Reconnect",
+                    "Sender name",
+                    "Aliases",
+                    "Signature",
+                    "Automatic replies",
+                    "Junk email",
+                    "Back up account…",
+                    "Restore backup…",
+                    "Remove account",
+                ],
+                ("Accounts", false) => &["Add account", "Restore backup…"],
+                ("Rules", true) => rule_tools.as_slice(),
+                ("Rules", false) => &["New"],
+                ("Drafts", true) if self.folder == "@scheduled" => &["Edit time", "Cancel & edit", "Send now", "Cancel send"],
+                ("Drafts", true) if self.folder == "@outbox" => &["Edit", "Retry", "Delete"],
+                ("Drafts", true) => &["Compose", "Edit", "Delete"],
+                ("Drafts", false) => &["Compose"],
+                ("Settings", _) => &[],
+                ("Tasks", true) if self.selected["source"].is_string() => {
+                    &["New", "Task lists", "Open mail", "Edit", "Complete", "Snooze 10 minutes", "Delete"]
+                }
+                ("Tasks", true) => &["New", "Task lists", "Edit", "Complete", "Snooze 10 minutes", "Delete"],
+                ("Tasks", false) => &["New", "Task lists"],
+                (_, true) => &["New", "Edit", "Delete"],
+                (_, false) => &["New"],
+            },
+        );
         Ok(())
     }
     fn cancel_sign_in(&mut self, ui: &Desktop) -> bool {
@@ -8657,6 +8710,24 @@ impl Workspace {
                 );
                 self.delete_target = Some((self.kind().to_owned(), target));
             }
+            "Task lists" if self.section=="Tasks"=>{
+                self.dialog(ui,"Task lists",vec![
+                    choose_value("View",&["All tasks","My Day","Planned","Flagged mail","Important","Active","Completed"],self.task_view[0].clone()),
+                    field("List name",self.task_view[1].clone()),
+                    choose_value("Sort by",&["Default","Due date","Title","Importance"],self.task_view[2].clone())
+                ],None,&["Cancel","Apply"]);
+            }
+            "Open mail" if self.section=="Tasks" && v["source"].is_string()=>{
+                self.folder=format!("@task-mail/{}",val(&v,"/source"));
+                self.navigate("Mail",ui)?;
+            }
+            "Snooze 10 minutes" if self.section=="Tasks"=>{
+                if v["status"]=="completed"{return Err(crate::i18n::tr("Task is complete.").into());}
+                let mut job=complete_task(&id,&v);
+                job["body"]["done"]=json!(false);
+                job["body"]["snooze"]=json!(true);
+                return Ok(Some(job));
+            }
             "Complete" => {
                 return Ok(Some(complete_task(&id, &v)));
             }
@@ -8773,8 +8844,16 @@ impl Workspace {
                             field("Title", val(&v, "/title")),
                             field(
                                 "Due date (YYYY-MM-DD)",
-                                val(&v, "/dueDateTime/dateTime").chars().take(10).collect(),
+                                crate::store::tasks::date(&v),
                             ),
+                            field("Reminder (YYYY-MM-DD HH:MM)",if v["isReminderOn"]==true{crate::store::tasks::instant(&v["reminderDateTime"]).map(|t|t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()}else{String::new()}),
+                            multiline_field("Notes",val(&v,"/body/content")),
+                            choose_value("Importance",&["Normal","High","Low"],if v["importance"]=="high"{"High"}else if v["importance"]=="low"{"Low"}else{"Normal"}.into()),
+                            multiline_field("Steps (one per line, x for done)",task_steps(&v)),
+                            choose_value("Repeat",&["None","Daily","Weekly"],v["repeat"].as_str().unwrap_or("None").into()),
+                            field("Categories",crate::categories::names_of(&v).join(", ")),
+                            choose_value("My Day",&["No","Yes"],if v["myDay"]==crate::store::tasks::today() || (action=="New" && self.task_view[0]=="My Day"){"Yes"}else{"No"}.into()),
+                            field("List name",if action=="New"{self.task_view[1].clone()}else{val(&v,"/listName")}),
                         ],
                     ),
                     "Rules" => (
@@ -9954,8 +10033,46 @@ impl Workspace {
                 }
                 body
             }
+            "Task lists" => {
+                self.task_view = [f(0), f(1).trim().to_string(), f(2)];
+                self.close_form(ui);
+                self.search(ui)?;
+                return Ok(None);
+            }
             "Task" => {
-                json!({"title":f(0),"due":f(1),"done":!self.editing.is_empty()&&self.selected["status"]=="completed"})
+                let due = f(1);
+                if !due.is_empty() && NaiveDate::parse_from_str(&due, "%Y-%m-%d").is_err() {
+                    return Err(crate::i18n::tr("Choose a follow-up date.").into());
+                }
+                let reminder = if f(2).trim().is_empty() {
+                    Value::Null
+                } else {
+                    let at = chrono::NaiveDateTime::parse_from_str(f(2).trim(), "%Y-%m-%d %H:%M")
+                        .ok()
+                        .and_then(|t| t.and_local_timezone(Local).earliest())
+                        .ok_or(crate::i18n::tr("Check the reminder date and time."))?;
+                    json!({"dateTime":at.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"})
+                };
+                let steps = f(5)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| json!({"title":s.strip_prefix("x ").unwrap_or(s),"done":s.starts_with("x ")}))
+                    .collect::<Vec<_>>();
+                let categories = f(7)
+                    .split([',', '،'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if f(6) != "None" && due.is_empty() {
+                    return Err(crate::i18n::tr("Choose a follow-up date.").into());
+                }
+                json!({"title":f(0),"due":due,"done":!self.editing.is_empty()&&self.selected["status"]=="completed",
+                    "details":{"body":{"contentType":"text","content":f(3)},"importance":f(4).to_lowercase(),
+                    "steps":steps,"repeat":f(6),"categories":categories,"listName":f(9).trim(),
+                    "myDay":if f(8)=="Yes"{crate::store::tasks::today()}else{String::new()},
+                    "isReminderOn":!reminder.is_null(),"reminderDateTime":reminder}})
             }
             _ => return Ok(None),
         };
@@ -15185,6 +15302,15 @@ fn guess_servers(email: &str) -> Value {
                     "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS"}),
     }
 }
+fn task_steps(v: &Value) -> String {
+    v["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|step| format!("{}{}", if step["done"] == true { "x " } else { "" }, val(step, "/title")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 /// Toggles a task's completion. The due date goes along: the job sends a
 /// task's whole editable state, so leaving it out would clear it.
 pub fn complete_task(id: &str, v: &Value) -> Value {
@@ -15576,7 +15702,7 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
 }
 /// Calendar days, including weekends. Keep the chosen date stable across
 /// time zones by sending a date with an explicit UTC clock to Graph.
-fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Result<Value> {
+pub(crate) fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Result<Value> {
     let end = today + chrono::Duration::days(6 - i64::from(today.weekday().num_days_from_monday()));
     let due = match action {
         "Flag today" => today,
@@ -20983,6 +21109,42 @@ mod view_tests {
         assert_eq!(v.w.submit("Report", &v.ui).unwrap(), Some(json!({"op":"report-phishing","id":"a"})));
     }
 
+    #[test]
+    fn tasks_open_the_exact_flagged_message_and_clear_only_its_flag() {
+        let mut view = View::new(false, &[("one", message("موعد 42", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        view.store
+            .user_mail_action("a", "one", &follow_up("Flag tomorrow", Local::now().date_naive(), None).unwrap())
+            .unwrap();
+        view.command("Tasks").unwrap();
+        view.run(Lane::List);
+        view.run(Lane::Detail);
+        assert_eq!(view.rows(), ["@flag/one"]);
+        assert_eq!(view.w.selected["source"], "one");
+        assert_eq!(view.w.selected["title"], "موعد 42");
+        let snooze = view.command("Snooze 10 minutes").unwrap().unwrap();
+        crate::jobs::execute(&view.store, "a", snooze).unwrap();
+        let task = view.store.flag_task("a", "@flag/one").unwrap();
+        assert!(task["isReminderOn"] == true);
+        assert!(crate::store::tasks::reminder("a", &task).is_some());
+        view.command("Edit").unwrap();
+        assert_eq!(view.w.fields.len(), 10);
+        view.w.fields[1].value = "2029-03-18".into();
+        view.w.fields[5].value = "x Call\nReview".into();
+        let edit = view.w.submit("Save", &view.ui).unwrap().unwrap();
+        crate::jobs::execute(&view.store, "a", edit).unwrap();
+        let saved = view.store.flag_task("a", "@flag/one").unwrap();
+        assert_eq!(crate::store::tasks::date(&saved), "2029-03-18");
+        assert_eq!(saved["steps"][0]["done"], true);
+        assert_eq!(saved["steps"][1]["done"], false);
+        view.w.close_form(&view.ui);
+        view.command("Open mail").unwrap();
+        view.run(Lane::List);
+        view.run(Lane::Detail);
+        assert_eq!(view.w.selected_id, "one");
+        crate::jobs::execute(&view.store, "a", json!({"op":"remove-item","kind":"tasks","id":"@flag/one"})).unwrap();
+        assert_eq!(view.store.record("a", "Mail", "one").unwrap()["flagged"], false);
+        assert!(view.store.task_values("a", &|| false).unwrap().is_empty());
+    }
     #[test]
     fn ribbon_flag_dates_and_undo_preserve_previous_deadline() {
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);

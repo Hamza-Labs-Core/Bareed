@@ -1764,7 +1764,33 @@ impl Graph {
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
             "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
-            "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
+            "tasks" => {
+                // Project flags from mail, including non-Microsoft mailboxes.
+                self.pages("/me/todo/lists", &[], |list| {
+                    if list["wellknownListName"] == "flaggedEmails" {
+                        return Ok(());
+                    }
+                    let path = format!("/me/todo/lists/{}/tasks", quote(&val(&list, "/id")));
+                    self.pages(
+                        &path,
+                        &[(
+                            "$select",
+                            "id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence",
+                        )],
+                        |mut task| {
+                            match task.pointer("/recurrence/pattern/type").and_then(Value::as_str) {
+                                Some("daily") => task["repeat"] = json!("Daily"),
+                                Some("weekly") => task["repeat"] = json!("Weekly"),
+                                _ => {}
+                            }
+                            task["listId"] = list["id"].clone();
+                            task["listName"] = list["displayName"].clone();
+                            io.emit(&json!({"item":task}))
+                        },
+                    )
+                })?;
+                return io.emit(&json!({"ok":true}));
+            }
             _ => return Err("Unknown collection.".into()),
         };
         self.pages(&path, &query, |item| io.emit(&json!({"item":item})))?;
@@ -1887,7 +1913,26 @@ impl Graph {
                 return Err(NO_DEFAULT_CALENDAR.into());
             }
         }
-        let mut path = if kind == "calendar" && !calendar.is_empty() {
+        let mut list = val(data, "/listId");
+        let name = val(data, "/listName");
+        if kind == "tasks" && id.is_empty() && !name.is_empty() {
+            self.pages("/me/todo/lists", &[], |l| {
+                if l["wellknownListName"] != "flaggedEmails" && l["displayName"] == name {
+                    list = val(&l, "/id");
+                }
+                Ok(())
+            })?;
+            if list.is_empty() {
+                let created = self.req("POST", "/me/todo/lists", &[], Some(&json!({"displayName":name})))?;
+                list = val(&created, "/id");
+                if list.is_empty() {
+                    return Err("Missing task list ID".into());
+                }
+            }
+        }
+        let mut path = if kind == "tasks" && !list.is_empty() {
+            format!("/me/todo/lists/{}/tasks", quote(&list))
+        } else if kind == "calendar" && !calendar.is_empty() {
             format!("/me/calendars/{}/events", quote(&calendar))
         } else if kind == "calendar" {
             "/me/calendar/events".to_owned()
@@ -1908,9 +1953,17 @@ impl Graph {
         let result = self.req(if id.is_empty() { "POST" } else { "PATCH" }, &path, &[], Some(&body))?;
         if !id.is_empty() && result.as_object().is_none_or(|o| o.is_empty()) {
             body["id"] = json!(id);
+            if kind == "tasks" && !list.is_empty() {
+                body["listId"] = json!(list);
+                body["listName"] = json!(name);
+            }
             return Ok(body);
         }
         let mut result = result;
+        if kind == "tasks" && !list.is_empty() {
+            result["listId"] = json!(list);
+            result["listName"] = json!(name);
+        }
         if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
             if let Some(o) = result.as_object_mut() {
                 o.insert("calendarId".into(), json!(calendar));

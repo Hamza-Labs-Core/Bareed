@@ -6328,6 +6328,15 @@ pub(crate) fn run_with_clock(
             return Ok(meeting);
         }
         "item" | "remove-item" => {
+            let task_id = if op == "item" { val(b, "/id") } else { id.clone() };
+            let source = task_id.strip_prefix(crate::store::tasks::FLAG).filter(|_| kind == "tasks");
+            let previous = if kind != "tasks" || task_id.is_empty() {
+                Value::Null
+            } else if source.is_some() {
+                s.flag_task(account, &task_id)?
+            } else {
+                s.record_if_present(account, "tasks", &task_id)?.unwrap_or_default()
+            };
             let mut v = b.clone();
             let existing_event_id = if kind == "calendar" {
                 if op == "item" { val(b, "/id") } else { id.clone() }
@@ -6380,10 +6389,7 @@ pub(crate) fn run_with_clock(
                         if b["keepDue"] == true {
                             // Completing a task keeps its due date exactly as stored,
                             // time and time zone included.
-                            let old = match b["id"].as_str() {
-                                Some(id) => s.record(account, "tasks", id)?,
-                                None => Value::Null,
-                            };
+                            let old = &previous;
                             if old["dueDateTime"].is_object() {
                                 value["dueDateTime"] = old["dueDateTime"].clone();
                             }
@@ -6394,6 +6400,64 @@ pub(crate) fn run_with_clock(
                         } else if b["id"].is_string() {
                             // An edit is a PATCH: leaving the field out would keep the old date.
                             value["dueDateTime"] = Value::Null;
+                        }
+                        if b["details"].is_object() {
+                            for k in [
+                                "body",
+                                "categories",
+                                "importance",
+                                "reminderDateTime",
+                                "isReminderOn",
+                                "steps",
+                                "myDay",
+                                "repeat",
+                                "listName",
+                            ] {
+                                if let Some(field) = b["details"].get(k) {
+                                    value[k] = field.clone();
+                                }
+                            }
+                            if crate::store::tasks::date(&previous) == due && previous["dueDateTime"].is_object() {
+                                value["dueDateTime"] = previous["dueDateTime"].clone();
+                            }
+                        }
+                        if b["snooze"] == true {
+                            value["isReminderOn"] = json!(true);
+                            value["reminderDateTime"] = json!({"dateTime":(now+chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
+                        }
+                        if !outlook || source.is_some() {
+                            if let Some(fields) = previous.as_object() {
+                                for (key, x) in fields {
+                                    if value.get(key).is_none() {
+                                        value[key] = x.clone();
+                                    }
+                                }
+                            }
+                            if value["status"] == "completed" && previous["status"] != "completed" {
+                                crate::store::tasks::advance(&mut value)?;
+                            }
+                        } else {
+                            if b["details"].is_object() {
+                                if !task_id.is_empty() && val(b, "/details/listName") != val(&previous, "/listName") {
+                                    return Err(crate::i18n::tr("Choose a Microsoft list when creating a task.").into());
+                                }
+                                let repeat = val(b, "/details/repeat");
+                                if repeat == "Daily" || repeat == "Weekly" {
+                                    let day = NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
+                                    let mut pattern = json!({"type":repeat.to_lowercase(),"interval":1});
+                                    if repeat == "Weekly" {
+                                        pattern["daysOfWeek"] = json!([day.format("%A").to_string().to_lowercase()]);
+                                        pattern["firstDayOfWeek"] = json!("sunday");
+                                    }
+                                    value["recurrence"] = json!({"pattern":pattern,"range":{"type":"noEnd","startDate":due}});
+                                } else if previous["repeat"] == "Weekly" || previous["repeat"] == "Daily" {
+                                    value["recurrence"] = Value::Null;
+                                }
+                            }
+                            crate::store::tasks::restore_local(
+                                &mut value,
+                                if b["details"].is_object() { &b["details"] } else { &previous },
+                            );
                         }
                         value
                     }
@@ -6456,12 +6520,55 @@ pub(crate) fn run_with_clock(
                     v["id"] = b["id"].clone();
                 }
             }
+            if let Some(mail) = source {
+                let date = crate::store::tasks::date(&v);
+                let command = if op == "remove-item" {
+                    "Clear flag"
+                } else if v["status"] == "completed" {
+                    "Mark complete"
+                } else if date.is_empty() {
+                    "Flag no date"
+                } else {
+                    "Flag custom"
+                };
+                let change = crate::workspace::follow_up(
+                    command,
+                    chrono::Local::now().date_naive(),
+                    NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok(),
+                )?;
+                if op == "item" && v["status"] != "completed" {
+                    s.save_item(account, "flag-details", v)?;
+                } else if s.record_if_present(account, "flag-details", &task_id)?.is_some() {
+                    s.remove(account, "flag-details", &task_id)?;
+                }
+                if command != "Flag custom" || date != crate::store::tasks::date(&previous) {
+                    s.user_mail_action(account, mail, &change)?;
+                }
+                tracing::debug!("flag task updated");
+                return Ok(json!({"ok":true}));
+            }
             if let Some(c) = provider.as_ref().filter(|_| outlook) {
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
-                v = call(s, c, request)?;
+                if kind == "tasks" {
+                    request["listId"] = previous["listId"].clone();
+                    request["listName"] = previous["listName"].clone();
+                    if task_id.is_empty() {
+                        request["listName"] = v["listName"].clone();
+                    }
+                    if let Some(body) = request["body"].as_object_mut() {
+                        for k in crate::store::tasks::EXTRA.into_iter().chain(["listName"]) {
+                            body.remove(k);
+                        }
+                    }
+                }
+                let mut result = call(s, c, request)?;
+                if kind == "tasks" && op == "item" {
+                    crate::store::tasks::restore_local(&mut result, &v);
+                }
+                v = result;
             }
             // Every other mailbox tells the people invited by mail.
             let mut warning = None;

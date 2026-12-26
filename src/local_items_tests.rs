@@ -174,3 +174,47 @@ fn this_computers_calendar_hides_and_reminds_on_its_own() {
     run(LOCAL, "calendar-reminders", json!({"id":here,"on":true}));
     assert_eq!((listed(LOCAL), due()), (vec![], 1));
 }
+
+#[test]
+fn task_details_smart_lists_and_snooze_survive_restart() {
+    use crate::reminders::{to_fire, Backend};
+    let (dir, s, account) = connected_later();
+    let at = chrono::Utc.with_ymd_and_hms(2027, 1, 2, 10, 0, 0).unwrap();
+    make(
+        &s,
+        &account,
+        "tasks",
+        json!({"id":"t","title":"موعد 42","due":"2027-01-03","details":{
+            "myDay":crate::store::tasks::today(),"steps":[{"title":"Call","done":true}],
+            "listName":"Work","importance":"high","categories":["A"],"body":{"content":"Notes"},
+            "repeat":"Weekly","isReminderOn":true,"reminderDateTime":{"dateTime":"2027-01-02T10:00:00","timeZone":"UTC"}
+        }}),
+    );
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    for view in ["My Day", "Planned", "Important", "Active"] {
+        let query = format!("{view}\u{1f}Work\u{1f}Due date\u{1f}Notes");
+        assert_eq!(s.listed_items(&account, "tasks", &query, 0, &|| false).unwrap()[0].id, "t");
+    }
+    let due = s.reminders(&account).unwrap();
+    assert!(to_fire(&due, &Default::default(), at - chrono::Duration::seconds(1)).is_empty());
+    assert_eq!(to_fire(&due, &Default::default(), at).len(), 1);
+    crate::jobs::run_at(
+        &s,
+        &account,
+        json!({"op":"item","kind":"tasks","body":{"id":"t","title":"موعد 42","keepDue":true,"snooze":true}}),
+        at,
+    )
+    .unwrap();
+    let snoozed = s.reminders(&account).unwrap();
+    assert_eq!(snoozed[0].at, at + chrono::Duration::minutes(10));
+    assert_ne!(due[0].key, snoozed[0].key);
+    let task = s.record(&account, "tasks", "t").unwrap();
+    assert_eq!(task["steps"][0]["done"], true);
+    crate::jobs::execute(&s, &account, crate::workspace::complete_task("t", &task)).unwrap();
+    let next = s.record(&account, "tasks", "t").unwrap();
+    assert_eq!(crate::store::tasks::date(&next), "2027-01-10");
+    assert_eq!(next["steps"][0]["done"], false);
+    crate::jobs::execute(&s, &account, json!({"op":"remove-item","kind":"tasks","id":"t"})).unwrap();
+    assert!(s.reminders(&account).unwrap().is_empty());
+}

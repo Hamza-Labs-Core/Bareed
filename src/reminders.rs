@@ -139,10 +139,17 @@ impl Backend for crate::store::Store {
             .collect();
         let silent = self.silent_calendars(account)?;
         // Events kept on this computer have no calendar of their own to name.
-        if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
-            return Ok(vec![]);
-        }
-        Ok(account_reminders(&Local, account, &events, &silent))
+        let mut due = if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
+            vec![]
+        } else {
+            account_reminders(&Local, account, &events, &silent)
+        };
+        due.extend(
+            self.task_values(account, &|| false)?
+                .iter()
+                .filter_map(|v| crate::store::tasks::reminder(account, v)),
+        );
+        Ok(due)
     }
     fn reminded(&self, account: &str) -> Result<HashSet<String>> {
         crate::store::Store::reminded(self, account)

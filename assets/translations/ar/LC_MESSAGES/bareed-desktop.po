@@ -8777,3 +8777,63 @@ msgstr "تعذّر التعرّف على المستلم: {}"
 
 msgid "Check names"
 msgstr "التحقق من الأسماء"
+
+msgid "Open mail"
+msgstr "فتح البريد"
+
+msgid "Task lists"
+msgstr "قوائم المهام"
+
+msgid "Snooze 10 minutes"
+msgstr "تأجيل لمدة 10 دقائق"
+
+msgid "All tasks"
+msgstr "كل المهام"
+
+msgid "My Day"
+msgstr "يومي"
+
+msgid "Planned"
+msgstr "المهام المخطط لها"
+
+msgid "Flagged mail"
+msgstr "البريد المعلّم"
+
+msgid "Completed"
+msgstr "مكتملة"
+
+msgid "List name"
+msgstr "اسم القائمة"
+
+msgid "Sort by"
+msgstr "ترتيب حسب"
+
+msgid "Due date"
+msgstr "تاريخ الاستحقاق"
+
+msgid "Task is complete."
+msgstr "المهمة مكتملة."
+
+msgid "Reminder (YYYY-MM-DD HH:MM)"
+msgstr "تذكير (YYYY-MM-DD HH:MM)"
+
+msgid "Notes"
+msgstr "ملاحظات"
+
+msgid "Steps (one per line, x for done)"
+msgstr "الخطوات (خطوة في كل سطر، ابدأ بـ x ثم مسافة للمكتملة)"
+
+msgid "Repeat"
+msgstr "التكرار"
+
+msgid "Daily"
+msgstr "يوميًا"
+
+msgid "Weekly"
+msgstr "أسبوعيًا"
+
+msgid "Check the reminder date and time."
+msgstr "تحقق من تاريخ التذكير ووقته."
+
+msgid "Choose a Microsoft list when creating a task."
+msgstr "اختر قائمة Microsoft عند إنشاء مهمة."

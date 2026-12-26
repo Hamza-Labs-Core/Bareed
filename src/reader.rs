@@ -795,6 +795,9 @@ fn read_selected(
                         ..Default::default()
                     })
                     .collect(),
+                "Mail" if folder.starts_with("@task-mail/") => {
+                    vec![store.source_entry(&account, &folder["@task-mail/".len()..])?]
+                }
                 // Search, Starred and labels list single messages.
                 "Mail"
                     if conversations
