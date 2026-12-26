@@ -1069,9 +1069,9 @@ export component FileWindow inherits Window {
     min-width: 420px; min-height: 320px;
     background: Colors.paper;
     default-font-family: BareedTheme.font;
-    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { BareedTheme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     changed rtl => { Dir.rtl = rtl; }
-    init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; pane.focus(); }
+    init => { BareedTheme.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; pane.focus(); }
     pane := FilePane {
         view: root.view; leaves: root.leaves; marks: root.marks; windowed: true;
         action(name) => { root.action(name); }
@@ -1117,9 +1117,9 @@ export component Desktop inherits Window {
     default-font-family: BareedTheme.font;
     in-out property <bool> dark;
     in-out property <bool> rtl;
-    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { BareedTheme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     changed rtl => { Dir.rtl = rtl; Tips.dismiss-badge(2); }
-    init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { BareedTheme.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     in property <bool> subject-rtl;
     in property <bool> body-rtl;
     in property <string> mode: "Mail";
@@ -1289,6 +1289,7 @@ export component Desktop inherits Window {
         if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
     }
     function row-clicked(i: int) {
+        root.active-pane = 2;
         if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
         else if (root.mode == "Mail" && (root.row-ctrl || root.row-shift)) { root.kb-nav = false; shortcuts.focus(); root.pick-row(i, root.row-ctrl, root.row-shift); }
         else { root.kb-nav = false; shortcuts.focus(); root.select-row(i); }
@@ -1545,7 +1546,9 @@ export component Desktop inherits Window {
     // After a menu or a dialog: back to the draft when it was being written in
     // before, to the same field and caret, and else to the list.
     function keys-back() {
-        if (root.draft-shown && root.draft-last) { root.compose-focus-tick += 1; } else { shortcuts.focus(); }
+        if (root.draft-shown && root.draft-last) { root.compose-focus-tick += 1; }
+        else if (root.pane-navigation && root.pane-visible(root.active-pane)) { root.focus-pane(); }
+        else { shortcuts.focus(); }
     }
     function mail-menu-close() { root.mail-menu = []; root.keys-back(); }
     // A menu taken away with its view or by a form gives the keys back too.
@@ -2555,7 +2558,7 @@ export component Desktop inherits Window {
     property <int> hint-at: -1;
     property <bool> hints-open: root.mode == "Mail" && search-input.has-focus && root.search-hints.length > 0;
     changed search-hints => { root.hint-at = -1; }
-    changed search-focused => { if (root.search-focused) { root.draft-last = false; root.draft-waits = -1; } root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
+    changed search-focused => { if (root.search-focused) { root.active-pane = 0; root.draft-last = false; root.draft-waits = -1; } root.hint-at = -1; root.search-hint(root.search-focused && root.mode == "Mail" ? "show" : "hide", 0); }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
@@ -2852,26 +2855,35 @@ export component Desktop inherits Window {
         search-input.focus();
         search-input.set-selection-offsets(1000000, 1000000);
     }
-    in-out property <int> active-pane: 1;
+    // Search, folders, list, reader. Keep the logical order in RTL.
+    in-out property <int> active-pane: 2;
+    property <bool> pane-navigation;
+    property <bool> reader-focused;
+    property <int> pane-focus-tick;
+    pure function pane-visible(p: int) -> bool {
+        return p == 0 ? search-input.enabled : p == 1 ? root.show-folders
+            : p == 2 ? root.list-view : !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
+    }
+    function focus-pane() {
+        root.kb-nav = root.active-pane == 2;
+        if (root.active-pane == 0) { search-input.focus(); }
+        else if (root.active-pane == 1) { root.folder-keys-focus(); }
+        else { root.pane-focus-tick += 1; }
+    }
     public function cycle-pane(dir: int) {
-        let count = (root.mode == "Mail" || root.mode == "Drafts") ? 3 : 2;
+        if (!root.profile-loaded || root.modal-open || !search-input.enabled) { return; }
         let current = search-input.has-focus ? 0 : root.active-pane;
-        let next = mod(current + dir + count, count);
-        root.active-pane = next;
-        if (next == 0) {
-            root.kb-nav = false;
-            search-input.focus();
-            search-input.select-all();
-            root.status = @tr("Search");
-        } else if (next == 1) {
-            root.kb-nav = true;
-            shortcuts.focus();
-            root.status = @tr("Message list");
-        } else {
-            root.kb-nav = false;
-            shortcuts.focus();
-            root.status = @tr("Reading pane");
-        }
+        let first = mod(current + dir + 4, 4);
+        let second = mod(first + dir + 4, 4);
+        let third = mod(second + dir + 4, 4);
+        root.active-pane = root.pane-visible(first) ? first : root.pane-visible(second) ? second
+            : root.pane-visible(third) ? third : 0;
+        root.draft-last = false;
+        root.pane-navigation = true;
+        root.focus-pane();
+        if (root.active-pane == 0) { search-input.select-all(); }
+        root.status = root.active-pane == 0 ? @tr("Search") : root.active-pane == 1 ? @tr("Folders")
+            : root.active-pane == 2 ? @tr("Message list") : @tr("Reading pane");
     }
     shortcuts := FocusScope {
         enabled: !Modal.open;
@@ -3278,6 +3290,7 @@ export component Desktop inherits Window {
                         property <int> tick: root.folder-focus-tick;
                         changed tick => { self.focus(); }
                         changed has-focus => {
+                            if (self.has-focus) { root.active-pane = 1; }
                             if (self.has-focus && (root.folder-at < 0 || root.folder-at >= root.folder-rows)) {
                                 root.folder-at = 1 + (root.favorites-open ? root.favorites.length : 0);
                             }
@@ -3484,7 +3497,12 @@ export component Desktop inherits Window {
                 }
             }
             Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
-            if root.list-view: Rectangle { width:324px; layout-order: Dir.rtl ? 3 : 3; background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
+            if root.list-view: Rectangle { width:324px; layout-order: Dir.rtl ? 3 : 3; background:Colors.list;border-color:list-keys.has-focus ? Colors.accent : Colors.edge;border-width:list-keys.has-focus ? 3px : 1px;border-radius:6px;
+                list-keys := FocusScope {
+                    accessible-role: list;
+                    accessible-label: @tr("Message list");
+                    property <int> tick: root.pane-focus-tick;
+                    changed tick => { if (root.active-pane == 2) { self.focus(); } }
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
@@ -3738,12 +3756,13 @@ export component Desktop inherits Window {
                                 property <bool> has-marks: r.marked;
                                 changed has-marks => { self.over-marks = 0; }
                                 property <bool> row-hovered: rh.has-hover || tick.has-hover || (r.marked && mailrow.over-marks > 0) || hr-read.has-hover || hr-flag.has-hover || hr-pin.has-hover || hr-del.has-hover || pin-hit.has-hover || flag-hit.has-hover;
-                                property <string> status-tags: (r.unread ? @tr("Unread") + ", " : "")
-                                    + (r.flagged ? @tr("Flagged") + ", " : "")
-                                    + (r.pinned ? @tr("Pinned") + ", " : "")
-                                    + (r.importance > 0 ? @tr("High importance") + ", " : "")
-                                    + (r.importance < 0 ? @tr("Low importance") + ", " : "")
-                                    + (r.has-attachments ? @tr("Has attachments") + ", " : "")
+                                property <string> separator: root.rtl ? "\u{060c} " : ", ";
+                                property <string> status-tags: (r.unread ? @tr("Unread") + self.separator : "")
+                                    + (r.flagged ? @tr("Flagged") + self.separator : "")
+                                    + (r.pinned ? @tr("Pinned") + self.separator : "")
+                                    + (r.importance > 0 ? @tr("High importance") + self.separator : "")
+                                    + (r.importance < 0 ? @tr("Low importance") + self.separator : "")
+                                    + (r.has-attachments ? @tr("Has attachments") + self.separator : "")
                                     + r.meta;
                                 property <string> base-accessible-label: r.verified ? (
                                     r.count > 1 ? (
@@ -3813,7 +3832,7 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: (shortcuts.has-focus || list-keys.has-focus) && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: parent.width - self.width;
                                                 y: parent.height - self.height;
@@ -4035,7 +4054,7 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: (shortcuts.has-focus || list-keys.has-focus) && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: 0px;
                                                 y: parent.height - self.height;
@@ -4064,7 +4083,11 @@ export component Desktop inherits Window {
                                     context(x, y) => { root.show-row-menu(mailrow.i, x, y); }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
-                                accessible-role:button;
+                                accessible-role: list-item;
+                                accessible-item-selectable: true;
+                                accessible-item-selected: mailrow.row-selected;
+                                accessible-item-index: j;
+                                accessible-item-count: root.mode == "Rules" ? root.rule-sources.length : root.rows.length;
                                 accessible-checkable: root.mode == "Mail";
                                 accessible-checked: root.mode == "Mail" && mailrow.row-selected;
                                 accessible-description: root.mode == "Mail" ? mailrow.status-tags : "";
@@ -4090,6 +4113,7 @@ export component Desktop inherits Window {
                         if root.has-next: Action{text:@tr("Next");horizontal-stretch:1;trigger=>{root.cmd("Next page");}}
                     }
                 }
+                } // list-keys
             }
             if root.list-view: Rectangle {width:10px; layout-order: Dir.rtl ? 2 : 4; background:Colors.paper;}
             if root.mode=="Calendar": calendar := HorizontalLayout { layout-order: Dir.rtl ? 1 : 5; horizontal-stretch:1; spacing:8px;
@@ -4646,7 +4670,7 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.mode != "Calendar": Rectangle { layout-order: Dir.rtl ? 0 : 6; horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
+            if root.mode != "Calendar": Rectangle { layout-order: Dir.rtl ? 0 : 6; horizontal-stretch:1;background:Colors.paper;border-width:root.reader-focused ? 3px : 1px;border-color:root.reader-focused ? Colors.accent : Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
                     // Same height as the list header beside it, so the two line up.
                     // Rules and Accounts name every action: their actions have no
@@ -4847,6 +4871,24 @@ export component Desktop inherits Window {
                     }
                     if root.mode == "Rules" && root.rule-pick-source >= 0 && (root.rule-pick-count > 0 || root.search != ""): Rectangle { height: 1px; vertical-stretch: 0; background: Colors.edge; }
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
+                        reader-keys := FocusScope {
+                            width: readerscroll.visible-width; height: readerscroll.visible-height;
+                            accessible-role: groupbox;
+                            accessible-label: @tr("Reading pane");
+                            property <int> tick: root.pane-focus-tick;
+                            changed tick => { if (root.active-pane == 3) { self.focus(); } }
+                            changed has-focus => { root.reader-focused = self.has-focus; }
+                            key-pressed(e) => {
+                                if (e.modifiers.control || e.modifiers.alt || e.modifiers.shift) { return reject; }
+                                if (e.text == Key.PageDown || e.text == Key.PageUp || e.text == Key.DownArrow || e.text == Key.UpArrow) {
+                                    let distance = e.text == Key.PageDown || e.text == Key.PageUp ? readerscroll.visible-height * 0.9 : 40px;
+                                    readerscroll.content-y = clamp(readerscroll.content-y + (e.text == Key.PageDown || e.text == Key.DownArrow ? -distance : distance),
+                                        min(0px, readerscroll.visible-height - readerscroll.content-height), 0px);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
                         property <int> shift-tick: root.mail-shift-tick;
                         // The message was laid out again and what is read moved in it: the pane
                         // follows, and no further than the pane now has to scroll.
@@ -6145,7 +6187,7 @@ export component Desktop inherits Window {
                     cross-axis-alignment: center;
                     height: 26px;
                     spacing: 8px;
-                    Label { text: root.status; color: Colors.body; horizontal-stretch: 1; accessible-role: text; accessible-label: root.status; }
+                    Label { text: root.status; color: Colors.body; horizontal-stretch: 1; accessible-role: text; accessible-label: root.status; accessible-live-region: polite; }
                     if root.status-details != "": Action { preserve-focus: root.keys-in-draft;
                         height: 24px;
                         text: root.status-details-open ? @tr("Hide details") : @tr("Details");

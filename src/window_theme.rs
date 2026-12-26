@@ -168,3 +168,80 @@ pub fn register_arabic() -> bool {
     );
     true
 }
+
+#[cfg(test)]
+#[test]
+fn contrast_palette_preserves_windows_channel_order_and_polarity() {
+    assert_eq!(colorref(0x00332211), slint::Color::from_rgb_u8(17, 34, 51));
+    assert!(contrast_dark(0x000000, 0xffffff));
+    assert!(!contrast_dark(0xffffff, 0x000000));
+    assert!(contrast_dark(0xff0000, 0x00ff00));
+}
+
+#[cfg(any(windows, test))]
+fn colorref(rgb: u32) -> slint::Color {
+    let [r, g, b, _] = rgb.to_le_bytes();
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
+#[cfg(any(windows, test))]
+fn contrast_dark(background: u32, foreground: u32) -> bool {
+    let brightness = |rgb: u32| {
+        let [r, g, b, _] = rgb.to_le_bytes();
+        299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)
+    };
+    brightness(background) < brightness(foreground)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Contrast {
+    window: u32,
+    text: u32,
+    highlight: u32,
+    selected_text: u32,
+}
+
+#[cfg(windows)]
+pub fn system_contrast() -> Option<Contrast> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetSysColor, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+        },
+    };
+    let mut info = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: cbSize describes the writable buffer. No scheme pointer is retained.
+    unsafe {
+        if SystemParametersInfoW(SPI_GETHIGHCONTRAST, info.cbSize, (&raw mut info).cast(), 0) == 0
+            || info.dwFlags & HCF_HIGHCONTRASTON == 0
+        {
+            return None;
+        }
+        Some(Contrast {
+            window: GetSysColor(COLOR_WINDOW),
+            text: GetSysColor(COLOR_WINDOWTEXT),
+            highlight: GetSysColor(COLOR_HIGHLIGHT),
+            selected_text: GetSysColor(COLOR_HIGHLIGHTTEXT),
+        })
+    }
+}
+
+#[cfg(windows)]
+pub fn apply_contrast(ui: &crate::Desktop, palette: Option<Contrast>) {
+    use slint::ComponentHandle;
+    let colors = ui.global::<crate::Colors>();
+    if let Some(p) = palette {
+        colors.set_window(colorref(p.window));
+        colors.set_foreground(colorref(p.text));
+        colors.set_highlight(colorref(p.highlight));
+        colors.set_highlighted_text(colorref(p.selected_text));
+        ui.set_dark(contrast_dark(p.window, p.text));
+    }
+    colors.set_high_contrast(palette.is_some());
+    tracing::debug!(event = "a11y.contrast", enabled = palette.is_some());
+}
