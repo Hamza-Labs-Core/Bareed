@@ -8790,5 +8790,53 @@ msgstr "نتائج البحث المعروضة: {}"
 msgid "This conversation"
 msgstr "هذه المحادثة"
 
+msgid "Unsubscribe"
+msgstr "إلغاء الاشتراك"
+
+msgid "Destination"
+msgstr "الوجهة"
+
+msgid "Open in browser"
+msgstr "فتح في المتصفح"
+
+msgid "Open mail app"
+msgstr "فتح تطبيق البريد"
+
+msgid "Provider settings"
+msgstr "إعدادات المزوّد"
+
+msgid "The unsubscribe destination changed. Review the message again."
+msgstr "تغيّرت وجهة إلغاء الاشتراك. راجع الرسالة مجددًا."
+
+msgid "Could not unsubscribe. Check the destination and try again."
+msgstr "تعذّر إلغاء الاشتراك. تحقّق من الوجهة وحاول مجددًا."
+
+msgid "Unsubscribe request accepted."
+msgstr "قُبل طلب إلغاء الاشتراك."
+
+msgid "Destination opened. Finish unsubscribing there."
+msgstr "فُتحت الوجهة. أكمل إلغاء الاشتراك هناك."
+
+msgid "Check the destination. Continuing may confirm your email address to the sender."
+msgstr "تحقّق من الوجهة. قد تؤكّد المتابعة عنوان بريدك الإلكتروني للمرسل."
+
+msgid "Safe mailing list IDs (one per line)"
+msgstr "معرّفات القوائم البريدية الآمنة (واحد في كل سطر)"
+
+msgid "Trust contacts for junk filtering"
+msgstr "الوثوق بجهات الاتصال عند تصفية البريد غير الهام"
+
+msgid "Move all other senders to Junk"
+msgstr "نقل رسائل جميع المرسلين الآخرين إلى البريد غير الهام"
+
+msgid "These lists are local to Bareed. Manage server lists in your provider’s webmail settings. Addresses override domains."
+msgstr "هذه القوائم محلية في بريد. أدِر قوائم الخادم من إعدادات بريد الويب لدى المزوّد. للعناوين أولوية على النطاقات."
+
+msgid "Enter a valid mailing list ID, such as news.example.org."
+msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.example.org."
+
+msgid "Could not open provider settings."
+msgstr "تعذّر فتح إعدادات المزوّد."
+
 msgid "All inboxes"
 msgstr "كل صناديق الوارد"
