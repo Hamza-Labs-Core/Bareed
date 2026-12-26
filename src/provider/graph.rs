@@ -36,7 +36,7 @@ const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit"
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,showAs,sensitivity,onlineMeeting";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
 pub const BATCH_LIMIT: usize = 20;
 /// Maximum retries on HTTP 429 / 503 throttling responses.
@@ -1941,6 +1941,15 @@ impl Graph {
         };
         if !id.is_empty() {
             path = format!("{path}/{}", quote(&id));
+        }
+        if kind == "calendar" && data["remove"] == true && data["body"]["cancelNote"].is_string() {
+            self.req(
+                "POST",
+                &format!("/me/events/{}/cancel", quote(&id)),
+                &[],
+                Some(&json!({"comment":data["body"]["cancelNote"]})),
+            )?;
+            return Ok(json!({"ok":true}));
         }
         if data["remove"] == true {
             self.req("DELETE", &path, &[], None)?;

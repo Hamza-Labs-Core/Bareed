@@ -809,7 +809,7 @@ fn read_selected(
                     store.conversations_sorted(&account, &folder, page, &expanded, tab.as_deref(), sort, &cancelled)?
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
-                "Mail" if !query.trim().is_empty() => {
+                "Mail" if !query.trim().is_empty() || reach == crate::search::Reach::Inboxes => {
                     let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
                     let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
                     missing = why;
