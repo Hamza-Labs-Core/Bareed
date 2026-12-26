@@ -137,6 +137,15 @@ pub(super) fn session_ends() {
     pause(true);
 }
 
+/// Bareed starts anew, in the same thread.
+#[cfg(test)]
+pub(super) fn starts_for_test() {
+    WRITING.take();
+    PAUSED.set(false);
+    ASKED_UNTIL.set(None);
+    LEFT.take();
+}
+
 #[cfg(test)]
 pub(super) fn nobody_asked() {
     ASKED_UNTIL.set(None);

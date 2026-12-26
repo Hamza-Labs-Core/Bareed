@@ -299,6 +299,18 @@ mod tests {
         store.seed().unwrap();
         (dir, store)
     }
+    /// An account that is still there when the mailbox is opened again: `Store::open`
+    /// removes the sample one.
+    const B: &str = "own";
+
+    fn own_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let config =
+            json!({"id": B, "email": "ann@example.test", "provider": "sample", "folders": []});
+        store.save_config(B, &config).unwrap();
+        (dir, store)
+    }
     fn saved(store: &Store, subject: &str) -> Value {
         let draft = json!({"to": "bob@example.test", "subject": subject});
         store.store_item(A, "drafts", draft, false).unwrap()
@@ -310,10 +322,13 @@ mod tests {
         store.keep_copy(A, name, &[], &changed).unwrap();
     }
     fn subjects(store: &Store) -> Vec<String> {
-        let drafts = store.items(A, "drafts", "", 0, &|| false).unwrap();
+        subjects_of(store, A)
+    }
+    fn subjects_of(store: &Store, account: &str) -> Vec<String> {
+        let drafts = store.items(account, "drafts", "", 0, &|| false).unwrap();
         let mut found: Vec<_> = drafts
             .iter()
-            .map(|d| val(&store.record(A, "drafts", &d.id).unwrap(), "/subject"))
+            .map(|d| val(&store.record(account, "drafts", &d.id).unwrap(), "/subject"))
             .collect();
         found.sort();
         found
@@ -421,12 +436,12 @@ mod tests {
     /// There is one draft of it, and the next start says that it may have been sent.
     #[test]
     fn a_send_without_a_stored_result_leaves_one_draft_that_says_so() {
-        let (dir, store) = store();
+        let (dir, store) = own_store();
         let body = json!({"to": "bob@example.test", "subject": "Once", "body": "Hello"});
-        store.keep_copy(A, "c1", &[], &body).unwrap();
+        store.keep_copy(B, "c1", &[], &body).unwrap();
         REFUSE_SEND_RESULTS.set(true);
         let request = json!({"op": "send", "body": body, "copies": ["c1"]});
-        let answer = crate::jobs::execute(&store, A, request).unwrap();
+        let answer = crate::jobs::execute(&store, B, request).unwrap();
         REFUSE_SEND_RESULTS.set(false);
         assert_eq!(answer["uncertain"], true, "{answer}");
         assert!(answer["draftId"].is_string() && answer["error"].is_string());
@@ -434,11 +449,11 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.restore_copies().unwrap(), 0);
-        let drafts = key(&["record", A, "drafts"]);
+        let drafts = key(&["record", B, "drafts"]);
         let all = store.all_keys_for_test();
         assert_eq!(all.iter().filter(|k| k.starts_with(&drafts)).count(), 1);
         let draft = store
-            .record(A, "drafts", &val(&answer, "/draftId"))
+            .record(B, "drafts", &val(&answer, "/draftId"))
             .unwrap();
         assert!(val(&draft, "/deliveryNote").contains("May have been sent"));
     }
@@ -554,22 +569,25 @@ mod tests {
     /// know it opens the mailbox as before.
     #[test]
     fn the_mailbox_stays_the_same_for_an_older_bareed() {
-        let (dir, store) = store();
-        let draft = saved(&store, "Old");
+        let (dir, store) = own_store();
+        let draft = json!({"to": "bob@example.test", "subject": "Old"});
+        let draft = store.store_item(B, "drafts", draft, false).unwrap();
         let before = store.all_keys_for_test();
-        copy_of(&store, &draft, "c1", "New");
+        let mut changed = draft.clone();
+        changed["subject"] = json!("New");
+        store.keep_copy(B, "c1", &[], &changed).unwrap();
         let after = store.all_keys_for_test();
         let new: Vec<_> = after.difference(&before).collect();
-        assert_eq!(new, [&copy_key(A, draft["id"].as_str(), "c1")]);
+        assert_eq!(new, [&copy_key(B, draft["id"].as_str(), "c1")]);
         assert!(before.is_subset(&after));
         assert!(new[0].starts_with(&key(&[FAMILY])));
         drop(store);
         // Opening alone does nothing with it: this is all that an older one does.
         let store = Store::open(dir.path()).unwrap();
-        assert_eq!(subjects(&store), ["Old"]);
+        assert_eq!(subjects_of(&store, B), ["Old"]);
         assert_eq!(store.copies_count(), 1);
         assert_eq!(store.restore_copies().unwrap(), 1);
-        assert_eq!(subjects(&store), ["New"]);
+        assert_eq!(subjects_of(&store, B), ["New"]);
     }
 
     #[test]

@@ -19427,6 +19427,44 @@ fn a_first_send_cut_off_after_the_message_is_not_queued() {
     assert_eq!(smtp.lock().unwrap().submissions, 1);
 }
 
+/// What became of a message cannot be stored, with a real server on the other side. One
+/// that went out is not sent a second time after the next start, and says that it may have
+/// been sent. One that never left is sent then, once, as the person was told.
+#[test]
+fn a_send_without_a_stored_result_goes_out_exactly_once() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    for reached in [true, false] {
+        let cert = fixtures::cert();
+        let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+        let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+        let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let first = if reached { smtp_port } else { closed_port() };
+        let mut config = outbox_mailbox(&s, first, imap_port, &cert.pem);
+        let now = chrono::Utc::now();
+        crate::store::REFUSE_SEND_RESULTS.set(true);
+        let request = json!({"op":"send","body":{"to":"friend@example.test","subject":"Once","body":"Hello"}});
+        let r = jobs::run_at(&s, "box", request, now);
+        crate::store::REFUSE_SEND_RESULTS.set(false);
+        let r = r.unwrap();
+        assert_eq!(r["neverLeft"], !reached, "{r}");
+        let says = if reached { "may have been sent" } else { "was not sent" };
+        assert!(val(&r, "/error").contains(says), "{r}");
+        assert_eq!(smtp.lock().unwrap().submissions, usize::from(reached));
+        reconnect_smtp(&s, &mut config, smtp_port);
+        drop(s);
+
+        let s = Store::open(tmp.path()).unwrap();
+        let draft = s.record("box", "drafts", &val(&r, "/draftId")).unwrap();
+        assert_eq!(val(&draft, "/deliveryNote").contains("May have been sent"), reached, "{draft}");
+        Clock::mail_due(&s, "box", now + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(smtp.lock().unwrap().submissions, 1);
+    }
+}
+
 /// Edit takes a waiting message out of the Outbox, so the old text can't go
 /// while the form is open; sending it again sends the new text, once.
 #[test]
