@@ -8213,7 +8213,7 @@ impl Workspace {
                         let id = event.id.clone();
                         self.pick_calendar_event(&id, &self.day.to_string(), ui)?;
                         if let Some(row) = agenda.row_data(index) {
-                            ui.set_status(format!("{} {}", row.time, row.title).into());
+                            ui.set_status(crate::i18n::tr_fmt("Event: {} — {}", &[&row.time, &row.title]).into());
                         }
                     }
                 }
