@@ -17,6 +17,7 @@
 //! Microsoft Graph reports a message as junk or not junk (`reportMessage`),
 //! but has no API for Outlook's own blocked and safe senders lists, so those
 //! are managed in Outlook on the web.
+pub mod newsletter;
 use crate::store::val;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +155,71 @@ pub struct Senders {
     pub blocked: Vec<String>,
     #[serde(default)]
     pub safe: Vec<String>,
+    #[serde(default, skip_serializing_if = "Policy::is_default")]
+    pub policy: Policy,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub safe_only: bool,
+    pub contacts: bool,
+    pub lists: Vec<String>,
+}
+
+impl Policy {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn parse_lists(text: &str) -> Result<Vec<String>, &'static str> {
+        let mut lists = Vec::new();
+        let mut seen = HashSet::new();
+        for item in text
+            .split([',', ';', '\n', '\r'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let id =
+                list_id(item).ok_or("Enter a valid mailing list ID, such as news.example.org.")?;
+            if seen.insert(id.clone()) {
+                lists.push(id);
+            }
+            if lists.len() > MAX_ENTRIES {
+                return Err(SAFE_FULL);
+            }
+        }
+        Ok(lists)
+    }
+}
+
+fn list_id(value: &str) -> Option<String> {
+    let id = value
+        .rsplit_once('<')
+        .map_or(Some(value), |(_, v)| v.strip_suffix('>'))?;
+    (id.len() <= 255
+        && valid_domain(id)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c)))
+    .then(|| id.to_ascii_lowercase())
+}
+
+impl Senders {
+    // A List-Id is a filtering hint only. It never grants remote content access.
+    pub fn safe_message(&self, msg: &Value, contact: bool) -> bool {
+        let raw = RawSender::from_message(msg);
+        if let Some(blocked) = self.verdict_raw(raw) {
+            return !blocked;
+        }
+        raw.trust_address().is_some()
+            && ((self.policy.contacts && contact)
+                || (!self.policy.lists.is_empty()
+                    && crate::rules::header_values(msg, "List-Id")
+                        .iter()
+                        .filter_map(|v| list_id(v))
+                        .any(|id| self.policy.lists.contains(&id))))
+    }
 }
 
 /// Strips outer whitespace, angle brackets, quotes and an optional `mailto:`
@@ -308,7 +374,11 @@ impl Senders {
             .into_iter()
             .filter(|e| !safe_set.contains(e.as_str()))
             .collect();
-        Self { blocked, safe }
+        Self {
+            blocked,
+            safe,
+            ..Default::default()
+        }
     }
     /// Some(true) for a blocked sender, Some(false) for a safe one: an exact
     /// address entry decides first, then the domain entries; at each level
@@ -434,6 +504,7 @@ impl Senders {
 /// editor holds at most `PAGE_SIZE` entries at a time.
 #[derive(Clone, Debug, Default)]
 pub struct PagedSenders {
+    pub policy: Policy,
     pub blocked: Vec<String>,
     pub safe: Vec<String>,
     pub page: usize,
@@ -442,6 +513,7 @@ pub struct PagedSenders {
 impl PagedSenders {
     pub fn new(senders: &Senders, version: u64) -> Self {
         Self {
+            policy: senders.policy.clone(),
             blocked: senders.blocked.clone(),
             safe: senders.safe.clone(),
             page: 0,
@@ -532,7 +604,11 @@ impl PagedSenders {
             .filter(|e| !safe_set.contains(e.as_str()))
             .cloned()
             .collect();
-        Senders { blocked, safe: self.safe }
+        Senders {
+            blocked,
+            safe: self.safe,
+            policy: self.policy,
+        }
     }
 }
 pub const NO_ADDRESS: &str = "This message has no sender address Bareed can block or trust.";
@@ -561,14 +637,33 @@ pub fn move_to(folder: &str, report: Option<&str>) -> Value {
 /// a blocked sender's goes there last, whatever the rules did before, unless
 /// Bareed moved this very message to Junk `before` (a server rule may have
 /// moved it back). Returns the actions and whether a move to Junk was added.
-pub fn filter(mut actions: Vec<Value>, msg: &Value, senders: &Senders, junk: Option<&str>, before: bool) -> (Vec<Value>, bool) {
+#[cfg(test)]
+pub fn filter(
+    actions: Vec<Value>,
+    msg: &Value,
+    senders: &Senders,
+    junk: Option<&str>,
+    before: bool,
+) -> (Vec<Value>, bool) {
+    filter_incoming(actions, msg, senders, junk, before, false)
+}
+pub fn filter_incoming(
+    mut actions: Vec<Value>,
+    msg: &Value,
+    senders: &Senders,
+    junk: Option<&str>,
+    before: bool,
+    contact: bool,
+) -> (Vec<Value>, bool) {
     let Some(junk) = junk.filter(|j| !j.is_empty()) else {
         return (actions, false);
     };
     // T1: pass the unmodified RawSender straight to block & trust checks so hidden-char
     // blocked senders never become "" via sender(msg) and slip past into Inbox.
     let raw = RawSender::from_message(msg);
-    let block = !spare_safe(&mut actions, msg, senders, junk) && !before && senders.sender_is_blocked(raw);
+    let block = !spare_known(&mut actions, msg, senders, junk, contact)
+        && !before
+        && (senders.policy.safe_only || senders.sender_is_blocked(raw));
     if block {
         actions.push(move_to(junk, None));
     }
@@ -616,8 +711,18 @@ pub fn is_junk_destination(target: &str, junk: &str) -> bool {
 }
 /// Drops the moves to Junk folder `junk` from a safe sender's actions;
 /// returns whether the sender is safe.
+#[cfg(test)]
 pub fn spare_safe(actions: &mut Vec<Value>, msg: &Value, senders: &Senders, junk: &str) -> bool {
-    let safe = senders.sender_may_be_trusted(RawSender::from_message(msg));
+    spare_known(actions, msg, senders, junk, false)
+}
+pub fn spare_known(
+    actions: &mut Vec<Value>,
+    msg: &Value,
+    senders: &Senders,
+    junk: &str,
+    contact: bool,
+) -> bool {
+    let safe = senders.safe_message(msg, contact);
     if safe {
         actions.retain(|a| {
             !(a["type"] == "move" && a["value"].as_str().is_some_and(|v| is_junk_destination(v, junk)))
@@ -701,6 +806,32 @@ mod tests {
     }
 
     #[test]
+    fn strict_filter_does_not_grant_picture_trust_or_override_explicit_blocks() {
+        let mut senders = Senders::from_text("bad@safe.test", "@safe.test");
+        senders.policy.safe_only = true;
+        senders.policy.contacts = true;
+        senders.policy.lists = Policy::parse_lists("News.Example.org, news.example.org").unwrap();
+        assert_eq!(senders.policy.lists, ["news.example.org"]);
+        assert!(Policy::parse_lists("not a list").is_err());
+        for (sender, contact, list, safe) in [
+            ("bad@safe.test", true, true, false),
+            ("person@x.test", true, false, true),
+            ("person@x.test", false, false, false),
+            ("person@x.test", false, true, true),
+            ("pe\u{200B}rson@x.test", true, true, false),
+        ] {
+            let mut msg = from(sender);
+            if list {
+                msg["ruleHeaders"] = json!([["List-Id", "News <news.example.org>"]]);
+            }
+            let (_, moved) = filter_incoming(vec![], &msg, &senders, Some("junk"), false, contact);
+            assert_eq!(moved, !safe);
+            assert!(!senders.is_safe(sender));
+            assert!(!filter_incoming(vec![], &msg, &senders, Some("junk"), true, contact).1);
+        }
+    }
+
+    #[test]
     fn lists_keep_addresses_and_domains_once_in_lower_case() {
         assert_eq!(
             Senders::parse("Bad@Spam.test, <bad@spam.test>; @Ads.Example.com\nexample.org not-an-address a@b @x"),
@@ -713,7 +844,11 @@ mod tests {
 
     #[test]
     fn safe_senders_win_over_blocked_ones() {
-        let s = Senders { blocked: vec!["@spam.test".into(), "me@x.test".into()], safe: vec!["friend@spam.test".into()] };
+        let s = Senders {
+            blocked: vec!["@spam.test".into(), "me@x.test".into()],
+            safe: vec!["friend@spam.test".into()],
+            ..Default::default()
+        };
         assert!(s.is_blocked("anyone@spam.test"));
         assert!(s.is_blocked("x@mail.spam.test"), "subdomains are covered");
         assert!(!s.is_blocked("x@notspam.test"));
@@ -727,9 +862,23 @@ mod tests {
         let mut s = Senders::default();
         s.trust("Pal@x.test").unwrap();
         s.block("pal@x.test").unwrap();
-        assert_eq!(s, Senders { blocked: vec!["pal@x.test".into()], safe: vec![] });
+        assert_eq!(
+            s,
+            Senders {
+                blocked: vec!["pal@x.test".into()],
+                safe: vec![],
+                ..Default::default()
+            }
+        );
         s.trust("pal@x.test").unwrap();
-        assert_eq!(s, Senders { blocked: vec![], safe: vec!["pal@x.test".into()] });
+        assert_eq!(
+            s,
+            Senders {
+                blocked: vec![],
+                safe: vec!["pal@x.test".into()],
+                ..Default::default()
+            }
+        );
         assert_eq!(s.block(""), Err(NO_ADDRESS));
         assert_eq!(s.trust("@x.test"), Err(NO_ADDRESS));
     }
@@ -737,20 +886,39 @@ mod tests {
     #[test]
     fn an_address_entry_is_an_exception_to_its_domain_and_never_removes_it() {
         // Blocking one address in a safe domain keeps the domain safe.
-        let mut s = Senders { blocked: vec![], safe: vec!["@example.com".into()] };
+        let mut s = Senders {
+            blocked: vec![],
+            safe: vec!["@example.com".into()],
+            ..Default::default()
+        };
         s.block("bad@example.com").unwrap();
-        assert_eq!(s, Senders { blocked: vec!["bad@example.com".into()], safe: vec!["@example.com".into()] });
+        assert_eq!(s, Senders { blocked: vec!["bad@example.com".into()], safe: vec!["@example.com".into()], ..Default::default() });
         assert!(s.is_blocked("bad@example.com"), "the address beats its safe domain");
         assert!(s.is_safe("good@example.com") && !s.is_blocked("good@example.com"));
         assert!(s.is_safe("x@mail.example.com"));
         // Trusting one address in a blocked domain keeps the domain blocked.
-        let mut s = Senders { blocked: vec!["@spam.test".into()], safe: vec![] };
+        let mut s = Senders {
+            blocked: vec!["@spam.test".into()],
+            safe: vec![],
+            ..Default::default()
+        };
         s.trust("friend@spam.test").unwrap();
-        assert_eq!(s, Senders { blocked: vec!["@spam.test".into()], safe: vec!["friend@spam.test".into()] });
+        assert_eq!(
+            s,
+            Senders {
+                blocked: vec!["@spam.test".into()],
+                safe: vec!["friend@spam.test".into()],
+                ..Default::default()
+            }
+        );
         assert!(s.is_safe("friend@spam.test") && !s.is_blocked("friend@spam.test"));
         assert!(s.is_blocked("other@spam.test"));
         // At the same level safe beats blocked.
-        let both = Senders { blocked: vec!["a@x.test".into(), "@y.test".into()], safe: vec!["a@x.test".into(), "@y.test".into()] };
+        let both = Senders {
+            blocked: vec!["a@x.test".into(), "@y.test".into()],
+            safe: vec!["a@x.test".into(), "@y.test".into()],
+            ..Default::default()
+        };
         assert!(both.is_safe("a@x.test") && !both.is_blocked("a@x.test"));
         assert!(both.is_safe("b@y.test") && !both.is_blocked("b@y.test"));
     }
@@ -758,13 +926,17 @@ mod tests {
     #[test]
     fn a_full_list_refuses_a_new_entry_and_changes_neither_list() {
         let full = |prefix: &str| (0..MAX_ENTRIES).map(|i| format!("{prefix}{i}@full.test")).collect::<Vec<_>>();
-        let mut s = Senders { blocked: full("b"), safe: vec!["pal@x.test".into()] };
+        let mut s = Senders { blocked: full("b"), safe: vec!["pal@x.test".into()], ..Default::default() };
         let before = s.clone();
         assert_eq!(s.block("pal@x.test"), Err(BLOCKED_FULL));
         assert_eq!(s, before, "the safe entry stays when the block can't be kept");
         s.block("b7@full.test").unwrap();
         assert_eq!(s, before, "an address already blocked needs no room");
-        let mut s = Senders { blocked: vec!["pal@x.test".into()], safe: full("s") };
+        let mut s = Senders {
+            blocked: vec!["pal@x.test".into()],
+            safe: full("s"),
+            ..Default::default()
+        };
         let before = s.clone();
         assert_eq!(s.trust("pal@x.test"), Err(SAFE_FULL));
         assert_eq!(s, before);
@@ -792,7 +964,11 @@ mod tests {
 
     #[test]
     fn sync_moves_blocked_mail_last_and_safe_mail_never() {
-        let s = Senders { blocked: vec!["bad@x.test".into(), "pal@x.test".into()], safe: vec!["pal@x.test".into()] };
+        let s = Senders {
+            blocked: vec!["bad@x.test".into(), "pal@x.test".into()],
+            safe: vec!["pal@x.test".into()],
+            ..Default::default()
+        };
         let rule_move = json!({"type":"move","value":"Archive"});
         let to_junk = filter(vec![rule_move.clone()], &from("BAD@x.test"), &s, Some("J"), false);
         assert_eq!(to_junk, (vec![rule_move.clone(), move_to("J", None)], true));
@@ -896,7 +1072,11 @@ mod tests {
             assert_eq!(Senders::parse(raw), ["user.name@sub.example.com"], "{raw}");
             assert_eq!(sender(&from(raw)), "user.name@sub.example.com", "{raw}");
         }
-        let s = Senders { blocked: vec!["user.name@sub.example.com".into()], safe: vec![] };
+        let s = Senders {
+            blocked: vec!["user.name@sub.example.com".into()],
+            safe: vec![],
+            ..Default::default()
+        };
         assert!(s.is_blocked("  <User.Name@Sub.Example.COM> "));
         assert!(s.is_blocked("mailto:User.Name@Sub.Example.COM"));
     }
@@ -934,7 +1114,11 @@ mod tests {
 
     #[test]
     fn spare_safe_recognizes_graph_junkemail_alias() {
-        let s = Senders { blocked: vec![], safe: vec!["friend@x.test".into()] };
+        let s = Senders {
+            blocked: vec![],
+            safe: vec!["friend@x.test".into()],
+            ..Default::default()
+        };
         let mut actions = vec![
             json!({"type":"flag"}),
             json!({"type":"move","value":"junkemail"}),
@@ -965,7 +1149,7 @@ mod tests {
     fn paged_senders_rejects_overflow_and_defers_cross_list_removal() {
         let blocked: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("b{i}@spam.test")).collect();
         let safe: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("s{i}@safe.test")).collect();
-        let mut paged = PagedSenders::new(&Senders { blocked, safe }, 5);
+        let mut paged = PagedSenders::new(&Senders { blocked, safe, ..Default::default() }, 5);
         let original = paged.clone();
         // Adding one more unique entry to page 0 of a full blocked list fails
         // with BLOCKED_FULL and leaves PagedSenders untouched (no tail truncation).
@@ -988,6 +1172,7 @@ mod tests {
             &Senders {
                 blocked: vec!["overlap@x.test".into(), "stay@x.test".into()],
                 safe: vec![],
+                ..Default::default()
             },
             1,
         );
@@ -1002,7 +1187,12 @@ mod tests {
     fn r2_confusable_addresses_never_match_safe_but_still_match_blocked() {
         let senders = Senders {
             blocked: vec!["bad@evil.test".into(), "@blocked.test".into()],
-            safe: vec!["alice@safe.test".into(), "kate@safe.test".into(), "@safe.test".into()],
+            safe: vec![
+                "alice@safe.test".into(),
+                "kate@safe.test".into(),
+                "@safe.test".into(),
+            ],
+            ..Default::default()
         };
 
         // Trust (safe senders / safe domains): MUST NEVER match addresses with hidden or look-alike chars!
@@ -1048,6 +1238,7 @@ mod tests {
         let mixed = Senders {
             blocked: vec!["@evil.test".into()],
             safe: vec!["friend@evil.test".into()],
+            ..Default::default()
         };
         assert!(mixed.is_safe("friend@evil.test"));
         assert!(!mixed.is_safe("f\u{200B}riend@evil.test"));
@@ -1123,6 +1314,7 @@ mod tests {
         let senders = Senders {
             blocked: vec!["bad@evil.test".into()],
             safe: vec![],
+            ..Default::default()
         };
         let (acts, moved) = filter(vec![], &incoming_msg, &senders, Some("junk"), false);
         assert!(moved, "T1: junk::filter must move b\\u{{200B}}ad@evil.test to Junk");
@@ -1176,6 +1368,7 @@ mod tests {
         let saved = Senders {
             safe: vec!["straße@example.de".into()],
             blocked: vec!["ışık@example.tr".into()],
+            ..Default::default()
         };
         store.set_junk_senders(&acct, &saved).unwrap();
         let loaded = store.junk_senders(&acct).unwrap();

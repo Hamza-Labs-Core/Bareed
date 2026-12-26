@@ -6244,8 +6244,15 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"aliases":saved,"version":version}));
         }
         // The blocked and safe senders lists, from the account's settings.
+        "unsubscribe" => {
+            let msg = s.record(account, "Mail", &id)?;
+            let target = crate::junk::newsletter::destination(&msg)
+                .filter(|d| req["review"] == d.fingerprint())
+                .ok_or(crate::i18n::tr(crate::junk::newsletter::CHANGED))?;
+            return Ok(json!({"ok":true,"status":target.execute()?}));
+        }
         "junk-senders" => {
-            let senders = if b["blocked"].is_array() || b["safe"].is_array() {
+            let mut senders = if b["blocked"].is_array() || b["safe"].is_array() {
                 let text = |v: &Value| {
                     v.as_array()
                         .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
@@ -6256,6 +6263,14 @@ pub(crate) fn run_with_clock(
                 crate::junk::Senders::from_text(&val(b, "/blocked"), &val(b, "/safe"))
             };
             let expected = b["version"].as_u64();
+            if let Some(policy) = b.get("policy") {
+                senders.policy = serde_json::from_value(policy.clone())?;
+                senders.policy.lists =
+                    crate::junk::Policy::parse_lists(&senders.policy.lists.join("\n"))
+                        .map_err(crate::i18n::tr)?;
+            } else {
+                senders.policy = s.junk_senders(account)?.policy;
+            }
             let version = s.set_junk_senders_checked(account, &senders, expected)?;
             return Ok(json!({"ok":true,"junk":senders,"version":version,"status":crate::i18n::tr("Junk email settings saved.")}));
         }

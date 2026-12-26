@@ -341,7 +341,9 @@ pub(crate) struct Found {
 }
 
 /// What a rule does here besides sending.
-struct Acts {
+struct Acts<'a> {
+    store: &'a Store,
+    account: &'a str,
     actions: Vec<Value>,
     destination: String,
     sends: bool,
@@ -368,11 +370,19 @@ enum Step {
     Again,
 }
 
-impl Acts {
+impl Acts<'_> {
     /// The actions for `msg`: a trusted sender's mail never goes to Junk.
     fn on(&self, msg: &Value) -> Vec<Value> {
         let mut actions = self.actions.clone();
-        crate::junk::spare_safe(&mut actions, msg, &self.senders, &self.junk);
+        let contact = self.senders.policy.contacts
+            && self
+                .store
+                .is_contact(
+                    self.account,
+                    crate::junk::RawSender::from_message(msg).as_raw(),
+                )
+                .unwrap_or(false);
+        crate::junk::spare_known(&mut actions, msg, &self.senders, &self.junk, contact);
         actions
     }
 }
@@ -385,7 +395,7 @@ fn seen(bytes: &[u8]) -> u64 {
 }
 
 impl Store {
-    fn acts(&self, account: &str, config: &Value, rule: &Value) -> Result<Acts> {
+    fn acts<'a>(&'a self, account: &'a str, config: &Value, rule: &Value) -> Result<Acts<'a>> {
         let all = rule["actions"].as_array().cloned().unwrap_or_default();
         let sends = all.iter().any(crate::rules::is_send_action);
         let actions: Vec<Value> = all
@@ -400,6 +410,8 @@ impl Store {
             .collect();
         let destination = crate::rules::move_destination(rule).unwrap_or("").to_owned();
         Ok(Acts {
+            store: self,
+            account,
             actions,
             destination,
             sends,
@@ -528,7 +540,15 @@ impl Store {
     }
 
     /// Whether `rule` acts on `msg` as it is now, before keeping the latest.
-    fn rule_fits(rule: &Value, acts: &Acts, pick: &Pick, folders: &HashSet<String>, id: &str, msg: &Value, now: i64) -> bool {
+    fn rule_fits(
+        rule: &Value,
+        acts: &Acts<'_>,
+        pick: &Pick,
+        folders: &HashSet<String>,
+        id: &str,
+        msg: &Value,
+        now: i64,
+    ) -> bool {
         pick.only.as_ref().is_none_or(|ids| ids.contains(id))
             && msg["folder"].as_str().is_some_and(|f| folders.contains(f))
             && msg["folder"] != acts.destination.as_str()
@@ -551,7 +571,14 @@ impl Store {
     /// preview, Sweep, "run now" and automatic pass asks here or in
     /// [`Self::apply_rule`], by the same checks, so what is counted is what
     /// is changed.
-    fn rule_picks(&self, account: &str, rule: &Value, acts: &Acts, pick: &Pick, now: i64) -> Result<(Vec<Found>, Vec<Found>)> {
+    fn rule_picks(
+        &self,
+        account: &str,
+        rule: &Value,
+        acts: &Acts<'_>,
+        pick: &Pick,
+        now: i64,
+    ) -> Result<(Vec<Found>, Vec<Found>)> {
         // Which ones are the latest is asked of all the mail, not only of
         // what a preview counted.
         let every = Pick { folders: vec![], read: pick.read, only: None, earlier: pick.earlier, look: None };
