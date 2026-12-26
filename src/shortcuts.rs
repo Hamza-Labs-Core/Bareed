@@ -129,6 +129,11 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     if escape && (c.typing || c.searching) {
         return Some("Clear search");
     }
+    // F6 / Shift+F6 (and Ctrl+F6 / Ctrl+Shift+F6) cycle panes even while focus
+    // is inside the search box, matching Outlook.
+    if is(p.text, Key::F6) && !p.alt {
+        return Some(if p.shift { "Previous pane" } else { "Next pane" });
+    }
     // Typing in the search box keeps every other key for the text.
     if c.typing {
         return None;
@@ -270,7 +275,7 @@ pub fn fits_a_draft(command: &str) -> bool {
         command,
         "Help" | "Close help" | "Search" | "Refresh" | "Zoom in" | "Zoom out" | "Reset zoom" | "Print"
             | "Cancel" | "Send" | "Compose" | "New" | "New event" | "Reply" | "Reply all" | "Forward"
-            | "Mail" | "Calendar" | "People" | "Tasks"
+            | "Mail" | "Calendar" | "People" | "Tasks" | "Next pane" | "Previous pane"
     )
 }
 /// Ctrl+N makes a new item of the kind shown, like Outlook.
@@ -334,6 +339,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k("Ctrl+L / E / R"), tr("Align left, center, right (in compose)")),
         (k("Ctrl+Space"), tr("Clear formatting (in compose)")),
         ("Esc".into(), tr("Close the dialog, clear the selection, or leave search")),
+        ("F6 / Shift+F6".into(), tr("Switch between panes")),
         ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
@@ -670,5 +676,39 @@ mod tests {
             compose_command(Press { text: &key(Key::Return), ctrl: true, shift: false, alt: false }, false),
             Some("Send")
         );
+    }
+
+    #[test]
+    fn f6_cycles_panes_even_while_typing_and_is_documented_in_help() {
+        let f6 = key(Key::F6);
+        let mail = Context {
+            mode: "Mail",
+            form: "",
+            typing: false,
+            searching: false,
+            selecting: false,
+            help: false,
+            mac: false,
+        };
+        let typing = Context { typing: true, ..mail };
+        assert_eq!(
+            command(Press { text: &f6, ctrl: false, shift: false, alt: false }, &mail),
+            Some("Next pane")
+        );
+        assert_eq!(
+            command(Press { text: &f6, ctrl: false, shift: true, alt: false }, &mail),
+            Some("Previous pane")
+        );
+        assert_eq!(
+            command(Press { text: &f6, ctrl: true, shift: false, alt: false }, &typing),
+            Some("Next pane")
+        );
+        assert_eq!(
+            command(Press { text: &f6, ctrl: true, shift: true, alt: false }, &typing),
+            Some("Previous pane")
+        );
+        assert!(fits_a_draft("Next pane"));
+        assert!(fits_a_draft("Previous pane"));
+        assert!(help(false).iter().any(|(k, _)| k.contains("F6")));
     }
 }

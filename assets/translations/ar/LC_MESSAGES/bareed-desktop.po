@@ -8613,3 +8613,9 @@ msgstr "ذكرت مرفقًا، لكن لا يوجد ملف مرفق."
 
 msgid "Sending to {0} recipients"
 msgstr "الإرسال إلى {0} مستلمًا"
+
+msgid "Switch between panes"
+msgstr "التبديل بين الأجزاء"
+
+msgid "Message list"
+msgstr "قائمة الرسائل"
