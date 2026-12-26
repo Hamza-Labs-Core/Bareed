@@ -1129,6 +1129,8 @@ export component Desktop inherits Window {
     in property <[string]> account-names;
     in property <[color]> account-colors;
     in property <[int]> account-unread;
+    in property <bool> combined-inbox;
+    in property <int> combined-unread;
     in property <int> active-account;
     pure function account-accent(i: int) -> color {
         if (i < 0 || i >= account-colors.length) { return Colors.accent; }
@@ -2530,7 +2532,7 @@ export component Desktop inherits Window {
     // Rust works out from the query. Always stored as canonical keys; UI labels
     // are translated via tr-search-scope / tr-filter-date.
     in-out property <string> search-scope: "This folder";
-    property <bool> searches-everywhere: root.mode == "Mail" && root.search != "" && root.search-scope == "All mailboxes";
+    property <bool> searches-everywhere: root.combined-inbox || (root.mode == "Mail" && root.search != "" && root.search-scope == "All mailboxes");
     // The searches kept in the folder pane, and the one shown (-1 for none).
     in property <[string]> saved-searches;
     in property <int> saved-search-at: -1;
@@ -3376,7 +3378,7 @@ export component Desktop inherits Window {
                             }
                             if root.favorites-open: VerticalLayout { spacing:2px;
                                 for f[i] in root.favorites: favrow := Rectangle { height:32px; border-radius:6px;
-                                    property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
+                                    property <bool> is-selected: !root.combined-inbox && root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                     property <bool> drop-hit: fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                     changed drop-hit => { if (self.drop-hit) { root.drop-on = "favorite:" + i; } else if (root.drop-on == "favorite:" + i) { root.drop-on = ""; } }
                                     property <bool> is-cursor: fkeys.has-focus && root.folder-at == 1 + i;
@@ -3429,7 +3431,7 @@ export component Desktop inherits Window {
                             Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
                             for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
-                                property <bool> is-selected: root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
+                                property <bool> is-selected: !root.combined-inbox && root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                 property <int> at: 1 + (root.favorites-open ? root.favorites.length : 0) + i;
                                 property <bool> drop-hit: root.drag-from != "folder:" + i && fkeys.drag-in-view && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                 changed drop-hit => { if (self.drop-hit) { root.drop-on = "folder:" + i; } else if (root.drop-on == "folder:" + i) { root.drop-on = ""; } }
@@ -3492,12 +3494,20 @@ export component Desktop inherits Window {
                     }
                     }
                     Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
+                    if root.mode == "Mail" && root.account-names.length > 1: Action {
+                        height: 34px; preserve-focus: root.keys-in-draft;
+                        text: @tr("{}, {} unread", @tr("All inboxes"), root.combined-unread);
+                        hint: @tr("All inboxes") + (Toolbar.mac ? " (Cmd+Shift+I)" : " (Ctrl+Shift+I)");
+                        show-tip: true; checkable: true; checked: root.combined-inbox;
+                        selected: root.combined-inbox;
+                        trigger => { root.kb-nav = false; root.cmd("All inboxes"); }
+                    }
                     ScrollView { content-width: self.visible-width; outside: 12px; height: min(144px, root.account-names.length * 36px);
                         VerticalLayout { alignment: start; spacing: 2px;
                             for name[i] in root.account-names: mailbox := Rectangle {
                                 height: 34px; border-radius: 6px;
                                 property <int> unread: i < root.account-unread.length ? root.account-unread[i] : 0;
-                                property <bool> active: i == root.active-account;
+                                property <bool> active: !root.combined-inbox && i == root.active-account;
                                 Action { preserve-focus: root.keys-in-draft;
                                     width: parent.width; height: parent.height; selected: mailbox.active;
                                     hint: @tr("Switch to {}", name); show-tip: true;
@@ -3528,7 +3538,8 @@ export component Desktop inherits Window {
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
-                            Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
+                            Label { text: root.heading; font-weight: 700; font-size: 15px; horizontal-stretch: 1;
+                                accessible-role: text; accessible-label: root.heading; accessible-live-region: polite; }
                             if root.mode=="Mail" && root.has-account && root.search != "": Action { preserve-focus: root.keys-in-draft;
                                 focus-id: "Save search"; enabled: !Modal.open; height: 28px; width: 30px;
                                 icon: Icons.starred; selected: root.saved-search-at >= 0;
@@ -4122,7 +4133,10 @@ export component Desktop inherits Window {
                                 accessible-item-count: root.mode == "Rules" ? root.rule-sources.length : root.rows.length;
                                 accessible-checkable: root.mode == "Mail";
                                 accessible-checked: root.mode == "Mail" && mailrow.row-selected;
-                                accessible-description: root.mode == "Mail" ? mailrow.status-tags : "";
+                                property <int> source-index: r.mailbox >= 0 ? r.mailbox : root.active-account;
+                                accessible-description: root.mode == "Mail" ?
+                                    (root.combined-inbox && self.source-index >= 0 && self.source-index < root.account-names.length
+                                        ? root.account-names[self.source-index] + self.separator : "") + mailrow.status-tags : "";
                                 accessible-label: root.mode == "Mail" ? (
                                     mailrow.is-cursor ? (
                                         mailrow.row-selected ? @tr("{}, selected, focus cursor", mailrow.base-accessible-label)
