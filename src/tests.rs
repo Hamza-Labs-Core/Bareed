@@ -1109,7 +1109,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
             ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
                 assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
-                assert!(query.contains("body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone"), "{query}");
+                assert!(query.contains("body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone,onlineMeeting"), "{query}");
                 assert!(query.contains(",type,originalStart"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
                 let value: Vec<Value> = events.values().cloned().collect();
@@ -1953,7 +1953,19 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     }
     assert!(writes(&log).is_empty());
 
-    // Edit and delete go to the calendar that holds the event.
+    // An attendee cannot reschedule. Switch the fixture to the organizer's
+    // copy to check that edit and delete target the correct calendars.
+    let mut organizer = s.record(&id, "calendar", "w1").unwrap();
+    assert_eq!(organizer["isOrganizer"], false);
+    assert!(jobs::execute(
+        &s,
+        &id,
+        json!({"op":"item","kind":"calendar","body":{"id":"w1","title":"Moved",
+        "start":"2026-12-14T11:00:00Z","end":"2026-12-14T12:00:00Z"}})
+    )
+    .is_err());
+    organizer["isOrganizer"] = json!(true);
+    s.save_item(&id, "calendar", organizer).unwrap();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"w1","title":"Moved","start":"2026-12-14T11:00:00Z","end":"2026-12-14T12:00:00Z"}})).unwrap();
     jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"f1"})).unwrap();
     let sent: Vec<(String, String)> = writes(&log).into_iter().map(|w| (w.0, w.1)).collect();
@@ -1975,6 +1987,47 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     // Removing the mailbox forgets its calendars and choices.
     jobs::execute(&s, &id, json!({"op":"remove-account"})).unwrap();
     assert!(s.calendars(&id).unwrap().is_empty() && s.hidden_calendars(&id).unwrap().is_empty());
+}
+
+#[test]
+fn outlook_cancel_posts_the_note_once_and_checks_permissions_before_writing() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("POST", "/v1.0/me/events/meeting/cancel") => (202, Value::Null),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let request =
+        json!({"op":"remove-item","kind":"calendar","id":"meeting","body":{"cancelNote":"See you next week"}});
+    let mut event = json!({"id":"meeting","calendarId":"team","subject":"Sync","isOrganizer":false,
+        "attendees":[{"emailAddress":{"address":"ann@example.test"}}]});
+    s.save_item(&id, "calendar", event.clone()).unwrap();
+    assert!(jobs::execute(&s, &id, request.clone()).is_err());
+    event["isOrganizer"] = json!(true);
+    s.save_item(&id, "calendar", event).unwrap();
+    s.set_calendars(&id, &json!([{"id":"team","canEdit":false}])).unwrap();
+    assert!(jobs::execute(
+        &s,
+        &id,
+        json!({"op":"item","kind":"calendar","body":{"id":"meeting","title":"Sync",
+        "start":"2027-01-10T10:00:00Z","end":"2027-01-10T12:00:00Z"}})
+    )
+    .is_err());
+    assert!(jobs::execute(&s, &id, request.clone()).is_err());
+    assert!(writes(&log).is_empty());
+    s.set_calendars(&id, &json!([{"id":"team","canEdit":true}])).unwrap();
+    jobs::execute(&s, &id, request.clone()).unwrap();
+    assert!(jobs::execute(&s, &id, request).is_err());
+    assert_eq!(
+        writes(&log),
+        [(
+            "POST".to_owned(),
+            "/v1.0/me/events/meeting/cancel".to_owned(),
+            json!({"comment":"See you next week"})
+        )]
+    );
+    assert!(s.record(&id, "calendar", "meeting").is_err());
 }
 
 #[test]

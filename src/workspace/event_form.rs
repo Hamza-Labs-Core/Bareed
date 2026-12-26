@@ -9,14 +9,6 @@ const OPTIONAL: &str = "Optional attendees";
 pub(super) const AGENDA: &str = "Agenda (Markdown: **bold**, [link](https://…))";
 const START_ZONE: &str = "Start time zone";
 const END_ZONE: &str = "End time zone";
-const AVAILABILITY: [(&str, &str); 5] = [
-    ("free", "Free"),
-    ("tentative", "Tentative"),
-    ("busy", "Busy"),
-    ("oof", "Away"),
-    ("workingElsewhere", "Working elsewhere"),
-];
-
 fn zone_field(label: &str, current: &str, empty: Option<&'static str>) -> Field {
     let mut names = crate::zones::names();
     if !current.is_empty() && !names.iter().any(|s| s == current) {
@@ -70,7 +62,85 @@ fn minutes(label: &str, values: &[i64], current: i64) -> Field {
     choose_mapped_value(label, &choices, &current.to_string())
 }
 
+/// Drag in the displayed calendar zone, then show each boundary in its
+/// original zone. A day move preserves elapsed time across DST transitions.
+pub(super) fn moved_times(v: &Value, days: i32, minutes: i32) -> Result<(Boundary, Boundary)> {
+    let invalid = tr("Check the event's dates.");
+    let (mut start, mut end) = editor::boundaries(v).ok_or(invalid)?;
+    let shift = Duration::days(i64::from(days));
+    if v["isAllDay"] == true {
+        start.wall = start.wall.checked_add_signed(shift).ok_or(invalid)?;
+        end.wall = end
+            .wall
+            .checked_add_signed(shift - Duration::days(1))
+            .ok_or(invalid)?;
+    } else {
+        let from = start.instant().ok_or(invalid)?;
+        let duration = end.instant().ok_or(invalid)? - from + Duration::minutes(i64::from(minutes));
+        if duration <= Duration::zero() {
+            return Err(tr("End must follow start.").into());
+        }
+        if days != 0 {
+            let viewer = editor::viewer();
+            let shown = crate::zones::wall_clock_in(from, &viewer).ok_or(invalid)?;
+            let moved =
+                crate::zones::instant_in(shown.checked_add_signed(shift).ok_or(invalid)?, &viewer)
+                    .ok_or(invalid)?;
+            start.wall = crate::zones::wall_clock(moved, &start.zone).ok_or(invalid)?;
+        }
+        end = start.shifted(duration, &end.zone).ok_or(invalid)?;
+    }
+    Ok((start, end))
+}
+
 impl Workspace {
+    pub(super) fn prefill_times(&mut self, start: Boundary, end: Boundary, ui: &Desktop) {
+        let p = editor::preferences();
+        for (i, field) in [
+            (1, day_field("Start date", start.wall.date(), &p)),
+            (2, clock_field("Start time", start.wall, &p)),
+            (3, day_field("End date", end.wall.date(), &p)),
+            (4, clock_field("End time", end.wall, &p)),
+            (8, zone_field(START_ZONE, &start.zone, None)),
+            (9, zone_field(END_ZONE, &end.zone, None)),
+        ] {
+            self.fields[i] = field;
+        }
+        ui.set_fields(model(self.fields.clone()));
+    }
+
+    pub(super) fn copy_event_fields(&mut self, v: &Value, ui: &Desktop) -> Result<()> {
+        // Keep the new event's calendar choices and blank baseline. A duplicate
+        // never carries over invitations or response state.
+        let (start, end) = moved_times(v, 0, 0)?;
+        self.prefill_times(start, end, ui);
+        let lead = if v["isReminderOn"] == true {
+            v["reminderMinutesBeforeStart"].as_i64().unwrap_or(-1)
+        } else {
+            -1
+        };
+        self.fields[7] = reminder("Reminder", lead);
+        for (label, key) in [("Privacy", "sensitivity"), ("Availability", "showAs")] {
+            if let (Some(i), Some(value)) = (
+                self.fields.iter().position(|f| f.key == label),
+                v[key].as_str(),
+            ) {
+                self.edit_field(i, value.into(), ui);
+            }
+        }
+        self.fields[0].value = crate::bidi::strip_bidi_controls(&val(v, "/subject")).into();
+        self.fields[5].value =
+            crate::bidi::strip_bidi_controls(&val(v, "/location/displayName")).into();
+        if v["isAllDay"] == true {
+            self.edit_field(6, "Yes".into(), ui);
+        }
+        if let Some(field) = self.fields.iter_mut().find(|f| f.key == AGENDA) {
+            field.value = editor::agenda(v).into();
+        }
+        ui.set_fields(model(self.fields.clone()));
+        Ok(())
+    }
+
     pub(super) fn event_fields(&mut self, v: &Value) -> Result<Vec<Field>> {
         let p = editor::preferences();
         let (day, hour) = self
@@ -129,26 +199,25 @@ impl Workspace {
             fields.push(field(INVITE, required.clone()));
             fields.push(field(OPTIONAL, optional.clone()));
         }
-        let show = v["showAs"]
-            .as_str()
-            .filter(|s| AVAILABILITY.iter().any(|a| a.0 == *s))
-            .unwrap_or("busy");
-        let choices: Vec<_> = AVAILABILITY
-            .iter()
-            .map(|(k, l)| (k.to_string(), tr(l).to_owned()))
-            .collect();
-        fields.push(choose_mapped_value("Availability", &choices, show));
-        let private = if v["sensitivity"] == "private" {
-            "Yes"
-        } else {
-            "No"
+        let mut option = |label: &str, key: &str, choices: &[(&str, &str)], default: &str| {
+            let selected = v[key]
+                .as_str()
+                .filter(|s| choices.iter().any(|a| a.0 == *s))
+                .unwrap_or(default);
+            let pairs = choices
+                .iter()
+                .map(|(k, l)| (k.to_string(), crate::i18n::tr_str(l)))
+                .collect::<Vec<_>>();
+            fields.push(choose_mapped_value(label, &pairs, selected));
+            selected.to_owned()
         };
-        fields.push(choose_value("Private", &["No", "Yes"], private.into()));
+        let show = option("Availability", "showAs", editor::AVAILABILITY, "busy");
+        let privacy = option("Privacy", "sensitivity", editor::PRIVACY, "normal");
         let agenda = editor::agenda(v);
         fields.push(multiline_field(AGENDA, agenda.clone()));
         self.draft_base = json!({
             "attendees": required, "optional": optional, "agenda": agenda,
-            "showAs": show, "private": private, "lead": lead, "times": time_keys(&fields)
+            "showAs": show, "sensitivity": privacy, "lead": lead, "times": time_keys(&fields)
         });
         Ok(fields)
     }
@@ -264,13 +333,9 @@ impl Workspace {
                 event["showAs"] = json!(show);
             }
         }
-        if let Some(private) = named("Private") {
-            if self.editing.is_empty() || self.draft_base["private"] != private {
-                event["sensitivity"] = json!(if private == "Yes" {
-                    "private"
-                } else {
-                    "normal"
-                });
+        if let Some(privacy) = named("Privacy") {
+            if self.editing.is_empty() || self.draft_base["sensitivity"] != privacy {
+                event["sensitivity"] = json!(privacy);
             }
         }
         if let Some(picked) = named("Calendar") {

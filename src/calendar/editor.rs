@@ -5,6 +5,21 @@ use chrono::{DateTime, Duration, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub const AVAILABILITY: &[(&str, &str)] = &[
+    ("free", "Free"),
+    ("tentative", "Tentative"),
+    ("busy", "Busy"),
+    ("oof", "Away"),
+    ("workingElsewhere", "Working elsewhere"),
+];
+
+pub const PRIVACY: &[(&str, &str)] = &[
+    ("normal", "Normal"),
+    ("private", "Private"),
+    ("personal", "Personal"),
+    ("confidential", "Confidential"),
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -246,8 +261,11 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
     if let Some(text) = b["agenda"].as_str() {
         value["body"] = json!({"contentType":"html","content":agenda_html(text)});
     }
-    for key in ["showAs", "sensitivity"] {
-        if b[key].is_string() {
+    for (key, allowed) in [("showAs", AVAILABILITY), ("sensitivity", PRIVACY)] {
+        if b[key]
+            .as_str()
+            .is_some_and(|s| allowed.iter().any(|a| a.0 == s))
+        {
             value[key] = b[key].clone();
         }
     }

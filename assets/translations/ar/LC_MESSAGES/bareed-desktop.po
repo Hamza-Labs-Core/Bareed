@@ -8790,6 +8790,117 @@ msgstr "نتائج البحث المعروضة: {}"
 msgid "This conversation"
 msgstr "هذه المحادثة"
 
+msgid "This event is read-only."
+msgstr "هذا الحدث للقراءة فقط."
+
+msgid "Only the meeting organizer can cancel."
+msgstr "لا يمكن إلغاء الاجتماع إلا من قِبل المنظّم."
+
+msgid "Event attached."
+msgstr "تم إرفاق الحدث."
+
+msgid "Event actions"
+msgstr "إجراءات الحدث"
+
+msgid "Reschedule"
+msgstr "إعادة الجدولة"
+
+msgid "Cancel meeting"
+msgstr "إلغاء الاجتماع"
+
+msgid "Undo move"
+msgstr "التراجع عن النقل"
+
+msgid "Duplicate event"
+msgstr "تكرار الحدث"
+
+msgid "Forward event"
+msgstr "إعادة توجيه الحدث"
+
+msgid "Join meeting"
+msgstr "الانضمام إلى الاجتماع"
+
+msgid "Note to attendees"
+msgstr "ملاحظة للحضور"
+
+msgid "Availability"
+msgstr "التوفر"
+
+msgid "Busy"
+msgstr "مشغول"
+
+msgid "Free"
+msgstr "متاح"
+
+msgid "Out of office"
+msgstr "خارج المكتب"
+
+msgid "Working elsewhere"
+msgstr "أعمل من مكان آخر"
+
+msgid "Could not queue the calendar change."
+msgstr "تعذّرت إضافة تغيير التقويم إلى قائمة الانتظار."
+
+msgid "Event saved."
+msgstr "تم حفظ الحدث."
+
+msgid "Meeting cancelled."
+msgstr "تم إلغاء الاجتماع."
+
+msgid "Calendar change queued."
+msgstr "تم وضع تغيير التقويم في قائمة الانتظار."
+
+msgid "Unsubscribe"
+msgstr "إلغاء الاشتراك"
+
+msgid "Destination"
+msgstr "الوجهة"
+
+msgid "Open in browser"
+msgstr "فتح في المتصفح"
+
+msgid "Open mail app"
+msgstr "فتح تطبيق البريد"
+
+msgid "Provider settings"
+msgstr "إعدادات المزوّد"
+
+msgid "The unsubscribe destination changed. Review the message again."
+msgstr "تغيّرت وجهة إلغاء الاشتراك. راجع الرسالة مجددًا."
+
+msgid "Could not unsubscribe. Check the destination and try again."
+msgstr "تعذّر إلغاء الاشتراك. تحقّق من الوجهة وحاول مجددًا."
+
+msgid "Unsubscribe request accepted."
+msgstr "قُبل طلب إلغاء الاشتراك."
+
+msgid "Destination opened. Finish unsubscribing there."
+msgstr "فُتحت الوجهة. أكمل إلغاء الاشتراك هناك."
+
+msgid "Check the destination. Continuing may confirm your email address to the sender."
+msgstr "تحقّق من الوجهة. قد تؤكّد المتابعة عنوان بريدك الإلكتروني للمرسل."
+
+msgid "Safe mailing list IDs (one per line)"
+msgstr "معرّفات القوائم البريدية الآمنة (واحد في كل سطر)"
+
+msgid "Trust contacts for junk filtering"
+msgstr "الوثوق بجهات الاتصال عند تصفية البريد غير الهام"
+
+msgid "Move all other senders to Junk"
+msgstr "نقل رسائل جميع المرسلين الآخرين إلى البريد غير الهام"
+
+msgid "These lists are local to Bareed. Manage server lists in your provider’s webmail settings. Addresses override domains."
+msgstr "هذه القوائم محلية في بريد. أدِر قوائم الخادم من إعدادات بريد الويب لدى المزوّد. للعناوين أولوية على النطاقات."
+
+msgid "Enter a valid mailing list ID, such as news.example.org."
+msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.example.org."
+
+msgid "Could not open provider settings."
+msgstr "تعذّر فتح إعدادات المزوّد."
+
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"
+
 msgid "Calendar settings"
 msgstr "إعدادات التقويم"
 
@@ -8808,20 +8919,8 @@ msgstr "المنطقة الزمنية للانتهاء"
 msgid "Agenda (Markdown: **bold**, [link](https://…))"
 msgstr "جدول الأعمال (ماركداون: **عريض**، [رابط](https://…))"
 
-msgid "Availability"
-msgstr "التوفر"
-
-msgid "Free"
-msgstr "متاح"
-
-msgid "Busy"
-msgstr "مشغول"
-
 msgid "Away"
 msgstr "بالخارج"
-
-msgid "Working elsewhere"
-msgstr "أعمل من مكان آخر"
 
 msgid "Start date"
 msgstr "تاريخ البدء"
@@ -8930,51 +9029,3 @@ msgstr "م"
 
 msgid "Week {}"
 msgstr "الأسبوع {}"
-
-msgid "Unsubscribe"
-msgstr "إلغاء الاشتراك"
-
-msgid "Destination"
-msgstr "الوجهة"
-
-msgid "Open in browser"
-msgstr "فتح في المتصفح"
-
-msgid "Open mail app"
-msgstr "فتح تطبيق البريد"
-
-msgid "Provider settings"
-msgstr "إعدادات المزوّد"
-
-msgid "The unsubscribe destination changed. Review the message again."
-msgstr "تغيّرت وجهة إلغاء الاشتراك. راجع الرسالة مجددًا."
-
-msgid "Could not unsubscribe. Check the destination and try again."
-msgstr "تعذّر إلغاء الاشتراك. تحقّق من الوجهة وحاول مجددًا."
-
-msgid "Unsubscribe request accepted."
-msgstr "قُبل طلب إلغاء الاشتراك."
-
-msgid "Destination opened. Finish unsubscribing there."
-msgstr "فُتحت الوجهة. أكمل إلغاء الاشتراك هناك."
-
-msgid "Check the destination. Continuing may confirm your email address to the sender."
-msgstr "تحقّق من الوجهة. قد تؤكّد المتابعة عنوان بريدك الإلكتروني للمرسل."
-
-msgid "Safe mailing list IDs (one per line)"
-msgstr "معرّفات القوائم البريدية الآمنة (واحد في كل سطر)"
-
-msgid "Trust contacts for junk filtering"
-msgstr "الوثوق بجهات الاتصال عند تصفية البريد غير الهام"
-
-msgid "Move all other senders to Junk"
-msgstr "نقل رسائل جميع المرسلين الآخرين إلى البريد غير الهام"
-
-msgid "These lists are local to Bareed. Manage server lists in your provider’s webmail settings. Addresses override domains."
-msgstr "هذه القوائم محلية في بريد. أدِر قوائم الخادم من إعدادات بريد الويب لدى المزوّد. للعناوين أولوية على النطاقات."
-
-msgid "Enter a valid mailing list ID, such as news.example.org."
-msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.example.org."
-
-msgid "Could not open provider settings."
-msgstr "تعذّر فتح إعدادات المزوّد."

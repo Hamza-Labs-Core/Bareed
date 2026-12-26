@@ -555,6 +555,7 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
         && now.iter().all(|p| before.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address) && o.kind == p.kind));
     // Saved again after an unclear delivery, it goes to everyone once more.
     let news = !now.is_empty() && !(old["unclear"] != true && same && gone.is_empty() && now.iter().all(|p| named(&before, p)));
+    let note = if remove { val(event, "/cancelNote") } else { String::new() };
     let deliver = |event: &Value, people: &[Person], cancel: bool| -> Result<Option<String>> {
         let subject: String = val(event, "/subject").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let title = match (cancel, sequence) {
@@ -564,7 +565,7 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
         };
         let text = ics::organize(event, &me, people, cancel, Utc::now()).ok_or(crate::i18n::tr("Check the event's dates."))?;
         let to = people.iter().map(|p| p.address.as_str()).collect::<Vec<_>>().join(", ");
-        let draft = json!({"to":to,"cc":"","bcc":"","subject":title.clone(),"body":title,"fromAddress":me.address});
+        let draft = json!({"to":to,"cc":"","bcc":"","subject":title.clone(),"body":if note.is_empty() { title } else { format!("{title}\n\n{note}") },"fromAddress":me.address});
         let sent = send(s, account, config, draft, if cancel { "CANCEL" } else { "REQUEST" }, text)?;
         Ok(sent["warning"].as_str().map(str::to_owned))
     };
@@ -577,6 +578,7 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
         }
         let mut last = old.clone();
         last["sequence"] = json!(sequence);
+        last["cancelNote"] = json!(note);
         match deliver(&last, &gone, true) {
             Err(e) if told || e.to_string().contains(crate::provider::smtp::REFUSED_ALL) => {
                 let names = gone.iter().map(|p| crate::bidi::isolate_ltr(&p.address)).collect::<Vec<_>>().join(crate::i18n::tr(", "));

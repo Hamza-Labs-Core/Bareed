@@ -718,6 +718,7 @@ pub struct Workspace {
     cal_range_view: Option<CalendarView>,
     cal_scroll_needed: bool,
     pending_cal_selection: Option<String>,
+    last_move: Option<(String, String, calendar::Event, String, String)>,
     new_event_slot: Option<(NaiveDate, u32)>,
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
@@ -1060,6 +1061,7 @@ impl Workspace {
             cal_range_view: None,
             cal_scroll_needed: true,
             pending_cal_selection: None,
+            last_move: None,
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
@@ -3316,6 +3318,11 @@ impl Workspace {
         self.navigate("Mail", ui)
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
+        self.navigate_mail_view(section, false, ui)
+    }
+
+    fn navigate_mail_view(&mut self, section: &str, combined: bool, ui: &Desktop) -> Result<()> {
+        ui.set_combined_inbox(combined);
         self.view_version += 1;
         // Sources folded shut stay so, and the page size chosen stays, for
         // the session.
@@ -3409,6 +3416,7 @@ impl Workspace {
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
         ui.set_cat_menu_open(false);
+        ui.set_cal_actions(strings(&[]));
         sync_tools(ui, &["New event"]);
         self.redraw_mini_days(ui);
     }
@@ -3740,6 +3748,7 @@ impl Workspace {
                     .min(i32::MAX as u64) as i32
             })
             .collect();
+        ui.set_combined_unread(unread.iter().copied().fold(0, i32::saturating_add));
         if !ui.get_account_unread().iter().eq(unread.iter().copied()) {
             tracing::trace!("Refreshing mailbox badges");
             ui.set_account_unread(model(unread));
@@ -3846,7 +3855,11 @@ impl Workspace {
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
-        let in_inbox = self.in_inbox();
+        if !mail || self.accounts.len() < 2 || !ui.get_search().trim().is_empty() {
+            ui.set_combined_inbox(false);
+        }
+        let combined = ui.get_combined_inbox();
+        let in_inbox = self.in_inbox() && !combined;
         ui.set_is_inbox(in_inbox);
         ui.set_focused_enabled(self.focused_enabled);
         ui.set_inbox_tab(self.inbox_tab.clone().into());
@@ -3855,7 +3868,12 @@ impl Workspace {
             ui.set_other_unread(0);
         }
         ui.set_heading(
-            if mail || matches!(self.folder.as_str(), "@scheduled" | "@outbox") && self.section == "Drafts" {
+            if combined {
+                crate::i18n::tr("All inboxes").to_owned()
+            } else if mail
+                || matches!(self.folder.as_str(), "@scheduled" | "@outbox")
+                    && self.section == "Drafts"
+            {
                 folder
                     .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
                     .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
@@ -3912,15 +3930,25 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let reach = if mail { crate::search::reach(&ui.get_search_scope(), &query) } else { Default::default() };
+        let reach = if combined {
+            crate::search::Reach::Inboxes
+        } else if mail {
+            crate::search::reach(&ui.get_search_scope(), &query)
+        } else {
+            Default::default()
+        };
         // The results of every mailbox are listed by date.
-        let everywhere = self.searches_everywhere(ui);
+        let everywhere = combined || self.searches_everywhere(ui);
         let sort = if everywhere { Default::default() } else { self.mail_sort };
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
         // Search spans both Inbox tabs. Clearing it restores the selected tab.
-        let tab = if query.trim().is_empty() { self.active_tab() } else { None };
+        let tab = if !combined && query.trim().is_empty() {
+            self.active_tab()
+        } else {
+            None
+        };
         let sort_key = sort.encode();
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
@@ -3938,7 +3966,13 @@ impl Workspace {
         }
         let shown = format!("{selection_view}\u{1}{sort_key}");
         // Opening a result switches mailboxes, not the page of the results.
-        let base = if everywhere { format!("everywhere\u{1}{query}") } else { shown.clone() };
+        let base = if combined {
+            "inboxes".to_owned()
+        } else if everywhere {
+            format!("everywhere\u{1}{query}")
+        } else {
+            shown.clone()
+        };
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -3963,7 +3997,7 @@ impl Workspace {
             label,
             // Proton's All Mail and Starred are secondary views of the same
             // message, so they share the single-message indexes.
-            conversations: self.conversations && mail && !proton_view,
+            conversations: self.conversations && mail && !proton_view && !combined,
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -4506,6 +4540,44 @@ impl Workspace {
         } else if ui.get_cat_menu_open() {
             ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
         }
+        let mut actions = vec![];
+        if let Some(i) = picked.filter(|_| !expanded) {
+            let event = &events[i];
+            let writable = !calendars.iter().any(|c| c.id == event.calendar && !c.can_edit);
+            let can_move = writable
+                && self.selected["isOrganizer"] != false
+                && self.selected["isCancelled"] != true
+                && !self.selected["recurrence"].is_object()
+                && !self.selected["seriesMasterId"].is_string();
+            if can_move {
+                actions.extend(["Edit", "Reschedule"]);
+                if self.undo_event().is_some() {
+                    actions.push("Undo move");
+                }
+            }
+            actions.push("Duplicate event");
+            if self.connected() {
+                actions.push("Forward event");
+            }
+            if val(&self.selected, "/onlineMeeting/joinUrl").starts_with("https://") {
+                actions.push("Join meeting");
+            }
+            if ui.get_cal_invite() {
+                actions.extend(["Accept", "Tentative", "Decline"]);
+            }
+            if writable {
+                actions.push("Categorize");
+                if can_move
+                    && self.selected["isOrganizer"] == true
+                    && !crate::invitation::people(&self.selected).is_empty()
+                {
+                    actions.push("Cancel meeting");
+                } else {
+                    actions.push("Delete");
+                }
+            }
+        }
+        ui.set_cal_actions(strings(&actions));
         sync_tools(ui, if picked.is_some() && !expanded {
             &["New event", "Edit", "Delete"]
         } else {
@@ -4670,6 +4742,30 @@ impl Workspace {
         self.show_day(ui);
         Ok(())
     }
+    fn undo_event(&self) -> Option<&calendar::Event> {
+        let (account, id, old, start, end) = self.last_move.as_ref()?;
+        let current = calendar::event_in(&chrono::Utc, self.selected.clone())?;
+        (account == &self.current().id
+            && id == &self.selected_id
+            && current.start.format("%Y-%m-%d %H:%M").to_string() == *start
+            && current.end.format("%Y-%m-%d %H:%M").to_string() == *end)
+            .then_some(old)
+    }
+
+    pub fn drag_event(&mut self, id: &str, date: &str, days: i32, minutes: i32, ui: &Desktop) -> Result<()> {
+        if !self.cal_range_matches() || self.section != "Calendar" || !ui.get_form().is_empty() {
+            return Ok(());
+        }
+        self.pick_calendar_event(id, date, ui)?;
+        if self.selected_id != id || !ui.get_cal_actions().iter().any(|a| a == "Reschedule") {
+            return Err(crate::i18n::tr("This event is read-only.").into());
+        }
+        let (start, end) = event_form::moved_times(&self.selected, days, minutes)?;
+        self.command("Edit", ui)?;
+        self.prefill_times(start, end, ui);
+        Ok(())
+    }
+
     /// A click on an empty time slot in Day / Work week / Week views: opens the event form at that date & hour.
     pub fn create_event_at(&mut self, col: usize, hour: u32, ui: &Desktop) -> Result<()> {
         if !self.cal_range_matches() {
@@ -6209,7 +6305,11 @@ impl Workspace {
         ui.set_ribbon_unplaced(self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty());
         let inbox = inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected);
         let row = self.picked_row().and_then(|i| self.entries.get(i));
-        let direction = inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row);
+        let direction = inbox_move_direction(
+            !ui.get_combined_inbox() && self.focused_enabled && ui.get_search().trim().is_empty(),
+            &self.inbox_tab,
+            row,
+        );
         ui.set_ribbon_inbox_tab(if inbox { direction } else { "" }.into());
         let recent = self.recent_folders();
         let ids = recent.iter().map(|f| SharedString::from(format!("Recent {}", f.0)));
@@ -7794,6 +7894,14 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "All inboxes" && self.section == "Mail" {
+            if self.accounts.len() > 1 {
+                let combined = !ui.get_combined_inbox();
+                self.folder = self.role("inbox").unwrap_or_default();
+                self.navigate_mail_view("Mail", combined, ui)?;
+            }
+            return Ok(None);
+        }
         if matches!(action, "Mark unread" | "Toggle read" | "Mark read") {
             self.open_intent = None;
         }
@@ -7971,6 +8079,81 @@ impl Workspace {
         let v = self.selected.clone();
         let id = self.selected_id.clone();
         check_draft_action(&self.section, action, self.writes_pending, self.stale_draft(&id, &v))?;
+        if matches!(
+            action,
+            "Reschedule" | "Cancel meeting" | "Undo move" | "Duplicate event" | "Forward event" | "Join meeting"
+        ) && (self.section != "Calendar" || id.is_empty() || calendar::is_expanded_occurrence(&v))
+        {
+            return Err(crate::i18n::tr("Select an item first.").into());
+        }
+        if self.section == "Calendar" && !id.is_empty() && !calendar::is_expanded_occurrence(&v) {
+            let offered = |name: &str| ui.get_cal_actions().iter().any(|a| a.as_str() == name);
+            match action {
+                "Delete" if offered("Cancel meeting") => return self.command("Cancel meeting", ui),
+                "Edit" | "Delete" | "Reschedule" | "Cancel meeting" | "Undo move" | "Duplicate event"
+                | "Forward event" | "Join meeting"
+                    if !offered(action) =>
+                {
+                    return Err(crate::i18n::tr("This event is read-only.").into())
+                }
+                "Reschedule" => return self.command("Edit", ui),
+                "Undo move" => {
+                    let old = self
+                        .undo_event()
+                        .cloned()
+                        .ok_or(crate::i18n::tr("Check the event's dates."))?;
+                    let (start, end) = event_form::moved_times(&old.raw, 0, 0)?;
+                    self.command("Edit", ui)?;
+                    self.prefill_times(start, end, ui);
+                    self.edit_field(
+                        6,
+                        crate::i18n::tr(if calendar::is_all_day(&old) { "Yes" } else { "No" }).into(),
+                        ui,
+                    );
+                    return Ok(None);
+                }
+                "Duplicate event" => {
+                    self.command("New", ui)?;
+                    self.copy_event_fields(&v, ui)?;
+                    return Ok(None);
+                }
+                "Forward event" => {
+                    let text =
+                        crate::invitation::forward_file(&v).ok_or(crate::i18n::tr("Check the event's dates."))?;
+                    let file = crate::attachments::stage("event.ics", text.into_bytes());
+                    let attachment = ComposeFile {
+                        quoted_picture: false,
+                        id: file.id.clone(),
+                        name: file.name.clone(),
+                        size: file.bytes.len() as u64,
+                        picked: Some(file),
+                    };
+                    self.open_compose_with_prebuilt(
+                        json!({"quoted":false}),
+                        vec![attachment],
+                        crate::i18n::tr("Event attached."),
+                        ui,
+                    )?;
+                    return Ok(None);
+                }
+                "Join meeting" => {
+                    ui.invoke_open_link(val(&v, "/onlineMeeting/joinUrl").into());
+                    return Ok(None);
+                }
+                "Cancel meeting" => {
+                    self.dialog(
+                        ui,
+                        action,
+                        vec![multiline_field("Note to attendees", String::new())],
+                        None,
+                        &["Cancel", "Cancel meeting"],
+                    );
+                    self.delete_target = Some(("calendar".into(), id));
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         match action {
             "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {
@@ -9207,6 +9390,18 @@ impl Workspace {
                 return Ok(None);
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0),"undo":{}}}))),
+            "Cancel meeting" => {
+                if action != "Cancel meeting" {
+                    return Ok(None);
+                }
+                let (_, target) = self
+                    .delete_target
+                    .clone()
+                    .ok_or(crate::i18n::tr("Select an item first."))?;
+                return Ok(Some(
+                    json!({"op":"remove-item","kind":"calendar","id":target,"body":{"cancelNote":f(0)}}),
+                ));
+            }
             "Delete selected item?" => {
                 let (kind, target) = self.delete_target.clone().ok_or(crate::i18n::tr("Select an item first."))?;
                 return Ok(Some(
@@ -9957,6 +10152,22 @@ impl Workspace {
             }
             _ => return Ok(None),
         };
+        if form == "Event" && !self.editing.is_empty() && body["keepTimes"] != true {
+            if let Some(old) = calendar::event_in(&chrono::Utc, self.selected.clone()).filter(|e| e.id == self.editing) {
+                let key = |field: &str| -> Result<String> {
+                    let at = chrono::DateTime::parse_from_rfc3339(&val(&body, field))?;
+                    let wall = if body["allDay"] == true { at.naive_local() } else { at.naive_utc() };
+                    Ok(wall.format("%Y-%m-%d %H:%M").to_string())
+                };
+                let start = key("/start")?;
+                let end = key("/end")?;
+                if start != old.start.format("%Y-%m-%d %H:%M").to_string()
+                    || end != old.end.format("%Y-%m-%d %H:%M").to_string()
+                {
+                    self.last_move = Some((self.current().id.clone(), self.editing.clone(), old, start, end));
+                }
+            }
+        }
         if !self.editing.is_empty() {
             body["id"] = json!(self.editing);
         }
@@ -33462,7 +33673,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(v.w.form_value(4), "07:30");
         assert_eq!(v.w.fields[1].value, "08/03/2026");
         assert_eq!(v.w.fields[2].label, crate::i18n::tr("Start time"));
-        for (key, value) in [("Private", "Yes"), ("Optional attendees", "sam@example.org"),
+        for (key, value) in [("Privacy", "private"), ("Optional attendees", "sam@example.org"),
             ("Availability", "free"), (event_form::AGENDA, "**مراجعة** [Join](https://example.org/)\n+1 555 0100")] {
             let i = v.w.fields.iter().position(|f| f.key == key).unwrap();
             v.w.edit_field(i, value.into(), &v.ui);
@@ -33472,6 +33683,9 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert_eq!(old["sensitivity"], "private");
         assert_eq!(old["attendees"][0]["type"], "optional");
         assert_eq!(old["showAs"], "free");
+        let (moved, resized) = event_form::moved_times(&old, 1, 30).unwrap();
+        assert_eq!(moved.wall.format("%F %R").to_string(), "2026-03-09 01:30");
+        assert_eq!(resized.wall.format("%F %R").to_string(), "2026-03-09 07:00");
         old["categories"] = json!(["team"]);
         old["location"] = json!({"displayName":"Room", "coordinates":{"latitude":1}});
         v.w.editing = "existing".into();
@@ -33485,6 +33699,98 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let saved = calendar::editor::patch(&edit, &old, false).unwrap();
         for key in ["body","attendees","categories","location","sensitivity","start","end","showAs"] {
             assert_eq!(saved[key],old[key],"{key}");
+        }
+    }
+
+    #[test]
+    fn cancel_meeting_form_keeps_its_target_and_requires_confirmation() {
+        let mut v = View::new(false, &[]);
+        let date = Local::now().date_naive().to_string();
+        let (start, end) = event_times(&date, "10:00", &date, "11:00", false).unwrap();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{
+            "title":"Team 42","start":start,"end":end,"location":"HQ"}}),
+        )
+        .unwrap();
+        let mut meeting = v.store.events("a").unwrap().remove(0);
+        let id = val(&meeting, "/id");
+        meeting["isOrganizer"] = json!(true);
+        meeting["attendees"] = json!([{"emailAddress":{"address":"team@example.test"}}]);
+        v.store.save_item("a", "calendar", meeting).unwrap();
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        v.w.pick_event(0, &v.ui).unwrap();
+        assert!(v.command("Delete").unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Cancel meeting");
+        v.w.edit_field(0, "See you later".into(), &v.ui);
+        v.w.selected_id = "other".into();
+        let req = v.w.submit("Cancel meeting", &v.ui).unwrap().unwrap();
+        assert_eq!(req["id"], id);
+        assert_eq!(req["body"]["cancelNote"], "See you later");
+        assert_eq!(v.store.events("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn event_menu_drag_resize_undo_copy_and_forward_in_both_directions() {
+        for (lang, rtl) in [(crate::i18n::Lang::En, false), (crate::i18n::Lang::Ar, true)] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            let today = Local::now().date_naive();
+            let date = today.to_string();
+            let (start, end) = event_times(&date, "10:00", &date, "11:00", false).unwrap();
+            crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op":"item","kind":"calendar","body":{
+                "title":"Design 42","start":start,"end":end,"location":"HQ",
+            "startZone":calendar::editor::preferences().zone_name(),
+            "endZone":calendar::editor::preferences().zone_name(),
+            "showAs":"oof","sensitivity":"confidential","agenda":"**Design**","reminder":30}}),
+            )
+            .unwrap();
+            v.command("Calendar").unwrap();
+            assert!(v.run(Lane::List));
+            v.w.pick_event(0, &v.ui).unwrap();
+            let id = v.w.selected_id.clone();
+            assert!(!id.is_empty());
+            assert!(v.ui.get_cal_actions().iter().any(|a| a == "Reschedule"));
+            assert!(v.w.drag_event(&id, &date, 0, -60, &v.ui).is_err());
+            v.w.drag_event(&id, &date, 1, 0, &v.ui).unwrap();
+            assert_eq!(v.w.form_value(1), (today + chrono::Duration::days(1)).to_string());
+            v.w.close_form(&v.ui);
+            v.w.drag_event(&id, &date, 0, 30, &v.ui).unwrap();
+            assert_eq!(v.w.form_value(4), "11:30");
+            let change = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            v.w.close_form(&v.ui);
+            crate::jobs::execute(&v.store, "a", change).unwrap();
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            v.w.pick_event(0, &v.ui).unwrap();
+            v.command("Undo move").unwrap();
+            assert_eq!(v.w.form_value(4), "11:00");
+            v.w.close_form(&v.ui);
+            v.command("Duplicate event").unwrap();
+            let copy = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert!(copy["body"]["id"].is_null() && copy["body"]["attendees"].is_null());
+            assert_eq!(copy["body"]["title"], "Design 42");
+            assert_eq!(copy["body"]["showAs"], "oof");
+            assert_eq!(copy["body"]["sensitivity"], "confidential");
+            assert_eq!(copy["body"]["reminder"], 30);
+            assert!(val(&copy, "/body/agenda").contains("**Design**"));
+            v.w.close_form(&v.ui);
+            v.command("Forward event").unwrap();
+            assert_eq!(v.w.compose_files[0].name, "event.ics");
+            assert!(v.w.compose_files[0]
+                .picked
+                .as_ref()
+                .unwrap()
+                .bytes
+                .starts_with(b"BEGIN:VCALENDAR"));
+            assert_eq!(v.store.events("a").unwrap().len(), 1);
         }
     }
 
