@@ -2200,11 +2200,17 @@ fn command(ui: &crate::Desktop, name: &str) {
                     .set_parent(&ui.window().window_handle())
                     .save_file();
                 let weak = ui.as_weak();
+                let saving = crate::leaving::FileSave::begin();
                 std::thread::spawn(move || {
+                    let mut saving = saving;
                     let Some(file) = crate::attachments::block_on(dialog) else {
                         return;
                     };
+                    saving.chosen();
                     let ok = crate::attachments::write(file.path(), &png).is_ok();
+                    if !ok {
+                        saving.failed();
+                    }
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         ui.set_status(
                             crate::i18n::tr(if ok {

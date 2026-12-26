@@ -3496,6 +3496,7 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (provider, rx) = mpsc::sync_channel(2);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
     let submit = |account: &str, op: &str| queues.submit(Work { pending: None,
+        saving: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
         request: json!({"op":op}), category_toggle: None, _files: vec![],
@@ -8979,6 +8980,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
     let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
     let mk = || crate::Work { pending: None,
+        saving: None,
         sign_in: None,
         account: "a".into(),
         view: 1,
@@ -17097,7 +17099,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (toggles, rx) = mpsc::sync_channel(8);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
-        assert!(queues.submit(Work { pending: None, sign_in: None, account:"sample".into(), view:0, form:0,
+        assert!(queues.submit(Work { pending: None, saving: None, sign_in: None, account:"sample".into(), view:0, form:0,
             request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
@@ -18625,7 +18627,7 @@ fn inspection_source_does_not_block_send() {
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
     let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {pending:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 
@@ -19423,6 +19425,44 @@ fn a_first_send_cut_off_after_the_message_is_not_queued() {
     assert_eq!(s.wake_outbox("box", at(1).timestamp()).unwrap(), 0);
     Clock::mail_due(&s, "box", at(100_000)).unwrap();
     assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+/// What became of a message cannot be stored, with a real server on the other side. One
+/// that went out is not sent a second time after the next start, and says that it may have
+/// been sent. One that never left is sent then, once, as the person was told.
+#[test]
+fn a_send_without_a_stored_result_goes_out_exactly_once() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    for reached in [true, false] {
+        let cert = fixtures::cert();
+        let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+        let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+        let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let first = if reached { smtp_port } else { closed_port() };
+        let mut config = outbox_mailbox(&s, first, imap_port, &cert.pem);
+        let now = chrono::Utc::now();
+        crate::store::REFUSE_SEND_RESULTS.set(true);
+        let request = json!({"op":"send","body":{"to":"friend@example.test","subject":"Once","body":"Hello"}});
+        let r = jobs::run_at(&s, "box", request, now);
+        crate::store::REFUSE_SEND_RESULTS.set(false);
+        let r = r.unwrap();
+        assert_eq!(r["neverLeft"], !reached, "{r}");
+        let says = if reached { "may have been sent" } else { "was not sent" };
+        assert!(val(&r, "/error").contains(says), "{r}");
+        assert_eq!(smtp.lock().unwrap().submissions, usize::from(reached));
+        reconnect_smtp(&s, &mut config, smtp_port);
+        drop(s);
+
+        let s = Store::open(tmp.path()).unwrap();
+        let draft = s.record("box", "drafts", &val(&r, "/draftId")).unwrap();
+        assert_eq!(val(&draft, "/deliveryNote").contains("May have been sent"), reached, "{draft}");
+        Clock::mail_due(&s, "box", now + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(smtp.lock().unwrap().submissions, 1);
+    }
 }
 
 /// Edit takes a waiting message out of the Outbox, so the old text can't go

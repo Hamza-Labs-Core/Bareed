@@ -240,6 +240,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "tabthread",
     "thread",
     "topic",
+    unsaved_copy::FAMILY,
     "woke",
 ];
 #[derive(Debug)]
@@ -1091,6 +1092,9 @@ thread_local! {
     pub(crate) static BEFORE_RULE_CHANGE: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+    /// What became of a message cannot be stored.
+    #[cfg(test)]
+    pub(crate) static REFUSE_SEND_RESULTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
@@ -1229,6 +1233,7 @@ mod recents;
 pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
+pub mod unsaved_copy;
 use search_more::Told;
 pub use search_more::Missing;
 mod ribbon;
@@ -1325,6 +1330,8 @@ pub struct Store {
     /// saving a copy to Sent (IMAP APPEND). In-memory only: after a crash the
     /// draft is already settled as sent and must never be resent.
     saving_sent: std::sync::atomic::AtomicUsize,
+    /// Which copies of unsaved drafts are over; see `unsaved_copy`.
+    unsaved_copies: Mutex<unsaved_copy::Copies>,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
@@ -2063,6 +2070,7 @@ impl Store {
             mail_retries: Default::default(),
             online: Default::default(),
             saving_sent: std::sync::atomic::AtomicUsize::new(0),
+            unsaved_copies: Default::default(),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
             event_locks: Default::default(),
@@ -2156,6 +2164,7 @@ impl Store {
                 mail_retries,
                 online,
                 saving_sent,
+                unsaved_copies,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -2239,6 +2248,7 @@ impl Store {
                 mail_retries,
                 online,
                 saving_sent,
+                unsaved_copies,
                 mail_history,
                 auto_reply_versions,
                 category_accounts,
@@ -13440,6 +13450,17 @@ impl Store {
         item: Value,
         claim: bool,
     ) -> Result<Value> {
+        self.store_with(account, kind, item, claim, &[])
+    }
+    /// The same, and it removes these copies of the draft; see `unsaved_copy`.
+    fn store_with(
+        &self,
+        account: &str,
+        kind: &str,
+        item: Value,
+        claim: bool,
+        copies: &[String],
+    ) -> Result<Value> {
         self.retrying(|| {
             let mut item = item.clone();
             let id = item["id"]
@@ -13489,6 +13510,10 @@ impl Store {
             };
             item["id"] = json!(id);
             if kind == "drafts" {
+                Self::forget_in(&tx, account, Some(&id), copies)?;
+                if claim || crate::timed::outbox_waiting(&item) || item["sendAt"].is_number() {
+                    self.drop_copies(&tx, account, &id)?;
+                }
                 self.index_send(&tx, account, &id, &item, claim)?;
                 let sending = Self::record_key(account, "submitting", &id);
                 if claim {
@@ -13537,6 +13562,7 @@ impl Store {
             }
             tx.delete(k)?;
             if kind == "drafts" {
+                self.drop_copies(&tx, account, id)?;
                 tx.delete(Self::record_key(account, "outbox", id))?;
                 tx.delete(Self::record_key(account, "uncertain", id))?;
                 Self::mark_outbox(&tx, account, id, None)?;
@@ -17356,6 +17382,7 @@ impl Store {
             tx.put(&settled_key, b"1")?;
             tx.delete(Self::record_key(account, "uncertain", id))?;
             tx.delete(k)?;
+            self.drop_copies(&tx, account, id)?;
             tx.delete(Self::record_key(account, "outbox", id))?;
             Self::mark_outbox(&tx, account, id, None)?;
             self.commit(tx)?;
@@ -17435,6 +17462,7 @@ impl Store {
             return Err(crate::i18n::tr(STALE_DRAFT).into());
         }
         tx.delete(k)?;
+        self.drop_copies(&tx, account, id)?;
         tx.delete(Self::record_key(account, "outbox", id))?;
         Self::mark_outbox(&tx, account, id, None)?;
         self.commit(tx)
@@ -17495,6 +17523,10 @@ impl Store {
 
     /// Settles a draft once its submission ends. A lock conflict is retried.
     pub fn finish_send(&self, account: &str, id: &str, result: &str, sent: Value) -> Result<()> {
+        #[cfg(test)]
+        if REFUSE_SEND_RESULTS.get() {
+            return Err("disk full".into());
+        }
         self.retrying(|| self.finish_send_once(account, id, result, sent.clone()))
     }
     fn finish_send_once(&self, account: &str, id: &str, result: &str, mut sent: Value) -> Result<()> {
@@ -17549,6 +17581,7 @@ impl Store {
         match result {
             "ok" => {
                 tx.delete(k)?;
+                self.drop_copies(&tx, account, id)?;
                 if account == "sample" || sent["folder"] == "Sent" {
                     sent["id"] = json!(id);
                     self.write_mail(&tx, account, id, None, &sent)?;

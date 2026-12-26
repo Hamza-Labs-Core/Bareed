@@ -46,7 +46,13 @@ Closing the window closes the app. While it is closed, Bareed does not check for
 
 If you are still writing, Bareed says how many drafts have unsaved changes. **Save draft** saves them all and then closes. **Keep editing** or <kbd>Esc</kbd> goes back to your message. **Discard** closes without the latest changes. If a draft cannot be saved, Bareed stays open. On a Mac, **Quit Bareed** (<kbd>Cmd+Q</kbd>) and **Quit** in the Dock ask the same.
 
-If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once. A file that is still being attached is not included, and neither a draft that waits for your answer about a changed key nor a signature you are editing is saved.
+An open form with changes, such as an event or a contact, gets the same kind of question: **Save**, **Keep editing** or **Discard changes**. A form that cannot be saved half way, such as a sign-in, has only the last two. Bareed also asks before it updates, before a waiting setup program closes it, and before it removes an account whose drafts have unsaved changes.
+
+If a save or a send still runs, or a file is still being written, Bareed says what it is and what closing now would mean for it. **Keep waiting** or <kbd>Esc</kbd> lets it finish, and Bareed then closes by itself. If you open or change something in the meantime, Bareed stays open and says so. If it fails, Bareed stays open and shows why. **Close now** does not wait. Closing the window a second time is no answer.
+
+While Bareed asks about unsaved drafts, it does not save them by itself, so **Discard** leaves each draft in **Drafts** as it was. Until you answer, Bareed keeps an encrypted copy of the changes in your mailbox. If the computer goes off before that, the changes are in **Drafts** when you start Bareed again. If the draft was changed somewhere else in the meantime, they are there as a separate draft. The copy is removed when you save, send, delete or discard the draft. It does not include a file that is still being attached. A signature or a form you are editing has no copy.
+
+If the computer shuts down or you sign out on Windows or macOS while something is unsaved or a save or a send still runs, Bareed stops the shutdown and asks the same questions. On Windows, choose **Cancel** on the shutdown screen to get to the question. Answer it, then shut down again. On Linux, Bareed does not ask: it saves your open drafts in **Drafts** at once, without a file that is still being attached. A draft that waits for your answer about a changed key and a signature you are editing are not saved there.
 
 ## Read next
 

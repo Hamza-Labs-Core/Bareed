@@ -525,7 +525,7 @@ fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
     // Keep editing leaves everything as it was.
     assert_eq!(ws.submit("Keep editing", &ui).unwrap(), None);
     assert!(ui.get_form().is_empty());
-    assert_eq!(unsaved_counts(), (2, 0));
+    assert_eq!(unsaved_counts(None), (2, 0));
 
     // A draft saved by itself meanwhile is no reason to ask again.
     assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
@@ -533,7 +533,7 @@ fn closing_bareed_asks_about_all_drafts_with_the_same_buttons() {
         s.draft_id = Some("saved-1".into());
         s.lifecycle.saved_gen = s.lifecycle.edit_gen;
     });
-    assert_eq!(unsaved_counts(), (1, 0));
+    assert_eq!(unsaved_counts(None), (1, 0));
     let leave = json!({"op":"exit-app","allowUnsavedDrafts":true});
     assert_eq!(ws.submit("Discard", &ui).unwrap(), Some(leave));
     // One that was written in is.
@@ -663,10 +663,11 @@ fn quitting_from_any_window_goes_through_the_close_question() {
     assert_eq!(closes.get(), 2);
 }
 
-/// The end of the session, with a store that answers each job by `answer`.
-fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
+/// The end of the session where nobody is asked, with a store that answers each job by `answer`.
+pub(super) fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
     let heard = Cell::new(0);
     keep_for_shutdown(
+        Keep::Drafts,
         Duration::from_secs(30),
         || jobs.borrow().len() > heard.get(),
         || loop {
@@ -680,7 +681,7 @@ fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::
     )
 }
 
-fn stored(_: &Value) -> std::result::Result<Value, String> {
+pub(super) fn stored(_: &Value) -> std::result::Result<Value, String> {
     Ok(json!({"id": "draft-1", "revision": 1}))
 }
 
@@ -689,6 +690,7 @@ fn stored(_: &Value) -> std::result::Result<Value, String> {
 fn session_ends_with_a_fast_store(jobs: &CapturedJobList) -> bool {
     let heard = Cell::new(0);
     keep_for_shutdown(
+        Keep::Drafts,
         Duration::from_secs(30),
         || false,
         || {

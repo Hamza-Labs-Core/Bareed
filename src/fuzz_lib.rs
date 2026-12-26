@@ -105,7 +105,30 @@ pub(crate) fn background(_account: &str, _request: serde_json::Value) -> bool {
     false
 }
 pub(crate) fn update_sign_in_countdown(_ui: &Desktop, _seconds: u64) {}
-fn close_hint(_ui: &Desktop) {}
+mod leaving {
+    pub fn user_closes() {}
+    pub fn cut_off() -> bool {
+        false
+    }
+    pub fn for_update(_ui: &crate::Desktop) -> bool {
+        true
+    }
+    pub fn stays() {}
+    pub fn asks_now(_ui: &crate::Desktop) -> bool {
+        false
+    }
+    pub struct FileSave;
+    impl FileSave {
+        pub fn begin() -> Self {
+            FileSave
+        }
+        pub fn chosen(&mut self) {}
+        pub fn failed(&self) {}
+    }
+    pub fn setup_still_waits() -> &'static str {
+        ""
+    }
+}
 fn format_submit_status(_op: &str, _provider: &str, _v: &serde_json::Value) -> String {
     String::new()
 }

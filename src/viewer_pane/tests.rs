@@ -765,6 +765,21 @@ fn a_preview_in_its_own_window_follows_theme_and_direction_at_once() {
         assert!(window.get_rtl());
     }
 
+    // "Save as" is open over the window: it stays until that ends.
+    let own = Surface::new(8, FileWindow::new().ok(), source("a", "m", "two.pdf"), 2);
+    SURFACES.with(|s| s.borrow_mut().push(own));
+    with_surface(8, |s| s.panel = true);
+    assert!(!close(8));
+    assert!(with_surface(8, |_| ()).is_some());
+    panel_ended(8);
+    assert!(with_surface(8, |_| ()).is_none());
+    // The closed window is dropped a moment later: here, not with the thread.
+    slint::platform::update_timers_and_animations();
+    // Without a request to close, it stays also after that.
+    with_surface(7, |s| s.panel = true);
+    panel_ended(7);
+    assert!(with_surface(7, |_| ()).is_some());
+
     // With the system's theme, the answer that came with the look counts,
     // also when only that has changed.
     for dark in [false, true, false] {

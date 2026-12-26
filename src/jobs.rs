@@ -6359,7 +6359,8 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"ok":true,"note":warning}));
             }
         }
-        "send" | "draft" => {
+        // "keep" writes a copy of the changes beside Drafts, see `store::unsaved_copy`.
+        "send" | "draft" | "keep" => {
             let mut draft = if op == "send" && req["fromSavedDraft"] == true {
                 let saved = s.record(account, "drafts", &id)?;
                 if saved["revision"] != req["revision"] {
@@ -6433,7 +6434,7 @@ pub(crate) fn run_with_clock(
                     {
                         return Err(crate::i18n::tr("This draft is already being sent or scheduled.").into());
                     }
-                    if saved["revision"].as_u64().unwrap_or(0) != expected {
+                    if op != "keep" && saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
                     }
                     if !draft["editorText"].is_string()
@@ -6547,12 +6548,46 @@ pub(crate) fn run_with_clock(
             if op == "send" && !local_schedule {
                 draft["sendStartedAt"] = json!(started_at.timestamp());
             }
-            draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
+            let copies: Vec<String> = req["copies"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+            if op == "keep" {
+                s.keep_copy(account, &required(&req, "/copy")?, &copies, &draft)?;
+                return Ok(json!({"kept":true}));
+            }
+            let claim = op == "send" && !local_schedule;
+            draft = match s.store_draft(account, draft, claim, &copies, req["byItself"].as_str()) {
+                Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => return Ok(json!({"held":true})),
+                stored => stored?,
+            };
             if local_schedule {
                 return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
             }
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
+            // The message is stored as being sent, and the next start looks after it. An error
+            // alone would leave a form open that knows of no stored draft: its next save
+            // would be a second one that says nothing about this.
+            let not_recorded = || {
+                // As `Store::open` decides it: what never left goes again by itself.
+                let never_left = !scheduled
+                    && s.record(account, "drafts", &id).is_ok_and(|d| {
+                        d["delivery"] == "sending" && d["handover"] == false && d["ruleSend"] != true
+                    });
+                let error = if scheduled {
+                    crate::i18n::tr("This message may have been scheduled, but Bareed could not store the result. Check Drafts and Sent in Outlook before sending it again.")
+                } else if never_left {
+                    crate::i18n::tr("This message was not sent, and Bareed could not store that. It sends the message by itself after you start Bareed again, so do not write it again.")
+                } else {
+                    crate::i18n::tr("This message may have been sent, but Bareed could not store the result. Check Sent before sending it again.")
+                };
+                json!({
+                    "error": error,
+                    "draftId": id,
+                    "revision": revision,
+                    "uncertain": true,
+                    "neverLeft": never_left,
+                })
+            };
             if op == "draft" {
                 if config["provider"] == "proton-native" && req["autosave"] != true {
                     let mut outbound = draft.clone();
@@ -6667,7 +6702,9 @@ pub(crate) fn run_with_clock(
                 }
             };
             if scheduled && result["ok"] == true {
-                s.finish_send(account, &id, "scheduled", result)?;
+                if s.finish_send(account, &id, "scheduled", result).is_err() {
+                    return Ok(not_recorded());
+                }
                 return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
             }
             // Outlook's Outbox: a message that could not reach the server
@@ -6753,7 +6790,9 @@ pub(crate) fn run_with_clock(
                 }
                 entry
             };
-            s.finish_send(account, &id, status, settlement)?;
+            if s.finish_send(account, &id, status, settlement).is_err() {
+                return Ok(not_recorded());
+            }
             if status == "ok" && result["ownSentCopy"].is_object() {
                 let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
             }

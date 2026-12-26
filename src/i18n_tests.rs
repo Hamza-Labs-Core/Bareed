@@ -1133,7 +1133,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     }
 
     // 1a. Verify every Slint @tr(...) call is present and translated.
-    let slint_src = ["desktop.slint", "widgets.slint", "compose.slint", "meeting_card.slint"]
+    let slint_src = ["desktop.slint", "widgets.slint", "compose.slint", "meeting_card.slint", "leave_question.slint"]
         .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
         .join("\n");
     let slint_keys = extract_slint_tr_keys(&slint_src);

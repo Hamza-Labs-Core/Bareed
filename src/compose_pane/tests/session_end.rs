@@ -47,7 +47,8 @@ fn open_drafts_are_in_the_store_when_the_session_ends() {
     with_session(second, |s| s.doc.move_doc_end(false));
     assert!(paste_plain_text_into_session(second, " and more"));
 
-    assert!(crate::keep_drafts_now(&ui, Duration::from_secs(10)));
+    // As on Linux. What Windows and macOS do is in `leaving::copies`.
+    assert!(crate::keep_drafts_in(&ui, Keep::Drafts, Duration::from_secs(10)));
     let saved = |id: u64| {
         let stored = with_session(id, |s| s.draft_id.clone()).flatten().expect("it was saved");
         store.record("sample", "drafts", &stored).unwrap()

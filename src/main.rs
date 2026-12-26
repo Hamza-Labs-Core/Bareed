@@ -26,6 +26,7 @@ mod system_libraries;
 mod jobs;
 mod junk;
 mod keyboard_layout;
+mod leaving;
 mod list_sort;
 mod lookalike;
 mod physical_key;
@@ -349,7 +350,14 @@ thread_local! {
 fn with_state(f: impl FnOnce(&mut Workspace)) {
     STATE.with(|cell| {
         if let Some(w) = cell.borrow_mut().as_mut() {
+            let ui = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade()));
+            if let Some(ui) = &ui {
+                w.before_work(ui);
+            }
             f(w);
+            if let Some(ui) = &ui {
+                w.after_work(ui);
+            }
             // Every command, pick, sign-in and refresh passes here: send the
             // server rules lists the Rules view queued to load by themselves.
             submit_server_rule_loads(w);
@@ -357,6 +365,13 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
             viewer_pane::follow_selection(|file| w.shows_message(&file.account, &file.kind, &file.id));
         }
     })
+}
+/// `with_state` for what the user changes in the open form.
+fn with_edit(f: impl FnOnce(&mut Workspace)) {
+    with_state(|w| {
+        w.form_edited();
+        f(w);
+    });
 }
 /// Sends the background server rules lists the workspace queued. A list
 /// that can't be queued now is no longer shown as loading: Rules says so.
@@ -388,6 +403,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
                 .unwrap_or_default();
             let work = Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account,
                 view: w.view_version,
@@ -414,6 +430,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
             .unwrap_or_default();
         let work = Work {
             pending: None,
+            saving: None,
             sign_in: None,
             account: account.clone(),
             view: w.view_version,
@@ -602,8 +619,12 @@ fn tell_compose_done(ui: &Desktop) {
     }
 }
 /// The computer shuts down or the user signs out: every open draft goes to Drafts at
-/// once. Whether nothing is missing when this returns, after no longer than `left`.
+/// once, or gets a copy where the user is asked about it next. Whether nothing is missing
+/// when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    keep_drafts_in(ui, compose_pane::Keep::here(), left)
+}
+fn keep_drafts_in(ui: &Desktop, place: compose_pane::Keep, left: Duration) -> bool {
     file_search::make_way();
     // The thread that reads files may not come to say so itself. After
     // `make_way` it begins no other.
@@ -618,6 +639,7 @@ fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
         return false;
     }
     compose_pane::keep_for_shutdown(
+        place,
         left,
         || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
         || tell_compose_done(ui),
@@ -647,7 +669,8 @@ fn changed_writing(mut writing: signature::Writing, key: &str, value: &str) -> s
 }
 fn pending_writes() -> bool {
     PENDING.load(std::sync::atomic::Ordering::Acquire) != 0
-        || STATE.with(|c| c.borrow().as_ref().is_some_and(|w| w.writes_pending != 0))
+        // In the middle of a command nobody can tell.
+        || STATE.with(|c| c.try_borrow().map_or(true, |w| w.as_ref().is_some_and(|w| w.writes_pending != 0)))
 }
 #[derive(Clone)]
 struct SettingsSender(mpsc::Sender<(String, Pending)>);
@@ -658,6 +681,8 @@ impl SettingsSender {
 }
 struct Work {
     pending: Option<Pending>,
+    /// Set while this job writes a file the user asked for with "Save as".
+    saving: Option<leaving::FileSave>,
     sign_in: Option<jobs::SignIn>,
     account: String,
     view: u64,
@@ -682,6 +707,8 @@ impl WorkQueues {
         // All queues, including the scheduler and follow-up moves, converge here.
         work.pending = work.request["op"].as_str().filter(|op| mutates(op)).map(|_| Pending::new());
         if work.pending.is_none() && updating() { return false; }
+        // It changes nothing in the mailbox, but closing now would lose the file.
+        work.saving = (work.request["op"] == "save-attachment").then(leaving::FileSave::writing);
         if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
             work.request["replyOrder"] = json!(store::undo_order());
         }
@@ -766,6 +793,7 @@ fn schedule_rule_check(
                         queue.submit(
                             Work {
                                 pending: None,
+                                saving: None,
                                 account,
                                 request,
                                 view: w.view_version,
@@ -823,6 +851,7 @@ fn dispatch_server_refresh(
         queue.submit(
             Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account: account.clone(),
                 view,
@@ -874,7 +903,7 @@ fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
 }
 
 fn close_hint(ui: &Desktop) {
-    form_hint(ui, "Save or cancel the open editor before closing Bareed.",
+    form_hint(ui, "Bareed is still saving the open form. Wait a moment.",
         "Choose Cancel to close the sign-in form before closing Bareed.");
 }
 
@@ -888,6 +917,7 @@ fn wire_quit(ui: &Desktop) {
         let weak = weak.clone();
         Timer::single_shot(Duration::ZERO, move || {
             if let Some(ui) = weak.upgrade() {
+                leaving::user_closes();
                 ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
             }
         });
@@ -940,32 +970,38 @@ fn dispatch_held_invite_rsvp(
     }
 }
 
-fn finish_exit_after_save(ui: &Desktop, failures: usize, started: std::time::Instant) {
+fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, started: std::time::Instant) {
+    if leaving::waits() {
+        // Closed once more meanwhile: that waits for the same, and goes on.
+        leaving::stays();
+        return;
+    }
     if SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
         || started.elapsed() > Duration::from_secs(30)
     {
-        compose_pane::surface_dirty_draft(None);
+        leaving::stays();
+        compose_pane::surface_dirty_draft(way.account());
         ui.set_status(i18n::tr("Save failed").into());
         return;
     }
-    match compose_pane::check_close_safety(None) {
-        compose_pane::CloseSafety::ActiveWork => {
+    match compose_pane::check_close_safety(way.account()) {
+        // After "Close now" only the saves count.
+        compose_pane::CloseSafety::ActiveWork
+            if !leaving::cut_off() || compose_pane::running_jobs().saves =>
+        {
             let weak = ui.as_weak();
             Timer::single_shot(Duration::from_millis(60), move || {
                 if let Some(ui) = weak.upgrade() {
-                    finish_exit_after_save(&ui, failures, started);
+                    finish_exit_after_save(&ui, way, failures, started);
                 }
             });
         }
-        compose_pane::CloseSafety::Safe => {
-            EXIT_CONFIRMED.with(|c| c.set(true));
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            let _ = ui.hide();
-            let _ = slint::quit_event_loop();
+        compose_pane::CloseSafety::ActiveWork | compose_pane::CloseSafety::Safe => {
+            leaving::go_after_drafts(ui, way)
         }
         compose_pane::CloseSafety::UnsavedDrafts => {
-            compose_pane::surface_dirty_draft(None);
+            leaving::stays();
+            compose_pane::surface_dirty_draft(way.account());
             ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
         }
     }
@@ -973,19 +1009,29 @@ fn finish_exit_after_save(ui: &Desktop, failures: usize, started: std::time::Ins
 
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
+    let asks_first = w.asks_first.take() == Some(w.form_version);
     match req {
         Ok(Some(request)) if request["op"] == "exit-save-drafts" => {
+            let way = std::mem::take(&mut w.leaving);
             w.close_form(ui);
             let failures = SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
-            compose_pane::save_all_dirty_for_close(true);
-            finish_exit_after_save(ui, failures, std::time::Instant::now());
+            compose_pane::save_all_dirty_for_close(way.account(), true);
+            leaving::saves_drafts_first();
+            // What comes next can ask again, and `w` is in use here.
+            let (weak, started) = (ui.as_weak(), std::time::Instant::now());
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade() {
+                    finish_exit_after_save(&ui, way, failures, started);
+                }
+            });
         }
         Ok(Some(request)) if request["op"] == "exit-app" => {
             // N12: recheck compose sessions right before final exit.
-            let safety = compose_pane::check_close_safety(None);
-            if safety == compose_pane::CloseSafety::ActiveWork {
+            let way = std::mem::take(&mut w.leaving);
+            let safety = compose_pane::check_close_safety(way.account());
+            if safety == compose_pane::CloseSafety::ActiveWork && !leaving::cut_off() {
                 w.close_form(ui);
-                compose_pane::surface_dirty_draft(None);
+                compose_pane::surface_dirty_draft(way.account());
                 ui.set_status(
                     i18n::tr(
                         "Wait for open drafts to finish saving or sending before closing Bareed.",
@@ -998,16 +1044,25 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 && request["allowUnsavedDrafts"] != true
             {
                 w.close_form(ui);
-                compose_pane::surface_dirty_draft(None);
+                compose_pane::surface_dirty_draft(way.account());
+                compose_pane::question_opens();
+                w.leaving = way;
                 w.confirm_exit_with_unsaved_drafts(ui);
                 return;
             }
-            EXIT_CONFIRMED.with(|c| c.set(true));
             w.close_form(ui);
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            let _ = ui.hide();
-            let _ = slint::quit_event_loop();
+            // The answer was to give the changes up.
+            if way.account().is_none() {
+                compose_pane::close_given_up();
+                if !leaving::copies_are_gone(ui) {
+                    return;
+                }
+            }
+            match way.account() {
+                Some(account) => compose_pane::close_account(account),
+                None => compose_pane::close_all(),
+            }
+            leaving::go(ui, way);
         }
         Ok(Some(request)) => {
             let browser = request["op"] == "account"
@@ -1042,6 +1097,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             });
             let work = Work {
                 pending: None,
+                saving: None,
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
                 account: account.clone(),
@@ -1137,7 +1193,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             if let Some(toggle) = &category_toggle {
                 w.revert_category_toggle(toggle, true, ui);
             }
-            ui.set_status(e.to_string().into());
+            if !asks_first || ui.get_form() != workspace::UNSAVED_DRAFTS {
+                ui.set_status(e.to_string().into());
+            }
         }
         _ => {}
     }
@@ -1413,8 +1471,13 @@ fn workers(
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
             let resume_account = reconnect.map(str::to_owned).or_else(|| resume.then(|| work.account.clone()));
-            // The job is done with the picked files.
+            // The job is done with the picked files, and with the file it wrote.
             drop(work._files);
+            if let Some(saving) = work.saving {
+                if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+                    saving.failed();
+                }
+            }
             // Which calendars failed a calendar refresh (none when it worked).
             let failing: Option<Vec<String>> = match &result {
                 _ if !calendar_refresh => None,
@@ -2302,6 +2365,10 @@ fn open_profile(raw_root: &std::path::Path, custom: bool) -> Result<(PathBuf, Ar
     }
     let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
     let store = Arc::new(store::Store::open_profile(&resolved, custom)?);
+    // What was unsaved when Bareed was ended by force, before anything shows the drafts.
+    if store.restore_copies().is_err() {
+        compose_pane::note("copies of unsaved drafts could not be read");
+    }
     Ok((resolved, store))
 }
 
@@ -3103,12 +3170,17 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         });
     });
-    ui.on_choose_profile(|| {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            let result = env::current_exe().and_then(|exe| {
-                maktab_kit::update::command_without_console(exe).arg("--data-dir").arg(path).spawn()
-            });
-            if result.is_ok() { let _ = slint::quit_event_loop(); }
+    leaving::wire(&ui);
+    ui.on_choose_profile({
+        let weak = ui.as_weak();
+        move || {
+            let panel = leaving::FileSave::opening();
+            let picked = rfd::FileDialog::new().pick_folder();
+            drop(panel);
+            let Some(path) = picked else { return };
+            if let Some(ui) = weak.upgrade() {
+                leaving::leave(&ui, workspace::Leave::ChooseProfile(path));
+            }
         }
     });
     ui.on_chrome({
@@ -3170,6 +3242,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 account: account.to_string(),
                 request: automatic_read(&id),
                 pending: None,
+                saving: None,
                 sign_in: None,
                 category_toggle: None,
                 view: 0,
@@ -3268,6 +3341,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         let weak = ui.as_weak();
         move |event_id, response| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 let id = event_id.to_string();
@@ -3340,6 +3414,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_select_inbox_tab({
         let weak = ui.as_weak();
         move |tab| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -3395,7 +3470,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         worker.clear();
                     }
                 });
-                with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
+                with_edit(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
             }
         }
     });
@@ -3404,7 +3479,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |addr| {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_busy() {
-                    with_state(|w| {
+                    with_edit(|w| {
                         w.add_alias(&addr, &ui);
                     });
                 }
@@ -3416,7 +3491,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |addr| {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_busy() {
-                    with_state(|w| w.remove_alias(&addr, &ui));
+                    with_edit(|w| w.remove_alias(&addr, &ui));
                 }
             }
         }
@@ -3425,7 +3500,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |field_idx, addr| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
+                with_edit(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
             }
         }
     });
@@ -3450,11 +3525,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 return;
             }
             if !choose {
-                with_state(|w| w.set_contact_photo(None, &ui));
+                with_edit(|w| w.set_contact_photo(None, &ui));
                 return;
             }
             let mut pick_token = None;
-            with_state(|w| {
+            with_edit(|w| {
                 pick_token = w.begin_contact_photo_pick(&ui);
             });
             let Some((form_ver, photo_gen)) = pick_token else { return };
@@ -3464,10 +3539,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 .set_parent(&ui.window().window_handle())
                 .pick_file();
             let weak = ui.as_weak();
+            let panel = leaving::FileSave::opening();
             std::thread::spawn(move || {
+                let mut panel = panel;
                 use base64::Engine;
                 use std::io::Read;
-                let Some(file) = attachments::block_on(dialog) else {
+                let file = attachments::block_on(dialog);
+                panel.picked();
+                let Some(file) = file else {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| w.cancel_contact_photo_pick(form_ver, photo_gen, &ui));
                     });
@@ -3527,7 +3606,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let sweep_ui = ui.as_weak();
     ui.on_sweep_change(move |kind, val| {
         if let Some(ui) = sweep_ui.upgrade() {
-            with_state(|w| {
+            with_edit(|w| {
                 w.sweep_change(kind.as_str(), val.as_str(), &ui);
             });
         }
@@ -3535,7 +3614,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let rule_opt_ui = ui.as_weak();
     ui.on_rule_option_changed(move || {
         if let Some(ui) = rule_opt_ui.upgrade() {
-            with_state(|w| {
+            with_edit(|w| {
                 w.rule_option_changed(&ui);
             });
         }
@@ -3545,7 +3624,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let idx = i.max(0) as usize;
             let mut query_job: Option<(String, String)> = None;
             let mut next = None;
-            with_state(|w| {
+            with_edit(|w| {
                 query_job = w.handle_compose_field_change(idx, v, &ui);
                 if w.rule_edited(i, &ui).is_some() {
                     next = Some(w.form_version);
@@ -3697,11 +3776,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             })
         },
     });
-    ui.on_compose_show_inline(|| compose_pane::show_inline_drafts());
+    ui.on_compose_show_inline(|| {
+        leaving::person_works();
+        compose_pane::show_inline_drafts()
+    });
     ui.on_attachment({
         let weak = ui.as_weak();
         let send = send.clone();
         move |action, i| {
+            leaving::person_works();
             let Some(ui) = weak.upgrade() else { return };
             if !workspace_available(&ui) {
                 return;
@@ -3749,10 +3832,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let weak = ui.as_weak();
                 let send = send.clone();
                 let (view, id) = (w.view_version, w.selected_id());
+                let saving = leaving::FileSave::begin();
                 std::thread::spawn(move || {
                     let Some(file) = attachments::block_on(dialog) else { return };
                     let path = file.path().to_string_lossy().into_owned();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
+                        // Until the job in the queue counts by itself.
+                        let _saving = saving;
                         with_state(|w| {
                             // Save the file the dialog was opened for, not whatever is shown now.
                             if !workspace_available(&ui) {
@@ -3784,10 +3870,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let form = w.form_version;
                 w.attaching += 1;
                 let weak = ui.as_weak();
+                let panel = if paste { leaving::FileSave::begin() } else { leaving::FileSave::opening() };
                 std::thread::spawn(move || {
+                    let mut panel = panel;
                     let result = pictures::guard_insert(|| match dialog {
                         None => pictures::insert(None).map(Some),
-                        Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
+                        Some(dialog) => {
+                            let file = attachments::block_on(dialog);
+                            panel.picked();
+                            file.map(|file| pictures::insert(Some(file.path().to_owned()))).transpose()
+                        }
                     });
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let mut inserted = false;
@@ -3811,7 +3903,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if ui.get_form().is_empty() || ui.get_cat_manage_open() {
                 return;
             }
-            with_state(|w| {
+            with_edit(|w| {
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_title(i18n::tr("Attach files"))
                     .set_parent(&ui.window().window_handle())
@@ -3819,9 +3911,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 w.attaching += 1;
                 let (form, (used, count)) = (w.form_version, w.compose_size());
                 let weak = ui.as_weak();
+                let panel = leaving::FileSave::opening();
                 // Files are read here, off the UI thread.
                 std::thread::spawn(move || {
+                    let mut panel = panel;
                     let picked = attachments::block_on(dialog).unwrap_or_default();
+                    panel.picked();
                     let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
                     let (files, problems) = attachments::read_picked(&paths, used, count);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -3835,6 +3930,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |action, i| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     if workspace_available(&ui) {
@@ -3849,7 +3945,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |i| {
             if let Some(ui) = weak.upgrade() {
-                with_state(|w| w.remove_file(i.max(0) as usize, &ui))
+                with_edit(|w| w.remove_file(i.max(0) as usize, &ui))
             }
         }
     });
@@ -3913,6 +4009,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |index| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     if workspace_available(&ui) {
@@ -3937,6 +4034,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |i, action| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     let result = w.row_command(i as usize, &action, &ui);
@@ -3949,6 +4047,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |i, action| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     let result = w.row_quick_action(i as usize, &action, &ui);
@@ -3973,6 +4072,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         let theme_tx = theme_tx.clone();
         move |s| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     if workspace_available(&ui) {
@@ -3994,6 +4094,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 with_state(|w| {
                     let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
                     if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {
+                        w.form_submitted(&s);
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -4006,6 +4107,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             ui.$callback({
                 let weak = ui.as_weak();
                 move |i| {
+                    leaving::person_works();
                     if let Some(ui) = weak.upgrade() {
                         if workspace_available(&ui) {
                             with_state(|w| {
@@ -4023,6 +4125,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_pick_row({
         let weak = ui.as_weak();
         move |i, ctrl, shift| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4037,6 +4140,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_tick_row({
         let weak = ui.as_weak();
         move |i, shift| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     if let Err(e) = w.tick_row(i.max(0) as usize, shift, &ui) {
@@ -4117,6 +4221,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         let theme_tx = theme_tx.clone();
         move |action| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     let result = w.folder_command(&action, &ui);
@@ -4143,6 +4248,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         let theme_tx = theme_tx.clone();
         move |from, onto| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     let result = w.drop_folder(&from, &onto, &ui);
@@ -4176,6 +4282,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |row, onto, copy| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
                     let result = w.drop_rows(row.max(0) as usize, &onto, copy, &ui);
@@ -4191,6 +4298,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_pick_bar({
         let weak = ui.as_weak();
         move |id, i| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4233,6 +4341,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let theme_tx = theme_tx.clone();
         move |view_str| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) {
                     return;
@@ -4250,6 +4359,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_pick_calendar_event({
         let weak = ui.as_weak();
         move |id, date| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4264,6 +4374,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_create_event_at({
         let weak = ui.as_weak();
         move |col, hour| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4278,6 +4389,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_pick_grid_day({
         let weak = ui.as_weak();
         move |col| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4320,6 +4432,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_mini_pick_day({
         let weak = ui.as_weak();
         move |i| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4383,6 +4496,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         let send = send.clone();
         move |name, add| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
@@ -4396,6 +4510,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_open_category_dialog({
         let weak = ui.as_weak();
         move |new_only| {
+            leaving::person_works();
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| w.open_category_dialog(new_only, &ui));
@@ -4423,7 +4538,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |id| {
             if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
-                with_state(|w| w.start_edit_category(&id, &ui));
+                if !leaving::asks_before_category(&ui, &id) {
+                    with_state(|w| w.start_edit_category(&id, &ui));
+                }
             }
         }
     });
@@ -4479,6 +4596,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_search_now({
         let weak = ui.as_weak();
         move |_| {
+            leaving::person_works();
             if !weak.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
             // The rows shown stop being actionable at once; the search
             // itself waits for a pause in typing, and for a dialog open
@@ -4528,12 +4646,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 alt,
                 typing,
                 |command| {
+                    leaving::person_works();
                     with_state(|w| {
                         let result = w.submit(command, &ui);
                         dispatch(&send, w, &ui, result);
                     });
                 },
                 |command| {
+                    leaving::person_works();
                     with_state(|w| {
                         let result = w.shortcut(command, &ui);
                         dispatch(&send, w, &ui, result);
@@ -4673,6 +4793,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             if !send.submit(
                                 Work {
                                     pending: None,
+                                    saving: None,
                                     sign_in: None,
                                     account: account.clone(),
                                     view: u64::MAX,
@@ -4697,85 +4818,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     ui.window().on_close_requested({
         let weak = ui.as_weak();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                let asked_in = compose_pane::quit_asked_in();
-                if ui.get_restarting() { return slint::CloseRequestResponse::KeepWindowShown; }
-                let confirmed = EXIT_CONFIRMED.with(Cell::get);
-                let across = |count: fn(&store::Store, &str) -> usize| {
-                    let mut total = 0;
-                    with_state(|w| {
-                        total = DB.with(|db| {
-                            db.borrow().as_ref().map_or(0, |s| w.accounts.iter().map(|a| count(s, &a.id)).sum::<usize>())
-                        });
-                    });
-                    total
-                };
-                // The message on its way is the one in the open form: say so once.
-                if !ui.get_form().is_empty() && ui.get_busy() && !confirmed {
-                    let sending = across(store::Store::sending_count);
-                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
-                    let mut warned = false;
-                    with_state(|w| {
-                        warned = w.warn_exit_while_sending(sending, &ui)
-                            || w.warn_exit_while_saving_sent(saving, &ui);
-                    });
-                    if warned {
-                        ui.window().set_minimized(false);
-                        return slint::CloseRequestResponse::KeepWindowShown;
-                    }
-                }
-                if ui.get_form() == workspace::UNSAVED_DRAFTS {
-                    // Already asked.
-                    bring_forward(&ui);
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                if !ui.get_form().is_empty() && !ui.get_busy() {
-                    close_hint(&ui);
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                if !confirmed {
-                    match compose_pane::check_close_safety(None) {
-                        compose_pane::CloseSafety::ActiveWork => {
-                            compose_pane::surface_dirty_draft(None);
-                            ui.set_status(
-                                i18n::tr("Wait for open drafts to finish saving or sending before closing Bareed.").into(),
-                            );
-                            ui.window().set_minimized(false);
-                            return slint::CloseRequestResponse::KeepWindowShown;
-                        }
-                        compose_pane::CloseSafety::UnsavedDrafts => {
-                            compose_pane::surface_dirty_draft(None);
-                            with_state(|w| {
-                                w.exit_asked_in = asked_in;
-                                w.confirm_exit_with_unsaved_drafts(&ui);
-                            });
-                            bring_forward(&ui);
-                            return slint::CloseRequestResponse::KeepWindowShown;
-                        }
-                        compose_pane::CloseSafety::Safe => {}
-                    }
-                }
-                // Like Outlook: closing with mail still waiting in the Outbox asks first.
-                if !confirmed {
-                    let waiting = across(store::Store::unsent_count);
-                    let saving = DB.with(|db| db.borrow().as_ref().map_or(0, |s| s.saving_sent_count()));
-                    let mut warned = false;
-                    with_state(|w| {
-                        warned = w.confirm_exit_with_outbox(waiting, &ui)
-                            || w.confirm_exit_while_saving_sent(saving, &ui);
-                    });
-                    if warned {
-                        ui.window().set_minimized(false);
-                        return slint::CloseRequestResponse::KeepWindowShown;
-                    }
-                }
-            }
-            // File and compose windows belong to this one: they do not outlive it.
-            viewer_pane::close_all();
-            compose_pane::close_all();
-            slint::CloseRequestResponse::HideWindow
-        }
+        move || leaving::close_requested(weak.upgrade().as_ref())
     });
     #[cfg(windows)]
     let _tray = {
@@ -4812,12 +4855,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         unix::sync_theme(&ui);
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
-    maktab_kit::session::install(&ui, keep_drafts_now, |ui| {
-        // The Outbox has a question of its own.
-        ui.get_form() == workspace::UNSAVED_DRAFTS
-            || ui.get_form() == "Exit Bareed?"
-            || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
-    });
+    maktab_kit::session::install(
+        &ui,
+        keep_drafts_now,
+        |ui| leaving::unsaved(ui, updating()),
+        leaving::still_leaving,
+    );
     let ran = slint::run_event_loop();
     // The window can end by itself, for example when a Wayland desktop takes the display
     // away. On X11 its library ends the app at once, and nothing after this line runs.
@@ -4826,7 +4869,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
     compose_done().clear();
     viewer_pane::close_all();
-    compose_pane::close_all();
+    // Whoever gave changes up did that before the loop ended.
+    compose_pane::close_all_at_the_end();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.
@@ -4835,39 +4879,59 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     Ok(())
 }
 /// Setup asks the installed copy to close so it can replace it. Close as if
-/// the user had, unless an editor is open: then say why and keep asking.
+/// the user had. What is not saved is asked about, once for each time setup
+/// waits: a setup that the user keeps waiting goes on when nothing is unsaved.
 fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let Ok(request) = install_paths::destination().map(|d| install_paths::quit_request(&d)) else {
         return;
     };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let mut told = false;
-        while !closing.load(std::sync::atomic::Ordering::Relaxed) {
+        let asked = Arc::new(AtomicBool::new(false));
+        while !closing.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             if !setup_waiting(&request) {
                 told = false;
+                asked.store(false, Relaxed);
                 continue;
             }
             let tell = !told;
             told = true;
-            let request = request.clone();
+            let (request, asked) = (request.clone(), asked.clone());
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
-                let idle = app_idle_for_setup(
-                    workspace_available(&ui),
-                    ui.get_busy(),
-                    pending_writes(),
-                    compose_pane::check_close_safety(None),
-                );
-                if can_close_for_setup(idle, updating()) && setup_waiting(&request) {
-                    let _ = slint::quit_event_loop();
-                } else if !updating() && !idle && tell && setup_waiting(&request) {
-                    setup_hint(&ui);
+                if setup_waiting(&request) {
+                    setup_asks(&ui, &asked, tell, pending_writes());
                 }
             });
         }
     });
+}
+/// One look at a waiting setup. `asked`: the user knows of this one.
+fn setup_asks(ui: &Desktop, asked: &std::sync::atomic::AtomicBool, tell: bool, pending: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Wait for saves, sends, and any dirty or active compose sessions before setup shutdown (N4).
+    let safety = compose_pane::check_close_safety(None);
+    let busy = ui.get_busy() || leaving::choosing_file() || leaving::writing_file();
+    let idle = app_idle_for_setup(workspace_available(ui), busy, pending, safety);
+    if can_close_for_setup(idle, updating()) {
+        leaving::go(ui, workspace::Leave::Setup);
+    } else if updating() || asked.load(Relaxed) {
+        // It goes on by itself once nothing is unsaved.
+    } else if busy || pending || safety == compose_pane::CloseSafety::ActiveWork {
+        if tell {
+            setup_hint(ui);
+        }
+    } else if leaving::question_open(ui) {
+        // The answer to that comes first. Bareed must not come forward at each look.
+        if tell {
+            bring_forward(ui);
+        }
+    } else {
+        asked.store(leaving::anything_unsaved(ui), Relaxed);
+        leaving::leave(ui, workspace::Leave::Setup);
+    }
 }
 /// A waiting setup holds an exclusive lock on the request file. The file
 /// itself may be left over; only a live lock means a setup is waiting now.
@@ -4884,7 +4948,7 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { pending: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
+            q.submit(Work { pending: None, saving: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
         })
     })
 }

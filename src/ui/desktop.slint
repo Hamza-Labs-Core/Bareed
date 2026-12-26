@@ -6,6 +6,7 @@ import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, Sav
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
 import { DropDown } from "dropdown.slint";
+import { LeaveQuestion, QuestionKeys } from "leave_question.slint";
 import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
@@ -2469,6 +2470,18 @@ export component Desktop inherits Window {
     in property <[ColorPreset]> color-presets;
     in-out property <bool> cat-menu-open;
     in property <[CategoryOption]> cat-options;
+    // The question about unsaved changes in a form (src/leaving.rs).
+    in-out property <bool> leave-open;
+    in property <string> leave-title;
+    in property <string> leave-text;
+    in property <bool> leave-can-save;
+    in-out property <bool> leave-waits;
+    in-out property <int> leave-asked;
+    // The question about leaving, this one or one of the forms, came by itself.
+    in-out property <bool> asked-by-itself;
+    callback leave-answer(string);
+    // Asks if the open form or dialog has unsaved changes. False: it can close.
+    callback leave-asks() -> bool;
     in-out property <bool> cat-manage-open;
     in property <string> cat-manage-account;
     in property <[CategoryOption]> cat-manage-list;
@@ -2556,7 +2569,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> other-modal: root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.restarting;
+    property <bool> other-modal: root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.leave-open || root.restarting;
     changed other-modal => { if (root.other-modal) { root.close-picker(); } }
     property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
@@ -6262,8 +6275,13 @@ export component Desktop inherits Window {
     }
     if root.cat-manage-open: FocusScope { y:38px; width:parent.width; height:parent.height - 38px;
         init => { self.focus(); }
+        property <bool> asked-over: root.leave-open;
+        changed asked-over => { if (!self.asked-over) { self.focus(); } }
         key-pressed(e) => {
-            if (e.text == Key.Escape) { root.close-category-dialog(); return accept; }
+            if (e.text == Key.Escape) {
+                if (!e.repeat && !root.leave-asks()) { root.close-category-dialog(); }
+                return accept;
+            }
             return reject;
         }
         Rectangle { background:#0006; TouchArea {} }
@@ -6329,7 +6347,7 @@ export component Desktop inherits Window {
                 }
                 if root.status != "": Label { text:root.status; color:Colors.muted; wrap:word-wrap; }
                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end; spacing:8px;
-                    Action { modal: true; text:@tr("Close"); trigger => { root.close-category-dialog(); } }
+                    Action { modal: true; text:@tr("Close"); trigger => { if (!root.leave-asks()) { root.close-category-dialog(); } } }
                 }
             }
         }
@@ -6477,18 +6495,36 @@ export component Desktop inherits Window {
         property <int> generation: root.dialog-generation;
         changed generation => { if (root.form-focus-target == "") { self.focus(); } }
         changed conflict-banner => { if (self.conflict-banner != "") { self.focus(); } }
+        // Keep editing goes back to the form.
+        property <bool> asked-over: root.leave-open;
+        changed asked-over => { if (!self.asked-over) { self.focus(); } }
         // The second click of a double-click must not answer the question
         // about unsaved drafts before anybody has read it.
         property <bool> unsaved-question: root.form == "Unsaved drafts";
         property <bool> readable;
+        // It came by itself: whoever is typing just now must not answer it either.
+        property <bool> came-by-itself: root.asked-by-itself && (self.unsaved-question || root.form == "Exit Bareed?");
         property <int> asked: root.dialog-generation;
-        changed asked => { form-modal.readable = false; }
-        Timer {
+        // The mouse waits for its own time only, whatever the keyboard does.
+        property <bool> quiet;
+        changed asked => { form-modal.readable = false; form-modal.quiet = false; }
+        form-wait := Timer {
             interval: 500ms;
-            running: form-modal.unsaved-question && !form-modal.readable;
+            running: (form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable;
             triggered => { form-modal.readable = true; }
         }
+        form-pause := Timer {
+            interval: 500ms;
+            running: form-modal.came-by-itself && !form-modal.quiet;
+            triggered => { form-modal.quiet = true; }
+        }
         capture-key-pressed(e) => {
+            if (form-modal.came-by-itself && !form-modal.quiet) {
+                // Half a second without a new key comes first. One that is stuck or
+                // held down says nothing.
+                if (!e.repeat && !QuestionKeys.modifier(e.text)) { form-pause.restart(); }
+                return accept;
+            }
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
                 if (e.text == Key.Escape) {
                     root.dismiss-autocomplete();
@@ -6546,7 +6582,9 @@ export component Desktop inherits Window {
             root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, true);
             if (root.key-result != "") { return accept; }
             if (e.text == Key.Escape) {
-                if (!root.busy || !root.form-lock-dismiss) {
+                // Held down since it answered the question about the changes.
+                if (e.repeat) { return accept; }
+                if ((!root.busy || !root.form-lock-dismiss) && !root.leave-asks()) {
                     root.submit("Cancel");
                 }
                 return accept;
@@ -7901,7 +7939,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if (form-modal.unsaved-question && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
@@ -8132,6 +8170,16 @@ export component Desktop inherits Window {
         filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
         close => { root.close-picker(); }
         picked(idx, key) => { root.pick-choice(idx, key); }
+    }
+    if root.leave-open: LeaveQuestion {
+        x: 0px; y: 38px; width: parent.width; height: parent.height - 38px;
+        title: root.leave-title;
+        text: root.leave-text;
+        can-save: root.leave-can-save;
+        waits: root.leave-waits;
+        asked: root.leave-asked;
+        by-itself: root.asked-by-itself;
+        answer(chosen) => { root.leave-open = false; root.leave-answer(chosen); }
     }
     // Keep the submitted compose snapshot stable until its worker replies.
     if root.restarting: FocusScope {

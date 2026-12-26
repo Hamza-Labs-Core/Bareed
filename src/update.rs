@@ -780,10 +780,17 @@ fn let_go_of_mailbox() -> Option<std::sync::Arc<crate::store::Store>> {
 
 fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Instant) {
     let pending = crate::pending_writes();
-    let compose = crate::compose_pane::check_close_safety(None);
+    let mut compose = crate::compose_pane::check_close_safety(None);
+    let mut fits = true;
+    if !pending && compose != crate::compose_pane::CloseSafety::ActiveWork {
+        // A word that the input method has not finished is typed text too.
+        fits = crate::compose_pane::finish_compositions(true);
+        compose = crate::compose_pane::check_close_safety(None);
+    }
     // Never strand the app behind a slow network job, or close over a
     // failed write or unsaved compose draft. A retry always requires a new click.
-    let action = if crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
+    let action = if !fits
+        || crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire) != failures
         || started.elapsed() > Duration::from_secs(30)
     {
         BeforeRestart::Block
@@ -807,6 +814,8 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 ui.set_update_busy(false);
                 return;
             };
+            // All of them are saved. From here on nothing that is typed could be.
+            crate::compose_pane::close_all();
             let Some(store) = let_go_of_mailbox() else {
                 blocked(ui, StatusState::Blocked);
                 return;
@@ -829,7 +838,7 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 if ui.get_form() == "New message" {
                     ui.invoke_submit("Save draft".into());
                 } else if compose == crate::compose_pane::CloseSafety::UnsavedDrafts {
-                    crate::compose_pane::save_all_dirty_for_close(false);
+                    crate::compose_pane::save_all_dirty_for_close(None, false);
                 }
             }
             let weak = ui.as_weak();
@@ -1174,6 +1183,22 @@ fn schedule_recheck(weak: slint::Weak<Desktop>, cache: PathBuf) {
     });
 }
 
+/// Restarts Bareed into the downloaded update. Nothing unsaved is open any more.
+pub fn install_now(ui: &Desktop) {
+    if ui.get_update_busy() || STAGED.with(|s| s.borrow().is_none()) {
+        return;
+    }
+    ui.set_update_busy(true);
+    crate::UPDATING.store(true, std::sync::atomic::Ordering::Release);
+    set_status_state(ui, StatusState::Closing);
+    restart(
+        ui,
+        false,
+        crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire),
+        std::time::Instant::now(),
+    );
+}
+
 pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
     ui.set_release_version(CURRENT.into());
     ui.set_updates_enabled(installed);
@@ -1194,15 +1219,10 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
             if STAGED.with(|s| s.borrow().is_none()) {
                 return;
             }
-            ui.set_update_busy(true);
-            crate::UPDATING.store(true, std::sync::atomic::Ordering::Release);
-            set_status_state(&ui, StatusState::Closing);
-            restart(
-                &ui,
-                false,
-                crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire),
-                std::time::Instant::now(),
-            );
+            // The question comes first: nothing can be answered once the update runs.
+            if crate::leaving::for_update(&ui) {
+                install_now(&ui);
+            }
             return;
         }
         check(&ui, manual_cache.clone(), true);
@@ -2295,6 +2315,7 @@ mod tests {
         queue
             .send(crate::Work {
                 pending: None,
+                saving: None,
                 sign_in: None,
                 account,
                 view: u64::MAX,
@@ -2497,6 +2518,60 @@ mod tests {
         restart(&ui, true, failures, std::time::Instant::now());
         assert!(ui.get_update_blocked(), "failed draft save must block update restart");
         assert!(STAGED.with(|s| s.borrow_mut().take()).is_some());
+        crate::compose_pane::uninstall_for_test();
+    }
+
+    /// A word that the input method has not finished is no change yet. The update takes it
+    /// along all the same.
+    #[test]
+    fn a_word_that_is_being_composed_is_saved_before_the_update() {
+        let _serial = RESTART_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        use std::{cell::RefCell, rc::Rc};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let jobs = Rc::new(RefCell::new(Vec::<serde_json::Value>::new()));
+        let sent = jobs.clone();
+        crate::compose_pane::install(
+            &ui,
+            crate::compose_pane::ComposeHostCallbacks::simple(Rc::new(
+                move |_, _, req, _files, _auto| sent.borrow_mut().push(req),
+            )),
+        );
+        let id = crate::compose_pane::open_draft(
+            crate::compose_pane::DraftInit {
+                account: "acc1".into(),
+                account_label: "me@example.com".into(),
+                provider: "local".into(),
+                accounts: vec![],
+                can_switch_account: false,
+                draft_id: Some("d1".into()),
+                draft_base: json!({"id": "d1", "revision": 1}),
+                to: "alice@example.com".into(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: "Saved".into(),
+                body: "Text ".into(),
+                has_quote: false,
+                quote_summary: String::new(),
+                delivery_note: String::new(),
+                initial_status: String::new(),
+                files: vec![],
+                default_rtl: false,
+                prefilled_init: crate::compose_recipients::ComposePrefilledInit::None,
+                receiving_provider: crate::pictures::ReceivingProvider::Generic,
+            },
+            None,
+        );
+        crate::compose_pane::compose_word_for_test(id, "unfinished");
+        assert_eq!(
+            crate::compose_pane::check_close_safety(None),
+            crate::compose_pane::CloseSafety::Safe
+        );
+        let failures = crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire);
+        restart(&ui, false, failures, std::time::Instant::now());
+        assert_eq!(jobs.borrow().len(), 1, "it is saved first");
+        let body = jobs.borrow()[0]["body"]["body"].to_string();
+        assert!(body.contains("unfinished"), "{body}");
         crate::compose_pane::uninstall_for_test();
     }
 

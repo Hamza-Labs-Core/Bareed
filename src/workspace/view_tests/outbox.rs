@@ -74,29 +74,14 @@ fn closing_with_mail_in_the_outbox_asks_first() {
     assert!(!v.w.confirm_exit_with_outbox(3, &v.ui));
 }
 
+/// With an open message `leaving::waiting` asks instead: see its tests.
 #[test]
-fn closing_while_the_open_message_is_being_sent_warns_once() {
+fn closing_while_a_sent_copy_is_saved_asks_first() {
     let _lang = english();
     let mut v = parity_view();
+    // An open message is not covered by this question.
     v.command("Compose").unwrap();
-    let open = v.ui.get_form().to_string();
-    assert!(!open.is_empty());
-    assert!(!v.w.warn_exit_while_sending(0, &v.ui), "nothing is being sent");
-    assert!(v.w.warn_exit_while_sending(1, &v.ui));
-    assert!(v.ui.get_status().contains("still sending this message"), "{}", v.ui.get_status());
-    assert_eq!(v.ui.get_form().to_string(), open, "the message stays open");
-    assert!(!v.w.warn_exit_while_sending(1, &v.ui), "closing again goes ahead");
-    v.w.close_form(&v.ui);
-    v.command("Compose").unwrap();
-    assert!(v.w.warn_exit_while_sending(1, &v.ui), "another message warns again");
-    // Closing right after SMTP accepted, while saving the Sent copy, also warns once.
-    v.w.close_form(&v.ui);
-    v.command("Compose").unwrap();
-    assert!(!v.w.warn_exit_while_saving_sent(0, &v.ui));
-    assert!(v.w.warn_exit_while_saving_sent(1, &v.ui));
-    assert!(v.ui.get_status().contains("saving a copy to Sent"), "{}", v.ui.get_status());
-    assert!(!v.w.warn_exit_while_saving_sent(1, &v.ui), "closing again goes ahead");
-    // And with no form open, saving a Sent copy asks before exiting.
+    assert!(!v.w.confirm_exit_while_saving_sent(1, &v.ui));
     v.w.close_form(&v.ui);
     assert!(!v.w.confirm_exit_while_saving_sent(0, &v.ui));
     assert!(v.w.confirm_exit_while_saving_sent(1, &v.ui));
@@ -241,11 +226,11 @@ fn outbox_strings_are_in_arabic() {
         "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
         "This message may have been sent. Check Sent, then choose Edit to send it again.",
         "Message sent, but saving a Sent copy failed. {}",
-        "Bareed is still sending this message. Wait a moment, or close again to exit now: you'll find it in the Outbox.",
+        "Mail is still being sent. If you close now, it stays in the Outbox. What has not left yet is sent when Bareed is open again. What may have left already is not sent again by itself.",
         "Still not in Sent after a day: choose Retry to send it again.",
         "Send again",
         "This message may already have been sent. Send it again anyway?",
-        "Message sent; Bareed is still saving a copy to Sent. Wait a moment, or close again to exit now.",
+        "Your mail was sent, but its copy for Sent is still being saved. If you close now, that copy may be missing.",
         "Message sent; Bareed is still saving a copy to Sent. Exit now?",
     ] {
         let shown = crate::i18n::tr_str(key);
