@@ -2560,6 +2560,7 @@ mod tests {
                 default_rtl: false,
                 prefilled_init: crate::compose_recipients::ComposePrefilledInit::None,
                 receiving_provider: crate::pictures::ReceivingProvider::Generic,
+                restored_schedule: None,
             },
             None,
         );
