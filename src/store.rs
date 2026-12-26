@@ -4790,6 +4790,15 @@ impl Store {
         brief["cc"] = json!(cc_recipients(msg));
         brief["pinned"] = json!(msg["pinned"] == true);
         brief["attach"] = json!(msg["hasAttachments"] == true);
+        // A cheap negative test. Resolve aliases at search time so changes
+        // to the account never require rewriting the mailbox.
+        if let Some(body) = msg
+            .pointer("/body/content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            brief["mayMention"] = json!(body.contains('@'));
+        }
         let importance = val(msg, "/importance");
         brief["importance"] = json!(if importance.eq_ignore_ascii_case("normal") {
             ""
@@ -9021,6 +9030,14 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Entry>, Missing)> {
         use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut resolved;
+        let filter = if filter.asks_for_conversation() {
+            resolved = filter.clone();
+            self.resolve_conversations(account, &mut resolved, cancelled)?;
+            &resolved
+        } else {
+            filter
+        };
         let mine;
         let filter = if filter.own.is_empty() && (filter.asks_for_me()
             || (filter.searches_words() || !filter.bcc.is_empty() || !filter.participants.is_empty())
@@ -9707,6 +9724,9 @@ impl Store {
         until: Option<i64>,
         look: &search_more::Look,
     ) -> Result<bool> {
+        if f.conversation.is_some() && !f.members.contains(&val(v, "/id")) {
+            return Ok(false);
+        }
         let whole = look.whole;
         let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
             && (!f.flagged || v["flagged"] == true)
@@ -9791,6 +9811,18 @@ impl Store {
                     }
                 }
             }
+        }
+        if ok && f.mentioned {
+            if v["pendingPurge"] == true || v["mayMention"] == false || f.own.is_empty() {
+                return Ok(false);
+            }
+            if loaded_whole.is_none() {
+                loaded_whole = Some(whole(&val(v, "/id"))?);
+            }
+            ok = loaded_whole
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|m| crate::search::mentions_me(&crate::body_index::extract_body_text(m), &f.own));
         }
         let to_asked = f.to_me || !f.to.is_empty();
         if !ok || (!to_asked && f.cc.is_empty() && !f.attachment) {

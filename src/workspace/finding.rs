@@ -18,6 +18,7 @@ pub enum Hint {
     Person { name: String, address: String },
     /// A filter being typed, such as `from:`.
     Filter(String),
+    Keyword(String),
     Forget,
 }
 
@@ -67,6 +68,7 @@ impl Workspace {
         ui.set_filter_subject(search::field(query, "subject").into());
         ui.set_filter_first_day(search::field(query, "after").into());
         ui.set_filter_last_day(search::last_day(query).into());
+        ui.set_filter_mentioned(search::asks(query, "is", "mentioned"));
         ui.set_filter_important(search::asks(query, "is", "important"));
         ui.set_filter_to_me(search::asks(query, "to", search::ME));
 
@@ -125,18 +127,22 @@ impl Workspace {
         } else {
             search::apply(&query, choice, Local::now().date_naive())
         };
+        // Choices can contain addresses and private search text.
+        tracing::debug!(cleared = next.is_empty(), "Mail filters changed");
         ui.set_search(next.into());
         self.hide_hints(ui);
         self.search(ui)
     }
 
-    /// Finds the other mail of a row's sender, or of its subject, in every folder.
+    /// Finds the other mail of a row's sender, or of its conversation, in every folder.
     pub(super) fn find_related(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<()> {
         let Some(row) = self.entries.get(i) else { return Ok(()) };
         let (key, value) = if action == FROM_SENDER {
             ("from", row.address.trim().to_owned())
         } else {
-            ("subject", crate::store::topic(&row.title).0)
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            let anchor = serde_json::to_vec(&(&self.current().id, &row.id))?;
+            ("conversation", URL_SAFE_NO_PAD.encode(anchor))
         };
         if value.is_empty() {
             return Ok(());
@@ -193,6 +199,18 @@ impl Workspace {
         }
         let (key, word) = search::typing(&query);
         if key.is_empty() && word.chars().count() >= 2 {
+            if let Some(list) = self.recent_searches.get(&self.current().id) {
+                let mut seen = std::collections::HashSet::new();
+                let words = list
+                    .iter()
+                    .filter(|q| !self.hints.contains(&Hint::Recent((*q).clone())))
+                    .flat_map(|q| search::keyword_hints(q, &word))
+                    .filter(|w| seen.insert(search::normalize(w)))
+                    .take(3)
+                    .map(Hint::Keyword)
+                    .collect::<Vec<_>>();
+                self.hints.extend(words);
+            }
             self.hints.extend(search::KEYS.iter().filter(|k| k.starts_with(&word)).map(|k| Hint::Filter(format!("{k}:"))));
         }
         self.draw_hints(ui);
@@ -234,6 +252,7 @@ impl Workspace {
                         let name = crate::bidi::safe_identity(name);
                         if name.is_empty() || name == address { ("person", address, String::new()) } else { ("person", name, address) }
                     }
+                    Hint::Keyword(word) => ("keyword", crate::bidi::safe_identity(word), crate::i18n::tr("Keyword").to_owned()),
                     Hint::Filter(key) => ("filter", key.clone(), String::new()),
                     Hint::Forget => ("forget", crate::i18n::tr("Clear recent searches").to_owned(), String::new()),
                 };
@@ -247,7 +266,13 @@ impl Workspace {
     pub fn pick_hint(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let query = ui.get_search();
         match self.hints.get(i).cloned() {
-            Some(Hint::Recent(q)) => ui.set_search(q.into()),
+            Some(Hint::Keyword(word)) => ui.set_search(search::finish(&query, "", &word).into()),
+            Some(Hint::Recent(q)) => {
+                if !search::field(&q, "conversation").is_empty() {
+                    ui.set_search_scope("All folders".into());
+                }
+                ui.set_search(q.into());
+            }
             Some(Hint::Person { address, .. }) => {
                 let key = search::typing(&query).0;
                 let key = if key.is_empty() { "participants" } else { &key };

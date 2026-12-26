@@ -1389,3 +1389,46 @@ fn free_words_cover_people_and_names_before_and_after_reindex_and_restart() {
     assert!(ids(&s, &Scope::All, "mariam").is_empty());
     assert_eq!(ids(&s, &Scope::All, "salma"), [id]);
 }
+
+#[test]
+fn mention_search_uses_current_aliases_and_text_beyond_the_preview() {
+    let (_tmp, s) = mailbox();
+    let account = |aliases: Vec<&str>| json!({"id":"a","provider":"imap","email":"me@x.test","aliases":aliases,"folders":[]});
+    s.save_config("a", &account(vec!["Sales@x.test"])).unwrap();
+    for (id, text) in [("direct", "@me"), ("alias", "@Sales"), ("other", "ann@me")] {
+        let mut m = message("Inbox", "Report", "Ann", "Bo", "2026-03-12T12:00:00Z", false, true, true);
+        m["body"]["content"] = json!(format!("{} {text}", "words ".repeat(40)));
+        m["categories"] = json!(["Blue"]);
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    let scope = Scope::Folder("Inbox".into());
+    let q = "report from:ann to:bo is:unread is:starred has:attachment category:Blue after:2026-03-11 before:2026-03-14 is:mentioned";
+    let mut hits = ids(&s, &scope, q);
+    hits.sort();
+    assert_eq!(hits, ["alias", "direct"]);
+    assert_eq!(ids(&s, &scope, "category:Blue NOT is:mentioned"), ["other"]);
+    s.save_config("a", &account(vec![])).unwrap();
+    assert_eq!(ids(&s, &scope, q), ["direct"]);
+}
+
+#[test]
+fn recent_filters_survive_restart_and_forgetting_only_affects_one_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "from:ann is:mentioned is:unread";
+    {
+        let s = Store::open(dir.path()).unwrap();
+        for id in ["personal", "work"] {
+            s.save_config(id, &json!({"id":id,"provider":"imap","email":format!("{id}@x.test"),"folders":[]}))
+                .unwrap();
+            s.save_recent_searches(id, &[query.to_owned()]).unwrap();
+        }
+    }
+    {
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.recent_searches("personal").unwrap(), [query]);
+        s.save_recent_searches("personal", &[]).unwrap();
+    }
+    let s = Store::open(dir.path()).unwrap();
+    assert!(s.recent_searches("personal").unwrap().is_empty());
+    assert_eq!(s.recent_searches("work").unwrap(), [query]);
+}

@@ -334,8 +334,8 @@ msgstr "يتطلب {0}: تاريخاً صحيحاً بصيغة YYYY-MM-DD مثل
 msgid "has: takes has:attachment, not \"{}\"."
 msgstr "يقبل المعامل has: القيمة has:attachment فقط، وليس \"{}\"."
 
-msgid "is: takes is:unread, is:read, is:flagged or is:important, not \"{}\"."
-msgstr "يقبل is: القيم is:unread أو is:read أو is:flagged أو is:important، وليس \"{}\"."
+msgid "is: takes is:unread, is:read, is:flagged, is:important or is:mentioned, not \"{}\"."
+msgstr "يقبل is: القيم is:unread أو is:read أو is:flagged أو is:important أو is:mentioned، وليس \"{}\"."
 
 msgid "No day is both on or after {} and before {}."
 msgstr "لا يوجد يوم يقع في أو بعد {} وقبل {} في آنٍ واحد."
@@ -8778,6 +8778,18 @@ msgstr "تعذّر التعرّف على المستلم: {}"
 msgid "Check names"
 msgstr "التحقق من الأسماء"
 
+msgid "Mentions me"
+msgstr "ذُكرتُ فيها"
+
+msgid "Keyword"
+msgstr "كلمة بحث"
+
+msgid "Search results shown: {}"
+msgstr "نتائج البحث المعروضة: {}"
+
+msgid "This conversation"
+msgstr "هذه المحادثة"
+
 msgid "Next search scope"
 msgstr "نطاق البحث التالي"
 
@@ -8792,9 +8804,6 @@ msgstr "جلب بريد الخادم وإعادة البحث"
 
 msgid "Sync this mailbox and search locally. Your query stays on this device."
 msgstr "مزامنة صندوق البريد هذا والبحث محليًا. يبقى استعلامك على هذا الجهاز."
-
-msgid "Messages on this page: {}"
-msgstr "عدد الرسائل في هذه الصفحة: {}"
 
 msgid "Current account"
 msgstr "الحساب الحالي"
