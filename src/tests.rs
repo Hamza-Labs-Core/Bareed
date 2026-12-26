@@ -21828,3 +21828,77 @@ fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
     );
     assert_eq!(rv_folder(&s, "keep_new_corrupt_brief"), "Inbox");
 }
+
+#[test]
+fn local_rule_rows_restart_preview_and_run_agree() {
+    let (tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"rows","name":"Ordered","enabled":true,"stop":true,"order":1,"folder":"Inbox","mode":"all",
+        "conditions":[{"field":"subject","op":"contains","value":"invoice"},{"field":"received between","op":"equals","value":"2026-12-01..2026-12-31"}],
+        "exceptions":[{"field":"subject","op":"contains","value":"cancelled"},{"field":"sender","op":"equals","value":"other@x.test"}],
+        "actions":[{"type":"pin"},{"type":"set importance","value":"high"},{"type":"mark read"},{"type":"play sound"},{"type":"show alert"}]});
+    rv_rule(&s, rule.clone());
+    rv_add(&s, "one", "Inbox", "shop@x.test", "invoice", "2026-12-01");
+    rv_add(
+        &s,
+        "two",
+        "Inbox",
+        "shop@x.test",
+        "invoice cancelled",
+        "2026-12-02",
+    );
+    rv_add(
+        &s,
+        "three",
+        "Inbox",
+        "other@x.test",
+        "invoice",
+        "2026-12-03",
+    );
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let stored = s.record("a", "Rules", "rows").unwrap();
+    for k in ["conditions", "exceptions", "actions", "enabled", "stop"] {
+        assert_eq!(stored[k], rule[k]);
+    }
+    let found = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"local-rule-preview","ruleId":"rows","folder":"Inbox"}),
+    )
+    .unwrap();
+    assert_eq!(found["ids"], json!(["one"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    let ran = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"run-rule-now","body":{"ruleId":"rows","folder":"Inbox","ids":found["ids"]}}),
+    )
+    .unwrap();
+    assert_eq!(ran["matched"], 1);
+    let one = s.record("a", "Mail", "one").unwrap();
+    assert_eq!(one["pinned"], true);
+    assert_eq!(one["importance"], "high");
+    assert_eq!(one["isRead"], true);
+    assert_ne!(s.record("a", "Mail", "two").unwrap()["pinned"], true);
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+}
+
+#[test]
+fn permanent_rule_stages_only_the_matched_message_and_waits_for_trash() {
+    let (_tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"purge","name":"Discard","enabled":true,"folder":"Inbox",
+        "conditions":[{"field":"subject","op":"equals","value":"discard"}],
+        "actions":[{"type":"move","value":"Trash","purgeAfterMove":true}]});
+    rv_add(&s,"gone","Inbox","shop@x.test","discard","2026-12-01");
+    rv_add(&s,"keep","Inbox","shop@x.test","keep","2026-12-01");
+    let preview = s.preview_local_rule_details("a",&rule,None,None,None,rv_now()).unwrap();
+    assert_eq!(preview["ids"],json!(["gone"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    assert_eq!(s.run_rule_now("a",&rule,None,None,None,None,rv_now()).unwrap(),1);
+    assert_eq!(rv_folder(&s,"gone"),"Trash");
+    assert_eq!(rv_folder(&s,"keep"),"Inbox");
+    let queued = s.list_queued_pending_actions("a").unwrap();
+    assert_eq!(queued.len(),1);
+    assert_eq!(queued[0].1,json!({"op":"rule-effect","id":"gone","body":{"type":"purge","folder":"Trash"}}));
+    assert!(s.queued_actions("a","gone").unwrap().iter().any(|a|a["type"]=="move"));
+}
