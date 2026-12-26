@@ -790,9 +790,9 @@ pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::pa
     let bytes = crate::mail_files::read(path)?;
     let parsed = mail_parser::MessageParser::default()
         .parse(&bytes)
-        .ok_or("Invalid mail file")?;
+        .ok_or(crate::i18n::tr("Invalid mail file"))?;
     if parsed.subject().is_none() && parsed.from().is_none() && parsed.to().is_none() {
-        return Err("Invalid mail file".into());
+        return Err(crate::i18n::tr("Invalid mail file").into());
     }
     let date = parsed
         .date()
@@ -809,7 +809,7 @@ pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::pa
         .iter()
         .any(|a| a.id == account && a.folders.iter().any(|f| f.0 == folder))
     {
-        return Err("Folder unavailable".into());
+        return Err(crate::i18n::tr("Folder unavailable").into());
     }
     s.import_mail(account, message)
 }

@@ -87,14 +87,14 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
             "eml" | "msg"
         )
     {
-        return Err("Invalid mail file".into());
+        return Err(crate::i18n::tr("Invalid mail file").into());
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(viewers::MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > viewers::MAX_BYTES {
-        return Err("Mail file too large".into());
+        return Err(crate::i18n::tr("Mail file too large").into());
     }
     Ok(bytes)
 }
@@ -112,7 +112,7 @@ pub fn connect(root: &Path, custom: bool, target: Option<&str>) -> Result<Option
         time::Duration,
     };
     if !custom {
-        crate::security::checked(root.parent().ok_or("Missing profile")?)?;
+        crate::security::checked(root.parent().ok_or(crate::i18n::tr("Missing profile"))?)?;
     }
     crate::security::profile(root, custom)?;
     let dir = crate::security::checked(root)?;
@@ -135,14 +135,14 @@ pub fn connect(root: &Path, custom: bool, target: Option<&str>) -> Result<Option
         let mut reply = [0; 36];
         stream.read_exact(&mut reply)?;
         if reply != server.as_bytes() {
-            return Err("Mail handoff unavailable".into());
+            return Err(crate::i18n::tr("Mail handoff unavailable").into());
         }
         stream.write_all(&(target.len() as u32).to_be_bytes())?;
         stream.write_all(target.as_bytes())?;
         let mut ack = [0];
         stream.read_exact(&mut ack)?;
         if ack != [1] {
-            return Err("Mail handoff unavailable".into());
+            return Err(crate::i18n::tr("Mail handoff unavailable").into());
         }
         return Ok(None);
     }
@@ -225,7 +225,7 @@ fn outlook(m: &mail_parser::Message<'_>) -> Result<Vec<u8>> {
         for addr in list.into_iter().flat_map(|l| l.iter()) {
             let Some(email) = addr.address() else { continue };
             if recipients >= 1000 {
-                return Err("Too many recipients".into());
+                return Err(crate::i18n::tr("Too many recipients").into());
             }
             let dir = format!("/__recip_version1.0_#{recipients:08X}");
             file.create_storage(&dir)?;
@@ -247,7 +247,7 @@ fn outlook(m: &mail_parser::Message<'_>) -> Result<Vec<u8>> {
     let mut files = 0u32;
     for part in m.attachments() {
         if files >= 200 {
-            return Err("Too many files".into());
+            return Err(crate::i18n::tr("Too many files").into());
         }
         let dir = format!("/__attach_version1.0_#{files:08X}");
         file.create_storage(&dir)?;
@@ -300,27 +300,27 @@ pub fn convert(raw: &[u8], extension: &str) -> Result<Vec<u8>> {
     use mail_parser::MimeHeaders;
     use viewers::text::people;
     if raw.len() as u64 > viewers::MAX_BYTES {
-        return Err("Message too large".into());
+        return Err(crate::i18n::tr("Message too large").into());
     }
     if extension == "pdf" {
         let (pages, partial) =
             viewers::print_pictures(viewers::Kind::Text, "message.eml", raw.to_vec()).map_err(|e| e.message())?;
         if partial || pages.is_empty() {
-            return Err("Incomplete print".into());
+            return Err(crate::i18n::tr("Incomplete print").into());
         }
         let mut pdf = crate::spool::Pdf::new(Vec::new())?;
         for frame in pages {
             pdf.page(
                 frame.width,
                 frame.height,
-                &crate::spool::jpeg(&frame).ok_or("Cannot encode page")?,
+                &crate::spool::jpeg(&frame).ok_or(crate::i18n::tr("Cannot encode page"))?,
             )?;
         }
         return Ok(pdf.finish()?);
     }
     let m = mail_parser::MessageParser::default()
         .parse(raw)
-        .ok_or("Invalid message")?;
+        .ok_or(crate::i18n::tr("Invalid message"))?;
     if extension == "msg" {
         return outlook(&m);
     }
@@ -351,7 +351,7 @@ pub fn convert(raw: &[u8], extension: &str) -> Result<Vec<u8>> {
     match extension{
         "txt"=>Ok(text.into_bytes()),
         "html"=>Ok(format!("<!doctype html><meta charset=utf-8><pre dir=auto style=\"white-space:pre-wrap;unicode-bidi:plaintext\">{}</pre>",crate::print::escape_html(&text)).into_bytes()),
-        _=>Err("Invalid format".into())
+        _=>Err(crate::i18n::tr("Invalid format").into())
     }
 }
 
@@ -383,19 +383,22 @@ pub fn drag(paths: &[std::path::PathBuf]) -> Result<()> {
             }
         }
     }
-    let parent = paths.first().and_then(|p| p.parent()).ok_or("No message")?;
+    let parent = paths
+        .first()
+        .and_then(|p| p.parent())
+        .ok_or(crate::i18n::tr("No message"))?;
     // SAFETY: all shell calls are on the UI apartment. Keep the PIDLs alive through
     // the modal drag and release the one IDataObject reference before leaving it.
     unsafe {
         if OleInitialize(null()) < 0 {
-            return Err("OLE unavailable".into());
+            return Err(crate::i18n::tr("OLE unavailable").into());
         }
         let mut items = Items(Vec::new());
         for path in std::iter::once(parent).chain(paths.iter().map(|p| p.as_path())) {
             let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut pidl = null_mut();
             if SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
-                return Err("Unknown shell item".into());
+                return Err(crate::i18n::tr("Unknown shell item").into());
             }
             items.0.push(pidl);
         }
@@ -411,7 +414,7 @@ pub fn drag(paths: &[std::path::PathBuf]) -> Result<()> {
             &mut data,
         ) < 0
         {
-            return Err("Cannot drag message".into());
+            return Err(crate::i18n::tr("Cannot drag message").into());
         }
         let mut effect = 0;
         let result = SHDoDragDrop(null_mut(), data, null_mut(), DROPEFFECT_COPY, &mut effect);
@@ -419,7 +422,7 @@ pub fn drag(paths: &[std::path::PathBuf]) -> Result<()> {
         let vtable = *(data as *const *const Release);
         (*vtable.add(2))(data);
         if result < 0 {
-            return Err("Drag failed".into());
+            return Err(crate::i18n::tr("Drag failed").into());
         }
     }
     Ok(())
@@ -429,8 +432,8 @@ pub fn drag(paths: &[std::path::PathBuf]) -> Result<()> {
 pub fn register() -> Result<()> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
-    let program =
-        Path::new(&std::env::var_os("SystemRoot").ok_or("Missing system directory")?).join("System32/reg.exe");
+    let program = Path::new(&std::env::var_os("SystemRoot").ok_or(crate::i18n::tr("Missing system directory"))?)
+        .join("System32/reg.exe");
     let set = |key: &str, name: &str, value: &str| -> Result<()> {
         let mut cmd = std::process::Command::new(&program);
         cmd.creation_flags(0x08000000)
@@ -441,7 +444,7 @@ pub fn register() -> Result<()> {
             cmd.args(["/v", name]);
         }
         if !cmd.args(["/d", value, "/f"]).output()?.status.success() {
-            return Err("Registration failed".into());
+            return Err(crate::i18n::tr("Registration failed").into());
         }
         Ok(())
     };
@@ -467,13 +470,13 @@ pub fn register() -> Result<()> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or("No data directory")?;
+        .ok_or(crate::i18n::tr("No data directory"))?;
     let apps = data.join("applications");
     fs::create_dir_all(&apps)?;
     let exe = env::current_exe()?;
-    let exe = exe.to_str().ok_or("Invalid executable")?;
+    let exe = exe.to_str().ok_or(crate::i18n::tr("Invalid executable"))?;
     if exe.contains(['\n', '\r', '"', '\x60', '$', '\\', '%']) {
-        return Err("Unsupported path".into());
+        return Err(crate::i18n::tr("Unsupported path").into());
     }
     // Use separate URL and file field codes. Never write mimeapps.list.
     for (name, types, code) in [

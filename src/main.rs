@@ -2519,9 +2519,9 @@ fn launch_options(
     let mut cli_lang: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--open-mail" {
-            let value = args.next().ok_or("Missing mail request")?;
+            let value = args.next().ok_or(crate::i18n::tr("Missing mail request"))?;
             if args.next().is_some() || target.is_some() || value.to_string_lossy().starts_with('-') {
-                return Err("Invalid mail request".into());
+                return Err(crate::i18n::tr("Invalid mail request").into());
             }
             target = launch_options(PathBuf::new(), std::iter::once(value))?.4;
             break;
@@ -2540,9 +2540,9 @@ fn launch_options(
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--lang=")) {
             cli_lang = Some(v.to_owned());
         } else {
-            let value = arg.to_str().ok_or("Invalid mail request")?;
+            let value = arg.to_str().ok_or(crate::i18n::tr("Invalid mail request"))?;
             if target.is_some() || value.starts_with('-') || value.len() > 65536 {
-                return Err("Invalid mail request".into());
+                return Err(crate::i18n::tr("Invalid mail request").into());
             }
             target = Some(if mail_files::is_link(value) {
                 value.to_owned()
@@ -2552,9 +2552,9 @@ fn launch_options(
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("eml") || e.eq_ignore_ascii_case("msg"))
                 {
-                    return Err("Invalid mail request".into());
+                    return Err(crate::i18n::tr("Invalid mail request").into());
                 }
-                path.to_str().ok_or("Invalid mail file")?.to_owned()
+                path.to_str().ok_or(crate::i18n::tr("Invalid mail file"))?.to_owned()
             });
         }
     }
@@ -2657,7 +2657,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     if target.is_some() {
         match &inbox {
             Ok(None) => return Ok(()),
-            Err(_) => return Err("Cannot deliver mail request".into()),
+            Err(_) => return Err(crate::i18n::tr("Cannot deliver mail request").into()),
             _ => {}
         }
     }

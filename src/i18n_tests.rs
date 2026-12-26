@@ -1430,6 +1430,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "src/workspace.rs",
         "src/jobs.rs",
         "src/main.rs",
+        "src/mail_files.rs",
         "src/store.rs",
         "src/store/ribbon.rs",
         "src/timed.rs",
