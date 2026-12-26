@@ -263,7 +263,9 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
     if !outlook {
         if let Some(record) = old.as_object() {
             for (key, field) in record {
-                if value.get(key).is_none() {
+                // The organizer reads the old delivery flag to decide whether to
+                // retry and sets it again only if the new delivery is uncertain.
+                if key != "unclear" && value.get(key).is_none() {
                     value[key] = field.clone();
                 }
             }
