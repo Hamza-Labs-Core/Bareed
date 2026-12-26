@@ -8838,6 +8838,9 @@ msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.exa
 msgid "Could not open provider settings."
 msgstr "تعذّر فتح إعدادات المزوّد."
 
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"
+
 msgid "Contact list"
 msgstr "قائمة جهات الاتصال"
 

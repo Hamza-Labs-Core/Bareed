@@ -19,6 +19,7 @@ use std::{
 use std::process::{Child, Command, Stdio};
 
 mod copy;
+pub(crate) mod live;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -3279,7 +3280,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let remote = required(msg, "/remote")?;
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
-            let is_new = inbox && s.remote_id(account, &remote)?.is_none();
+            let is_new = new_inbox_arrival(s, account, &remote, inbox)?;
             let incoming = fresh.len() < 100
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
@@ -3748,6 +3749,12 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
         let _ = refresh_organizer(s, account, "calendar");
     }
     Ok(json!({"ok":true,"response":response,"proposed":b["proposed"].is_object()}))
+}
+
+/// IDLE and polling may both request the same sync, including after a
+/// reconnect. Use the durable per-account identity before merging the row.
+fn new_inbox_arrival(s: &Store, account: &str, remote: &str, inbox: bool) -> Result<bool> {
+    Ok(inbox && s.remote_id(account, remote)?.is_none())
 }
 
 /// A message just synced into the inbox deserves a notification if it is
@@ -9486,6 +9493,36 @@ mod reconnect_tests {
 mod notify_tests {
     use super::worth_notifying;
     use serde_json::json;
+
+    #[test]
+    fn replay_after_reconnect_notifies_once_per_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now();
+        let mail = json!({"folder":"Inbox","isRead":false,"receivedDateTime":now.to_rfc3339(),
+            "subject":"Hello","body":{"content":"Hi"}});
+        for account in ["first", "second"] {
+            store
+                .save_config(
+                    account,
+                    &json!({"id":account,"provider":"imap",
+                "email":format!("{account}@example.test"),
+                "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]}),
+                )
+                .unwrap();
+            let mut alerts = 0;
+            for _ in 0..3 {
+                let new = super::new_inbox_arrival(&store, account, "uid-1", true).unwrap();
+                store.merge_remote(account, "uid-1", &mail, &[]).unwrap();
+                let id = store.remote_id(account, "uid-1").unwrap().unwrap();
+                let stored = store.record(account, "Mail", &id).unwrap();
+                if new && worth_notifying(&stored, &mail, now) {
+                    alerts += 1;
+                }
+            }
+            assert_eq!(alerts, 1);
+        }
+    }
 
     #[test]
     fn only_recent_unread_mail_left_in_the_inbox_notifies() {
