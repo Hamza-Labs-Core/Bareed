@@ -8777,3 +8777,24 @@ msgstr "تعذّر التعرّف على المستلم: {}"
 
 msgid "Check names"
 msgstr "التحقق من الأسماء"
+
+msgid "Next search scope"
+msgstr "نطاق البحث التالي"
+
+msgid "Matching people"
+msgstr "الأشخاص المطابقون"
+
+msgid "Partial results. Some mail has not finished syncing."
+msgstr "النتائج جزئية. لم تكتمل مزامنة بعض الرسائل بعد."
+
+msgid "Fetch server mail and search again"
+msgstr "جلب بريد الخادم وإعادة البحث"
+
+msgid "Sync this mailbox and search locally. Your query stays on this device."
+msgstr "مزامنة صندوق البريد هذا والبحث محليًا. يبقى استعلامك على هذا الجهاز."
+
+msgid "Messages on this page: {}"
+msgstr "عدد الرسائل في هذه الصفحة: {}"
+
+msgid "Current account"
+msgstr "الحساب الحالي"

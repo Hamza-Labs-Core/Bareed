@@ -1317,3 +1317,72 @@ fn a_whole_address_and_to_me_match_exactly() {
     mine.sort();
     assert_eq!(mine, ["j", "k"], "the other address of the account too, and no part of one");
 }
+
+#[test]
+fn free_words_cover_people_and_names_before_and_after_reindex_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"me@x.test","provider":"imap",
+        "folders":[{"id":"Sent","name":"Sent","role":"sent"}]}),
+    )
+    .unwrap();
+    let mut m = message(
+        "Sent",
+        "Plans",
+        "Me",
+        "Khaled",
+        "2026-03-20T12:00:00Z",
+        true,
+        false,
+        true,
+    );
+    m["ccRecipients"] = json!([who("Mariam")]);
+    m["bccRecipients"] = json!([who("Nadia")]);
+    m["attachments"] = json!([{"id":"f","name":"ميزانية 2026.pdf"}]);
+    m["body"]["content"] = json!(format!("{} riverbank", "intro ".repeat(150)));
+    s.ingest("a", "sent", m.clone(), &[]).unwrap();
+    let verify = |s: &Store| {
+        for q in [
+            "khaled",
+            "mariam@x.test",
+            "nadia",
+            "ميزانية",
+            "2026.pdf",
+            "khaled AND mariam riverbank",
+            "nadia OR nowhere",
+            "ميزانية NOT body:nadia",
+        ] {
+            assert_eq!(ids(s, &Scope::All, q), ["sent"], "{q}");
+        }
+        for q in [
+            "body:khaled",
+            "body:ميزانية",
+            "subject:nadia",
+            "plans NOT mariam",
+            "filename:riverbank",
+        ] {
+            assert!(ids(s, &Scope::All, q).is_empty(), "{q}");
+        }
+        assert!(search(s, &Scope::All, "riverbank")[0].preview.contains("riverbank"));
+    };
+    verify(&s);
+    let saved = crate::store::SavedSearch {
+        name: "تقرير 2026".into(),
+        query: "khaled AND ميزانية".into(),
+        scope: "With subfolders".into(),
+        folder: "Sent".into(),
+    };
+    s.save_searches("a", std::slice::from_ref(&saved)).unwrap();
+    s.forget_body_search_index().unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    s.index_bodies(&|| false).unwrap();
+    verify(&s);
+    assert_eq!(s.saved_searches("a").unwrap(), [saved]);
+    m["ccRecipients"] = json!([who("Salma")]);
+    s.ingest("a", "sent", m, &[]).unwrap();
+    assert!(ids(&s, &Scope::All, "mariam").is_empty());
+    assert_eq!(ids(&s, &Scope::All, "salma"), ["sent"]);
+}

@@ -107,7 +107,9 @@ impl Workspace {
     pub fn filter_choice(&mut self, choice: &str, ui: &Desktop) -> Result<()> {
         let query = ui.get_search();
         let nth = |rest: &str| rest.parse::<usize>().unwrap_or(0).checked_sub(1);
-        let next = if search::SCOPES.contains(&choice) {
+        let next = if let Some(address) = choice.strip_prefix("Person:") {
+            search::set_field("", "participants", address)
+        } else if search::SCOPES.contains(&choice) {
             ui.set_search_scope(choice.into());
             // One of them is chosen instead of a folder by name.
             search::set_field(&query, "folder", "")
@@ -194,7 +196,8 @@ impl Workspace {
             self.hints.extend(search::KEYS.iter().filter(|k| k.starts_with(&word)).map(|k| Hint::Filter(format!("{k}:"))));
         }
         self.draw_hints(ui);
-        (matches!(key.as_str(), "" | "from" | "to" | "cc") && word.chars().count() >= 2).then_some(word)
+        (matches!(key.as_str(), "" | "from" | "to" | "cc" | "bcc" | "participants") && word.chars().count() >= 2)
+            .then_some(word)
     }
 
     /// The people found for `word`, unless something else was typed since.
@@ -247,7 +250,7 @@ impl Workspace {
             Some(Hint::Recent(q)) => ui.set_search(q.into()),
             Some(Hint::Person { address, .. }) => {
                 let key = search::typing(&query).0;
-                let key = if key.is_empty() { "from" } else { &key };
+                let key = if key.is_empty() { "participants" } else { &key };
                 ui.set_search(search::finish(&query, key, &address).into());
             }
             Some(Hint::Filter(key)) => {
