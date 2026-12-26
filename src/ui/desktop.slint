@@ -568,7 +568,6 @@ component MailCanvas inherits Rectangle {
         return !item.surfaced ? Colors.muted : root.adapt ? item.junk-adapted : Colors.dark ? item.junk-dark : item.junk-light;
     }
     callback open-link(string);
-    callback open-provider-settings(string);
     callback resized(length);
     // Where the page is in the window, so that what is being read can be
     // kept in place when the page above it changes.
@@ -1709,6 +1708,7 @@ export component Desktop inherits Window {
     in property <bool> bimi-use-doh: false;
     callback toggle-bimi-doh(bool);
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
+    callback open-provider-settings(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
     callback attachment(string, int);
