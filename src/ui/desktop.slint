@@ -2146,7 +2146,7 @@ export component Desktop inherits Window {
     in property <int> other-unread: 0;
     callback toggle-focused(bool);
     callback select-inbox-tab(string);
-    in property <string> status;
+    in-out property <string> status;
     // Event reminders, oldest first; each shown over everything until dismissed.
     in property <[string]> reminders;
     callback dismiss-reminder(int); callback dismiss-reminders();
