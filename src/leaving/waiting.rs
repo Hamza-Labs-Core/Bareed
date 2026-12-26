@@ -106,16 +106,21 @@ pub struct Running {
     pub unsure: bool,
 }
 
+/// Whether the open form or the dialog of the categories is being saved or sent.
+pub(super) fn form_works(ui: &Desktop) -> bool {
+    let name = ui.get_form();
+    let question = name == workspace::UNSAVED_DRAFTS || name == "Exit Bareed?";
+    ui.get_busy()
+        && !question
+        && (!name.is_empty() || ui.get_cat_manage_open())
+        && (form_unsaved(ui) || across(store::Store::sending_count) + saving_sent() > 0)
+}
+
 /// What runs now, with the drafts and the form that it belongs to.
 fn look_around(ui: &Desktop) -> Option<(Running, Vec<u64>, Option<slint::SharedString>)> {
     let jobs = compose_pane::running_jobs();
     let (stored, copies) = (across(store::Store::sending_count), saving_sent());
-    let name = ui.get_form();
-    let question = name == workspace::UNSAVED_DRAFTS || name == "Exit Bareed?";
-    let form = ui.get_busy()
-        && !question
-        && (!name.is_empty() || ui.get_cat_manage_open())
-        && (form_unsaved(ui) || stored + copies > 0);
+    let form = form_works(ui);
     let file = writing_file();
     if !form && !file && jobs.drafts.is_empty() {
         return None;
@@ -134,7 +139,7 @@ fn look_around(ui: &Desktop) -> Option<(Running, Vec<u64>, Option<slint::SharedS
         copies: sends > 0 && sure && copies > 0,
         unsure: sends > 0 && !sure,
     };
-    Some((running, jobs.drafts, form.then_some(name)))
+    Some((running, jobs.drafts, form.then(|| ui.get_form())))
 }
 
 /// What runs and what closing now means for it. It promises only what holds: a message is
@@ -173,6 +178,8 @@ fn closes_by_itself() -> &'static str {
 
 /// Shows the question. The answer in place is to wait.
 pub fn show(ui: &Desktop, running: &Running) {
+    // Drafts beside the one that is being saved or sent.
+    compose_pane::copy_changes();
     crate::drop_down::close_lists(ui.window());
     ui.set_leave_title(i18n::tr("Bareed is not finished yet").into());
     ui.set_leave_text(text(running).into());
@@ -273,6 +280,7 @@ fn look(ui: &Desktop, run: u64) {
     if let Some(before) = &waits.kept {
         if WORKED.get() || Work::now(ui).went_on(before) {
             // Whoever works in Bareed again does not want it to go away.
+            DROPPED.set(Some(Instant::now()));
             ui.set_status(
                 i18n::tr("Bareed stays open, because you are working in it again.").into(),
             );

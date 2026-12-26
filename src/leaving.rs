@@ -35,6 +35,9 @@ thread_local! {
     static ASKED_FOR: RefCell<Option<Leave>> = const { RefCell::new(None) };
     /// Save was the answer, and Bareed leaves when it is done.
     static SAVING_FIRST: Cell<bool> = const { Cell::new(false) };
+    /// The user went on working, and the wish to close was dropped. What still runs has
+    /// nothing to do with leaving any more, until Bareed is closed again.
+    static DROPPED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The window was told to close.
     static LEFT: Cell<bool> = const { Cell::new(false) };
     /// What tests would have closed, started or removed.
@@ -186,13 +189,16 @@ pub fn user_closes() {
     USER_CLOSES.set(true);
 }
 
-/// Whether a save or a send runs or waits for its turn, or a "Save as" window is open.
-/// A window that only opens a file counts while something is unsaved: the question about
-/// that comes after it.
+/// Whether a draft or a form is being saved or sent, a file is read or written, or a
+/// "Save as" window is open. A window that only opens a file counts while something is
+/// unsaved: the question about that comes after it.
+///
+/// Only what Bareed can ask about. Other jobs, such as the look at the Outbox every ten
+/// seconds, can wait behind a slow sync: they would stop a shutdown without a reason that
+/// anybody can see.
 pub fn at_work(ui: &Desktop) -> bool {
     let unsaved = anything_unsaved(ui);
-    ui.get_busy()
-        || crate::pending_writes()
+    waiting::form_works(ui)
         || file_at_work()
         || unsaved && choosing_file()
         || writing_file()
@@ -212,7 +218,12 @@ pub fn unsaved(ui: &Desktop, updating: bool) -> Unsaved {
     if updating || agreed || ui.get_restarting() {
         return Unsaved::NOTHING;
     }
-    Unsaved::of(anything_unsaved(ui), waits_for_work(ui))
+    // The Kit looks ten times a second. It asks once more by itself when what ran has
+    // ended by the time it hears that Bareed stays open.
+    let just_dropped = DROPPED
+        .get()
+        .is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+    Unsaved::of(anything_unsaved(ui), waits_for_work(ui) || just_dropped)
 }
 
 /// Whether Bareed is on its way out: it was told to close, a question is open, or
@@ -224,7 +235,8 @@ pub fn still_leaving(ui: &Desktop) -> bool {
         // The Outbox has a question of its own.
         || ui.get_form() == workspace::UNSAVED_DRAFTS
         || ui.get_form() == "Exit Bareed?"
-        || waits_for_work(ui)
+        || waits()
+        || DROPPED.get().is_none() && waits_for_work(ui)
 }
 
 /// Whether something in Bareed has changes that nothing is saving or sending yet.
@@ -245,6 +257,7 @@ fn form_unsaved(ui: &Desktop) -> bool {
 
 /// The close button, Alt+F4, the tray and Quit in the app menu.
 pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
+    DROPPED.set(None);
     let asked_in = compose_pane::quit_asked_in();
     let by_user = USER_CLOSES.take();
     if let Some(ui) = ui.filter(|_| waits() && !EXIT_CONFIRMED.with(Cell::get)) {
@@ -297,6 +310,15 @@ pub fn question_open(ui: &Desktop) -> bool {
         return !one_account;
     }
     ui.get_leave_open() && !about_the_form()
+}
+
+/// Whether a question about leaving is open, also about one account. Automatic saves wait
+/// for the answer.
+pub fn asks_now(ui: &Desktop) -> bool {
+    let form = ui.get_form();
+    form == workspace::UNSAVED_DRAFTS
+        || form == "Exit Bareed?"
+        || ui.get_leave_open() && !about_the_form()
 }
 
 /// Whether the open question is about the form alone.
@@ -424,6 +446,7 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
         }
         compose_pane::CloseSafety::UnsavedDrafts => {
             compose_pane::surface_dirty_draft(account);
+            compose_pane::question_opens();
             with_state(|w| {
                 w.leaving = way.clone();
                 w.exit_asked_in = asked_in;
@@ -587,6 +610,9 @@ pub fn show(ui: &Desktop, way: &Leave, name: &str, can_save: bool) {
         Leave::Close | Leave::ChooseProfile(_) => i18n::tr("Bareed is about to close. Unsaved changes will be lost if you discard them."),
         Leave::RemoveAccount(_) | Leave::Form | Leave::EditCategory(_) => i18n::tr("Unsaved changes will be lost if you discard them."),
     };
+    if !way.stays_inside() {
+        compose_pane::question_opens();
+    }
     ASKED_FOR.with(|a| *a.borrow_mut() = Some(way.clone()));
     ui.set_leave_title(title.into());
     ui.set_leave_text(text.into());

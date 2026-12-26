@@ -114,6 +114,9 @@ mod leaving {
         true
     }
     pub fn stays() {}
+    pub fn asks_now(_ui: &crate::Desktop) -> bool {
+        false
+    }
     pub struct FileSave;
     impl FileSave {
         pub fn begin() -> Self {

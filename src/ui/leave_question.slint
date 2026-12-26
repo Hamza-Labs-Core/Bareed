@@ -4,6 +4,14 @@
 // wait for it: Keep waiting, Close now.
 import { Colors, Dir, Action } from "widgets.slint";
 
+export global QuestionKeys {
+    /// A key that types nothing by itself: it is no sign of somebody typing.
+    public pure function modifier(key: string) -> bool {
+        return key == Key.Shift || key == Key.ShiftR || key == Key.Control || key == Key.ControlR
+            || key == Key.Alt || key == Key.AltGr || key == Key.Meta || key == Key.MetaR || key == Key.CapsLock;
+    }
+}
+
 export component LeaveQuestion inherits FocusScope {
     in property <string> title;
     in property <string> text;
@@ -20,18 +28,27 @@ export component LeaveQuestion inherits FocusScope {
     // The button with the keyboard: 0 Save, 1 Keep editing, 2 Discard changes.
     property <int> at: root.can-save ? 0 : 1;
     property <int> moved;
-    // The second click of a double-click must not answer what nobody has read, nor
-    // may a word that was being typed when the question came.
+    // The second click of a double-click must not answer what nobody has read. The
+    // mouse waits for that time only, whatever the keyboard does.
     property <bool> readable;
+    // Nor may a word that was being typed when the question came.
+    property <bool> quiet;
     focus-on-click: false;
     wait := Timer {
         interval: 500ms;
         running: !root.readable;
         triggered => { root.readable = true; }
     }
+    pause := Timer {
+        interval: 500ms;
+        running: root.by-itself && !root.quiet;
+        triggered => { root.quiet = true; }
+    }
     changed asked => {
         if (!root.readable) { wait.restart(); }
+        if (root.by-itself && !root.quiet) { pause.restart(); }
         root.readable = false;
+        root.quiet = false;
         root.at = root.can-save ? 0 : 1;
         root.moved += 1;
     }
@@ -43,9 +60,10 @@ export component LeaveQuestion inherits FocusScope {
     // Nothing below may see a key while the question is open, and a key held down
     // is no answer.
     capture-key-pressed(e) => {
-        if (root.by-itself && !root.readable) {
-            // Half a second without a key comes first.
-            wait.restart();
+        if (root.by-itself && !root.quiet) {
+            // Half a second without a new key comes first. One that is stuck or held
+            // down says nothing.
+            if (!e.repeat && !QuestionKeys.modifier(e.text)) { pause.restart(); }
             return accept;
         }
         if (e.text == Key.Tab || e.text == Key.Backtab) {

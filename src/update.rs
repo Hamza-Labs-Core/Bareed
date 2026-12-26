@@ -807,6 +807,8 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
                 ui.set_update_busy(false);
                 return;
             };
+            // All of them are saved. From here on nothing that is typed could be.
+            crate::compose_pane::close_all();
             let Some(store) = let_go_of_mailbox() else {
                 blocked(ui, StatusState::Blocked);
                 return;

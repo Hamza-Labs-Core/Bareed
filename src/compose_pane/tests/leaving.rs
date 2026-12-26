@@ -13,6 +13,8 @@ use slint::CloseRequestResponse::{HideWindow, KeepWindowShown};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
+mod copies;
+
 /// Bareed with a mailbox, wired as far as these questions need it.
 struct App {
     ui: Desktop,
@@ -995,6 +997,62 @@ fn a_form_typed_while_the_drafts_are_saved_is_asked_about() {
     assert_eq!(gone(), [Leave::Close]);
 }
 
+/// A key that is stuck, held down or types nothing holds the answer up no longer than half
+/// a second, and typing never holds up the mouse.
+#[test]
+fn a_stuck_key_does_not_block_the_question() {
+    let app = App::new();
+    let stuck = |app: &App, key: SharedString| {
+        app.ui
+            .window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: key });
+        app.settle();
+    };
+    let ask: [fn(&App); 2] = [
+        |app| {
+            app.typed_folder();
+            leaving::leave(&app.ui, Leave::Setup);
+        },
+        |app| {
+            app.unsaved_draft("sample", "One");
+            app.asked_to_close();
+        },
+    ];
+    for (at, ask) in ask.into_iter().enumerate() {
+        let asks = || app.ui.get_leave_open() || app.ui.get_form() == UNSAVED_DRAFTS;
+        ask(&app);
+        app.settle();
+        assert!(asks(), "{at}");
+        for _ in 0..10 {
+            stuck(&app, "a".into());
+            app.press(Key::Shift);
+            app.pass(70);
+        }
+        stuck(&app, Key::Return.into());
+        assert!(asks(), "{at}: a key held down is no answer");
+        app.press(Key::Escape);
+        assert!(!asks(), "{at}");
+        app.ui.invoke_submit("Cancel".into());
+        app.settle();
+
+        // Somebody types on and on, and somebody clicks.
+        ask(&app);
+        app.settle();
+        for _ in 0..10 {
+            app.press("a");
+            app.pass(70);
+        }
+        app.press(Key::Escape);
+        assert!(asks(), "{at}: too soon after the last word");
+        app.ui.click_in("Keep editing");
+        app.settle();
+        assert!(!asks(), "{at}");
+        app.ui.invoke_submit("Cancel".into());
+        app.settle();
+        assert!(gone().is_empty(), "{at}");
+    }
+}
+
 /// Somebody is typing when a question opens by itself. No key of that answers it.
 #[test]
 fn typing_does_not_answer_a_question_that_opens_by_itself() {
@@ -1213,26 +1271,79 @@ fn a_stored_message_stays_in_the_outbox() {
 
 /// What the Kit hears at the end of the session, after `keep_for_shutdown`.
 fn unsaved(app: &App) -> Unsaved {
-    apart_from_others(|| leaving::unsaved(&app.ui, false))
+    leaving::unsaved(&app.ui, false)
 }
 
 fn on_its_way(app: &App) -> bool {
-    apart_from_others(|| leaving::still_leaving(&app.ui))
+    leaving::still_leaving(&app.ui)
 }
 
-/// The writes that Bareed waits for are counted for the whole program, and other tests
-/// write at the same time.
-fn apart_from_others<T>(look: impl Fn() -> T) -> T {
-    for _ in 0..2000 {
-        if !crate::pending_writes() {
-            let seen = look();
-            if !crate::pending_writes() {
-                return seen;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    look()
+/// A look at the Outbox is queued every ten seconds, and can wait behind a slow sync. It
+/// is no reason to stop a shutdown, nor to ask again after "Keep editing".
+#[test]
+fn jobs_that_nobody_can_be_asked_about_hold_nothing_up() {
+    let app = App::new();
+    let _due = crate::Pending::new();
+    crate::with_state(|w| w.writes_pending = 1);
+    assert!(crate::pending_writes());
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    assert!(!on_its_way(&app));
+    // Bareed is busy with something that is no form.
+    app.ui.set_busy(true);
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    app.ui.set_busy(false);
+    app.typed_folder();
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    app.answer(&[Key::Escape.into()]);
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    assert!(!on_its_way(&app), "the Kit lets go");
+    app.ui.set_busy(true);
+    assert_eq!(unsaved(&app), Unsaved::of(true, true), "a form is saved");
+}
+
+/// A file that was chosen before "Keep waiting" is read a while later. Nobody did that.
+#[test]
+fn a_file_that_arrives_does_not_keep_bareed_open() {
+    let app = App::new();
+    let id = sending(&app, "One");
+    let other = app.unsaved_draft("sample", "Two");
+    with_session(other, |s| s.attaching = 2);
+    app.close();
+    app.pass(700);
+    app.answer(&[Key::Return.into()]);
+    let file = crate::attachments::stage("map.txt", vec![1]);
+    finish_files_attach(other, vec![file], vec![]);
+    finish_picture_insert(other, Ok(None));
+    app.pass(210);
+    assert!(leaving::waits());
+    assert!(!app.ui.get_status().contains("stays open"));
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    // The file is a change, and that is asked about.
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    assert!(gone().is_empty());
+}
+
+/// The Kit asks once more when the work that it was told of has ended, unless Bareed is
+/// not on its way any more before that.
+#[test]
+fn a_wish_that_was_dropped_does_not_come_back_with_the_end_of_the_work() {
+    let app = App::new();
+    sending(&app, "One");
+    let other = app.unsaved_draft("sample", "Two");
+    app.asked_to_close();
+    app.pass(700);
+    app.answer(&[Key::Return.into()]);
+    assert!(on_its_way(&app));
+    handle_field_edited(other, "subject", "Changed");
+    app.pass(70);
+    assert!(!leaving::waits());
+    // The message is still being sent. The Kit hears both, and lets go.
+    assert!(!on_its_way(&app));
+    assert!(unsaved(&app).running);
+    // The next end of the session starts anew.
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert!(on_its_way(&app));
 }
 
 /// Nothing to lose holds nothing up: also with a form that was only opened, an untouched
@@ -1308,8 +1419,8 @@ fn the_end_of_the_session_asks_about_a_changed_form() {
     assert_eq!(unsaved(&app), Unsaved::NOTHING);
 }
 
-/// A draft is in Drafts before anybody asks, and then nothing is unsaved. One that could
-/// not be saved is asked about.
+/// On Linux nobody asks: a draft is in Drafts, and then nothing is unsaved. One that could
+/// not be saved still is. For Windows and macOS see `copies`.
 #[test]
 fn the_end_of_the_session_asks_about_a_draft_that_could_not_be_saved() {
     let app = App::new();

@@ -663,10 +663,11 @@ fn quitting_from_any_window_goes_through_the_close_question() {
     assert_eq!(closes.get(), 2);
 }
 
-/// The end of the session, with a store that answers each job by `answer`.
+/// The end of the session where nobody is asked, with a store that answers each job by `answer`.
 pub(super) fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
     let heard = Cell::new(0);
     keep_for_shutdown(
+        Keep::Drafts,
         Duration::from_secs(30),
         || jobs.borrow().len() > heard.get(),
         || loop {
@@ -689,6 +690,7 @@ pub(super) fn stored(_: &Value) -> std::result::Result<Value, String> {
 fn session_ends_with_a_fast_store(jobs: &CapturedJobList) -> bool {
     let heard = Cell::new(0);
     keep_for_shutdown(
+        Keep::Drafts,
         Duration::from_secs(30),
         || false,
         || {

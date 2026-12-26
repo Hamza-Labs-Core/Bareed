@@ -619,8 +619,12 @@ fn tell_compose_done(ui: &Desktop) {
     }
 }
 /// The computer shuts down or the user signs out: every open draft goes to Drafts at
-/// once. Whether nothing is missing when this returns, after no longer than `left`.
+/// once, or gets a copy where the user is asked about it next. Whether nothing is missing
+/// when this returns, after no longer than `left`.
 fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
+    keep_drafts_in(ui, compose_pane::Keep::here(), left)
+}
+fn keep_drafts_in(ui: &Desktop, place: compose_pane::Keep, left: Duration) -> bool {
     file_search::make_way();
     // The thread that reads files may not come to say so itself. After
     // `make_way` it begins no other.
@@ -635,6 +639,7 @@ fn keep_drafts_now(ui: &Desktop, left: Duration) -> bool {
         return false;
     }
     compose_pane::keep_for_shutdown(
+        place,
         left,
         || COMPOSE_RUNNING.load(std::sync::atomic::Ordering::Acquire) != 0,
         || tell_compose_done(ui),
@@ -664,7 +669,8 @@ fn changed_writing(mut writing: signature::Writing, key: &str, value: &str) -> s
 }
 fn pending_writes() -> bool {
     PENDING.load(std::sync::atomic::Ordering::Acquire) != 0
-        || STATE.with(|c| c.borrow().as_ref().is_some_and(|w| w.writes_pending != 0))
+        // In the middle of a command nobody can tell.
+        || STATE.with(|c| c.try_borrow().map_or(true, |w| w.as_ref().is_some_and(|w| w.writes_pending != 0)))
 }
 #[derive(Clone)]
 struct SettingsSender(mpsc::Sender<(String, Pending)>);
@@ -1039,6 +1045,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             {
                 w.close_form(ui);
                 compose_pane::surface_dirty_draft(way.account());
+                compose_pane::question_opens();
                 w.leaving = way;
                 w.confirm_exit_with_unsaved_drafts(ui);
                 return;
@@ -2352,6 +2359,10 @@ fn open_profile(raw_root: &std::path::Path, custom: bool) -> Result<(PathBuf, Ar
     }
     let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
     let store = Arc::new(store::Store::open_profile(&resolved, custom)?);
+    // What was unsaved when Bareed was ended by force, before anything shows the drafts.
+    if store.restore_copies().is_err() {
+        compose_pane::note("copies of unsaved drafts could not be read");
+    }
     Ok((resolved, store))
 }
 
@@ -4852,7 +4863,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
     compose_done().clear();
     viewer_pane::close_all();
-    compose_pane::close_all();
+    // Whoever gave changes up did that before the loop ended.
+    compose_pane::close_all_at_the_end();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.

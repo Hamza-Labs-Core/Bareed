@@ -6359,7 +6359,8 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"ok":true,"note":warning}));
             }
         }
-        "send" | "draft" => {
+        // "keep" writes a copy of the changes beside Drafts, see `store::unsaved_copy`.
+        "send" | "draft" | "keep" => {
             let mut draft = if op == "send" && req["fromSavedDraft"] == true {
                 let saved = s.record(account, "drafts", &id)?;
                 if saved["revision"] != req["revision"] {
@@ -6433,7 +6434,7 @@ pub(crate) fn run_with_clock(
                     {
                         return Err(crate::i18n::tr("This draft is already being sent or scheduled.").into());
                     }
-                    if saved["revision"].as_u64().unwrap_or(0) != expected {
+                    if op != "keep" && saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
                     }
                     if !draft["editorText"].is_string()
@@ -6547,7 +6548,17 @@ pub(crate) fn run_with_clock(
             if op == "send" && !local_schedule {
                 draft["sendStartedAt"] = json!(started_at.timestamp());
             }
-            draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
+            let copies: Vec<String> = req["copies"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+            if op == "keep" {
+                s.keep_copy(account, &required(&req, "/copy")?, &copies, &draft)?;
+                return Ok(json!({"kept":true}));
+            }
+            let claim = op == "send" && !local_schedule;
+            draft = match s.store_draft(account, draft, claim, &copies, req["byItself"] == true) {
+                Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => return Ok(json!({"held":true})),
+                stored => stored?,
+            };
             if local_schedule {
                 return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
             }

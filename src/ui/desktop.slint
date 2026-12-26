@@ -6,7 +6,7 @@ import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, Sav
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
 import { DropDown } from "dropdown.slint";
-import { LeaveQuestion } from "leave_question.slint";
+import { LeaveQuestion, QuestionKeys } from "leave_question.slint";
 import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
@@ -6505,16 +6505,24 @@ export component Desktop inherits Window {
         // It came by itself: whoever is typing just now must not answer it either.
         property <bool> came-by-itself: root.asked-by-itself && (self.unsaved-question || root.form == "Exit Bareed?");
         property <int> asked: root.dialog-generation;
-        changed asked => { form-modal.readable = false; }
+        // The mouse waits for its own time only, whatever the keyboard does.
+        property <bool> quiet;
+        changed asked => { form-modal.readable = false; form-modal.quiet = false; }
         form-wait := Timer {
             interval: 500ms;
             running: (form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable;
             triggered => { form-modal.readable = true; }
         }
+        form-pause := Timer {
+            interval: 500ms;
+            running: form-modal.came-by-itself && !form-modal.quiet;
+            triggered => { form-modal.quiet = true; }
+        }
         capture-key-pressed(e) => {
-            if (form-modal.came-by-itself && !form-modal.readable) {
-                // Half a second without a key comes first.
-                form-wait.restart();
+            if (form-modal.came-by-itself && !form-modal.quiet) {
+                // Half a second without a new key comes first. One that is stuck or
+                // held down says nothing.
+                if (!e.repeat && !QuestionKeys.modifier(e.text)) { form-pause.restart(); }
                 return accept;
             }
             if (root.form == "New message" && root.recipient-focused && root.autocomplete-field >= 0 && root.autocomplete-field == root.focused-recipient-field && root.autocomplete-items.length > 0) {
