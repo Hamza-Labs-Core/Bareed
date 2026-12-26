@@ -4815,6 +4815,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     let _ = send.submit(
                         Work {
                             pending: None,
+                            saving: None,
                             sign_in: None,
                             account,
                             view: u64::MAX,

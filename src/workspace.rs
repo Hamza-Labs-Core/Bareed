@@ -13583,6 +13583,7 @@ impl Workspace {
                     default_rtl: crate::i18n::is_rtl(),
                     prefilled_init: ComposePrefilledInit::None,
                     receiving_provider: self.receiving_provider(),
+                    restored_schedule: None,
                 },
                 Some(self),
             );
