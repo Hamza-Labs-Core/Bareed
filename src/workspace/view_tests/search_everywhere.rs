@@ -415,6 +415,107 @@ fn searches_of_two_hundred_thousand_messages_stay_quick() {
 }
 
 #[test]
+fn combined_inbox_keyboard_opens_the_owner_and_preserves_the_other_copy() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut v = two_mailboxes();
+        v.w.conversations = true;
+        v.w.shortcut("All inboxes", &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert!(v.ui.get_combined_inbox());
+        assert_eq!(v.ui.get_heading(), crate::i18n::tr("All inboxes"));
+        assert_eq!(
+            v.ui.get_combined_unread(),
+            v.ui.get_account_unread().iter().sum::<i32>()
+        );
+        assert_eq!(
+            titles(&v),
+            ["Launch party", "Other", "Lunch", "Launch plan"]
+        );
+        assert!(v.w.entries[0].preview.contains("work@y.test"));
+        v.w.shortcut("First item", &v.ui).unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(v.w.current().id, "z");
+        assert_eq!(v.w.selected_id(), "a");
+        assert!(v.ui.get_combined_inbox());
+        let job = v.command("Trash").unwrap().unwrap();
+        crate::jobs::execute(&v.store, &v.w.current().id, job).unwrap();
+        assert_eq!(v.store.record("z", "Mail", "a").unwrap()["folder"], "Trash");
+        assert_eq!(v.store.record("a", "Mail", "a").unwrap()["folder"], "Inbox");
+        v.w.switch_account(0, &v.ui).unwrap();
+        assert!(!v.ui.get_combined_inbox());
+    }
+}
+
+#[test]
+fn combined_page_boundary_breaks_identical_date_and_id_ties_by_account() {
+    let mut v = two_mailboxes();
+    for i in 0..crate::store::PAGE - 1 {
+        let id = format!("new{i}");
+        v.store
+            .ingest(
+                "a",
+                &id,
+                message(&id, "Ann", "2026-09-02T09:00:00Z", &format!("<{id}@x>"), ""),
+                &[],
+            )
+            .unwrap();
+    }
+    for account in ["a", "z"] {
+        v.store
+            .ingest(
+                account,
+                "tie",
+                message(
+                    account,
+                    "Ann",
+                    "2026-09-01T09:00:00Z",
+                    &format!("<tie@{account}>"),
+                    "",
+                ),
+                &[],
+            )
+            .unwrap();
+    }
+    v.command("All inboxes").unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(titles(&v).last().unwrap(), "a");
+    v.command("Next page").unwrap();
+    v.run(Lane::List);
+    assert_eq!(titles(&v)[0], "z");
+}
+
+#[test]
+fn combined_reply_archive_and_move_use_the_opened_account() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let mut v = two_mailboxes();
+    let mut config = v.store.config("z").unwrap();
+    config["folders"].as_array_mut().unwrap().push(json!({
+        "id":"WorkArchive", "name":"Filed", "role":"archive"
+    }));
+    v.store.save_config("z", &config).unwrap();
+    v.command("All inboxes").unwrap();
+    v.run(Lane::List);
+    v.w.pick(0, &v.ui).unwrap();
+    assert!(v.command("Reply").is_err());
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.current().id, "z");
+    for command in ["Archive", "Recent WorkArchive"] {
+        let job = v.command(command).unwrap().unwrap();
+        assert_eq!(job["id"], "a");
+        assert_eq!(job["body"]["value"], "WorkArchive");
+    }
+    v.command("Reply").unwrap();
+    assert_eq!(v.w.current().email, "work@y.test");
+    assert_eq!(v.w.form_value(0), "sam@x.test");
+    assert_eq!(v.w.draft_base["replySource"], "a");
+}
+
+#[test]
 fn scope_keys_people_and_partial_results_follow_the_current_search() {
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);

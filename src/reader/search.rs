@@ -34,7 +34,7 @@ pub fn mail(
 ) -> Result<(Vec<Entry>, Missing)> {
     let filter = crate::search::parse(ask.query)?;
     let no_folder = || crate::i18n::tr1("There is no folder named \"{}\".", &filter.folder.as_deref().unwrap_or(""));
-    if ask.reach != Reach::Everywhere {
+    if !matches!(ask.reach, Reach::Everywhere | Reach::Inboxes) {
         return Ok(one(store, accounts, ask.account, ask, &filter, start, ask.page, ask.sort, cancelled)?.ok_or_else(no_folder)?);
     }
     // Each mailbox gives its page after the same place in the order of dates,
@@ -57,6 +57,12 @@ pub fn mail(
             found = true;
             missing = missing.with(partial);
             for row in &mut rows {
+                // The same local ID and date can occur in two inboxes.
+                if ask.reach == Reach::Inboxes {
+                    if let Some(cursor) = &mut row.cursor {
+                        cursor.1.clone_from(&a.id);
+                    }
+                }
                 row.preview = crate::i18n::tr_fmt("{} · {}", &[&crate::bidi::safe_address(&a.email), &row.preview]);
                 if a.id != ask.account {
                     row.mailbox = a.id.clone();
@@ -68,7 +74,7 @@ pub fn mail(
             }
             all.append(&mut rows);
         }
-        if !found && !accounts.is_empty() {
+        if !found && !accounts.is_empty() && ask.reach != Reach::Inboxes {
             return Err(no_folder().into());
         }
         all.sort_by(|x, y| x.cursor.cmp(&y.cursor));
@@ -95,6 +101,14 @@ fn one(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(Vec<Entry>, Missing)>> {
     let mailbox = accounts.iter().find(|a| a.id == account);
+    if ask.reach == Reach::Inboxes {
+        let Some(folder) = mailbox.and_then(|a| a.folders.iter().find(|f| f.2 == "inbox" && !f.3))
+        else {
+            return Ok(None);
+        };
+        let rows = store.mail_from(account, &folder.0, "", start, false, false, None, cancelled)?;
+        return Ok(Some((rows, Missing::default())));
+    }
     let mut filter = filter.clone();
     let own: Vec<String> = store.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
     filter.sent_from(&own);
