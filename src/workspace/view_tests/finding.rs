@@ -179,3 +179,61 @@ fn the_filter_lists_stay_inside_the_list_pane() {
         v.ui.hide().unwrap();
     }
 }
+
+#[test]
+fn mentions_and_dates_replay_the_same_ids_in_both_languages() {
+    use crate::i18n::{test_support::ScopedLang, Lang};
+    for lang in [Lang::En, Lang::Ar] {
+        let _guard = ScopedLang::new(lang);
+        let mut hit = message("Launch", "Ann", "2026-03-02T12:00:00Z", "<hit@x>", "");
+        hit["body"]["content"] = json!("مرحبا @Me");
+        let miss = message("Launch", "Ann", "2026-03-03T12:00:00Z", "<miss@x>", "");
+        let mut v = View::new(false, &[("hit", hit), ("miss", miss)]);
+        v.ui.set_search("Launch".into());
+        for choice in ["Set:from:ann@x.test", "Set:after:٢٠٢٦-٠٣-٠١", "Set:last:٢٠٢٦-٠٣-٠٤", "Mentions me"] {
+            choose(&mut v, choice);
+        }
+        assert!(v.ui.get_filter_mentioned());
+        assert_eq!(chips(&v).last().unwrap(), crate::i18n::tr("Mentions me"));
+        assert_eq!(v.rows(), ["hit"]);
+        v.w.remember_search(&v.ui);
+        choose(&mut v, "Remove:4");
+        assert_eq!(v.rows(), ["miss", "hit"]);
+        choose(&mut v, "Clear filters");
+        v.w.show_hints(&v.ui);
+        v.w.pick_hint(0, &v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.rows(), ["hit"]);
+        choose(&mut v, "Set:last:2026-02-28");
+        assert!(!v.ui.get_search_error().is_empty());
+    }
+}
+
+#[test]
+fn keywords_complete_only_the_last_word_and_stay_in_their_mailbox() {
+    let mut v = mailbox();
+    v.w.recent_searches.insert("a".into(), vec!["Launch budget".into()]);
+    v.w.recent_searches.insert("b".into(), vec!["Laundry".into()]);
+    v.ui.set_search("from:ann lau".into());
+    v.w.show_hints(&v.ui);
+    assert_eq!(hints(&v), [("keyword".to_owned(), "Launch".to_owned())]);
+    v.w.pick_hint(0, &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.ui.get_search(), "from:ann Launch");
+    assert_eq!(v.rows(), ["a"]);
+}
+
+#[test]
+fn related_uses_thread_membership_even_when_the_subject_changes() {
+    let original = message("Budget", "Ann", "2026-03-01T12:00:00Z", "<one@x>", "");
+    let mut reply = message("A new subject", "Lee", "2026-03-02T12:00:00Z", "<two@x>", "<one@x>");
+    reply["folder"] = json!("Archive");
+    let unrelated = message("Budget", "Bo", "2026-03-03T12:00:00Z", "<three@x>", "");
+    let mut v = View::new(false, &[("one", original), ("two", reply), ("three", unrelated)]);
+    let at = v.rows().iter().position(|id| id == "one").unwrap();
+    v.w.row_command(at, RELATED, &v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(v.rows(), ["two", "one"]);
+    choose(&mut v, "Set:from:Lee");
+    assert_eq!(v.rows(), ["two"]);
+}

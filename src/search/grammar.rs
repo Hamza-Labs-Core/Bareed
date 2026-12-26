@@ -53,9 +53,9 @@ impl Filter {
     pub fn asks_for_size(&self) -> bool {
         self.larger.is_some() || self.smaller.is_some() || self.nested().any(Filter::asks_for_size)
     }
-    /// Whether `to:me` is asked for, also in an `OR` or left out.
+    /// Whether the mailbox addresses are needed, also in an `OR` or left out.
     pub fn asks_for_me(&self) -> bool {
-        self.to_me || self.nested().any(Filter::asks_for_me)
+        self.to_me || self.mentioned || self.nested().any(Filter::asks_for_me)
     }
     /// Says which addresses are the mailbox's own, normalized.
     pub fn sent_from(&mut self, own: &[String]) {
