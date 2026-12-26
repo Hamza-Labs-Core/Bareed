@@ -8690,3 +8690,9 @@ msgstr "التبديل بين الأجزاء"
 
 msgid "Message list"
 msgstr "قائمة الرسائل"
+
+msgid "Could not resolve recipient: {}"
+msgstr "تعذّر التعرّف على المستلم: {}"
+
+msgid "Check names"
+msgstr "التحقق من الأسماء"
