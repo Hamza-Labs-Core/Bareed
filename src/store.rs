@@ -19,6 +19,24 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Returns `true` for user actions that previously lived only in the in-memory worker
+/// queue and must be persisted to RocksDB first so closing Bareed never drops them (#215).
+pub fn is_durable_action(op: &str) -> bool {
+    matches!(
+        op,
+        "rsvp"
+            | "copy-message"
+            | "folder"
+            | "folder-rename"
+            | "folder-move"
+            | "folder-delete"
+            | "mark-folder-read"
+            | "remove-item"
+            | "schedule-change"
+            | "outbox-retry"
+    )
+}
+
 pub const PAGE: usize = 50;
 /// A reply without threading headers joins a conversation with its subject
 /// only if that conversation had mail this close to it.
@@ -208,6 +226,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "organizer-version",
     "override",
     "pending",
+    "pending-action",
     "pending-message",
     "queued",
     "recent-searches",
@@ -3877,6 +3896,87 @@ impl Store {
         #[cfg(windows)]
         let _ = self.forget_msal_account(&_config);
         Ok(kept)
+    }
+
+    /// Persists an in-flight user action (RSVP, copy, folder edit, mark-folder-read,
+    /// item deletion, schedule change, or outbox retry) before it enters the in-memory
+    /// worker queue so closing Bareed behind a slow sync never drops it (#215).
+    pub fn enqueue_pending_action(&self, account: &str, request: &Value) -> Result<String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let op = val(request, "/op");
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{:016x}{:08x}{}", Utc::now().timestamp_micros(), seq, uid());
+        let entry = json!({
+            "id": id,
+            "account": account,
+            "op": op,
+            "request": request,
+            "state": "queued",
+            "createdAt": Utc::now().timestamp(),
+        });
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            tx.put(key(&["pending-action", account, &id]), self.pack(&entry))?;
+            self.commit(tx)
+        })?;
+        tracing::info!(event = "pending_action.enqueued", op = %op);
+        Ok(id)
+    }
+
+    /// Atomically claims a queued durable action (`queued` -> `in_flight`) inside a
+    /// synced transaction so it can NEVER execute twice across worker threads or restarts.
+    /// Returns `Ok(Some(request))` if claimed by this caller, or `Ok(None)` if already
+    /// claimed or completed.
+    pub fn claim_pending_action(&self, account: &str, action_id: &str) -> Result<Option<Value>> {
+        let mut claimed = None;
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            let k = key(&["pending-action", account, action_id]);
+            let Some(raw) = tx.get_for_update(&k, true)? else {
+                claimed = None;
+                return Ok(());
+            };
+            let mut entry = self.unpack(&raw)?;
+            if entry["state"] != "queued" {
+                claimed = None;
+                return Ok(());
+            }
+            entry["state"] = json!("in_flight");
+            entry["claimedAt"] = json!(Utc::now().timestamp());
+            let req = entry["request"].clone();
+            tx.put(&k, self.pack(&entry))?;
+            self.commit(tx)?;
+            claimed = Some(req);
+            Ok(())
+        })?;
+        Ok(claimed)
+    }
+
+    /// Removes a completed durable action from the store.
+    pub fn finish_pending_action(&self, account: &str, action_id: &str) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.delete(key(&["pending-action", account, action_id]))?;
+            self.commit(tx)
+        })
+    }
+
+    /// Lists all durable actions still in `"queued"` state for `account` (in order).
+    /// Actions already marked `"in_flight"` are intentionally skipped so non-idempotent
+    /// sends (invitation replies, scheduled sends, outbox retries) can never fire twice.
+    pub fn list_queued_pending_actions(&self, account: &str) -> Result<Vec<(String, Value)>> {
+        let mut out = Vec::new();
+        for row in self.rows(key(&["pending-action", account])) {
+            let (_k, v) = row?;
+            let entry = self.unpack(&v)?;
+            if entry["state"] == "queued" {
+                let id = val(&entry, "/id");
+                if !id.is_empty() {
+                    out.push((id, entry["request"].clone()));
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn change_folders(
         &self,

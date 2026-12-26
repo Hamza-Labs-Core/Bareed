@@ -4300,7 +4300,50 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         }
         return Err(crate::store::terminal_err(crate::i18n::tr("Account not found")));
     }
-    run(s, account, req)
+    run_durable(s, account, req, &Utc::now)
+}
+fn run_durable(
+    s: &Store,
+    account: &str,
+    mut req: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Value> {
+    let durable_id = req
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_durableId"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if let Some(did) = durable_id {
+        if s.claim_pending_action(account, &did)?.is_none() {
+            tracing::info!(event = "pending_action.skipped_already_claimed", op = %val(&req, "/op"));
+            return Ok(json!({"ok": true, "alreadyRan": true}));
+        }
+        let op = val(&req, "/op");
+        let res = run_with_clock(s, account, req, clock);
+        let _ = s.finish_pending_action(account, &did);
+        tracing::info!(
+            event = "pending_action.completed",
+            op = %op,
+            ok = res.is_ok()
+        );
+        return res;
+    }
+    run_with_clock(s, account, req, clock)
+}
+fn drain_pending_actions(
+    s: &Store,
+    account: &str,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<usize> {
+    let queued = s.list_queued_pending_actions(account)?;
+    let mut ran = 0usize;
+    for (id, mut req) in queued {
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("_durableId".into(), json!(id));
+        }
+        let _ = run_durable(s, account, req, clock);
+        ran += 1;
+    }
+    Ok(ran)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
     run_with_clock(s, account, req, &Utc::now)
@@ -4640,6 +4683,7 @@ pub(crate) fn run_with_clock(
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
                 return Ok(json!({}));
             };
+            let _ = drain_pending_actions(s, account, clock);
             return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
@@ -9974,4 +10018,166 @@ fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change
             .any(|f| f["id"] == "Work"),
         "undo should restore Work when UIDVALIDITY matches"
     );
+}
+
+#[cfg(test)]
+mod pending_action_215_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn durable_action_set_covers_all_seven_issue_215_groups() {
+        for op in [
+            "rsvp",
+            "copy-message",
+            "folder",
+            "folder-rename",
+            "folder-move",
+            "folder-delete",
+            "mark-folder-read",
+            "remove-item",
+            "schedule-change",
+            "outbox-retry",
+        ] {
+            assert!(
+                crate::store::is_durable_action(op),
+                "expected {op} to be persisted before queueing"
+            );
+        }
+        assert!(!crate::store::is_durable_action("sync"));
+        assert!(!crate::store::is_durable_action("due"));
+    }
+
+    fn connect_local_test_account(s: &Store) -> String {
+        s.connect_account(json!({
+            "email": "alice@example.com",
+            "displayName": "Alice",
+            "provider": "sample",
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                {"id": "Sent", "name": "Sent", "kind": "sent"},
+                {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                {"id": "Archive", "name": "Archive", "kind": "archive"},
+                {"id": "Trash", "name": "Trash", "kind": "trash"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn folder_create_rename_and_delete_survive_close_and_run_once_on_restart() {
+        let dir = tempdir().unwrap();
+        let acct;
+        let create_id;
+        {
+            let s = Store::open(dir.path()).unwrap();
+            acct = connect_local_test_account(&s);
+            // Simulate actions queued behind a blocked sync before Bareed closes.
+            create_id = s
+                .enqueue_pending_action(
+                    &acct,
+                    &json!({"op": "folder", "body": {"name": "QueuedProjects"}}),
+                )
+                .unwrap();
+            s.enqueue_pending_action(
+                &acct,
+                &json!({"op": "folder-rename", "body": {"id": "QueuedProjects", "name": "RenamedProjects"}}),
+            )
+            .unwrap();
+            assert_eq!(s.list_queued_pending_actions(&acct).unwrap().len(), 2);
+        }
+
+        // Reopen store (simulating restart) and run "due".
+        let s = Store::open(dir.path()).unwrap();
+        execute(&s, &acct, json!({"op": "due"})).unwrap();
+        assert!(
+            s.list_queued_pending_actions(&acct).unwrap().is_empty(),
+            "all queued folder actions should drain on restart"
+        );
+        let folders = s.config(&acct).unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            folders.iter().any(|f| f["id"] == "RenamedProjects"),
+            "renamed folder must exist after restart replay"
+        );
+
+        // Re-submitting the already-completed durable ID is a no-op (never runs twice).
+        let replay = execute(
+            &s,
+            &acct,
+            json!({"op": "folder", "_durableId": create_id, "body": {"name": "QueuedProjects"}}),
+        )
+        .unwrap();
+        assert_eq!(replay["alreadyRan"], true);
+    }
+
+    #[test]
+    fn mark_folder_read_and_remove_item_survive_close_and_run_on_restart() {
+        let dir = tempdir().unwrap();
+        let acct;
+        let task_id;
+        {
+            let s = Store::open(dir.path()).unwrap();
+            acct = connect_local_test_account(&s);
+            task_id = s
+                .save_item(
+                    &acct,
+                    "tasks",
+                    json!({"title": "Delete me after restart", "status": "notStarted"}),
+                )
+                .unwrap();
+            s.enqueue_pending_action(
+                &acct,
+                &json!({"op": "mark-folder-read", "body": {"folder": "Inbox"}}),
+            )
+            .unwrap();
+            s.enqueue_pending_action(
+                &acct,
+                &json!({"op": "remove-item", "kind": "tasks", "id": task_id}),
+            )
+            .unwrap();
+        }
+
+        let s = Store::open(dir.path()).unwrap();
+        execute(&s, &acct, json!({"op": "due"})).unwrap();
+        assert!(s.list_queued_pending_actions(&acct).unwrap().is_empty());
+        assert!(
+            s.record(&acct, "tasks", &task_id).is_err(),
+            "queued remove-item must delete the task on restart"
+        );
+    }
+
+    #[test]
+    fn rsvp_schedule_change_and_outbox_retry_are_strictly_at_most_once() {
+        let dir = tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.seed().unwrap();
+
+        for op in ["rsvp", "schedule-change", "outbox-retry"] {
+            let id = s
+                .enqueue_pending_action("sample", &json!({"op": op, "body": {}}))
+                .unwrap();
+            // First claim transitions queued -> in_flight.
+            assert!(
+                s.claim_pending_action("sample", &id).unwrap().is_some(),
+                "first claim of {op} must succeed"
+            );
+            // Second claim (concurrent worker or post-crash restart) must be refused!
+            assert!(
+                s.claim_pending_action("sample", &id).unwrap().is_none(),
+                "second claim of {op} must never fire twice"
+            );
+            // Listing queued actions after a crash while in_flight skips it so it never double-sends.
+            assert!(
+                s.list_queued_pending_actions("sample")
+                    .unwrap()
+                    .iter()
+                    .all(|(qid, _)| qid != &id),
+                "in_flight {op} must not be re-listed as queued after crash"
+            );
+            s.finish_pending_action("sample", &id).unwrap();
+        }
+    }
 }
