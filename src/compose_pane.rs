@@ -4223,9 +4223,13 @@ fn handle_pick_autocomplete(id: u64, field_idx: usize, address: &str) {
             return false;
         }
         let combined = s.combined_recipient(field_idx);
+        let peers: Vec<_> = (0..3)
+            .filter(|i| *i != field_idx)
+            .map(|i| s.combined_recipient(i))
+            .collect();
         let Some(next) = s
             .recipients
-            .pick_autocomplete(field_idx, &combined, address)
+            .pick_autocomplete(field_idx, &combined, address, &peers)
         else {
             return false;
         };
