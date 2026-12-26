@@ -18834,7 +18834,16 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.show().unwrap();
-    ui.window().set_size(slint::LogicalSize::new(1180., 2400.));
+    ui.window().set_size(slint::LogicalSize::new(1180., 900.));
+    // About is the last section. Exercise the Settings scroll view even as
+    // new preferences increase the height of the page.
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(700., 450.),
+            delta_x: 0.,
+            delta_y: -10_000.,
+        });
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(500));
     let one = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
@@ -18846,6 +18855,11 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     assert_eq!(about.len(), 1, "Settings shows AboutSlint once");
     let size = about[0].size();
     assert!(size.width >= 200. && size.height >= 60., "AboutSlint is laid out: {size:?}");
+    let top = about[0].absolute_position().y;
+    assert!(
+        top >= 0. && top + size.height <= 900.,
+        "AboutSlint is visible after scrolling"
+    );
     let badge = one("#MadeWithSlint");
     let title = one("About Bareed");
     assert!(badge.absolute_position().y > title.absolute_position().y, "the badge is in About Bareed");
