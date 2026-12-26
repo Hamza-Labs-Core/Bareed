@@ -4273,11 +4273,11 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let (account, req) = crate::store::local::route(account, req);
     let op = val(&req, "/op");
-    if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
+    if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
         return run(s, account, req);
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
-    if op == "remove-account" {
+    if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
         let _only = match lock.try_write() {
             Ok(guard) => guard,
@@ -4382,6 +4382,69 @@ pub(crate) fn run_with_clock(
             required(&c, "/email")?;
             let aid = s.connect_account_matching(c, expected_account.as_deref())?;
             return Ok(json!({"account":aid}));
+        }
+        "backup-account" => {
+            let _claims = ["", "/calendar", "/people", "/tasks"]
+                .iter()
+                .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+            let path = required(b, "/path")?;
+            let passphrase = required(b, "/passphrase")?;
+            let summary = crate::backup::export_account_to_path(
+                s,
+                account,
+                std::path::Path::new(&path),
+                &passphrase,
+            )?;
+            return Ok(serde_json::to_value(summary)?);
+        }
+        "backup-and-remove-account" => {
+            let _claims = ["", "/calendar", "/people", "/tasks"]
+                .iter()
+                .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+            let _outbox = claim_outbox(s, account)?;
+            let unsent = s.unsent_count(account) as u64;
+            if req["outbox"].as_u64().is_some_and(|shown| shown != unsent) {
+                return Ok(json!({"outboxChanged":true,"outbox":unsent}));
+            }
+            let path = required(b, "/path")?;
+            let passphrase = required(b, "/passphrase")?;
+            let summary = crate::backup::export_account_to_path(
+                s,
+                account,
+                std::path::Path::new(&path),
+                &passphrase,
+            )?;
+            let config = s.config(account)?;
+            let kept = s.remove_account(account)?;
+            if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
+                return Ok(json!({"kept": kept, "backup": summary, "notice": crate::i18n::tr("Backup verified and mailbox removed. Revoke Bareed’s session in Proton account settings.")}));
+            }
+            if config["google"] == true {
+                let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
+            }
+            return Ok(json!({"kept": kept, "backup": summary}));
+        }
+        "inspect-backup" => {
+            let path = required(b, "/path")?;
+            let passphrase = required(b, "/passphrase")?;
+            let summary = crate::backup::inspect_backup(std::path::Path::new(&path), &passphrase)?;
+            return Ok(serde_json::to_value(summary)?);
+        }
+        "restore-backup" => {
+            let path = required(b, "/path")?;
+            let passphrase = required(b, "/passphrase")?;
+            let target = b["targetAccount"].as_str().filter(|t| !t.is_empty());
+            let summary = crate::backup::restore_backup(
+                s,
+                std::path::Path::new(&path),
+                &passphrase,
+                target,
+            )?;
+            return Ok(serde_json::to_value(summary)?);
         }
         "remove-account" => {
             // Hold every sync claim for the mailbox so nothing writes behind the delete.

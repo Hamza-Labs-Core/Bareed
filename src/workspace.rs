@@ -6846,10 +6846,10 @@ impl Workspace {
             ("Mail", true) => &mail_tools,
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) if dir_consent_missing => {
-                &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"]
+                &["Add account", "Reconnect", "Enable directory photos", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Back up account…", "Restore backup…", "Remove account"]
             }
-            ("Accounts", true) => &["Add account", "Reconnect", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Remove account"],
-            ("Accounts", false) => &["Add account"],
+            ("Accounts", true) => &["Add account", "Reconnect", "Sender name", "Aliases", "Signature", "Automatic replies", "Junk email", "Back up account…", "Restore backup…", "Remove account"],
+            ("Accounts", false) => &["Add account", "Restore backup…"],
             ("Rules", true) => rule_tools.as_slice(),
             ("Rules", false) => &["New"],
             ("Drafts", true) if self.folder == "@scheduled" => {
@@ -8247,6 +8247,41 @@ impl Workspace {
                     }
                 })));
             }
+            "Back up account…" => {
+                let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account).cloned() else {
+                    return Err(crate::i18n::tr("Select an account first.").into());
+                };
+                self.settings_account = acc.id.clone();
+                let backups_dir = self.store.root.join("backups");
+                let _ = std::fs::create_dir_all(&backups_dir);
+                let default_path = backups_dir
+                    .join(crate::backup::default_backup_filename(&acc.email))
+                    .to_string_lossy()
+                    .into_owned();
+                self.dialog(
+                    ui,
+                    "Back up account",
+                    vec![
+                        field("Backup file", default_path),
+                        Field { secret: true, ..field("Passphrase", String::new()) },
+                        Field { secret: true, ..field("Confirm passphrase", String::new()) },
+                    ],
+                    None,
+                    &["Cancel", "Back up"],
+                );
+            }
+            "Restore backup…" => {
+                self.dialog(
+                    ui,
+                    "Restore backup",
+                    vec![
+                        field("Backup file", String::new()),
+                        Field { secret: true, ..field("Passphrase", String::new()) },
+                    ],
+                    None,
+                    &["Cancel", "Restore"],
+                );
+            }
             "Remove account" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err(crate::i18n::tr("Select an account first.").into());
@@ -9272,7 +9307,38 @@ impl Workspace {
                 })));
             }
             "Remove account" => {
-                if action != "Remove" {
+                if action == "Back up & remove" {
+                    let (account, unsent) = self
+                        .remove_account_target
+                        .clone()
+                        .ok_or(crate::i18n::tr("Select an account first."))?;
+                    let email = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == account)
+                        .map(|a| a.email.clone())
+                        .unwrap_or_default();
+                    let backups_dir = self.store.root.join("backups");
+                    let _ = std::fs::create_dir_all(&backups_dir);
+                    let default_path = backups_dir
+                        .join(crate::backup::default_backup_filename(&email))
+                        .to_string_lossy()
+                        .into_owned();
+                    self.dialog(
+                        ui,
+                        "Back up & remove",
+                        vec![
+                            field("Backup file", default_path),
+                            Field { secret: true, ..field("Passphrase", String::new()) },
+                            Field { secret: true, ..field("Confirm passphrase", String::new()) },
+                        ],
+                        None,
+                        &["Cancel", "Back up & remove"],
+                    );
+                    self.remove_account_target = Some((account, unsent));
+                    return Ok(None);
+                }
+                if !matches!(action, "Remove" | "Remove without backup") {
                     return Err(crate::i18n::tr("Confirm the action first.").into());
                 }
                 // Submit the exact (account, outbox_count) snapshot shown when the dialog opened,
@@ -9304,6 +9370,91 @@ impl Workspace {
                     }
                 }
                 return Ok(Some(json!({"op":"remove-account","account":account,"outbox":unsent})));
+            }
+            "Back up account" => {
+                if action != "Back up" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                let path = f(0).trim().to_owned();
+                let pass = f(1);
+                let confirm = f(2);
+                if path.is_empty() {
+                    return Err(crate::i18n::tr("Enter a backup file path.").into());
+                }
+                if pass.is_empty() {
+                    return Err(crate::i18n::tr("Enter a passphrase to encrypt the backup.").into());
+                }
+                if pass != confirm {
+                    return Err(crate::i18n::tr("Passphrases do not match.").into());
+                }
+                return Ok(Some(json!({
+                    "op": "backup-account",
+                    "account": self.settings_account,
+                    "body": {"path": path, "passphrase": pass}
+                })));
+            }
+            "Back up & remove" => {
+                if action != "Back up & remove" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                let (account, unsent) = self
+                    .remove_account_target
+                    .clone()
+                    .ok_or(crate::i18n::tr("Select an account first."))?;
+                let path = f(0).trim().to_owned();
+                let pass = f(1);
+                let confirm = f(2);
+                if path.is_empty() {
+                    return Err(crate::i18n::tr("Enter a backup file path.").into());
+                }
+                if pass.is_empty() {
+                    return Err(crate::i18n::tr("Enter a passphrase to encrypt the backup.").into());
+                }
+                if pass != confirm {
+                    return Err(crate::i18n::tr("Passphrases do not match.").into());
+                }
+                match crate::compose_pane::check_close_safety(Some(&account)) {
+                    crate::compose_pane::CloseSafety::ActiveWork => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        return Err(crate::i18n::tr("Wait for open drafts to finish saving or sending before removing this account.").into());
+                    }
+                    crate::compose_pane::CloseSafety::UnsavedDrafts => {
+                        crate::compose_pane::surface_dirty_draft(Some(&account));
+                        self.leaving = Leave::RemoveAccount(account);
+                        self.ask_about_unsaved_drafts(ui);
+                        self.asks_first = Some(self.form_version);
+                        return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                    }
+                    crate::compose_pane::CloseSafety::Safe => {
+                        if !crate::compose_pane::begin_account_removal(&account) {
+                            crate::compose_pane::surface_dirty_draft(Some(&account));
+                            return Err(crate::i18n::tr("Save or discard open drafts for this account before removing it.").into());
+                        }
+                    }
+                }
+                return Ok(Some(json!({
+                    "op": "backup-and-remove-account",
+                    "account": account,
+                    "outbox": unsent,
+                    "body": {"path": path, "passphrase": pass}
+                })));
+            }
+            "Restore backup" => {
+                if action != "Restore" {
+                    return Err(crate::i18n::tr("Confirm the action first.").into());
+                }
+                let path = f(0).trim().to_owned();
+                let pass = f(1);
+                if path.is_empty() {
+                    return Err(crate::i18n::tr("Enter a backup file path.").into());
+                }
+                if pass.is_empty() {
+                    return Err(crate::i18n::tr("Enter the backup passphrase.").into());
+                }
+                return Ok(Some(json!({
+                    "op": "restore-backup",
+                    "body": {"path": path, "passphrase": pass}
+                })));
             }
             "Discard waiting changes" | "Ignore conversation" | "Empty folder" | "Delete permanently" => {
                 let expected = if form == "Discard waiting changes" { "Discard" }
@@ -10199,7 +10350,13 @@ impl Workspace {
     /// Bareed is closing while the message in the open form is being sent.
     /// The first time, say what happens; closing again goes ahead.
     fn ask_remove_account(&mut self, account: &str, email: &str, unsent: u64, ui: &Desktop) {
-        self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
+        self.dialog(
+            ui,
+            "Remove account",
+            vec![],
+            None,
+            &["Cancel", "Back up & remove", "Remove without backup"],
+        );
         self.remove_account_target = Some((account.to_owned(), unsent));
         let mut line = crate::i18n::tr1(
             "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",

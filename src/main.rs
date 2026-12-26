@@ -3,6 +3,7 @@ mod attachments;
 mod message_view;
 mod autoreply;
 mod avatar;
+mod backup;
 mod bidi;
 mod bimi;
 mod body_index;
@@ -743,7 +744,7 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing"
+            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "report-phishing"
                 | "mark-folder-read" | "recover-deleted" | "recover-list") => true,
             Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => provider != "local",
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
@@ -1133,7 +1134,10 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .find(|a| a.id == account)
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
-            let is_remove_account = work.request["op"] == "remove-account";
+            let is_remove_account = matches!(
+                work.request["op"].as_str(),
+                Some("remove-account" | "backup-and-remove-account")
+            );
             if !sender.submit(work, &target_provider) {
                 if is_remove_account {
                     // Q1: unfreeze sessions if account-removal job failed to enqueue.
@@ -1584,19 +1588,19 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             }
                         }
-                        if op == "remove-account" && !v["error"].is_string() && v["outboxChanged"] != true {
+                        if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") && !v["error"].is_string() && v["outboxChanged"] != true {
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
                             compose_pane::finish_account_removal(&account, true);
                             w.drop_undo_sends_for_account(&account, &ui);
-                        } else if op == "remove-account" {
+                        } else if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
                             // Q1: unfreeze compose sessions when removal failed or outbox changed.
                             compose_pane::finish_account_removal(&account, false);
                         }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
-                    } else if op == "remove-account" {
+                    } else if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
                         // Q1: unfreeze compose sessions when remove-account returned Err.
                         compose_pane::finish_account_removal(&account, false);
                     }
@@ -1763,7 +1767,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -1896,7 +1900,7 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             }
                         }
-                        Ok(v) if op == "remove-account" && v["outboxChanged"] == true => {
+                        Ok(v) if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") && v["outboxChanged"] == true => {
                             w.confirm_remove_account(&account, v["outbox"].as_u64().unwrap_or(0), &ui);
                         }
                         Ok(v) if op == "run" && v["needsConfirm"] == true => {
@@ -1961,6 +1965,23 @@ fn workers(
                                             .unwrap_or_else(|| i18n::tr("Account removed from this computer.").to_owned());
                                         let note = security::handoff::notice(v["kept"] == true);
                                         format!("{base} {note}").trim_end().to_owned()
+                                    }
+                                    "backup-and-remove-account" => {
+                                        let base = v["notice"]
+                                            .as_str()
+                                            .map(i18n::tr_str)
+                                            .unwrap_or_else(|| i18n::tr("Backup verified and account removed from this computer.").to_owned());
+                                        let note = security::handoff::notice(v["kept"] == true);
+                                        format!("{base} {note}").trim_end().to_owned()
+                                    }
+                                    "backup-account" => i18n::tr("Backup verified and saved.").to_owned(),
+                                    "restore-backup" => {
+                                        let outbox = v["outbox_to_drafts_count"].as_u64().unwrap_or(0);
+                                        if outbox > 0 {
+                                            i18n::tr("Backup restored. Unsent Outbox messages were restored as Drafts and were not sent.").to_owned()
+                                        } else {
+                                            i18n::tr("Backup restored.").to_owned()
+                                        }
                                     }
                                     "proton-purge" => i18n::tr("Deleted permanently from Proton Mail.").to_owned(),
                                     "run" => {
