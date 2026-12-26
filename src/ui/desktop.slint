@@ -6762,6 +6762,26 @@ export component Desktop inherits Window {
             background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding-left:20px;padding-right:20px;padding-top:20px;padding-bottom:formcard.rule-editor-form ? 14px : 20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
+                if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
+                    if !root.rtl: Avatar {
+                        size: 48px;
+                        photo: root.contact-photo-preview;
+                        has-photo: root.contact-has-photo;
+                        initials: root.contact-photo-initials;
+                        label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                    }
+                    HorizontalLayout { spacing: 6px; alignment: center;
+                        Action { modal: true; text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
+                        if root.contact-has-photo: Action { modal: true; text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
+                    }
+                    if root.rtl: Avatar {
+                        size: 48px;
+                        photo: root.contact-photo-preview;
+                        has-photo: root.contact-has-photo;
+                        initials: root.contact-photo-initials;
+                        label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                    }
+                }
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-editor-account != "" && (root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now"): Label {
@@ -7229,26 +7249,6 @@ export component Desktop inherits Window {
                             runnow-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.rule-run-now = !root.rule-run-now; }
-                            }
-                        }
-                        if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
-                            if !root.rtl: Avatar {
-                                size: 48px;
-                                photo: root.contact-photo-preview;
-                                has-photo: root.contact-has-photo;
-                                initials: root.contact-photo-initials;
-                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
-                            }
-                            HorizontalLayout { spacing: 6px; alignment: center;
-                                Action { modal: true; text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
-                                if root.contact-has-photo: Action { modal: true; text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
-                            }
-                            if root.rtl: Avatar {
-                                size: 48px;
-                                photo: root.contact-photo-preview;
-                                has-photo: root.contact-has-photo;
-                                initials: root.contact-photo-initials;
-                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                         }
                         if root.form == "Sweep": sweep-panel := VerticalLayout {
