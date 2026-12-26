@@ -1092,6 +1092,9 @@ thread_local! {
     pub(crate) static BEFORE_RULE_CHANGE: std::cell::RefCell<Option<Box<dyn FnOnce(&Store)>>> = const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+    /// What became of a message cannot be stored.
+    #[cfg(test)]
+    pub(crate) static REFUSE_SEND_RESULTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
@@ -17520,6 +17523,10 @@ impl Store {
 
     /// Settles a draft once its submission ends. A lock conflict is retried.
     pub fn finish_send(&self, account: &str, id: &str, result: &str, sent: Value) -> Result<()> {
+        #[cfg(test)]
+        if REFUSE_SEND_RESULTS.get() {
+            return Err("disk full".into());
+        }
         self.retrying(|| self.finish_send_once(account, id, result, sent.clone()))
     }
     fn finish_send_once(&self, account: &str, id: &str, result: &str, mut sent: Value) -> Result<()> {

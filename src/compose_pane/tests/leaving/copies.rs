@@ -221,6 +221,157 @@ fn a_send_behind_a_held_save_goes_on() {
     assert!(!is_open(id) && app.drafts().is_empty(), "it was sent");
 }
 
+/// The main window asks, and a draft in its own window is written in. The second question
+/// is the one about the Outbox, which comes when nothing is unsaved.
+#[test]
+fn what_is_typed_while_bareed_asks_gets_a_copy() {
+    for outbox in [false, true] {
+        let app = app();
+        let id = app.changed_draft("Old", "New");
+        pop_out_session(id);
+        if outbox {
+            handle_action(id, "save", "");
+            app.run_jobs();
+            let waiting = json!({"to": "bob@example.test", "subject": "Waiting", "outbox": true});
+            app.store.store_item(A, "drafts", waiting, false).unwrap();
+        }
+        assert_eq!(app.close(), KeepWindowShown);
+        let question = if outbox {
+            "Exit Bareed?"
+        } else {
+            UNSAVED_DRAFTS
+        };
+        assert_eq!(app.ui.get_form(), question);
+        assert_eq!(app.copies(), usize::from(!outbox));
+        handle_field_edited(id, "subject", "Typed late");
+        assert_eq!(app.saves_by_itself(id), 0);
+        assert_eq!(app.copies(), 1);
+        assert!(!app.subjects().contains(&"Typed late".to_owned()));
+        assert_eq!(app.starts_again(), 1);
+        assert!(app.subjects().contains(&"Typed late".to_owned()));
+    }
+}
+
+/// The disk was full for a moment.
+#[test]
+fn a_copy_that_failed_is_tried_again() {
+    let app = app();
+    let id = app.changed_draft("Old", "New");
+    app.store.refuse_copies_for_test(true);
+    app.close();
+    assert_eq!(app.copies(), 0);
+    app.saves_by_itself(id);
+    assert_eq!(app.copies(), 0);
+    app.store.refuse_copies_for_test(false);
+    assert_eq!(app.saves_by_itself(id), 0);
+    assert_eq!(app.copies(), 1);
+    app.ui.invoke_submit("Discard".into());
+    app.settle();
+    assert_eq!(app.copies(), 0);
+    assert_eq!(app.subjects(), ["Old"]);
+}
+
+/// The question about one draft, while its automatic save runs.
+#[test]
+fn discard_of_one_draft_stops_its_automatic_save() {
+    for was_saved in [true, false] {
+        for keeps in [true, false] {
+            let app = app();
+            let id = if was_saved {
+                app.changed_draft("Old", "New")
+            } else {
+                app.unsaved_draft(A, "New")
+            };
+            let before = app.drafts();
+            assert_eq!(app.saves_by_itself(id), 1);
+            handle_action(id, "discard", "");
+            assert_eq!(with_session(id, |s| s.discard_confirm), Some(true));
+            if keeps {
+                app.run_jobs();
+                assert_eq!(app.drafts(), before);
+                assert_eq!(app.saves_by_itself(id), 0);
+                assert_eq!(app.copies(), 1, "for when nobody answers");
+                handle_action(id, "discard-cancel", "");
+                assert_eq!(app.saves_by_itself(id), 1);
+                app.run_jobs();
+                assert_eq!(app.subjects(), ["New"]);
+            } else {
+                handle_action(id, "discard-confirm", "");
+                assert!(!is_open(id));
+                app.run_jobs();
+                assert_eq!(app.drafts(), before);
+            }
+            assert_eq!(app.copies(), 0);
+            assert_eq!(app.starts_again(), 0);
+        }
+    }
+}
+
+/// Changes that were given up must not come back without a word.
+#[test]
+fn a_copy_that_cannot_be_removed_is_told_and_tried_again() {
+    // One draft: Bareed stays open, and goes on trying.
+    let one = app();
+    let id = one.changed_draft("Old", "New");
+    one.close();
+    one.press(Key::Escape);
+    assert_eq!(one.copies(), 1);
+    one.store.refuse_removal_for_test(true);
+    handle_action(id, "discard", "");
+    handle_action(id, "discard-confirm", "");
+    assert!(!is_open(id));
+    let told = one.statuses.borrow().last().unwrap().0.clone();
+    assert!(told.contains("may come back in Drafts"), "{told}");
+    assert_eq!(one.copies(), 1);
+    one.store.refuse_removal_for_test(false);
+    tick_autosave();
+    assert_eq!(one.copies(), 0);
+    drop(one);
+
+    // All of them, on the way out: said once, and then nobody is held up.
+    for recovers in [true, false] {
+        let app = app();
+        let id = app.changed_draft("Old", "New");
+        app.store.refuse_removal_for_test(true);
+        app.close();
+        assert_eq!(app.copies(), 1);
+        app.ui.invoke_submit("Discard".into());
+        app.settle();
+        assert!(gone().is_empty() && is_open(id));
+        assert!(app.ui.get_form().is_empty());
+        let status = app.ui.get_status();
+        assert!(status.contains("may come back in Drafts"), "{status}");
+        app.store.refuse_removal_for_test(!recovers);
+        app.close();
+        app.ui.invoke_submit("Discard".into());
+        app.settle();
+        assert_eq!(gone(), [Leave::Close]);
+        app.store.refuse_removal_for_test(false);
+        if recovers {
+            assert_eq!(app.copies(), 0);
+        }
+        assert!(remove_left_copies());
+        assert_eq!(app.copies(), 0);
+    }
+}
+
+/// The message went out, and that could not be stored: its form closes, as the stored
+/// message is the only one that knows of it.
+#[test]
+fn a_send_without_a_stored_result_leaves_no_second_draft() {
+    let app = app();
+    let id = app.unsaved_draft(A, "Once");
+    handle_action(id, "send", "");
+    crate::store::REFUSE_SEND_RESULTS.set(true);
+    app.run_jobs();
+    crate::store::REFUSE_SEND_RESULTS.set(false);
+    assert!(!is_open(id));
+    let told = app.statuses.borrow().last().unwrap().0.clone();
+    assert!(told.contains("may have been sent"), "{told}");
+    assert_eq!(app.copies(), 0);
+    assert_eq!(app.starts_again(), 0);
+}
+
 /// However the question ends, automatic saves go on, and take the copy with them.
 #[test]
 fn automatic_saves_go_on_after_every_end_of_the_question() {

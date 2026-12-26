@@ -19,6 +19,7 @@ mod copies;
 struct App {
     ui: Desktop,
     jobs: CapturedJobList,
+    statuses: CapturedStatusList,
     queues: crate::WorkQueues,
     work: mpsc::Receiver<crate::Work>,
     store: std::sync::Arc<Store>,
@@ -59,7 +60,7 @@ impl App {
         store.seed().unwrap();
         let ui = desktop();
         crate::i18n::apply_ui_lang(&ui);
-        let (host, jobs, _) = install_controlled_host(&ui);
+        let (host, jobs, statuses) = install_controlled_host(&ui);
         let ws =
             Workspace::new(crate::reader::Reader::manual(), store.accounts().unwrap()).unwrap();
         crate::STATE.with(|s| *s.borrow_mut() = Some(ws));
@@ -105,6 +106,7 @@ impl App {
         Self {
             ui,
             jobs,
+            statuses,
             queues,
             work,
             store,

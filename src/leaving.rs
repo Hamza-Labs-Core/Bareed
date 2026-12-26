@@ -38,6 +38,8 @@ thread_local! {
     /// The user went on working, and the wish to close was dropped. What still runs has
     /// nothing to do with leaving any more, until Bareed is closed again.
     static DROPPED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The user knows that changes that were given up may come back.
+    static TOLD: Cell<bool> = const { Cell::new(false) };
     /// The window was told to close.
     static LEFT: Cell<bool> = const { Cell::new(false) };
     /// What tests would have closed, started or removed.
@@ -481,7 +483,29 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
             return Answer::Asked;
         }
     }
+    if ends_bareed(way) && !copies_are_gone(ui) {
+        return Answer::Wait;
+    }
     Answer::Go
+}
+
+/// Whether no copy is left of changes that were given up. The first time one cannot be
+/// removed, Bareed says so and stays open; after that nothing holds the user up.
+pub fn copies_are_gone(ui: &Desktop) -> bool {
+    if compose_pane::remove_left_copies() {
+        TOLD.set(false);
+        return true;
+    }
+    if TOLD.replace(true) {
+        return true;
+    }
+    stays();
+    ui.set_status(
+        i18n::tr("Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Close Bareed again to close it anyway.")
+            .into(),
+    );
+    ui.window().set_minimized(false);
+    false
 }
 
 /// A moment later, when the work that led here is done.

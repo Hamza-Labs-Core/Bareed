@@ -21,7 +21,7 @@
 pub mod signing;
 mod unsaved_copy;
 
-pub use unsaved_copy::{copy_changes, question_opens};
+pub use unsaved_copy::{copy_changes, drop_all_copies, question_opens, remove_left_copies};
 
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
@@ -633,6 +633,10 @@ pub struct DraftSession {
     /// are surely in one; see `unsaved_copy`.
     copies: Vec<String>,
     copied: Option<u64>,
+    /// The newest of them, if it could not be written.
+    unwritten: Option<String>,
+    /// The ID of the last automatic save.
+    autosave: Option<String>,
     /// Grows with what the user does in this draft, not with a file that has arrived.
     own_work: u64,
     pub last_edit: Instant,
@@ -785,6 +789,8 @@ impl DraftSession {
             lifecycle: DraftLifecycle::default(),
             copies: Vec::new(),
             copied: None,
+            unwritten: None,
+            autosave: None,
             own_work: 0,
             last_edit: Instant::now(),
             unsaved_since: None,
@@ -991,10 +997,12 @@ impl DraftSession {
         self.sync_inline_pictures();
         let (mut req, new_file_ids) = self.build_job("draft", true, None);
         // The store refuses it if Bareed asks before it gets there.
-        req["byItself"] = json!(true);
+        let save = crate::store::uid();
+        req["byItself"] = json!(save);
         if !self.lifecycle.begin_save(true, self.account.clone(), self.account_gen, new_file_ids, false) {
             return None;
         }
+        self.autosave = Some(save);
         self.changes_taken();
         self.autosave_note = i18n::tr("Saving…").to_owned();
         Some((self.id, self.account.clone(), req, self.held_files()))
@@ -1259,8 +1267,12 @@ impl DraftSession {
     }
 
     /// Opens the question about unsaved changes. It takes the keyboard: an
-    /// address still being typed is finished first, not behind the question.
+    /// address still being typed is finished first, not behind the question. An automatic
+    /// save that still runs must not change Drafts behind it either.
     fn ask_about_changes(&mut self) {
+        if let Some(save) = self.autosave.take() {
+            unsaved_copy::stop_autosave(&save);
+        }
         self.leave_recipient_field();
         self.discard_confirm = true;
     }
@@ -2241,13 +2253,13 @@ pub fn save_all_dirty_for_close(account: Option<&str>, close_after_save: bool) -
 }
 
 /// The word that the input method has not finished is typed text too. False if one does
-/// not fit in its draft any more.
-fn finish_compositions() -> bool {
+/// not fit in its draft any more. `signatures`: those as well, as they are saved next.
+pub(crate) fn finish_compositions(signatures: bool) -> bool {
     let mut fits = true;
     let mut finished = Vec::new();
     SESSIONS.with(|s| {
         for session in s.borrow_mut().iter_mut() {
-            if session.is_signature() || session.is_frozen() {
+            if session.is_signature() && !signatures || session.is_frozen() {
                 continue;
             }
             match session.doc.ime_finish() {
@@ -2362,7 +2374,7 @@ pub fn keep_for_shutdown(place: Keep, left: Duration, running: impl Fn() -> bool
         note("the open drafts were in use");
         return false;
     }
-    let fits = finish_compositions();
+    let fits = finish_compositions(false);
     if place == Keep::Copies {
         unsaved_copy::session_ends();
     }
@@ -2560,10 +2572,19 @@ fn close_compose_window(win: ComposeWindow) {
     drop(win);
 }
 
+/// The input method has begun a word in the text, and not finished it.
+#[cfg(test)]
+pub fn compose_word_for_test(id: u64, word: &str) {
+    with_session(id, |s| {
+        s.doc.move_doc_end(false);
+        s.doc.ime_preedit(word, None);
+    });
+}
+
 /// Closes all popped-out compose windows and clears sessions on app shutdown. What was
 /// unsaved is given up, and its copies with it.
 pub fn close_all() {
-    SESSIONS.with(|s| s.borrow_mut().iter_mut().for_each(DraftSession::drop_copies));
+    drop_all_copies();
     close_all_at_the_end();
 }
 
@@ -3159,7 +3180,10 @@ fn remove_session(id: u64) {
 }
 
 pub(crate) fn tick_autosave() {
-    if unsaved_copy::still_asks() {
+    let asks = unsaved_copy::still_asks();
+    unsaved_copy::copy_later_changes(asks);
+    remove_left_copies();
+    if asks {
         return;
     }
     let candidates: Vec<(u64, String, Value, Vec<Arc<Picked>>)> = SESSIONS.with(|s| {
@@ -3453,6 +3477,12 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                 refresh_session(id);
             } else {
                 remove_session(id);
+                if !remove_left_copies() {
+                    let notify = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.notify_status.clone()));
+                    if let Some(notify) = notify {
+                        notify(i18n::tr("Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. It keeps trying while it is open."), false);
+                    }
+                }
             }
             return;
         }

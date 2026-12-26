@@ -23,6 +23,14 @@ thread_local! {
     static PAUSED: Cell<bool> = const { Cell::new(false) };
     /// The copies are written, and the question comes until then or not at all.
     static ASKED_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Copies of changes that were given up, and that could not be removed.
+    static LEFT: RefCell<Vec<Left>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Left {
+    account: String,
+    draft: Option<String>,
+    copies: Vec<String>,
 }
 
 fn mailbox() -> Option<Arc<Store>> {
@@ -73,6 +81,53 @@ pub fn copy_changes() {
     write(&mut Vec::new());
 }
 
+/// While a question is open, a draft in its own window can still be written in. What is
+/// typed there gets a copy in the rhythm of the automatic saves, and so does what could not
+/// be copied before. `asks`: the question is about leaving, not about one draft alone.
+pub(super) fn copy_later_changes(asks: bool) {
+    write_those(&mut Vec::new(), |d| {
+        (asks || d.discard_confirm) && d.autosave_due()
+    });
+}
+
+/// The question about this one draft opens: its automatic save is in Drafts by now, or it
+/// does not get there.
+pub(super) fn stop_autosave(save: &str) {
+    if let Some(store) = mailbox() {
+        store.stop_autosave(save);
+    }
+}
+
+/// Tries again to remove copies of changes that were given up. Whether none is left.
+pub fn remove_left_copies() -> bool {
+    let left = LEFT.take();
+    if left.is_empty() {
+        return true;
+    }
+    let store = mailbox();
+    let still: Vec<_> = left
+        .into_iter()
+        .filter(|one| {
+            !store.as_ref().is_some_and(|s| {
+                s.forget_copies(&one.account, one.draft.as_deref(), &one.copies)
+                    .is_ok()
+            })
+        })
+        .collect();
+    let none = still.is_empty();
+    LEFT.with(|l| l.borrow_mut().extend(still));
+    none
+}
+
+/// All changes are given up. The drafts stay open for now.
+pub fn drop_all_copies() {
+    SESSIONS.with(|s| {
+        s.borrow_mut()
+            .iter_mut()
+            .for_each(DraftSession::drop_copies)
+    });
+}
+
 /// A question about leaving opens.
 pub fn question_opens() {
     ASKED_UNTIL.set(None);
@@ -94,6 +149,10 @@ pub(super) fn nobody_asked() {
 /// Begins a copy of each draft with changes that have none yet. `tried` has the states
 /// that were sent before. Returns how many were begun.
 pub(super) fn write(tried: &mut Vec<(u64, u64)>) -> usize {
+    write_those(tried, |_| true)
+}
+
+fn write_those(tried: &mut Vec<(u64, u64)>, which: impl Fn(&DraftSession) -> bool) -> usize {
     let Some(store) = mailbox() else {
         return 0;
     };
@@ -102,7 +161,7 @@ pub(super) fn write(tried: &mut Vec<(u64, u64)>) -> usize {
         let Ok(mut list) = s.try_borrow_mut() else {
             return Vec::new();
         };
-        let drafts = list.iter_mut();
+        let drafts = list.iter_mut().filter(|d| which(d));
         drafts.filter_map(|draft| draft.new_copy(tried)).collect()
     });
     let begun = jobs.len();
@@ -143,9 +202,12 @@ impl DraftSession {
         }
         tried.push(state);
         self.sync_inline_pictures();
+        // One that could not be written is tried again under its name.
+        let again = self.unwritten.take().filter(|c| self.copies.contains(c));
+        let copy = again.unwrap_or_else(crate::store::uid);
+        self.copies.retain(|c| *c != copy);
         // It names the copies before this one, which it takes the place of.
         let (mut request, _) = self.build_job("keep", true, None);
-        let copy = crate::store::uid();
         request["copy"] = json!(copy);
         self.copies.push(copy.clone());
         let (tell, ended) = mpsc::channel();
@@ -183,6 +245,14 @@ impl DraftSession {
         });
         if !gone {
             note("a copy of given up changes could not be removed");
+            let (account, draft) = (self.account.clone(), self.draft_id.clone());
+            LEFT.with(|l| {
+                l.borrow_mut().push(Left {
+                    account,
+                    draft,
+                    copies,
+                })
+            });
         }
     }
 
@@ -219,6 +289,8 @@ pub(super) fn hear() {
             if written {
                 s.copies.drain(..at);
                 s.copied = Some(edit);
+            } else {
+                s.unwritten = Some(copy);
             }
             !written
         });

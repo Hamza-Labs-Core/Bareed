@@ -6555,7 +6555,7 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"kept":true}));
             }
             let claim = op == "send" && !local_schedule;
-            draft = match s.store_draft(account, draft, claim, &copies, req["byItself"] == true) {
+            draft = match s.store_draft(account, draft, claim, &copies, req["byItself"].as_str()) {
                 Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => return Ok(json!({"held":true})),
                 stored => stored?,
             };
@@ -6564,6 +6564,17 @@ pub(crate) fn run_with_clock(
             }
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
+            // The message is stored as being sent, and the next start looks after it. An error
+            // alone would leave a form open that knows of no stored draft: its next save
+            // would be a second one that says nothing about this.
+            let not_recorded = || {
+                json!({
+                    "error": crate::i18n::tr("This message may have been sent, but Bareed could not store the result. Check Sent before sending it again."),
+                    "draftId": id,
+                    "revision": revision,
+                    "uncertain": true,
+                })
+            };
             if op == "draft" {
                 if config["provider"] == "proton-native" && req["autosave"] != true {
                     let mut outbound = draft.clone();
@@ -6678,7 +6689,9 @@ pub(crate) fn run_with_clock(
                 }
             };
             if scheduled && result["ok"] == true {
-                s.finish_send(account, &id, "scheduled", result)?;
+                if s.finish_send(account, &id, "scheduled", result).is_err() {
+                    return Ok(not_recorded());
+                }
                 return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
             }
             // Outlook's Outbox: a message that could not reach the server
@@ -6764,7 +6777,9 @@ pub(crate) fn run_with_clock(
                 }
                 entry
             };
-            s.finish_send(account, &id, status, settlement)?;
+            if s.finish_send(account, &id, status, settlement).is_err() {
+                return Ok(not_recorded());
+            }
             if status == "ok" && result["ownSentCopy"].is_object() {
                 let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
             }

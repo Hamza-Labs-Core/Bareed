@@ -15,10 +15,12 @@ pub(super) struct Copies {
     /// Bareed asks what becomes of the changes: no automatic save goes into Drafts.
     held: bool,
     /// Copies that were saved, given up or replaced. One that is still being written is
-    /// not stored after that.
+    /// not stored after that. The same for automatic saves that a question overtook.
     over: std::collections::HashSet<String>,
     #[cfg(test)]
     refuses: bool,
+    #[cfg(test)]
+    refuses_removal: bool,
 }
 
 /// Whether a stored draft leaves by itself, or is leaving. One that failed is not.
@@ -45,18 +47,25 @@ impl Store {
     pub fn hold_autosave(&self, on: bool) {
         self.copies().held = on;
     }
+    /// The same for one automatic save, as only its draft is asked about.
+    pub fn stop_autosave(&self, save: &str) {
+        self.copies().over.insert(save.to_owned());
+    }
     /// Stores a draft as `store_item` does, and removes its `copies` with the same write.
+    /// `by_itself`: the ID of the automatic save, if it is one.
     pub fn store_draft(
         &self,
         account: &str,
         draft: Value,
         claim: bool,
         copies: &[String],
-        by_itself: bool,
+        by_itself: Option<&str>,
     ) -> Result<Value> {
-        let mut state = (by_itself || !copies.is_empty()).then(|| self.copies());
-        if by_itself && state.as_ref().is_some_and(|s| s.held) {
-            return Err(HELD.into());
+        let mut state = (by_itself.is_some() || !copies.is_empty()).then(|| self.copies());
+        if let (Some(save), Some(state)) = (by_itself, &state) {
+            if state.held || state.over.contains(save) {
+                return Err(HELD.into());
+            }
         }
         let stored = self.store_with(account, "drafts", draft, claim, copies)?;
         if let Some(state) = &mut state {
@@ -115,6 +124,10 @@ impl Store {
     pub fn forget_copies(&self, account: &str, id: Option<&str>, copies: &[String]) -> Result<()> {
         let mut state = self.copies();
         state.over.extend(copies.iter().cloned());
+        #[cfg(test)]
+        if state.refuses_removal {
+            return Err("disk full".into());
+        }
         self.retrying(|| {
             let tx = self.synced_tx();
             Self::forget_in(&tx, account, id, copies)?;
@@ -256,6 +269,10 @@ impl Store {
     #[cfg(test)]
     pub fn refuse_copies_for_test(&self, on: bool) {
         self.copies().refuses = on;
+    }
+    #[cfg(test)]
+    pub fn refuse_removal_for_test(&self, on: bool) {
+        self.copies().refuses_removal = on;
     }
     /// Another Bareed changed the draft, one that does not know of copies.
     #[cfg(test)]
@@ -400,6 +417,32 @@ mod tests {
         }
     }
 
+    /// A message that was never saved is sent, and what became of it cannot be stored.
+    /// There is one draft of it, and the next start says that it may have been sent.
+    #[test]
+    fn a_send_without_a_stored_result_leaves_one_draft_that_says_so() {
+        let (dir, store) = store();
+        let body = json!({"to": "bob@example.test", "subject": "Once", "body": "Hello"});
+        store.keep_copy(A, "c1", &[], &body).unwrap();
+        REFUSE_SEND_RESULTS.set(true);
+        let request = json!({"op": "send", "body": body, "copies": ["c1"]});
+        let answer = crate::jobs::execute(&store, A, request).unwrap();
+        REFUSE_SEND_RESULTS.set(false);
+        assert_eq!(answer["uncertain"], true, "{answer}");
+        assert!(answer["draftId"].is_string() && answer["error"].is_string());
+        assert_eq!(store.copies_count(), 0);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.restore_copies().unwrap(), 0);
+        let drafts = key(&["record", A, "drafts"]);
+        let all = store.all_keys_for_test();
+        assert_eq!(all.iter().filter(|k| k.starts_with(&drafts)).count(), 1);
+        let draft = store
+            .record(A, "drafts", &val(&answer, "/draftId"))
+            .unwrap();
+        assert!(val(&draft, "/deliveryNote").contains("May have been sent"));
+    }
+
     /// No copy of a message on its way is written, whoever asks for one.
     #[test]
     fn a_message_on_its_way_gets_no_copy() {
@@ -417,7 +460,7 @@ mod tests {
         let draft = saved(&store, "Old");
         let late = ["c1".to_owned()];
         store
-            .store_draft(A, draft.clone(), false, &late, false)
+            .store_draft(A, draft.clone(), false, &late, None)
             .unwrap();
         assert!(store.keep_copy(A, "c1", &[], &draft).is_err());
         store.forget_copies(A, None, &["c2".into()]).unwrap();
@@ -431,7 +474,7 @@ mod tests {
         // A save that is refused leaves the copy where it is.
         let old = json!({"id": draft["id"], "revision": 1});
         assert!(store
-            .store_draft(A, old, false, &["c5".into()], false)
+            .store_draft(A, old, false, &["c5".into()], None)
             .is_err());
         assert_eq!(store.copies_count(), 1);
     }
@@ -442,13 +485,19 @@ mod tests {
         let mut draft = saved(&store, "Old");
         draft["subject"] = json!("New");
         store.hold_autosave(true);
-        let held = store.store_draft(A, draft.clone(), false, &[], true);
+        let held = store.store_draft(A, draft.clone(), false, &[], Some("s1"));
         assert_eq!(held.unwrap_err().to_string(), HELD);
         assert_eq!(subjects(&store), ["Old"]);
         // Only those that come by themselves.
-        let stored = store.store_draft(A, draft, false, &[], false).unwrap();
+        let stored = store.store_draft(A, draft, false, &[], None).unwrap();
         store.hold_autosave(false);
-        store.store_draft(A, stored, false, &[], true).unwrap();
+        // One that a question about its draft overtook stays out.
+        store.stop_autosave("s1");
+        let held = store.store_draft(A, stored.clone(), false, &[], Some("s1"));
+        assert_eq!(held.unwrap_err().to_string(), HELD);
+        store
+            .store_draft(A, stored, false, &[], Some("s2"))
+            .unwrap();
         assert_eq!(subjects(&store), ["New"]);
     }
 

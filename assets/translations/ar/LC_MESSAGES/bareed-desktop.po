@@ -8580,3 +8580,12 @@ msgstr "يبقى بريد مفتوحًا لأنك تعمل فيه من جديد.
 
 msgid "A file is still being saved. If you close now, it may be missing or incomplete."
 msgstr "ما زال ملف يُحفظ. إذا أغلقت الآن، فقد لا تجده أو تجده ناقصًا."
+
+msgid "Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. It keeps trying while it is open."
+msgstr "تعذّر على بريد إزالة نسخته من التغييرات التي تجاهلتها، وقد تعود إلى «المسودات». يواصل بريد المحاولة ما دام مفتوحًا."
+
+msgid "Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Close Bareed again to close it anyway."
+msgstr "تعذّر على بريد إزالة نسخته من التغييرات التي تجاهلتها، وقد تعود إلى «المسودات». أغلق بريد مرة أخرى لإغلاقه على أي حال."
+
+msgid "This message may have been sent, but Bareed could not store the result. Check Sent before sending it again."
+msgstr "ربما أُرسلت هذه الرسالة، لكن تعذّر على بريد حفظ النتيجة. راجع «العناصر المرسلة» قبل إرسالها مرة أخرى."
