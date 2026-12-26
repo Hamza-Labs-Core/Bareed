@@ -4519,7 +4519,7 @@ fn ctrl_k_check_names_resolves_disambiguates_and_reports_unresolved() {
             vec!["Nina Novak <nina.novak@example.com>"]
         );
         assert!(s.recipient_inputs[0].is_empty());
-        assert!(s.error.is_empty());
+        assert!(s.status.is_empty());
     });
 
     // 2. Multiple matches open the disambiguation picker with full addresses.
@@ -4533,7 +4533,7 @@ fn ctrl_k_check_names_resolves_disambiguates_and_reports_unresolved() {
         assert_eq!(s.recipients.autocomplete_field, 0);
         assert_eq!(s.recipients.autocomplete_candidates.len(), 2);
         assert_eq!(s.recipients.autocomplete_index, 0);
-        assert!(s.error.is_empty());
+        assert!(s.status.is_empty());
     });
 
     // 3. Unresolved token stays in input and sets localized error (EN + AR).
@@ -4544,13 +4544,13 @@ fn ctrl_k_check_names_resolves_disambiguates_and_reports_unresolved() {
     assert!(handle_recipient_key(id, 0, "k", true, false, false));
     with_session(id, |s| {
         assert_eq!(s.recipient_inputs[0], "UnknownPerson");
-        assert!(s.error.contains("Could not resolve recipient"));
+        assert!(s.status.contains("Could not resolve recipient"));
     });
 
     drop(_lock);
     let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
     assert!(handle_recipient_key(id, 0, "k", true, false, false));
     with_session(id, |s| {
-        assert!(s.error.contains("تعذّر التعرّف على المستلم"));
+        assert!(s.status.contains("تعذّر التعرّف على المستلم"));
     });
 }

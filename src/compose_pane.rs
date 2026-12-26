@@ -4360,13 +4360,13 @@ pub(crate) fn handle_check_names(id: u64, field_idx: usize) -> bool {
                 .map(|c| (c.display_name, c.email, true))
                 .collect();
             s.recipients.autocomplete_index = 0;
-            s.error.clear();
+            s.status.clear();
         } else {
             s.recipients.clear_autocomplete();
             if let Some(token) = first_unresolved {
-                s.error = crate::i18n::tr1("Could not resolve recipient: {}", &token);
+                s.status = crate::i18n::tr1("Could not resolve recipient: {}", &token);
             } else {
-                s.error.clear();
+                s.status.clear();
             }
         }
         s.chips_rev = s.chips_rev.wrapping_add(1);

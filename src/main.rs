@@ -3860,10 +3860,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             DB.with(|cell| {
                 cell.borrow()
                     .as_ref()
-                    .and_then(|s| s.autocomplete_people(account, token, 10).ok())
+                    .and_then(|s| s.autocomplete_people_with_eligibility(account, token, 10).ok())
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(display_name, email)| send_guard::NameCandidate {
+                    .map(|(display_name, email, _eligible)| send_guard::NameCandidate {
                         display_name,
                         email,
                     })
