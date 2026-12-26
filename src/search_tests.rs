@@ -1342,7 +1342,9 @@ fn free_words_cover_people_and_names_before_and_after_reindex_and_restart() {
     m["bccRecipients"] = json!([who("Nadia")]);
     m["attachments"] = json!([{"id":"f","name":"ميزانية 2026.pdf"}]);
     m["body"]["content"] = json!(format!("{} riverbank", "intro ".repeat(150)));
-    s.ingest("a", "sent", m.clone(), &[]).unwrap();
+    // Use the sync path so a later recipient patch updates the same record.
+    s.merge_remote("a", "remote-sent", &m, &[]).unwrap();
+    let id = s.remote_id("a", "remote-sent").unwrap().unwrap();
     let verify = |s: &Store| {
         for q in [
             "khaled",
@@ -1354,7 +1356,7 @@ fn free_words_cover_people_and_names_before_and_after_reindex_and_restart() {
             "nadia OR nowhere",
             "ميزانية NOT body:nadia",
         ] {
-            assert_eq!(ids(s, &Scope::All, q), ["sent"], "{q}");
+            assert_eq!(ids(s, &Scope::All, q), [id.as_str()], "{q}");
         }
         for q in [
             "body:khaled",
@@ -1381,8 +1383,9 @@ fn free_words_cover_people_and_names_before_and_after_reindex_and_restart() {
     s.index_bodies(&|| false).unwrap();
     verify(&s);
     assert_eq!(s.saved_searches("a").unwrap(), [saved]);
-    m["ccRecipients"] = json!([who("Salma")]);
-    s.ingest("a", "sent", m, &[]).unwrap();
+    let patch = json!({"ccRecipients":[who("Salma")]});
+    s.merge_remote("a", "remote-sent", &patch, &[]).unwrap();
+    assert_eq!(s.remote_id("a", "remote-sent").unwrap().as_ref(), Some(&id));
     assert!(ids(&s, &Scope::All, "mariam").is_empty());
-    assert_eq!(ids(&s, &Scope::All, "salma"), ["sent"]);
+    assert_eq!(ids(&s, &Scope::All, "salma"), [id]);
 }
