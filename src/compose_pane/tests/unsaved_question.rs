@@ -664,7 +664,7 @@ fn quitting_from_any_window_goes_through_the_close_question() {
 }
 
 /// The end of the session, with a store that answers each job by `answer`.
-fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
+pub(super) fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::Result<Value, String>) -> bool {
     let heard = Cell::new(0);
     keep_for_shutdown(
         Duration::from_secs(30),
@@ -680,7 +680,7 @@ fn session_ends(jobs: &CapturedJobList, answer: impl Fn(&Value) -> std::result::
     )
 }
 
-fn stored(_: &Value) -> std::result::Result<Value, String> {
+pub(super) fn stored(_: &Value) -> std::result::Result<Value, String> {
     Ok(json!({"id": "draft-1", "revision": 1}))
 }
 

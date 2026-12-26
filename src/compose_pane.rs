@@ -597,6 +597,8 @@ pub struct DraftSession {
     pub vault_seq: u64,
     pub bytes: u64,
     pub attaching: usize,
+    /// How many of these are still a window where nothing was chosen yet.
+    pub picking: Arc<std::sync::atomic::AtomicUsize>,
     pub pending_close_after_attach: bool,
     /// Back to the main window, once no window for files is over this one.
     pub pending_dock_after_attach: bool,
@@ -746,6 +748,7 @@ impl DraftSession {
             vault_seq,
             bytes,
             attaching: 0,
+            picking: Default::default(),
             pending_close_after_attach: false,
             pending_dock_after_attach: false,
             pending_send_after_attach: None,
@@ -873,9 +876,24 @@ impl DraftSession {
     /// True if discarding this draft would lose user input or attachments (including
     /// files currently being read/attached off-thread, Q5).
     pub fn would_lose_content(&self) -> bool {
-        if self.has_unsaved_work() {
-            return true;
-        }
+        self.has_unsaved_work() || self.has_text_to_lose()
+    }
+
+    /// How many files that were chosen are being read.
+    fn reading(&self) -> usize {
+        self.attaching.saturating_sub(self.picking.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// The same without a window for files where nothing was chosen yet.
+    fn has_changes(&self) -> bool {
+        self.lifecycle.is_dirty()
+            || self.lifecycle.has_active_io()
+            || self.reading() > 0
+            || self.key_change.is_some()
+            || self.has_text_to_lose()
+    }
+
+    fn has_text_to_lose(&self) -> bool {
         if self.draft_id.is_some() || self.is_signature() {
             return false;
         }
@@ -2096,17 +2114,46 @@ pub fn show_failed(drafts: &[u64]) -> Option<String> {
     with_session(id, |s| s.status.clone())
 }
 
+/// Whether a draft is being saved or sent, or a file is read for one. A window for
+/// choosing a file counts only when something in Bareed is `unsaved`.
+pub fn at_work(unsaved: bool) -> bool {
+    let works = |d: &DraftSession| {
+        d.lifecycle.has_active_io()
+            || d.reading() > 0
+            || unsaved && d.attaching > 0
+            || d.pending_close_after_attach
+            || d.pending_send_after_attach.is_some()
+    };
+    // In the middle of a command nobody can tell.
+    SESSIONS.with(|s| s.try_borrow().map_or(true, |list| list.iter().any(works)))
+}
+
+/// A window for files that is open over a draft, until something is chosen there.
+struct Picking(Arc<std::sync::atomic::AtomicUsize>);
+impl Picking {
+    fn begin(s: &DraftSession) -> Self {
+        s.picking.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Picking(s.picking.clone())
+    }
+}
+impl Drop for Picking {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Whether an open draft has changes that no running save or send takes with it.
 pub fn has_changes() -> bool {
     SESSIONS.with(|s| {
-        s.borrow().iter().any(|d| {
+        let Ok(list) = s.try_borrow() else { return true };
+        list.iter().any(|d| {
             let taken = match &d.lifecycle.io {
                 DraftIoState::Idle => false,
                 DraftIoState::Saving { edit_gen, .. } | DraftIoState::Sending { edit_gen, .. } => {
                     *edit_gen == d.lifecycle.edit_gen
                 }
             };
-            !taken && d.would_lose_content()
+            !taken && d.has_changes()
         })
     })
 }
@@ -4714,7 +4761,7 @@ fn handle_dropped_file(id: u64, path: PathBuf) {
 }
 
 fn pick_files_for_session(id: u64) {
-    let Some((used, count, dialog)) = with_session(id, |s| {
+    let Some((used, count, dialog, picking)) = with_session(id, |s| {
         if s.is_locked() {
             return None;
         }
@@ -4728,13 +4775,14 @@ fn pick_files_for_session(id: u64) {
             d = d.set_parent(h);
         }
         s.attaching += 1;
-        Some((s.bytes, s.files.len(), d.pick_files()))
+        Some((s.bytes, s.files.len(), d.pick_files(), Picking::begin(s)))
     })
     .flatten() else {
         return;
     };
     std::thread::spawn(move || {
         let picked = attachments::block_on(dialog).unwrap_or_default();
+        drop(picking);
         let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
         let (files, problems) = attachments::read_picked(&paths, used, count);
         let _ = slint::invoke_from_event_loop(move || {
@@ -4763,7 +4811,7 @@ fn pick_picture_for_session(id: u64, paste: bool) {
             d.pick_file()
         });
         s.attaching += 1;
-        Some(dialog)
+        Some(dialog.map(|dialog| (dialog, Picking::begin(s))))
     })
     .flatten() else {
         return;
@@ -4771,9 +4819,11 @@ fn pick_picture_for_session(id: u64, paste: bool) {
     std::thread::spawn(move || {
         let res = pictures::guard_insert(|| match dialog {
             None => pictures::insert(None).map(Some),
-            Some(d) => attachments::block_on(d)
-                .map(|file| pictures::insert(Some(file.path().to_owned())))
-                .transpose(),
+            Some((dialog, picking)) => {
+                let file = attachments::block_on(dialog);
+                drop(picking);
+                file.map(|file| pictures::insert(Some(file.path().to_owned()))).transpose()
+            }
         });
         let decoded = res
             .as_ref()

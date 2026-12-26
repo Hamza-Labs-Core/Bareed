@@ -50,7 +50,7 @@ An open form with changes, such as an event or a contact, gets the same kind of 
 
 If a save or a send still runs, or a file is still being written, Bareed says what it is and what closing now would mean for it. **Keep waiting** or <kbd>Esc</kbd> lets it finish, and Bareed then closes by itself. If you open or change something in the meantime, Bareed stays open and says so. If it fails, Bareed stays open and shows why. **Close now** does not wait. Closing the window a second time is no answer.
 
-If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once. A file that is still being attached is not included, and neither a draft that waits for your answer about a changed key nor a signature you are editing is saved.
+If the computer shuts down or you sign out, Bareed saves your open drafts in **Drafts** at once. A file that is still being attached is not included, and neither a draft that waits for your answer about a changed key nor a signature you are editing is saved. On Windows and macOS, Bareed then stops the shutdown and asks about what is still unsaved, also about an open form with changes and a save or a send that still runs. On Windows, choose **Cancel** on the shutdown screen to get to the question. Answer it, then shut down again. On Linux, Bareed does not ask.
 
 ## Read next
 

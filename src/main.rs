@@ -3157,7 +3157,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.on_choose_profile({
         let weak = ui.as_weak();
         move || {
-            let panel = leaving::FileSave::begin();
+            let panel = leaving::FileSave::opening();
             let picked = rfd::FileDialog::new().pick_folder();
             drop(panel);
             let Some(path) = picked else { return };
@@ -3522,12 +3522,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 .set_parent(&ui.window().window_handle())
                 .pick_file();
             let weak = ui.as_weak();
-            let panel = leaving::FileSave::begin();
+            let panel = leaving::FileSave::opening();
             std::thread::spawn(move || {
-                let _panel = panel;
+                let mut panel = panel;
                 use base64::Engine;
                 use std::io::Read;
-                let Some(file) = attachments::block_on(dialog) else {
+                let file = attachments::block_on(dialog);
+                panel.picked();
+                let Some(file) = file else {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| w.cancel_contact_photo_pick(form_ver, photo_gen, &ui));
                     });
@@ -3851,12 +3853,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let form = w.form_version;
                 w.attaching += 1;
                 let weak = ui.as_weak();
-                let panel = leaving::FileSave::begin();
+                let panel = if paste { leaving::FileSave::begin() } else { leaving::FileSave::opening() };
                 std::thread::spawn(move || {
-                    let _panel = panel;
+                    let mut panel = panel;
                     let result = pictures::guard_insert(|| match dialog {
                         None => pictures::insert(None).map(Some),
-                        Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
+                        Some(dialog) => {
+                            let file = attachments::block_on(dialog);
+                            panel.picked();
+                            file.map(|file| pictures::insert(Some(file.path().to_owned()))).transpose()
+                        }
                     });
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let mut inserted = false;
@@ -3888,11 +3894,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 w.attaching += 1;
                 let (form, (used, count)) = (w.form_version, w.compose_size());
                 let weak = ui.as_weak();
-                let panel = leaving::FileSave::begin();
+                let panel = leaving::FileSave::opening();
                 // Files are read here, off the UI thread.
                 std::thread::spawn(move || {
-                    let _panel = panel;
+                    let mut panel = panel;
                     let picked = attachments::block_on(dialog).unwrap_or_default();
+                    panel.picked();
                     let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
                     let (files, problems) = attachments::read_picked(&paths, used, count);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -4831,7 +4838,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         unix::sync_theme(&ui);
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
-    maktab_kit::session::install(&ui, keep_drafts_now, leaving::still_leaving);
+    maktab_kit::session::install(
+        &ui,
+        keep_drafts_now,
+        |ui| leaving::unsaved(ui, updating()),
+        leaving::still_leaving,
+    );
     let ran = slint::run_event_loop();
     // The window can end by itself, for example when a Wayland desktop takes the display
     // away. On X11 its library ends the app at once, and nothing after this line runs.

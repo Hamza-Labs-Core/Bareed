@@ -2,10 +2,12 @@
 //! when there is nothing to lose. All names and mail are made up.
 
 use super::empty_clicks::{desktop, draft, Writing};
+use super::unsaved_question::{session_ends, stored};
 use super::*;
 use crate::leaving::{self, GONE};
 use crate::workspace::{Leave, UNSAVED_DRAFTS};
 use i_slint_backend_testing::{mock_elapsed_time, ElementHandle};
+use maktab_kit::session::Unsaved;
 use slint::platform::{update_timers_and_animations, WindowEvent};
 use slint::CloseRequestResponse::{HideWindow, KeepWindowShown};
 use std::sync::atomic::AtomicBool;
@@ -307,11 +309,12 @@ fn closing_while_a_message_is_sent_asks_and_then_waits() {
     assert!(!app.ui.get_leave_open());
     assert!(app.ui.get_status().contains("closes by itself"));
     app.pass(700);
+    // The end of the session shows the same question again.
+    assert!(!app.ui.get_leave_open());
     assert_eq!(app.asked_to_close(), KeepWindowShown);
-    assert!(
-        !app.ui.get_leave_open(),
-        "the system gets no second question"
-    );
+    assert!(waits_shown(&app) && gone().is_empty());
+    app.answer(&[Key::Escape.into()]);
+    assert!(!app.ui.get_leave_open());
     // The user can change their mind.
     assert_eq!(app.close(), KeepWindowShown);
     assert!(waits_shown(&app) && gone().is_empty());
@@ -1206,4 +1209,162 @@ fn a_stored_message_stays_in_the_outbox() {
     on_job_done(id, "send", false, Ok(json!({})));
     app.pass(210);
     assert_eq!(gone(), [Leave::Close]);
+}
+
+/// What the Kit hears at the end of the session, after `keep_for_shutdown`.
+fn unsaved(app: &App) -> Unsaved {
+    apart_from_others(|| leaving::unsaved(&app.ui, false))
+}
+
+fn on_its_way(app: &App) -> bool {
+    apart_from_others(|| leaving::still_leaving(&app.ui))
+}
+
+/// The writes that Bareed waits for are counted for the whole program, and other tests
+/// write at the same time.
+fn apart_from_others<T>(look: impl Fn() -> T) -> T {
+    for _ in 0..2000 {
+        if !crate::pending_writes() {
+            let seen = look();
+            if !crate::pending_writes() {
+                return seen;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    look()
+}
+
+/// Nothing to lose holds nothing up: also with a form that was only opened, an untouched
+/// draft, and a window over them that only opens a file.
+#[test]
+fn the_end_of_the_session_goes_on_when_nothing_is_unsaved() {
+    let app = App::new();
+    assert!(session_ends(&app.jobs, stored));
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    assert!(!on_its_way(&app));
+
+    app.command("New folder");
+    let blank = DraftInit {
+        to: String::new(),
+        subject: String::new(),
+        ..sample_init("sample", "imap")
+    };
+    let id = open_draft(blank, None);
+    app.settle();
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    // "Attach files" over the draft, and "Insert picture" over the form.
+    let picking = with_session(id, |s| {
+        s.attaching = 1;
+        Picking::begin(s)
+    });
+    let mut panel = leaving::FileSave::opening();
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    assert!(!on_its_way(&app));
+    assert!(leaving::choosing_file(), "no window is hidden under it");
+    // A file that was chosen there is read: that is work.
+    panel.picked();
+    assert_eq!(unsaved(&app), Unsaved::of(false, true));
+    assert!(on_its_way(&app));
+    drop(panel);
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    drop(picking);
+    assert!(unsaved(&app).running && on_its_way(&app));
+}
+
+/// With something unsaved a window for files counts in both answers, whatever it is for.
+#[test]
+fn a_window_for_files_counts_at_the_end_of_the_session_beside_changes() {
+    let app = App::new();
+    let saves = leaving::FileSave::begin();
+    assert_eq!(unsaved(&app), Unsaved::of(false, true));
+    drop(saves);
+    app.typed_folder();
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    assert!(!on_its_way(&app));
+    let opens = leaving::FileSave::opening();
+    assert_eq!(unsaved(&app), Unsaved::of(true, true));
+    assert!(on_its_way(&app));
+    drop(opens);
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+}
+
+#[test]
+fn the_end_of_the_session_asks_about_a_changed_form() {
+    let app = App::new();
+    app.typed_folder();
+    session_ends(&app.jobs, stored);
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert!(app.ui.get_leave_open() && on_its_way(&app));
+    app.answer(&[Key::Escape.into()]);
+    // The user goes on working, and the change is still there.
+    assert!(!on_its_way(&app));
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    // The next time they give it up.
+    app.asked_to_close();
+    app.answer(&[Key::Backtab.into(), Key::Return.into()]);
+    assert_eq!(gone(), [Leave::Close]);
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+}
+
+/// A draft is in Drafts before anybody asks, and then nothing is unsaved. One that could
+/// not be saved is asked about.
+#[test]
+fn the_end_of_the_session_asks_about_a_draft_that_could_not_be_saved() {
+    let app = App::new();
+    let id = app.unsaved_draft("sample", "One");
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    assert!(!session_ends(&app.jobs, |_| Err("disk full".into())));
+    assert_eq!(unsaved(&app), Unsaved::of(true, false));
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert_eq!(app.ui.get_form(), UNSAVED_DRAFTS);
+    assert!(on_its_way(&app) && is_open(id));
+    drop(app);
+
+    let app = App::new();
+    app.unsaved_draft("sample", "One");
+    assert!(session_ends(&app.jobs, stored));
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+    assert_eq!(app.asked_to_close(), HideWindow);
+}
+
+#[test]
+fn the_end_of_the_session_waits_for_a_message_that_is_sent() {
+    let app = App::new();
+    let id = sending(&app, "One");
+    assert_eq!(unsaved(&app), Unsaved::of(false, true));
+    assert_eq!(app.asked_to_close(), KeepWindowShown);
+    assert!(on_its_way(&app));
+    app.pass(700);
+    assert!(waits_shown(&app));
+    app.answer(&[Key::Return.into()]);
+    // Waiting for it is on the way out, and something that runs.
+    assert!(on_its_way(&app) && unsaved(&app).running);
+    app.asked_to_close();
+    assert!(waits_shown(&app), "the same question again");
+    on_job_done(id, "send", false, Ok(json!({})));
+    app.pass(210);
+    assert_eq!(gone(), [Leave::Close]);
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+}
+
+/// Its changes are saved or given up, and a window that takes no input asks nothing.
+#[test]
+fn an_agreed_update_does_not_hold_up_the_end_of_the_session() {
+    let app = App::new();
+    app.typed_folder();
+    assert_eq!(leaving::unsaved(&app.ui, true), Unsaved::NOTHING);
+    app.ui.set_update_busy(true);
+    app.ui.set_available("9.9.9".into());
+    assert!(app.ui.get_restarting());
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
+}
+
+/// It can ask in the middle of a command, when nobody can tell.
+#[test]
+fn the_end_of_the_session_can_ask_in_the_middle_of_a_command() {
+    let app = App::new();
+    crate::with_state(|_| assert!(unsaved(&app).changes));
+    assert_eq!(unsaved(&app), Unsaved::NOTHING);
 }

@@ -208,8 +208,8 @@ pub(super) fn begins(ui: &Desktop, way: &Leave) -> bool {
     true
 }
 
-/// The user closes Bareed once more after "Keep waiting": the same question again. That
-/// is no answer.
+/// Bareed is closed once more after "Keep waiting", by the user or by the end of the
+/// session: the same question again. That is no answer.
 pub(super) fn again(ui: &Desktop) {
     let kept = WAITS.with(|w| w.borrow().as_ref().is_some_and(|w| w.kept.is_some()));
     if !kept || ui.get_leave_open() {

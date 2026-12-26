@@ -5,6 +5,7 @@ use crate::{
     workspace::{self, Leave},
     Desktop, DB, EXIT_CONFIRMED,
 };
+use maktab_kit::session::Unsaved;
 use slint::{CloseRequestResponse, ComponentHandle, Timer};
 use std::{
     cell::{Cell, RefCell},
@@ -83,6 +84,8 @@ pub fn saves_drafts_first() {
 struct Files {
     /// Windows of the system for files.
     choosing: Arc<AtomicUsize>,
+    /// Those of them that only open a file, until one is chosen.
+    opening: Arc<AtomicUsize>,
     /// Files that wait to be written, or are being written.
     writing: Arc<AtomicUsize>,
     /// How many times one could not be written.
@@ -94,11 +97,26 @@ struct Files {
 pub struct FileSave {
     files: Files,
     writes: bool,
+    opens: bool,
 }
 impl FileSave {
     /// The window for files opens.
     pub fn begin() -> Self {
         Self::count(false)
+    }
+    /// The window only opens a file. It must not hold up the end of the session when
+    /// nothing is unsaved.
+    pub fn opening() -> Self {
+        let mut save = Self::count(false);
+        save.files.opening.fetch_add(1, Ordering::AcqRel);
+        save.opens = true;
+        save
+    }
+    /// The window is closed. What was chosen in it is read next, which is work.
+    pub fn picked(&mut self) {
+        if std::mem::take(&mut self.opens) {
+            self.files.opening.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     /// The file was chosen before.
     pub fn writing() -> Self {
@@ -108,6 +126,7 @@ impl FileSave {
         let save = FileSave {
             files: FILES.with(Files::clone),
             writes,
+            opens: false,
         };
         save.counter().fetch_add(1, Ordering::AcqRel);
         save
@@ -133,6 +152,7 @@ impl FileSave {
 }
 impl Drop for FileSave {
     fn drop(&mut self) {
+        self.picked();
         self.counter().fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -148,25 +168,51 @@ pub fn writing_file() -> bool {
     FILES.with(|files| files.writing.load(Ordering::Acquire) != 0)
 }
 
+/// Whether a window for files is open that is more than one for opening a file, or a
+/// file that was chosen in one is being read.
+fn file_at_work() -> bool {
+    FILES.with(|files| {
+        files.choosing.load(Ordering::Acquire) > files.opening.load(Ordering::Acquire)
+    })
+}
+
 fn files_failed() -> usize {
     FILES.with(|files| files.failed.load(Ordering::Acquire))
 }
 
 /// The close button, the keyboard, the tray or the app menu closes the main window next.
-/// After "Keep waiting" that shows the question again. The end of the session sends the
-/// same request, and nobody chose that.
+/// The end of the session sends the same request, perhaps while somebody is typing.
 pub fn user_closes() {
     USER_CLOSES.set(true);
 }
 
 /// Whether a save or a send runs or waits for its turn, or a "Save as" window is open.
-/// With `anything_unsaved` these are the two answers for the end of the session.
+/// A window that only opens a file counts while something is unsaved: the question about
+/// that comes after it.
 pub fn at_work(ui: &Desktop) -> bool {
+    let unsaved = anything_unsaved(ui);
     ui.get_busy()
         || crate::pending_writes()
-        || choosing_file()
+        || file_at_work()
+        || unsaved && choosing_file()
         || writing_file()
-        || compose_pane::check_close_safety(None) == compose_pane::CloseSafety::ActiveWork
+        || compose_pane::at_work(unsaved)
+}
+
+/// Whether Bareed waits for something before it goes on with closing.
+fn waits_for_work(ui: &Desktop) -> bool {
+    SAVING_FIRST.get() || DRAFTS_FIRST.get() || waits() || at_work(ui)
+}
+
+/// What the end of the session would lose or cut off. All that runs and counts in
+/// `still_leaving` counts here as well. `updating`: Bareed agreed to restart, and its
+/// changes are saved or given up.
+pub fn unsaved(ui: &Desktop, updating: bool) -> Unsaved {
+    let agreed = LEFT.get() || EXIT_CONFIRMED.with(Cell::get);
+    if updating || agreed || ui.get_restarting() {
+        return Unsaved::NOTHING;
+    }
+    Unsaved::of(anything_unsaved(ui), waits_for_work(ui))
 }
 
 /// Whether Bareed is on its way out: it was told to close, a question is open, or
@@ -174,14 +220,11 @@ pub fn at_work(ui: &Desktop) -> bool {
 pub fn still_leaving(ui: &Desktop) -> bool {
     LEFT.get()
         || EXIT_CONFIRMED.with(Cell::get)
-        || SAVING_FIRST.get()
-        || DRAFTS_FIRST.get()
-        || waits()
         || ui.get_leave_open()
         // The Outbox has a question of its own.
         || ui.get_form() == workspace::UNSAVED_DRAFTS
         || ui.get_form() == "Exit Bareed?"
-        || at_work(ui)
+        || waits_for_work(ui)
 }
 
 /// Whether something in Bareed has changes that nothing is saving or sending yet.
@@ -192,9 +235,12 @@ pub fn anything_unsaved(ui: &Desktop) -> bool {
 
 /// The same for the open form or the dialog of the categories.
 fn form_unsaved(ui: &Desktop) -> bool {
-    let mut changed = false;
-    with_state(|w| changed = w.form_changed(ui));
-    changed
+    // The end of the session can ask in the middle of a command, and then nobody can tell.
+    crate::STATE.with(|state| {
+        state
+            .try_borrow()
+            .map_or(true, |w| w.as_ref().is_some_and(|w| w.form_changed(ui)))
+    })
 }
 
 /// The close button, Alt+F4, the tray and Quit in the app menu.
@@ -202,9 +248,7 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     let asked_in = compose_pane::quit_asked_in();
     let by_user = USER_CLOSES.take();
     if let Some(ui) = ui.filter(|_| waits() && !EXIT_CONFIRMED.with(Cell::get)) {
-        if by_user {
-            by_person(true, || waiting::again(ui));
-        }
+        by_person(by_user, || waiting::again(ui));
         return CloseRequestResponse::KeepWindowShown;
     }
     CUT_OFF.set(false);
