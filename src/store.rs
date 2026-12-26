@@ -12089,7 +12089,9 @@ impl Store {
     /// mail to, the user's contacts/address book, and the account's safe senders.
     #[allow(dead_code)]
     pub fn trusted_sender(&self, account: &str, address: &str) -> Result<bool> {
-        if crate::junk::RawSender::new(address).trust_key().is_none() {
+        if crate::junk::RawSender::new(address).trust_key().is_none()
+            || self.is_blocked_sender(account, address)?
+        {
             return Ok(false);
         }
         if self.pictures_allowed(account, address, false)? {
@@ -12101,7 +12103,9 @@ impl Store {
     /// `"pictures"` allow-list (used when the caller already checked it).
     #[allow(dead_code)]
     pub fn trusted_sender_non_picture(&self, account: &str, address: &str) -> Result<bool> {
-        if crate::junk::RawSender::new(address).trust_key().is_none() {
+        if crate::junk::RawSender::new(address).trust_key().is_none()
+            || self.is_blocked_sender(account, address)?
+        {
             return Ok(false);
         }
         if self.is_correspondent(account, address)? {
@@ -15235,7 +15239,9 @@ impl Store {
         if actions.is_empty() {
             return Ok(false);
         }
-        crate::junk::spare_safe(&mut actions, &msg, senders, junk);
+        let contact = senders.policy.contacts
+            && self.is_contact(account, crate::junk::RawSender::from_message(&msg).as_raw())?;
+        crate::junk::spare_known(&mut actions, &msg, senders, junk, contact);
         let mut ctx = WriteBatchCtx::default();
         for a in actions {
             self.apply_with(&tx, account, id, &mut msg, &a, &mut ctx)?;
@@ -17266,7 +17272,11 @@ impl Store {
                 let legacy = self.legacy_junk_filtered_key(account, &crate::junk::legacy_identity(&msg));
                 let before = tx.get_for_update(&mark, true)?.is_some()
                     || tx.get_for_update(&legacy, true)?.is_some();
-                let (filtered, moved) = crate::junk::filter(actions, &msg, &senders, folder, before);
+                let contact = senders.policy.contacts
+                    && self
+                        .is_contact(account, crate::junk::RawSender::from_message(&msg).as_raw())?;
+                let (filtered, moved) =
+                    crate::junk::filter_incoming(actions, &msg, &senders, folder, before, contact);
                 actions = filtered;
                 if moved {
                     tx.put(&mark, Utc::now().timestamp().to_be_bytes())?;
@@ -21759,6 +21769,7 @@ mod folder_checks {
                 let senders = crate::junk::Senders {
                     blocked: vec![format!("b{i}@example.test")],
                     safe: vec![format!("ok{i}@example.test")],
+                    ..Default::default()
                 };
                 let _ = s3.set_junk_senders_checked(&a3, &senders, None);
             }

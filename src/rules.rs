@@ -22,11 +22,13 @@ pub const RULE_SENT_RETENTION_SECS: i64 = 90 * 24 * 3600;
 pub const LOOP_HEADERS_VERSION: u64 = 1;
 /// Fields populated by [`apply_loop_headers`] that must be persisted when
 /// caching on-demand policy headers or Proton message bodies.
-pub const LOOP_HEADER_FIELDS: [&str; 11] = [
+pub const LOOP_HEADER_FIELDS: [&str; 13] = [
     "autoSubmitted",
     "precedence",
     "listId",
     "listIdValue",
+    "listUnsubscribeValues",
+    "listUnsubscribePost",
     "bareedAuto",
     "autoResponseSuppress",
     "resentFrom",
@@ -1559,6 +1561,8 @@ pub fn apply_loop_headers<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
     let mut x_loops: Vec<String> = Vec::new();
+    let mut unsubscribe = Vec::new();
+    let mut post = Vec::new();
     for (name, value) in headers {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -1567,6 +1571,12 @@ pub fn apply_loop_headers<'a>(
         match name.to_ascii_lowercase().as_str() {
             "auto-submitted" => target["autoSubmitted"] = json!(trimmed.to_ascii_lowercase()),
             "precedence" => target["precedence"] = json!(trimmed.to_ascii_lowercase()),
+            "list-unsubscribe" if unsubscribe.len() < 2 => {
+                unsubscribe.push(if trimmed.len() <= 8192 { trimmed } else { "" })
+            }
+            "list-unsubscribe-post" if post.len() < 2 => {
+                post.push(if trimmed.len() <= 128 { trimmed } else { "" })
+            }
             "list-id" => {
                 target["listId"] = json!(true);
                 target["listIdValue"] = json!(trimmed);
@@ -1588,6 +1598,12 @@ pub fn apply_loop_headers<'a>(
             }
             _ => {}
         }
+    }
+    if !unsubscribe.is_empty() {
+        target["listUnsubscribeValues"] = json!(unsubscribe);
+    }
+    if !post.is_empty() {
+        target["listUnsubscribePost"] = json!(post);
     }
     if !x_loops.is_empty() {
         target["xLoop"] = json!(x_loops);
@@ -2407,6 +2423,7 @@ mod tests {
         let blocked = crate::junk::Senders {
             blocked: vec!["alice@sender.test".into()],
             safe: vec![],
+            ..Default::default()
         };
         assert_eq!(
             check_send_safety(action, &rule, &msg, &cfg, &blocked, &own, false),
@@ -3148,6 +3165,7 @@ Bcc: keep-this-body-line@example.test\r\n";
         let senders = crate::junk::Senders {
             safe: vec!["@example.com".into()],
             blocked: vec![],
+            ..Default::default()
         };
         assert!(!senders.sender_may_be_trusted(crate::junk::RawSender::new("")));
     }
