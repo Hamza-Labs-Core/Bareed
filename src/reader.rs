@@ -12,6 +12,7 @@ use std::sync::{
 pub mod search;
 
 pub enum Query {
+    Alert(crate::alerts::Target),
     List {
         account: String,
         kind: String,
@@ -106,7 +107,7 @@ impl Query {
     pub fn lane(&self) -> Lane {
         match self {
             Query::Detail { .. } | Query::PeekDetail { .. } | Query::EditDraft { .. } => Lane::Detail,
-            Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
+            Query::Alert(_) | Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
 }
@@ -404,6 +405,20 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::Alert(t) => {
+            let row = store.alert_entry(&t.account, &t.id)?;
+            if row.id != t.id || row.folder != t.folder {
+                return Err(crate::i18n::tr("Message not found").into());
+            }
+            Ok(Data::List(
+                vec![row],
+                store.accounts()?,
+                store.categories(crate::calendar::LOCAL)?,
+                store.inbox_unread_counts_cancellable(&t.account, &t.folder, &cancelled)?,
+                Default::default(),
+                vec![],
+            ))
+        }
         Query::PeekDetail { account, id } => {
             let record = store.record(&account, "Mail", &id)?;
             Ok(Data::PeekDetail(id, record))

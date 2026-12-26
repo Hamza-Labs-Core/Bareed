@@ -3279,8 +3279,14 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let remote = required(msg, "/remote")?;
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
-            let is_new = inbox && s.remote_id(account, &remote)?.is_none();
-            let incoming = fresh.len() < 100
+            let alerts = crate::alerts::PREFS
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let enabled =
+                alerts.enabled(account, &val(msg, "/folder"), inbox) && !alerts.quiet_now();
+            drop(alerts);
+            let is_new = (inbox || enabled) && s.remote_id(account, &remote)?.is_none();
+            let incoming = enabled && fresh.len() < 100
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
             let folder_id = val(msg, "/folder");
@@ -3306,7 +3312,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     &meta,
                 )?
             };
-            if is_new && had_folder_cursor {
+            if inbox && is_new && had_folder_cursor {
                 new_inbox_ids.push(id.clone());
             }
             snapshot.mark(id)?;
@@ -3314,8 +3320,14 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             if incoming {
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let stored = s.record(account, "Mail", &id)?;
-                    if worth_notifying(&stored, msg, chrono::Utc::now()) {
+                    if worth_notifying(&stored, msg, chrono::Utc::now())
+                        && crate::alerts::PREFS
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .accepts(account, &stored)
+                    {
                         fresh.push(json!({
+                            "id": id, "folder": stored["folder"], "inbox": inbox,
                             "from": first_text(&stored, &["/from/emailAddress/name", "/from/emailAddress/address"]),
                             "subject": val(&stored, "/subject"),
                         }));

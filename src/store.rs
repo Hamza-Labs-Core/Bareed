@@ -13414,6 +13414,32 @@ impl Store {
         self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
         Ok(())
     }
+    pub fn alert_preferences(&self) -> Result<crate::alerts::Preferences> {
+        let Some(raw) = self.db.get(key(&["settings", "alerts"]))? else {
+            return Ok(Default::default());
+        };
+        Ok(serde_json::from_value(self.unpack(&raw)?)?)
+    }
+    pub fn save_alert_preferences(&self, raw: &str) -> Result<()> {
+        self.db.put(
+            key(&["settings", "alerts"]),
+            self.pack(&serde_json::from_str(raw)?),
+        )?;
+        Ok(())
+    }
+    pub fn alert_entry(&self, account: &str, id: &str) -> Result<Entry> {
+        let raw = self
+            .db
+            .get(key(&["brief", account, id]))?
+            .ok_or(crate::i18n::tr("Message not found"))?;
+        let brief = self.unpack(&raw)?;
+        if brief["pendingPurge"] == true {
+            return Err(crate::i18n::tr("Message not found").into());
+        }
+        let mut row = Self::entry(&brief);
+        row.folder = val(&brief, "/folder");
+        Ok(row)
+    }
     pub fn auto_read(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "auto-read"]))?.as_deref() != Some(b"0"))
     }
