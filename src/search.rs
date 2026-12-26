@@ -586,6 +586,8 @@ pub enum Reach {
     Mailbox,
     /// Every folder of every mailbox.
     Everywhere,
+    /// The Inbox role in each connected mailbox.
+    Inboxes,
 }
 pub fn reach(scope: &str, query: &str) -> Reach {
     match scope {

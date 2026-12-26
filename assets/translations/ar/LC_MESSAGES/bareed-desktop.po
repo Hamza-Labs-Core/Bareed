@@ -8777,3 +8777,6 @@ msgstr "تعذّر التعرّف على المستلم: {}"
 
 msgid "Check names"
 msgstr "التحقق من الأسماء"
+
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"

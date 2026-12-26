@@ -1309,6 +1309,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             } else {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
+            if op == "idle" {
+                // Dedicated connection. Never send LOGOUT inside IDLE.
+                return c.watch_inbox(|supported| io.emit(&json!({"idle": supported})));
+            }
             let result = match op.as_str() {
                 "message-headers" => {
                     let uid = imap::select_source(&mut c, &val(&data, "/remote"))?;
