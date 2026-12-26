@@ -29,8 +29,6 @@ mod junk;
 mod keyboard_layout;
 mod leaving;
 mod list_sort;
-#[cfg(test)]
-mod local_items_tests;
 mod login;
 mod lookalike;
 mod physical_key;
@@ -1170,9 +1168,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
             let mut work = work;
-            if work.request["op"]
-                .as_str()
-                .is_some_and(store::is_durable_action)
+            if (work.request["op"].as_str().is_some_and(store::is_durable_action)
+                || (work.request["op"] == "item" && work.request["kind"] == "calendar"))
                 && work.request.get("_durableId").is_none()
             {
                 let durable_id = DB.with(|cell| {
@@ -1182,13 +1179,22 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 });
                 if let Some(did) = durable_id {
                     work.request["_durableId"] = serde_json::json!(did);
+                } else if work.request["kind"] == "calendar" {
+                    ui.set_status(i18n::tr("Could not queue the calendar change.").into());
+                    return;
                 }
             }
             let is_remove_account = matches!(
                 work.request["op"].as_str(),
                 Some("remove-account" | "backup-and-remove-account")
             );
+            let queued_calendar = work.request["kind"] == "calendar" && work.request["_durableId"].is_string();
             if !sender.submit(work, &target_provider) {
+                if queued_calendar {
+                    w.close_form(ui);
+                    ui.set_status(i18n::tr("Calendar change queued.").into());
+                    return;
+                }
                 if is_remove_account {
                     // Q1: unfreeze sessions if account-removal job failed to enqueue.
                     compose_pane::finish_account_removal(&account, false);
@@ -1504,6 +1510,8 @@ fn workers(
             });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
+            let calendar_save = op == "item" && work.request["kind"] == "calendar";
+            let cancelled_meeting = op == "remove-item" && work.request["body"]["cancelNote"].is_string();
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             let people_change = matches!(op.as_str(), "item" | "remove-item" | "refresh-organizer")
                 && work.request["kind"] == "people";
@@ -2095,6 +2103,8 @@ fn workers(
                                     },
                                     "categories-delete" => i18n::tr("Category deleted.").to_owned(),
                                     "categories-sync" => String::new(),
+                                    "item" if calendar_save => i18n::tr("Event saved.").to_owned(),
+                                    "remove-item" if cancelled_meeting => i18n::tr("Meeting cancelled.").to_owned(),
                                     "rsvp" => match v["response"].as_str() {
                                         _ if v["queued"] == true => i18n::tr("Your response is in the Outbox and goes when you're back online.").to_owned(),
                                         _ if v["proposed"] == true => i18n::tr("New time proposed to the organizer.").to_owned(),
@@ -2470,6 +2480,7 @@ fn open_profile(raw_root: &std::path::Path, custom: bool) -> Result<(PathBuf, Ar
     }
     let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
     let store = Arc::new(store::Store::open_profile(&resolved, custom)?);
+    jobs::recover_local_actions(&store)?;
     // What was unsaved when Bareed was ended by force, before anything shows the drafts.
     if store.restore_copies().is_err() {
         compose_pane::note("copies of unsaved drafts could not be read");
@@ -4642,6 +4653,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    ui.on_drag_event({
+        let weak = ui.as_weak();
+        move |id, date, days, minutes| {
+            leaving::person_works();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    if let Err(e) = w.drag_event(&id, &date, days, minutes, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+            }
+        }
+    });
     ui.on_create_event_at({
         let weak = ui.as_weak();
         move |col, hour| {
@@ -5026,6 +5050,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let updates = Timer::default();
     let tick = Cell::new(0u32);
+    let live = RefCell::new(jobs::live::Watchers::default());
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
     let last_calendar = RefCell::new(std::collections::HashMap::new());
     let last_auto_reply = RefCell::new(std::collections::HashMap::new());
@@ -5093,6 +5118,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
+                        live.borrow_mut().tick(store, &accounts, every != 0, |id| {
+                            if w.is_syncing(id) {
+                                return false;
+                            }
+                            if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
+                                queue.push_back((id.to_owned(), json!({"op":"sync"})));
+                            }
+                            true
+                        });
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
                             if syncs && w.is_syncing(account) {

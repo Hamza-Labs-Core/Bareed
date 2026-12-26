@@ -862,7 +862,16 @@ pub struct Entry {
 /// tail. A next page starts after it, so mail arriving or leaving while
 /// paging neither repeats nor skips a row.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Cursor(Vec<u8>);
+pub struct Cursor(Vec<u8>, pub(crate) String);
+
+impl Cursor {
+    /// A combined inbox may have another message with the same key in
+    /// a later mailbox. Single-mailbox cursors always skip the equal key.
+    fn includes(&self, tail: &[u8], account: &str) -> bool {
+        tail < self.0.as_slice()
+            || (tail == self.0.as_slice() && (self.1.is_empty() || account <= self.1.as_str()))
+    }
+}
 /// Where a page of mail starts.
 #[derive(Clone, Copy, Debug)]
 pub enum Start<'a> {
@@ -8134,7 +8143,7 @@ impl Store {
                 continue;
             }
             let tail = tail(&k);
-            if after.is_some_and(|c| tail.as_slice() <= c.0.as_slice()) {
+            if after.is_some_and(|c| c.includes(&tail, account)) {
                 continue;
             }
             let Some(bytes) = snapshot.get(ptr)? else {
@@ -8160,7 +8169,7 @@ impl Store {
                 }
             }
             entry.categories = self.brief_categories(&snapshot, account, &v)?;
-            entry.cursor = Some(Cursor(tail));
+            entry.cursor = Some(Cursor(tail, String::new()));
             out.push(entry);
             if out.len() > PAGE {
                 break;
@@ -9592,7 +9601,7 @@ impl Store {
             }
             let mut entry = Self::entry(&v);
             entry.categories = categories;
-            entry.cursor = Some(Cursor(sort));
+            entry.cursor = Some(Cursor(sort, String::new()));
             entry.folder = resolved_folder;
             out.push(entry);
             if out.len() > PAGE {
