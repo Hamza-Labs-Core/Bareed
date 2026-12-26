@@ -8691,6 +8691,87 @@ msgstr "التبديل بين الأجزاء"
 msgid "Message list"
 msgstr "قائمة الرسائل"
 
+msgid "Back up account…"
+msgstr "نسخ الحساب احتياطيًا…"
+
+msgid "Restore backup…"
+msgstr "استعادة نسخة احتياطية…"
+
+msgid "Back up & remove"
+msgstr "نسخ احتياطي وإزالة"
+
+msgid "Remove without backup"
+msgstr "إزالة بدون نسخ احتياطي"
+
+msgid "Back up account"
+msgstr "نسخ الحساب احتياطيًا"
+
+msgid "Restore backup"
+msgstr "استعادة نسخة احتياطية"
+
+msgid "Back up"
+msgstr "نسخ احتياطي"
+
+msgid "Backup file"
+msgstr "ملف النسخة الاحتياطية"
+
+msgid "Passphrase"
+msgstr "عبارة المرور"
+
+msgid "Confirm passphrase"
+msgstr "تأكيد عبارة المرور"
+
+msgid "Enter a passphrase to encrypt the backup."
+msgstr "أدخل عبارة مرور لتشفير النسخة الاحتياطية."
+
+msgid "Passphrases do not match."
+msgstr "عبارتا المرور غير متطابقتين."
+
+msgid "Enter a backup file path."
+msgstr "أدخل مسار ملف النسخة الاحتياطية."
+
+msgid "Enter the backup passphrase."
+msgstr "أدخل عبارة مرور النسخة الاحتياطية."
+
+msgid "Backup verified and saved."
+msgstr "تم التحقق من النسخة الاحتياطية وحفظها."
+
+msgid "Backup restored."
+msgstr "تمت استعادة النسخة الاحتياطية."
+
+msgid "Backup verified and account removed from this computer."
+msgstr "تم التحقق من النسخة الاحتياطية وإزالة الحساب من هذا الحاسوب."
+
+msgid "Backup verified and mailbox removed. Revoke Bareed’s session in Proton account settings."
+msgstr "تم التحقق من النسخة الاحتياطية وإزالة صندوق البريد. ألغِ جلسة بريد من إعدادات حساب Proton."
+
+msgid "Backup restored. Unsent Outbox messages were restored as Drafts and were not sent."
+msgstr "تمت استعادة النسخة الاحتياطية. تمت استعادة رسائل صندوق الصادر غير المرسلة كمسودات ولم تُرسل."
+
+msgid "Backup verification failed. The backup file was removed."
+msgstr "فشل التحقق من النسخة الاحتياطية. تمت إزالة ملف النسخة الاحتياطية."
+
+msgid "This file is not a valid Bareed backup."
+msgstr "هذا الملف ليس نسخة احتياطية صالحة لبريد."
+
+msgid "This backup file is damaged."
+msgstr "ملف النسخة الاحتياطية هذا تالف."
+
+msgid "Unsupported backup version or format."
+msgstr "إصدار أو تنسيق النسخة الاحتياطية غير مدعوم."
+
+msgid "Wrong passphrase or damaged backup file."
+msgstr "عبارة مرور خاطئة أو ملف نسخة احتياطية تالف."
+
+msgid "Backup file exceeds maximum supported size."
+msgstr "ملف النسخة الاحتياطية يتجاوز الحجم الأقصى المدعوم."
+
+msgid "Backup checksum mismatch. The file may be damaged."
+msgstr "عدم تطابق المجموع الاختباري للنسخة الاحتياطية. قد يكون الملف تالفًا."
+
+msgid "Local Archive"
+msgstr "أرشيف محلي"
+
 msgid "Could not resolve recipient: {}"
 msgstr "تعذّر التعرّف على المستلم: {}"
 

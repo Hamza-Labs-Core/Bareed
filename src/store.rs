@@ -3878,6 +3878,303 @@ impl Store {
         let _ = self.forget_msal_account(&_config);
         Ok(kept)
     }
+
+    /// Exports all logical, non-secret records for `account` into a portable
+    /// [`crate::backup::BackupPayload`]. Callers must hold the account's sync claims.
+    pub(crate) fn export_account_backup(&self, account: &str) -> Result<crate::backup::BackupPayload> {
+        let config = self.config(account)?;
+        let aliases = config["aliases"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let meta = crate::backup::BackupAccountMeta {
+            id: account.to_owned(),
+            email: val(&config, "/email"),
+            display_name: val(&config, "/displayName"),
+            provider: val(&config, "/provider"),
+            folders: config.get("folders").cloned().unwrap_or_else(|| {
+                json!([
+                    {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                    {"id": "Sent", "name": "Sent", "kind": "sent"},
+                    {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                    {"id": "Archive", "name": "Archive", "kind": "archive"},
+                    {"id": "Trash", "name": "Trash", "kind": "trash"}
+                ])
+            }),
+            aliases,
+        };
+
+        let read_kind = |kind: &str| -> Result<Vec<Value>> {
+            let mut out = Vec::new();
+            for row in self.rows(key(&["record", account, kind])) {
+                let (_k, v) = row?;
+                out.push(self.unpack(&v)?);
+            }
+            Ok(out)
+        };
+        let read_single = |parts: &[&str]| -> Result<Option<Value>> {
+            match self.db.get(key(parts))? {
+                Some(raw) => Ok(Some(self.unpack(&raw)?)),
+                None => Ok(None),
+            }
+        };
+
+        let mail = read_kind("Mail")?;
+        let drafts = read_kind("drafts")?;
+        let people = read_kind("people")?;
+        let tasks = read_kind("tasks")?;
+        let calendar = read_kind("calendar")?;
+        let rules = read_kind("Rules")?;
+        let rule_versions = read_kind("RuleVersions")?;
+        let quick_steps = read_kind("QuickSteps")?;
+
+        let counts = crate::backup::BackupCounts {
+            mail: mail.len(),
+            drafts: drafts.len(),
+            people: people.len(),
+            tasks: tasks.len(),
+            calendar: calendar.len(),
+            rules: rules.len(),
+            rule_versions: rule_versions.len(),
+            quick_steps: quick_steps.len(),
+        };
+
+        Ok(crate::backup::BackupPayload {
+            version: crate::backup::FORMAT_VERSION,
+            created_at: Utc::now().to_rfc3339(),
+            account: meta,
+            counts,
+            mail,
+            drafts,
+            people,
+            tasks,
+            calendar,
+            rules,
+            rule_versions,
+            quick_steps,
+            categories: read_single(&["categories", account])?,
+            signature: read_single(&["signature", account])?,
+            favorite_folders: read_single(&["favorite-folders", account])?,
+            junk_senders: read_single(&["junk-senders", account])?,
+            pictures_blocked: read_single(&["pictures-blocked", account])?,
+            calendars_list: read_single(&["calendars", account, "list"])?,
+            calendars_hidden: read_single(&["calendars", account, "hidden"])?,
+            folder_layout: read_single(&["folder-layout", account])?,
+        })
+    }
+
+    /// Restores a verified [`crate::backup::BackupPayload`] idempotently into `target_account`
+    /// (or into a Local Archive account when `target_account` is `None`).
+    /// Never writes credentials and converts all Outbox/scheduled items into safe Drafts.
+    pub(crate) fn restore_account_backup(
+        &self,
+        target_account: Option<&str>,
+        payload: &crate::backup::BackupPayload,
+    ) -> Result<crate::backup::RestoreSummary> {
+        let dest_account = match target_account {
+            Some(acc) => {
+                if self.try_config(acc)?.is_none() {
+                    return Err(terminal_err(crate::i18n::tr("Account not found")));
+                }
+                acc.to_owned()
+            }
+            None => {
+                let hash = Sha256::digest(
+                    format!("{}:{}", payload.account.provider, payload.account.email).as_bytes(),
+                );
+                let mut short = String::with_capacity(16);
+                for b in &hash[..8] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut short, "{b:02x}");
+                }
+                let archive_id = format!("archive-{short}");
+                if self.try_config(&archive_id)?.is_none() {
+                    let archive_folders = if payload.account.folders.is_array() {
+                        payload.account.folders.clone()
+                    } else {
+                        json!([
+                            {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                            {"id": "Sent", "name": "Sent", "kind": "sent"},
+                            {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                            {"id": "Archive", "name": "Archive", "kind": "archive"},
+                            {"id": "Trash", "name": "Trash", "kind": "trash"}
+                        ])
+                    };
+                    let email = if payload.account.email.is_empty() {
+                        crate::i18n::tr("Local Archive").to_owned()
+                    } else {
+                        payload.account.email.clone()
+                    };
+                    let display = if payload.account.display_name.is_empty() {
+                        email.clone()
+                    } else {
+                        payload.account.display_name.clone()
+                    };
+                    let cfg = json!({
+                        "id": archive_id,
+                        "email": email,
+                        "displayName": display,
+                        "provider": "local",
+                        "archive": true,
+                        "folders": archive_folders,
+                        "aliases": payload.account.aliases,
+                    });
+                    self.retrying(|| {
+                        let tx = self.tx();
+                        tx.put(key(&["account", &archive_id]), self.pack(&cfg))?;
+                        self.commit(tx)
+                    })?;
+                }
+                archive_id
+            }
+        };
+
+        // Collect existing Message-IDs in dest_account for idempotent mail deduplication.
+        let mut existing_msg_ids: BTreeSet<String> = BTreeSet::new();
+        for row in self.rows(key(&["record", &dest_account, "Mail"])) {
+            let (_k, v) = row?;
+            if let Ok(m) = self.unpack(&v) {
+                let mid = val(&m, "/messageId");
+                if !mid.is_empty() {
+                    existing_msg_ids.insert(mid);
+                }
+            }
+        }
+
+        let mut imported_count = 0usize;
+        let mut skipped_duplicates = 0usize;
+        let mut outbox_to_drafts_count = 0usize;
+
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut ctx = WriteBatchCtx::default();
+            let mut seen_msg_ids = existing_msg_ids.clone();
+            let mut tx_imported = 0usize;
+            let mut tx_skipped = 0usize;
+            let mut tx_outbox = 0usize;
+
+            for raw_msg in &payload.mail {
+                let mut msg = raw_msg.clone();
+                let id = msg["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(latest_id);
+                msg["id"] = json!(id);
+                let mid = val(&msg, "/messageId");
+                let mk = Self::record_key(&dest_account, "Mail", &id);
+                if tx.get(&mk)?.is_some() || (!mid.is_empty() && seen_msg_ids.contains(&mid)) {
+                    tx_skipped += 1;
+                    continue;
+                }
+                if !mid.is_empty() {
+                    seen_msg_ids.insert(mid);
+                }
+                self.write_mail_with(&tx, &dest_account, &id, None, &msg, &mut ctx)?;
+                tx_imported += 1;
+            }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+
+            for raw_draft in &payload.drafts {
+                let mut draft = raw_draft.clone();
+                let id = draft["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(latest_id);
+                draft["id"] = json!(id);
+                let dk = Self::record_key(&dest_account, "drafts", &id);
+                if tx.get(&dk)?.is_some() {
+                    tx_skipped += 1;
+                    continue;
+                }
+                if crate::backup::sanitize_restored_draft(&mut draft) {
+                    tx_outbox += 1;
+                }
+                if draft.get("revision").and_then(Value::as_u64).is_none() {
+                    draft["revision"] = json!(1);
+                }
+                tx.put(&dk, self.pack(&draft))?;
+                tx_imported += 1;
+            }
+
+            for (kind, items) in [
+                ("people", &payload.people),
+                ("tasks", &payload.tasks),
+                ("calendar", &payload.calendar),
+                ("Rules", &payload.rules),
+                ("RuleVersions", &payload.rule_versions),
+                ("QuickSteps", &payload.quick_steps),
+            ] {
+                for raw in items {
+                    let mut item = raw.clone();
+                    let id = item["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(latest_id);
+                    item["id"] = json!(id);
+                    let rk = Self::record_key(&dest_account, kind, &id);
+                    if tx.get(&rk)?.is_some() {
+                        tx_skipped += 1;
+                        continue;
+                    }
+                    tx.put(&rk, self.pack(&item))?;
+                    if kind == "people" {
+                        self.update_contact_index_tx(&tx, &dest_account, &id, None, Some(&item))?;
+                    }
+                    tx_imported += 1;
+                }
+            }
+
+            let put_if_absent = |parts: &[&str], value: &Option<Value>| -> Result<()> {
+                if let Some(v) = value {
+                    let k = key(parts);
+                    if tx.get(&k)?.is_none() {
+                        tx.put(&k, self.pack(v))?;
+                    }
+                }
+                Ok(())
+            };
+            put_if_absent(&["categories", &dest_account], &payload.categories)?;
+            put_if_absent(&["signature", &dest_account], &payload.signature)?;
+            put_if_absent(&["favorite-folders", &dest_account], &payload.favorite_folders)?;
+            put_if_absent(&["junk-senders", &dest_account], &payload.junk_senders)?;
+            put_if_absent(&["pictures-blocked", &dest_account], &payload.pictures_blocked)?;
+            put_if_absent(&["calendars", &dest_account, "list"], &payload.calendars_list)?;
+            put_if_absent(&["calendars", &dest_account, "hidden"], &payload.calendars_hidden)?;
+            put_if_absent(&["folder-layout", &dest_account], &payload.folder_layout)?;
+
+            self.commit(tx)?;
+            imported_count = tx_imported;
+            skipped_duplicates = tx_skipped;
+            outbox_to_drafts_count = tx_outbox;
+            Ok(())
+        })?;
+
+        self.calendar.bump();
+        Ok(crate::backup::RestoreSummary {
+            target_account: dest_account,
+            imported_count,
+            skipped_duplicates,
+            outbox_to_drafts_count,
+            counts: payload.counts.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn import_backup_test_mail(&self, account: &str, msg: Value) -> Result<()> {
+        let id = val(&msg, "/id");
+        self.retrying(|| {
+            let tx = self.tx();
+            self.write_mail(&tx, account, &id, None, &msg)?;
+            self.commit(tx)
+        })
+    }
     pub fn change_folders(
         &self,
         account: &str,
