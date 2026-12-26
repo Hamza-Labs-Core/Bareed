@@ -3902,8 +3902,10 @@ impl Store {
     /// item deletion, schedule change, or outbox retry) before it enters the in-memory
     /// worker queue so closing Bareed behind a slow sync never drops it (#215).
     pub fn enqueue_pending_action(&self, account: &str, request: &Value) -> Result<String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let op = val(request, "/op");
-        let id = latest_id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{:016x}{:08x}{}", Utc::now().timestamp_micros(), seq, uid());
         let entry = json!({
             "id": id,
             "account": account,

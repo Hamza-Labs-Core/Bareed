@@ -10052,7 +10052,7 @@ mod pending_action_215_tests {
         s.connect_account(json!({
             "email": "alice@example.com",
             "displayName": "Alice",
-            "provider": "local",
+            "provider": "sample",
             "folders": [
                 {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
                 {"id": "Sent", "name": "Sent", "kind": "sent"},
