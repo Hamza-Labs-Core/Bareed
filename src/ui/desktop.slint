@@ -2858,8 +2858,14 @@ export component Desktop inherits Window {
     // Search, folders, list, reader. Keep the logical order in RTL.
     in-out property <int> active-pane: 2;
     property <bool> pane-navigation;
-    property <bool> reader-focused;
-    property <int> pane-focus-tick;
+    // List and reader share the original keyboard stop. Extra FocusScopes
+    // would enter Tab traversal and remain focusable behind a modal.
+    property <bool> pane-focused: root.pane-navigation && shortcuts.has-focus && !root.modal-open;
+    property <bool> list-focused: root.pane-focused && root.active-pane == 2;
+    property <bool> reader-focused: root.pane-focused && root.active-pane == 3 && root.pane-visible(3);
+    property <int> reader-scroll-tick;
+    property <int> reader-scroll-step;
+    property <int> form-return-tick;
     pure function pane-visible(p: int) -> bool {
         return p == 0 ? search-input.enabled : p == 1 ? root.show-folders
             : p == 2 ? root.list-view : !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
@@ -2868,7 +2874,7 @@ export component Desktop inherits Window {
         root.kb-nav = root.active-pane == 2;
         if (root.active-pane == 0) { search-input.focus(); }
         else if (root.active-pane == 1) { root.folder-keys-focus(); }
-        else { root.pane-focus-tick += 1; }
+        else { shortcuts.focus(); }
     }
     public function cycle-pane(dir: int) {
         if (!root.profile-loaded || root.modal-open || !search-input.enabled) { return; }
@@ -2984,6 +2990,12 @@ export component Desktop inherits Window {
             if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
         }
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
+        if (root.reader-focused && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+            && (e.text == Key.PageDown || e.text == Key.PageUp || e.text == Key.DownArrow || e.text == Key.UpArrow)) {
+            root.reader-scroll-step = e.text == Key.PageDown ? 2 : e.text == Key.PageUp ? -2 : e.text == Key.DownArrow ? 1 : -1;
+            root.reader-scroll-tick += 1;
+            return accept;
+        }
         // The links of the open message are reached with Tab, opened with
         // Enter, and their menu with Shift+F10 or the Menu key. Text that is
         // not a link is not a stop. Only while the keys are with the list
@@ -3070,7 +3082,13 @@ export component Desktop inherits Window {
             icon: @image-url("../../website/logo-small.svg"); title: @tr("Bareed");
             minimize-text: @tr("Minimize"); maximize-text: @tr("Maximize or restore"); close-text: @tr("Close");
             maximize-hovered: root.maximize-hovered; maximize-pressed: root.maximize-pressed;
-            chrome(action) => { root.chrome(action); }
+            chrome(action) => {
+                root.chrome(action);
+                // Keep Escape with the editor and leave Modal.opener intact.
+                if (action == "minimize" && root.form != "" && !root.inspecting && !root.other-modal) {
+                    root.form-return-tick += 1;
+                }
+            }
             if root.has-account: Action { preserve-focus: root.keys-in-draft; text: @tr("Sync"); show-tip: true; height: 28px;
                 hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                 trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
@@ -3497,12 +3515,9 @@ export component Desktop inherits Window {
                 }
             }
             Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
-            if root.list-view: Rectangle { width:324px; layout-order: Dir.rtl ? 3 : 3; background:Colors.list;border-color:list-keys.has-focus ? Colors.accent : Colors.edge;border-width:list-keys.has-focus ? 3px : 1px;border-radius:6px;
-                list-keys := FocusScope {
-                    accessible-role: list;
-                    accessible-label: @tr("Message list");
-                    property <int> tick: root.pane-focus-tick;
-                    changed tick => { if (root.active-pane == 2) { self.focus(); } }
+            if root.list-view: Rectangle { width:324px; layout-order: Dir.rtl ? 3 : 3; background:Colors.list;border-color:root.list-focused ? Colors.accent : Colors.edge;border-width:root.list-focused ? 3px : 1px;border-radius:6px;
+                accessible-role: list;
+                accessible-label: @tr("Message list");
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
@@ -3832,7 +3847,7 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: (shortcuts.has-focus || list-keys.has-focus) && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: parent.width - self.width;
                                                 y: parent.height - self.height;
@@ -4054,7 +4069,7 @@ export component Desktop inherits Window {
                                             }
                                             if root.mode == "Mail": VerifiedBadge {
                                                 shown: r.verified;
-                                                focused: (shortcuts.has-focus || list-keys.has-focus) && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
+                                                focused: shortcuts.has-focus && mailrow.i == root.picked && root.kb-nav && !root.modal-open;
                                                 badge-kind: 1;
                                                 x: 0px;
                                                 y: parent.height - self.height;
@@ -4113,7 +4128,6 @@ export component Desktop inherits Window {
                         if root.has-next: Action{text:@tr("Next");horizontal-stretch:1;trigger=>{root.cmd("Next page");}}
                     }
                 }
-                } // list-keys
             }
             if root.list-view: Rectangle {width:10px; layout-order: Dir.rtl ? 2 : 4; background:Colors.paper;}
             if root.mode=="Calendar": calendar := HorizontalLayout { layout-order: Dir.rtl ? 1 : 5; horizontal-stretch:1; spacing:8px;
@@ -4871,23 +4885,12 @@ export component Desktop inherits Window {
                     }
                     if root.mode == "Rules" && root.rule-pick-source >= 0 && (root.rule-pick-count > 0 || root.search != ""): Rectangle { height: 1px; vertical-stretch: 0; background: Colors.edge; }
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
-                        reader-keys := FocusScope {
-                            width: readerscroll.visible-width; height: readerscroll.visible-height;
-                            accessible-role: groupbox;
-                            accessible-label: @tr("Reading pane");
-                            property <int> tick: root.pane-focus-tick;
-                            changed tick => { if (root.active-pane == 3) { self.focus(); } }
-                            changed has-focus => { root.reader-focused = self.has-focus; }
-                            key-pressed(e) => {
-                                if (e.modifiers.control || e.modifiers.alt || e.modifiers.shift) { return reject; }
-                                if (e.text == Key.PageDown || e.text == Key.PageUp || e.text == Key.DownArrow || e.text == Key.UpArrow) {
-                                    let distance = e.text == Key.PageDown || e.text == Key.PageUp ? readerscroll.visible-height * 0.9 : 40px;
-                                    readerscroll.content-y = clamp(readerscroll.content-y + (e.text == Key.PageDown || e.text == Key.DownArrow ? -distance : distance),
-                                        min(0px, readerscroll.visible-height - readerscroll.content-height), 0px);
-                                    return accept;
-                                }
-                                return reject;
-                            }
+                        property <int> scroll-tick: root.reader-scroll-tick;
+                        changed scroll-tick => {
+                            let step = root.reader-scroll-step;
+                            let distance = step == 2 || step == -2 ? self.visible-height * 0.9 : 40px;
+                            self.content-y = clamp(self.content-y + (step > 0 ? -distance : distance),
+                                min(0px, self.visible-height - self.content-height), 0px);
                         }
                         property <int> shift-tick: root.mail-shift-tick;
                         // The message was laid out again and what is read moved in it: the pane
@@ -6592,6 +6595,8 @@ export component Desktop inherits Window {
     // is taken before the message body sees it; Escape is left to a field
     // that uses it first.
     if root.form!="" && !root.inspecting: form-modal := FocusScope { x:0; y:38px; width:parent.width; height:parent.height - 38px;
+        property <int> return-tick: root.form-return-tick;
+        changed return-tick => { if (!root.other-modal) { self.focus(); } }
         property <string> conflict-banner: root.rule-conflict;
         property <int> key-changes-scroll-tick: 0;
         property <string> key-changes-scroll-dir: "";
