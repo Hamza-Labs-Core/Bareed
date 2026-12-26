@@ -8790,6 +8790,66 @@ msgstr "نتائج البحث المعروضة: {}"
 msgid "This conversation"
 msgstr "هذه المحادثة"
 
+msgid "This event is read-only."
+msgstr "هذا الحدث للقراءة فقط."
+
+msgid "Only the meeting organizer can cancel."
+msgstr "لا يمكن إلغاء الاجتماع إلا من قِبل المنظّم."
+
+msgid "Event attached."
+msgstr "تم إرفاق الحدث."
+
+msgid "Event actions"
+msgstr "إجراءات الحدث"
+
+msgid "Reschedule"
+msgstr "إعادة الجدولة"
+
+msgid "Cancel meeting"
+msgstr "إلغاء الاجتماع"
+
+msgid "Undo move"
+msgstr "التراجع عن النقل"
+
+msgid "Duplicate event"
+msgstr "تكرار الحدث"
+
+msgid "Forward event"
+msgstr "إعادة توجيه الحدث"
+
+msgid "Join meeting"
+msgstr "الانضمام إلى الاجتماع"
+
+msgid "Note to attendees"
+msgstr "ملاحظة للحضور"
+
+msgid "Availability"
+msgstr "التوفر"
+
+msgid "Busy"
+msgstr "مشغول"
+
+msgid "Free"
+msgstr "متاح"
+
+msgid "Out of office"
+msgstr "خارج المكتب"
+
+msgid "Working elsewhere"
+msgstr "أعمل من مكان آخر"
+
+msgid "Could not queue the calendar change."
+msgstr "تعذّرت إضافة تغيير التقويم إلى قائمة الانتظار."
+
+msgid "Event saved."
+msgstr "تم حفظ الحدث."
+
+msgid "Meeting cancelled."
+msgstr "تم إلغاء الاجتماع."
+
+msgid "Calendar change queued."
+msgstr "تم وضع تغيير التقويم في قائمة الانتظار."
+
 msgid "Unsubscribe"
 msgstr "إلغاء الاشتراك"
 
@@ -8871,9 +8931,6 @@ msgstr "تعذّر تأجيل التذكير."
 msgid "Join"
 msgstr "انضمام"
 
-msgid "Join meeting"
-msgstr "الانضمام إلى الاجتماع"
-
 msgid "Open event: {}"
 msgstr "فتح الحدث: {}"
 
@@ -8906,3 +8963,6 @@ msgstr "تأجيل لمدة"
 
 msgid "Snooze reminder: {}"
 msgstr "تأجيل التذكير: {}"
+
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"
