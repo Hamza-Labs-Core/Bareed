@@ -1706,7 +1706,7 @@ fn with_session<R>(id: u64, f: impl FnOnce(&mut DraftSession) -> R) -> Option<R>
     })
 }
 
-fn main_ui() -> Option<Desktop> {
+pub(crate) fn main_ui() -> Option<Desktop> {
     HOST.with(|h| h.borrow().as_ref().and_then(|host| host.ui.upgrade()))
 }
 
@@ -6125,7 +6125,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             schedule_preset: s.schedule_preset.as_str().into(),
             schedule_custom: s.schedule_custom.as_str().into(),
             schedule_note: if s.scheduling && s.provider != "outlook" {
-                i18n::tr("Keep Bareed open to send on time. Otherwise it sends on next start.")
+                i18n::tr("Keep Bareed running on this device. Missed sends wait for review in Scheduled.")
                     .into()
             } else {
                 SharedString::default()

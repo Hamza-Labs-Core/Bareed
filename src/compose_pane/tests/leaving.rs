@@ -205,6 +205,33 @@ fn is_open(id: u64) -> bool {
 }
 
 #[test]
+fn explicit_exit_explains_local_work_in_both_languages() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let app = App::speaking(lang);
+        app.ui.set_background_enabled(true);
+        let weak = app.ui.as_weak();
+        app.ui
+            .window()
+            .on_close_requested(move || leaving::close_requested(weak.upgrade().as_ref()));
+        leaving::request_exit(&app.ui);
+        assert_eq!(app.ui.get_form(), "Exit Bareed?");
+        assert_eq!(app.ui.get_status(), crate::i18n::tr("Exit pauses reminders and local sends until restart. Review missed sends in Scheduled."));
+        app.ui.invoke_submit("Cancel".into());
+        assert!(app.ui.get_form().is_empty());
+        assert!(gone().is_empty());
+    }
+}
+
+#[test]
+fn no_tray_keeps_the_window_but_session_end_still_closes() {
+    let app = App::new();
+    app.ui.set_background_enabled(true);
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(!app.ui.get_in_tray());
+    assert_eq!(app.asked_to_close(), HideWindow);
+}
+
+#[test]
 fn a_form_that_was_only_opened_closes_without_a_question() {
     let app = App::new();
     assert!(!leaving::anything_unsaved(&app.ui));
