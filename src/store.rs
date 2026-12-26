@@ -4005,7 +4005,7 @@ impl Store {
                         ])
                     };
                     let email = if payload.account.email.is_empty() {
-                        "Local Archive".to_owned()
+                        crate::i18n::tr("Local Archive").to_owned()
                     } else {
                         payload.account.email.clone()
                     };

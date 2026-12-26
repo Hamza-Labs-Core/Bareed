@@ -8768,3 +8768,6 @@ msgstr "ملف النسخة الاحتياطية يتجاوز الحجم الأ�
 
 msgid "Backup checksum mismatch. The file may be damaged."
 msgstr "عدم تطابق المجموع الاختباري للنسخة الاحتياطية. قد يكون الملف تالفًا."
+
+msgid "Local Archive"
+msgstr "أرشيف محلي"
