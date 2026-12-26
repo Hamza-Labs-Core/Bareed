@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Profile key for calendar, task and contact records kept on this computer
 /// when no mailbox is connected. Never stored as an account.
 pub const LOCAL: &str = "local";
+pub mod editor;
 
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -150,6 +151,10 @@ pub fn details(v: &Value) -> String {
             &reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0)),
         ));
     }
+    let agenda = editor::agenda(v);
+    if !agenda.is_empty() {
+        lines.push(crate::bidi::strip_bidi_controls(&agenda));
+    }
     lines.join("\n")
 }
 /// The reminder choices of the event form, in minutes before the start.
@@ -170,21 +175,13 @@ pub fn reminder_label(minutes: i64) -> String {
         .map(|r| crate::i18n::tr(r.0).to_owned())
         .unwrap_or_else(|| crate::i18n::tr1("{} minutes before", &minutes))
 }
-/// The form's reminder choice for an event: its own setting when it has one.
-pub fn reminder_choice(v: &Value) -> String {
-    match (v["isReminderOn"].as_bool(), v["reminderMinutesBeforeStart"].as_i64()) {
-        (Some(false), _) => "None".into(),
-        (Some(true), Some(m)) => reminder_label(m),
-        _ if v.is_null() => "15 minutes before".into(),
-        _ => "None".into(),
-    }
-}
-/// The attendees of an event as one editable line of addresses.
-pub fn attendee_line(v: &Value) -> String {
+/// Addresses for one role. Resources stay in the required group.
+pub fn attendee_group(v: &Value, optional: bool) -> String {
     v["attendees"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|a| (a["type"] == "optional") == optional)
         .filter_map(|a| {
             let address = crate::bidi::strip_bidi_controls(&val(a, "/emailAddress/address"));
             let address = address.trim().to_owned();
@@ -459,7 +456,7 @@ pub fn month(
 ) -> Result<Month> {
     let first = grid_start(anchor);
     let end = first + Duration::days(42);
-    let local = crate::zones::local();
+    let local = editor::viewer();
     let r = range_in_viewer(&JiffTz(&local), first, end, anchor, query, events)?;
     Ok(Month { anchor, days: r.days, calendars: r.calendars, held_invites: r.held_invites })
 }
@@ -477,21 +474,22 @@ pub fn month_in<Tz: TimeZone>(
 }
 /// "09:00 – 10:30", or how a multi-day event looks on one of its days.
 pub fn time_label(e: &Event, day: NaiveDate) -> String {
+    let prefs = editor::preferences();
     let starts = e.start.date() == day;
     let ends = e.end.date() == day || (e.end.time() == NaiveTime::MIN && e.end.date() == day + Duration::days(1));
     match (starts, ends) {
         _ if is_all_day(e) => {
             crate::i18n::tr("All day").into()
         }
-        (true, true) if e.end == e.start => e.start.format("%H:%M").to_string(),
-        (true, true) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%H:%M")),
+        (true, true) if e.end == e.start => prefs.clock(e.start),
+        (true, true) => format!("{} – {}", prefs.clock(e.start), prefs.clock(e.end)),
         (true, false) => format!(
             "{} – {} {}",
-            e.start.format("%H:%M"),
+            prefs.clock(e.start),
             crate::i18n::weekday_short(e.end.weekday()),
-            e.end.format("%H:%M")
+            prefs.clock(e.end)
         ),
-        (false, true) => crate::i18n::tr1("Until {}", &e.end.format("%H:%M")),
+        (false, true) => crate::i18n::tr1("Until {}", &prefs.clock(e.end)),
         (false, false) => crate::i18n::tr("All day (continues)").into(),
     }
 }
@@ -575,7 +573,7 @@ pub fn layout(month: &Month) -> (Vec<Bar>, Vec<usize>) {
             let title = if e.subject.is_empty() { crate::i18n::tr("(No title)") } else { &e.subject };
             let timed = starts && e.start != e.end && !is_all_day(e);
             let text = if timed {
-                format!("{} {title}", e.start.format("%H:%M"))
+                format!("{} {title}", editor::preferences().clock(e.start))
             } else if !starts {
                 format!("… {title}")
             } else {
@@ -713,6 +711,15 @@ impl CalendarView {
     }
     /// Human-readable toolbar title showing the visible date range.
     pub fn title(&self, anchor: NaiveDate, agenda_days: u32) -> String {
+        let prefs = editor::preferences();
+        if prefs.date != "YYYY-MM-DD" && *self != Self::Month {
+            let (from, until) = self.visible_range(anchor, agenda_days);
+            return if *self == Self::Day {
+                prefs.date_label(from)
+            } else {
+                format!("{} – {}", prefs.date_label(from), prefs.date_label(until - Duration::days(1)))
+            };
+        }
         match self {
             Self::Day => crate::i18n::format_dmy(anchor),
             Self::WorkWeek => {
@@ -765,11 +772,6 @@ pub fn format_range_title(start: NaiveDate, end_inclusive: NaiveDate) -> String 
 pub const SYNC_WINDOW_BACK_DAYS: i64 = 120;
 /// ...to this many days in the future.
 pub const SYNC_WINDOW_AHEAD_DAYS: i64 = 400;
-
-/// Minimum vertical footprint (in minutes) used for overlap clustering in the
-/// time grid, matching the 22px minimum rendered block height + 2px spacing at
-/// 52px/hour (`ceil(24 * 60 / 52) = 28`).
-pub const TIME_GRID_MIN_FOOTPRINT_MINS: i32 = 28;
 
 /// Returns a human-readable notice when `[vis_start, vis_end)` falls partly or
 /// completely outside Outlook's synced window (`today - 120d .. today + 400d`).
@@ -1307,7 +1309,7 @@ pub fn expand_recurrence(
     range_start: NaiveDate,
     range_end: NaiveDate,
 ) -> Vec<Event> {
-    let local = crate::zones::local();
+    let local = editor::viewer();
     expand_recurrence_viewer(&JiffTz(&local), base, range_start, range_end)
         .into_iter()
         .map(|(_, e)| e)
@@ -1425,7 +1427,7 @@ pub fn range(
     query: &str,
     events: impl Iterator<Item = Result<Value>>,
 ) -> Result<CalendarRange> {
-    let local = crate::zones::local();
+    let local = editor::viewer();
     range_in_viewer(&JiffTz(&local), start, end, mini_anchor, query, events)
 }
 
@@ -1640,6 +1642,7 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
     let (Some(first), Some(last)) = (days.first(), days.last()) else {
         return TimeGridLayout::default();
     };
+    let footprint = 1440_u32.div_ceil(editor::preferences().hour_height() as u32) as i32;
     let n_cols = days.len();
     // 1. All-day and >=24h multi-day events go in the top strip.
     let mut seen_allday = HashSet::new();
@@ -1714,8 +1717,8 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
             // Cluster using the rendered minimum vertical footprint (22px floor
             // + 2px spacing at 52px/h ≈ 28 min) and clamped bottom so short
             // back-to-back or late-night blocks never overlap visually.
-            let vis_start = start_min.min(1440 - TIME_GRID_MIN_FOOTPRINT_MINS);
-            let vis_end = raw_end.max((vis_start + TIME_GRID_MIN_FOOTPRINT_MINS).min(1440));
+            let vis_start = start_min.min(1440 - footprint);
+            let vis_end = raw_end.max((vis_start + footprint).min(1440));
             let end_min = raw_end.max((start_min + 15).min(1440));
             items.push((e, start_min, end_min, vis_start, vis_end));
         }

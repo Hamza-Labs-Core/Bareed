@@ -550,7 +550,9 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
     let sequence = old["sequence"].as_i64().map_or(0, |n| n + 1);
     let named = |list: &[Person], p: &Person| list.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address));
     let gone: Vec<Person> = before.iter().filter(|p| !named(&now, p)).cloned().collect();
-    let same = ["subject", "start", "end", "isAllDay", "location"].iter().all(|f| old[*f] == event[*f]);
+    let same = ["subject", "start", "end", "isAllDay", "location", "body", "showAs", "sensitivity"]
+        .iter().all(|f| old[*f] == event[*f])
+        && now.iter().all(|p| before.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address) && o.kind == p.kind));
     // Saved again after an unclear delivery, it goes to everyone once more.
     let news = !now.is_empty() && !(old["unclear"] != true && same && gone.is_empty() && now.iter().all(|p| named(&before, p)));
     let deliver = |event: &Value, people: &[Person], cancel: bool| -> Result<Option<String>> {

@@ -2378,7 +2378,7 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         });
         let cal_details = crate::calendar::details(&ev);
         assert_clean_isolated(&cal_details, "calendar::details");
-        let attendee_line = crate::calendar::attendee_line(&ev);
+        let attendee_line = crate::calendar::attendee_group(&ev, false);
         assert!(!attendee_line.contains('\u{202E}') && !attendee_line.contains('\u{2069}'), "{attendee_line:?}");
 
         // 4. Print HTML for both Mail and Drafts (From/To/Cc/Bcc/Subject) + Calendar event location/calendarName
@@ -3668,7 +3668,7 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
         reader::answer(&mut w, &ui, reader::Lane::List, list_token, Ok(data));
         w.pick_event(0, &ui).unwrap();
         w.command("Edit", &ui).unwrap();
-        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date (YYYY-MM-DD)")).unwrap();
+        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date")).unwrap();
         let all_day_field = w.fields.iter().find(|f| f.label == i18n::tr("All day")).unwrap();
         assert_eq!(all_day_field.value, i18n::tr("Yes"), "Edit in Arabic must keep All day = Yes");
         assert_eq!(

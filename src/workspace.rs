@@ -288,7 +288,7 @@ fn time_fields(at: &Value) -> Vec<Field> {
 fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
     crate::timed::when(choice, custom, chrono::Utc::now(), &crate::zones::local())
 }
-const INVITE: &str = "Invite people (email addresses, separated by commas)";
+const INVITE: &str = "Required attendees (separate addresses with commas)";
 const RESPOND: &str = "Respond to invitation";
 /// The form that asks about unsaved drafts when Bareed closes. The window
 /// knows it by this name as well.
@@ -491,6 +491,7 @@ pub(crate) use saved_searches::show_missing;
 mod sorting;
 mod rules_view;
 mod meetings;
+mod event_form;
 mod rules_import;
 mod rules_link;
 mod unsaved_form;
@@ -1045,14 +1046,14 @@ impl Workspace {
                 provider: "local".into(),
                 ..Default::default()
             },
-            anchor: Local::now().date_naive(),
-            day: Local::now().date_naive(),
+            anchor: calendar::editor::now().date(),
+            day: calendar::editor::now().date(),
             month: None,
             cal_view: CalendarView::Month,
             hijri_dates: false,
-            mini_anchor: calendar::first_of_month(Local::now().date_naive()),
+            mini_anchor: calendar::first_of_month(calendar::editor::now().date()),
             mini_picker_open: false,
-            mini_picker_year: Local::now().date_naive().year(),
+            mini_picker_year: calendar::editor::now().date().year(),
             agenda_days: calendar::AGENDA_PAGE_DAYS,
             cal_range: None,
             cal_range_view: None,
@@ -3420,7 +3421,7 @@ impl Workspace {
     }
     /// Immediately redraws the 42-day mini-month grid for `self.mini_anchor`.
     fn redraw_mini_days(&self, ui: &Desktop) {
-        let today = Local::now().date_naive();
+        let today = calendar::editor::now().date();
         let (hi_start, hi_end) = self.cal_view.highlight_range(self.anchor, self.agenda_days);
         let empty = std::collections::BTreeSet::new();
         let dots = self
@@ -3453,7 +3454,7 @@ impl Workspace {
         ));
     }
     fn update_calendar_banners(&self, ui: &Desktop) {
-        let today = Local::now().date_naive();
+        let today = calendar::editor::now().date();
         let title = self.cal_view.title(self.anchor, self.agenda_days);
         let query = ui.get_search();
         let q = query.trim();
@@ -4155,15 +4156,17 @@ impl Workspace {
             ui.set_cal_now_col(-1);
             return;
         };
-        let now = Local::now();
-        let today = now.date_naive();
+        let now = calendar::editor::now();
+        let today = now.date();
         let col = range.days.iter().position(|d| d.date == today);
         ui.set_cal_now_col(col.map_or(-1, |i| i as i32));
         ui.set_cal_now_mins((now.hour() * 60 + now.minute()) as i32);
     }
     fn draw_calendar(&mut self, ui: &Desktop) {
         let Some(range) = &self.cal_range else { return };
-        let today = Local::now().date_naive();
+        let today = calendar::editor::now().date();
+        let prefs = calendar::editor::preferences();
+        event_form::draw_preferences(ui, &prefs, self.day, self.anchor);
         let master = self.current().categories.clone();
         ui.set_cal_view(self.cal_view.as_str().into());
         ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
@@ -4370,13 +4373,13 @@ impl Workspace {
                 self.update_now_line(ui);
                 if self.cal_scroll_needed {
                     self.cal_scroll_needed = false;
-                    let now_hour = Local::now().hour();
-                    let target_hour = if today_visible && (8..20).contains(&now_hour) {
-                        now_hour.saturating_sub(1).clamp(7, 18)
+                    let now_hour = calendar::editor::now().hour();
+                    let target_hour = if today_visible && (prefs.work_start..prefs.work_end).contains(&now_hour) {
+                        now_hour.saturating_sub(1)
                     } else {
-                        8
+                        prefs.work_start
                     };
-                    ui.set_cal_scroll_y((target_hour * 52) as f32);
+                    ui.set_cal_scroll_y((target_hour as i32 * prefs.hour_height()) as f32);
                     ui.set_cal_scroll_rev(ui.get_cal_scroll_rev().wrapping_add(1));
                 }
             }
@@ -4447,7 +4450,12 @@ impl Workspace {
                 None => (vec![], vec![]),
             },
         };
-        ui.set_agenda_title(crate::i18n::format_weekday_month_day(day).into());
+        let mut agenda_title = crate::i18n::format_weekday_month_day(day);
+        if calendar::editor::preferences().numbers {
+            let week = crate::i18n::tr1("Week {}", &day.iso_week().week());
+            agenda_title = format!("{agenda_title} · {week}");
+        }
+        ui.set_agenda_title(agenda_title.into());
         let tints: Vec<(slint::Color, bool)> = events
             .iter()
             .map(|e| event_tint(&calendars, &master, &e.calendar, &e.categories))
@@ -4723,7 +4731,7 @@ impl Workspace {
     /// Moves the year picker by `delta` years (`0` jumps to the current year).
     pub fn mini_shift_year(&mut self, delta: i32, ui: &Desktop) {
         if delta == 0 {
-            self.mini_picker_year = Local::now().date_naive().year();
+            self.mini_picker_year = calendar::editor::now().date().year();
         } else {
             self.mini_picker_year =
                 (self.mini_picker_year + delta).clamp(calendar::MIN_YEAR, calendar::MAX_YEAR);
@@ -7038,6 +7046,10 @@ impl Workspace {
         // the same Slint card alive even when the form name is unchanged.
         ui.set_dialog_generation(self.form_version as i32);
         ui.set_form(name.into());
+        if matches!(name, "Event" | "Calendar settings") {
+            ui.set_form_focus_target("first-field".into());
+            ui.set_form_focus_tick(self.form_version as i32);
+        }
         ui.set_has_body(body.is_some());
         ui.set_editor_body(body.unwrap_or_default().into());
         ui.set_form_actions(strings(actions));
@@ -7620,6 +7632,10 @@ impl Workspace {
             }
             return;
         }
+        if ui.get_form() == "Event" && matches!(i, 1..=4 | 8 | 9) {
+            self.edit_event_time(i, value, ui);
+            return;
+        }
         change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
         if form.as_str() == "IMAP / SMTP"
@@ -7948,7 +7964,7 @@ impl Workspace {
                     self.folder = self.role("inbox").unwrap_or_default();
                 }
                 if action == "Calendar" && self.section != "Calendar" {
-                    let today = Local::now().date_naive();
+                    let today = calendar::editor::now().date();
                     self.day = if self.cal_view == CalendarView::WorkWeek {
                         calendar::snap_work_week(today)
                     } else {
@@ -8000,7 +8016,7 @@ impl Workspace {
                 self.reload_open_detail(ui)?;
             }
             "Previous period" | "Next period" | "Previous month" | "Next month" | "Today" => {
-                let today = Local::now().date_naive();
+                let today = calendar::editor::now().date();
                 self.anchor = match action {
                     "Today" => today,
                     "Next period" => self.cal_view.step(self.anchor, 1, self.agenda_days),
@@ -8046,6 +8062,7 @@ impl Workspace {
                     self.refresh(ui)?;
                 }
             }
+            "Calendar settings" => self.calendar_settings(ui),
             "Calendar day" => self.set_calendar_view(CalendarView::Day, ui)?,
             "Calendar work week" => self.set_calendar_view(CalendarView::WorkWeek, ui)?,
             "Calendar week" => self.set_calendar_view(CalendarView::Week, ui)?,
@@ -8692,54 +8709,9 @@ impl Workspace {
                         return Err(crate::i18n::tr("Recurring series need the existing calendar editor.").into());
                     }
                 }
-                // Times are edited as local date + clock times, like Outlook.
-                let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
-                let all_day = existing.as_ref().is_some_and(calendar::is_all_day);
-                let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
-                let slot = self.new_event_slot.take();
-                let (date, start, end_date, end) = match &existing {
-                    Some(e) => (
-                        ymd(e.start.date()),
-                        e.start.format("%H:%M").to_string(),
-                        // All-day events end at midnight after their last day; show that day.
-                        ymd(if all_day { e.end.date() - chrono::Duration::days(1) } else { e.end.date() }),
-                        e.end.format("%H:%M").to_string(),
-                    ),
-                    None => match slot {
-                        Some((d, hour)) if hour < 23 => (
-                            ymd(d),
-                            format!("{hour:02}:00"),
-                            ymd(d),
-                            format!("{:02}:00", hour + 1),
-                        ),
-                        Some((d, _)) => (
-                            ymd(d),
-                            "23:00".into(),
-                            ymd(d + chrono::Duration::days(1)),
-                            "00:00".into(),
-                        ),
-                        None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
-                    },
-                };
                 let (name, mut fields) = match self.kind() {
                     "calendar" => {
-                        let mut fields = vec![
-                            field("Subject", val(&v, "/subject")),
-                            field("Start date (YYYY-MM-DD)", date),
-                            field("Starts (HH:MM)", start),
-                            field("End date (YYYY-MM-DD)", end_date),
-                            field("Ends (HH:MM)", end),
-                            field("Location", val(&v, "/location/displayName")),
-                            choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
-                        ];
-                        let reminders: Vec<&str> = calendar::REMINDERS.iter().map(|r| r.0).collect();
-                        fields.push(choose_value("Reminder", &reminders, calendar::reminder_choice(&v)));
-                        // Only the organizer invites people; an attendee's copy has no say.
-                        let attendees = calendar::attendee_line(&v);
-                        if v["isOrganizer"] != false {
-                            fields.push(field(INVITE, attendees.clone()));
-                        }
-                        self.draft_base = json!({"attendees":attendees});
+                        let mut fields = self.event_fields(&v)?;
                         // A new event goes to the calendar picked here; an existing one stays put.
                         // Labels never repeat, so the choice maps back to one
                         // calendar ID, and they are the sidebar's labels.
@@ -9898,36 +9870,10 @@ impl Workspace {
                 let run_now = ui.get_rule_run_now();
                 return Ok(Some(json!({"op":"rule","runNow":run_now,"body":rule})));
             }
-            "Event" => {
-                let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
-                let mut event = json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"});
-                let named = |key: &str| {
-                    self.fields
-                        .iter()
-                        .position(|f| f.key == key)
-                        .map(|i| self.form_value(i))
-                };
-                if let Some(choice) = named("Reminder") {
-                    let minutes = calendar::REMINDERS.iter().find(|r| r.0 == choice).map(|r| r.1);
-                    // An unlisted lead time (set in Outlook) is kept as it is.
-                    if let Some(m) = minutes {
-                        event["reminder"] = json!(m);
-                    }
-                }
-                if let Some(line) = named(INVITE) {
-                    // Unchanged attendees are left out, so an edit keeps their responses.
-                    if line != val(&self.draft_base, "/attendees") {
-                        event["attendees"] = json!(line);
-                    }
-                }
-                if let Some(i) = self.fields.iter().position(|f| f.key == "Calendar") {
-                    let picked = self.form_value(i);
-                    match picked_calendar(&self.draft_base, &picked) {
-                        Some(id) => event["calendar"] = json!(id),
-                        None => return Err(crate::i18n::tr("Pick a calendar for the event.").into()),
-                    }
-                }
-                event
+            "Event" => self.event_data()?,
+            "Calendar settings" => {
+                self.save_calendar_settings(ui)?;
+                return Ok(None);
             }
             meetings::PROPOSE => return self.proposal(&f).map(Some),
             RESPOND => {
@@ -14589,6 +14535,9 @@ pub fn install_ribbon_menus(ui: &Desktop) {
     let weak = ui.as_weak();
     let search_ui = ui.as_weak();
     let mut_search = std::cell::RefCell::new((String::new(), String::new(), std::time::Instant::now()));
+    ui.on_picker_position(|choices, value| {
+        choices.iter().position(|s| s == value).unwrap_or(0) as i32
+    });
     ui.on_filter_choices(|choices, keys, query| {
         let c: Vec<String> = choices.iter().map(|s| s.to_string()).collect();
         let k: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
@@ -33324,6 +33273,59 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert!(r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Weekly sync"));
         assert!(!r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Hidden"));
         assert!(r.mini_event_days.contains(&d(2027, 1, 4)));
+    }
+
+    #[test]
+    fn arabic_event_pickers_link_duration_and_preserve_untouched_content() {
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        v.command("Calendar").unwrap();
+        v.run(Lane::List);
+        let prefs = calendar::editor::Preferences {
+            week: "Saturday".into(), zone: "America/New_York".into(), second: "Europe/London".into(),
+            duration: 60, twelve: true, date: "DD/MM/YYYY".into(), numbers: true, ..Default::default()
+        };
+        v.store.set_calendar_preferences(&prefs).unwrap();
+        calendar::editor::apply(v.store.calendar_preferences().unwrap());
+        assert_eq!(crate::i18n::first_weekday(), chrono::Weekday::Sat);
+        v.w.day = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        event_form::draw_preferences(&v.ui, &calendar::editor::preferences(), v.w.day, v.w.day);
+        assert_eq!(v.ui.get_cal_secondary_hours().row_count(), 24);
+        assert_eq!(v.ui.get_cal_weeks().row_count(), 6);
+        assert_eq!(v.ui.get_cal_initials().row_data(0).unwrap(), "س");
+        v.command("New event").unwrap();
+        assert_eq!(v.ui.get_form_focus_target(), "first-field");
+        v.w.edit_field(0, "اجتماع".into(), &v.ui);
+        v.w.edit_field(2, "01:30".into(), &v.ui);
+        assert_eq!(v.w.form_value(4), "03:30");
+        v.w.edit_field(9, "Europe/London".into(), &v.ui);
+        assert_eq!(v.w.form_value(4), "07:30");
+        assert_eq!(v.w.fields[1].value, "08/03/2026");
+        assert_eq!(v.w.fields[2].label, crate::i18n::tr("Start time"));
+        for (key, value) in [("Private", "Yes"), ("Optional attendees", "sam@example.org"),
+            ("Availability", "free"), (event_form::AGENDA, "**مراجعة** [Join](https://example.org/)\n+1 555 0100")] {
+            let i = v.w.fields.iter().position(|f| f.key == key).unwrap();
+            v.w.edit_field(i, value.into(), &v.ui);
+        }
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        let mut old = calendar::editor::patch(&job["body"], &Value::Null, false).unwrap();
+        assert_eq!(old["sensitivity"], "private");
+        assert_eq!(old["attendees"][0]["type"], "optional");
+        assert_eq!(old["showAs"], "free");
+        old["categories"] = json!(["team"]);
+        old["location"] = json!({"displayName":"Room", "coordinates":{"latitude":1}});
+        v.w.editing = "existing".into();
+        v.w.fields = v.w.event_fields(&old).unwrap();
+        assert_eq!(v.w.form_value(2), "01:30");
+        assert_eq!(v.w.form_value(4), "07:30");
+        v.w.fields[0].value = "Updated".into();
+        let edit = v.w.event_data().unwrap();
+        let patch = calendar::editor::patch(&edit, &old, true).unwrap();
+        assert_eq!(patch, json!({"subject":"Updated"}));
+        let saved = calendar::editor::patch(&edit, &old, false).unwrap();
+        for key in ["body","attendees","categories","location","sensitivity","start","end","showAs"] {
+            assert_eq!(saved[key],old[key],"{key}");
+        }
     }
 
     #[test]

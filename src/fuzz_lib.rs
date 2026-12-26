@@ -44,6 +44,7 @@ mod rich_editor;
 mod rules;
 mod search;
 mod security;
+mod shared_look;
 mod send_guard;
 mod server_rules;
 mod shortcuts;
