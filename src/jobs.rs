@@ -10048,36 +10048,53 @@ mod pending_action_215_tests {
         assert!(!crate::store::is_durable_action("due"));
     }
 
+    fn connect_local_test_account(s: &Store) -> String {
+        s.connect_account(json!({
+            "email": "alice@example.com",
+            "displayName": "Alice",
+            "provider": "local",
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                {"id": "Sent", "name": "Sent", "kind": "sent"},
+                {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                {"id": "Archive", "name": "Archive", "kind": "archive"},
+                {"id": "Trash", "name": "Trash", "kind": "trash"}
+            ]
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn folder_create_rename_and_delete_survive_close_and_run_once_on_restart() {
         let dir = tempdir().unwrap();
+        let acct;
         let create_id;
         {
             let s = Store::open(dir.path()).unwrap();
-            s.seed().unwrap();
+            acct = connect_local_test_account(&s);
             // Simulate actions queued behind a blocked sync before Bareed closes.
             create_id = s
                 .enqueue_pending_action(
-                    "sample",
+                    &acct,
                     &json!({"op": "folder", "body": {"name": "QueuedProjects"}}),
                 )
                 .unwrap();
             s.enqueue_pending_action(
-                "sample",
+                &acct,
                 &json!({"op": "folder-rename", "body": {"id": "QueuedProjects", "name": "RenamedProjects"}}),
             )
             .unwrap();
-            assert_eq!(s.list_queued_pending_actions("sample").unwrap().len(), 2);
+            assert_eq!(s.list_queued_pending_actions(&acct).unwrap().len(), 2);
         }
 
         // Reopen store (simulating restart) and run "due".
         let s = Store::open(dir.path()).unwrap();
-        execute(&s, "sample", json!({"op": "due"})).unwrap();
+        execute(&s, &acct, json!({"op": "due"})).unwrap();
         assert!(
-            s.list_queued_pending_actions("sample").unwrap().is_empty(),
+            s.list_queued_pending_actions(&acct).unwrap().is_empty(),
             "all queued folder actions should drain on restart"
         );
-        let folders = s.config("sample").unwrap()["folders"]
+        let folders = s.config(&acct).unwrap()["folders"]
             .as_array()
             .unwrap()
             .clone();
@@ -10089,7 +10106,7 @@ mod pending_action_215_tests {
         // Re-submitting the already-completed durable ID is a no-op (never runs twice).
         let replay = execute(
             &s,
-            "sample",
+            &acct,
             json!({"op": "folder", "_durableId": create_id, "body": {"name": "QueuedProjects"}}),
         )
         .unwrap();
@@ -10099,34 +10116,35 @@ mod pending_action_215_tests {
     #[test]
     fn mark_folder_read_and_remove_item_survive_close_and_run_on_restart() {
         let dir = tempdir().unwrap();
+        let acct;
         let task_id;
         {
             let s = Store::open(dir.path()).unwrap();
-            s.seed().unwrap();
+            acct = connect_local_test_account(&s);
             task_id = s
                 .save_item(
-                    "sample",
+                    &acct,
                     "tasks",
                     json!({"title": "Delete me after restart", "status": "notStarted"}),
                 )
                 .unwrap();
             s.enqueue_pending_action(
-                "sample",
+                &acct,
                 &json!({"op": "mark-folder-read", "body": {"folder": "Inbox"}}),
             )
             .unwrap();
             s.enqueue_pending_action(
-                "sample",
+                &acct,
                 &json!({"op": "remove-item", "kind": "tasks", "id": task_id}),
             )
             .unwrap();
         }
 
         let s = Store::open(dir.path()).unwrap();
-        execute(&s, "sample", json!({"op": "due"})).unwrap();
-        assert!(s.list_queued_pending_actions("sample").unwrap().is_empty());
+        execute(&s, &acct, json!({"op": "due"})).unwrap();
+        assert!(s.list_queued_pending_actions(&acct).unwrap().is_empty());
         assert!(
-            s.record("sample", "tasks", &task_id).is_err(),
+            s.record(&acct, "tasks", &task_id).is_err(),
             "queued remove-item must delete the task on restart"
         );
     }
