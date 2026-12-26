@@ -29,6 +29,7 @@ mod junk;
 mod keyboard_layout;
 mod list_sort;
 mod lookalike;
+mod mail_files;
 mod message_view;
 mod physical_key;
 mod pictures;

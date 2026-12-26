@@ -8777,3 +8777,24 @@ msgstr "تعذّر التعرّف على المستلم: {}"
 
 msgid "Check names"
 msgstr "التحقق من الأسماء"
+
+msgid "Invalid mail link."
+msgstr "رابط البريد غير صالح."
+
+msgid "Cannot save message."
+msgstr "تعذر حفظ الرسالة."
+
+msgid "Cannot import this message into the selected folder."
+msgstr "تعذر استيراد هذه الرسالة إلى المجلد المحدد."
+
+msgid "Message imported locally."
+msgstr "تم استيراد الرسالة محليًا."
+
+msgid "Save as"
+msgstr "حفظ باسم"
+
+msgid "Save as EML, MSG, text, HTML or PDF"
+msgstr "حفظ بتنسيق EML أو MSG أو نص أو HTML أو PDF"
+
+msgid "Confirm removal of {}"
+msgstr "تأكيد إزالة {}"

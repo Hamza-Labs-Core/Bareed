@@ -105,7 +105,7 @@ pub fn file_menu(name: &str, risky: bool) -> Vec<SharedString> {
     let viewable = crate::viewers::viewable(name);
     [
         ("Preview", viewable),
-        ("Open", !risky),
+        ("Open", !risky || matches!(crate::attachments::extension(name).as_str(), "eml" | "msg")),
         ("Quick print", viewable),
         ("Print", viewable),
         ("Save as", true),
@@ -5588,6 +5588,7 @@ impl Workspace {
                 items.push(finding::RELATED);
             }
             items.push("Print");
+            items.push("Save as");
             items.push("View message source");
         }
         items
@@ -5617,6 +5618,7 @@ impl Workspace {
                 | "Sweep"
                 | "Create rule from this message"
                 | "Print"
+                | "Save as"
                 | "View message source"
         );
         let needs_detail = preserve_open
@@ -10995,6 +10997,47 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn import_mail(&self, path: std::path::PathBuf, ui: &Desktop) {
+        let failure = crate::i18n::tr("Cannot import this message into the selected folder.");
+        if self.section != "Mail"
+            || self.in_virtual_folder()
+            || !self.current().folders.iter().any(|f| f.0 == self.folder)
+        {
+            ui.set_status(failure.into());
+            return;
+        }
+        let Some(store) = crate::DB.with(|db| db.borrow().clone()) else {
+            return;
+        };
+        let account = self.current().id.clone();
+        let folder = self.folder.clone();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let ok = crate::jobs::import_mail(&store, &account, &folder, &path).is_ok();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if ok {
+                    crate::with_state(|w| {
+                        let _ = w.refresh(&ui);
+                    });
+                }
+                ui.set_status(
+                    if ok {
+                        crate::i18n::tr("Message imported locally.")
+                    } else {
+                        crate::i18n::tr("Cannot import this message into the selected folder.")
+                    }
+                    .into(),
+                );
+            });
+        });
+    }
+
+    pub(crate) fn mail_link(&mut self, link: &str, ui: &Desktop) -> Result<()> {
+        let draft = crate::mail_files::parse(link).ok_or(crate::i18n::tr("Invalid mail link."))?;
+        self.open_compose_action("Mail link", String::new(), draft, ui)?;
+        Ok(())
+    }
+
     fn open_compose_action(
         &mut self,
         action: &str,
@@ -11008,6 +11051,7 @@ impl Workspace {
             String::new()
         };
         self.draft_base = match action {
+            "Mail link" => json!({"cc":v["cc"],"bcc":v["bcc"]}),
             "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
             "Reply all" => {
                 let (_, cc) = reply_all(&v, &self.current().email);
@@ -11031,6 +11075,7 @@ impl Workspace {
             _ => json!({}),
         };
         let (to, subject, body) = match action {
+            "Mail link" => (val(&v, "/to"), val(&v, "/subject"), val(&v, "/body")),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
                 // into a different valid address).
@@ -11170,7 +11215,7 @@ impl Workspace {
             };
             files.extend(signature_files);
             let accounts = self.compose_account_choices();
-            let can_switch = action == "Compose" && accounts.len() > 1;
+            let can_switch = matches!(action, "Compose" | "Mail link") && accounts.len() > 1;
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: self.current().id.clone(),
@@ -13534,7 +13579,8 @@ impl Workspace {
     fn inspect_message(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
         let op = if action == "Message details" { "message-details" } else { "message-source" };
-        self.dialog(ui, action, vec![], None, &["Cancel"]);
+        self.dialog(ui, if action=="Save as" {"View message source"} else {action}, vec![], None, &["Cancel"]);
+        ui.set_save_on_load(action=="Save as");
         Ok(Some(json!({"op":op, "id":id})))
     }
 
@@ -13584,7 +13630,7 @@ impl Workspace {
             "Sweep" => self.open_sweep_dialog(record, ui)?,
             "Create rule from this message" => return self.rule_from_message(Some(record), ui),
             "Report phishing" => self.confirm_phishing(&intent.id, record, ui)?,
-            "View message source" => return self.inspect_message(action, &intent.id, ui),
+            "View message source" | "Save as" => return self.inspect_message(action, &intent.id, ui),
             _ => return Ok(None),
         }
         Ok(None)
@@ -16779,6 +16825,31 @@ mod view_tests {
         }
     }
 
+    #[test]
+    fn mail_link_is_an_editable_unsent_draft() {
+        for rtl in [false, true] {
+            let mut v = View::new(false, &[]);
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            assert!(v.w.mail_link("mailto:?subject=%0dBcc:bad", &v.ui).is_err());
+            assert!(v.ui.get_form().is_empty());
+            v.w.mail_link(
+                "mailto:a@example.org?cc=c@example.org&bcc=b@example.org&subject=%D9%85%20123&body=Hello%0Aworld",
+                &v.ui,
+            )
+            .unwrap();
+            assert_eq!(v.ui.get_form(), "New message");
+            for (i, wanted) in ["a@example.org", "c@example.org", "b@example.org", "\u{645} 123"]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(v.ui.get_fields().row_data(i).unwrap().value.as_str(), *wanted);
+            }
+            assert!(v.w.editing.is_empty());
+            assert!(v.w.compose_files.is_empty());
+        }
+    }
+
     struct View {
         _tmp: tempfile::TempDir,
         picture_job: Option<crate::pictures::Request>,
@@ -16884,6 +16955,7 @@ mod view_tests {
                 "Find from sender",
                 "Find related",
                 "Print",
+                "Save as",
                 "View message source"
             ]
         );
