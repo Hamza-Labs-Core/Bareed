@@ -4271,7 +4271,16 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 }
 
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
-    let (account, req) = crate::store::local::route(account, req);
+    // Durable requests belong to the displayed account until claimed.
+    // Route local calendar IDs only after claiming, including during recovery.
+    let (account, req) = if req["_durableId"].is_string() {
+        (account, req)
+    } else {
+        crate::store::local::route(account, req)
+    };
+    if account == crate::calendar::LOCAL && req["_durableId"].is_string() {
+        return run_durable(s, account, req, &Utc::now);
+    }
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
         return run(s, account, req);
@@ -4318,7 +4327,8 @@ fn run_durable(
             return Ok(json!({"ok": true, "alreadyRan": true}));
         }
         let op = val(&req, "/op");
-        let res = run_with_clock(s, account, req, clock);
+        let (owner, req) = crate::store::local::route(account, req);
+        let res = run_with_clock(s, owner, req, clock);
         let _ = s.finish_pending_action(account, &did);
         tracing::info!(
             event = "pending_action.completed",
@@ -4329,6 +4339,10 @@ fn run_durable(
     }
     run_with_clock(s, account, req, clock)
 }
+pub(crate) fn recover_local_actions(s: &Store) -> Result<usize> {
+    drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now)
+}
+
 fn drain_pending_actions(
     s: &Store,
     account: &str,
@@ -6339,6 +6353,27 @@ pub(crate) fn run_with_clock(
             } else {
                 None
             };
+            // Check after taking the event lock. A second cancellation must
+            // not send another notice after the first removed the record.
+            let previous = if !existing_event_id.is_empty() {
+                let old = s.record(account, "calendar", &existing_event_id)?;
+                if s.calendars(account)?
+                    .iter()
+                    .any(|c| c["id"] == old["calendarId"] && c["canEdit"] == false)
+                    || (op == "item" || b["cancelNote"].is_string())
+                        && (old["isOrganizer"] == false || old["isCancelled"] == true)
+                {
+                    return Err(crate::i18n::tr("This event is read-only.").into());
+                }
+                if b["cancelNote"].is_string()
+                    && (old["isOrganizer"] != true || crate::invitation::people(&old).is_empty())
+                {
+                    return Err(crate::i18n::tr("Only the meeting organizer can cancel.").into());
+                }
+                old
+            } else {
+                Value::Null
+            };
             // Items kept on this computer without a mailbox have no provider copy.
             let provider = if account != crate::calendar::LOCAL && kind != "drafts" {
                 Some(s.config(account)?)
@@ -6366,7 +6401,7 @@ pub(crate) fn run_with_clock(
                     }
                     picked
                 } else {
-                    s.record(account, "calendar", &existing).map(|r| val(&r, "/calendarId")).unwrap_or_default()
+                    val(&previous, "/calendarId")
                 }
             } else {
                 String::new()
@@ -6415,6 +6450,16 @@ pub(crate) fn run_with_clock(
                         };
                         let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
                         "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        for (key, allowed) in [
+                            ("showAs", &["free", "tentative", "busy", "oof", "workingElsewhere"][..]),
+                            ("sensitivity", &["normal", "personal", "private", "confidential"][..]),
+                        ] {
+                            if b[key].as_str().is_some_and(|s| allowed.contains(&s)) {
+                                value[key] = b[key].clone();
+                            } else if !outlook && previous[key].is_string() {
+                                value[key] = previous[key].clone();
+                            }
+                        }
                         // Minutes before the start; a negative value turns the reminder off.
                         match b["reminder"].as_i64() {
                             Some(m) if m >= 0 => {
@@ -10125,6 +10170,38 @@ mod pending_action_215_tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn local_event_create_and_move_recover_once_across_restarts() {
+        let dir = tempdir().unwrap();
+        let account = crate::calendar::LOCAL;
+        let mut request = json!({"op":"item","kind":"calendar","body":{"title":"Design",
+            "start":"2027-01-11T09:00:00Z","end":"2027-01-11T10:00:00Z","showAs":"free","sensitivity":"private"}});
+        {
+            let s = Store::open(dir.path()).unwrap();
+            s.enqueue_pending_action(account, &request).unwrap();
+        }
+        let id;
+        {
+            let s = Store::open(dir.path()).unwrap();
+            assert_eq!(recover_local_actions(&s).unwrap(), 1);
+            let events = s.events(account).unwrap();
+            assert_eq!(events.len(), 1);
+            id = val(&events[0], "/id");
+            request["body"]["id"] = json!(id);
+            request["body"]["start"] = json!("2027-01-12T09:00:00Z");
+            request["body"]["end"] = json!("2027-01-12T11:00:00Z");
+            s.enqueue_pending_action(account, &request).unwrap();
+        }
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(recover_local_actions(&s).unwrap(), 1);
+        assert_eq!(recover_local_actions(&s).unwrap(), 0);
+        let saved = s.record(account, "calendar", &id).unwrap();
+        assert_eq!(saved["end"]["dateTime"], "2027-01-12T11:00:00");
+        assert_eq!(saved["showAs"], "free");
+        assert_eq!(saved["sensitivity"], "private");
+        assert_eq!(s.events(account).unwrap().len(), 1);
     }
 
     #[test]
