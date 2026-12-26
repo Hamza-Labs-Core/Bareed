@@ -1599,6 +1599,38 @@ fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
 }
 
 #[test]
+fn microsoft_and_proton_cached_attachments_survive_reopen_without_network() {
+    for provider in ["outlook", "proton-native"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = {
+            let s = Store::open(tmp.path()).unwrap();
+            let id = s.connect_account(json!({
+                "provider":provider, "homeId":"user", "email":"me@example.test", "folders":[], "testOffline":true
+            })).unwrap();
+            let mut m = mail("File");
+            m["hasAttachments"] = json!(true);
+            m["remote"] = json!("remote");
+            s.ingest(&id, "one", m, &[]).unwrap();
+            let files = json!([{"name":"file.txt","contentBytes":"YWJj","fileId":"one"}]);
+            s.set_attachments(&id, "one", "remote", files, json!([]))
+                .unwrap();
+            id
+        };
+        let s = Store::open(tmp.path()).unwrap();
+        jobs::execute(
+            &s,
+            &account,
+            json!({"op":"download-attachments","id":"one"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.record(&account, "Mail", "one").unwrap()["attachments"][0]["contentBytes"],
+            "YWJj"
+        );
+    }
+}
+
+#[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
         ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[

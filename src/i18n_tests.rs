@@ -2516,7 +2516,15 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
     i18n::set_lang(i18n::Lang::Ar);
     w.retranslate(&ui).unwrap();
     assert!(ui.get_sync_state().starts_with("تمت المزامنة "), "AR sync state: {}", ui.get_sync_state());
+    w.sync_offline("a", &ui);
+    assert_eq!(ui.get_sync_state().as_str(), "غير متصل");
+    assert!(ui.get_connection_lost());
+    assert!(ui.get_status().contains("إعادة الاتصال"));
+    ui.set_status(i18n::tr("Working offline").into());
+    w.sync_offline("a", &ui);
+    assert_eq!(ui.get_status().as_str(), i18n::tr("Working offline"));
     w.sync_finished("a", Some(false), &ui);
+    assert!(!ui.get_connection_lost());
     assert_eq!(ui.get_sync_state().as_str(), "فشلت المزامنة");
     i18n::set_lang(i18n::Lang::En);
     w.retranslate(&ui).unwrap();
