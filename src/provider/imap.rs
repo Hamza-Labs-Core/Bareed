@@ -527,6 +527,54 @@ impl Imap {
         imap.capabilities()?;
         Ok(imap)
     }
+    /// Use a dedicated read-only connection. The desktop closes the transport
+    /// on cancellation or renewal, and runs ordinary sync for every wakeup.
+    pub(super) fn watch_inbox(&mut self, mut wake: impl FnMut(bool) -> Result<()>) -> Result<()> {
+        if !self.has("IDLE") {
+            return wake(false);
+        }
+        let mut exists = self.select("INBOX", true)?.exists;
+        self.tag += 1;
+        write!(self.conn.get_mut(), "b{} IDLE\r\n", self.tag)?;
+        self.conn.get_mut().flush()?;
+        let mut ready = false;
+        loop {
+            let line = self.read_line()?;
+            if !ready && line.starts_with(b"+") {
+                ready = true;
+                self.conn
+                    .get_mut()
+                    .set_timeout(std::time::Duration::from_secs(25 * 60))?;
+                // Catch arrivals between the previous connection and EXAMINE.
+                wake(true)?;
+                continue;
+            }
+            let Some(rest) = line.strip_prefix(b"* ") else {
+                return Err("IMAP IDLE ended".into());
+            };
+            let mut words = rest
+                .split(u8::is_ascii_whitespace)
+                .filter(|w| !w.is_empty());
+            let first = words.next().unwrap_or_default();
+            if first.eq_ignore_ascii_case(b"BYE") {
+                return Err("IMAP IDLE disconnected".into());
+            }
+            let kind = words.next().unwrap_or_default();
+            let changed = if kind.eq_ignore_ascii_case(b"EXISTS") {
+                let count = std::str::from_utf8(first)?.parse::<u32>()?;
+                exists.replace(count) != Some(count)
+            } else if kind.eq_ignore_ascii_case(b"EXPUNGE") {
+                exists = exists.and_then(|n| n.checked_sub(1));
+                true
+            } else {
+                kind.eq_ignore_ascii_case(b"FETCH")
+            };
+            if ready && changed {
+                wake(true)?;
+            }
+        }
+    }
+
     pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
         if !self.conn.get_ref().is_tls() {
             return Err(crate::i18n::tr("Refusing to send a password without encryption.").into());
@@ -2827,6 +2875,61 @@ fn folder_copy_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_reconnect_catches_up_once_and_ignores_duplicate_exists() {
+        use super::super::fixtures;
+        let cert = fixtures::cert();
+        let port = fixtures::serve(cert.server.clone(), true, |mut peer| {
+            peer.say("* OK ready");
+            while let Some(line) = peer.line() {
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap();
+                match words.next().unwrap() {
+                    "CAPABILITY" => peer.say("* CAPABILITY IMAP4rev1 IDLE"),
+                    "EXAMINE" => {
+                        peer.say("* OK [UIDVALIDITY 1] valid");
+                        peer.say("* 3 EXISTS");
+                    }
+                    "IDLE" => {
+                        peer.say("+ idling");
+                        peer.say("* 3 EXISTS");
+                        peer.say("* 4 EXISTS");
+                        peer.say("* 4 EXISTS");
+                        peer.say("* BYE reconnect");
+                        return;
+                    }
+                    _ => return,
+                }
+                peer.say(&format!("{tag} OK done"));
+            }
+        });
+        for _ in 0..2 {
+            let mut c = Imap::connect(
+                "127.0.0.1",
+                port,
+                "TLS",
+                net::pinned_tls(&cert.pem).unwrap(),
+            )
+            .unwrap();
+            let mut signals = vec![];
+            assert!(c
+                .watch_inbox(|supported| {
+                    signals.push(supported);
+                    Ok(())
+                })
+                .is_err());
+            assert_eq!(signals, [true, true]);
+        }
+        let mut c = hostile_server(|_, _| panic!("no IDLE command without capability"));
+        let mut signals = vec![];
+        c.watch_inbox(|supported| {
+            signals.push(supported);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(signals, [false]);
+    }
+
     #[test]
     fn folder_copy_plan_skips_noselect_and_nonexistent_intermediate_folders() {
         let listed = vec![
