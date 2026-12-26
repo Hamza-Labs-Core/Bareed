@@ -182,7 +182,9 @@ fn is_dark(mode: &str) -> bool {
 
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
-    ui.set_dark(is_dark(mode));
+    if !ui.global::<Colors>().get_high_contrast() {
+        ui.set_dark(is_dark(mode));
+    }
     compose_pane::sync_theme(ui.get_dark(), ui.get_rtl());
     #[cfg(windows)]
     window_theme::apply(ui.window(), ui.get_dark());
@@ -2235,7 +2237,7 @@ pub(crate) fn handle_shortcut(
         // The window moves the focus to the search box.
         "Search" => {}
         "Next pane" | "Previous pane" => {
-            tracing::debug!(event = "a11y.pane_focus", command);
+            tracing::debug!(event = "a11y.pane_focus", reverse = command == "Previous pane");
         }
         // A dialog busy with its last action ignores the keys, as its buttons do.
         // In Rules mode, Cancel remains allowed unless form_lock_dismiss is set.
@@ -2651,6 +2653,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     pictures::mail::wire(&ui);
+    #[cfg(windows)]
+    window_theme::apply_contrast(&ui, window_theme::system_contrast());
     apply_theme(&ui, initial);
     workspace::install_ribbon_menus(&ui);
     message_view::install_clipboard(&ui);
@@ -2965,6 +2969,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 std::thread::spawn(move || {
                     #[cfg(windows)]
                     let mut previous = system_dark;
+                    #[cfg(windows)]
+                    let mut previous_contrast = None;
                     let mut last_print_sweep = std::time::Instant::now();
                     let print_sweep_interval = Duration::from_secs(10 * 60);
                     loop {
@@ -3085,12 +3091,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 #[cfg(windows)]
                                 let dark = window_theme::system_dark();
                                 #[cfg(windows)]
-                                if dark != previous {
+                                let contrast = window_theme::system_contrast();
+                                #[cfg(windows)]
+                                if dark != previous || previous_contrast != Some(contrast) {
+                                    let changed = previous_contrast != Some(contrast);
+                                    previous_contrast = Some(contrast);
                                     previous = dark;
                                     let _ = settings_ui.upgrade_in_event_loop(move |ui| {
                                         SYSTEM_DARK.with(|c| c.set(dark));
-                                        if ui.get_theme_mode() == "System" {
-                                            apply_theme(&ui, "System")
+                                        if changed {
+                                            window_theme::apply_contrast(&ui, contrast);
+                                        }
+                                        if changed || ui.get_theme_mode() == "System" {
+                                            apply_theme(&ui, ui.get_theme_mode().as_str())
                                         }
                                     });
                                 }

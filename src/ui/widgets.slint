@@ -1,12 +1,33 @@
-// Bareed's own widgets. The tokens, the button, the tooltip state and the
-// icons come from Maktab-Kit: `Colors` and `Dir` are the kit's `BareedTheme` under
-// the names Bareed has always used for its colours and its reading direction.
-//
+// Bareed widgets share the kit direction, dark mode and default colors.
 // The kit is imported as "@maktab_kit" (build.rs gives the path): the
 // `slint!` macro of the tests reads a library name as one Rust token, so the
 // name cannot have a hyphen.
-import { BareedTheme as Colors, BareedTheme as Dir, Modal, Label, Tips, ActionMetrics, Action, Icons } from "@maktab_kit/kit.slint";
-export { Colors, Dir, Modal, Label, Tips, Action }
+import { BareedTheme as Dir, Modal, Label, Tips, ActionMetrics, Action, Icons } from "@maktab_kit/kit.slint";
+export { Dir, Modal, Label, Tips, Action }
+
+export global Colors {
+    out property <bool> dark: Dir.dark;
+    in-out property <bool> high-contrast;
+    in-out property <color> window;
+    in-out property <color> foreground;
+    in-out property <color> highlight;
+    in-out property <color> highlighted-text;
+    out property <color> paper: high-contrast ? window : Dir.paper;
+    out property <color> sidebar: high-contrast ? window : Dir.sidebar;
+    out property <color> list: high-contrast ? window : Dir.list;
+    out property <color> rail: high-contrast ? window : Dir.rail;
+    out property <color> toolbar: high-contrast ? window : Dir.toolbar;
+    out property <color> hover: high-contrast ? window : Dir.hover;
+    out property <color> body: high-contrast ? foreground : Dir.body;
+    out property <color> muted: high-contrast ? foreground : Dir.muted;
+    out property <color> ink: high-contrast ? foreground : Dir.ink;
+    out property <color> edge: high-contrast ? foreground : Dir.edge;
+    out property <color> danger: high-contrast ? foreground : Dir.danger;
+    out property <color> chip-disabled: high-contrast ? foreground : Dir.chip-disabled;
+    out property <color> chip: high-contrast ? highlight : Dir.chip;
+    out property <color> accent: high-contrast ? highlight : Dir.accent;
+    out property <color> chip-ink: high-contrast ? highlighted-text : Dir.chip-ink;
+}
 
 export struct Tool { icon: image, hint: string }
 

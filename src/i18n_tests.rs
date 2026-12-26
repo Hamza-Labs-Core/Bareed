@@ -5351,3 +5351,78 @@ fn v0_6_29_picture_policy_i18n_and_unblock_wording() {
         assert!(limit_msg.contains("1,024"), "Arabic limit message: {limit_msg}");
     }
 }
+
+#[test]
+fn mail_panes_and_row_semantics_in_both_directions() {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    i_slint_backend_testing::init_no_event_loop();
+    for lang in [i18n::Lang::En, i18n::Lang::Ar] {
+        let _guard = i18n::test_support::ScopedLang::new(lang);
+        let ui = Desktop::new().unwrap();
+        i18n::apply_ui_lang(&ui);
+        ui.set_profile_loaded(true);
+        ui.set_has_account(true);
+        ui.set_show_folders(true);
+        ui.set_picked(0);
+        ui.set_rows(workspace::model(vec![Row {
+            subtitle: "user@example.org".into(),
+            title: "Report 42".into(),
+            meta: "10:30".into(),
+            flagged: true,
+            unread: true,
+            has_attachments: true,
+            ..Default::default()
+        }]));
+        ui.show().unwrap();
+        assert_eq!(ui.get_rtl(), lang.is_rtl());
+        let step = |dir, name| {
+            ui.invoke_cycle_pane(dir);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(ui.get_status().as_str(), i18n::tr(name));
+        };
+        for name in ["Reading pane", "Search", "Folders", "Message list"] {
+            step(1, name);
+        }
+        for name in ["Folders", "Search", "Reading pane", "Message list"] {
+            step(-1, name);
+        }
+        ui.set_show_folders(false);
+        step(-1, "Search");
+        step(1, "Message list");
+        let row = ElementHandle::find_by_element_id(&ui, "Desktop::mailrow").next().unwrap();
+        assert_eq!(row.accessible_role(), Some(AccessibleRole::ListItem));
+        assert_eq!(row.accessible_item_selected(), Some(true));
+        let label = row.accessible_label().unwrap();
+        assert!(label.contains("user@example.org") && label.contains("Report 42"));
+        let detail = row.accessible_description().unwrap();
+        for field in ["10:30", i18n::tr("Unread"), i18n::tr("Flagged"), i18n::tr("Has attachments")] {
+            assert!(detail.contains(field));
+        }
+        ui.set_picked(-1);
+        assert_eq!(row.accessible_item_selected(), Some(false));
+        ui.set_mode("Calendar".into());
+        step(1, "Search");
+        step(-1, "Search");
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn switching_contrast_restores_the_regular_palette() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    let colors = ui.global::<crate::Colors>();
+    let original = (colors.get_list(), colors.get_ink(), colors.get_accent());
+    let background = slint::Color::from_rgb_u8(4, 8, 12);
+    let foreground = slint::Color::from_rgb_u8(255, 255, 255);
+    let focus = slint::Color::from_rgb_u8(255, 210, 0);
+    colors.set_window(background);
+    colors.set_foreground(foreground);
+    colors.set_highlight(focus);
+    colors.set_high_contrast(true);
+    assert_eq!(colors.get_list(), background);
+    assert_eq!(colors.get_ink(), foreground);
+    assert_eq!(colors.get_accent(), focus);
+    colors.set_high_contrast(false);
+    assert_eq!((colors.get_list(), colors.get_ink(), colors.get_accent()), original);
+}

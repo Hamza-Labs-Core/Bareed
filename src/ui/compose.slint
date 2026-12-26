@@ -2359,10 +2359,10 @@ export component ComposeWindow inherits Window {
     background: Colors.paper;
     default-font-family: BareedTheme.font;
 
-    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { BareedTheme.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     changed rtl => { Dir.rtl = rtl; }
     init => {
-        Colors.dark = dark;
+        BareedTheme.dark = dark;
         Dir.rtl = rtl;
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
         pane.focus-body();
