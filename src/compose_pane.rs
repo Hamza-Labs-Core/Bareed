@@ -1476,6 +1476,8 @@ pub type VisibleAvatarNotifier = Rc<dyn Fn()>;
 pub type SavedPictureLoader = Rc<dyn Fn(u64, String, String, Vec<String>)>;
 /// Callback invoked to display a status message on the main window (e.g. after send/uncertain/outbox).
 pub type StatusNotifier = Rc<dyn Fn(&str, bool)>;
+/// Callback invoked by Check Names (`Ctrl+K`) to look up local contacts/correspondents.
+pub type CheckNamesLookup = Rc<dyn Fn(&str, &str) -> Vec<crate::send_guard::NameCandidate>>;
 
 /// Complete set of host hooks wired into [`install_with_callbacks`].
 pub struct ComposeHostCallbacks {
@@ -1487,6 +1489,7 @@ pub struct ComposeHostCallbacks {
     pub request_visible_avatars: VisibleAvatarNotifier,
     pub load_saved_pictures: SavedPictureLoader,
     pub notify_status: StatusNotifier,
+    pub check_names: CheckNamesLookup,
 }
 
 impl ComposeHostCallbacks {
@@ -1502,6 +1505,7 @@ impl ComposeHostCallbacks {
             request_visible_avatars: Rc::new(|| {}),
             load_saved_pictures: Rc::new(|_, _, _, _| {}),
             notify_status: Rc::new(|_, _| {}),
+            check_names: Rc::new(|_, _| Vec::new()),
         }
     }
 }
@@ -4267,6 +4271,116 @@ fn handle_dismiss_autocomplete(id: u64) {
     refresh_session(id);
 }
 
+/// Resolves typed tokens in recipient field `field_idx` (`0=To, 1=Cc, 2=Bcc`) via
+/// [`crate::send_guard::check_names`].
+/// - Unambiguous matches & valid addresses commit immediately as recipient chips.
+/// - Ambiguous tokens open the disambiguation picker right below the field.
+/// - Unresolved tokens remain in the input box and show a localized error banner.
+pub(crate) fn handle_check_names(id: u64, field_idx: usize) -> bool {
+    if field_idx >= 3 {
+        return false;
+    }
+    let Some((account, raw)) = with_session(id, |s| {
+        if s.is_locked() {
+            return None;
+        }
+        Some((s.account.clone(), s.recipient_inputs[field_idx].clone()))
+    })
+    .flatten() else {
+        return false;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let lookup = HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|host| host.cb.check_names.clone())
+    });
+    let Some(lookup) = lookup else {
+        return false;
+    };
+    let result = crate::send_guard::check_names(&raw, |token| lookup(&account, token));
+    let mut changed = false;
+    with_session(id, |s| {
+        let mut remaining: Vec<String> = Vec::new();
+        let mut first_ambiguous: Option<(String, Vec<crate::send_guard::NameCandidate>)> = None;
+        let mut first_unresolved: Option<String> = None;
+
+        for item in result.items {
+            match item {
+                crate::send_guard::TokenResolution::ValidAddress(addr) => {
+                    let key = recipient_identity(&addr);
+                    if !s.committed_recipients[field_idx]
+                        .iter()
+                        .any(|e| recipient_identity(e) == key)
+                    {
+                        s.committed_recipients[field_idx].push(addr);
+                    }
+                    changed = true;
+                }
+                crate::send_guard::TokenResolution::Resolved(cand) => {
+                    let formatted = if cand.display_name.trim().is_empty() {
+                        cand.email.clone()
+                    } else {
+                        format!("{} <{}>", cand.display_name.trim(), cand.email.trim())
+                    };
+                    let key = recipient_identity(&formatted);
+                    if !s.committed_recipients[field_idx]
+                        .iter()
+                        .any(|e| recipient_identity(e) == key)
+                    {
+                        s.committed_recipients[field_idx].push(formatted);
+                    }
+                    changed = true;
+                }
+                crate::send_guard::TokenResolution::Ambiguous { token, candidates } => {
+                    if first_ambiguous.is_none() {
+                        first_ambiguous = Some((token.clone(), candidates));
+                    }
+                    remaining.push(token);
+                }
+                crate::send_guard::TokenResolution::Unresolved(token) => {
+                    if first_unresolved.is_none() {
+                        first_unresolved = Some(token.clone());
+                    }
+                    remaining.push(token);
+                }
+            }
+        }
+
+        s.recipient_inputs[field_idx] = remaining.join(", ");
+        s.pending_ac_gen = None;
+        if let Some((token, candidates)) = first_ambiguous {
+            s.recipients.autocomplete_field = field_idx as i32;
+            s.recipients.autocomplete_query = token;
+            s.recipients.autocomplete_stale = false;
+            s.recipients.autocomplete_candidates = candidates
+                .into_iter()
+                .map(|c| (c.display_name, c.email, true))
+                .collect();
+            s.recipients.autocomplete_index = 0;
+            s.status.clear();
+        } else {
+            s.recipients.clear_autocomplete();
+            if let Some(token) = first_unresolved {
+                s.status = crate::i18n::tr1("Could not resolve recipient: {}", &token);
+            } else {
+                s.status.clear();
+            }
+        }
+        s.chips_rev = s.chips_rev.wrapping_add(1);
+        if changed {
+            s.mark_dirty();
+        }
+    });
+    refresh_session(id);
+    if changed {
+        request_visible_avatars_now(None);
+    }
+    true
+}
+
 fn handle_hover_autocomplete(id: u64, idx: i32) {
     let changed = with_session(id, |s| {
         // The list can open under a resting pointer: that alone never puts a suggestion in
@@ -4313,6 +4427,11 @@ fn handle_recipient_key(
         return false;
     }
     let is_key = |k: Key| text.chars().eq(std::iter::once(char::from(k)));
+
+    // Ctrl+K (or Cmd+K on macOS) in a recipient field runs Check Names.
+    if ctrl && !shift && !alt && text.eq_ignore_ascii_case("k") {
+        return handle_check_names(id, field_idx);
+    }
 
     if is_key(Key::Escape) {
         let open = with_session(id, |s| {

@@ -8771,3 +8771,9 @@ msgstr "عدم تطابق المجموع الاختباري للنسخة الا�
 
 msgid "Local Archive"
 msgstr "أرشيف محلي"
+
+msgid "Could not resolve recipient: {}"
+msgstr "تعذّر التعرّف على المستلم: {}"
+
+msgid "Check names"
+msgstr "التحقق من الأسماء"

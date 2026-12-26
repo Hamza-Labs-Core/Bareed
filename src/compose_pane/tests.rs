@@ -4477,3 +4477,80 @@ fn x6_hidden_invalid_cc_or_bcc_expands_cc_bcc_row() {
     );
     assert!(ui.get_compose_view().show_cc_bcc);
 }
+
+#[test]
+fn ctrl_k_check_names_resolves_disambiguates_and_reports_unresolved() {
+    use crate::send_guard::NameCandidate;
+
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let mut cb = ComposeHostCallbacks::simple(Rc::new(|_, _, _, _, _| {}));
+    cb.check_names = Rc::new(|_acct, token| match token.to_lowercase().as_str() {
+        "nina" => vec![NameCandidate {
+            display_name: "Nina Novak".into(),
+            email: "nina.novak@example.com".into(),
+        }],
+        "alex" => vec![
+            NameCandidate {
+                display_name: "Alex Alpha".into(),
+                email: "alex.alpha@example.com".into(),
+            },
+            NameCandidate {
+                display_name: "Alex Beta".into(),
+                email: "alex.beta@example.com".into(),
+            },
+        ],
+        _ => Vec::new(),
+    });
+    install(&ui, cb);
+    let _guard = HostGuard;
+    let id = open_draft(sample_init("a1", "outlook"), None);
+
+    // 1. Single exact match resolves immediately to a committed chip.
+    with_session(id, |s| {
+        s.recipients.focused_field = 0;
+        s.recipient_inputs[0] = "Nina".into();
+    });
+    assert!(handle_recipient_key(id, 0, "k", true, false, false));
+    with_session(id, |s| {
+        assert_eq!(
+            s.committed_recipients[0],
+            vec!["Nina Novak <nina.novak@example.com>"]
+        );
+        assert!(s.recipient_inputs[0].is_empty());
+        assert!(s.status.is_empty());
+    });
+
+    // 2. Multiple matches open the disambiguation picker with full addresses.
+    with_session(id, |s| {
+        s.recipients.focused_field = 0;
+        s.recipient_inputs[0] = "Alex".into();
+    });
+    assert!(handle_recipient_key(id, 0, "k", true, false, false));
+    with_session(id, |s| {
+        assert_eq!(s.recipient_inputs[0], "Alex");
+        assert_eq!(s.recipients.autocomplete_field, 0);
+        assert_eq!(s.recipients.autocomplete_candidates.len(), 2);
+        assert_eq!(s.recipients.autocomplete_index, 0);
+        assert!(s.status.is_empty());
+    });
+
+    // 3. Unresolved token stays in input and sets localized error (EN + AR).
+    with_session(id, |s| {
+        s.recipients.focused_field = 0;
+        s.recipient_inputs[0] = "UnknownPerson".into();
+    });
+    assert!(handle_recipient_key(id, 0, "k", true, false, false));
+    with_session(id, |s| {
+        assert_eq!(s.recipient_inputs[0], "UnknownPerson");
+        assert!(s.status.contains("Could not resolve recipient"));
+    });
+
+    drop(_lock);
+    let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+    assert!(handle_recipient_key(id, 0, "k", true, false, false));
+    with_session(id, |s| {
+        assert!(s.status.contains("تعذّر التعرّف على المستلم"));
+    });
+}
