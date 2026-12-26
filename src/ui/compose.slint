@@ -132,6 +132,8 @@ export struct ComposeView {
     key-change-open: bool,
     key-change-prompt: string,
     key-change-focus-tick: int,
+    send-guard-open: bool,
+    send-guard-prompt: string,
     drop-hover: bool,
     link-open: bool,
     link-url: string,
@@ -831,7 +833,7 @@ export component ComposePane inherits Rectangle {
         root.last-field = field;
         root.writing = true;
         // A question in the pane takes the keyboard itself.
-        if (root.asking || root.view.key-change-open) { return; }
+        if (root.asking || root.view.key-change-open || root.view.send-guard-open) { return; }
         if (field == 0 || ((field == 1 || field == 2) && root.view.show-cc-bcc)) { root.wanted-field = field; }
         root.focus-field(field);
         // Nor can the subject.
@@ -2216,6 +2218,71 @@ export component ComposePane inherits Rectangle {
                         primary: true;
                         height: 30px;
                         trigger => { root.action("key-change-trust", ""); }
+                    }
+                }
+            }
+        }
+    }
+    // Session-scoped pre-send risky-reply / external / missing-attachment guard (#77).
+    if root.view.send-guard-open: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        background: #00000055;
+        TouchArea { width: parent.width; height: parent.height; }
+        Rectangle {
+            width: min(520px, max(320px, parent.width - 40px));
+            x: (parent.width - self.width) / 2;
+            y: max(24px, (parent.height - self.height) / 2);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Colors.edge;
+            background: Colors.paper;
+            drop-shadow-color: #0005;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 4px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Label {
+                    text: @tr("Check before sending");
+                    color: Colors.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: Dir.start;
+                }
+                Label {
+                    text: root.view.send-guard-prompt;
+                    color: Colors.body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.start;
+                    accessible-role: text;
+                    accessible-label: root.view.send-guard-prompt;
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    flex-wrap: no-wrap;
+                    alignment: end;
+                    spacing: 8px;
+                    sg-cancel-scope := FocusScope {
+                        init => { self.focus(); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Escape || e.text == Key.Return || e.text == " ") {
+                                root.action("send-guard-cancel", "");
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        Action {
+                            text: @tr("Keep editing");
+                            primary: true;
+                            height: 30px;
+                            trigger => { root.action("send-guard-cancel", ""); }
+                        }
+                    }
+                    Action {
+                        text: @tr("Send anyway");
+                        height: 30px;
+                        trigger => { root.action("send-guard-confirm", ""); }
                     }
                 }
             }
