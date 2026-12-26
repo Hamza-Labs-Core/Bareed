@@ -5022,6 +5022,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let updates = Timer::default();
     let tick = Cell::new(0u32);
+    let live = RefCell::new(jobs::live::Watchers::default());
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
     let last_calendar = RefCell::new(std::collections::HashMap::new());
     let last_auto_reply = RefCell::new(std::collections::HashMap::new());
@@ -5086,6 +5087,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
+                        live.borrow_mut().tick(store, &accounts, every != 0, |id| {
+                            if w.is_syncing(id) {
+                                return false;
+                            }
+                            if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
+                                queue.push_back((id.to_owned(), json!({"op":"sync"})));
+                            }
+                            true
+                        });
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
                             if syncs && w.is_syncing(account) {
