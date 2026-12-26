@@ -8584,8 +8584,14 @@ msgstr "ما زال ملف يُحفظ. إذا أغلقت الآن، فقد لا 
 msgid "Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. It keeps trying while it is open."
 msgstr "تعذّر على بريد إزالة نسخته من التغييرات التي تجاهلتها، وقد تعود إلى «المسودات». يواصل بريد المحاولة ما دام مفتوحًا."
 
-msgid "Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Close Bareed again to close it anyway."
-msgstr "تعذّر على بريد إزالة نسخته من التغييرات التي تجاهلتها، وقد تعود إلى «المسودات». أغلق بريد مرة أخرى لإغلاقه على أي حال."
+msgid "Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Try again to go on anyway."
+msgstr "تعذّر على بريد إزالة نسخته من التغييرات التي تجاهلتها، وقد تعود إلى «المسودات». أعد المحاولة للمتابعة على أي حال."
 
 msgid "This message may have been sent, but Bareed could not store the result. Check Sent before sending it again."
 msgstr "ربما أُرسلت هذه الرسالة، لكن تعذّر على بريد حفظ النتيجة. راجع «العناصر المرسلة» قبل إرسالها مرة أخرى."
+
+msgid "This message may have been scheduled, but Bareed could not store the result. Check Drafts and Sent in Outlook before sending it again."
+msgstr "ربما جُدولت هذه الرسالة، لكن تعذّر على بريد حفظ النتيجة. راجع «المسودات» و«العناصر المرسلة» في Outlook قبل إرسالها مرة أخرى."
+
+msgid "This message was not sent, and Bareed could not store that. It sends the message by itself after you start Bareed again, so do not write it again."
+msgstr "لم تُرسل هذه الرسالة، وتعذّر على بريد حفظ ذلك. سيرسلها بريد تلقائيًا بعد أن تشغّله مرة أخرى، فلا تكتبها من جديد."

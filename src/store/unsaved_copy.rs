@@ -443,6 +443,55 @@ mod tests {
         assert!(val(&draft, "/deliveryNote").contains("May have been sent"));
     }
 
+    /// What the person hears then: a message that never left must not be written again.
+    #[test]
+    fn a_send_without_a_stored_result_says_what_is_known() {
+        let cases = [
+            ("imap", json!({}), "was not sent", true),
+            // What a rule sends is looked at again, and does not go by itself.
+            (
+                "imap",
+                json!({"ruleSend": true}),
+                "may have been sent",
+                false,
+            ),
+            ("sample", json!({}), "may have been sent", false),
+            (
+                "outlook",
+                json!({"sendAt": Utc::now().timestamp() + 86_400}),
+                "may have been scheduled",
+                false,
+            ),
+        ];
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        for (provider, more, says, never_left) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let config = json!({"id": "a", "email": "ann@example.test", "provider": provider,
+                "testOffline": true, "folders": []});
+            store.save_config("a", &config).unwrap();
+            let mut body = json!({"to": "bob@example.test", "subject": "Once", "body": "Hello"});
+            for (field, value) in more.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            REFUSE_SEND_RESULTS.set(true);
+            let answer = crate::jobs::execute(&store, "a", json!({"op": "send", "body": body}));
+            REFUSE_SEND_RESULTS.set(false);
+            let answer = answer.unwrap();
+            assert!(val(&answer, "/error").contains(says), "{answer}");
+            assert_eq!(answer["neverLeft"], never_left, "{answer}");
+            assert_eq!(answer["uncertain"], true, "the form closes: {answer}");
+            drop(store);
+            // What was said is what the next start does.
+            let store = Store::open(dir.path()).unwrap();
+            let draft = store
+                .record("a", "drafts", &val(&answer, "/draftId"))
+                .unwrap();
+            let goes = crate::timed::outbox_waiting(&draft) && draft["retryAt"].is_number();
+            assert_eq!(goes, never_left, "{draft}");
+        }
+    }
+
     /// No copy of a message on its way is written, whoever asks for one.
     #[test]
     fn a_message_on_its_way_gets_no_copy() {

@@ -34,6 +34,7 @@ impl Drop for App {
         crate::RULES_UI.with(|c| c.borrow_mut().take());
         crate::DB.with(|d| d.borrow_mut().take());
         leaving::stays();
+        leaving::starts_for_test();
         crate::EXIT_CONFIRMED.set(false);
         gone();
     }

@@ -1053,7 +1053,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             w.close_form(ui);
             // The answer was to give the changes up.
             if way.account().is_none() {
-                compose_pane::drop_all_copies();
+                compose_pane::close_given_up();
                 if !leaving::copies_are_gone(ui) {
                     return;
                 }

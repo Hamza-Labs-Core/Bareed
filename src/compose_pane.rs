@@ -21,7 +21,7 @@
 pub mod signing;
 mod unsaved_copy;
 
-pub use unsaved_copy::{copy_changes, drop_all_copies, question_opens, remove_left_copies};
+pub use unsaved_copy::{copy_changes, question_opens, remove_left_copies};
 
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
@@ -929,6 +929,16 @@ impl DraftSession {
             || self.reading() > 0
             || self.key_change.is_some()
             || self.has_text_to_lose()
+    }
+
+    /// Whether a running save or send has all changes with it.
+    fn changes_on_their_way(&self) -> bool {
+        match &self.lifecycle.io {
+            DraftIoState::Idle => false,
+            DraftIoState::Saving { edit_gen, .. } | DraftIoState::Sending { edit_gen, .. } => {
+                *edit_gen == self.lifecycle.edit_gen
+            }
+        }
     }
 
     fn has_text_to_lose(&self) -> bool {
@@ -2206,15 +2216,7 @@ impl Drop for Picking {
 pub fn has_changes() -> bool {
     SESSIONS.with(|s| {
         let Ok(list) = s.try_borrow() else { return true };
-        list.iter().any(|d| {
-            let taken = match &d.lifecycle.io {
-                DraftIoState::Idle => false,
-                DraftIoState::Saving { edit_gen, .. } | DraftIoState::Sending { edit_gen, .. } => {
-                    *edit_gen == d.lifecycle.edit_gen
-                }
-            };
-            !taken && d.has_changes()
-        })
+        list.iter().any(|d| !d.changes_on_their_way() && d.has_changes())
     })
 }
 
@@ -2584,8 +2586,21 @@ pub fn compose_word_for_test(id: u64, word: &str) {
 /// Closes all popped-out compose windows and clears sessions on app shutdown. What was
 /// unsaved is given up, and its copies with it.
 pub fn close_all() {
-    drop_all_copies();
+    SESSIONS.with(|s| s.borrow_mut().iter_mut().for_each(DraftSession::drop_copies));
     close_all_at_the_end();
+}
+
+/// Discard was the answer: closes the drafts that it was about, so that nothing saves them
+/// any more. One that has no changes, or whose changes a running job has with it, was not
+/// asked about.
+pub fn close_given_up() {
+    let ids: Vec<u64> = SESSIONS.with(|s| {
+        let list = s.borrow();
+        list.iter().filter(|d| !d.changes_on_their_way() && d.would_lose_content()).map(|d| d.id).collect()
+    });
+    for id in ids {
+        remove_session(id);
+    }
 }
 
 /// The same when nobody was asked: the next start brings the copies back.
@@ -2821,6 +2836,7 @@ pub fn on_job_done(
     let mut next_send: Option<PendingSend> = None;
     let mut save_again_and_close = false;
     let mut close_now = false;
+    let mut held = false;
     let mut main_status: Option<(String, bool)> = None;
 
     with_session(session_id, |s| {
@@ -2831,6 +2847,7 @@ pub fn on_job_done(
         s.failed = result.as_ref().map_or(true, |v| v["error"].is_string());
         match (op, result) {
             ("draft", Ok(v)) if v["held"] == true => {
+                held = true;
                 s.unsaved_since.get_or_insert_with(Instant::now);
                 s.autosave_note = i18n::tr("Unsaved changes").to_owned();
                 match s.lifecycle.save_held(s.attaching) {
@@ -3018,6 +3035,10 @@ pub fn on_job_done(
         trigger_save(session_id, true);
     } else if let Some(pending) = next_send {
         dispatch_queued_send_now(session_id, pending);
+    }
+    if held {
+        // Unless that is being saved or sent by now.
+        unsaved_copy::copy_after_refused_save(session_id);
     }
 }
 

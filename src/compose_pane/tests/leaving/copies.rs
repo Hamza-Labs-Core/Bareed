@@ -289,8 +289,9 @@ fn discard_of_one_draft_stops_its_automatic_save() {
             if keeps {
                 app.run_jobs();
                 assert_eq!(app.drafts(), before);
+                assert_eq!(app.copies(), 1, "at once, for when nobody answers");
                 assert_eq!(app.saves_by_itself(id), 0);
-                assert_eq!(app.copies(), 1, "for when nobody answers");
+                assert_eq!(app.copies(), 1);
                 handle_action(id, "discard-cancel", "");
                 assert_eq!(app.saves_by_itself(id), 1);
                 app.run_jobs();
@@ -332,20 +333,28 @@ fn a_copy_that_cannot_be_removed_is_told_and_tried_again() {
     for recovers in [true, false] {
         let app = app();
         let id = app.changed_draft("Old", "New");
+        // Nobody asks about this one, so nobody gives it up.
+        let clean = app.changed_draft("Clean", "Clean");
+        handle_action(clean, "save", "");
+        app.run_jobs();
         app.store.refuse_removal_for_test(true);
         app.close();
         assert_eq!(app.copies(), 1);
         app.ui.invoke_submit("Discard".into());
         app.settle();
-        assert!(gone().is_empty() && is_open(id));
+        assert!(gone().is_empty() && !is_open(id) && is_open(clean));
         assert!(app.ui.get_form().is_empty());
         let status = app.ui.get_status();
         assert!(status.contains("may come back in Drafts"), "{status}");
+        tick_autosave();
+        assert!(app.jobs.borrow().is_empty());
+        app.run_jobs();
+        assert_eq!(app.subjects(), ["Clean", "Old"]);
         app.store.refuse_removal_for_test(!recovers);
-        app.close();
-        app.ui.invoke_submit("Discard".into());
+        assert_eq!(app.close(), HideWindow, "it does not ask again");
         app.settle();
-        assert_eq!(gone(), [Leave::Close]);
+        assert_eq!(app.ui.get_form(), "");
+        assert!(gone().is_empty(), "the window closes on its own request");
         app.store.refuse_removal_for_test(false);
         if recovers {
             assert_eq!(app.copies(), 0);

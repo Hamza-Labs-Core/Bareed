@@ -119,13 +119,9 @@ pub fn remove_left_copies() -> bool {
     none
 }
 
-/// All changes are given up. The drafts stay open for now.
-pub fn drop_all_copies() {
-    SESSIONS.with(|s| {
-        s.borrow_mut()
-            .iter_mut()
-            .for_each(DraftSession::drop_copies)
-    });
+/// An automatic save of this draft was refused: its changes are nowhere yet.
+pub(super) fn copy_after_refused_save(id: u64) {
+    write_those(&mut Vec::new(), |d| d.id == id);
 }
 
 /// A question about leaving opens.

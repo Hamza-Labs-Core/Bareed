@@ -489,6 +489,14 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
     Answer::Go
 }
 
+/// Bareed starts anew, in the same thread.
+#[cfg(test)]
+pub fn starts_for_test() {
+    LEFT.set(false);
+    TOLD.set(false);
+    DROPPED.set(None);
+}
+
 /// Whether no copy is left of changes that were given up. The first time one cannot be
 /// removed, Bareed says so and stays open; after that nothing holds the user up.
 pub fn copies_are_gone(ui: &Desktop) -> bool {
@@ -501,7 +509,7 @@ pub fn copies_are_gone(ui: &Desktop) -> bool {
     }
     stays();
     ui.set_status(
-        i18n::tr("Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Close Bareed again to close it anyway.")
+        i18n::tr("Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. Try again to go on anyway.")
             .into(),
     );
     ui.window().set_minimized(false);

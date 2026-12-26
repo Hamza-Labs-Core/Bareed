@@ -6568,11 +6568,24 @@ pub(crate) fn run_with_clock(
             // alone would leave a form open that knows of no stored draft: its next save
             // would be a second one that says nothing about this.
             let not_recorded = || {
+                // As `Store::open` decides it: what never left goes again by itself.
+                let never_left = !scheduled
+                    && s.record(account, "drafts", &id).is_ok_and(|d| {
+                        d["delivery"] == "sending" && d["handover"] == false && d["ruleSend"] != true
+                    });
+                let error = if scheduled {
+                    crate::i18n::tr("This message may have been scheduled, but Bareed could not store the result. Check Drafts and Sent in Outlook before sending it again.")
+                } else if never_left {
+                    crate::i18n::tr("This message was not sent, and Bareed could not store that. It sends the message by itself after you start Bareed again, so do not write it again.")
+                } else {
+                    crate::i18n::tr("This message may have been sent, but Bareed could not store the result. Check Sent before sending it again.")
+                };
                 json!({
-                    "error": crate::i18n::tr("This message may have been sent, but Bareed could not store the result. Check Sent before sending it again."),
+                    "error": error,
                     "draftId": id,
                     "revision": revision,
                     "uncertain": true,
+                    "neverLeft": never_left,
                 })
             };
             if op == "draft" {
