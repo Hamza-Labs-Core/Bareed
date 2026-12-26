@@ -45,7 +45,11 @@ impl App {
     }
     fn speaking(lang: crate::i18n::Lang) -> Self {
         let lang = crate::i18n::test_support::ScopedLang::new(lang);
-        ensure_headless_slint();
+        // Once for each thread, and some tests open Bareed more than once.
+        thread_local!(static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !READY.replace(true) {
+            ensure_headless_slint();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(Store::open(tmp.path()).unwrap());
         store.seed().unwrap();
