@@ -19,6 +19,7 @@ use std::{
 use std::process::{Child, Command, Stdio};
 
 mod copy;
+mod rule_effects;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -4608,13 +4609,6 @@ pub(crate) fn run_with_clock(
         }
         "sweep-preview" => {
             let mut out = s.preview_sweep(account, b, now.timestamp_micros())?;
-            out["effects"] = json!(rule_val["actions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(crate::rules::format_action_summary)
-                .collect::<Vec<_>>()
-                .join(" · "));
             if req["revision"].is_u64() {
                 out["revision"] = req["revision"].clone();
             }
@@ -6307,13 +6301,6 @@ pub(crate) fn run_with_clock(
                 "total": total,
                 "sampleLimit": 50
             });
-            out["effects"] = json!(rule_val["actions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(crate::rules::format_action_summary)
-                .collect::<Vec<_>>()
-                .join(" · "));
             if req["revision"].is_u64() {
                 out["revision"] = req["revision"].clone();
             }
