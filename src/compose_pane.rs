@@ -33,7 +33,9 @@ use crate::compose_recipients::{
 };
 use crate::rich_editor::clipboard::ClipboardPayload;
 use crate::rich_editor::layout::{BlockMisspelling, DecorKind, EditorLayout, SpellHitRect};
-use crate::rich_editor::{Block, BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign};
+use crate::rich_editor::{
+    Block, BlockDir, BlockKind, DocPos, DocSelection, RichDocument, TextAlign,
+};
 use crate::shortcuts::{compose_command, Press};
 use crate::signature::{self, Signature};
 use crate::spellcheck::{SpellLang, SpellWorker};
@@ -112,13 +114,7 @@ pub enum DropTarget {
 
 /// Hit-tests `(x, y)` in logical window coordinates against the actual compose pane
 /// and body editor rectangles in both dimensions.
-pub fn hit_test_drop(
-    x: f32,
-    y: f32,
-    pane: Rect2d,
-    body: Rect2d,
-    windowed: bool,
-) -> DropTarget {
+pub fn hit_test_drop(x: f32, y: f32, pane: Rect2d, body: Rect2d, windowed: bool) -> DropTarget {
     if !windowed && (!pane.is_valid() || !pane.contains(x, y)) {
         return DropTarget::Outside;
     }
@@ -406,7 +402,11 @@ impl DraftLifecycle {
     /// Completes any in-flight save (manual OR automatic) through one unified transition.
     /// Compares `edit_gen` and `attaching` before closing or sending so newer edits or
     /// in-flight attachments are never lost.
-    pub fn finish_save(&mut self, succeeded: bool, attaching: usize) -> (Vec<String>, SaveCompletion) {
+    pub fn finish_save(
+        &mut self,
+        succeeded: bool,
+        attaching: usize,
+    ) -> (Vec<String>, SaveCompletion) {
         let prev = std::mem::take(&mut self.io);
         let DraftIoState::Saving {
             autosave,
@@ -470,14 +470,22 @@ impl DraftLifecycle {
     /// after it began goes on.
     fn save_held(&mut self, attaching: usize) -> SaveCompletion {
         match std::mem::take(&mut self.io) {
-            DraftIoState::Saving { queued_send: Some(kind), .. } if attaching > 0 => {
-                SaveCompletion::WaitAttachThenSend(kind)
-            }
-            DraftIoState::Saving { queued_send: Some(kind), .. } => SaveCompletion::DispatchQueuedSend(kind),
-            DraftIoState::Saving { close_after_save: true, .. } if attaching > 0 => {
-                SaveCompletion::WaitAttachThenClose
-            }
-            DraftIoState::Saving { close_after_save: true, .. } => SaveCompletion::SaveAgainAndClose,
+            DraftIoState::Saving {
+                queued_send: Some(kind),
+                ..
+            } if attaching > 0 => SaveCompletion::WaitAttachThenSend(kind),
+            DraftIoState::Saving {
+                queued_send: Some(kind),
+                ..
+            } => SaveCompletion::DispatchQueuedSend(kind),
+            DraftIoState::Saving {
+                close_after_save: true,
+                ..
+            } if attaching > 0 => SaveCompletion::WaitAttachThenClose,
+            DraftIoState::Saving {
+                close_after_save: true,
+                ..
+            } => SaveCompletion::SaveAgainAndClose,
             DraftIoState::Saving { .. } => SaveCompletion::Idle,
             other => {
                 self.io = other;
@@ -652,6 +660,10 @@ pub struct DraftSession {
     pub discard_confirm: bool,
     pub key_change: Option<PendingKeyChange>,
     pub key_change_focus_tick: i32,
+    pub send_guard_warnings: Vec<String>,
+    pub send_guard_fingerprint: Option<u64>,
+    pub send_guard_approved: Option<u64>,
+    pub send_guard_kind: PendingSend,
     pub last_send_kind: PendingSend,
     pub pending_accept_key_changes: Option<Value>,
     pub drop_hover: bool,
@@ -803,6 +815,10 @@ impl DraftSession {
             discard_confirm: false,
             key_change: None,
             key_change_focus_tick: 0,
+            send_guard_warnings: Vec::new(),
+            send_guard_fingerprint: None,
+            send_guard_approved: None,
+            send_guard_kind: PendingSend::SendNow,
             last_send_kind: PendingSend::SendNow,
             pending_accept_key_changes: None,
             drop_hover: false,
@@ -858,7 +874,10 @@ impl DraftSession {
             // Whatever is left in the input must be an address too, never quietly nothing.
             if split_typed_recipients(&self.recipient_inputs[fi])
                 .iter()
-                .any(|e| !crate::provider::mime::trim_mailbox_edge(e).is_empty() && !is_valid_recipient_entry(e))
+                .any(|e| {
+                    !crate::provider::mime::trim_mailbox_edge(e).is_empty()
+                        && !is_valid_recipient_entry(e)
+                })
             {
                 return true;
             }
@@ -919,7 +938,8 @@ impl DraftSession {
 
     /// How many files that were chosen are being read.
     fn reading(&self) -> usize {
-        self.attaching.saturating_sub(self.picking.load(std::sync::atomic::Ordering::Acquire))
+        self.attaching
+            .saturating_sub(self.picking.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// The same without a window for files where nothing was chosen yet.
@@ -983,9 +1003,15 @@ impl DraftSession {
 
     /// Whether it is time to save by itself: after a pause, or when changes have waited long.
     fn autosave_due(&self) -> bool {
-        let limit = if self.bytes > LARGE_FILES { AUTOSAVE_LIMIT_LARGE } else { AUTOSAVE_LIMIT };
+        let limit = if self.bytes > LARGE_FILES {
+            AUTOSAVE_LIMIT_LARGE
+        } else {
+            AUTOSAVE_LIMIT
+        };
         self.last_edit.elapsed() >= AUTOSAVE_IDLE
-            || self.unsaved_since.is_some_and(|since| since.elapsed() >= limit)
+            || self
+                .unsaved_since
+                .is_some_and(|since| since.elapsed() >= limit)
     }
 
     /// Begins an automatic save, unless the draft waits for something else.
@@ -995,7 +1021,9 @@ impl DraftSession {
             || self.is_signature()
             || self.pending_close_after_attach
             || self.pending_send_after_attach.is_some()
-            || !self.lifecycle.can_start_autosave(self.attaching, self.discard_confirm, false)
+            || !self
+                .lifecycle
+                .can_start_autosave(self.attaching, self.discard_confirm, false)
         {
             return None;
         }
@@ -1009,7 +1037,13 @@ impl DraftSession {
         // The store refuses it if Bareed asks before it gets there.
         let save = crate::store::uid();
         req["byItself"] = json!(save);
-        if !self.lifecycle.begin_save(true, self.account.clone(), self.account_gen, new_file_ids, false) {
+        if !self.lifecycle.begin_save(
+            true,
+            self.account.clone(),
+            self.account_gen,
+            new_file_ids,
+            false,
+        ) {
             return None;
         }
         self.autosave = Some(save);
@@ -1058,7 +1092,12 @@ impl DraftSession {
     /// Builds the `send` or `draft` job payload for `jobs::execute`, returning
     /// `(request_json, new_file_ids_in_snapshot)` so completion acknowledges ONLY
     /// the exact attachments that were part of this snapshot.
-    pub fn build_job(&self, op: &str, autosave: bool, schedule_at: Option<i64>) -> (Value, Vec<String>) {
+    pub fn build_job(
+        &self,
+        op: &str,
+        autosave: bool,
+        schedule_at: Option<i64>,
+    ) -> (Value, Vec<String>) {
         let mut d = self.draft_base.clone();
         if !d.is_object() {
             d = json!({});
@@ -1220,7 +1259,8 @@ impl DraftSession {
                 // cleanly instead of restoring a picture that can't be saved or sent.
                 self.doc.drop_history_referencing_pictures(&evicted);
                 let still_reachable = self.doc.all_reachable_picture_ids();
-                self.picture_vault.retain(|id, _| still_reachable.contains(id));
+                self.picture_vault
+                    .retain(|id, _| still_reachable.contains(id));
             }
         }
     }
@@ -1303,7 +1343,8 @@ impl DraftSession {
             }
             self.close_suggestions();
             if (1..3).any(|fi| !self.combined_recipient(fi).is_empty()) {
-                self.status = i18n::tr("Remove the Cc and Bcc recipients to hide these fields.").to_owned();
+                self.status =
+                    i18n::tr("Remove the Cc and Bcc recipients to hide these fields.").to_owned();
                 return;
             }
             if focused > 0 {
@@ -1379,7 +1420,10 @@ impl DraftSession {
             return false;
         }
         if is_account_removing(&next.id) {
-            self.status = i18n::tr("This account is being removed, so the message stays with the one it had.").to_owned();
+            self.status = i18n::tr(
+                "This account is being removed, so the message stays with the one it had.",
+            )
+            .to_owned();
             return false;
         }
         if self.signature_follows() {
@@ -1414,15 +1458,8 @@ pub type AutocompleteCancel = Rc<dyn Fn(u64)>;
 /// Callback invoked to resolve an avatar using Workspace's cache & policy environment.
 pub type AvatarResolver = Rc<dyn Fn(&str, &str, &str, &avatar::AvatarPolicy) -> ResolvedAvatar>;
 /// Callback invoked to check Workspace's `RecipientPolicyEnv` (blocked / folder role / provider).
-pub type PolicyResolver = Rc<
-    dyn Fn(
-        &str,
-        &ComposeRecipientState,
-        Option<usize>,
-        &str,
-        bool,
-    ) -> avatar::AvatarPolicy,
->;
+pub type PolicyResolver =
+    Rc<dyn Fn(&str, &ComposeRecipientState, Option<usize>, &str, bool) -> avatar::AvatarPolicy>;
 /// Callback invoked to trigger `Workspace::request_visible_avatars()`.
 pub type VisibleAvatarNotifier = Rc<dyn Fn()>;
 /// Callback invoked to load stored inline picture bytes for a reopened draft off-thread.
@@ -1575,7 +1612,13 @@ fn next_id() -> u64 {
 }
 
 fn with_session<R>(id: u64, f: impl FnOnce(&mut DraftSession) -> R) -> Option<R> {
-    SESSIONS.with(|s| s.try_borrow_mut().ok()?.iter_mut().find(|d| d.id == id).map(f))
+    SESSIONS.with(|s| {
+        s.try_borrow_mut()
+            .ok()?
+            .iter_mut()
+            .find(|d| d.id == id)
+            .map(f)
+    })
 }
 
 fn main_ui() -> Option<Desktop> {
@@ -1598,7 +1641,11 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
     let autosave_timer = Timer::default();
     autosave_timer.start(TimerMode::Repeated, AUTOSAVE_INTERVAL, tick_autosave);
     let spell_timer = Timer::default();
-    spell_timer.start(TimerMode::Repeated, Duration::from_millis(120), tick_spell_debounce);
+    spell_timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(120),
+        tick_spell_debounce,
+    );
 
     HOST.with(|h| {
         *h.borrow_mut() = Some(ComposeHost {
@@ -1659,9 +1706,9 @@ pub fn install(ui: &Desktop, cb: ComposeHostCallbacks) {
         }
     });
     ui.on_compose_recipient_key(|fi, text, ctrl, shift, alt| {
-        ACTIVE_INLINE
-            .with(Cell::get)
-            .is_some_and(|id| handle_recipient_key(id, fi.max(0) as usize, text.as_str(), ctrl, shift, alt))
+        ACTIVE_INLINE.with(Cell::get).is_some_and(|id| {
+            handle_recipient_key(id, fi.max(0) as usize, text.as_str(), ctrl, shift, alt)
+        })
     });
     ui.on_compose_key_pressed(|text, ctrl, shift, alt| {
         ACTIVE_INLINE
@@ -1784,12 +1831,14 @@ pub fn uninstall_for_test() {
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
         crate::physical_key::note(event);
-        if session_override.is_none() && matches!(event, winit::event::WindowEvent::CloseRequested) {
+        if session_override.is_none() && matches!(event, winit::event::WindowEvent::CloseRequested)
+        {
             crate::leaving::user_closes();
         }
         // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
         // The ribbon letters that shows must not wait for the user to come back.
-        if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false)) {
+        if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false))
+        {
             if let Some(ui) = main_ui() {
                 ui.set_key_tips(false);
             }
@@ -1913,8 +1962,10 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
                 EventResult::PreventDefault
             }
             winit::event::WindowEvent::Ime(ime) => {
-                let allowed = with_session(id, |s| s.editor_focused && !s.is_frozen() && !s.discard_confirm)
-                    .unwrap_or(false);
+                let allowed = with_session(id, |s| {
+                    s.editor_focused && !s.is_frozen() && !s.discard_confirm
+                })
+                .unwrap_or(false);
                 if !allowed {
                     return EventResult::Propagate;
                 }
@@ -1961,7 +2012,8 @@ fn ime_committed(id: u64, text: &str) {
         queue_spell_debounced(id);
     }
     if save_now == Some(true) {
-        if let Some((id, account, req, files)) = with_session(id, |s| s.begin_autosave()).flatten() {
+        if let Some((id, account, req, files)) = with_session(id, |s| s.begin_autosave()).flatten()
+        {
             refresh_session(id);
             run_job(id, account, req, files, true);
         }
@@ -1998,8 +2050,10 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
 
     let blank = |text: &str| text.trim().is_empty();
     // A new message or a forward: it has nobody to go to yet.
-    let needs_recipient =
-        init.draft_id.is_none() && [&init.to, &init.cc, &init.bcc].into_iter().all(|field| blank(field));
+    let needs_recipient = init.draft_id.is_none()
+        && [&init.to, &init.cc, &init.bcc]
+            .into_iter()
+            .all(|field| blank(field));
     let load_pics_args = init.draft_id.clone().and_then(|did| {
         let doc = RichDocument::open_from_draft(&init.body, &init.draft_base);
         let pics = doc.pictures();
@@ -2025,7 +2079,11 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     queue_spell_debounced(id);
 
     if let Some((account, did, pic_ids)) = load_pics_args {
-        let loader = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.load_saved_pictures.clone()));
+        let loader = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.load_saved_pictures.clone())
+        });
         if let Some(loader) = loader {
             loader(id, account, did, pic_ids);
         }
@@ -2045,10 +2103,7 @@ pub fn set_active_status(message: &str) {
 pub type DecodedPicturePreview = (String, Vec<u8>, u32, u32, Vec<u8>);
 
 /// Installs off-thread decoded inline picture previews for a reopened saved draft.
-pub fn apply_saved_picture_previews(
-    session_id: u64,
-    decoded: Vec<DecodedPicturePreview>,
-) {
+pub fn apply_saved_picture_previews(session_id: u64, decoded: Vec<DecodedPicturePreview>) {
     if decoded.is_empty() {
         return;
     }
@@ -2066,7 +2121,8 @@ pub fn apply_saved_picture_previews(
                 f.preview = Some((img.clone(), w, h));
                 f.raw_bytes = Some(raw.clone());
                 s.vault_seq += 1;
-                s.picture_vault.insert(fid.clone(), (s.vault_seq, f.clone()));
+                s.picture_vault
+                    .insert(fid.clone(), (s.vault_seq, f.clone()));
                 any = true;
             } else if let Some((_, v)) = s.picture_vault.get_mut(&fid) {
                 v.preview = Some((img, w, h));
@@ -2173,7 +2229,9 @@ pub fn edit_marks() -> Vec<(u64, u64)> {
 /// Shows the first of these drafts whose last save or send failed, and gives what it says
 /// about that. None: none of them failed.
 pub fn show_failed(drafts: &[u64]) -> Option<String> {
-    let id = *drafts.iter().find(|id| with_session(**id, |s| s.failed) == Some(true))?;
+    let id = *drafts
+        .iter()
+        .find(|id| with_session(**id, |s| s.failed) == Some(true))?;
     let window = with_session(id, |s| s.window.as_ref().map(|w| w.clone_strong())).flatten();
     match window {
         Some(window) => {
@@ -2215,8 +2273,11 @@ impl Drop for Picking {
 /// Whether an open draft has changes that no running save or send takes with it.
 pub fn has_changes() -> bool {
     SESSIONS.with(|s| {
-        let Ok(list) = s.try_borrow() else { return true };
-        list.iter().any(|d| !d.changes_on_their_way() && d.has_changes())
+        let Ok(list) = s.try_borrow() else {
+            return true;
+        };
+        list.iter()
+            .any(|d| !d.changes_on_their_way() && d.has_changes())
     })
 }
 
@@ -2271,7 +2332,10 @@ pub(crate) fn finish_compositions(signatures: bool) -> bool {
                     let asked = session.discard_confirm;
                     session.mark_arrived();
                     session.discard_confirm = asked;
-                    finished.push((session.id, session.window.as_ref().map(|w| w.clone_strong())));
+                    finished.push((
+                        session.id,
+                        session.window.as_ref().map(|w| w.clone_strong()),
+                    ));
                 }
                 Ok(false) => {}
                 Err(_) => fits = false,
@@ -2333,7 +2397,12 @@ fn save_unsaved_now(tried: &mut Vec<(u64, u64)>) -> usize {
                 false,
             ) {
                 session.changes_taken();
-                jobs.push((session.id, session.account.clone(), req, session.held_files()));
+                jobs.push((
+                    session.id,
+                    session.account.clone(),
+                    req,
+                    session.held_files(),
+                ));
             }
         }
         jobs
@@ -2369,7 +2438,12 @@ impl Keep {
 /// returns, or `left` is over. Whether nothing is missing. It asks nothing, and the window
 /// can go on after it. `running` says whether a job of a draft still runs; `hear` tells the
 /// drafts about those that ended, which the event loop does at other times.
-pub fn keep_for_shutdown(place: Keep, left: Duration, running: impl Fn() -> bool, hear: impl Fn()) -> bool {
+pub fn keep_for_shutdown(
+    place: Keep,
+    left: Duration,
+    running: impl Fn() -> bool,
+    hear: impl Fn(),
+) -> bool {
     let start = Instant::now();
     // In the middle of a command, the last automatic save is what is left.
     if SESSIONS.with(|s| s.try_borrow_mut().is_err()) {
@@ -2398,7 +2472,10 @@ pub fn keep_for_shutdown(place: Keep, left: Duration, running: impl Fn() -> bool
             break;
         }
         if start.elapsed() >= left {
-            note(&format!("the time was over after {} ms", start.elapsed().as_millis()));
+            note(&format!(
+                "the time was over after {} ms",
+                start.elapsed().as_millis()
+            ));
             in_time = false;
             break;
         }
@@ -2409,7 +2486,9 @@ pub fn keep_for_shutdown(place: Keep, left: Duration, running: impl Fn() -> bool
     }
     let behind: Vec<_> = SESSIONS.with(|s| {
         let list = s.borrow();
-        let missing = list.iter().filter(|d| place == Keep::Drafts || !d.is_kept());
+        let missing = list
+            .iter()
+            .filter(|d| place == Keep::Drafts || !d.is_kept());
         missing.filter_map(DraftSession::left_behind).collect()
     });
     for why in &behind {
@@ -2498,7 +2577,11 @@ pub fn back_to_own_window(asked_in: Option<u64>) -> bool {
         list.iter()
             .filter(own)
             .find(|d| Some(d.id) == asked_in)
-            .or_else(|| list.iter().filter(own).find(|d| !main && d.would_lose_content()))
+            .or_else(|| {
+                list.iter()
+                    .filter(own)
+                    .find(|d| !main && d.would_lose_content())
+            })
             .and_then(|d| d.window.as_ref().map(|w| w.clone_strong()))
     });
     let Some(window) = window else { return false };
@@ -2511,12 +2594,7 @@ pub fn back_to_own_window(asked_in: Option<u64>) -> bool {
 /// Shows the inline draft pane again if any inline drafts are open (e.g. from a pill).
 pub fn show_inline_drafts() {
     let target = ACTIVE_INLINE.with(Cell::get).or_else(|| {
-        SESSIONS.with(|s| {
-            s.borrow()
-                .iter()
-                .find(|d| d.window.is_none())
-                .map(|d| d.id)
-        })
+        SESSIONS.with(|s| s.borrow().iter().find(|d| d.window.is_none()).map(|d| d.id))
     });
     if let Some(id) = target {
         focus_inline_session(id);
@@ -2586,7 +2664,11 @@ pub fn compose_word_for_test(id: u64, word: &str) {
 /// Closes all popped-out compose windows and clears sessions on app shutdown. What was
 /// unsaved is given up, and its copies with it.
 pub fn close_all() {
-    SESSIONS.with(|s| s.borrow_mut().iter_mut().for_each(DraftSession::drop_copies));
+    SESSIONS.with(|s| {
+        s.borrow_mut()
+            .iter_mut()
+            .for_each(DraftSession::drop_copies)
+    });
     close_all_at_the_end();
 }
 
@@ -2596,7 +2678,10 @@ pub fn close_all() {
 pub fn close_given_up() {
     let ids: Vec<u64> = SESSIONS.with(|s| {
         let list = s.borrow();
-        list.iter().filter(|d| !d.changes_on_their_way() && d.would_lose_content()).map(|d| d.id).collect()
+        list.iter()
+            .filter(|d| !d.changes_on_their_way() && d.would_lose_content())
+            .map(|d| d.id)
+            .collect()
     });
     for id in ids {
         remove_session(id);
@@ -2690,8 +2775,8 @@ pub fn collect_avatar_requests(
             if session.account != account {
                 continue;
             }
-            let visible = session.window.is_some()
-                || (inline_visible && active_inline == Some(session.id));
+            let visible =
+                session.window.is_some() || (inline_visible && active_inline == Some(session.id));
             if !visible {
                 continue;
             }
@@ -2803,7 +2888,10 @@ pub fn on_autocomplete_results(
             {
                 return None;
             }
-            let Some(input) = usize::try_from(field).ok().and_then(|fi| session.recipient_inputs.get(fi)) else {
+            let Some(input) = usize::try_from(field)
+                .ok()
+                .and_then(|fi| session.recipient_inputs.get(fi))
+            else {
                 return None;
             };
             if trailing_autocomplete_query(input).as_deref() != Some(query) {
@@ -2827,12 +2915,7 @@ pub fn on_autocomplete_results(
 /// Routes every completion through the single [`DraftLifecycle`] state machine,
 /// enforcing account/generation binding (N2), generation-checked save-and-close (N1),
 /// and unconditional forward/quote source cleanup after successful saves (N8).
-pub fn on_job_done(
-    session_id: u64,
-    op: &str,
-    autosave: bool,
-    result: Result<Value, String>,
-) {
+pub fn on_job_done(session_id: u64, op: &str, autosave: bool, result: Result<Value, String>) {
     let mut next_send: Option<PendingSend> = None;
     let mut save_again_and_close = false;
     let mut close_now = false;
@@ -2852,7 +2935,9 @@ pub fn on_job_done(
                 s.autosave_note = i18n::tr("Unsaved changes").to_owned();
                 match s.lifecycle.save_held(s.attaching) {
                     SaveCompletion::DispatchQueuedSend(kind) => next_send = Some(kind),
-                    SaveCompletion::WaitAttachThenSend(kind) => s.pending_send_after_attach = Some(kind),
+                    SaveCompletion::WaitAttachThenSend(kind) => {
+                        s.pending_send_after_attach = Some(kind)
+                    }
                     SaveCompletion::SaveAgainAndClose => save_again_and_close = true,
                     SaveCompletion::WaitAttachThenClose => s.pending_close_after_attach = true,
                     SaveCompletion::CloseSession | SaveCompletion::Idle => {}
@@ -2905,7 +2990,9 @@ pub fn on_job_done(
                     } else {
                         i18n::tr("Saved").to_owned()
                     };
-                    if !autosave && matches!(step, SaveCompletion::Idle | SaveCompletion::CloseSession) {
+                    if !autosave
+                        && matches!(step, SaveCompletion::Idle | SaveCompletion::CloseSession)
+                    {
                         main_status = Some((i18n::tr("Draft saved.").to_owned(), false));
                     }
                 }
@@ -2984,7 +3071,8 @@ pub fn on_job_done(
                             if !changes.is_empty() {
                                 let prompt = crate::proton_keys::change_prompt(&changes);
                                 let rows = crate::proton_keys::change_rows(&changes);
-                                let accept_map = crate::proton_keys::accept_map_from_changes(&changes);
+                                let accept_map =
+                                    crate::proton_keys::accept_map_from_changes(&changes);
                                 s.key_change = Some(PendingKeyChange {
                                     prompt: prompt.clone(),
                                     rows,
@@ -3020,7 +3108,11 @@ pub fn on_job_done(
     });
 
     if let Some((msg, undoable)) = main_status {
-        let notify = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.notify_status.clone()));
+        let notify = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.notify_status.clone())
+        });
         if let Some(notify) = notify {
             notify(&msg, undoable);
         }
@@ -3180,12 +3272,7 @@ fn remove_session(id: u64) {
         }
     }
     if ACTIVE_INLINE.with(Cell::get) == Some(id) {
-        let next = SESSIONS.with(|s| {
-            s.borrow()
-                .iter()
-                .find(|d| d.window.is_none())
-                .map(|d| d.id)
-        });
+        let next = SESSIONS.with(|s| s.borrow().iter().find(|d| d.window.is_none()).map(|d| d.id));
         ACTIVE_INLINE.with(|a| a.set(next));
         if let Some(next_id) = next {
             with_session(next_id, |s| {
@@ -3209,7 +3296,10 @@ pub(crate) fn tick_autosave() {
     }
     let candidates: Vec<(u64, String, Value, Vec<Arc<Picked>>)> = SESSIONS.with(|s| {
         let mut list = s.borrow_mut();
-        list.iter_mut().filter(|s| s.autosave_due()).filter_map(DraftSession::begin_autosave).collect()
+        list.iter_mut()
+            .filter(|s| s.autosave_due())
+            .filter_map(DraftSession::begin_autosave)
+            .collect()
     });
 
     for (id, account, req, files) in candidates {
@@ -3356,6 +3446,36 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
             s.status = i18n::tr("Check the recipients and subject.").to_owned();
             return (SendDecision::AlreadySending, None);
         }
+        // Pre-send risky-reply / external / missing-attachment guard (#77).
+        let split_addrs = |raw: &str| -> Vec<String> {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let is_reply_all = s.draft_base["replyAll"].as_bool().unwrap_or(false)
+            || s.draft_base["afterReply"]["kind"].as_str() == Some("replyAll");
+        let guard_report =
+            crate::send_guard::evaluate_send_warnings(&crate::send_guard::SendGuardInput {
+                sender_email: s.account.clone(),
+                to: split_addrs(&s.combined_recipient(0)),
+                cc: split_addrs(&s.combined_recipient(1)),
+                bcc: split_addrs(&s.combined_recipient(2)),
+                subject: s.subject.clone(),
+                body: s.doc.to_plain_text(),
+                attachment_count: s.files.len(),
+                inline_picture_count: s.doc.pictures().len(),
+                is_reply_all,
+            });
+        if !guard_report.is_empty() && s.send_guard_approved != Some(guard_report.fingerprint) {
+            s.send_guard_warnings = guard_report.formatted_lines();
+            s.send_guard_fingerprint = Some(guard_report.fingerprint);
+            s.send_guard_kind = kind;
+            return (SendDecision::AlreadySending, None);
+        }
+        s.send_guard_warnings.clear();
+        s.send_guard_fingerprint = None;
         // Validate schedule time up front before freezing/queuing.
         let schedule_at = if kind == PendingSend::Schedule {
             match timed::when(
@@ -3375,12 +3495,9 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
         };
         s.sync_inline_pictures();
         let (mut req, new_file_ids) = s.build_job("send", false, schedule_at);
-        let decision = s.lifecycle.request_send(
-            kind,
-            s.account.clone(),
-            s.account_gen,
-            new_file_ids,
-        );
+        let decision =
+            s.lifecycle
+                .request_send(kind, s.account.clone(), s.account_gen, new_file_ids);
         match decision {
             SendDecision::DispatchNow => {
                 if let Some(accept) = accept_key_changes {
@@ -3499,7 +3616,11 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             } else {
                 remove_session(id);
                 if !remove_left_copies() {
-                    let notify = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.notify_status.clone()));
+                    let notify = HOST.with(|h| {
+                        h.borrow()
+                            .as_ref()
+                            .map(|host| host.cb.notify_status.clone())
+                    });
                     if let Some(notify) = notify {
                         notify(i18n::tr("Bareed could not remove its copy of the changes you discarded, so they may come back in Drafts. It keeps trying while it is open."), false);
                     }
@@ -3511,14 +3632,40 @@ fn handle_action(id: u64, name: &str, arg: &str) {
             trigger_save(id, true);
             return;
         }
+        "send-guard-cancel" => {
+            with_session(id, |s| {
+                s.send_guard_warnings.clear();
+                s.send_guard_fingerprint = None;
+            });
+            tracing::info!(event = "send_guard.decision", action = "edit");
+            refresh_session(id);
+            return;
+        }
+        "send-guard-confirm" => {
+            let kind = with_session(id, |s| {
+                s.send_guard_approved = s.send_guard_fingerprint.take();
+                s.send_guard_warnings.clear();
+                s.send_guard_kind
+            });
+            tracing::info!(event = "send_guard.decision", action = "send_anyway");
+            if let Some(kind) = kind {
+                submit_send_action(id, kind, None);
+            } else {
+                refresh_session(id);
+            }
+            return;
+        }
         "send" | "schedule" => {
             let kind = if name == "schedule" {
                 PendingSend::Schedule
             } else {
                 PendingSend::SendNow
             };
-            let has_kc = with_session(id, |s| s.key_change.is_some()).unwrap_or(false);
-            if !has_kc {
+            let blocked = with_session(id, |s| {
+                s.key_change.is_some() || !s.send_guard_warnings.is_empty()
+            })
+            .unwrap_or(false);
+            if !blocked {
                 submit_send_action(id, kind, None);
             }
             return;
@@ -3713,10 +3860,9 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                         )
                         .to_owned();
                     } else {
-                        s.status = i18n::tr(
-                            "Plain text mode: formatting will be left out when sending.",
-                        )
-                        .to_owned();
+                        s.status =
+                            i18n::tr("Plain text mode: formatting will be left out when sending.")
+                                .to_owned();
                     }
                 } else {
                     s.status.clear();
@@ -3795,7 +3941,11 @@ fn handle_action(id: u64, name: &str, arg: &str) {
 fn handle_switch_account(id: u64, idx: usize) {
     let switched = with_session(id, |s| s.switch_account(idx)).unwrap_or(false);
     if switched {
-        let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+        let cancel = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.cancel_autocomplete.clone())
+        });
         if let Some(cancel) = cancel {
             cancel(id);
         }
@@ -3855,14 +4005,22 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
     });
 
     if let Some((acct, fi, q)) = ac_query {
-        let submit = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.submit_autocomplete.clone()));
+        let submit = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.submit_autocomplete.clone())
+        });
         if let Some(submit) = submit {
             if let Some(gen) = submit(id, acct, fi, q) {
                 with_session(id, |s| s.pending_ac_gen = Some(gen));
             }
         }
     } else if cancel_ac {
-        let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+        let cancel = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.cancel_autocomplete.clone())
+        });
         if let Some(cancel) = cancel {
             cancel(id);
         }
@@ -3875,7 +4033,11 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
 }
 
 fn cancel_suggestions(id: u64) {
-    let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+    let cancel = HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|host| host.cb.cancel_autocomplete.clone())
+    });
     if let Some(cancel) = cancel {
         cancel(id);
     }
@@ -3891,7 +4053,10 @@ fn leave_recipient_field(id: u64) {
 
 /// Puts draft `id` in the inline pane.
 fn activate_inline(id: u64) {
-    if let Some(before) = ACTIVE_INLINE.with(|a| a.replace(Some(id))).filter(|before| *before != id) {
+    if let Some(before) = ACTIVE_INLINE
+        .with(|a| a.replace(Some(id)))
+        .filter(|before| *before != id)
+    {
         leave_recipient_field(before);
     }
     INLINE_VISIBLE.with(|v| v.set(true));
@@ -3945,7 +4110,11 @@ fn handle_remove_recipient(id: u64, field_idx: usize, address: &str) {
     })
     .unwrap_or(false);
     if removed {
-        let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+        let cancel = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.cancel_autocomplete.clone())
+        });
         if let Some(cancel) = cancel {
             cancel(id);
         }
@@ -3985,7 +4154,11 @@ fn handle_pick_autocomplete(id: u64, field_idx: usize, address: &str) {
     })
     .unwrap_or(false);
     if picked {
-        let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+        let cancel = HOST.with(|h| {
+            h.borrow()
+                .as_ref()
+                .map(|host| host.cb.cancel_autocomplete.clone())
+        });
         if let Some(cancel) = cancel {
             cancel(id);
         }
@@ -4002,7 +4175,11 @@ fn handle_dismiss_autocomplete(id: u64) {
         s.pending_ac_gen = None;
         s.chips_rev = s.chips_rev.wrapping_add(1);
     });
-    let cancel = HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+    let cancel = HOST.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|host| host.cb.cancel_autocomplete.clone())
+    });
     if let Some(cancel) = cancel {
         cancel(id);
     }
@@ -4176,8 +4353,11 @@ fn handle_recipient_key(
         })
         .unwrap_or(false);
         if removed {
-            let cancel =
-                HOST.with(|h| h.borrow().as_ref().map(|host| host.cb.cancel_autocomplete.clone()));
+            let cancel = HOST.with(|h| {
+                h.borrow()
+                    .as_ref()
+                    .map(|host| host.cb.cancel_autocomplete.clone())
+            });
             if let Some(cancel) = cancel {
                 cancel(id);
             }
@@ -4198,7 +4378,15 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
     let mac = cfg!(target_os = "macos");
 
     // Check compose formatting / send / save shortcuts first.
-    if let Some(cmd) = compose_command(Press { text, ctrl, shift, alt }, mac) {
+    if let Some(cmd) = compose_command(
+        Press {
+            text,
+            ctrl,
+            shift,
+            alt,
+        },
+        mac,
+    ) {
         if frozen {
             return true;
         }
@@ -4311,7 +4499,8 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
         if (is_key(Key::PageUp) || is_key(Key::PageDown)) && !ctrl && !alt {
             // A line of the page before stays in view.
             let page = (s.viewport_h - 40.0).max(40.0);
-            s.layout.move_page(&mut s.doc, is_key(Key::PageDown), page, shift);
+            s.layout
+                .move_page(&mut s.doc, is_key(Key::PageDown), page, shift);
             return true;
         }
         if is_key(Key::Home) && !alt {
@@ -4547,7 +4736,9 @@ fn handle_focus_changed(id: u64, focused: bool) {
         if let Some(win) = win_opt {
             let _ = win.with_winit_window(|ww| ww.set_ime_allowed(focused));
         } else if let Some(ui) = main_ui() {
-            let _ = ui.window().with_winit_window(|ww| ww.set_ime_allowed(focused));
+            let _ = ui
+                .window()
+                .with_winit_window(|ww| ww.set_ime_allowed(focused));
         }
     });
     refresh_session(id);
@@ -4815,9 +5006,7 @@ fn paste_from_clipboard(id: u64, plain_only: bool) {
                 return None;
             };
             let marker = format!("<!--bareed-clip:{}-->", entry.token);
-            let token_live = sys_html
-                .as_deref()
-                .is_some_and(|h| h.contains(&marker));
+            let token_live = sys_html.as_deref().is_some_and(|h| h.contains(&marker));
             let text_live = sys_text.as_deref() == Some(entry.payload.plain.as_str());
             if token_live && text_live {
                 Some(entry.clone())
@@ -4887,7 +5076,12 @@ fn handle_dropped_file(id: u64, path: PathBuf) {
         }
         s.attaching += 1;
         s.own_work += 1;
-        Some((s.pointer_in_body, s.doc.plain_text_mode, s.bytes, s.files.len()))
+        Some((
+            s.pointer_in_body,
+            s.doc.plain_text_mode,
+            s.bytes,
+            s.files.len(),
+        ))
     })
     .flatten() else {
         return;
@@ -4978,7 +5172,8 @@ fn pick_picture_for_session(id: u64, paste: bool) {
             Some((dialog, picking)) => {
                 let file = attachments::block_on(dialog);
                 drop(picking);
-                file.map(|file| pictures::insert(Some(file.path().to_owned()))).transpose()
+                file.map(|file| pictures::insert(Some(file.path().to_owned())))
+                    .transpose()
             }
         });
         let decoded = res
@@ -5020,7 +5215,9 @@ fn finish_files_attach(id: u64, files: Vec<Arc<Picked>>, mut problems: Vec<Strin
             let mut refused = 0usize;
             for f in files {
                 if s.is_signature() {
-                    problems.push(i18n::tr("A signature can hold pictures, but no other files.").to_owned());
+                    problems.push(
+                        i18n::tr("A signature can hold pictures, but no other files.").to_owned(),
+                    );
                     break;
                 }
                 let size = f.bytes.len() as u64;
@@ -5111,10 +5308,14 @@ fn finish_picture_insert_decoded(
                         .to_owned();
                     } else {
                         let decoded = decoded_rgba.map(|(rgba, w, h)| {
-                            let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+                            let buf =
+                                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
                             (Image::from_rgba8(buf), w, h)
                         });
-                        let (w, h) = decoded.as_ref().map(|(_, w, h)| (*w, *h)).unwrap_or((180, 120));
+                        let (w, h) = decoded
+                            .as_ref()
+                            .map(|(_, w, h)| (*w, *h))
+                            .unwrap_or((180, 120));
                         let fid = file.id.clone();
                         let alt = Path::new(&file.name)
                             .file_stem()
@@ -5287,12 +5488,7 @@ pub(crate) fn pop_out_session(id: u64) {
         s.last_static_models_rev = 0;
     });
     if ACTIVE_INLINE.with(Cell::get) == Some(id) {
-        let next = SESSIONS.with(|s| {
-            s.borrow()
-                .iter()
-                .find(|d| d.window.is_none())
-                .map(|d| d.id)
-        });
+        let next = SESSIONS.with(|s| s.borrow().iter().find(|d| d.window.is_none()).map(|d| d.id));
         ACTIVE_INLINE.with(|a| a.set(next));
         if let Some(next_id) = next {
             with_session(next_id, |s| {
@@ -5459,9 +5655,12 @@ fn build_chips_and_ac(
 ) {
     let host_resolvers = if workspace.is_none() {
         HOST.with(|h| {
-            h.borrow()
-                .as_ref()
-                .map(|host| (host.cb.resolve_policy.clone(), host.cb.resolve_avatar.clone()))
+            h.borrow().as_ref().map(|host| {
+                (
+                    host.cb.resolve_policy.clone(),
+                    host.cb.resolve_avatar.clone(),
+                )
+            })
         })
     } else {
         None
@@ -5577,7 +5776,9 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         let overscan = 400.0;
         let view_top = (s.scroll_y - overscan).max(0.0);
         let view_bottom = s.scroll_y + s.viewport_h.max(300.0) + overscan;
-        let paint = s.layout.paint_visible(&s.doc, &s.misspellings, view_top, view_bottom);
+        let paint = s
+            .layout
+            .paint_visible(&s.doc, &s.misspellings, view_top, view_bottom);
         s.last_painted_blocks = paint.painted_blocks;
         s.spell_rects = paint.spell_rects.clone();
         let fmt = s.doc.active_format();
@@ -5596,11 +5797,21 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             snap.active_format_summary
         } else {
             let mut parts = Vec::new();
-            if fmt.bold { parts.push("Bold"); }
-            if fmt.italic { parts.push("Italic"); }
-            if fmt.underline { parts.push("Underline"); }
-            if fmt.strikethrough { parts.push("Strikethrough"); }
-            if fmt.code { parts.push("Code"); }
+            if fmt.bold {
+                parts.push("Bold");
+            }
+            if fmt.italic {
+                parts.push("Italic");
+            }
+            if fmt.underline {
+                parts.push("Underline");
+            }
+            if fmt.strikethrough {
+                parts.push("Strikethrough");
+            }
+            if fmt.code {
+                parts.push("Code");
+            }
             match fmt.kind {
                 BlockKind::BulletItem => parts.push("Bulleted list"),
                 BlockKind::NumberedItem => parts.push("Numbered list"),
@@ -5651,9 +5862,18 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             let mut signature_labels: Vec<SharedString> = vec![];
             if !signatures.is_empty() {
                 signature_labels.push(i18n::tr("No signature").into());
-                signature_labels.extend(signatures.iter().map(|s| SharedString::from(crate::bidi::safe_identity(&s.name))));
+                signature_labels.extend(
+                    signatures
+                        .iter()
+                        .map(|s| SharedString::from(crate::bidi::safe_identity(&s.name))),
+                );
             }
-            Some((account_choices, sched_labels, spell_labels, signature_labels))
+            Some((
+                account_choices,
+                sched_labels,
+                spell_labels,
+                signature_labels,
+            ))
         } else {
             None
         };
@@ -5723,6 +5943,14 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 .unwrap_or("")
                 .into(),
             key_change_focus_tick: s.key_change_focus_tick,
+            send_guard_open: !s.send_guard_warnings.is_empty(),
+            send_guard_prompt: s
+                .send_guard_warnings
+                .iter()
+                .map(|line| format!("• {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
             drop_hover: s.drop_hover,
             link_open: s.link_open,
             link_url: s.link_url.as_str().into(),
@@ -5873,13 +6101,14 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                     .map(|f| ComposeFileRow {
                         id: f.id.as_str().into(),
                         name: f.name.as_str().into(),
-                        size: if (f.id == "original-eml" || f.id.starts_with("original-eml-")) && f.size == 0 {
+                        size: if (f.id == "original-eml" || f.id.starts_with("original-eml-"))
+                            && f.size == 0
+                        {
                             SharedString::default()
                         } else {
                             attachments::size_label(f.size).into()
                         },
-                        inline: f.kind == AttachmentKind::InlineBody
-                            || active_pics.contains(&f.id),
+                        inline: f.kind == AttachmentKind::InlineBody || active_pics.contains(&f.id),
                     })
                     .collect(),
             )
@@ -5957,11 +6186,17 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         if !is_windowed && inline_visible && active_inline == Some(id) {
             if let Some(ui) = main_ui() {
                 ui.set_compose_view(view);
-                if let Some((account_choices, sched_labels, spell_labels, signature_labels)) = static_models {
+                if let Some((account_choices, sched_labels, spell_labels, signature_labels)) =
+                    static_models
+                {
                     ui.set_compose_account_choices(ModelRc::new(VecModel::from(account_choices)));
-                    ui.set_compose_schedule_preset_labels(ModelRc::new(VecModel::from(sched_labels)));
+                    ui.set_compose_schedule_preset_labels(ModelRc::new(VecModel::from(
+                        sched_labels,
+                    )));
                     ui.set_compose_spell_lang_labels(ModelRc::new(VecModel::from(spell_labels)));
-                    ui.set_compose_signature_choices(ModelRc::new(VecModel::from(signature_labels)));
+                    ui.set_compose_signature_choices(ModelRc::new(VecModel::from(
+                        signature_labels,
+                    )));
                 }
                 if let Some((to_chips, cc_chips, bcc_chips, ac_items)) = chips_ac {
                     ui.set_compose_to_chips(ModelRc::new(VecModel::from(to_chips)));

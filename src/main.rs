@@ -41,6 +41,7 @@ mod reminders;
 mod rich;
 mod rich_editor;
 mod rules;
+mod send_guard;
 mod server_rules;
 mod search;
 #[cfg(test)]

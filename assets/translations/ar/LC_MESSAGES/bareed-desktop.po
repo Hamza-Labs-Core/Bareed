@@ -8595,3 +8595,21 @@ msgstr "ربما جُدولت هذه الرسالة، لكن تعذّر على �
 
 msgid "This message was not sent, and Bareed could not store that. It sends the message by itself after you start Bareed again, so do not write it again."
 msgstr "لم تُرسل هذه الرسالة، وتعذّر على بريد حفظ ذلك. سيرسلها بريد تلقائيًا بعد أن تشغّله مرة أخرى، فلا تكتبها من جديد."
+
+msgid "Check before sending"
+msgstr "تحقّق قبل الإرسال"
+
+msgid "Send anyway"
+msgstr "إرسال على أي حال"
+
+msgid "Sending to {0} external recipient(s) ({1})"
+msgstr "الإرسال إلى {0} مستلم خارجي ({1})"
+
+msgid "Replying to all ({0} recipients)"
+msgstr "الرد على الكل ({0} مستلمين)"
+
+msgid "You mentioned an attachment, but no file is attached."
+msgstr "ذكرت مرفقًا، لكن لا يوجد ملف مرفق."
+
+msgid "Sending to {0} recipients"
+msgstr "الإرسال إلى {0} مستلمًا"

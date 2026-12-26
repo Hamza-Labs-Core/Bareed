@@ -43,6 +43,7 @@ mod rich_editor;
 mod rules;
 mod search;
 mod security;
+mod send_guard;
 mod server_rules;
 mod shortcuts;
 mod signature;
@@ -100,7 +101,8 @@ fn dispatch(
     _w: &mut workspace::Workspace,
     _ui: &Desktop,
     _req: Result<Option<serde_json::Value>>,
-) {}
+) {
+}
 pub(crate) fn background(_account: &str, _request: serde_json::Value) -> bool {
     false
 }
