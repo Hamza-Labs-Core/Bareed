@@ -3309,6 +3309,12 @@ List-Unsubscribe: <mailto:unsub@site.test>\r\nPrecedence: bulk\r\n\r\nTop storie
         when,
     );
     assert_eq!(newsletter["listUnsubscribe"], true);
+    assert_eq!(
+        crate::junk::newsletter::destination(&newsletter)
+            .unwrap()
+            .url,
+        "mailto:unsub@site.test"
+    );
     assert_eq!(newsletter["precedence"], "bulk");
     assert_eq!(crate::focused::classify_imap(&newsletter, None, false), crate::focused::OTHER);
 
