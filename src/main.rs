@@ -1134,6 +1134,21 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .find(|a| a.id == account)
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
+            let mut work = work;
+            if work.request["op"]
+                .as_str()
+                .is_some_and(store::is_durable_action)
+                && work.request.get("_durableId").is_none()
+            {
+                let durable_id = DB.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|s| s.enqueue_pending_action(&work.account, &work.request).ok())
+                });
+                if let Some(did) = durable_id {
+                    work.request["_durableId"] = serde_json::json!(did);
+                }
+            }
             let is_remove_account = matches!(
                 work.request["op"].as_str(),
                 Some("remove-account" | "backup-and-remove-account")
