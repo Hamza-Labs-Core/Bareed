@@ -7877,6 +7877,7 @@ fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_block
             &crate::junk::Senders {
                 blocked: vec!["blocked@example.test".into()],
                 safe: vec![],
+                ..Default::default()
             },
         )
         .unwrap();

@@ -5063,7 +5063,10 @@ pub(crate) fn install_with_banner(
         banner.enriched_policy.as_ref().and_then(Value::as_object),
         w.selected.as_object_mut(),
     ) {
-        for field in POLICY_EVIDENCE_FIELDS {
+        for field in POLICY_EVIDENCE_FIELDS
+            .into_iter()
+            .chain(crate::rules::LOOP_HEADER_FIELDS)
+        {
             if let Some(val) = enriched.get(field) {
                 selected.insert(field.to_owned(), val.clone());
             }
@@ -5909,7 +5912,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
         refreshed.own_tenant = store.account_tenant(&account).ok().flatten();
         refreshed.own_addresses = store.own_addresses(&account).unwrap_or_default();
         let mut reconciled = serde_json::Map::new();
-        for field in POLICY_EVIDENCE_FIELDS {
+        for field in POLICY_EVIDENCE_FIELDS.into_iter().chain(crate::rules::LOOP_HEADER_FIELDS) {
             if let Some(v) = map.get(field) {
                 reconciled.insert(field.to_owned(), v.clone());
             }
@@ -6004,6 +6007,7 @@ fn launch_policy_fetch_job(job: PolicyFetchJob, slot: PolicySlot) -> bool {
                     selected.insert(k, v);
                 }
             }
+            w.sync_unsubscribe(ui);
             w.reprobe_bimi_message(&account, &id, ui);
             if !same_pictures {
                 return;
