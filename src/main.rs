@@ -2198,6 +2198,9 @@ pub(crate) fn handle_shortcut(
         }
         // The window moves the focus to the search box.
         "Search" => {}
+        "Next pane" | "Previous pane" => {
+            tracing::debug!(event = "a11y.pane_focus", command);
+        }
         // A dialog busy with its last action ignores the keys, as its buttons do.
         // In Rules mode, Cancel remains allowed unless form_lock_dismiss is set.
         "Cancel" | "Send" if shortcut_ignores_busy(ui, command) => {}
