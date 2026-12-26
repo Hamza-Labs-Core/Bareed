@@ -19,6 +19,7 @@ use std::{
 use std::process::{Child, Command, Stdio};
 
 mod copy;
+pub(crate) mod live;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -3279,7 +3280,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let remote = required(msg, "/remote")?;
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
-            let is_new = inbox && s.remote_id(account, &remote)?.is_none();
+            let is_new = new_inbox_arrival(s, account, &remote, inbox)?;
             let incoming = fresh.len() < 100
                 && is_new
                 && worth_notifying(msg, msg, Utc::now());
@@ -3590,6 +3591,30 @@ impl std::fmt::Display for CalendarsFailed {
 }
 impl std::error::Error for CalendarsFailed {}
 
+fn calendar_master(s: &Store, account: &str, id: &str, calendar: &Value) -> Result<Value> {
+    let config = if account == crate::calendar::LOCAL {
+        Value::Null
+    } else {
+        s.config(account)?
+    };
+    let master = if config["provider"] == "outlook" {
+        let mut master = call(
+            s,
+            &config,
+            json!({"op":"organizer","kind":"calendar","readMaster":true,
+            "id":id,"calendar":calendar}),
+        )?;
+        master["calendarId"] = calendar.clone();
+        master
+    } else {
+        s.record(account, "calendar", id)?
+    };
+    if !crate::calendar::is_series_master(&master) {
+        return Err(crate::i18n::tr("Could not load the recurring series.").into());
+    }
+    Ok(master)
+}
+
 /// Fetches one organizer collection from the provider and prunes what it no
 /// longer has. For calendars, each calendar counts on its own: events are
 /// pruned only from calendars read in full, events of calendars no longer
@@ -3770,6 +3795,12 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
         let _ = refresh_organizer(s, account, "calendar");
     }
     Ok(json!({"ok":true,"response":response,"proposed":b["proposed"].is_object()}))
+}
+
+/// IDLE and polling may both request the same sync, including after a
+/// reconnect. Use the durable per-account identity before merging the row.
+fn new_inbox_arrival(s: &Store, account: &str, remote: &str, inbox: bool) -> Result<bool> {
+    Ok(inbox && s.remote_id(account, remote)?.is_none())
 }
 
 /// A message just synced into the inbox deserves a notification if it is
@@ -4293,7 +4324,16 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 }
 
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
-    let (account, req) = crate::store::local::route(account, req);
+    // Durable requests belong to the displayed account until claimed.
+    // Route local calendar IDs only after claiming, including during recovery.
+    let (account, req) = if req["_durableId"].is_string() {
+        (account, req)
+    } else {
+        crate::store::local::route(account, req)
+    };
+    if account == crate::calendar::LOCAL && req["_durableId"].is_string() {
+        return run_durable(s, account, req, &Utc::now);
+    }
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
         return run(s, account, req);
@@ -4340,7 +4380,8 @@ fn run_durable(
             return Ok(json!({"ok": true, "alreadyRan": true}));
         }
         let op = val(&req, "/op");
-        let res = run_with_clock(s, account, req, clock);
+        let (owner, req) = crate::store::local::route(account, req);
+        let res = run_with_clock(s, owner, req, clock);
         let _ = s.finish_pending_action(account, &did);
         tracing::info!(
             event = "pending_action.completed",
@@ -4351,6 +4392,10 @@ fn run_durable(
     }
     run_with_clock(s, account, req, clock)
 }
+pub(crate) fn recover_local_actions(s: &Store) -> Result<usize> {
+    drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now)
+}
+
 fn drain_pending_actions(
     s: &Store,
     account: &str,
@@ -4544,22 +4589,7 @@ pub(crate) fn run_with_clock(
             );
         }
         "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
-        "calendar-master" => {
-            let master = if account != crate::calendar::LOCAL && s.config(account)?["provider"] == "outlook" {
-                call(
-                    s,
-                    &s.config(account)?,
-                    json!({"op":"organizer","kind":"calendar","readMaster":true,
-                    "id":id,"calendar":req["calendar"]}),
-                )?
-            } else {
-                s.record(account, "calendar", &id)?
-            };
-            if !crate::calendar::is_series_master(&master) {
-                return Err(crate::i18n::tr("Could not load the recurring series.").into());
-            }
-            return Ok(master);
-        }
+        "calendar-master" => return calendar_master(s, account, &id, &req["calendar"]),
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
         "save-step" => {
@@ -6393,6 +6423,41 @@ pub(crate) fn run_with_clock(
             } else {
                 None
             };
+            // Check after taking the event lock. A second cancellation must
+            // not send another notice after the first removed the record.
+            let previous = if !existing_event_id.is_empty() {
+                // A first local exception and a Graph master have no calendarView row.
+                // Check their owning series under the same read-only rules.
+                let old = if op == "item"
+                    && b["seriesMasterId"].is_string()
+                    && existing_event_id.starts_with(&format!("{}@", val(b, "/seriesMasterId")))
+                {
+                    match s.record_if_present(account, "calendar", &existing_event_id)? {
+                        Some(item) => item,
+                        None => calendar_master(s, account, &val(b, "/seriesMasterId"), &b["calendar"])?,
+                    }
+                } else if op == "item" && b["previousStart"].is_object() && b["recurrence"].is_object() {
+                    calendar_master(s, account, &existing_event_id, &b["calendar"])?
+                } else {
+                    s.record(account, "calendar", &existing_event_id)?
+                };
+                if s.calendars(account)?
+                    .iter()
+                    .any(|c| c["id"] == old["calendarId"] && c["canEdit"] == false)
+                    || (op == "item" || b["cancelNote"].is_string())
+                        && (old["isOrganizer"] == false || old["isCancelled"] == true)
+                {
+                    return Err(crate::i18n::tr("This event is read-only.").into());
+                }
+                if b["cancelNote"].is_string()
+                    && (old["isOrganizer"] != true || crate::invitation::people(&old).is_empty())
+                {
+                    return Err(crate::i18n::tr("Only the meeting organizer can cancel.").into());
+                }
+                old
+            } else {
+                Value::Null
+            };
             // Items kept on this computer without a mailbox have no provider copy.
             let provider = if account != crate::calendar::LOCAL && kind != "drafts" {
                 Some(s.config(account)?)
@@ -6419,10 +6484,8 @@ pub(crate) fn run_with_clock(
                         }
                     }
                     picked
-                } else if b["recurrence"].is_object() && b["calendar"].is_string() {
-                    val(b, "/calendar")
                 } else {
-                    s.record(account, "calendar", &existing).map(|r| val(&r, "/calendarId")).unwrap_or_default()
+                    val(&previous, "/calendarId")
                 }
             } else {
                 String::new()
@@ -6492,6 +6555,16 @@ pub(crate) fn run_with_clock(
                             value["type"] = json!("exception");
                             value["seriesMasterId"] = b["seriesMasterId"].clone();
                             value["originalStart"] = b["originalStart"].clone();
+                        }
+                        for (key, allowed) in [
+                            ("showAs", &["free", "tentative", "busy", "oof", "workingElsewhere"][..]),
+                            ("sensitivity", &["normal", "personal", "private", "confidential"][..]),
+                        ] {
+                            if b[key].as_str().is_some_and(|s| allowed.contains(&s)) {
+                                value[key] = b[key].clone();
+                            } else if !outlook && previous[key].is_string() {
+                                value[key] = previous[key].clone();
+                            }
                         }
                         // Minutes before the start; a negative value turns the reminder off.
                         match b["reminder"].as_i64() {
@@ -9563,6 +9636,36 @@ mod notify_tests {
     use serde_json::json;
 
     #[test]
+    fn replay_after_reconnect_notifies_once_per_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now();
+        let mail = json!({"folder":"Inbox","isRead":false,"receivedDateTime":now.to_rfc3339(),
+            "subject":"Hello","body":{"content":"Hi"}});
+        for account in ["first", "second"] {
+            store
+                .save_config(
+                    account,
+                    &json!({"id":account,"provider":"imap",
+                "email":format!("{account}@example.test"),
+                "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]}),
+                )
+                .unwrap();
+            let mut alerts = 0;
+            for _ in 0..3 {
+                let new = super::new_inbox_arrival(&store, account, "uid-1", true).unwrap();
+                store.merge_remote(account, "uid-1", &mail, &[]).unwrap();
+                let id = store.remote_id(account, "uid-1").unwrap().unwrap();
+                let stored = store.record(account, "Mail", &id).unwrap();
+                if new && worth_notifying(&stored, &mail, now) {
+                    alerts += 1;
+                }
+            }
+            assert_eq!(alerts, 1);
+        }
+    }
+
+    #[test]
     fn only_recent_unread_mail_left_in_the_inbox_notifies() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z").unwrap().to_utc();
         let synced = json!({"folder":"inbox"});
@@ -10239,6 +10342,38 @@ mod pending_action_215_tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn local_event_create_and_move_recover_once_across_restarts() {
+        let dir = tempdir().unwrap();
+        let account = crate::calendar::LOCAL;
+        let mut request = json!({"op":"item","kind":"calendar","body":{"title":"Design",
+            "start":"2027-01-11T09:00:00Z","end":"2027-01-11T10:00:00Z","showAs":"free","sensitivity":"private"}});
+        {
+            let s = Store::open(dir.path()).unwrap();
+            s.enqueue_pending_action(account, &request).unwrap();
+        }
+        let id;
+        {
+            let s = Store::open(dir.path()).unwrap();
+            assert_eq!(recover_local_actions(&s).unwrap(), 1);
+            let events = s.events(account).unwrap();
+            assert_eq!(events.len(), 1);
+            id = val(&events[0], "/id");
+            request["body"]["id"] = json!(id);
+            request["body"]["start"] = json!("2027-01-12T09:00:00Z");
+            request["body"]["end"] = json!("2027-01-12T11:00:00Z");
+            s.enqueue_pending_action(account, &request).unwrap();
+        }
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(recover_local_actions(&s).unwrap(), 1);
+        assert_eq!(recover_local_actions(&s).unwrap(), 0);
+        let saved = s.record(account, "calendar", &id).unwrap();
+        assert_eq!(saved["end"]["dateTime"], "2027-01-12T11:00:00");
+        assert_eq!(saved["showAs"], "free");
+        assert_eq!(saved["sensitivity"], "private");
+        assert_eq!(s.events(account).unwrap().len(), 1);
     }
 
     #[test]

@@ -8865,6 +8865,66 @@ msgstr "تم حفظ هذا التكرار."
 msgid "Calendar: select an event on the chosen day, then edit it"
 msgstr "التقويم: تحديد حدث في اليوم المختار وتعديله"
 
+msgid "This event is read-only."
+msgstr "هذا الحدث للقراءة فقط."
+
+msgid "Only the meeting organizer can cancel."
+msgstr "لا يمكن إلغاء الاجتماع إلا من قِبل المنظّم."
+
+msgid "Event attached."
+msgstr "تم إرفاق الحدث."
+
+msgid "Event actions"
+msgstr "إجراءات الحدث"
+
+msgid "Reschedule"
+msgstr "إعادة الجدولة"
+
+msgid "Cancel meeting"
+msgstr "إلغاء الاجتماع"
+
+msgid "Undo move"
+msgstr "التراجع عن النقل"
+
+msgid "Duplicate event"
+msgstr "تكرار الحدث"
+
+msgid "Forward event"
+msgstr "إعادة توجيه الحدث"
+
+msgid "Join meeting"
+msgstr "الانضمام إلى الاجتماع"
+
+msgid "Note to attendees"
+msgstr "ملاحظة للحضور"
+
+msgid "Availability"
+msgstr "التوفر"
+
+msgid "Busy"
+msgstr "مشغول"
+
+msgid "Free"
+msgstr "متاح"
+
+msgid "Out of office"
+msgstr "خارج المكتب"
+
+msgid "Working elsewhere"
+msgstr "أعمل من مكان آخر"
+
+msgid "Could not queue the calendar change."
+msgstr "تعذّرت إضافة تغيير التقويم إلى قائمة الانتظار."
+
+msgid "Event saved."
+msgstr "تم حفظ الحدث."
+
+msgid "Meeting cancelled."
+msgstr "تم إلغاء الاجتماع."
+
+msgid "Calendar change queued."
+msgstr "تم وضع تغيير التقويم في قائمة الانتظار."
+
 msgid "Unsubscribe"
 msgstr "إلغاء الاشتراك"
 
@@ -8915,3 +8975,6 @@ msgstr "تعذّر فتح إعدادات المزوّد."
 
 msgid "Event: {} — {}"
 msgstr "حدث: {} — {}"
+
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"

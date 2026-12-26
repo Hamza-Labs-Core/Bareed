@@ -251,6 +251,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("p", _) if matches!(c.mode, "Mail" | "Drafts" | "Calendar") => Some("Print"),
         ("q", false) => only_mail("Mark read"),
         ("u", false) => only_mail("Mark unread"),
+        ("i", true) => only_mail("All inboxes"),
         ("v", true) => only_mail("Move"),
         ("g", true) => only_mail("Toggle star"),
         ("z", false) => only_mail("Undo"),
@@ -321,6 +322,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
     let k = |s: &str| if mac { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥") } else { s.to_owned() };
     let mut rows: Vec<(String, &'static str)> = vec![
         (k("Ctrl+N"), tr("New message (new event, contact or task in those views)")),
+        (k("Ctrl+Shift+I"), tr("All inboxes")),
         (k("Ctrl+R"), tr("Reply")),
         (k("Ctrl+Shift+R"), tr("Reply all")),
         (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), tr("Forward")),
@@ -399,6 +401,15 @@ mod tests {
             }
         }
         assert!(fits_a_draft("Help") && fits_a_draft("Reply") && fits_a_draft("Search"));
+    }
+    #[test]
+    fn combined_inbox_shortcut_works_in_both_layouts() {
+        for key in ["I", "\u{647}"] {
+            assert_eq!(
+                command(press(key, true, true), &mail()),
+                Some("All inboxes")
+            );
+        }
     }
     #[test]
     fn the_windows_table_matches_outlook() {
