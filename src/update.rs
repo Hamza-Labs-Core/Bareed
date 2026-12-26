@@ -2105,7 +2105,7 @@ mod tests {
     ) -> std::sync::mpsc::SyncSender<crate::Work> {
         use std::sync::Arc;
         let weak = ui.as_weak();
-        let clock = crate::reminders::spawn(store.clone(), |_, _| true);
+        let clock = crate::reminders::spawn(store.clone(), |_, _, _| true);
         crate::CLOCK.with(|c| *c.borrow_mut() = Some(clock));
         let (queue, jobs) = std::sync::mpsc::sync_channel(8);
         let renames = crate::rename_worker(store.clone(), weak.clone());

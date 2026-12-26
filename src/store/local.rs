@@ -76,6 +76,7 @@ impl Store {
             color: None,
             shown,
             reminds,
+            teams: false,
             can_edit: true,
             default: false,
         }
@@ -90,7 +91,7 @@ impl Store {
     }
 
     /// The entry id of an item of `owner` in a list of `shown`.
-    pub(super) fn entry_id(owner: &str, shown: &str, id: String) -> String {
+    pub(crate) fn entry_id(owner: &str, shown: &str, id: String) -> String {
         if owner == LOCAL && shown != LOCAL { format!("{MARK}{id}") } else { id }
     }
 

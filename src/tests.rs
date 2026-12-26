@@ -1794,15 +1794,20 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
         };
         match (method, path) {
             ("GET", "/v1.0/me/calendars") => {
-                assert_eq!(query, "$select=id,name,color,hexColor,isDefaultCalendar,canEdit");
+                assert_eq!(query, "$select=id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders");
                 (200, json!({"value":[{"id":"work/1","name":"Work","color":"lightRed","hexColor":"","isDefaultCalendar":true,"canEdit":true}],
                     "@odata.nextLink":format!("{base}/v1.0/calendars-page2")}))
             }
             ("GET", "/v1.0/calendars-page2") => (200, json!({"value":[
-                {"id":"fam","name":"Family","color":"auto","hexColor":"#00aa00","isDefaultCalendar":false,"canEdit":true},
+                {"id":"fam","name":"Family","allowedOnlineMeetingProviders":["teamsForBusiness"],"color":"auto","hexColor":"#00aa00","isDefaultCalendar":false,"canEdit":true},
                 {"id":"holidays","name":"Holidays","color":"lightBlue","hexColor":"","isDefaultCalendar":false,"canEdit":false}]})),
             ("GET", p) if p.ends_with("/calendarView") => {
-                assert!(query.contains("reminderMinutesBeforeStart,isReminderOn") && query.contains("responseStatus"), "{query}");
+                assert!(
+                    query.contains("reminderMinutesBeforeStart,isReminderOn")
+                        && query.contains("responseStatus")
+                        && query.contains("isOnlineMeeting,onlineMeetingProvider,onlineMeeting"),
+                    "{query}"
+                );
                 let value = match p {
                     "/v1.0/me/calendars/work%2F1/calendarView" => {
                         let mut e = event("w1", 14);
@@ -1823,6 +1828,9 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
             }
             ("POST", p) if p.ends_with("/events") => {
                 let mut e = graph_times(body.clone());
+                if body["isOnlineMeeting"] == true {
+                    e["onlineMeeting"] = json!({"joinUrl":"https://example.org/join"});
+                }
                 e["id"] = json!(format!("new-{}", p.split('/').nth(4).unwrap()));
                 (201, e)
             }
@@ -1895,18 +1903,30 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     // A new event goes to the picked calendar with its reminder and invitations.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Dinner","start":"2026-12-18T19:00:00+03:00",
-        "end":"2026-12-18T21:00:00+03:00","location":"Home","calendar":"fam","reminder":30,"attendees":"Ann <ann@x.test>, bo@y.test"}}))
+        "end":"2026-12-18T21:00:00+03:00","location":"Home","calendar":"fam","teams":true,"reminder":30,"attendees":"Ann <ann@x.test>, bo@y.test"}}))
     .unwrap();
     let sent = writes(&log);
     assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("POST", "/v1.0/me/calendars/fam/events"));
     let body = &sent[0].2;
     assert_eq!((&body["isReminderOn"], &body["reminderMinutesBeforeStart"]), (&json!(true), &json!(30)));
+    assert_eq!(body["isOnlineMeeting"], true);
+    assert_eq!(body["onlineMeetingProvider"], "teamsForBusiness");
     assert_eq!(body["start"], json!({"dateTime":"2026-12-18T16:00:00","timeZone":"UTC"}));
     let invited: Vec<(String, String)> = body["attendees"].as_array().unwrap().iter().map(|a| (val(a, "/emailAddress/address"), val(a, "/type"))).collect();
     assert_eq!(invited, [("ann@x.test".into(), "required".into()), ("bo@y.test".into(), "required".into())]);
     assert!(body.get("calendar").is_none() && body.get("calendarId").is_none(), "{body}");
     let created = s.record(&id, "calendar", "new-fam").unwrap();
     assert_eq!((val(&created, "/calendarId"), val(&created, "/calendarName")), ("fam".into(), "Family".into()));
+    assert_eq!(crate::calendar::join_link(&created).as_deref(), Some("https://example.org/join"));
+    log.lock().unwrap().clear();
+    assert!(jobs::execute(
+        &s,
+        &id,
+        json!({"op":"item","kind":"calendar","body":{"title":"Unsupported","start":"2026-12-19T09:00:00Z",
+        "end":"2026-12-19T10:00:00Z","teams":true}})
+    )
+    .is_err());
+    assert!(writes(&log).is_empty());
     // A reminder can be switched off.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Quiet","start":"2026-12-19T09:00:00Z",
@@ -2014,6 +2034,57 @@ fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
     let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"rsvp","body":{"event":"x","response":"accept"}})).unwrap_err();
     assert!(err.to_string().contains("meeting invitation"), "{err}");
     assert_eq!(log.lock().unwrap().len(), 0, "nothing reached Microsoft");
+}
+
+#[test]
+fn meeting_links_require_safe_https() {
+    for url in [
+        "",
+        "https://",
+        "http://example.org",
+        "mailto:a@example.org",
+        "https://user@example.org",
+        "https://example.org/a b",
+    ] {
+        assert!(crate::calendar::meeting_url(url).is_none());
+    }
+    assert_eq!(
+        crate::calendar::meeting_url("https://example.org/join?x=1").as_deref(),
+        Some("https://example.org/join?x=1")
+    );
+}
+
+#[test]
+fn snooze_survives_restart_and_fires_once_even_after_the_event() {
+    use crate::reminders::{to_fire, Backend};
+    let tmp = tempfile::tempdir().unwrap();
+    let here = crate::calendar::LOCAL;
+    let now = chrono::Utc::now();
+    let at = now + chrono::Duration::weeks(1);
+    {
+        let s = Store::open(tmp.path()).unwrap();
+        jobs::execute(
+            &s,
+            here,
+            json!({"op":"item","kind":"calendar","body":{"title":"Call","start":now.to_rfc3339(),
+            "end":(now + chrono::Duration::hours(1)).to_rfc3339(),"reminder":15}}),
+        )
+        .unwrap();
+        let d = Backend::reminders(&s, here).unwrap().remove(0);
+        s.mark_reminded(here, &d.key, d.end).unwrap();
+        s.snooze(here, &d.key, at).unwrap();
+    }
+    {
+        let s = Store::open(tmp.path()).unwrap();
+        let list = Backend::reminders(&s, here).unwrap();
+        let shown = s.reminded(here).unwrap();
+        assert!(to_fire(&list, &shown, at - chrono::Duration::seconds(1)).is_empty());
+        let due = to_fire(&list, &shown, at);
+        assert_eq!(due.len(), 1);
+        s.mark_reminded(here, &due[0].key, due[0].end).unwrap();
+    }
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(to_fire(&Backend::reminders(&s, here).unwrap(), &s.reminded(here).unwrap(), at).is_empty());
 }
 
 #[test]
@@ -2235,7 +2306,7 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_sile
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let refuse = Arc::new(AtomicBool::new(true));
     let r2 = refuse.clone();
-    let clock = crate::reminders::spawn(s.clone(), move |title, _| {
+    let clock = crate::reminders::spawn(s.clone(), move |_, title, _| {
         tx.send(title.to_owned()).unwrap();
         // The system refuses the first notification.
         !r2.swap(false, SeqCst)
@@ -2437,19 +2508,19 @@ fn a_provider_refresh_wakes_the_reminder_clock_once_per_calendar_but_edits_wake_
 #[test]
 fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
     use slint::Model;
-    let list = slint::VecModel::<slint::SharedString>::default();
-    let rows = |l: &slint::VecModel<slint::SharedString>| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let list = slint::VecModel::<crate::ReminderBanner>::default();
+    let rows = |l: &slint::VecModel<crate::ReminderBanner>| l.iter().map(|s| s.line.to_string()).collect::<Vec<_>>();
     // Two reminders at once: the second never replaces the first.
-    crate::queue_banner(&list, "Reminder: Standup · 09:00 (now)");
-    crate::queue_banner(&list, "Reminder: Review · 09:00 (now)");
-    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 3 hours)");
+    crate::queue_banner(&list, crate::ReminderBanner { key: "1".into(), line: "Reminder: Standup · 09:00 (now)".into(), ..Default::default() });
+    crate::queue_banner(&list, crate::ReminderBanner { key: "2".into(), line: "Reminder: Review · 09:00 (now)".into(), ..Default::default() });
+    crate::queue_banner(&list, crate::ReminderBanner { key: "3".into(), line: "Reminder: Lunch · 12:00 (in 3 hours)".into(), ..Default::default() });
     assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Review · 09:00 (now)", "Reminder: Lunch · 12:00 (in 3 hours)"]);
     // The same reminder again (a retry after a slow window) updates its own
     // banner instead of adding a duplicate.
-    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 2 hours)");
+    crate::queue_banner(&list, crate::ReminderBanner { key: "3".into(), line: "Reminder: Lunch · 12:00 (in 2 hours)".into(), ..Default::default() });
     assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Review · 09:00 (now)", "Reminder: Lunch · 12:00 (in 2 hours)"]);
-    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 2 hours) · Cafe (B)");
-    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 1 hours) · Cafe (B)");
+    crate::queue_banner(&list, crate::ReminderBanner { key: "4".into(), line: "Reminder: Lunch · 12:00 (in 2 hours) · Cafe (B)".into(), ..Default::default() });
+    crate::queue_banner(&list, crate::ReminderBanner { key: "4".into(), line: "Reminder: Lunch · 12:00 (in 1 hours) · Cafe (B)".into(), ..Default::default() });
     assert_eq!(list.row_count(), 4, "a different place is a different reminder, shown once");
     crate::dismiss_banner(&list, 3);
     // Dismissing one leaves the others.

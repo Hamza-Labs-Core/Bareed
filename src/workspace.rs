@@ -3305,6 +3305,26 @@ impl Workspace {
         self.clear_list_view(ui);
         self.refresh(ui)
     }
+    pub fn open_reminder(&mut self, account: &str, id: &str, date: &str, ui: &Desktop) -> Result<()> {
+        let day = NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+        if account != calendar::LOCAL {
+            self.account = self
+                .accounts
+                .iter()
+                .position(|a| a.id == account)
+                .ok_or(crate::i18n::tr("This event is no longer available."))?;
+            self.folder = self.role("inbox").unwrap_or_default();
+        }
+        self.day = day;
+        self.anchor = day;
+        if self.cal_view == CalendarView::WorkWeek && calendar::snap_work_week(day) != day {
+            self.cal_view = CalendarView::Day;
+        }
+        self.navigate("Calendar", ui)?;
+        self.pending_cal_selection = Some(crate::store::Store::entry_id(account, &self.current().id, id.to_owned()));
+        Ok(())
+    }
+
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if i >= self.accounts.len() {
             return Ok(());
@@ -3372,6 +3392,7 @@ impl Workspace {
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
+        ui.set_cal_join("".into());
         ui.set_cal_detail("".into());
         ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
@@ -3403,6 +3424,7 @@ impl Workspace {
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
+        ui.set_cal_join("".into());
         ui.set_cal_detail("".into());
         ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
@@ -4120,6 +4142,14 @@ impl Workspace {
         self.loading.detail_settled();
         ui.set_search_error("".into());
         if let Some(id) = self.pending_cal_selection.take() {
+            ui.set_status(
+                if range.find_event(&id).is_some() {
+                    crate::i18n::tr("Event opened.")
+                } else {
+                    crate::i18n::tr("This event is hidden or no longer available.")
+                }
+                .into(),
+            );
             self.selected_id = id;
         }
         self.month = (view == CalendarView::Month).then(|| range.to_month(anchor));
@@ -4478,6 +4508,7 @@ impl Workspace {
             }
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
+        ui.set_cal_join(calendar::join_link(&self.selected).unwrap_or_default().into());
         ui.set_cal_detail(picked.map(|_| calendar::details(&self.selected)).unwrap_or_default().into());
         let cal_cats = self.overlay_pending(picked.map(|i| events[i].categories.clone()).unwrap_or_default());
         if picked.is_some() {
@@ -8774,12 +8805,30 @@ impl Workspace {
                             .map(|r| calendar::writable_labels(&r.calendars))
                             .or_else(|| self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)))
                             .unwrap_or_default();
-                        if action == "New" && writable.len() > 1 {
-                            let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
+                        if action == "New" && !writable.is_empty() {
+                            let mut labels: Vec<_> = writable.iter().map(|(_, l)| l.clone()).collect();
+                            let mut ids: Vec<_> = writable.iter().map(|(c, _)| c.id.clone()).collect();
                             let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
-                            fields.push(choose_raw_value("Calendar", &names, writable[default].1.clone()));
-                            self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
-                            self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
+                            // Offer the online variant only for destinations Graph advertised.
+                            if self.current().provider == "outlook" {
+                                for (c, name) in &writable {
+                                    if c.teams {
+                                        let mut label = crate::i18n::tr1("Teams meeting on {}", name);
+                                        while labels.contains(&label) {
+                                            label.push_str(" +");
+                                        }
+                                        labels.push(label);
+                                        ids.push(c.id.clone());
+                                    }
+                                }
+                            }
+                            if labels.len() > 1 {
+                                let names: Vec<_> = labels.iter().map(String::as_str).collect();
+                                fields.push(choose_raw_value("Calendar", &names, labels[default].clone()));
+                                self.draft_base["calendars"] = json!(ids);
+                                self.draft_base["teamsLabels"] = json!(&labels[writable.len()..]);
+                                self.draft_base["calendarLabels"] = json!(labels);
+                            }
                         }
                         ("Event", fields)
                     }
@@ -9978,6 +10027,12 @@ impl Workspace {
                     match picked_calendar(&self.draft_base, &picked) {
                         Some(id) => event["calendar"] = json!(id),
                         None => return Err(crate::i18n::tr("Pick a calendar for the event.").into()),
+                    }
+                    if self.draft_base["teamsLabels"]
+                        .as_array()
+                        .is_some_and(|labels| labels.iter().any(|label| label.as_str() == Some(picked.as_str())))
+                    {
+                        event["teams"] = json!(true);
                     }
                 }
                 event
@@ -16262,7 +16317,14 @@ mod event_form_tests {
     #[test]
     fn calendars_with_the_same_name_stay_apart_in_the_picker() {
         let source = |id: &str, name: &str| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit: true, default: false,
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            shown: true,
+            reminds: true,
+            teams: false,
+            can_edit: true,
+            default: false,
         };
         let writable = [source("a", "Work"), source("b", "Calendar"), source("c", "Work"), source("d", "Work 2"), source("e", "work")];
         let labels = crate::calendar::labels(&writable);
@@ -16277,7 +16339,14 @@ mod event_form_tests {
     #[test]
     fn the_picker_and_the_sidebar_give_each_calendar_the_same_label() {
         let source = |id: &str, name: &str, can_edit: bool| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit, default: false,
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            shown: true,
+            reminds: true,
+            teams: false,
+            can_edit,
+            default: false,
         };
         // A read-only "Work" first: labelled alone, the writable one would be
         // "Work" in the picker but "Work 2" in the sidebar.
