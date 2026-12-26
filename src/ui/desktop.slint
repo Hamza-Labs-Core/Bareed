@@ -1333,6 +1333,11 @@ export component Desktop inherits Window {
     in property <color> reading-avatar-fg: Colors.chip-ink;
     in-out property <bool> show-contact-photos: true;
     callback toggle-contact-photos(bool);
+    in-out property <int> undo-send-seconds: 0;
+    callback set-undo-send-seconds(int);
+    in property <bool> undo-send-visible: false;
+    in property <string> undo-send-label;
+    callback undo-send();
     callback list-viewport(length, length);
     public pure function row-height(mail: bool, child: bool, has-chips: bool) -> length {
         return mail
@@ -5578,6 +5583,18 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Undo send"); note:@tr("Hold outgoing mail briefly so you can cancel sending and return it to the editor.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+                                for n in [0, 5, 10]: Action {
+                                    text: n == 0 ? @tr("Off") : @tr("{} seconds", n);
+                                    primary: root.undo-send-seconds == n;
+                                    checkable: true;
+                                    checked: root.undo-send-seconds == n;
+                                    trigger => { root.set-undo-send-seconds(n); }
+                                }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title: @tr("Privacy"); note: @tr("Normal inbox mail shows pictures automatically. Downloading pictures lets the sender and image host see your IP address. Junk, blocked senders, and suspicious messages are always blocked. Turn this on to ask before downloading pictures from senders you have not trusted.");
                             Rectangle {
                                 height: 32px;
@@ -6049,6 +6066,26 @@ export component Desktop inherits Window {
                 }
             }
         }
+        if root.profile-loaded && root.undo-send-visible && root.form=="" && !root.cat-manage-open: Rectangle {
+            background: Colors.toolbar;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                undo-send-bar := InfoBar {
+                    icon: Icons.clock;
+                    emphasized: true;
+                    wrap: true;
+                    stack: true;
+                    rtl: root.rtl;
+                    message: root.undo-send-label;
+                    action1-text: @tr("Undo");
+                    action1-hint: @tr("Cancel sending and return the message to the editor");
+                    action1 => { root.undo-send(); }
+                }
+            }
+        }
         if root.profile-loaded && root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
             background: Colors.toolbar;
             VerticalLayout {
@@ -6077,7 +6114,7 @@ export component Desktop inherits Window {
                     cross-axis-alignment: center;
                     height: 26px;
                     spacing: 8px;
-                    Label { text: root.status; color: Colors.body; horizontal-stretch: 1; }
+                    Label { text: root.status; color: Colors.body; horizontal-stretch: 1; accessible-role: text; accessible-label: root.status; }
                     if root.status-details != "": Action { preserve-focus: root.keys-in-draft;
                         height: 24px;
                         text: root.status-details-open ? @tr("Hide details") : @tr("Details");

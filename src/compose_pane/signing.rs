@@ -353,6 +353,7 @@ pub fn edit(
             default_rtl: i18n::is_rtl(),
             prefilled_init: ComposePrefilledInit::None,
             receiving_provider: provider,
+            restored_schedule: None,
         },
         workspace,
     )

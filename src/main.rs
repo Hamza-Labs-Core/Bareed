@@ -62,6 +62,8 @@ mod snap;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_send_tests;
 mod timed;
 #[cfg(windows)]
 mod tray;
@@ -611,6 +613,9 @@ fn tell_compose_done(ui: &Desktop) {
                 if op == "signature" {
                     w.account_setting_saved(&account, &op, v, ui);
                 }
+                if op == "send" && v["undoSend"] == true {
+                    w.register_undo_send(v, chrono::Utc::now(), ui);
+                }
             }
             if op == "send" || !autosave {
                 let _ = w.refresh(ui);
@@ -727,7 +732,7 @@ impl WorkQueues {
         }
         let network = match work.request["op"].as_str() {
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -1412,6 +1417,7 @@ fn workers(
             });
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
+            let request_id = store::val(&work.request, "/id");
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
                 .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
@@ -1583,6 +1589,7 @@ fn workers(
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
                             compose_pane::finish_account_removal(&account, true);
+                            w.drop_undo_sends_for_account(&account, &ui);
                         } else if op == "remove-account" {
                             // Q1: unfreeze compose sessions when removal failed or outbox changed.
                             compose_pane::finish_account_removal(&account, false);
@@ -1618,6 +1625,14 @@ fn workers(
                         || op == "archive-inbox" && result.as_ref().is_ok_and(|v| v["messages"] != 0))
                         && result.is_ok() {
                         background(&account, json!({"op":"flush-moves"}));
+                    }
+                    if op == "undo-send-cancel" {
+                        w.finish_undo_send_cancel(&account, result, &ui);
+                        return;
+                    }
+                    if op == "undo-send-commit" {
+                        w.finish_undo_send_commit(&account, &request_id, result, &ui);
+                        return;
                     }
                     if op == "due" {
                         if let Ok(v) = &result {
@@ -1920,6 +1935,9 @@ fn workers(
                             if op == "cleanup-preview" {
                                 w.cleanup_choices(&v, &ui);
                             }
+                            if op == "send" && v["undoSend"] == true {
+                                w.register_undo_send(&v, chrono::Utc::now(), &ui);
+                            }
                             ui.set_show_undo(v["undoable"] == true);
                             if v["undoable"] == true {
                                 w.deleted_search = None;
@@ -2121,6 +2139,18 @@ pub(crate) fn handle_shortcut(
     on_shortcut: impl FnOnce(&str),
 ) -> slint::SharedString {
     let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+    if ui.get_undo_send_visible()
+        && form.is_empty()
+        && !typing
+        && !ui.get_help_open()
+        && ctrl
+        && !shift
+        && !alt
+        && shortcuts::arabic_key_to_latin(text) == "z"
+    {
+        on_shortcut("Undo");
+        return "Undo".into();
+    }
     use slint::Model;
     let reading = ui.get_mail_active()
         || ui.get_mail_chosen()
@@ -2669,6 +2699,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let writing = store.writing()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
+            let undo_send_seconds = store.undo_send_seconds();
+            let pending_undo_sends = store.pending_undo_sends().unwrap_or_default();
             let mut favorite_folders = std::collections::HashMap::new();
             let mut folder_sort = std::collections::HashMap::new();
             for acc in &accounts {
@@ -2701,6 +2733,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
+                    (undo_send_seconds, pending_undo_sends),
                     (favorite_folders, folder_sort, writing),
                 ),
             ))
@@ -2735,6 +2768,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     auto_read,
                     show_logos,
                     bimi_use_doh,
+                    (undo_send_seconds, pending_undo_sends),
                     (favorite_folders, folder_sort, writing),
                 ),
             )) => {
@@ -2765,6 +2799,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_picture_proxy(picture_proxy.into());
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
+                ui.set_undo_send_seconds(i32::from(undo_send_seconds));
                 ui.set_search_indexing(!store.search_v2_ready() || !store.search_body_ready());
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
@@ -2935,6 +2970,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_show_contact_photos(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("undo-send:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let secs = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_undo_send_seconds(secs, rev)
                                 } else if let Some(rest) = mode.strip_prefix("ask-pictures:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let on = parts.next() == Some("1");
@@ -3159,6 +3199,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             }
                         }
                         w.folder_sort = folder_sort;
+                        w.load_pending_undo_sends(pending_undo_sends, chrono::Utc::now(), &ui);
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
@@ -3454,6 +3495,42 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 });
                 with_state(|w| w.set_show_contact_photos(on, &ui));
                 let _ = theme_tx.send(format!("contact-photos:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_set_undo_send_seconds({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |secs| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) {
+                    return;
+                }
+                let clamped = secs.clamp(0, 10) as u8;
+                ui.set_undo_send_seconds(i32::from(clamped));
+                let rev = DB.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_undo_send_seconds(clamped))
+                        .unwrap_or(0)
+                });
+                let _ = theme_tx.send(format!("undo-send:{clamped}:{rev}"));
+            }
+        }
+    });
+    ui.on_undo_send({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if !workspace_available(&ui) {
+                        return;
+                    }
+                    if let Some(req) = w.cancel_latest_undo_send(&ui) {
+                        dispatch(&send, w, &ui, Ok(Some(req)));
+                    }
+                });
             }
         }
     });
@@ -4718,6 +4795,42 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     let version = Cell::new(u64::MAX);
+    let undo_send_timer = Timer::default();
+    undo_send_timer.start(TimerMode::Repeated, Duration::from_secs(1), {
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if updating() {
+                return;
+            }
+            with_state(|w| {
+                let due = w.tick_undo_sends(chrono::Utc::now(), &ui);
+                for (account, req) in due {
+                    let provider = w
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == account)
+                        .map(|a| a.provider.as_str())
+                        .unwrap_or("outlook");
+                    let _ = send.submit(
+                        Work {
+                            pending: None,
+                            saving: None,
+                            sign_in: None,
+                            account,
+                            view: u64::MAX,
+                            form: u64::MAX,
+                            request: req,
+                            category_toggle: None,
+                            _files: vec![],
+                        },
+                        provider,
+                    );
+                }
+            });
+        }
+    });
     let updates = Timer::default();
     let tick = Cell::new(0u32);
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
@@ -4971,6 +5084,14 @@ pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> Strin
         return note.to_owned();
     }
     match op {
+        "send" if v["undoSend"] == true => {
+            let secs = v["delaySeconds"].as_i64().unwrap_or(5).max(1);
+            if v["scheduledAt"].is_i64() {
+                i18n::tr_n("Scheduling in {} second…", "Scheduling in {} seconds…", secs)
+            } else {
+                i18n::tr_n("Sending in {} second…", "Sending in {} seconds…", secs)
+            }
+        }
         "send" if v["queued"] == true => i18n::tr(
             "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
         )

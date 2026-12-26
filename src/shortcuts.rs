@@ -87,7 +87,7 @@ pub fn compose_command(p: Press, _mac: bool) -> Option<&'static str> {
 
 /// Maps Windows Arabic 101 key glyphs to their Latin physical key equivalent
 /// for Ctrl/Alt compose shortcuts.
-fn arabic_key_to_latin(text: &str) -> String {
+pub(crate) fn arabic_key_to_latin(text: &str) -> String {
     match text {
         "لا" | "لآ" => "b".into(),
         "ه" | "÷" => "i".into(),

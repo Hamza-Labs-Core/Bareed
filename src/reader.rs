@@ -371,6 +371,29 @@ pub(crate) fn read(
 ) -> Result<Data> {
     read_selected(store, q, generation, 0, job, None, cancelled)
 }
+/// Prepares a stored RocksDB draft record for the compose editor: validates
+/// editable size, strips heavy quoted HTML/text (re-attached from RocksDB on
+/// save/send), and summarizes `attachments` into `attachmentList`.
+pub(crate) fn prepare_draft_for_editor(mut record: Value) -> Result<Value> {
+    // T4: judge size on the editable document ONLY using the exact same
+    // validation function used at Save (`compose::finish`), so derived text
+    // (list markers, quotes, `[Picture]` expansions) never causes a refusal.
+    crate::rich_editor::RichDocument::validate_draft_for_editor(&record)?;
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("quoteHtml");
+        fields.remove("quoteText");
+        let files = fields.remove("attachments");
+        let loaded = files.as_ref().is_some_and(Value::is_array);
+        fields.insert("attachmentsCached".into(), Value::Bool(loaded));
+        let list = files
+            .as_ref()
+            .map(crate::attachments::summary)
+            .unwrap_or_else(|| Value::Array(vec![]));
+        fields.insert("attachmentList".into(), list);
+    }
+    Ok(record)
+}
+
 fn read_selected(
     store: &Store,
     q: Query,
@@ -386,24 +409,8 @@ fn read_selected(
             Ok(Data::PeekDetail(id, record))
         }
         Query::EditDraft { account, id } => {
-            let mut record = store.record(&account, "drafts", &id)?;
-            // T4: judge size on the editable document ONLY using the exact same
-            // validation function used at Save (`compose::finish`), so derived text
-            // (list markers, quotes, `[Picture]` expansions) never causes a refusal.
-            crate::rich_editor::RichDocument::validate_draft_for_editor(&record)?;
-            if let Some(fields) = record.as_object_mut() {
-                fields.remove("quoteHtml");
-                fields.remove("quoteText");
-                let files = fields.remove("attachments");
-                let loaded = files.as_ref().is_some_and(Value::is_array);
-                fields.insert("attachmentsCached".into(), Value::Bool(loaded));
-                let list = files
-                    .as_ref()
-                    .map(crate::attachments::summary)
-                    .unwrap_or_else(|| Value::Array(vec![]));
-                fields.insert("attachmentList".into(), list);
-            }
-            Ok(Data::EditDraft(record))
+            let record = store.record(&account, "drafts", &id)?;
+            Ok(Data::EditDraft(prepare_draft_for_editor(record)?))
         }
         Query::Month {
             account,

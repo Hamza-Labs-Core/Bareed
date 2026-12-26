@@ -1361,6 +1361,9 @@ pub struct Store {
     /// synchronously from the UI thread before background persistence finishes.
     show_contact_photos: std::sync::atomic::AtomicBool,
     show_contact_photos_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/undo-send-seconds` (0 = Off, clamped 0..=10).
+    undo_send_seconds: std::sync::atomic::AtomicU8,
+    undo_send_seconds_rev: AtomicU64,
     /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
@@ -2025,6 +2028,13 @@ impl Store {
             .get(key(&["settings", "contact-photos"]))?
             .as_deref()
             != Some(b"0");
+        let undo_send_secs = db
+            .get(key(&["settings", "undo-send-seconds"]))?
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .map(|n| n.min(10))
+            .unwrap_or(0);
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -2087,6 +2097,8 @@ impl Store {
             bimi_use_doh_rev: AtomicU64::new(0),
             show_contact_photos: std::sync::atomic::AtomicBool::new(contact_photos),
             show_contact_photos_rev: AtomicU64::new(0),
+            undo_send_seconds: std::sync::atomic::AtomicU8::new(undo_send_secs),
+            undo_send_seconds_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
             bimi_policy_epoch: AtomicU64::new(0),
             bimi_message_stamps: std::sync::RwLock::new(std::collections::HashMap::new()),
@@ -2183,6 +2195,8 @@ impl Store {
                 bimi_use_doh_rev,
                 show_contact_photos,
                 show_contact_photos_rev,
+                undo_send_seconds,
+                undo_send_seconds_rev,
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
@@ -2267,6 +2281,8 @@ impl Store {
                 bimi_use_doh_rev,
                 show_contact_photos,
                 show_contact_photos_rev,
+                undo_send_seconds,
+                undo_send_seconds_rev,
                 picture_policy_epoch,
                 bimi_policy_epoch,
                 bimi_message_stamps,
@@ -9745,6 +9761,32 @@ impl Store {
         let rev = self.publish_show_contact_photos(on);
         self.persist_show_contact_photos(on, rev)
     }
+    /// Undo Send delay in seconds (`0` = Off, `1..=10`).
+    pub fn undo_send_seconds(&self) -> u8 {
+        self.undo_send_seconds.load(Ordering::Acquire).min(10)
+    }
+    /// Synchronously publishes a UI-thread Undo Send delay so sends observe it immediately.
+    pub fn publish_undo_send_seconds(&self, seconds: u8) -> u64 {
+        self.undo_send_seconds.store(seconds.min(10), Ordering::Release);
+        self.undo_send_seconds_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a published Undo Send delay off-thread without clobbering newer updates.
+    pub fn persist_undo_send_seconds(&self, seconds: u8, rev: u64) -> Result<()> {
+        if rev != 0 && self.undo_send_seconds_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        let clamped = seconds.min(10);
+        self.db.put(
+            key(&["settings", "undo-send-seconds"]),
+            clamped.to_string().as_bytes(),
+        )?;
+        Ok(())
+    }
+    /// Sets and persists the Undo Send delay in seconds (`0..=10`).
+    pub fn set_undo_send_seconds(&self, seconds: u8) -> Result<()> {
+        let rev = self.publish_undo_send_seconds(seconds);
+        self.persist_undo_send_seconds(seconds, rev)
+    }
     /// Domain-separated HMAC tag for `avatar` cache keys so email addresses never
     /// appear in plaintext in RocksDB keys.
     fn avatar_tag(&self, addr: &str) -> String {
@@ -13566,6 +13608,7 @@ impl Store {
                 tx.delete(Self::record_key(account, "outbox", id))?;
                 tx.delete(Self::record_key(account, "uncertain", id))?;
                 Self::mark_outbox(&tx, account, id, None)?;
+                Self::mark_undo_pending(&tx, account, id, None)?;
             }
             if kind == "Mail" {
                 tx.queue_bimi_delete_stamp(account, id);
@@ -17127,6 +17170,7 @@ impl Store {
         let k = Self::record_key(account, "outbox", id);
         let checking = crate::timed::checking(draft);
         Self::mark_outbox(tx, account, id, Some(draft))?;
+        Self::mark_undo_pending(tx, account, id, (!claimed).then_some(draft))?;
         if !claimed && (draft["sendAt"].is_number() || checking || crate::timed::outbox_waiting(draft)) {
             let at = if checking {
                 json!(0)
@@ -17152,6 +17196,93 @@ impl Store {
             tx.delete(k)?;
         }
         Ok(())
+    }
+    /// Keeps the Undo Send pending index in step with a draft so startup
+    /// recovery and exit/account-removal checks find messages in the delay
+    /// window without scanning every draft.
+    fn mark_undo_pending(tx: &Tx, account: &str, id: &str, draft: Option<&Value>) -> Result<()> {
+        let k = Self::record_key(account, "undo-pending", id);
+        if draft.is_some_and(|d| d["undoSend"] == true && d["delivery"].is_null()) {
+            tx.put(k, b"1")?;
+        } else {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+    /// Returns every message currently waiting in an Undo Send delay across all
+    /// accounts (used on startup to restore the Undo banner after a restart).
+    pub fn pending_undo_sends(&self) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut account_ids: Vec<String> = self
+            .accounts()?
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        if !account_ids.iter().any(|id| id == "sample") {
+            account_ids.push("sample".to_owned());
+        }
+        for account in account_ids {
+            let prefix = key(&["record", &account, "undo-pending"]);
+            for row in self.rows(prefix.clone()) {
+                let (k, _) = row?;
+                let Some(id_bytes) = k.get(prefix.len() + 4..) else { continue };
+                let Ok(id) = std::str::from_utf8(id_bytes) else { continue };
+                let Ok(Some(d)) = self.record_if_present(&account, "drafts", id) else { continue };
+                if d["undoSend"] != true || !d["delivery"].is_null() {
+                    continue;
+                }
+                let Some(until) = d["undoSendUntil"].as_i64().or_else(|| d["sendAt"].as_i64()) else {
+                    continue;
+                };
+                out.push(json!({
+                    "undoSend": true,
+                    "account": account,
+                    "id": id,
+                    "revision": d["revision"],
+                    "until": until,
+                    "subject": val(&d, "/subject"),
+                    "scheduledAt": d["undoScheduledAt"],
+                }));
+            }
+        }
+        out.sort_by_key(|v| v["until"].as_i64().unwrap_or(i64::MAX));
+        Ok(out)
+    }
+    /// Atomically cancels a pending Undo Send draft before it is claimed for
+    /// delivery, returning `(restored_draft, restored_scheduled_at)` or `None`
+    /// if the message was already claimed, sent, or modified.
+    pub fn cancel_undo_send(
+        &self,
+        account: &str,
+        id: &str,
+        expected_rev: Option<u64>,
+    ) -> Result<Option<(Value, Option<i64>)>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "drafts", id);
+            let Some(bytes) = tx.get_for_update(&k, true)? else {
+                return Ok(None);
+            };
+            let mut d = self.unpack(&bytes)?;
+            if d["undoSend"] != true || !d["delivery"].is_null() {
+                return Ok(None);
+            }
+            if let Some(exp) = expected_rev {
+                if d["revision"].as_u64() != Some(exp) {
+                    return Ok(None);
+                }
+            }
+            let restored_schedule = d["undoScheduledAt"].as_i64();
+            crate::timed::clear_schedule(&mut d);
+            let next_rev = d["revision"].as_u64().unwrap_or(0).saturating_add(1);
+            d["revision"] = json!(next_rev);
+            d["updated"] = json!(chrono::Utc::now().timestamp_micros());
+            self.index_send(&tx, account, id, &d, false)?;
+            tx.put(k, self.pack(&d))?;
+            self.commit(tx)?;
+            self.changed("drafts");
+            Ok(Some((d, restored_schedule)))
+        })
     }
     /// How many messages are in an account's Outbox.
     pub fn outbox_count(&self, account: &str) -> usize {
@@ -17385,6 +17516,7 @@ impl Store {
             self.drop_copies(&tx, account, id)?;
             tx.delete(Self::record_key(account, "outbox", id))?;
             Self::mark_outbox(&tx, account, id, None)?;
+            Self::mark_undo_pending(&tx, account, id, None)?;
             self.commit(tx)?;
             self.changed("drafts");
             Ok(true)
@@ -17405,13 +17537,16 @@ impl Store {
         self.saving_sent.load(Ordering::Acquire)
     }
     /// How many messages would stay behind if Bareed closed now: those in
-    /// the Outbox and those being sent.
+    /// the Outbox, those being sent, and those waiting in the Undo Send delay.
     pub fn unsent_count(&self, account: &str) -> usize {
         let ids = |kind: &str| -> std::collections::HashSet<Vec<u8>> {
             let prefix = key(&["record", account, kind]);
             self.rows(prefix.clone()).filter_map(|r| r.ok()).map(|(k, _)| k[prefix.len()..].to_vec()).collect()
         };
-        ids("outboxed").union(&ids("submitting")).count()
+        let mut all = ids("outboxed");
+        all.extend(ids("submitting"));
+        all.extend(ids("undo-pending"));
+        all.len()
     }
     /// The connection is back: messages waiting in the Outbox, and scheduled
     /// ones whose time came meanwhile, are due now instead of at the end of
@@ -17428,7 +17563,10 @@ impl Store {
                 let k = Self::record_key(account, "drafts", &id);
                 let Some(bytes) = tx.get_for_update(&k, true)? else { return Ok(false) };
                 let mut d = self.unpack(&bytes)?;
-                if !(crate::timed::outbox_waiting(&d) || crate::timed::overdue(&d, now)) || d["revision"] != item["revision"] {
+                if d["undoSend"] == true
+                    || !(crate::timed::outbox_waiting(&d) || crate::timed::overdue(&d, now))
+                    || d["revision"] != item["revision"]
+                {
                     return Ok(false);
                 }
                 d["retryAt"] = json!(now);
@@ -17465,6 +17603,7 @@ impl Store {
         self.drop_copies(&tx, account, id)?;
         tx.delete(Self::record_key(account, "outbox", id))?;
         Self::mark_outbox(&tx, account, id, None)?;
+        Self::mark_undo_pending(&tx, account, id, None)?;
         self.commit(tx)
     }
     /// Returns the encrypted per-account map of pinned Proton recipient keys
@@ -17578,6 +17717,7 @@ impl Store {
             draft["outbox"] = json!(true);
         }
         Self::mark_outbox(&tx, account, id, (result != "ok").then_some(&draft))?;
+        Self::mark_undo_pending(&tx, account, id, None)?;
         match result {
             "ok" => {
                 tx.delete(k)?;

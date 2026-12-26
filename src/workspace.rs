@@ -553,6 +553,18 @@ impl DisplayedDetailBimi {
     }
 }
 
+/// One outgoing message currently held in the Undo Send delay window.
+#[derive(Clone, Debug)]
+pub struct PendingUndoSend {
+    pub account: String,
+    pub id: String,
+    pub revision: u64,
+    pub until: i64,
+    pub subject: String,
+    pub scheduled_at: Option<i64>,
+    pub committing: bool,
+}
+
 #[derive(Clone, Debug)]
 struct OpenIntent {
     /// The message ID whose detail we are waiting for.
@@ -868,6 +880,8 @@ pub struct Workspace {
     pending_edit_draft_gen: Option<u64>,
     /// Pending Quick Step `afterReply` payload populated before `command("Reply")` opens a session.
     pending_after_reply: Option<(Value, String)>,
+    /// Outgoing messages currently held in the Undo Send delay window (across all accounts).
+    pub undo_sends: Vec<PendingUndoSend>,
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
@@ -1144,6 +1158,7 @@ impl Workspace {
             form_base: None,
             pending_edit_draft_gen: None,
             pending_after_reply: None,
+            undo_sends: Vec::new(),
             viewport_top: 0.0,
             viewport_height: 0.0,
         };
@@ -1651,7 +1666,10 @@ impl Workspace {
     /// issues its first `request_visible_avatars()` call. Reconciles against any newer
     /// in-memory verdict observed for the source message while the draft was closed.
     fn restore_draft_provenance(&self, v: &Value) -> ComposePrefilledInit {
-        let acct = self.current().id.clone();
+        self.restore_draft_provenance_for(&self.current().id, v)
+    }
+    fn restore_draft_provenance_for(&self, account_id: &str, v: &Value) -> ComposePrefilledInit {
+        let acct = account_id.to_owned();
         if let Some(prov) = v.get("avatarProvenance").filter(|p| p.is_object()) {
             let mut prefilled: Vec<((usize, String), PrefilledRecipient)> = prov["prefilled"]
                 .as_array()
@@ -4539,6 +4557,7 @@ impl Workspace {
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
+        self.sync_undo_send_ui(chrono::Utc::now(), ui);
         let read = self.refresh(ui);
         ui.set_selection_summary(summary.into());
         read
@@ -8289,7 +8308,12 @@ impl Workspace {
             }
             "Report phishing" => self.confirm_phishing(&id, &v, ui)?,
             "Undo" if self.undo_deleted_search(ui) => {}
-            "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
+            "Undo" => {
+                if let Some(req) = self.cancel_latest_undo_send(ui) {
+                    return Ok(Some(req));
+                }
+                return Ok(Some(json!({"op":"undo-mail"})));
+            }
             "Tomorrow 08:00" | "Monday 08:00" => {
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
             }
@@ -8524,6 +8548,7 @@ impl Workspace {
                             default_rtl: crate::i18n::is_rtl(),
                             prefilled_init: ComposePrefilledInit::None,
                             receiving_provider: self.receiving_provider(),
+                            restored_schedule: None,
                         },
                         Some(self),
                     );
@@ -11007,6 +11032,7 @@ impl Workspace {
                     default_rtl: crate::i18n::is_rtl(),
                     prefilled_init,
                     receiving_provider: self.receiving_provider(),
+                    restored_schedule: None,
                 },
                 Some(self),
             );
@@ -11064,6 +11090,425 @@ impl Workspace {
             }
         }
         Ok(None)
+    }
+
+    /// Registers an outgoing message entered into the Undo Send delay window
+    /// and updates the global Undo Send countdown banner.
+    pub fn register_undo_send(
+        &mut self,
+        v: &Value,
+        now: chrono::DateTime<chrono::Utc>,
+        ui: &Desktop,
+    ) {
+        if v["undoSend"] != true {
+            return;
+        }
+        let id = val(v, "/id");
+        let account = v["account"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.current().id.clone());
+        let Some(until) = v["until"].as_i64() else {
+            return;
+        };
+        let revision = v["revision"].as_u64().unwrap_or(0);
+        let subject = val(v, "/subject");
+        let scheduled_at = v["scheduledAt"].as_i64();
+        self.undo_sends.retain(|u| !(u.account == account && u.id == id));
+        self.undo_sends.push(PendingUndoSend {
+            account,
+            id,
+            revision,
+            until,
+            subject,
+            scheduled_at,
+            committing: false,
+        });
+        self.sync_undo_send_ui(now, ui);
+    }
+
+    /// Loads any persisted Undo Send drafts discovered at startup after a restart.
+    pub fn load_pending_undo_sends(
+        &mut self,
+        list: Vec<Value>,
+        now: chrono::DateTime<chrono::Utc>,
+        ui: &Desktop,
+    ) {
+        for item in list {
+            self.register_undo_send(&item, now, ui);
+        }
+    }
+
+    /// Formats the localized, bidi-safe Undo Send countdown banner text and updates the UI.
+    pub fn sync_undo_send_ui(&self, now: chrono::DateTime<chrono::Utc>, ui: &Desktop) {
+        let active: Vec<&PendingUndoSend> =
+            self.undo_sends.iter().filter(|u| !u.committing).collect();
+        let Some(latest) = active.last() else {
+            ui.set_undo_send_visible(false);
+            ui.set_undo_send_label("".into());
+            return;
+        };
+        let remaining = (latest.until - now.timestamp()).max(0);
+        let clean_subject = crate::bidi::strip_bidi_controls(latest.subject.trim());
+        let clipped_subject: String = if clean_subject.chars().count() > 56 {
+            let mut s: String = clean_subject.chars().take(55).collect();
+            s.push('…');
+            s
+        } else {
+            clean_subject
+        };
+        let mut label = if remaining <= 0 {
+            if latest.scheduled_at.is_some() {
+                crate::i18n::tr("Scheduling…").to_owned()
+            } else {
+                crate::i18n::tr("Sending…").to_owned()
+            }
+        } else if clipped_subject.is_empty() {
+            if latest.scheduled_at.is_some() {
+                crate::i18n::tr_n(
+                    "Scheduling in {} second…",
+                    "Scheduling in {} seconds…",
+                    remaining,
+                )
+            } else {
+                crate::i18n::tr_n(
+                    "Sending in {} second…",
+                    "Sending in {} seconds…",
+                    remaining,
+                )
+            }
+        } else {
+            let isolated = crate::bidi::isolate_auto(&clipped_subject);
+            if latest.scheduled_at.is_some() {
+                crate::i18n::tr_n_fmt(
+                    "Scheduling \"{0}\" in {1} second…",
+                    "Scheduling \"{0}\" in {1} seconds…",
+                    remaining,
+                    &[&isolated, &remaining],
+                )
+            } else {
+                crate::i18n::tr_n_fmt(
+                    "Sending \"{0}\" in {1} second…",
+                    "Sending \"{0}\" in {1} seconds…",
+                    remaining,
+                    &[&isolated, &remaining],
+                )
+            }
+        };
+        let extra = active.len().saturating_sub(1);
+        if extra > 0 {
+            label.push_str(&crate::i18n::tr_n(
+                " · {} more sending",
+                " · {} more sending",
+                extra as i64,
+            ));
+        }
+        ui.set_undo_send_label(label.into());
+        ui.set_undo_send_visible(true);
+    }
+
+    /// Advances Undo Send countdowns once per second, returning `(account, req)`
+    /// jobs for any entries whose delay has expired.
+    pub fn tick_undo_sends(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+        ui: &Desktop,
+    ) -> Vec<(String, Value)> {
+        if self.undo_sends.is_empty() {
+            return Vec::new();
+        }
+        let now_ts = now.timestamp();
+        let mut due = Vec::new();
+        for entry in &mut self.undo_sends {
+            if !entry.committing && now_ts >= entry.until {
+                entry.committing = true;
+                due.push((
+                    entry.account.clone(),
+                    json!({
+                        "op": "undo-send-commit",
+                        "id": entry.id,
+                        "revision": entry.revision,
+                    }),
+                ));
+            }
+        }
+        self.sync_undo_send_ui(now, ui);
+        due
+    }
+
+    /// Cancels the most recent pending Undo Send and returns the `undo-send-cancel`
+    /// job request (naming the original `account`).
+    pub fn cancel_latest_undo_send(&mut self, ui: &Desktop) -> Option<Value> {
+        let idx = self.undo_sends.iter().rposition(|u| !u.committing)?;
+        let entry = self.undo_sends.remove(idx);
+        self.sync_undo_send_ui(chrono::Utc::now(), ui);
+        Some(json!({
+            "op": "undo-send-cancel",
+            "account": entry.account,
+            "id": entry.id,
+            "revision": entry.revision,
+        }))
+    }
+
+    /// Handles completion of `undo-send-cancel`: reopens the exact draft in the
+    /// compose editor on its original account (with formatting, attachments,
+    /// inline pictures, quote, avatar provenance, and any restored schedule).
+    pub fn finish_undo_send_cancel(
+        &mut self,
+        account: &str,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) {
+        self.sync_undo_send_ui(chrono::Utc::now(), ui);
+        match result {
+            Err(err) => {
+                ui.set_status(err.into());
+            }
+            Ok(v) if v["undone"] != true => {
+                let msg = v["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        crate::i18n::tr("Too late to undo — this message is already being sent.")
+                            .to_owned()
+                    });
+                ui.set_status(msg.into());
+                let _ = self.refresh(ui);
+            }
+            Ok(v) => {
+                let draft = v["draft"].clone();
+                let scheduled_at = v["scheduledAt"].as_i64();
+                let acct = v["account"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(account)
+                    .to_owned();
+                if let Err(e) = self.reopen_undone_draft(&acct, draft, scheduled_at, ui) {
+                    ui.set_status(e.to_string().into());
+                } else {
+                    let msg = crate::i18n::tr("Message returned to editor.");
+                    crate::compose_pane::set_active_status(msg);
+                    ui.set_status(msg.into());
+                }
+                let _ = self.refresh(ui);
+            }
+        }
+    }
+
+    fn reopen_undone_draft(
+        &mut self,
+        account: &str,
+        v: Value,
+        scheduled_at: Option<i64>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        let acct_obj = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .cloned()
+            .unwrap_or_else(|| self.current().clone());
+        let id = val(&v, "/id");
+        let to = val(&v, "/to");
+        let cc = val(&v, "/cc");
+        let bcc = val(&v, "/bcc");
+        let subject = val(&v, "/subject");
+        let body = if v["editorText"].is_string() {
+            val(&v, "/editorText")
+        } else {
+            val(&v, "/body")
+        };
+        let mut draft_base = v.clone();
+        if let Some(fields) = draft_base.as_object_mut() {
+            fields.remove("attachmentList");
+        }
+        crate::rich_editor::RichDocument::try_open_from_draft(&body, &draft_base)?;
+        let prefilled_init = self.restore_draft_provenance_for(&acct_obj.id, &v);
+        if crate::compose_pane::is_installed() {
+            let has_quote =
+                draft_base["quoteSource"].is_string() || draft_base["quoted"] == true;
+            let quote_summary = if has_quote {
+                let q = val(&v, "/subject");
+                if !q.is_empty() {
+                    crate::i18n::tr1("Quoted: {}", &crate::bidi::strip_bidi_controls(&q))
+                } else {
+                    crate::i18n::tr("Quoted original message included").to_owned()
+                }
+            } else {
+                String::new()
+            };
+            let delivery_note = val(&draft_base, "/deliveryNote");
+            let doc_pics =
+                crate::rich_editor::RichDocument::open_from_draft(&body, &draft_base).pictures();
+            let files = v["attachmentList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    let fid = val(a, "/id");
+                    let is_quoted = a["inline"] == true
+                        && !doc_pics.contains(&fid)
+                        && draft_base["quoted"] == true;
+                    let kind = if is_quoted {
+                        crate::compose_pane::AttachmentKind::QuotedInline
+                    } else if a["inline"] == true || doc_pics.contains(&fid) {
+                        crate::compose_pane::AttachmentKind::InlineBody
+                    } else {
+                        crate::compose_pane::AttachmentKind::Regular
+                    };
+                    crate::compose_pane::SessionFile {
+                        id: fid,
+                        name: val(a, "/name"),
+                        size: a["size"].as_u64().unwrap_or(0),
+                        kind,
+                        picked: None,
+                        raw_bytes: None,
+                        preview: None,
+                    }
+                })
+                .collect();
+            let accounts = self.compose_account_choices();
+            let receiving_provider = match acct_obj.provider.as_str() {
+                "outlook" => crate::pictures::ReceivingProvider::Microsoft,
+                "proton" | "proton-native" => crate::pictures::ReceivingProvider::Proton,
+                _ => crate::pictures::ReceivingProvider::Generic,
+            };
+            crate::compose_pane::open_draft(
+                crate::compose_pane::DraftInit {
+                    account: acct_obj.id.clone(),
+                    account_label: crate::bidi::safe_address(&acct_obj.email),
+                    provider: acct_obj.provider.clone(),
+                    accounts,
+                    can_switch_account: false,
+                    draft_id: (!id.is_empty()).then_some(id),
+                    draft_base,
+                    to,
+                    cc,
+                    bcc,
+                    subject,
+                    body,
+                    has_quote,
+                    quote_summary,
+                    delivery_note,
+                    initial_status: String::new(),
+                    files,
+                    default_rtl: crate::i18n::is_rtl(),
+                    prefilled_init,
+                    receiving_provider,
+                    restored_schedule: scheduled_at,
+                },
+                Some(self),
+            );
+            self.request_visible_avatars();
+            return Ok(());
+        }
+        // Fallback if legacy modal is active (non-compose-pane tests).
+        if self.current().id != acct_obj.id {
+            if let Some(i) = self.accounts.iter().position(|a| a.id == acct_obj.id) {
+                let _ = self.switch_account(i, ui);
+            }
+        }
+        self.draft_base = draft_base;
+        self.editor = crate::compose::Editor::open(&body, &self.draft_base);
+        self.dialog_with_prefilled(
+            ui,
+            "New message",
+            vec![
+                field("To", to),
+                field("Cc", cc),
+                field("Bcc", bcc),
+                field("Subject", subject),
+            ],
+            Some(body),
+            &["Cancel", "Save draft", "Send later", "Send"],
+            prefilled_init,
+        );
+        let pictures = self.editor.pictures();
+        self.compose_files = v["attachmentList"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| ComposeFile {
+                quoted_picture: a["inline"] == true
+                    && !pictures.contains(&val(a, "/id"))
+                    && self.draft_base["quoted"] == true,
+                id: val(a, "/id"),
+                name: val(a, "/name"),
+                size: a["size"].as_u64().unwrap_or(0),
+                picked: None,
+            })
+            .collect();
+        self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
+        ui.set_has_quote(
+            self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true,
+        );
+        ui.set_form_attach(true);
+        self.show_compose_files(ui);
+        self.refresh_recipient_chips(ui);
+        Ok(())
+    }
+
+    /// Handles completion of `undo-send-commit` after an Undo Send countdown expires.
+    pub fn finish_undo_send_commit(
+        &mut self,
+        account: &str,
+        id: &str,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) {
+        if let Ok(v) = &result {
+            if v["notDue"] == true {
+                if let Some(entry) = self
+                    .undo_sends
+                    .iter_mut()
+                    .find(|u| u.account == account && u.id == id)
+                {
+                    entry.committing = false;
+                    if let Some(until) = v["until"].as_i64() {
+                        entry.until = until;
+                    }
+                }
+                self.sync_undo_send_ui(chrono::Utc::now(), ui);
+                return;
+            }
+        }
+        self.undo_sends
+            .retain(|u| !(u.account == account && u.id == id));
+        self.sync_undo_send_ui(chrono::Utc::now(), ui);
+        let provider = self
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .map(|a| a.provider.as_str())
+            .unwrap_or("");
+        match result {
+            Err(err) => {
+                ui.set_status(err.into());
+            }
+            Ok(v) if v["alreadyHandled"] == true || v["notDue"] == true => {}
+            Ok(v) => {
+                if let Some(err) = v["error"].as_str() {
+                    ui.set_status(err.into());
+                } else {
+                    let msg = crate::format_submit_status("send", provider, &v);
+                    if !msg.is_empty() {
+                        ui.set_status(msg.into());
+                    }
+                    if v["undoable"] == true {
+                        ui.set_show_undo(true);
+                    }
+                }
+            }
+        }
+        let _ = self.refresh(ui);
+    }
+
+    /// Clears any pending Undo Send banner entries belonging to a removed account.
+    pub fn drop_undo_sends_for_account(&mut self, account: &str, ui: &Desktop) {
+        self.undo_sends.retain(|u| u.account != account);
+        self.sync_undo_send_ui(chrono::Utc::now(), ui);
     }
 
     /// Asks the user before sending when a Proton recipient's encryption keys
@@ -13138,6 +13583,7 @@ impl Workspace {
                     default_rtl: crate::i18n::is_rtl(),
                     prefilled_init: ComposePrefilledInit::None,
                     receiving_provider: self.receiving_provider(),
+                    restored_schedule: None,
                 },
                 Some(self),
             );

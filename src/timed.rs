@@ -156,7 +156,9 @@ pub(crate) fn checking(draft: &Value) -> bool {
 }
 
 pub(crate) fn schedule_label(draft: &Value) -> String {
-    if checking(draft) {
+    if draft["undoSend"] == true {
+        crate::i18n::tr("Sending…").into()
+    } else if checking(draft) {
         crate::i18n::tr("Checking delivery...").into()
     } else {
         display(&draft["sendAt"])
@@ -178,6 +180,7 @@ pub(crate) fn overdue(draft: &Value, now: i64) -> bool {
         && draft["delivery"].is_null()
         && draft["serverSchedule"].is_null()
         && draft["ruleSend"] != true
+        && draft["undoSend"] != true
         && !checking(draft)
 }
 
@@ -217,6 +220,10 @@ pub(crate) fn clear_schedule(draft: &mut Value) {
             "serverSent",
             "sentAs",
             "protonKeyChanges",
+            "undoSend",
+            "undoSendUntil",
+            "undoScheduledAt",
+            "undoReplyOrder",
         ] {
             fields.remove(key);
         }
@@ -281,6 +288,9 @@ fn deliver(
     let Some(d) = s.timer_draft(account, &id, item)? else {
         return Ok(None);
     };
+    if d["undoSend"] == true {
+        return deliver_undo_send_notice(s, account, d, clock);
+    }
     if d["serverSchedule"].is_string() {
         return s.mail_retries.run(account, &id, clock().timestamp(), || {
             jobs::reconcile_schedule(s, account, d)
@@ -361,6 +371,88 @@ fn deliver(
         crate::i18n::tr("Scheduled message submitted.").into()
     };
     Ok(Some(notice))
+}
+
+/// Executes a pending Undo Send draft once its countdown expires.
+/// Shared by both `undo-send-commit` (UI countdown expiry) and `Clock::mail_due`
+/// (background timer / crash-restart recovery) under the same `timed/{account}` lock.
+pub(crate) fn deliver_undo_send(
+    s: &Store,
+    account: &str,
+    mut d: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Value> {
+    let scheduled_at = d["undoScheduledAt"].as_i64();
+    let reply_order = d["undoReplyOrder"].as_u64();
+    if let Some(fields) = d.as_object_mut() {
+        for key in ["undoSend", "undoSendUntil", "undoScheduledAt", "undoReplyOrder"] {
+            fields.remove(key);
+        }
+    }
+    if let Some(sched_at) = scheduled_at {
+        d["sendAt"] = json!(sched_at);
+        let req = if sched_at > clock().timestamp() {
+            json!({"op": "send", "body": d, "bypassUndo": true})
+        } else {
+            json!({"op": "send", "body": d, "due": true, "bypassUndo": true, "outboxOnTransient": true})
+        };
+        jobs::run_with_clock(s, account, req, clock)
+    } else {
+        if let Some(fields) = d.as_object_mut() {
+            fields.remove("sendAt");
+        }
+        let mut req = json!({
+            "op": "send",
+            "body": d,
+            "due": true,
+            "bypassUndo": true,
+            "outboxOnTransient": true,
+        });
+        if let Some(order) = reply_order {
+            req["replyOrder"] = json!(order);
+        }
+        jobs::run_with_clock(s, account, req, clock)
+    }
+}
+
+fn deliver_undo_send_notice(
+    s: &Store,
+    account: &str,
+    d: Value,
+    clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
+) -> Result<Option<String>> {
+    let subject = crate::bidi::safe_identity(&val(&d, "/subject"));
+    let result = deliver_undo_send(s, account, d, clock)?;
+    if result["scheduled"] == true {
+        return Ok(None);
+    }
+    if result["queued"] == true {
+        return Ok(Some(crate::i18n::tr(
+            "Can't reach the mail server. The message is waiting in the Outbox and Bareed will send it when the connection returns.",
+        )
+        .into()));
+    }
+    if let Some(error) = result["error"].as_str() {
+        return Ok(Some(if result["protonKeyChanged"] == true {
+            crate::i18n::tr1(
+                "\"{}\" is waiting in the Outbox because a recipient's Proton key changed. Open Outbox to review and send.",
+                &subject,
+            )
+        } else if result["certificate"] == true {
+            error.to_owned()
+        } else if result["uncertain"] == true {
+            crate::i18n::tr2(
+                "\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}",
+                &subject,
+                &error,
+            )
+        } else if result["retry"] == true {
+            crate::i18n::tr1("Delivery delayed. Bareed will retry. {}", &error)
+        } else {
+            crate::i18n::tr2("Couldn't send \"{}\". It stays in the Outbox. {}", &subject, &error)
+        }));
+    }
+    Ok(result["notice"].as_str().filter(|n| !n.is_empty()).map(str::to_owned))
 }
 
 /// Tries a message waiting in the Outbox again. A failure that may clear up

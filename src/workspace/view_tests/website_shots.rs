@@ -431,6 +431,7 @@ fn draft(v: &View, rtl: bool, out: &Path, theme: &str) {
             default_rtl: rtl,
             prefilled_init: crate::compose_recipients::ComposePrefilledInit::None,
             receiving_provider: crate::pictures::ReceivingProvider::Generic,
+            restored_schedule: None,
         },
         Some(&v.w),
     );

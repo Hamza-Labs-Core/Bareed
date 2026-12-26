@@ -110,6 +110,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
         default_rtl: false,
         prefilled_init: ComposePrefilledInit::None,
         receiving_provider: ReceivingProvider::Generic,
+        restored_schedule: None,
     }
 }
 
