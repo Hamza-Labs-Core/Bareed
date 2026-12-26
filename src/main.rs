@@ -2100,7 +2100,7 @@ fn workers(
                                     "signature" if v["removed"] == true => i18n::tr("Signature deleted.").to_owned(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
-                                    "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
+                                    "unsubscribe" | "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
                                         _ => i18n::tr("Automatic replies saved.").to_owned(),
@@ -3813,6 +3813,22 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let q = tail.trim().to_lowercase();
         workspace::model(values.iter().filter(|v|v.to_lowercase().contains(&q)).take(4)
             .map(|v|format!("{prefix}{v}").into()).collect())
+    });
+    // Provider settings are fixed destinations selected by the account editor.
+    // Keep the modal open so unsaved list edits survive switching to webmail.
+    let settings_ui = ui.as_weak();
+    ui.on_open_provider_settings(move |url| {
+        let weak = settings_ui.clone();
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            if provider::net::open_link(&url, provider::net::open_browser).is_err() {
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    if ui.get_form() == "Junk email" {
+                        ui.set_status(i18n::tr("Could not open provider settings.").into());
+                    }
+                });
+            }
+        });
     });
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
