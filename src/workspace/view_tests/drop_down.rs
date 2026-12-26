@@ -386,3 +386,45 @@ fn settings_say_which_theme_and_language_are_chosen() {
     }
     v.ui.hide().unwrap();
 }
+
+#[test]
+fn mention_filter_has_a_localized_accessible_action() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let (_guard, v) = filters(lang, false);
+        let asked = asked(&v);
+        let label = crate::i18n::tr_str("Mentions me");
+        let button = Element::find_by_accessible_label(&v.ui, &label).next().expect("mention filter");
+        assert_eq!(button.accessible_checked(), Some(false));
+        button.invoke_accessible_default_action();
+        assert_eq!(asked.borrow().as_slice(), ["Mentions me"]);
+        v.ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn keyboard_selects_a_keyword_without_leaving_search() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let (_guard, mut v) = filters(lang, false);
+        let input = Element::find_by_element_id(&v.ui, "Desktop::search-input").next().unwrap();
+        click_on(&v, &input);
+        v.w.recent_searches.insert("a".into(), vec!["Summer".into()]);
+        v.ui.set_search("from:otis su".into());
+        v.w.show_hints(&v.ui);
+        settled(&v);
+        let picked = std::rc::Rc::new(std::cell::Cell::new(-1));
+        let target = picked.clone();
+        v.ui.on_search_hint(move |action, i| {
+            if action == "pick" {
+                target.set(i);
+            }
+        });
+        key(&v, Key::DownArrow);
+        key(&v, Key::Return);
+        assert_eq!(picked.get(), 0);
+        assert!(v.ui.get_search_focused());
+        v.w.pick_hint(0, &v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.rows(), ["a"]);
+        v.ui.hide().unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 //! Search queries like Outlook's: free text combined with `from:`, `to:`,
 //! `subject:`, `category:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
-//! `is:important`, `folder:`, `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
+//! `is:important`, `is:mentioned`, `folder:`, `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
 //! double quotes: `subject:"quarterly report"`, `"exact phrase"`.
 //! Also `cc:`, `bcc:`, `participants:`, `filename:`, `size:>5mb` and
 //! `received:` (see `search/grammar.rs`). Every term must match; `OR` between
@@ -115,6 +115,12 @@ pub struct Filter {
     pub flagged: bool,
     /// `is:important`: sent with high importance.
     pub important: bool,
+    /// An explicit @handle or @address of this mailbox in the message.
+    pub mentioned: bool,
+    /// Account and representative message, encoded for the search box.
+    pub conversation: Option<String>,
+    /// Resolved by the reader for this mailbox only.
+    pub members: std::collections::HashSet<String>,
     /// Only this folder, by its name or path, whatever folder is shown.
     pub folder: Option<String>,
     /// Received before this day (the day itself excluded), in local time.
@@ -153,6 +159,9 @@ impl Filter {
     pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.raw_indexed.iter()
     }
+    pub fn asks_for_conversation(&self) -> bool {
+        self.conversation.is_some() || self.nested().any(Filter::asks_for_conversation)
+    }
     /// Whether free words are asked for, which are looked for inside files too.
     pub fn searches_words(&self) -> bool {
         !self.words.is_empty() || self.nested().any(Filter::searches_words)
@@ -187,7 +196,7 @@ impl Term {
 }
 pub const KEYS: &[&str] = &[
     "from", "to", "cc", "bcc", "participants", "subject", "body", "filename", "category", "folder", "has", "is", "size",
-    "received", "before", "after",
+    "received", "before", "after", "conversation",
 ];
 /// The key of `OR`, `AND` and an unfinished `NOT`.
 const OPERATOR: &str = "#";
@@ -271,6 +280,24 @@ fn date(key: &str, value: &str) -> Result<NaiveDate, String> {
         })
 }
 
+/// Match whole handles, including aliases. A normal email address, a longer
+/// handle or a handle qualified with someone else's domain is not a mention.
+pub fn mentions_me(text: &str, own: &[String]) -> bool {
+    let text = normalize(text);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '@');
+    text.match_indices('@').any(|(i, _)| {
+        if text[..i].ends_with(part) {
+            return false;
+        }
+        let rest = &text[i + 1..];
+        let token = rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())].trim_end_matches('.');
+        !token.is_empty()
+            && own
+                .iter()
+                .any(|address| token == address || address.split_once('@').is_some_and(|(handle, _)| token == handle))
+    })
+}
+
 /// Parses a search query. Unknown `word:` terms (like "re:" or a web
 /// address) are free text. A known key with nothing after it yet is
 /// skipped, so the list does not flash an error mid-word; a value the key
@@ -312,6 +339,7 @@ impl Filter {
             "filename" => f.filename.push(t.value),
             "size" => grammar::size(&t.value, f)?,
             "received" => grammar::received(&t.value, chrono::Local::now().date_naive(), f)?,
+            "conversation" => f.conversation = Some(t.typed()),
             "folder" => f.folder = Some(t.value),
             "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
@@ -323,7 +351,13 @@ impl Filter {
                 "read" => f.read = Some(true),
                 "flagged" | "starred" => f.flagged = true,
                 "important" => f.important = true,
-                other => return Err(i18n::tr1("is: takes is:unread, is:read, is:flagged or is:important, not \"{}\".", &other)),
+                "mentioned" => f.mentioned = true,
+                other => {
+                    return Err(i18n::tr1(
+                        "is: takes is:unread, is:read, is:flagged, is:important or is:mentioned, not \"{}\".",
+                        &other,
+                    ))
+                }
             },
             "before" => f.before = Some(date("before", &t.value)?),
             "after" => f.after = Some(date("after", &t.value)?),
@@ -362,7 +396,7 @@ pub fn shown(query: &str, today: NaiveDate) -> Shown {
     let has = |k: &str, values: &[&str]| ts.iter().any(|t| t.key == k && values.contains(&t.value.as_str()));
     let read = ts.iter().rev().find(|t| t.key == "is" && matches!(t.value.as_str(), "read" | "unread"));
     let after = ts.iter().rev().find(|t| t.key == "after").map(|t| t.value.clone());
-    let before = ts.iter().any(|t| t.key == "before");
+    let before = ts.iter().any(|t| matches!(t.key.as_str(), "before" | "received"));
     let date = match (after, before) {
         (None, false) => "Any time".to_owned(),
         (Some(a), false) => DATES
@@ -395,6 +429,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         }
     };
     match choice {
+        "Mentions me" => toggle(&mut ts, asks(query, "is", "mentioned"), "is", &["mentioned"], "is:mentioned"),
         "Important" => toggle(&mut ts, asks(query, "is", "important"), "is", &["important"], "is:important"),
         "Clear filters" => return String::new(),
         c if c.starts_with("Remove:") => {
@@ -424,7 +459,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
             return text + &key + ":";
         }
         c if DATES.contains(&c) => {
-            leave_out(&mut ts, |t| t.key == "after" || t.key == "before");
+            leave_out(&mut ts, |t| matches!(t.key.as_str(), "after" | "before" | "received"));
             if let Some(d) = date_start(c, today) {
                 ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), raw_value: String::new(), value: String::new() });
             }
@@ -497,6 +532,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
                 ("subject", _) => i18n::tr1("Subject: {}", &typed),
                 ("body", _) => i18n::tr1("In the text: {}", &typed),
                 ("category", _) => i18n::tr1("Category: {}", &typed),
+                ("conversation", _) => i18n::tr("This conversation").to_owned(),
                 ("folder", _) => i18n::tr1("Folder: {}", &typed),
                 // On its own, or an Arabic line turns the parts of a day around.
                 ("after", _) => i18n::tr1("From day: {}", &crate::bidi::isolate_ltr(&typed)),
@@ -508,6 +544,7 @@ pub fn chips(query: &str) -> Vec<(usize, String)> {
                 ("is", "unread") => i18n::tr("Unread").to_owned(),
                 ("is", "read") => i18n::tr("Read").to_owned(),
                 ("is", "flagged" | "starred") => i18n::tr("Flagged").to_owned(),
+                ("is", "mentioned") => i18n::tr("Mentions me").to_owned(),
                 ("is", "important") => i18n::tr("Important").to_owned(),
                 _ => typed.clone(),
             };
@@ -548,6 +585,16 @@ pub fn typing(query: &str) -> (String, String) {
     terms(query).pop().map(|t| (t.key, t.value)).unwrap_or_default()
 }
 
+/// Only complete plain words from this account's history are offered.
+/// Keep the original spelling and never turn a field or operator into a word.
+pub fn keyword_hints(query: &str, prefix: &str) -> impl Iterator<Item = String> {
+    let prefix = prefix.to_owned();
+    terms(query)
+        .into_iter()
+        .filter(move |t| t.key.is_empty() && t.value != prefix && t.value.starts_with(&prefix) && t.raw.chars().all(char::is_alphanumeric))
+        .map(|t| t.raw)
+}
+
 /// The query with the term being typed finished as `key:value`; with no
 /// value, as `key:` to type one after.
 pub fn finish(query: &str, key: &str, value: &str) -> String {
@@ -555,7 +602,13 @@ pub fn finish(query: &str, key: &str, value: &str) -> String {
     if typing(query) != Default::default() {
         ts.pop();
     }
-    ts.push(Term { raw: term_text(key, value), key: key.into(), raw_value: String::new(), value: String::new() });
+    let raw = if key.is_empty() { value.to_owned() } else { term_text(key, value) };
+    ts.push(Term {
+        raw,
+        key: key.into(),
+        raw_value: String::new(),
+        value: String::new(),
+    });
     joined(&ts)
 }
 
@@ -675,6 +728,27 @@ mod tests {
     }
 
     #[test]
+    fn mentions_are_complete_handles_or_addresses() {
+        let own = vec!["me@x.test".into(), "sales.team@x.test".into(), "علي@x.test".into()];
+        for text in ["Hi @ME!", "(@sales.team)", "مرحبا @علي،", "@me@x.test."] {
+            assert!(mentions_me(text, &own), "{text}");
+        }
+        for text in [
+            "email@me",
+            "@me2",
+            "@me-other",
+            "@me@other.test",
+            "@me@x.test.evil",
+            "@sales",
+            "@@me",
+        ] {
+            assert!(!mentions_me(text, &own), "{text}");
+        }
+        assert!(parse("NOT is:mentioned").unwrap().asks_for_me());
+        assert!(parse("is:mentioned OR is:read").unwrap().asks_for_me());
+    }
+
+    #[test]
     fn suggestions_finish_the_term_being_typed() {
         assert_eq!(typing("plan An"), (String::new(), "an".into()));
         assert_eq!(typing("plan from:\"An L"), ("from".into(), "an l".into()));
@@ -721,6 +795,15 @@ mod tests {
         // An unclosed quote runs to the end of the query.
         assert_eq!(parse(r#"subject:"half typed"#).unwrap().subject, ["half typed"]);
         assert_eq!(parse("   ").unwrap(), Filter::default());
+    }
+
+    #[test]
+    fn presets_replace_typed_ranges_without_losing_other_filters() {
+        let today = day("2026-03-30");
+        let q = "from:ann received:2026-02-01..2026-02-28 is:mentioned";
+        assert_eq!(shown(q, today).date, "Custom dates");
+        assert_eq!(apply(q, "Any time", today), "from:ann is:mentioned");
+        assert_eq!(apply(q, "Last 7 days", today), "from:ann is:mentioned after:2026-03-24");
     }
 
     #[test]
