@@ -3896,7 +3896,15 @@ impl Store {
             email: val(&config, "/email"),
             display_name: val(&config, "/displayName"),
             provider: val(&config, "/provider"),
-            folders: config.get("folders").cloned().unwrap_or_else(|| json!(folders())),
+            folders: config.get("folders").cloned().unwrap_or_else(|| {
+                json!([
+                    {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                    {"id": "Sent", "name": "Sent", "kind": "sent"},
+                    {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                    {"id": "Archive", "name": "Archive", "kind": "archive"},
+                    {"id": "Trash", "name": "Trash", "kind": "trash"}
+                ])
+            }),
             aliases,
         };
 
@@ -3988,7 +3996,13 @@ impl Store {
                     let archive_folders = if payload.account.folders.is_array() {
                         payload.account.folders.clone()
                     } else {
-                        json!(folders())
+                        json!([
+                            {"id": "Inbox", "name": "Inbox", "kind": "inbox"},
+                            {"id": "Sent", "name": "Sent", "kind": "sent"},
+                            {"id": "Drafts", "name": "Drafts", "kind": "drafts"},
+                            {"id": "Archive", "name": "Archive", "kind": "archive"},
+                            {"id": "Trash", "name": "Trash", "kind": "trash"}
+                        ])
                     };
                     let email = if payload.account.email.is_empty() {
                         "Local Archive".to_owned()

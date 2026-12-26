@@ -8252,7 +8252,9 @@ impl Workspace {
                     return Err(crate::i18n::tr("Select an account first.").into());
                 };
                 self.settings_account = acc.id.clone();
-                let backups_dir = self.store.root.join("backups");
+                let backups_dir = crate::DB
+                    .with(|db| db.borrow().as_ref().map(|s| s.root.join("backups")))
+                    .unwrap_or_else(|| std::env::temp_dir().join("bareed-backups"));
                 let _ = std::fs::create_dir_all(&backups_dir);
                 let default_path = backups_dir
                     .join(crate::backup::default_backup_filename(&acc.email))
@@ -9318,7 +9320,9 @@ impl Workspace {
                         .find(|a| a.id == account)
                         .map(|a| a.email.clone())
                         .unwrap_or_default();
-                    let backups_dir = self.store.root.join("backups");
+                    let backups_dir = crate::DB
+                        .with(|db| db.borrow().as_ref().map(|s| s.root.join("backups")))
+                        .unwrap_or_else(|| std::env::temp_dir().join("bareed-backups"));
                     let _ = std::fs::create_dir_all(&backups_dir);
                     let default_path = backups_dir
                         .join(crate::backup::default_backup_filename(&email))
