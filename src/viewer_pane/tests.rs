@@ -724,3 +724,67 @@ fn quick_print_sends_every_page_and_calls_the_job_off_when_one_fails() {
     assert_eq!(print_to(job, |mut each| Ok((usize::from(each(page(4, 2))), false))), Ok((1, false)));
     assert_eq!(sent("a.pdf", 1, false), i18n::tr1("Sent {} to the printer.", &crate::bidi::isolate_auto("a.pdf")));
 }
+
+#[test]
+fn a_preview_in_its_own_window_follows_theme_and_direction_at_once() {
+    use maktab_kit::{
+        settings::Look,
+        shared::{Language, Theme},
+    };
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    let _ = slint::platform::set_platform(Box::new(Headless));
+    let ui = Desktop::new().unwrap();
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    let queues = WorkQueues { inspect: tx.clone(), sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), toggles: tx };
+    install(&ui, queues);
+    let window = FileWindow::new().unwrap();
+    let shown = Surface::new(7, Some(window.clone_strong()), source("a", "m", "one.pdf"), 1);
+    SURFACES.with(|s| s.borrow_mut().push(shown));
+    let look = |theme, dark, language| Look {
+        dark,
+        rtl: language == Language::Arabic,
+        page: 1,
+        language,
+        theme,
+        saved: true,
+    };
+    crate::show_look(&ui, &look(Theme::Light, false, Language::English), None);
+    assert!(!window.get_dark());
+
+    crate::show_look(&ui, &look(Theme::Dark, true, Language::Arabic), None);
+    assert!(window.get_dark());
+    // A BAREED_LANG of the machine must not decide this test.
+    if i18n::select_language_pref(None, "ar").2.is_none() {
+        assert!(window.get_rtl());
+    }
+
+    // "Save as" is open over the window: it stays until that ends.
+    let own = Surface::new(8, FileWindow::new().ok(), source("a", "m", "two.pdf"), 2);
+    SURFACES.with(|s| s.borrow_mut().push(own));
+    with_surface(8, |s| s.panel = true);
+    assert!(!close(8));
+    assert!(with_surface(8, |_| ()).is_some());
+    panel_ended(8);
+    assert!(with_surface(8, |_| ()).is_none());
+    // The closed window is dropped a moment later: here, not with the thread.
+    slint::platform::update_timers_and_animations();
+    // Without a request to close, it stays also after that.
+    with_surface(7, |s| s.panel = true);
+    panel_ended(7);
+    assert!(with_surface(7, |_| ()).is_some());
+
+    // With the system's theme, the answer that came with the look counts,
+    // also when only that has changed.
+    for dark in [false, true, false] {
+        crate::show_look(&ui, &look(Theme::System, dark, Language::Arabic), None);
+        assert_eq!((ui.get_dark(), window.get_dark()), (dark, dark));
+    }
+    SURFACES.with(|s| s.borrow_mut().clear());
+}

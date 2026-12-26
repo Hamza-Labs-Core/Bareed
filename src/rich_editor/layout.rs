@@ -756,6 +756,21 @@ impl EditorLayout {
         });
     }
 
+    /// Moves the caret line by line until it is `height` further up or down, or at the
+    /// first or last line (`Page Up` / `Page Down`).
+    pub fn move_page(&mut self, doc: &mut RichDocument, down: bool, height: f32, extend: bool) {
+        let from = self.caret_rect(doc.selection.focus).y;
+        // The bound is only for a layout that would go round in circles.
+        for _ in 0..1000 {
+            let before = doc.selection.focus;
+            self.move_vertical(doc, down, extend);
+            let moved = (self.caret_rect(doc.selection.focus).y - from).abs();
+            if doc.selection.focus == before || moved >= height {
+                return;
+            }
+        }
+    }
+
     /// Moves to the visual start or end of the current wrapped line (`Home` / `End`).
     pub fn move_line_edge(&mut self, doc: &mut RichDocument, end: bool, extend: bool) {
         self.preferred_x = None;
@@ -873,12 +888,16 @@ impl EditorLayout {
                 } else {
                     bl.content_x - LIST_GUTTER
                 };
+                let (top, height) = bl.layout.lines().next().map_or((0.0, bl.height), |line| {
+                    let m = line.metrics();
+                    (m.block_min_coord, (m.block_max_coord - m.block_min_coord).max(16.0))
+                });
                 out.decor.push(PaintDecor {
                     kind: DecorKind::ListMarker,
                     x: marker_x,
-                    y: bl.y,
+                    y: bl.y + top,
                     w: LIST_GUTTER - 4.0,
-                    h: 20.0,
+                    h: height,
                     text: bl.marker.clone(),
                     color: None,
                     rtl: bl.rtl,
@@ -988,6 +1007,8 @@ impl EditorLayout {
                 let lm = line.metrics();
                 let line_y = bl.y + code_top + lm.block_min_coord;
                 let line_h = (lm.block_max_coord - lm.block_min_coord).max(16.0);
+                let mut previous = None;
+                let mut clusters = None;
                 for item in line.items() {
                     match item {
                         PositionedLayoutItem::InlineBox(ibox) => {
@@ -1006,10 +1027,32 @@ impl EditorLayout {
                         }
                         PositionedLayoutItem::GlyphRun(grun) => {
                             let run = grun.run();
-                            let range = run.text_range();
-                            let raw_slice = block.text.get(range.clone()).unwrap_or("");
-                            if raw_slice.is_empty() || raw_slice == OBJECT_REPLACEMENT.to_string() {
-                                continue;
+                            // A shaped run can span several brushes. Consume its clusters in
+                            // visual order once, retaining Parley's advances for spaces. Slint
+                            // reshapes each Text independently and otherwise reorders neutral
+                            // spaces at bidi boundaries (for example on either side of "10").
+                            if previous.as_ref() != Some(&run.text_range()) {
+                                previous = Some(run.text_range());
+                                clusters = Some(run_clusters(run).into_iter().peekable());
+                            }
+                            let clusters = clusters.as_mut().unwrap();
+                            let mut x = bl.content_x + grun.offset();
+                            let mut text_x = None;
+                            let mut text_end = x;
+                            let mut start = run.text_range().end;
+                            let mut end = run.text_range().start;
+                            while let Some((cluster, _)) = clusters
+                                .next_if(|(_, style)| style.is_none_or(|s| s == grun.style_index()))
+                            {
+                                let bytes = cluster.text_range();
+                                let slice = &block.text[bytes.clone()];
+                                if !slice.trim().is_empty() && !slice.starts_with(OBJECT_REPLACEMENT) {
+                                    text_x.get_or_insert(x);
+                                    text_end = x + cluster.advance();
+                                    start = start.min(bytes.start);
+                                    end = end.max(bytes.end);
+                                }
+                                x += cluster.advance();
                             }
                             let brush_id = grun.style().brush.0;
                             let style: InlineStyle = if doc.plain_text_mode || brush_id == 0 {
@@ -1030,9 +1073,6 @@ impl EditorLayout {
                             let is_link = style.link.is_some();
                             let underline = style.underline || is_link;
                             let strikethrough = style.strikethrough;
-
-                            // Preserve Arabic cursive joining across mid-word style splits via ZWJ.
-                            let display_text = preserve_arabic_joining(&block.text, range.start, range.end);
 
                             if let Some(bg) = style.highlight {
                                 out.decor.push(PaintDecor {
@@ -1071,16 +1111,24 @@ impl EditorLayout {
                                 });
                             }
 
+                            let Some(text_x) = text_x else { continue };
+                            let display_text = preserve_arabic_joining(&block.text, start, end);
                             out.runs.push(PaintTextRun {
-                                x: run_x,
+                                x: text_x,
                                 y: line_y,
-                                w: run_w + 2.0,
+                                w: (text_end - text_x).max(1.0),
                                 h: line_h,
                                 text: display_text,
-                                font_family: if code {
-                                    "Courier New".to_owned()
-                                } else {
-                                    style.font_family.unwrap_or_default()
+                                // Slint otherwise inherits the UI font, whose wider glyphs
+                                // can be clipped inside the run measured by Parley.
+                                font_family: {
+                                    use skrifa::{string::StringId, MetadataProvider};
+                                    let font = run.font();
+                                    skrifa::FontRef::from_index(font.data.data(), font.index)
+                                        .ok()
+                                        .and_then(|face| face.localized_strings(StringId::FAMILY_NAME).english_or_first())
+                                        .map(|name| name.to_string())
+                                        .unwrap_or_else(|| style.font_family.unwrap_or_default())
                                 },
                                 font_size,
                                 bold,
@@ -1110,6 +1158,27 @@ impl EditorLayout {
         }
         self.blocks.len().saturating_sub(1)
     }
+}
+
+/// The clusters of `run` in visual order, each with the style its glyphs are drawn in, as
+/// Parley splits a run into glyph runs: joined letters («لا», "ffi") are one glyph and take
+/// the first letter's style even where a style boundary falls inside them. `None` is for
+/// text without glyphs, which belongs to no glyph run and goes with whichever is being read.
+fn run_clusters<'a, B: parley::Brush>(run: &parley::Run<'a, B>) -> Vec<(parley::Cluster<'a, B>, Option<u16>)> {
+    let mut style = None;
+    let mut out: Vec<_> = run
+        .clusters()
+        .map(|c| {
+            if !c.is_ligature_continuation() {
+                style = c.glyphs().next().map(|_| c.style_index());
+            }
+            (c, style)
+        })
+        .collect();
+    if run.is_rtl() {
+        out.reverse();
+    }
+    out
 }
 
 /// Inserts U+200D (ZWJ) at the edges of a visual run if a style boundary split

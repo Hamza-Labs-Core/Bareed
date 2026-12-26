@@ -884,7 +884,7 @@ mod tests {
         let decoy = target.path().join(format!("{PRINT_PREFIX}0123456789abcdef0123456789abcdef{PRINT_SUFFIX}"));
         std::fs::write(&decoy, b"do not delete").unwrap();
         let junction = jroot.path().join("Print");
-        let status = std::process::Command::new("cmd")
+        let status = maktab_kit::update::command_without_console("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&junction)
             .arg(target.path())

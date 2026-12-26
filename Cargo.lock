@@ -235,9 +235,9 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ammonia"
-version = "4.2.6"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ff51a816ac1c26ca15222a619c97b5a88a6b5ffc6884d3c4fdd72bb210b7be"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.58"
+version = "0.6.88"
 dependencies = [
  "ammonia",
  "arboard",
@@ -647,6 +647,7 @@ dependencies = [
  "html5ever",
  "i-slint-backend-testing",
  "i-slint-common",
+ "i-slint-core",
  "iana-time-zone",
  "idna",
  "image",
@@ -694,7 +695,6 @@ dependencies = [
  "slint-build",
  "subtle",
  "tao",
- "tar",
  "tempfile",
  "tracing",
  "tray-icon",
@@ -705,6 +705,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "vtable",
  "wathaeq-core",
  "wathaeq-render",
  "webpki-roots",
@@ -4723,10 +4724,29 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.5.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.5.0#579a64db0e09cc187afad6777a0120cce651f42d"
+version = "0.9.44"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.44#5be4b3139f6f9d7a8adde1299dc2369a39e58b5b"
 dependencies = [
+ "ed25519-dalek",
+ "flate2",
+ "getrandom 0.3.4",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "slint",
+ "tar",
+ "tempfile",
+ "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "ureq",
+ "url",
+ "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -5831,7 +5851,7 @@ dependencies = [
  "aes-gcm",
  "aes-kw",
  "argon2",
- "base64 0.23.1",
+ "base64 0.22.1",
  "bitfields",
  "block-padding 0.4.2",
  "blowfish 0.10.0",
@@ -9086,7 +9106,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -9764,6 +9784,7 @@ dependencies = [
  "tar",
  "tempfile",
  "windows-sys 0.61.2",
+ "x11rb",
  "zeroize",
 ]
 

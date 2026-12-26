@@ -355,7 +355,7 @@ fn deliver(
             error.to_owned()
         } else if result["permanent"] == true {
             crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
-        } else if result["retry"] == true {
+        } else if result["retry"] == true || result["neverLeft"] == true {
             crate::i18n::tr1("Scheduled delivery delayed. Bareed will retry. {}", &error)
         } else {
             crate::i18n::tr1("Scheduled message may have been sent. Check Drafts and Sent. {}", &error)
@@ -480,7 +480,7 @@ fn outbox_send(
         ))
     } else if result["retry"] == true {
         None
-    } else if result["uncertain"] == true {
+    } else if result["uncertain"] == true && result["neverLeft"] != true {
         Some(crate::i18n::tr2("\"{}\" may have been sent. It stays in the Outbox: check Sent before resending. {}", &subject, &error))
     } else {
         Some(crate::i18n::tr2("Couldn't send \"{}\". It stays in the Outbox. {}", &subject, &error))

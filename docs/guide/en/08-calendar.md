@@ -1,0 +1,76 @@
+# Calendar
+
+Open **Calendar** with <kbd>Ctrl+2</kbd>.
+
+Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. With any other account, or without an account, events are only on this computer. Removing the account deletes the events made in it. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
+
+## Change the view
+
+- Choose **Day**, **Work week**, **Week**, **Month** or **Agenda**, or press <kbd>1</kbd> to <kbd>5</kbd>.
+- **Today** (<kbd>T</kbd>) returns to today. **Previous period** and **Next period** step back and forward.
+- The left and right arrow keys move one day. The up and down arrow keys move one week.
+- Click a day in the small month calendar to go to it. Its year picker goes to any month of any year.
+
+**Agenda** lists what is coming up. Choose **Load 30 more days** to see more.
+
+## Show or hide a calendar
+
+Under **Calendars**, click a calendar to show or hide its events. A hidden calendar still reminds you of its events.
+
+The bell beside a calendar turns its reminders on or off. A struck-through bell means they are off. Calendars you had hidden before version 0.6.67 start with their reminders off.
+
+**On this computer** holds the events you made without an account. They stay in view beside the account's events, and only on this computer. With a Microsoft account, you can add another one there: choose it as the **Calendar** of a new event.
+
+## Add an event
+
+1. Press <kbd>Ctrl+N</kbd>, choose **New event**, or click a time slot.
+2. Fill in **Subject**, **Start date (YYYY-MM-DD)**, **Starts (HH:MM)**, **End date (YYYY-MM-DD)**, **Ends (HH:MM)** and **Location**.
+3. Choose **All day** for an event without a time.
+4. Choose a **Reminder**.
+5. To invite people, type addresses in **Invite people (email addresses, separated by commas)**. Bareed sends them the invitation, and tells them when you change or delete the event. This needs a connected mailbox.
+6. With more than one calendar you can write to, choose the **Calendar**.
+7. Choose **Save**.
+
+To change an event, double-click it, or select it and choose **Edit**. Press <kbd>Delete</kbd> to delete it. Bareed asks first, and you cannot undo it.
+
+### Repeating events
+
+Bareed shows repeating events from your account, but cannot make, change, delete or answer them. Use your calendar on the web for that.
+
+## Invitations
+
+Open the invitation email. Above the message, Bareed shows when and where the meeting is, who organizes it, and what is already in your calendar at that time.
+
+- Choose **Accept**, **Tentative** or **Decline**. You can add a **Comment (optional)**, and choose whether to send a response to the organizer.
+- Choose **Propose new time** to suggest another time. The organizer decides.
+- You can also answer from the event in the calendar.
+
+This works with every mailbox. With Gmail, IMAP and Proton, Bareed sends your answer by email from the address that was invited, and keeps the meeting in a calendar on this computer. It does not appear in your calendar on the web. When you are offline, the answer waits in the **Outbox**.
+
+When the organizer changes a meeting, answer the new invitation to update your calendar. When they cancel it, open that email and choose **Remove from calendar**. Bareed never changes your calendar before you choose.
+
+Above the message you also see how often the meeting repeats and who else is invited. Bareed warns you there when:
+
+- Someone other than the organizer sent the invitation.
+- The meeting repeats in a way that Bareed can't show. Only its first date then goes into your calendar.
+- Your Proton account can't send from the address that was invited. Proton sends from the first address of the account only. You can still answer without a response to the organizer.
+
+If the mail server takes your invitation for some people and not for others, Bareed keeps the event and tells you. When you save the event again, everyone gets an update of the same meeting.
+
+## Invitations from people you don't know
+
+Bareed keeps these out of your calendar and out of reminders until you answer. A bar offers **Review**. In the list, choose **Accept**, **Tentative** or **Decline**. Nothing changes on the server before you choose.
+
+## Reminders
+
+A reminder shows as a system notification and in a list in the window. Choose **Dismiss** for one, or **Dismiss all**. Reminders show only while Bareed is open.
+
+## Categories and printing
+
+- **Categorize** adds a color category to an event.
+- **Print** (<kbd>Ctrl+P</kbd>) offers **Selected day** or **Selected week**. The page opens in your browser. Print it from there.
+
+## Dates
+
+- In English, the week starts on Monday. In Arabic, it starts on Sunday.
+- To show Hijri dates, open **Settings** > **Language** and turn on **Hijri dates (Umm al-Qura)**.

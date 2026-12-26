@@ -204,7 +204,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     use std::{
         io::Read,
         net::TcpListener,
-        process::{Child, Command},
+        process::Child,
         thread,
         time::Duration,
     };
@@ -236,7 +236,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let store = Store::open(tmp.path()).unwrap();
+    let store = Store::open_for_native_window(tmp.path()).unwrap();
     store.connect_account(json!({"email":"fixture@example.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
         "imapPort":listener.local_addr().unwrap().port(),"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"fixture","password":"fixture","folders":[]})).unwrap();
     drop(store);
@@ -250,7 +250,7 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
         .find(|exe| exe.parent().is_some_and(|d| d.ends_with("release")) && exe.is_file())
         .expect("Build the release executable first");
     let mut app = FixtureProcess(
-        Command::new(exe)
+        maktab_kit::update::command_without_console(exe)
             .arg("--data-dir")
             .arg(tmp.path())
             .spawn()
@@ -1483,6 +1483,121 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     );
 }
 
+/// Contact photos are off, so nothing else asks for the message's headers.
+#[test]
+fn downloaded_outlook_files_are_searched_without_contact_photos() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-1/attachments" | "/v1.0/me/messages/remote-2/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"contract.txt","size":8}]})),
+        ("GET", "/v1.0/me/messages/remote-1/attachments/a" | "/v1.0/me/messages/remote-2/attachments/a") =>
+            (200, json!({"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="})),
+        ("GET", "/v1.0/me/messages/remote-1") => (200, json!({"id":"remote-1","internetMessageHeaders":[]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.set_show_contact_photos(false).unwrap();
+    let id = outlook_account(&s, &url);
+    let found = || {
+        let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
+        crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
+        let query = crate::search::parse("zeppelin").unwrap();
+        let (rows, missing) = s.search_mail_sorted(&id, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
+        (rows.into_iter().map(|r| r.id).collect::<Vec<_>>(), missing.unjudged)
+    };
+    for (local, remote) in [("m1", "remote-1"), ("m2", "remote-2")] {
+        let mut m = mail("Contract");
+        m["hasAttachments"] = json!(true);
+        m["remote"] = json!(remote);
+        s.ingest(&id, local, m, &[]).unwrap();
+    }
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    assert_eq!(found(), (vec!["m1".to_owned()], false));
+    // The headers do not come: the files are here, and the search says so.
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m2"})).unwrap();
+    assert!(s.record(&id, "Mail", "m2").unwrap()["attachments"].is_array());
+    assert_eq!(found(), (vec!["m1".to_owned()], true));
+    // No photo is asked for.
+    assert!(log.lock().unwrap().iter().all(|call| !format!("{call:?}").contains("photo")));
+}
+
+/// The headers may never come, or Bareed may close before they do.
+#[test]
+fn downloaded_outlook_files_are_kept_before_the_headers_are_asked_for() {
+    let place = Arc::new(std::sync::OnceLock::<(std::sync::Weak<Store>, String)>::new());
+    let kept = Arc::new(std::sync::Mutex::new(vec![]));
+    let (asked, seen) = (place.clone(), kept.clone());
+    let (url, _log) = graph_fixture(move |method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"contract.txt","size":8}]})),
+        ("GET", "/v1.0/me/messages/remote-1/attachments/a") =>
+            (200, json!({"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="})),
+        ("GET", "/v1.0/me/messages/remote-1") => {
+            let (store, account) = asked.get().unwrap();
+            let msg = store.upgrade().unwrap().record(account, "Mail", "m1").unwrap();
+            seen.lock().unwrap().push(val(&msg, "/attachments/0/name"));
+            graph_error(404, "ErrorItemNotFound")
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let id = outlook_account(&s, &url);
+    place.set((Arc::downgrade(&s), id.clone())).unwrap();
+    let mut m = mail("Contract");
+    m["hasAttachments"] = json!(true);
+    m["remote"] = json!("remote-1");
+    s.ingest(&id, "m1", m, &[]).unwrap();
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    assert_eq!(*kept.lock().unwrap(), ["contract.txt"]);
+}
+
+/// Files downloaded with an earlier version, whose messages nobody opens.
+#[test]
+fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
+    let remotes: Vec<String> = (10..22).map(|n| format!("g{n}")).collect();
+    let (url, log) = graph_mailbox(
+        remotes.iter().map(|id| graph_mail(id)).collect(),
+        |_| vec![],
+        |method, id, _, _| match method {
+            "GET" if id != "g10" => (200, json!({"id":id,"internetMessageHeaders":[]})),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, &url);
+    // The messages whose headers one more sync asks for.
+    let sync = || -> Vec<String> {
+        log.lock().unwrap().clear();
+        jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
+        let calls: Vec<Call> = log.lock().unwrap().iter().map(call_of).collect();
+        calls
+            .into_iter()
+            .filter(|c| c.0 == "GET" && c.2.contains("internetMessageHeaders"))
+            .filter_map(|c| c.1.strip_prefix("/v1.0/me/messages/").map(str::to_owned))
+            .collect()
+    };
+    assert!(sync().is_empty(), "no files wait");
+    for remote in &remotes {
+        let local = s.remote_id(&account, remote).unwrap().unwrap();
+        let files = json!([{"name":"contract.txt","contentType":"text/plain","contentBytes":"emVwcGVsaW4="}]);
+        s.set_attachments(&account, &local, remote, files, json!([])).unwrap();
+    }
+    let mut asked = sync();
+    assert_eq!(asked.len(), 10);
+    asked.extend(sync());
+    asked.sort();
+    assert_eq!(asked, remotes);
+    // The one that did not come is not asked for again at once.
+    assert!(sync().is_empty());
+    let plain = |_: crate::viewers::Kind, _: &str, bytes: Vec<u8>| Ok((String::from_utf8(bytes).unwrap(), crate::viewers::reading::Rest::All));
+    crate::file_search::round(&|| Some(&s), &plain, &|| (), &|| false).unwrap();
+    let query = crate::search::parse("zeppelin").unwrap();
+    let (rows, missing) = s.search_mail_sorted(&account, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
+    assert_eq!((rows.len(), missing.unjudged), (11, true));
+}
+
 #[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
@@ -1830,7 +1945,7 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"item","kind":"calendar","body":{"title":"Party","start":"2026-12-19T09:00:00Z",
         "end":"2026-12-19T10:00:00Z","attendees":"ann@x.test"}}))
     .unwrap_err();
-    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    assert!(err.to_string().contains("connected mailbox"), "{err}");
     // Removing the mailbox forgets its calendars and choices.
     jobs::execute(&s, &id, json!({"op":"remove-account"})).unwrap();
     assert!(s.calendars(&id).unwrap().is_empty() && s.hidden_calendars(&id).unwrap().is_empty());
@@ -1842,7 +1957,7 @@ fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
         ("POST", "/v1.0/me/events/busy/accept") => graph_error(503, "ServiceUnavailable"),
         ("POST", p) if p.starts_with("/v1.0/me/events/") => (202, Value::Null),
         ("GET", "/v1.0/me/messages/msg-r") => {
-            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id)");
+            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)");
             (200, json!({"@odata.type":"#microsoft.graph.eventMessageRequest","meetingMessageType":"meetingRequest","id":"msg-r","event":{"id":"inv-2"}}))
         }
         ("GET", "/v1.0/me/messages/plain") => (200, json!({"id":"plain"})),
@@ -1897,7 +2012,7 @@ fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
     log.lock().unwrap().clear();
     assert!(jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"busy","response":"maybe"}})).is_err());
     let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"rsvp","body":{"event":"x","response":"accept"}})).unwrap_err();
-    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    assert!(err.to_string().contains("meeting invitation"), "{err}");
     assert_eq!(log.lock().unwrap().len(), 0, "nothing reached Microsoft");
 }
 
@@ -2099,18 +2214,18 @@ fn editing_attendees_keeps_optional_and_resource_people_as_they_were() {
 }
 
 #[test]
-fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidden_calendars() {
+fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_silent_calendars() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let tmp = tempfile::tempdir().unwrap();
     let s = Arc::new(Store::open(tmp.path()).unwrap());
     let here = crate::calendar::LOCAL;
     let account = outlook_account(&s, "http://127.0.0.1:9");
-    // Due now, but in a calendar switched off: no reminder.
-    s.save_item(&account, "calendar", json!({"id":"party","subject":"Hidden party","calendarId":"fam","isReminderOn":true,"reminderMinutesBeforeStart":15,
+    // Due now, but in a calendar with its reminders off: no reminder.
+    s.save_item(&account, "calendar", json!({"id":"party","subject":"Silent party","calendarId":"fam","isReminderOn":true,"reminderMinutesBeforeStart":15,
         "start":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"},
         "end":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(65)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"}}))
     .unwrap();
-    s.show_calendar(&account, "fam", false).unwrap();
+    s.remind_of_calendar(&account, "fam", false).unwrap();
     let add = |title: &str| {
         let start = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:00Z").to_string();
         let end = (chrono::Utc::now() + chrono::Duration::minutes(70)).format("%Y-%m-%dT%H:%M:00Z").to_string();
@@ -2142,9 +2257,10 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
-    // Switching the calendar back on reminds for it.
-    s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
+    // Switching its reminders back on reminds for it, hidden as it is.
+    s.show_calendar(&account, "fam", false).unwrap();
+    s.remind_of_calendar(&account, "fam", true).unwrap();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Silent party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
@@ -2234,13 +2350,15 @@ fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_w
     assert_eq!((val(&second, "/calendarId"), val(&second, "/calendarName")), ("only".into(), "Calendar".into()));
     assert_eq!(writes(&log)[0].1, "/v1.0/me/calendars/only/events");
     assert!(!log.lock().unwrap().iter().any(|r| call_of(r).1 == "/v1.0/me/calendar"), "the stored list was enough");
-    // Switching that calendar off hides the event's reminder.
+    // Hiding that calendar keeps its reminders; they have a switch of their own.
     let reminders = |s: &Store| {
-        let hidden = s.hidden_calendars(&id).unwrap();
-        crate::reminders::account_reminders(&chrono::Utc, &id, &s.events(&id).unwrap(), &hidden).into_iter().map(|d| d.subject).collect::<Vec<_>>()
+        let silent = s.silent_calendars(&id).unwrap();
+        crate::reminders::account_reminders(&chrono::Utc, &id, &s.events(&id).unwrap(), &silent).into_iter().map(|d| d.subject).collect::<Vec<_>>()
     };
     assert!(reminders(&s).contains(&"Second".to_owned()));
     s.show_calendar(&id, "only", false).unwrap();
+    assert!(reminders(&s).contains(&"Second".to_owned()));
+    jobs::execute(&s, &id, json!({"op":"calendar-reminders","body":{"id":"only","on":false}})).unwrap();
     assert!(!reminders(&s).contains(&"Second".to_owned()));
     assert_eq!(crate::jobs::default_calendar(&[json!({"id":"a","canEdit":true}), json!({"id":"b","canEdit":true,"isDefaultCalendar":true})]), "b");
     assert_eq!(crate::jobs::default_calendar(&[json!({"id":"a","canEdit":true}), json!({"id":"b","canEdit":true})]), "", "no way to tell");
@@ -2250,7 +2368,7 @@ fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_w
 fn opened_messages_that_may_be_invitations_are_confirmed_with_microsoft_and_the_answer_is_kept() {
     let (url, log) = graph_fixture(|method, path, query, _body, _base| match (method, path) {
         ("GET", "/v1.0/me/messages/req") => {
-            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id)");
+            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id,start,end,isAllDay,location,organizer,allowNewTimeProposals)");
             (200, json!({"@odata.type":"#microsoft.graph.eventMessageRequest","meetingMessageType":"meetingRequest","id":"req","event":{"id":"ev-1"}}))
         }
         // "Invitation: Conference" with a PDF: an ordinary message.
@@ -2280,7 +2398,7 @@ fn opened_messages_that_may_be_invitations_are_confirmed_with_microsoft_and_the_
     s.merge_remote(&id, "req", &json!({"isRead":true}), &[]).unwrap();
     assert!(crate::workspace::confirmed_invitation(&kept(&req)));
     assert!(writes(&log).is_empty(), "checking only reads");
-    // Mailboxes without Microsoft can't be asked.
+    // Only a message that is there can be checked, whatever the mailbox.
     let imap = s.connect_account(json!({"provider":"imap","email":"me@x.test","folders":[]})).unwrap();
     assert!(jobs::execute(&s, &imap, json!({"op":"check-invitation","body":{"message":"x"}})).is_err());
 }
@@ -2539,9 +2657,10 @@ fn signatures_are_kept_encrypted_per_account_and_go_with_the_account() {
             "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":email,"password":"x","folders":[]})).unwrap()
     };
     let (work, home) = (account("work@x.test"), account("home@x.test"));
-    let saved = jobs::execute(&s, &work, json!({"op":"signature","body":{"text":"Sam Lee\r\nContoso Ltd\r\n\r\n","newMessages":true,"replies":false}})).unwrap();
-    assert_eq!(saved["signature"], json!({"text":"Sam Lee\nContoso Ltd","newMessages":true,"replies":false}));
-    jobs::execute(&s, &home, json!({"op":"signature","body":{"text":"Sam","newMessages":false,"replies":true}})).unwrap();
+    let saved = jobs::execute(&s, &work, json!({"op":"signature","body":{"save":{"name":"Work","text":"Sam Lee\r\nContoso Ltd\r\n\r\n"},"forReplies":""}})).unwrap();
+    assert_eq!(saved["signature"]["saved"][0]["text"], "Sam Lee\nContoso Ltd");
+    assert_eq!(saved["signature"]["forNew"], saved["id"]);
+    jobs::execute(&s, &home, json!({"op":"signature","body":{"save":{"name":"Home","text":"Sam"},"forNew":""}})).unwrap();
     let signature = |id: &str| s.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().signature;
     assert_eq!(signature(&work).text, "Sam Lee\nContoso Ltd");
     assert!(signature(&work).new_messages && !signature(&work).replies);
@@ -3377,6 +3496,7 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (provider, rx) = mpsc::sync_channel(2);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
     let submit = |account: &str, op: &str| queues.submit(Work { pending: None,
+        saving: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
         request: json!({"op":op}), category_toggle: None, _files: vec![],
@@ -8860,6 +8980,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
     let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
     let mk = || crate::Work { pending: None,
+        saving: None,
         sign_in: None,
         account: "a".into(),
         view: 1,
@@ -9199,6 +9320,12 @@ fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep
         Some(&json!({"requests":[{"id":"0","method":"POST","url":"/me/events","body":{}}]}))
     ));
     assert!(!crate::provider::graph::is_replay_safe("POST", "/$batch", Some(&json!({"requests":[]}))));
+
+    assert!(crate::provider::graph::is_replay_safe(
+        "POST",
+        "/$batch",
+        Some(&json!({"requests":[{"id":"0","method":"GET","url":"/me/messages/1"}]}))
+    ));
 
     // 2. Live fixture: non-idempotent POST (event create, meeting accept) must NEVER retry on 429;
     //    GET and PATCH DO retry on 429 with Retry-After: 0.
@@ -16972,7 +17099,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (toggles, rx) = mpsc::sync_channel(8);
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
-        assert!(queues.submit(Work { pending: None, sign_in: None, account:"sample".into(), view:0, form:0,
+        assert!(queues.submit(Work { pending: None, saving: None, sign_in: None, account:"sample".into(), view:0, form:0,
             request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
@@ -18500,7 +18627,7 @@ fn inspection_source_does_not_block_send() {
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
     let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {pending:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 
@@ -18800,7 +18927,7 @@ fn hint_only_profile_and_redirected_root() {
     std::fs::create_dir(&victim).unwrap();
     let link = tmp.path().join("link");
     #[cfg(windows)]
-    assert!(std::process::Command::new("cmd")
+    assert!(maktab_kit::update::command_without_console("cmd")
         .args(["/d", "/c", "mklink", "/J"])
         .arg(&link)
         .arg(&victim)
@@ -19298,6 +19425,44 @@ fn a_first_send_cut_off_after_the_message_is_not_queued() {
     assert_eq!(s.wake_outbox("box", at(1).timestamp()).unwrap(), 0);
     Clock::mail_due(&s, "box", at(100_000)).unwrap();
     assert_eq!(smtp.lock().unwrap().submissions, 1);
+}
+
+/// What became of a message cannot be stored, with a real server on the other side. One
+/// that went out is not sent a second time after the next start, and says that it may have
+/// been sent. One that never left is sent then, once, as the person was told.
+#[test]
+fn a_send_without_a_stored_result_goes_out_exactly_once() {
+    use crate::provider::fixtures;
+    use crate::reminders::Clock;
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    for reached in [true, false] {
+        let cert = fixtures::cert();
+        let smtp = Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+        let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+        let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let first = if reached { smtp_port } else { closed_port() };
+        let mut config = outbox_mailbox(&s, first, imap_port, &cert.pem);
+        let now = chrono::Utc::now();
+        crate::store::REFUSE_SEND_RESULTS.set(true);
+        let request = json!({"op":"send","body":{"to":"friend@example.test","subject":"Once","body":"Hello"}});
+        let r = jobs::run_at(&s, "box", request, now);
+        crate::store::REFUSE_SEND_RESULTS.set(false);
+        let r = r.unwrap();
+        assert_eq!(r["neverLeft"], !reached, "{r}");
+        let says = if reached { "may have been sent" } else { "was not sent" };
+        assert!(val(&r, "/error").contains(says), "{r}");
+        assert_eq!(smtp.lock().unwrap().submissions, usize::from(reached));
+        reconnect_smtp(&s, &mut config, smtp_port);
+        drop(s);
+
+        let s = Store::open(tmp.path()).unwrap();
+        let draft = s.record("box", "drafts", &val(&r, "/draftId")).unwrap();
+        assert_eq!(val(&draft, "/deliveryNote").contains("May have been sent"), reached, "{draft}");
+        Clock::mail_due(&s, "box", now + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(smtp.lock().unwrap().submissions, 1);
+    }
 }
 
 /// Edit takes a waiting message out of the Outbox, so the old text can't go
@@ -21451,6 +21616,7 @@ fn keeping_the_latest_follows_new_mail_between_passes() {
 
 /// 1,000 rules over 200,000 messages. The first pass goes over every
 /// message once; the next ones only over what changed or has just grown old.
+/// CI runs it on its own: other tests running beside it skew the clock.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "times an optimized build")]
 fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
@@ -21506,10 +21672,9 @@ fn a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded() {
     // Stopped by a sender's rule: stays. No rule before it: archived.
     assert_eq!(rv_folder(&s, "m000440"), "Inbox", "p440's news stops the later rules");
     assert_eq!(rv_folder(&s, "m001001"), "Archive");
-    // First pass genuinely archives >100k messages across 200k records under
-    // concurrent CI test load (ingest alone is ~70s on shared runners); keep a
-    // generous ceiling for the one-time full move while enforcing tight bounds
-    // on incremental passes.
+    // First pass genuinely archives >100k messages across 200k records on a
+    // shared runner; keep a generous ceiling for the one-time full move while
+    // enforcing tight bounds on incremental passes.
     assert!(first < Duration::from_secs(300), "{first:?}");
     assert!(again < Duration::from_secs(2), "{again:?}");
     assert!(after_new_mail < Duration::from_secs(5), "{after_new_mail:?}");

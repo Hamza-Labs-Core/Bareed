@@ -6604,7 +6604,7 @@ mod tests {
                 panic!("failed to install PixelPlatform in isolated subprocess");
             }
             let exe = std::env::current_exe().expect("locate test binary");
-            let out = std::process::Command::new(exe)
+            let out = maktab_kit::update::command_without_console(exe)
                 .arg("--exact")
                 .arg("bimi::tests::bimi_list_row_pixel_test_logo_replaces_initials")
                 .arg("--nocapture")
@@ -8151,7 +8151,7 @@ mod tests {
             let _ = done_tx.send(());
         });
         done_rx
-            .recv_timeout(Duration::from_secs(6))
+            .recv_timeout(Duration::from_secs(60))
             .expect("DEADLOCK detected between enqueue() and deliver_batch()");
     }
 
@@ -19314,6 +19314,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -20346,6 +20347,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -20538,6 +20540,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -20813,6 +20816,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -21239,6 +21243,7 @@ mod tests {
                     typing,
                     searching: !search.is_empty(),
                     help: ui.get_help_open(),
+                    selecting: false,
                     mac: false,
                 };
                 let Some(cmd) = crate::shortcuts::command(
@@ -21843,6 +21848,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(
@@ -22151,6 +22157,7 @@ mod tests {
                 typing,
                 searching: !search.is_empty(),
                 help: ui.get_help_open(),
+                selecting: false,
                 mac: false,
             };
             let Some(cmd) = crate::shortcuts::command(

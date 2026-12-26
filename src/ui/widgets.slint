@@ -25,6 +25,8 @@ export global Toolbar {
         if (name == "Duplicate") { return { icon: Icons.new, hint: @tr("Duplicate") }; }
         if (name == "Move up") { return { icon: Icons.move, hint: @tr("Move up") }; }
         if (name == "Move down") { return { icon: Icons.move, hint: @tr("Move down") }; }
+        if (name == "Reminders") { return { icon: @image-url("icons/bell.svg"), hint: @tr("Reminders") }; }
+        if (name == "Reminders off") { return { icon: @image-url("icons/bell-off.svg"), hint: @tr("Reminders") }; }
         if (name == "Compose") { return { icon: Icons.compose, hint: @tr("New mail") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
         if (name == "New folder") { return { icon: Icons.new-folder, hint: @tr("New folder") }; }
         if (name == "Reply") { return { icon: Dir.rtl ? Icons.forward : Icons.reply, hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
@@ -122,6 +124,8 @@ component InfoLink inherits Rectangle {
     in property <string> hint: text;
     in property <bool> emphasized;
     in property <length> max-link-width: 220px;
+    // A click leaves the keyboard where it is, as with Action.
+    in property <bool> preserve-focus;
     callback trigger;
     accessible-role: button;
     accessible-label: root.hint != "" ? root.hint : root.text;
@@ -178,7 +182,7 @@ component InfoLink inherits Rectangle {
         mouse-cursor: pointer;
         changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
         pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
-        clicked => { keys.focus(); root.trigger(); }
+        clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
     }
 }
 export component InfoBar inherits Rectangle {
@@ -201,6 +205,8 @@ export component InfoBar inherits Rectangle {
     // Lets the actions go under the message when the bar is too narrow to
     // hold both side by side. The message then wraps, and the bar grows.
     in property <bool> stack;
+    // A click on an action leaves the keyboard where it is.
+    in property <bool> preserve-focus;
     callback action1;
     callback action2;
     property <bool> has-a1: root.action1-text != "";
@@ -347,6 +353,7 @@ export component InfoBar inherits Rectangle {
         width: root.a1-w;
         y: root.a1-pos-y;
         x: root.a1-pos-x;
+        preserve-focus: root.preserve-focus;
         trigger => { root.action1(); }
     }
     if root.has-a2: InfoLink {
@@ -357,6 +364,7 @@ export component InfoBar inherits Rectangle {
         width: root.a2-w;
         y: root.a2-pos-y;
         x: root.a2-pos-x;
+        preserve-focus: root.preserve-focus;
         trigger => { root.action2(); }
     }
 }
@@ -458,20 +466,46 @@ export component ChipRemoveButton inherits FocusScope {
 export component RecipientChipBar inherits FlexboxLayout {
     in property <[RecipientChip]> chips;
     in property <int> field-index;
+    in property <int> selected-index: -1;
     in property <bool> enabled: true;
+    // A click on an address highlights it.
+    in property <bool> pickable;
+    callback picked(int);
+    // A right click on one, at this place in the bar.
+    callback menu-asked(length, length);
+    in property <length> max-chip-width: 240px;
+    // The highlighted address moved to this place in the bar.
+    callback reveal(length, length);
     callback remove(int, string);
     flex-direction: Dir.row;
     flex-wrap: wrap;
     spacing: 5px;
     alignment: start;
-    for chip in root.chips: rc-chip := Rectangle {
+    cross-axis-alignment: center;
+    for chip[i] in root.chips: rc-chip := Rectangle {
+        property <bool> highlighted: root.selected-index == i;
+        changed highlighted => { if (self.highlighted) { root.reveal(self.y, self.height); } }
+        accessible-role: list-item;
+        accessible-label: chip.name != "" && chip.name != chip.address ? chip.name + ", " + chip.address : chip.address;
+        accessible-item-selectable: root.pickable;
+        accessible-item-selected: self.highlighted;
+        accessible-item-index: i;
+        accessible-item-count: root.chips.length;
         height: 26px;
-        width: min(240px, rc-lbl.preferred-width + 60px);
+        width: min(root.max-chip-width, rc-lbl.preferred-width + 60px);
         clip: true;
         border-radius: 13px;
         background: chip.invalid ? #d1343822 : Colors.chip;
-        border-width: 1px;
-        border-color: chip.invalid ? #d13438 : Colors.edge;
+        border-width: self.highlighted ? 2px : 1px;
+        border-color: self.highlighted ? Colors.accent : chip.invalid ? #d13438 : Colors.edge;
+        if root.pickable: TouchArea {
+            clicked => { root.picked(i); }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    root.menu-asked(rc-chip.x + self.mouse-x, rc-chip.y + self.mouse-y);
+                }
+            }
+        }
         FlexboxLayout {
             flex-direction: Dir.row;
             flex-wrap: no-wrap;
@@ -509,6 +543,7 @@ export component RecipientChipBar inherits FlexboxLayout {
             }
         }
     }
+    @children
 }
 
 export component AutocompleteDropdown inherits Rectangle {

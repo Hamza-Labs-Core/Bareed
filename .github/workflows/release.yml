@@ -26,6 +26,10 @@ permissions:
 concurrency:
   group: bareed-release
   cancel-in-progress: false
+env:
+  # Rust for every job except fuzzing. Raise it on purpose, together with the
+  # fixes the new version needs, in all workflows of this repository.
+  STABLE_RUST: "1.100.1"
 jobs:
   build:
     uses: ./.github/workflows/desktop.yml
@@ -53,7 +57,12 @@ jobs:
           ref: main
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only this tag could read it.
+          save-if: false
       - name: Check the tag is on main and matches its Cargo.toml
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
@@ -94,8 +103,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           BRANCH="release/$TAG-feed"
-          git fetch -q origin main
-          git checkout -q -B "$BRANCH" origin/main
+          # Main may have moved since the checkout above, and the website files
+          # are changed already. Stops if main offers a newer version.
+          bash packaging/feed-branch.sh "$BRANCH" "$VERSION"
           cp "$RUNNER_TEMP/release.json" website/release.json
           cargo xtask site "$VERSION"
           cargo xtask verify-feed

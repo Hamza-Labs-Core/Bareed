@@ -632,3 +632,5 @@ fn review_picking_another_accounts_rule_keeps_mail_consistent() {
 
 #[path = "floating_picker.rs"]
 mod floating_picker;
+#[path = "window_size.rs"]
+mod window_size;

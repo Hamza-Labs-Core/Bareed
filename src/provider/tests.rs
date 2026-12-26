@@ -875,6 +875,32 @@ fn imap_archive_reports_partial_success_when_label_lookup_disconnects() {
     assert_eq!(db.record(&a, "Mail", &label).unwrap()["folder"], "Work");
 }
 
+/// Picked in a label's list and deleted since: nothing is looked up for it.
+#[test]
+fn imap_archive_leaves_picked_mail_that_is_in_trash_by_now() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { gmail_extension: true, ..Default::default() }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([{"id":"INBOX","role":"inbox"},{"id":"All","role":"all"},{"id":"Work"},{"id":"Trash","role":"trash"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(tmp.path()).unwrap();
+    let a = db.connect_account(config).unwrap();
+    db.ingest(&a, "x", json!({"folder":"Trash","subject":"Gone","remote":imap::remote_key("Trash", 42, 7),
+        "internetMessageId":"<same@example.test>"}), &[]).unwrap();
+    state.lock().unwrap().commands.clear();
+    for picked in [json!({"folder":"Work"}), json!({"folder":"","folders":{"x":"Work"}})] {
+        let mut job = picked;
+        job["op"] = json!("archive-inbox");
+        job["messages"] = json!(["x"]);
+        assert_eq!(crate::jobs::execute(&db, &a, job).unwrap()["messages"], 0);
+    }
+    assert_eq!(db.record(&a, "Mail", "x").unwrap()["folder"], "Trash");
+    assert!(!db.has_pending_moves(&a).unwrap());
+    assert_eq!(state.lock().unwrap().commands, Vec::<String>::new(), "the server was asked");
+}
+
 #[test]
 fn imap_archive_from_labels_only_moves_the_inbox_uid() {
     for folder in ["[Gmail]/Starred", "[Gmail]/Important", "[Gmail]/Sent Mail", "Work"] {

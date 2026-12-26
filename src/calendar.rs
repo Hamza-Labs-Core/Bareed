@@ -31,14 +31,17 @@ pub struct Source {
     pub name: String,
     pub color: Option<(u8, u8, u8)>,
     pub shown: bool,
+    /// Its events remind, whether the calendar is shown or not.
+    pub reminds: bool,
     pub can_edit: bool,
     pub default: bool,
 }
 impl Source {
-    pub fn from(v: &Value, hidden: &std::collections::HashSet<String>) -> Self {
+    pub fn from(v: &Value, hidden: &std::collections::HashSet<String>, silent: &std::collections::HashSet<String>) -> Self {
         let id = val(v, "/id");
         Self {
             shown: !hidden.contains(&id),
+            reminds: !silent.contains(&id),
             id,
             name: val(v, "/name"),
             color: color(&val(v, "/color"), &val(v, "/hexColor")),
@@ -1397,6 +1400,19 @@ fn is_suppressed_occurrence(
         }
         ex.viewer_date == occ_viewer_date
     })
+}
+
+/// Whether the rule of `series` still has the date `one` stands in for, by
+/// the same match that hides it in the calendar.
+pub fn has_date(series: &Value, one: &Value) -> bool {
+    let (Some(series), Some(one)) = (event_in(&Utc, series.clone()), event_in(&Utc, one.clone())) else { return false };
+    let zone = if is_all_day(&series) { None } else { recurrence_tz_name(&series.raw) };
+    let key = [explicit_occurrence_key(&Utc, &one)];
+    let day = key[0].viewer_date;
+    let near = |days| day.checked_add_signed(Duration::days(days)).unwrap_or(day);
+    expand_recurrence_viewer(&Utc, &series, near(-2), near(3))
+        .iter()
+        .any(|(date, e)| is_suppressed_occurrence(&key, *date, e.start.date(), zone.as_deref()))
 }
 
 /// Reads events overlapping `[start, end)` in the local time zone (using the

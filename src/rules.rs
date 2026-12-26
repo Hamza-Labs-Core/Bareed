@@ -272,6 +272,18 @@ fn folder_line<'a>(config: &'a Value, id: &str) -> Vec<&'a Value> {
     line
 }
 
+/// `folder` and every folder under it, Trash and Junk included.
+pub fn folder_and_below(config: &Value, folder: &str) -> Vec<String> {
+    let below = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["id"].as_str())
+        .filter(|id| *id != folder && folder_line(config, id).iter().any(|f| f["id"] == folder))
+        .map(str::to_owned);
+    std::iter::once(folder.to_owned()).chain(below).collect()
+}
+
 fn holds_mail(folder: &Value) -> bool {
     crate::store::physical_folder(folder["role"].as_str().unwrap_or(""), folder["virtual"] == true)
 }
@@ -1236,8 +1248,11 @@ pub fn format_condition_summary(cond: &Value) -> String {
             crate::i18n::tr1("From domain {}", &crate::bidi::safe_identity(value.trim_start_matches('@')))
         }
         _ => ["field", "op", "value"]
-            .iter()
-            .filter_map(|k| cond[*k].as_str())
+            .into_iter()
+            .filter_map(|k| {
+                let text = cond[k].as_str()?;
+                Some(if k == "value" { text.to_owned() } else { crate::i18n::tr_str(text) })
+            })
             .collect::<Vec<_>>()
             .join(" "),
     }
@@ -2270,8 +2285,11 @@ pub fn format_action_summary(action: &Value) -> String {
             crate::i18n::tr1("Reply with template: {}", &crate::bidi::safe_identity(label))
         }
         _ => ["type", "value"]
-            .iter()
-            .filter_map(|k| action[*k].as_str())
+            .into_iter()
+            .filter_map(|k| {
+                let text = action[k].as_str()?;
+                Some(if k == "value" { text.to_owned() } else { crate::i18n::tr_str(text) })
+            })
             .collect::<Vec<_>>()
             .join(" "),
     }

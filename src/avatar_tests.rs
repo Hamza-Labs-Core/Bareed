@@ -8164,6 +8164,66 @@ fn r5_10_extra_policy_header_fetches_skipped_when_contact_photos_off() {
     assert_eq!(server.count(), 0);
 }
 
+/// The files of an open message are read for the search only once its headers are here:
+/// they are fetched with contact photos off too, and no photo is.
+#[test]
+fn headers_are_fetched_without_contact_photos_when_files_wait_for_them() {
+    ensure_headless_slint();
+    let header_hits = Arc::new(AtomicUsize::new(0));
+    let hh = header_hits.clone();
+    let server = MockServer::start(move |_method, path, _| {
+        if path.starts_with("/v1.0/me/messages/") {
+            hh.fetch_add(1, Ordering::SeqCst);
+        }
+        BinaryReply::json_ok(json!({
+            "id": "r-off",
+            "internetMessageHeaders": []
+        }))
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "files-wait";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+    store.set_show_contact_photos(false).unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r5-off",
+            json!({
+                "folder": "inbox",
+                "remote": "r-off",
+                "subject": "Plain text",
+                "from": {"emailAddress": {"name": "Sender", "address": "sender@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "No images here"},
+                "attachments": [{"name": "contract.txt", "contentBytes": "emVwcGVsaW4="}],
+                "internetMessageId": "<m-r5-off@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), false, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), false, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-r5-off").unwrap();
+    w.show_detail(0, rec, &ui).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store.record(acct, "Mail", "m-r5-off").unwrap()["policyEvidenceVersion"].as_u64()
+        != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+    {
+        assert!(std::time::Instant::now() < deadline, "the headers were not fetched");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert_eq!((header_hits.load(Ordering::SeqCst), server.count()), (1, 1), "the headers, and no photo");
+}
+
 /// Round-5 #12 (P3): Outlook setup/reconnect fetches `/organization` `verifiedDomains`
 /// (already covered by `User.Read`) and `is_same_tenant_sender` recognizes sibling
 /// verified tenant domains.
@@ -14921,15 +14981,17 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             expanded: String::new(),
             tab: None,
             inbox_folder: None,
-            all_folders: false,
+            reach: Default::default(),
             after: None,
+            sort: crate::list_sort::MailSort::default(),
+            picked: vec![],
         };
         let crate::reader::Data::List(
             stale_rows,
             stale_accounts,
             stale_local,
             stale_unread,
-            _,
+            ..,
         ) = crate::reader::read(&store, list_query, 0, &mut None, || false).unwrap()
         else {
             panic!("expected Data::List");

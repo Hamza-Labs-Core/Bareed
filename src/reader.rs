@@ -9,6 +9,8 @@ use std::sync::{
     Arc, Mutex,
 };
 
+pub mod search;
+
 pub enum Query {
     List {
         account: String,
@@ -25,11 +27,16 @@ pub enum Query {
         tab: Option<String>,
         /// Inbox folder ID to read Focused/Other unread counts for, when in Inbox.
         inbox_folder: Option<String>,
-        /// Search every folder, not only `folder` (the search scope).
-        all_folders: bool,
+        /// How far a search looks from `folder`.
+        reach: crate::search::Reach,
         /// Where the page starts: after this row of the page before; None
         /// reads `page` by number.
         after: Option<crate::store::Cursor>,
+        /// Active message-list sort field and direction.
+        sort: crate::list_sort::MailSort,
+        /// The messages picked, each with its folder: the answer names those
+        /// that left the list since.
+        picked: Vec<(String, String)>,
     },
     Detail {
         account: String,
@@ -44,6 +51,8 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    /// Local mail for a row command, without rendering or fetching pictures.
+    PeekDetail { account: String, id: String },
     /// Loads the full editable draft record (bounded to `MAX_EDITABLE_DRAFT_BYTES`)
     /// so drafts longer than the 8,192-character Detail preview page reopen intact.
     EditDraft {
@@ -67,8 +76,10 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
+    /// Last, the picked messages no longer in the list.
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), crate::store::Missing, Vec<String>),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
+    PeekDetail(String, Value),
     EditDraft(Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
@@ -94,7 +105,7 @@ pub enum Lane {
 impl Query {
     pub fn lane(&self) -> Lane {
         match self {
-            Query::Detail { .. } | Query::EditDraft { .. } => Lane::Detail,
+            Query::Detail { .. } | Query::PeekDetail { .. } | Query::EditDraft { .. } => Lane::Detail,
             Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
@@ -301,8 +312,9 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, local, unread, incomplete))) => {
-            w.present_list(generation, entries, accounts, local, unread, incomplete, ui)
+        (_, Ok(Data::List(entries, accounts, local, unread, missing, gone))) => {
+            w.drop_gone(generation, &gone);
+            w.present_list(generation, entries, accounts, local, unread, missing, ui)
         }
         (_, Ok(Data::Month(account, month, accounts, local))) => {
             w.present_month(generation, &account, month, accounts, local, ui)
@@ -310,6 +322,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
+        (_, Ok(Data::PeekDetail(id, value))) => w.peek_detail_arrived(generation, id, value, ui),
         (_, Ok(Data::EditDraft(record))) => {
             w.open_loaded_draft_for_edit(generation, record, ui)
         }
@@ -391,6 +404,10 @@ fn read_selected(
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
+        Query::PeekDetail { account, id } => {
+            let record = store.record(&account, "Mail", &id)?;
+            Ok(Data::PeekDetail(id, record))
+        }
         Query::EditDraft { account, id } => {
             let record = store.record(&account, "drafts", &id)?;
             Ok(Data::EditDraft(prepare_draft_for_editor(record)?))
@@ -432,7 +449,7 @@ fn read_selected(
             thread,
         } => {
             let mut interim = None;
-            let mut record = store.record(&account, &kind, &id)?;
+            let mut record = store.listed_record(&account, &kind, &id)?;
             // A rule is shown with the versions kept beside it.
             if kind == "Rules" {
                 let versions = store.rule_versions(&account, &id)?;
@@ -480,6 +497,11 @@ fn read_selected(
                     }
                 }
                 record["thread"] = Value::Array(cards);
+            }
+            // When, where and what clashes: read from the message each time, so
+            // it is right after an answer or a change in the calendar.
+            if kind == "Mail" {
+                let _ = crate::jobs::meetings::describe(store, &account, &mut record);
             }
             // A message the change queue couldn't place on the server yet.
             if kind == "Mail" {
@@ -750,15 +772,17 @@ fn read_selected(
             expanded,
             tab,
             inbox_folder,
-            all_folders,
+            reach,
             after,
+            sort,
+            picked,
         } => {
             let start = match &after {
                 Some(cursor) => crate::store::Start::After(cursor),
                 None => crate::store::Start::Page(page),
             };
             let accounts = store.accounts()?;
-            let mut search_incomplete = false;
+            let mut missing = Default::default();
             let rows = match kind.as_str() {
                 "Settings" | "none" => vec![],
                 "Accounts" => accounts
@@ -779,43 +803,25 @@ fn read_selected(
                         && !label
                         && store.conversations_ready()? =>
                 {
-                    store.conversations_tab(&account, &folder, page, &expanded, tab.as_deref(), &cancelled)?
+                    store.conversations_sorted(&account, &folder, page, &expanded, tab.as_deref(), sort, &cancelled)?
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
-                    let filter = crate::search::parse(&query)?;
-                    let scope = if all_folders {
-                        crate::store::Scope::All
-                    } else if label {
-                        crate::store::Scope::Label(folder.clone())
-                    } else {
-                        crate::store::Scope::Folder(folder.clone())
-                    };
-                    let (mut rows, incomplete) = store.search_mail_checked(&account, &scope, &filter, start, &cancelled)?;
-                    search_incomplete = incomplete;
-                    if all_folders {
-                        // Name each result's folder in a search of all of them.
-                        let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
-                        for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
-                            let name = match names.iter().find(|f| f.0 == row.folder) {
-                                Some(f) => crate::i18n::format_folder_name(&f.0, &f.1, &f.2),
-                                // Waiting for the server's Snoozed folder.
-                                None if row.folder == "@snoozed" => crate::i18n::tr("Snoozed").to_owned(),
-                                None => row.folder.clone(),
-                            };
-                            row.preview = crate::i18n::tr2("In {} · {}", &crate::bidi::safe_identity(&name), &row.preview);
-                        }
-                    }
+                    let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
+                    let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
+                    missing = why;
                     rows
                 }
-                "Mail" => store.mail_from(
+                "Mail" => store.mail_sorted(
                     &account,
                     &folder,
                     &query,
                     start,
+                    page,
                     folder == "@star",
                     label,
                     tab.as_deref(),
+                    sort,
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
@@ -841,13 +847,16 @@ fn read_selected(
                     }
                     all_rules
                 }
-                k => store.items(&account, k, &query, page, &cancelled)?,
+                k => store.listed_items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
             };
-            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, search_incomplete))
+            // A search of more folders lists more than the folder shown.
+            let view = if reach != crate::search::Reach::Folder && !query.trim().is_empty() { "" } else { &folder };
+            let gone = store.left_the_list(&account, view, &picked)?;
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread, missing, gone))
         }
     }
 }
@@ -903,10 +912,11 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     w.present_month(u64::MAX, &id, month, accounts, local, &ui).unwrap();
     assert_eq!(w.current().categories[0].name, "Work");
     let list = Query::List {
-        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
+        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, reach: Default::default(), after: None, page: 0, label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
+        sort: crate::list_sort::MailSort::default(), picked: vec![],
     };
-    let Data::List(_, _, local, _, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
+    let Data::List(_, _, local, ..) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
     assert_eq!(local[0].name, "Work");
     // A refused restore can remove the master while both confirmations are open.
     w.start_edit_category(&local[0].id, &ui);

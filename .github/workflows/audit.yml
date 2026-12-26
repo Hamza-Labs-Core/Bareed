@@ -59,7 +59,7 @@ jobs:
   fuzz-nightly:
     if: (github.event_name == 'schedule' && github.event.schedule == '0 4 * * *') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     env:
@@ -85,10 +85,20 @@ jobs:
             . -> target
             fuzz -> fuzz/target
           cache-on-failure: true
+      # Compiling the app crate with the sanitizer can pass the machine's memory.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 16G /mnt/fuzz-swap
+          sudo chmod 600 /mnt/fuzz-swap
+          sudo mkswap /mnt/fuzz-swap
+          sudo swapon /mnt/fuzz-swap
+          free -h
+          df -h / /mnt
       - name: Run nightly libFuzzer targets
         run: |
           set -euo pipefail
           for target in mime_read picture_html pictures_decode bimi_svg; do
             echo "=== Fuzzing $target ==="
-            cargo +nightly fuzz run "$target" "fuzz/corpus/$target" -- -max_total_time=120 -timeout=2
+            # The prebuilt cargo-fuzz is a musl binary and would build for musl by default.
+            cargo +nightly fuzz run -O --target x86_64-unknown-linux-gnu "$target" "fuzz/corpus/$target" -- -max_total_time=120 -timeout=2
           done

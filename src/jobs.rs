@@ -18,6 +18,10 @@ use std::{
 #[cfg(not(test))]
 use std::process::{Child, Command, Stdio};
 
+mod copy;
+/// Meetings by mail: invitations, answers and the user's own meetings.
+pub(crate) mod meetings;
+
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
 /// removal holds it exclusively, so no write can land after the account is gone.
@@ -2840,8 +2844,60 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
+        let _ = read_sizes(s, account);
+        let _ = fetch_headers_for_files(s, account);
     }
     synced
+}
+/// Sizes asked for after one sync, so the next one is not held up.
+const SIZES_AT_ONCE: usize = 200;
+/// Asks Microsoft for the sizes it leaves out when it lists mail.
+fn read_sizes(s: &Store, account: &str) -> Result<()> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(());
+    }
+    let waiting = s.unsized_mail(account, SIZES_AT_ONCE)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let remotes: Vec<&String> = waiting.iter().map(|w| &w.1).collect();
+    let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
+    let sizes: Vec<_> = waiting
+        .into_iter()
+        .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
+        .collect();
+    s.save_sizes(account, &sizes)
+}
+/// How long the headers of messages with files are asked for after one sync.
+const HEADERS_FOR: Duration = Duration::from_secs(20);
+/// Fetches the headers of a few messages whose files wait for them, as those
+/// downloaded with an earlier version do: the files are read for the search
+/// only once it is known whether their message is suspicious.
+fn fetch_headers_for_files(s: &Store, account: &str) -> Result<()> {
+    let at_once = match s.config(account)?["provider"].as_str() {
+        Some("outlook") => 10,
+        // Proton sends the whole message with them.
+        Some("proton-native") => 3,
+        _ => return Ok(()),
+    };
+    let since = std::time::Instant::now();
+    let mut judged = false;
+    for id in s.unjudged_mail(account, at_once)? {
+        if crate::updating() || since.elapsed() >= HEADERS_FOR {
+            break;
+        }
+        match policy_headers_locked(s, account, &id, None, None, false) {
+            Ok(_) => judged = true,
+            Err(e) if e.is::<Offline>() || crate::updating() => break,
+            // Others go first the next time.
+            Err(_) => s.headers_did_not_come(account, &id)?,
+        }
+    }
+    if judged {
+        s.files_were_read();
+    }
+    Ok(())
 }
 /// Bareed's own Sent copies, where the server's copy arrived after Bareed
 /// stopped looking for it: Bareed's goes, never the server's.
@@ -3636,14 +3692,23 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
 /// first; only then does the local copy change. A failure changes nothing.
 fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let response = val(b, "/response");
-    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline" | "remove") {
         return Err(crate::i18n::tr("Unknown meeting response.").into());
     }
-    let config = if account == crate::calendar::LOCAL { Value::Null } else { s.config(account)? };
+    if account == crate::calendar::LOCAL {
+        return Err(crate::i18n::tr("Select a meeting invitation first.").into());
+    }
+    let config = s.config(account)?;
     if config["provider"] != "outlook" {
-        return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
+        return meetings::answer(s, account, &config, b);
+    }
+    if response == "remove" {
+        return Err(crate::i18n::tr("Unknown meeting response.").into());
     }
     let mut request = json!({"op":"rsvp","response":response,"comment":val(b, "/comment"),"sendResponse":b["sendResponse"] != false});
+    if b["proposed"].is_object() {
+        request["proposed"] = b["proposed"].clone();
+    }
     let event = val(b, "/event");
     if !event.is_empty() {
         request["event"] = json!(event);
@@ -3682,7 +3747,7 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     if !matched && response != "decline" {
         let _ = refresh_organizer(s, account, "calendar");
     }
-    Ok(json!({"ok":true,"response":response}))
+    Ok(json!({"ok":true,"response":response,"proposed":b["proposed"].is_object()}))
 }
 
 /// A message just synced into the inbox deserves a notification if it is
@@ -3898,30 +3963,88 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     prepare_source(s, account, draft)
 }
+fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
+    let mut original = s.record(account, "Mail", source)?;
+    if original["protonRefused"].is_string() || original["protonRefused"] == true {
+        return Err(crate::i18n::tr("This message was refused because its encryption could not be verified and cannot be forwarded.").into());
+    }
+    proton_body_locked(s, account, &mut original, None)?;
+    if original["protonRefused"].is_string() || original["protonRefused"] == true {
+        return Err(crate::i18n::tr("This message was refused because its encryption could not be verified and cannot be forwarded.").into());
+    }
+    if original["hasAttachments"] == true && !original["attachments"].is_array() {
+        return Err(NOT_DOWNLOADED.into());
+    }
+    if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.").into());
+    }
+    let addresses = |key: &str| original[key].as_array().into_iter().flatten()
+        .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
+    let sender = required(&original, "/from/emailAddress/address")?;
+    if sender.contains(['\r', '\n']) { return Err(crate::i18n::tr("Invalid original sender.").into()); }
+    let bytes = crate::provider::mime::build(&sender, &json!({
+        "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
+        "subject":original["subject"], "body":original["body"]["content"],
+        "html":original["html"], "attachments":original["attachments"],
+        "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
+    }))?;
+    Ok((bytes, val(&original, "/subject")))
+}
+fn safe_eml_filename(subject: &str, fallback_idx: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let cleaned: String = subject
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    let base = if cleaned.is_empty() {
+        format!("Message {}", fallback_idx + 1)
+    } else {
+        cleaned
+    };
+    let mut candidate = format!("{base}.eml");
+    let mut n = 2usize;
+    while !used.insert(candidate.to_lowercase()) {
+        candidate = format!("{base} ({n}).eml");
+        n += 1;
+    }
+    candidate
+}
 fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    if let Some(Value::Array(sources)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessages")) {
+        use base64::Engine;
+        let mut out = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut used = std::collections::HashSet::new();
+        for (idx, item) in sources.into_iter().enumerate() {
+            let Some(source) = item.as_str() else { continue };
+            let file_id = format!("original-eml-{idx}");
+            if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == file_id)) {
+                continue;
+            }
+            let (bytes, subject) = build_attached_eml(s, account, source)?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > crate::attachments::SEND_LIMIT {
+                return Err(crate::i18n::tr("Attached message exceeds the size limit.").into());
+            }
+            let name = safe_eml_filename(&subject, idx, &mut used);
+            out.push(json!({
+                "name": name,
+                "fileId": file_id,
+                "contentType": "message/rfc822",
+                "contentBytes": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }));
+        }
+        return Ok(out);
+    }
     if let Some(Value::String(source)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessage")) {
         use base64::Engine;
         if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml")) {
             return Ok(vec![]);
         }
-        let mut original = s.record(account, "Mail", &source)?;
-        proton_body_locked(s, account, &mut original, None)?;
-        if original["hasAttachments"] == true && !original["attachments"].is_array() {
-            return Err(NOT_DOWNLOADED.into());
-        }
-        if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
-            return Err(crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.").into());
-        }
-        let addresses = |key: &str| original[key].as_array().into_iter().flatten()
-            .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
-        let sender = required(&original, "/from/emailAddress/address")?;
-        if sender.contains(['\r', '\n']) { return Err(crate::i18n::tr("Invalid original sender.").into()); }
-        let bytes = crate::provider::mime::build(&sender, &json!({
-            "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
-            "subject":original["subject"], "body":original["body"]["content"],
-            "html":original["html"], "attachments":original["attachments"],
-            "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
-        }))?;
+        let (bytes, _) = build_attached_eml(s, account, &source)?;
         if bytes.len() as u64 > crate::attachments::SEND_LIMIT { return Err(crate::i18n::tr("Attached message exceeds the size limit.").into()); }
         return Ok(vec![json!({"name":"Original message.eml", "fileId":"original-eml",
             "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)})]);
@@ -4032,12 +4155,20 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Err(crate::i18n::tr("The provider returned an incomplete attachment list.").into());
     };
     crate::attachments::ensure_ids(&mut files);
+    let searched = Store::has_readable_files(&files);
     let count = files.len();
     let skipped = match found.get_mut("skipped").map(Value::take) {
         Some(Value::Array(s)) => s,
         _ => vec![],
     };
     s.set_attachments(account, id, &remote, Value::Array(files), json!(skipped))?;
+    // Files are read for the search only once it is known whether their
+    // message is suspicious. Asked for now, whether contact photos are shown
+    // or not, and after the files are kept, as the answer may never come:
+    // then the search says so, and it is asked for again after a sync.
+    if searched && policy_headers_locked(s, account, id, None, None, false).is_err() {
+        tracing::info!("the headers of a message were not fetched with its files");
+    }
     let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
     for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         note.push(' ');
@@ -4078,10 +4209,12 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let mut transport = None;
     let mut covered = 0;
     let mut lookup_failed = false;
+    // Rows picked together say where they were: one moved since stays there.
+    let picked = req["folder"].is_string().then(|| crate::store::PickedIn::of(req));
     for id in req["messages"].as_array().ok_or(crate::i18n::tr("Select a message first."))? {
         let id = id.as_str().ok_or(crate::i18n::tr("Invalid selection"))?;
         let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
-        if msg["pendingPurge"].is_string() {
+        if msg["pendingPurge"].is_string() || picked.as_ref().is_some_and(|p| !p.still_holds(id, &msg)) {
             continue;
         }
         if msg["folder"] == inbox {
@@ -4138,6 +4271,7 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 }
 
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let (account, req) = crate::store::local::route(account, req);
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
         return run(s, account, req);
@@ -4294,7 +4428,16 @@ pub(crate) fn run_with_clock(
         }
         "remove-step" => s.remove(account, "QuickSteps", &id)?,
         "run-step" => {
-            let recorded = s.run_quick_step(account, &id, b)?;
+            let recorded = match b["messages"].as_array() {
+                Some(list) => {
+                    let ids: Vec<String> = list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                    let picked = crate::store::PickedIn::of(b);
+                    let (count, recorded) = s.run_step_on(account, &ids, Some(&picked), b, crate::store::undo_order())?;
+                    return Ok(json!({"ok":true,"messages":count,"undoable":recorded,
+                        "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", count as i64)}));
+                }
+                None => s.run_quick_step(account, &id, b)?,
+            };
             return Ok(json!({"ok":true,"undoable":recorded}));
         }
         // Clean up folder: first what would go, then the picked ones to
@@ -4595,20 +4738,11 @@ pub(crate) fn run_with_clock(
             return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
         }
         "copy-message" => {
-            let config = s.config(account)?;
-            let destination = required(b, "/value")?;
-            if !matches!(config["provider"].as_str(), Some("outlook" | "imap"))
-                || !crate::store::physical_id(&config, &destination) {
-                return Err(crate::i18n::tr("No supported destination for this copy.").into());
-            }
-            let message = s.record(account, "Mail", &id)?;
-            if message["pendingPurge"].is_string() { return Err(crate::i18n::tr("This message is being deleted.").into()); }
-            let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
-                "destination":destination}))?;
-            if result["copied"] != true { return Err(crate::i18n::tr("Copy not confirmed. Check the destination before retrying.").into()); }
-            let note = if sync_mail(s, account, now, false).is_ok() { crate::i18n::tr("Message copied.") }
-                else { crate::i18n::tr("Message copied. Sync to update this folder.") };
-            return Ok(json!({"ok":true,"note":note}));
+            let (ids, picked) = match b["messages"].as_array() {
+                Some(list) => (list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(), Some(crate::store::PickedIn::of(b))),
+                None => (vec![id.clone()], None),
+            };
+            return copy::copy_messages(s, account, &ids, picked.as_ref(), &required(b, "/value")?, now);
         }
         "report-phishing" => {
             let config = s.config(account)?;
@@ -4776,21 +4910,11 @@ pub(crate) fn run_with_clock(
         // physical folders in All folders search / virtual views).
         "selection" => {
             let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
-            let folder = val(b, "/folder");
-            let message_folders: Option<std::collections::HashMap<String, String>> =
-                b["folders"].as_object().map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| {
-                            v.as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| (k.clone(), s.to_owned()))
-                        })
-                        .collect()
-                });
+            let picked = crate::store::PickedIn::of(b);
             let (covered, recorded) = s.selection_action(
                 account,
-                &folder,
-                message_folders.as_ref(),
+                &picked.folder,
+                picked.folders.as_ref(),
                 &ids,
                 &b["action"],
             )?;
@@ -5640,6 +5764,7 @@ pub(crate) fn run_with_clock(
             Ok(true)
         })?,
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
+        "calendar-reminders" => s.remind_of_calendar(account, &required(b, "/id")?, b["on"] != false)?,
         "rsvp" => return respond(s, account, b),
         "categories-sync" => {
             if account != crate::calendar::LOCAL {
@@ -5859,13 +5984,13 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"categories":saved}));
         }
         "signature" => {
-            let signature = crate::signature::Signature {
-                text: crate::signature::Signature::clean(&val(b, "/text")),
-                new_messages: b["newMessages"] != false,
-                replies: b["replies"] != false,
-            };
+            // One at a time: two windows may save a signature each.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut signature = s.signature(account)?;
+            let id = signature.change(b)?;
             s.set_signature(account, &signature)?;
-            return Ok(json!({"ok":true,"signature":signature}));
+            return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
         "sender-identity" => {
             let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;
@@ -6081,13 +6206,17 @@ pub(crate) fn run_with_clock(
             // Asks Microsoft whether an opened message is a meeting request
             // and keeps the answer on the message; only then do answers show.
             let config = s.config(account)?;
-            if config["provider"] != "outlook" {
-                return Err(crate::i18n::tr("Answering meeting invitations needs a Microsoft account.").into());
-            }
             let message = required(b, "/message")?;
+            if config["provider"] != "outlook" {
+                return meetings::check(s, account, &message);
+            }
             let remote = required(&s.record(account, "Mail", &message)?, "/remote")?;
             let answer = call(s, &config, json!({"op":"meeting","message":remote}))?;
-            let meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            let mut meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            // When, where and who, for the reading pane.
+            for (field, value) in answer["details"].as_object().into_iter().flatten() {
+                meeting[field] = value.clone();
+            }
             s.note_meeting(account, &message, &meeting)?;
             return Ok(meeting);
         }
@@ -6198,8 +6327,8 @@ pub(crate) fn run_with_clock(
                                 None => Value::Null,
                             };
                             let people = crate::calendar::merge_attendees(&typed, &existing);
-                            if people.as_array().is_some_and(|a| !a.is_empty()) && !outlook {
-                                return Err(crate::i18n::tr("Inviting people needs a Microsoft account. This calendar can't send invitations.").into());
+                            if people.as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
+                                return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
                             }
                             value["attendees"] = people;
                         }
@@ -6227,6 +6356,11 @@ pub(crate) fn run_with_clock(
                 }
                 v = call(s, c, request)?;
             }
+            // Every other mailbox tells the people invited by mail.
+            let mut warning = None;
+            if let Some(c) = provider.as_ref().filter(|_| !outlook && kind == "calendar") {
+                warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
+            }
             // Microsoft names the calendar it chose when Bareed had none to name.
             let calendar = if calendar.is_empty() { val(&v, "/calendarId") } else { calendar };
             if op == "item" && !calendar.is_empty() {
@@ -6238,7 +6372,13 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "remove-item" {
-                s.remove(account, &kind, &id)?;
+                let own = kind == "calendar" && !outlook;
+                if own {
+                    meetings::drop_occurrences(s, account, &id)?;
+                }
+                if !(own && meetings::leave_empty(s, account, &id)?) {
+                    s.remove(account, &kind, &id)?;
+                }
             } else {
                 if kind == "people" {
                     // Preserve or apply local contact photo without altering Graph payloads.
@@ -6261,8 +6401,12 @@ pub(crate) fn run_with_clock(
                 }
                 s.save_item(account, &kind, v)?;
             }
+            if let Some(warning) = warning {
+                return Ok(json!({"ok":true,"note":warning}));
+            }
         }
-        "send" | "draft" => {
+        // "keep" writes a copy of the changes beside Drafts, see `store::unsaved_copy`.
+        "send" | "draft" | "keep" => {
             let mut draft = if op == "send" && req["fromSavedDraft"] == true {
                 let saved = s.record(account, "drafts", &id)?;
                 if saved["revision"] != req["revision"] {
@@ -6339,7 +6483,7 @@ pub(crate) fn run_with_clock(
                     {
                         return Err(crate::i18n::tr("This draft is already being sent or scheduled.").into());
                     }
-                    if saved["revision"].as_u64().unwrap_or(0) != expected {
+                    if op != "keep" && saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
                     }
                     if !draft["editorText"].is_string()
@@ -6488,12 +6632,46 @@ pub(crate) fn run_with_clock(
             if op == "send" && !local_schedule {
                 draft["sendStartedAt"] = json!(started_at.timestamp());
             }
-            draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
+            let copies: Vec<String> = req["copies"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect();
+            if op == "keep" {
+                s.keep_copy(account, &required(&req, "/copy")?, &copies, &draft)?;
+                return Ok(json!({"kept":true}));
+            }
+            let claim = op == "send" && !local_schedule;
+            draft = match s.store_draft(account, draft, claim, &copies, req["byItself"].as_str()) {
+                Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => return Ok(json!({"held":true})),
+                stored => stored?,
+            };
             if local_schedule {
                 return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
             }
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
+            // The message is stored as being sent, and the next start looks after it. An error
+            // alone would leave a form open that knows of no stored draft: its next save
+            // would be a second one that says nothing about this.
+            let not_recorded = || {
+                // As `Store::open` decides it: what never left goes again by itself.
+                let never_left = !scheduled
+                    && s.record(account, "drafts", &id).is_ok_and(|d| {
+                        d["delivery"] == "sending" && d["handover"] == false && d["ruleSend"] != true
+                    });
+                let error = if scheduled {
+                    crate::i18n::tr("This message may have been scheduled, but Bareed could not store the result. Check Drafts and Sent in Outlook before sending it again.")
+                } else if never_left {
+                    crate::i18n::tr("This message was not sent, and Bareed could not store that. It sends the message by itself after you start Bareed again, so do not write it again.")
+                } else {
+                    crate::i18n::tr("This message may have been sent, but Bareed could not store the result. Check Sent before sending it again.")
+                };
+                json!({
+                    "error": error,
+                    "draftId": id,
+                    "revision": revision,
+                    "uncertain": true,
+                    "neverLeft": never_left,
+                })
+            };
             if op == "draft" {
                 if config["provider"] == "proton-native" && req["autosave"] != true {
                     let mut outbound = draft.clone();
@@ -6608,7 +6786,9 @@ pub(crate) fn run_with_clock(
                 }
             };
             if scheduled && result["ok"] == true {
-                s.finish_send(account, &id, "scheduled", result)?;
+                if s.finish_send(account, &id, "scheduled", result).is_err() {
+                    return Ok(not_recorded());
+                }
                 return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
             }
             // Outlook's Outbox: a message that could not reach the server
@@ -6697,7 +6877,9 @@ pub(crate) fn run_with_clock(
                 }
                 entry
             };
-            s.finish_send(account, &id, status, settlement)?;
+            if s.finish_send(account, &id, status, settlement).is_err() {
+                return Ok(not_recorded());
+            }
             if status == "ok" && result["ownSentCopy"].is_object() {
                 let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
             }

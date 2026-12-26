@@ -140,6 +140,9 @@ fn open(path: &Path, directory: bool, extra: u32) -> Result<File> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)?;
+    if !directory {
+        super::meanwhile(true, path);
+    }
     validate(&file, directory)?;
     Ok(file)
 }
@@ -166,9 +169,12 @@ fn validate(file: &File, directory: bool) -> Result<()> {
     if !directory {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.nNumberOfLinks != 1
+            || info.nNumberOfLinks > 1
         {
             return Err("Unverifiable storage file".into());
+        }
+        if info.nNumberOfLinks == 0 {
+            return Err(super::deleted());
         }
     }
     Ok(())
@@ -537,7 +543,7 @@ fn a_library_in_the_working_folder_or_path_is_not_loaded() {
     let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     std::fs::copy(windows.join("System32").join("version.dll"), dir.path().join(NAME)).unwrap();
     let path = std::env::join_paths([dir.path().to_owned(), windows.join("System32")]).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
         .args(["--exact", "security::windows::a_library_in_the_working_folder_or_path_is_not_loaded"])
         .env("BAREED_DLL_TEST", "1")
         .env("PATH", path)

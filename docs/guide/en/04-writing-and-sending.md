@@ -1,0 +1,96 @@
+# Writing and sending
+
+## Start a message
+
+Press <kbd>Ctrl+N</kbd>, or choose **New mail**.
+
+## Fill in the message
+
+- **From** is the account you send from. Choose it first: you can change it in a new message until Bareed saves the draft for the first time, a few seconds after you start writing. The signature changes with it, as long as you have not edited or removed it.
+- Type names or addresses in **To**. Choose **Cc/Bcc** to show **Cc** and **Bcc**.
+- Type the **Subject**.
+- Write the **Message body**.
+
+## Format the text
+
+Select text, then use the toolbar:
+
+- **Undo**, **Redo**, **Font**, **Font size**, **Decrease font size**, **Increase font size**.
+- **Bold**, **Italic**, **Underline**, **Strikethrough**, **Code**, **Font colour**, **Highlight colour**.
+- **Bulleted list**, **Numbered list**, **Decrease indent**, **Increase indent**.
+- **Align left**, **Align center**, **Align right**, **Justify**.
+- **Left-to-right text direction** and **Right-to-left text direction** set the direction of a paragraph.
+- **Quote**, **Insert horizontal line**, **Insert link**, **Insert picture**, **Paste picture**, **Clear formatting**.
+
+Choose **Plain** to send without formatting. The message then goes out without formatting and without the pictures in its text. Choose **Rich** to go back.
+
+### Spelling
+
+Spelling is checked on this computer, in English and in Arabic, with the spelling languages installed on your system. Click a marked word to see suggestions, or choose **Ignore** or **Add**.
+
+## Signatures
+
+Each account can have several signatures, with formatting and pictures.
+
+1. Choose **Settings**, then **Signature** beside the account.
+2. Choose **New signature**. A window opens with the same toolbar as a message.
+3. Name the signature, write it, and choose **Save**.
+
+Open **Signature** again to choose the signature for **New messages** and the one for **Replies and forwards**. Choose **No signature** for none. **Edit or delete** picks the signature that **Edit** and **Delete** work on.
+
+While you write, the **Signature** button changes the signature of that message or removes it. The rest of your text stays. If you changed the signature inside the message, Bareed selects what would be replaced; choose again to replace it.
+
+The pictures of one signature can be 1 MB together. In a plain text message the signature is text only.
+
+## Choose how messages start
+
+In **Settings**, under **Writing**:
+
+- **Font** and **Font size** are used for the text you type. Signatures keep their own.
+- **Message format** is **Formatted** or **Plain text**.
+- **First way to reply** puts **Reply** or **Reply all** first in the toolbar and in the menu of a message. The keyboard shortcuts stay the same.
+- **Write in** opens messages in the **Reading pane** or in **A separate window**.
+
+These apply to every account.
+
+## Attach files
+
+Choose **Attach files**, or drop files on the message. On Windows, a picture dropped on the text goes into the text. Other files are attached. To remove a file, choose the remove button next to it.
+
+A message carries up to 25 MB of attachments and up to 100 files. A picture inside the text can be up to 8 MB, 12 megapixels and 8,192 pixels on a side.
+
+## Send now
+
+Press <kbd>Ctrl+Enter</kbd>, or choose **Send**. A sent message cannot be called back.
+
+If a Proton recipient's key has changed, Bareed stops before sending and shows **Changed recipient keys**. Choose **Trust new key & send** only if you trust the new key.
+
+## Send later
+
+1. Choose **Send later**.
+2. Under **Send at:**, choose a time, or choose **Custom** and type one as `YYYY-MM-DD HH:MM`.
+3. Choose **Schedule**.
+
+The message waits in the **Scheduled** folder. Choose it there, then:
+
+- **Edit time** changes the time.
+- **Send now** sends it at once.
+- **Cancel send** cancels the sending and keeps the message in **Drafts**.
+- **Cancel & edit** cancels the sending and opens the message.
+
+Microsoft accounts send on time even when Bareed is closed. With other accounts, keep Bareed open. If it is closed at that time, the message goes out the next time you open Bareed.
+
+## Drafts
+
+- Bareed saves a draft by itself a few seconds after you stop typing, and about every 15 seconds while you keep typing (about every minute if more than 5 MB of files are attached). To save at once, press <kbd>Ctrl+S</kbd> or choose **Save draft**.
+- Drafts are in the **Drafts** folder, on this computer. You do not see them on your phone or on another computer. In a Proton account, a draft you save yourself is also saved with Proton.
+- Open drafts are next to your mail, each in its own tab. **Pop out to window** gives a draft its own window. **Dock in reading pane** brings it back.
+- A reply opens with the cursor at the top of the text, a new message or a forward with the cursor in **To**. While you write, no key deletes, archives or moves the mail in the list.
+- **Discard draft** closes the draft without its latest changes. If there are unsaved changes, Bareed asks: *Save or discard this draft? Unsaved changes will be lost.* Choose **Save draft**, **Keep editing** or **Discard**. <kbd>Esc</kbd> also goes back to the draft.
+- A version that was already saved stays in **Drafts**. To remove it, open **Drafts**, select it and choose **Delete**.
+
+## Outbox
+
+Mail you send while you are offline waits in the **Outbox**, and goes out when the connection returns. Bareed must be open.
+
+If Bareed cannot tell whether a message was sent, it keeps it in the **Outbox** and says so. Look in your sent mail before you send it again, so that it does not go out twice.

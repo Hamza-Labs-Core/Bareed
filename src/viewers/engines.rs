@@ -10,6 +10,7 @@ use super::{
     raster, Engine, Facts, Frame, Kind, Mark, Refusal, Spot, Target, View, FIND_LIMIT, MAX_BYTES, MAX_PIXELS,
     TEXT_LIMIT, TEXT_TIMEOUT,
 };
+use super::reading::{Rest, Words};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -179,6 +180,19 @@ fn find(file: &dyn Text, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, b
     (hits, false)
 }
 
+/// All the words of a file, page after page.
+fn read(file: &dyn Text, cancel: &AtomicBool) -> (String, Rest) {
+    let mut words = Words::new(cancel);
+    for page in 0..file.pages() {
+        match file.text(page, cancel) {
+            Some(text) if !words.add(text) => break,
+            Some(_) => {}
+            None => words.missed(),
+        }
+    }
+    words.done()
+}
+
 /// Nosos: DOCX and ODT, laid out into pages; and text, web pages and saved
 /// messages written out as documents by [`super::text`].
 struct Document {
@@ -236,6 +250,10 @@ impl Engine for Document {
 
     fn find(&self, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
         find(self, query, cancel)
+    }
+
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        Ok(read(self, cancel))
     }
 }
 
@@ -297,6 +315,24 @@ impl Engine for Slides {
         let (x, y) = point(x, y, slide.page.width, slide.page.height);
         slide.page.hit(x, y).map(|url| Target::Url(url.to_owned()))
     }
+
+    /// What is written on the slides, and their notes.
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        let mut words = Words::new(cancel);
+        'slides: for at in 0..self.deck.len() {
+            let Some(slide) = self.deck.slide(at) else {
+                words.missed();
+                continue;
+            };
+            let written = slide.paragraphs.iter().map(|p| p.text.get(p.bullet_end..).unwrap_or(&p.text));
+            for text in written.chain([slide.notes.as_str()]) {
+                if !words.add(text) {
+                    break 'slides;
+                }
+            }
+        }
+        Ok(words.done())
+    }
 }
 
 /// Rosoom: diagrams.net, Visio, OpenDocument and SVG drawings.
@@ -342,6 +378,47 @@ impl Engine for Drawing {
         let (x, y) = point(x, y, page.width, page.height);
         page.hit(x, y).map(|url| Target::Url(url.to_owned()))
     }
+
+    /// The names of the pages, and what is written on them.
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        let mut words = Words::new(cancel);
+        for page in &self.document.pages {
+            if !words.add(&page.name) || !drawn_words(&page.items, 0, &mut words) {
+                break;
+            }
+        }
+        Ok(words.done())
+    }
+}
+
+/// The deepest groups of a drawing are followed.
+const MAX_GROUPS: usize = 64;
+
+/// The words among the parts of a drawing. False once there is no room for more.
+fn drawn_words(items: &[rosoom_core::Item], depth: usize, words: &mut Words) -> bool {
+    if depth > MAX_GROUPS {
+        words.missed();
+        return true;
+    }
+    items.iter().all(|item| match item {
+        rosoom_core::Item::Text(text) => words.add(&text.text),
+        rosoom_core::Item::Group { items, .. } => drawn_words(items, depth + 1, words),
+        rosoom_core::Item::Svg(tree) => svg_words(tree.root(), depth + 1, words),
+        _ => true,
+    })
+}
+
+fn svg_words(group: &rosoom_core::usvg::Group, depth: usize, words: &mut Words) -> bool {
+    use rosoom_core::usvg::Node;
+    if depth > MAX_GROUPS {
+        words.missed();
+        return true;
+    }
+    group.children().iter().all(|node| match node {
+        Node::Text(text) => text.chunks().iter().all(|chunk| words.add(chunk.text())),
+        Node::Group(group) => svg_words(group, depth + 1, words),
+        _ => true,
+    })
 }
 
 /// Wathaeq: PDF, under its profile for untrusted attachments.
@@ -401,6 +478,10 @@ impl Engine for Pdf {
 
     fn find(&self, query: &str, cancel: &AtomicBool) -> (Vec<Vec<Mark>>, bool) {
         find(self, query, cancel)
+    }
+
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        Ok(read(self, cancel))
     }
 }
 
@@ -569,5 +650,21 @@ impl Engine for Sheets {
             scroll_y,
             serial: view.serial,
         })
+    }
+
+    /// The names of the sheets, and their cells as they are shown.
+    fn words(&self, cancel: &AtomicBool) -> Result<(String, Rest), Refusal> {
+        let mut words = Words::new(cancel);
+        'sheets: for sheet in &self.book.sheets {
+            if !words.add(&sheet.name) {
+                break;
+            }
+            for cell in sheet.cells.values().filter(|c| !c.value.is_empty()) {
+                if !words.add(&self.book.format_cell_value(&cell.value, cell.style_id)) {
+                    break 'sheets;
+                }
+            }
+        }
+        Ok(words.done())
     }
 }

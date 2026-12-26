@@ -337,3 +337,41 @@ fn graph_recover_deleted_reports_per_item_partial_outcomes() {
     assert_eq!(last["failed"][0]["subject"], "Second");
     assert_eq!(writes(&log).len(), 2);
 }
+
+#[test]
+fn copying_messages_names_each_copy_and_passes_over_the_ones_gone() {
+    let listed = [r#"(\HasNoChildren) "/" "Projects""#];
+    let here = imap::remote_key("INBOX", 42, 7);
+    let gone = imap::remote_key("INBOX", 41, 7);
+    for (gmail, copies) in [(false, json!([{"remote":imap::remote_key("Projects", 99, 107)}])), (true, json!([{}]))] {
+        let (config, _) = imap_server(&listed, gmail);
+        let (events, result) = run_with(json!({"op":"copy-message","remotes":[gone, here],"destination":"Projects","config":config}), &[]);
+        result.unwrap();
+        // On Gmail a copy is a label of the same message, so it has no name of its own.
+        assert_eq!(events.last().unwrap()["copied"], copies, "gmail {gmail}");
+        assert!(events.last().unwrap()["stopped"].is_null());
+    }
+    let (config, _) = imap_server(&listed, false);
+    // All of them gone is no failure: there may be more to copy after these.
+    let (events, result) = run_with(json!({"op":"copy-message","remotes":[gone],"destination":"Projects","config":config}), &[]);
+    result.unwrap();
+    let last = events.last().unwrap();
+    assert_eq!((&last["copied"], &last["tried"], &last["stopped"]), (&json!([]), &json!(1), &Value::Null));
+    assert!(last["gone"].as_str().is_some_and(|why| !why.is_empty()), "{last}");
+}
+
+#[test]
+fn a_copy_that_stops_part_way_says_what_was_copied() {
+    let mut left = 2;
+    let out = copy_each(&json!({"remotes":["1","2","3","4"]}), COPY_TURN, |remote| {
+        left -= 1;
+        if left < 0 { Err("The server closed the connection.".into()) } else { Ok(json!({"remote":format!("copy {remote}")})) }
+    })
+    .unwrap();
+    assert_eq!(out["copied"], json!([{"remote":"copy 1"},{"remote":"copy 2"}]));
+    assert_eq!(out["stopped"], "The server closed the connection.");
+    assert!(copy_each(&json!({"remotes":["1"]}), COPY_TURN, |_| Err("Offline.".into())).is_err());
+    // Out of time: the rest is left for the next call.
+    let out = copy_each(&json!({"remotes":["1","2","3"]}), std::time::Duration::ZERO, |_| Ok(json!({}))).unwrap();
+    assert_eq!((&out["tried"], &out["copied"], &out["stopped"]), (&json!(1), &json!([{}]), &Value::Null));
+}

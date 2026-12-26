@@ -146,9 +146,15 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
             libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 },
         )
         .open(path)?;
+    if !directory {
+        meanwhile(true, path);
+    }
     let m = file.metadata()?;
-    if m.uid() != unsafe { libc::geteuid() } || (!directory && (!m.is_file() || m.nlink() != 1)) {
+    if m.uid() != unsafe { libc::geteuid() } || (!directory && (!m.is_file() || m.nlink() > 1)) {
         return Err("Unverified storage owner or file".into());
+    }
+    if !directory && m.nlink() == 0 {
+        return Err(deleted());
     }
     no_acl(&file, true)?;
     if file.metadata()?.mode() & 0o7777 != mode {
@@ -162,12 +168,43 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
 #[cfg(windows)]
 use windows::secure;
 
+/// What a check finds when its open file has no name left.
+fn deleted() -> Box<dyn std::error::Error> {
+    std::io::Error::from(std::io::ErrorKind::NotFound).into()
+}
+
+/// For tests: what somebody else does to a file just before it is opened for
+/// the check, or once it is open.
+#[cfg(test)]
+thread_local! {
+    static MEANWHILE: std::cell::Cell<Option<(bool, fn(&Path))>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+fn meanwhile(open: bool, path: &Path) {
+    if let Some((_, act)) = MEANWHILE.get().filter(|(when, _)| *when == open) {
+        MEANWHILE.set(None);
+        act(path);
+    }
+}
+#[cfg(not(test))]
+fn meanwhile(_open: bool, _path: &Path) {}
+
+/// Whether there is such a file, which is then private. The database deletes
+/// files of its own while they are looked at: one that is gone by now is no
+/// foreign one. One that is found foreign, or whose name is taken by
+/// something else meanwhile, stays refused.
 pub fn existing_file(path: &Path) -> Result<bool> {
     if !plain(path, false)? {
         return Ok(false);
     }
-    secure(path, false)?;
-    Ok(true)
+    meanwhile(false, path);
+    let Err(error) = secure(path, false) else {
+        return Ok(true);
+    };
+    if error.is::<std::io::Error>() && !plain(path, false)? {
+        return Ok(false);
+    }
+    Err(error)
 }
 
 fn create(path: &Path) -> Result<()> {
@@ -306,6 +343,62 @@ mod tests {
         fs::write(&a, b"mail").unwrap();
         fs::hard_link(&a, dir.path().join("b")).unwrap();
         assert!(existing_file(&a).is_err());
+    }
+    fn act_meanwhile(open: bool, act: fn(&Path)) {
+        MEANWHILE.set(Some((open, act)));
+    }
+    /// As the database does right after it was opened, while its folder is checked.
+    #[test]
+    fn a_file_deleted_while_it_is_checked_is_gone_and_not_foreign() {
+        for open in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("mail.rocks");
+            directory(&root).unwrap();
+            let file = root.join("000012.sst");
+            fs::write(&file, b"mail").unwrap();
+            act_meanwhile(open, |path| fs::remove_file(path).unwrap());
+            assert!(!existing_file(&file).unwrap(), "{open}");
+            assert!(MEANWHILE.get().is_none() && !file.exists(), "{open}");
+            fs::write(&file, b"mail").unwrap();
+            act_meanwhile(open, |path| fs::remove_file(path).unwrap());
+            database(&root).unwrap();
+            assert!(MEANWHILE.get().is_none() && !file.exists(), "{open}");
+        }
+    }
+    #[test]
+    fn a_file_with_other_names_stays_refused_when_one_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        fs::write(&a, b"mail").unwrap();
+        for other in ["b", "c"] {
+            fs::hard_link(&a, dir.path().join(other)).unwrap();
+        }
+        act_meanwhile(true, |path| fs::remove_file(path).unwrap());
+        assert!(existing_file(&a).is_err());
+        assert!(MEANWHILE.get().is_none() && !a.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_while_it_is_checked_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let replaced: [fn(&Path); 2] = [
+            |path| {
+                fs::remove_file(path).unwrap();
+                fs::write(path, b"other").unwrap();
+            },
+            |path| {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink("/etc/hosts", path).unwrap();
+            },
+        ];
+        for by in replaced {
+            fs::write(&a, b"mail").unwrap();
+            act_meanwhile(true, by);
+            assert!(existing_file(&a).is_err());
+            assert!(MEANWHILE.get().is_none());
+            fs::remove_file(&a).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

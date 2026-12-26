@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod blocks;
 pub mod clipboard;
 pub mod html;
 pub mod layout;
@@ -652,6 +653,8 @@ pub struct RichDocument {
     cached_text_bytes: usize,
     pub selection: DocSelection,
     pub pending_style: Option<InlineStyle>,
+    /// How text typed on an empty line looks: the font chosen in Settings.
+    pub default_style: InlineStyle,
     pub plain_text_mode: bool,
     pub default_rtl: bool,
     undo_stack: Vec<DocumentState>,
@@ -683,6 +686,7 @@ impl RichDocument {
             cached_text_bytes: 0,
             selection: DocSelection::default(),
             pending_style: None,
+            default_style: InlineStyle::default(),
             plain_text_mode: false,
             default_rtl: false,
             undo_stack: Vec::new(),
@@ -1508,6 +1512,9 @@ impl RichDocument {
         }
         let (start, end) = self.selection.ordered();
         let b = start.block.min(self.blocks.len() - 1);
+        if self.blocks[b].text.is_empty() {
+            return self.default_style.clone();
+        }
         self.blocks[b].style_at_probe(start.offset, start < end)
     }
 
@@ -2282,7 +2289,7 @@ impl RichDocument {
 
     pub fn clear_formatting(&mut self) {
         self.push_undo(EditGroup::None);
-        self.pending_style = Some(InlineStyle::default());
+        self.pending_style = Some(self.default_style.clone());
         let (start, end) = self.selection.ordered();
         for bi in start.block..=end.block.min(self.blocks.len() - 1) {
             if self.blocks[bi].kind == BlockKind::HorizontalRule {
@@ -2296,7 +2303,8 @@ impl RichDocument {
                     self.blocks[bi].text.len()
                 };
                 if a < b {
-                    self.blocks[bi].map_style(a..b, |s| *s = InlineStyle::default());
+                    let plain = self.default_style.clone();
+                    self.blocks[bi].map_style(a..b, |s| *s = plain.clone());
                 }
             }
             self.blocks[bi].kind = BlockKind::Paragraph;
@@ -2459,6 +2467,15 @@ impl RichDocument {
     /// Commits IME text as a single undoable edit.
     pub fn ime_commit(&mut self, committed: &str) {
         let _ = self.try_ime_commit(committed);
+    }
+
+    /// Keeps the word that the input method has not finished, as if it were. True if there
+    /// was one. A document that would be too large stays as it is.
+    pub fn ime_finish(&mut self) -> std::result::Result<bool, &'static str> {
+        let Some(text) = self.ime.as_ref().map(|ime| ime.text.clone()) else {
+            return Ok(false);
+        };
+        self.try_ime_commit(&text).map(|()| true)
     }
 
     /// Cancels an active IME composition and restores the pre-composition document,
@@ -2754,6 +2771,7 @@ impl RichDocument {
 
 /// Known-safe compose font families allowed in outgoing HTML styles and `<font face>`.
 pub const SAFE_FONT_FAMILIES: &[&str] = &[
+    "Alexandria",
     "Segoe UI",
     "Arial",
     "Calibri",

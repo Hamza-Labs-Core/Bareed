@@ -9,7 +9,7 @@
 //!
 //! The pane also takes drops: a folder onto a folder moves it under that
 //! folder, onto Favorites pins it, and messages onto a folder move there
-//! (Ctrl copies).
+//! (Ctrl copies; see `selecting`).
 use super::*;
 
 pub(crate) const NEW_SUBFOLDER: &str = "Create new subfolder";
@@ -372,6 +372,9 @@ impl Workspace {
         if !self.connected() || self.section == "Settings" {
             return vec![];
         }
+        if let Some(menu) = self.saved_search_menu(target) {
+            return menu;
+        }
         // Another account's favorite: capture stable `(account_id, folder_id)`
         // rather than a mutable display index so refreshing Favorites before
         // executing Remove from Favorites never deletes a different pin.
@@ -510,6 +513,9 @@ impl Workspace {
     /// Takes a command of the menu last built by [`Self::folder_context`].
     pub fn folder_command(&mut self, action: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let Some(id) = self.folder_menu.take() else { return Ok(FolderOutcome::default()) };
+        if let Some(done) = self.saved_search_command(&id, action, ui) {
+            return done;
+        }
         if let Some(rest) = id.strip_prefix(FOREIGN) {
             let mut out = FolderOutcome::default();
             if action == REMOVE_FAVORITE {
@@ -821,6 +827,7 @@ impl Workspace {
         for list in [self.favorite_folders.get_mut(account), self.folder_sort.get_mut(account)].into_iter().flatten() {
             list.iter_mut().for_each(renamed);
         }
+        self.move_folder_sorts(account, &v["renamed"]);
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
         *self.folder_tree.borrow_mut() = None;
         // Until the accounts are read again, so no refresh drops the new names.
@@ -888,45 +895,5 @@ impl Workspace {
         let parent = self.folder_parent(&id).unwrap_or_default();
         out.job = Some(json!({"op":"folder-move","body":{"id":id,"parent":dest,"undo":{"parent":parent}}}));
         Ok(out)
-    }
-
-    /// A list row picked up to drag: what it stands for now is kept, so the
-    /// drop moves these messages even if new mail shifts the list.
-    pub fn begin_row_drag(&mut self, row: usize, _ui: &Desktop) {
-        self.row_drag = self.entries.get(row).filter(|_| self.section == "Mail").and_then(|e| {
-            let target = list_target(&self.section, &self.entries, &e.id, e.child, &self.selected_id, &self.selected)?;
-            let source = if e.folder.is_empty() { self.folder.clone() } else { e.folder.clone() };
-            Some((target, e.id.clone(), source))
-        });
-    }
-
-    /// Cancels an active row drag without performing any move or copy.
-    pub fn cancel_row_drag(&mut self) {
-        self.row_drag = None;
-    }
-
-    /// The messages picked up by [`Self::begin_row_drag`] dropped onto a
-    /// folder of the pane: moved there, as the Move command moves them (and
-    /// undone in the same way), or copied with Ctrl. The row is not opened.
-    pub fn drop_rows(&mut self, _row: usize, onto: &str, copy: bool, _ui: &Desktop) -> Result<Option<Value>> {
-        let Some((target, id, source)) = self.row_drag.take() else { return Ok(None) };
-        if self.section != "Mail" {
-            return Ok(None);
-        }
-        let Some(dest) = self.folder_target(onto).filter(|f| !f.is_empty()) else { return Ok(None) };
-        if dest == source {
-            return Ok(None);
-        }
-        if copy && !matches!(self.current().provider.as_str(), "outlook" | "imap") {
-            return Err(crate::i18n::tr("Copying needs a Microsoft or IMAP account.").into());
-        }
-        let action = if copy { "Copy to" } else { "Move" };
-        if !self.destinations(action).iter().any(|f| f.0 == dest) {
-            return Err(crate::i18n::tr("Choose an available folder.").into());
-        }
-        if copy {
-            return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":dest}})));
-        }
-        Ok(Some(target.job(&source, move_action(self.current(), &dest))))
     }
 }

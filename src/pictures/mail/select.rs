@@ -46,6 +46,8 @@ type Spot = (usize, usize);
 /// Highlights are painted one rectangle a line, for the part of the page
 /// in view. This many is far more than a view holds.
 const MARKS: usize = 4000;
+/// Matches of a search are painted for the whole message, up to this many.
+const FOUND: usize = 500;
 
 /// The links of a page, each named once.
 #[derive(Default)]
@@ -563,6 +565,28 @@ impl Map {
             run.marks(from, to, top, bottom, &mut out);
         }
         out.truncate(MARKS);
+        out
+    }
+
+    /// What to paint behind every place `words` are found in the message.
+    pub(crate) fn found(&self, words: &[String]) -> Vec<[f32; 4]> {
+        let mut out = Vec::new();
+        for run in &self.runs {
+            let (mut text, mut starts) = (String::with_capacity(run.chars.len()), Vec::with_capacity(run.chars.len()));
+            for c in &run.chars {
+                starts.push(text.len());
+                text.push(c.c);
+            }
+            for range in crate::search::marks::found(&text, words) {
+                let from = run.before(starts.partition_point(|at| *at < range.start));
+                let to = run.after(starts.partition_point(|at| *at < range.end));
+                run.marks(from, to, f32::MIN, f32::MAX, &mut out);
+            }
+            if out.len() >= FOUND {
+                out.truncate(FOUND);
+                break;
+            }
+        }
         out
     }
 

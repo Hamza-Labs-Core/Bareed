@@ -28,12 +28,15 @@ pub fn chrome(ui: &Desktop, action: &str) {
     use ResizeDirection::*;
     match action {
         "close" => {
-            if ui.get_restarting() { return; }
-            if !ui.get_form().is_empty() && !ui.get_busy() {
-                crate::close_hint(ui);
-            } else {
-                let _ = ui.hide();
-            }
+            // Asks the same as the close button of the system, a moment later: the
+            // click or the menu that chose this is not done yet.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade() {
+                    crate::leaving::user_closes();
+                    ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                }
+            });
         }
         "minimize" => ui.window().set_minimized(true),
         "maximize" => ui.window().set_maximized(!ui.window().is_maximized()),
@@ -136,12 +139,18 @@ pub fn sync_theme(ui: &Desktop) {
     if preferred.is_none() { poll_theme(ui); }
 }
 
+/// macOS tells its windows about a new system theme at once; asking the window
+/// starts no program. Elsewhere only the Kit's answer counts (`show_look`).
 fn poll_theme(ui: &Desktop) {
-    if ui.get_theme_mode() != "System" { return; }
+    if !cfg!(target_os = "macos") || ui.get_theme_mode() != "System" { return; }
     if let Some(Some(theme)) = ui.window().with_winit_window(|w| w.theme()) {
         let dark = theme == Theme::Dark;
         SYSTEM_DARK.with(|c| c.set(dark));
-        if ui.get_dark() != dark { ui.set_dark(dark); }
+        if ui.get_dark() != dark {
+            ui.set_dark(dark);
+            crate::compose_pane::sync_theme(dark, ui.get_rtl());
+            crate::viewer_pane::sync_look();
+        }
     }
 }
 
@@ -192,6 +201,22 @@ pub fn notify(title: &str, text: &str) -> bool {
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("dev.hamzalabs.bareed");
     notify_rust::Notification::new().appname("Bareed").summary(title).body(text).show().is_ok()
+}
+
+/// After several crashes macOS asks at the next start whether to reopen the
+/// windows. Until someone answers, Bareed cannot hear a setup that asks it to
+/// close, and the update stops. Bareed opens its own window every time, so
+/// there is nothing to ask. Only this process sees the value; none is saved.
+#[cfg(target_os = "macos")]
+pub fn start_without_reopen_question() {
+    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
+    let key = NSString::from_str("ApplePersistenceIgnoreState");
+    let yes = NSNumber::new_bool(true);
+    // SAFETY: the keys are strings and the value is a property-list number.
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .registerDefaults(&NSDictionary::from_slices(&[&*key], &[(*yes).as_ref()]));
+    }
 }
 
 /// Desired soft file-descriptor ceiling on Unix.

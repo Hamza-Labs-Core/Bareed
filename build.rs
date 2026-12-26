@@ -62,11 +62,6 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
-    // Libraries the setup names in its own file are loaded before its first
-    // line runs. 0x800 is LOAD_LIBRARY_SEARCH_SYSTEM32: not from Downloads.
-    if env::var_os("CARGO_FEATURE_INSTALLER").is_some() && env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
-        println!("cargo:rustc-link-arg-bin=bareed-setup=/DEPENDENTLOADFLAG:0x800");
-    }
     // Resource 101 is the app icon: the executable, the window and the tray use it.
     println!("cargo:rerun-if-changed=website/bareed.ico");
     let icon = manifest_dir.join("website/bareed.ico");
@@ -75,18 +70,9 @@ fn main() {
     println!("cargo:rerun-if-changed=packaging/bareed.manifest");
     let manifest = manifest_dir.join("packaging/bareed.manifest").display().to_string().replace('\\', "\\\\");
     fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
-    embed_resource::compile_for(&script, ["bareed-desktop", "bareed-setup"], embed_resource::NONE)
+    embed_resource::compile_for(&script, ["bareed-desktop"], embed_resource::NONE)
         .manifest_required()
         .expect("Unable to compile the Windows icon resource");
-    // The uninstaller's task dialogs need Common Controls 6, which its own
-    // manifest asks for; the app and setup keep theirs unchanged.
-    println!("cargo:rerun-if-changed=packaging/uninstall.manifest");
-    let manifest = manifest_dir.join("packaging/uninstall.manifest").display().to_string().replace('\\', "\\\\");
-    let script = out_dir.join("uninstall.rc");
-    fs::write(&script, format!("101 ICON \"{quoted}\"\n1 24 \"{manifest}\"\n")).unwrap();
-    embed_resource::compile_for(&script, ["bareed-uninstall"], embed_resource::NONE)
-        .manifest_required()
-        .expect("Unable to compile the uninstaller's Windows resource");
 }
 
 fn copy_dir(from: &Path, to: &Path) {

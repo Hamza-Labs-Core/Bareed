@@ -2,6 +2,15 @@
 //! (`ComposePane` inline inside `Desktop` AND popped-out `ComposeWindow`),
 //! covering all P1/P2/P3 review findings and main-compose parity capabilities.
 
+mod drop_downs;
+mod empty_clicks;
+mod keys_beside_the_list;
+mod leaving;
+mod recipients;
+mod session_end;
+mod signing;
+mod unsaved_question;
+
 use super::*;
 use crate::avatar::{self, AvatarLoader, AvatarPolicy, AuthorshipVerdict, ResolvedAvatar};
 use crate::compose_recipients::ComposePrefilledInit;
@@ -71,8 +80,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 provider: provider.into(),
                 signature: Signature {
                     text: "Pat Primary".into(),
-                    new_messages: true,
-                    replies: true,
+                    ..Default::default()
                 },
             },
             ComposeAccountChoice {
@@ -82,8 +90,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 provider: "imap".into(),
                 signature: Signature {
                     text: "Pat Secondary".into(),
-                    new_messages: true,
-                    replies: true,
+                    ..Default::default()
                 },
             },
         ],
@@ -131,6 +138,66 @@ fn install_controlled_host(
 // ---------------------------------------------------------------------------
 // P1 — Release blockers
 // ---------------------------------------------------------------------------
+
+#[test]
+fn recipient_chip_navigation_in_wrapping_fields() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    for rtl in [false, true] {
+        let ui = Desktop::new().unwrap();
+        ui.set_rtl(rtl);
+        let (_guard, _, _) = install_controlled_host(&ui);
+        let mut init = sample_init("a1", "imap");
+        let addresses = "first@example.com, second@example.com, third@example.com";
+        init.to = addresses.into();
+        init.cc = addresses.into();
+        init.bcc = addresses.into();
+        let id = open_draft(init, None);
+        pop_out_session(id);
+        let win = draft_window(id);
+        win.window().set_size(slint::PhysicalSize::new(640, 800));
+        win.show().unwrap();
+        for (fi, label) in ["To", "Cc", "Bcc"].iter().enumerate() {
+            // The fields take the height of their rows of addresses.
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+            }
+            let found: Vec<_> = ElementHandle::find_by_accessible_label(&win, label)
+                .map(|e| (e.absolute_position(), e.size(), e))
+                .collect();
+            let field = &found
+                .iter()
+                .find(|(_, size, _)| size.width > 70.0)
+                .unwrap_or_else(|| panic!("editable field {label}: {:?}", found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()))
+                .2;
+            let p = field.absolute_position();
+            if fi == 0 {
+                let first_y = ElementHandle::find_by_accessible_label(&win, "Remove first@example.com")
+                    .map(|e| e.absolute_position().y)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(p.y >= first_y + 24.0, "input should wrap after chips: {p:?}, {first_y}");
+            }
+            let position = slint::LogicalPosition::new(p.x + 5.0, p.y + 10.0);
+            let button = PointerEventButton::Left;
+            win.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            win.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            let (prev, next) = if rtl {
+                (Key::RightArrow, Key::LeftArrow)
+            } else {
+                (Key::LeftArrow, Key::RightArrow)
+            };
+            for key in [Key::Backspace, prev, next, prev, Key::Delete] {
+                win.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                win.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            }
+            let remaining = with_session(id, |s| s.committed_recipients[fi].clone()).unwrap();
+            assert_eq!(remaining, ["first@example.com", "third@example.com"], "{label}");
+        }
+    }
+}
 
 #[test]
 fn p1_01_send_and_schedule_during_manual_save_complete_cleanly() {
@@ -2592,13 +2659,13 @@ fn n4_shared_close_safety_covers_attaching_and_exit_save_draft_offer() {
     handle_field_edited(id, "subject", "Unsaved edits");
     assert_eq!(check_close_safety(None), CloseSafety::UnsavedDrafts);
     assert!(ws.confirm_exit_with_unsaved_drafts(&ui));
-    assert_eq!(ui.get_form().as_str(), "Exit Bareed?");
+    assert_eq!(ui.get_form().as_str(), crate::workspace::UNSAVED_DRAFTS);
     let save_req = ws.submit("Save draft", &ui).unwrap().unwrap();
     assert_eq!(save_req["op"], "exit-save-drafts");
 
-    // C2: Explicitly choosing "Exit" on unsaved-drafts prompt sets allowUnsavedDrafts: true,
+    // C2: Explicitly choosing "Discard" on unsaved-drafts prompt sets allowUnsavedDrafts: true,
     // while choosing "Exit" when no drafts are dirty omits the key (exact {"op":"exit-app"}).
-    let exit_unsaved = ws.submit("Exit", &ui).unwrap().unwrap();
+    let exit_unsaved = ws.submit("Discard", &ui).unwrap().unwrap();
     assert_eq!(exit_unsaved, json!({"op":"exit-app","allowUnsavedDrafts":true}));
     ws.close_form(&ui);
     close_all();
