@@ -3363,6 +3363,34 @@ impl Workspace {
         self.clear_list_view(ui);
         self.refresh(ui)
     }
+    pub fn open_alert(
+        &mut self,
+        index: usize,
+        target: &crate::alerts::Target,
+        reply: bool,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.accounts.get(index).is_none_or(|a| a.id != target.account) {
+            return Err(crate::i18n::tr("Account not found").into());
+        }
+        self.loading.detail_called_off();
+        self.account = index;
+        self.folder.clone_from(&target.folder);
+        self.navigate("Mail", ui)?;
+        // Supersede the folder page with a single ungrouped row. Even a collapsed
+        // conversation or a changed filter must never select a neighbouring message.
+        self.row_id.clone_from(&target.id);
+        self.row_child = false;
+        let mut intent = OpenIntent::open(target.id.clone());
+        intent.action = reply.then(|| "Reply".into());
+        self.open_intent = Some(intent);
+        self.loading.detail_after_list();
+        let token = self
+            .reader
+            .request(crate::reader::Query::Alert(target.clone()));
+        self.loading.list_asked(token, format!("alert:{token}"));
+        Ok(())
+    }
     pub fn open_reminder(&mut self, account: &str, id: &str, date: &str, ui: &Desktop) -> Result<()> {
         let day = NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
         if account != calendar::LOCAL {
@@ -3874,6 +3902,8 @@ impl Workspace {
             .collect();
         ui.set_combined_unread(unread.iter().copied().fold(0, i32::saturating_add));
         if !ui.get_account_unread().iter().eq(unread.iter().copied()) {
+            #[cfg(windows)]
+            crate::tray::unread(unread.iter().map(|&n| n as u64).sum());
             tracing::trace!("Refreshing mailbox badges");
             ui.set_account_unread(model(unread));
         }
@@ -3967,6 +3997,9 @@ impl Workspace {
             self.take_folder_sort(ui);
         }
         let acc = self.current();
+        if self.section == "Settings" {
+            crate::alerts::show(ui, acc);
+        }
         ui.set_account_name(acc.mailbox_name().into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
