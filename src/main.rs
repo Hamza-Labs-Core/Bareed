@@ -2021,6 +2021,7 @@ fn workers(
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
+                                    "read-receipt" => i18n::tr("Read receipt submitted.").to_owned(),
                                     "sender-identity" => i18n::tr("Sender name saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),

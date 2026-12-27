@@ -1295,6 +1295,8 @@ impl Workspace {
             .map(|a| crate::compose_pane::ComposeAccountChoice {
                 id: a.id.clone(),
                 email: a.email.clone(),
+                senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
+                    .filter(|v| !v.eq_ignore_ascii_case(&a.email) && crate::provider::delivery::single(v).as_ref()==Some(*v)).cloned()).collect(),
                 label: crate::bidi::safe_address(&a.email),
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
@@ -6187,6 +6189,27 @@ impl Workspace {
     }
 
     fn read_open_message(&mut self, ui: &Desktop) {
+        use crate::provider::delivery::{decision, Decision};
+        let acc = self.current();
+        if matches!(acc.provider.as_str(), "imap" | "outlook") && self.selected["isRead"] != true
+            && !self.selected_id.is_empty() && ui.get_form().is_empty()
+        {
+            let response = decision(&acc.receipt_policy, &self.selected, &acc.email);
+            let automatic = matches!(response, Decision::Send(_));
+            if let Decision::Ask(to) | Decision::Send(to) = response {
+                let request = json!({"op":"read-receipt","account":acc.id,"id":self.selected_id,
+                    "automatic":automatic,"target":to});
+                if automatic {
+                    self.pending_deferred_job = Some(request);
+                } else {
+                    self.dialog(ui, "Read receipt", vec![], None, &["Cancel", "Send"]);
+                    self.draft_base = request;
+                    ui.set_form_message(crate::i18n::tr1("Tell {} that you read this message?", &crate::bidi::safe_address(&to)).into());
+                    ui.set_form_focus_target("Cancel".into());
+                    ui.set_form_focus_tick(1);
+                }
+            }
+        }
         if ui.get_auto_read()
             && self.selected.is_object()
             && self.selected["isRead"] != true
@@ -9481,6 +9504,9 @@ impl Workspace {
         }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
+        if form == "Read receipt" && action == "Send" {
+            return Ok(Some(self.draft_base.clone()));
+        }
         let mut body = match form.as_str() {
             "Edit recurring event" => {
                 if f(0) == "Entire series" {
@@ -9967,7 +9993,7 @@ impl Workspace {
                     }
                 }
                 return Ok(Some(json!({"op":"sender-identity","account":self.settings_account,
-                    "body":{"name":name,"replyTo":reply_to.trim()}})));
+                    "body":{"name":name,"replyTo":reply_to.trim(),"receiptPolicy":f(if outlook {1} else {2})}})));
             }
             "Send again" => {
                 if action != "Send again" {
@@ -10846,6 +10872,10 @@ impl Workspace {
                 fields.push(field("Your name", acc.sender_name.clone()));
             }
             fields.push(field("Reply-to address (optional)", acc.reply_to.clone()));
+            let policy = match acc.receipt_policy.as_str() {
+                "Always" => "Always", "Never" => "Never", _ => "Ask",
+            };
+            fields.push(choose_value("Respond to read receipt requests", &["Ask", "Never", "Always"], policy.to_owned()));
             self.dialog(ui, "Sender name", fields, None, &["Cancel", "Save"]);
             self.settings_account = acc.id.clone();
             ui.set_form_title(crate::i18n::tr1("Sender name for {}", &crate::bidi::safe_address(&acc.email)).into());
@@ -11287,6 +11317,7 @@ impl Workspace {
         match op {
             "sender-identity" => {
                 acc.sender_name = val(&v["identity"], "/displayName");
+                acc.receipt_policy = val(&v["identity"], "/receiptPolicy");
                 acc.reply_to = val(&v["identity"], "/replyTo");
             }
             "signature" => match serde_json::from_value(v["signature"].clone()) {
