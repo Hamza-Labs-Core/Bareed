@@ -18935,7 +18935,7 @@ fn maximize_bounds_follow_the_caption_button_on_resize_and_direction_change() {
 #[test]
 fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     use i_slint_backend_testing::ElementHandle;
-    use slint::Model;
+    use slint::{platform::WindowEvent, LogicalPosition, Model};
     let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
     i_slint_backend_testing::init_no_event_loop();
     let ui = Desktop::new().unwrap();
@@ -18945,7 +18945,19 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.show().unwrap();
-    ui.window().set_size(slint::LogicalSize::new(1180., 2400.));
+    ui.window().set_size(slint::LogicalSize::new(1180., 900.));
+
+    // About is the last section. Scroll there regardless of how tall Settings grows.
+    let position = LogicalPosition::new(720., 450.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -20_000.,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+
     let one = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
