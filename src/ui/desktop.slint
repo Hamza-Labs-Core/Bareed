@@ -4592,6 +4592,7 @@ export component Desktop inherits Window {
                                         if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                         if root.mode == "Mail" && root.preview-lines > 0: FlexboxLayout {
+                                            height: root.preview-lines * root.preview-height;
                                             flex-direction: Dir.row; flex-wrap: no-wrap; spacing: 4px;
                                             if r.source-folder != "": Rectangle {
                                                 height: Dir.rtl ? 20px : 16px; border-radius: 4px; background: Colors.chip;
@@ -4603,11 +4604,18 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                             if r.marked: MarkedLine { height: root.preview-lines * root.preview-height; horizontal-stretch: 1; text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
-                                            if !r.marked: list-preview := Text {
-                                                horizontal-stretch: 1; text: r.source-folder == "" ? r.preview : r.badge-preview; color: Colors.muted; font-size: 11px;
-                                                wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start;
+                                            // The flex layout allocates the remaining width before the text wraps.
+                                            // Measuring wrapped text as a flex item would depend on that same width.
+                                            if !r.marked: Rectangle {
+                                                horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
                                                 height: root.preview-lines * root.preview-height;
-                                                max-lines: root.preview-lines;
+                                                list-preview := Text {
+                                                    width: parent.width; height: parent.height;
+                                                    text: r.source-folder == "" ? r.preview : r.badge-preview;
+                                                    color: Colors.muted; font-size: 11px;
+                                                    wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start;
+                                                    max-lines: root.preview-lines;
+                                                }
                                             }
                                         }
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
