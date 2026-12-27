@@ -17766,6 +17766,7 @@ mod view_tests {
     mod search_everywhere;
     mod list_parity;
     mod reading;
+    mod ribbon_tabs;
     mod nested_actions;
     mod meetings;
     mod sorting;

@@ -68,6 +68,7 @@ fn reading_options_survive_reopening_profile() {
     v.ui.set_read_on_change(true);
     v.ui.set_list_width(420);
     v.ui.set_reading_layout(1);
+    v.ui.set_reader_first(true);
     v.ui.set_preview_lines(3);
     v.ui.set_list_avatars(false);
     v.ui.set_row_density(2);
@@ -176,7 +177,11 @@ fn settings_actions_apply_independently_and_report_checked_state() {
             .next()
             .unwrap_or_else(|| panic!("missing button {label}"))
     };
+    button("Left").invoke_accessible_default_action();
+    assert!(ui.get_reader_first());
+    assert_eq!(ui.get_reading_layout(), 0);
     button("Bottom").invoke_accessible_default_action();
+    assert!(!ui.get_reader_first());
     assert_eq!(ui.get_reading_layout(), 1);
     assert_eq!(button("Bottom").accessible_checked(), Some(true));
     button("After 5 seconds").invoke_accessible_default_action();
