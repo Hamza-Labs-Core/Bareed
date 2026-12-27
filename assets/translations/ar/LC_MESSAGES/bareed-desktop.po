@@ -8994,6 +8994,54 @@ msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.exa
 msgid "Could not open provider settings."
 msgstr "تعذّر فتح إعدادات المزوّد."
 
+msgid "Keep Bareed running on this device. Missed sends wait for review in Scheduled."
+msgstr "أبقِ بريد قيد التشغيل على هذا الجهاز. تنتظر الرسائل التي فات موعد إرسالها مراجعتك في «المجدولة»."
+
+msgid "Overdue on this device. Choose Send now, reschedule or cancel."
+msgstr "فات موعد الإرسال على هذا الجهاز. اختر الإرسال الآن أو إعادة الجدولة أو الإلغاء."
+
+msgid "Requires Bareed running on this device."
+msgstr "يتطلب تشغيل بريد على هذا الجهاز."
+
+msgid "Exit pauses reminders and local sends until restart. Review missed sends in Scheduled."
+msgstr "يتوقف التذكير والإرسال المحلي عند الخروج حتى إعادة التشغيل. راجع الرسائل التي فات موعدها في «المجدولة»."
+
+msgid "Tray unavailable. Bareed stays open. Choose Exit in Settings to quit."
+msgstr "منطقة الإعلام غير متاحة. سيبقى بريد مفتوحًا. اختر «خروج» في الإعدادات لإنهائه."
+
+msgid "Could not change launch at sign-in."
+msgstr "تعذّر تغيير إعداد التشغيل عند تسجيل الدخول."
+
+msgid "Could not save the startup folder."
+msgstr "تعذّر حفظ مجلد بدء التشغيل."
+
+msgid "Choose a mail folder first."
+msgstr "اختر مجلد بريد أولًا."
+
+msgid "Startup folder: {}"
+msgstr "مجلد بدء التشغيل: {}"
+
+msgid "Review missed sends in Scheduled before sending. Mailboxes affected: {}."
+msgstr "راجع الرسائل التي فات موعدها في «المجدولة» قبل إرسالها. عدد صناديق البريد المعنية: {}."
+
+msgid "Startup and background"
+msgstr "بدء التشغيل والعمل في الخلفية"
+
+msgid "Closing keeps Bareed in the tray. Exit pauses reminders and local sends until restart. Review missed sends in Scheduled."
+msgstr "عند إغلاق النافذة يبقى بريد في منطقة الإعلام. يتوقف التذكير والإرسال المحلي عند الخروج حتى إعادة التشغيل. راجع الرسائل التي فات موعدها في «المجدولة»."
+
+msgid "Use current mail folder"
+msgstr "استخدام مجلد البريد الحالي"
+
+msgid "Launch at sign-in"
+msgstr "التشغيل عند تسجيل الدخول"
+
+msgid "Missed · {}"
+msgstr "فات الموعد · {}"
+
+msgid "On this device · {}"
+msgstr "على هذا الجهاز · {}"
+
 msgid "Teams meeting on {}"
 msgstr "اجتماع Teams في تقويم {}"
 
@@ -9944,6 +9992,60 @@ msgstr "تم تحديث التقويمات."
 
 msgid "Event saved. Refresh to reload the server copy."
 msgstr "تم حفظ الحدث. حدّث التقويم لتحميل نسخة الخادم."
+
+msgid "Open mail"
+msgstr "فتح البريد"
+
+msgid "Task lists"
+msgstr "قوائم المهام"
+
+msgid "Snooze 10 minutes"
+msgstr "تأجيل لمدة 10 دقائق"
+
+msgid "All tasks"
+msgstr "كل المهام"
+
+msgid "My Day"
+msgstr "يومي"
+
+msgid "Planned"
+msgstr "المهام المخطط لها"
+
+msgid "Flagged mail"
+msgstr "البريد المعلّم"
+
+msgid "Completed"
+msgstr "مكتملة"
+
+msgid "List name"
+msgstr "اسم القائمة"
+
+msgid "Sort by"
+msgstr "ترتيب حسب"
+
+msgid "Due date"
+msgstr "تاريخ الاستحقاق"
+
+msgid "Task is complete."
+msgstr "المهمة مكتملة."
+
+msgid "Reminder (YYYY-MM-DD HH:MM)"
+msgstr "تذكير (YYYY-MM-DD HH:MM)"
+
+msgid "Steps (one per line, x for done)"
+msgstr "الخطوات (خطوة في كل سطر، ابدأ بـ x ثم مسافة للمكتملة)"
+
+msgid "Check the reminder date and time."
+msgstr "تحقق من تاريخ التذكير ووقته."
+
+msgid "Choose a Microsoft list when creating a task."
+msgstr "اختر قائمة Microsoft عند إنشاء مهمة."
+
+msgid "Flag no date"
+msgstr "وضع علامة بلا تاريخ"
+
+msgid "Microsoft did not return a task list ID."
+msgstr "لم تُرجع Microsoft معرّف قائمة المهام."
 
 msgid "Classic ribbon"
 msgstr "الشريط الكلاسيكي"

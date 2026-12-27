@@ -278,6 +278,31 @@ impl Clock {
     }
 }
 
+// Keep the original revision and timer intact. Send now, reschedule and cancel
+// already serialize against the timer and recheck the revision under the claim.
+pub(crate) fn needs_review(d: &Value, cutoff: i64) -> bool {
+    d["sendAt"].as_i64().is_some_and(|at| at <= cutoff)
+        && !d["serverSchedule"].is_string()
+        && d["undoSend"] != true
+        && d["outbox"] != true
+        && d["ruleSend"] != true
+        && !checking(d)
+}
+
+pub(crate) fn missed(s: &Store, account: &str) -> Result<bool> {
+    let Some(&cutoff) = s.review_before.get() else {
+        return Ok(false);
+    };
+    for item in s.due(account, "outbox", i64::MAX)? {
+        if s.timer_draft(account, &val(&item, "/id"), &item)?
+            .is_some_and(|d| needs_review(&d, cutoff))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn deliver(
     s: &Store,
     account: &str,
@@ -288,6 +313,9 @@ fn deliver(
     let Some(d) = s.timer_draft(account, &id, item)? else {
         return Ok(None);
     };
+    if s.review_before.get().is_some_and(|&t| needs_review(&d, t)) {
+        return Ok(None);
+    }
     if d["undoSend"] == true {
         return deliver_undo_send_notice(s, account, d, clock);
     }
