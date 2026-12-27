@@ -270,6 +270,7 @@ pub fn profile(root: &Path, custom: bool) -> Result<()> {
             let entry = entry?;
             let name = entry.file_name();
             if name != "vault.lock"
+                && !(matches!(name.to_str(), Some("mail-instance" | "mail-endpoint")) && plain(&entry.path(), false)?)
                 && !(name == "theme.txt" && plain(&entry.path(), false)?)
                 && !crate::vault::temporary(&name)
                 && (custom

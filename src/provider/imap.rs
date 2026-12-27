@@ -1230,6 +1230,18 @@ pub fn folders_checked(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     build_folders(config, c, listed)
 }
 
+fn storage_quota(line: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(line).ok()?;
+    if !text.split_whitespace().next()?.eq_ignore_ascii_case("QUOTA") { return None; }
+    let fields = text.rsplit_once('(')?.1.trim_end_matches(')').split_whitespace().collect::<Vec<_>>();
+    fields.chunks_exact(3).find(|v| v[0].eq_ignore_ascii_case("STORAGE"))?[2].parse::<u64>().ok()?.checked_mul(1024)
+}
+#[test]
+fn imap_storage_limit_is_optional_and_in_bytes() {
+    assert_eq!(storage_quota(b"QUOTA root (MESSAGE 1 50 STORAGE 9 100)"), Some(102400));
+    assert_eq!(storage_quota(b"QUOTAROOT INBOX root"), None);
+}
+
 fn build_folders(
     config: &Value,
     c: &mut Imap,
@@ -1299,6 +1311,15 @@ fn build_folders(
             junk_named.push(out.len());
         }
         let mut row = json!({"id":name,"name":name,"role":role});
+        // RFC 9208 STORAGE is in 1024-octet units. A shared quota root
+        // constrains the whole mailbox, not each of its folders separately.
+        if role == "inbox" && c.has("QUOTA") {
+            if let Ok(response) = c.command(&[Arg::Raw("GETQUOTAROOT"), Arg::Str(utf7_encode(&name).as_bytes())]) {
+                if let Some(limit) = response.untagged.iter().filter_map(|line| storage_quota(line)).min() {
+                    row["mailboxQuota"] = json!(limit);
+                }
+            }
+        }
         if !role_source.is_empty() {
             row["roleSource"] = json!(role_source);
         }

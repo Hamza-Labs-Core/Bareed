@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod alerts;
 mod attachments;
+mod mail_files;
 mod message_view;
 mod autoreply;
 mod avatar;
@@ -9,6 +10,7 @@ mod backup;
 mod bidi;
 mod bimi;
 mod body_index;
+mod archive;
 mod calendar;
 mod categories;
 mod compose;
@@ -200,7 +202,7 @@ fn apply_theme(ui: &Desktop, mode: &str) {
 }
 fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
-        shortcuts::help(cfg!(target_os = "macos"))
+        shortcuts::scheme_help(cfg!(target_os = "macos"), ui.get_shortcut_scheme())
             .into_iter()
             .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
             .collect::<Vec<_>>(),
@@ -494,7 +496,7 @@ static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 
 fn mutates(op:&str) -> bool {
-    !matches!(op, "sync" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
+    !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
@@ -770,6 +772,8 @@ impl WorkQueues {
             return self.inspect.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
+            Some("organizer-periodic") => true,
+            Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
@@ -1489,7 +1493,7 @@ fn finish_inspection(w: &Workspace, ui: &Desktop, account: &str, view: u64, form
             source.show(ui);
             if ui.get_export_source() {
                 ui.set_export_source(false);
-                ui.invoke_save_source(i18n::tr("Save as .eml").into());
+                ui.invoke_save_source(i18n::tr("Save as").into());
             }
         }
         (Ok(details), None) => message_view::show_details(ui, &details),
@@ -1642,6 +1646,21 @@ fn workers(
                             let _ = w.refresh(&ui);
                         }
                         return;
+                    }
+                    if matches!(op.as_str(), "organizer-tools" | "organizer-periodic") {
+                        if let Ok(v) = &result {
+                            if let Some(display) = v["forecast"].as_str() {
+                                ui.set_cal_forecast(display.into());
+                            }
+                            if !ui.get_work_offline() && (v["refreshSources"] == true || v["syncNotes"] == true) {
+                                let target = if v["refreshSources"] == true { calendar::LOCAL } else { &account };
+                                background(target, json!({"op":"organizer-periodic"}));
+                            }
+                            if v["conflicts"].as_u64().unwrap_or(0) > 0 && account == w.current().id {
+                                ui.set_status(i18n::tr("Both versions of the note were saved.").into());
+                            }
+                        }
+                        if op == "organizer-periodic" { return; }
                     }
                     if let Some(request) = range_request {
                         w.calendar_loaded(request, result.as_ref().is_ok_and(|v| !v["error"].is_string()), &ui);
@@ -1926,7 +1945,7 @@ fn workers(
                         return;
                     }
                     if let Ok(v) = &result {
-                        if v["folders"].is_array() {
+                        if op != "organizer-tools" && v["folders"].is_array() {
                             w.folders_changed(&account, v);
                         }
                     }
@@ -1935,7 +1954,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "organizer-tools" | "rule-preview" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -2091,6 +2110,7 @@ fn workers(
                                 &ui,
                             );
                         }
+                        Ok(v) if op == "organizer-tools" && v["panel"].is_string() => w.organizer_panel(&account, v, &ui),
                         Ok(v) if op == "calendar-master" => w.edit_calendar_master(v, &ui),
                         Ok(v) if matches!(op.as_str(), "run-rule-now" | "rule") && v["confirmSends"] == true => {
                             w.confirm_rule_sends_for_rule(
@@ -2136,6 +2156,7 @@ fn workers(
                             } else {
                                 match op.as_str() {
                                     "read-receipt" => i18n::tr("Read receipt submitted.").to_owned(),
+                                    "mailbox-preferences" => i18n::tr("Mailbox settings saved.").to_owned(),
                                     "sender-identity" => i18n::tr("Sender name saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
@@ -2375,7 +2396,7 @@ pub(crate) fn handle_shortcut(
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
-    let Some(command) = shortcuts::command_on_surface(shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
+    let Some(command) = shortcuts::for_scheme(ui.get_shortcut_scheme(), shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
         return "".into();
     };
     // The draft pane keeps such keys itself. This holds when one gets past it.
@@ -2694,12 +2715,20 @@ fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>
 fn launch_options(
     mut root: PathBuf,
     mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(PathBuf, bool, Option<String>, bool)> {
+) -> Result<(PathBuf, bool, Option<String>, bool, Option<String>)> {
     let mut update_failed = false;
     let mut custom = false;
+    let mut target = None;
     let mut cli_lang: Option<String> = None;
     while let Some(arg) = args.next() {
-        if arg == install_paths::UPDATE_FAILED {
+        if arg == "--open-mail" {
+            let value = args.next().ok_or(crate::i18n::tr("Missing mail request"))?;
+            if args.next().is_some() || target.is_some() || value.to_string_lossy().starts_with('-') {
+                return Err(crate::i18n::tr("Invalid mail request").into());
+            }
+            target = launch_options(PathBuf::new(), std::iter::once(value))?.4;
+            break;
+        } else if arg == install_paths::UPDATE_FAILED {
             update_failed = true;
         } else if arg == "--data-dir" {
             custom = true;
@@ -2714,19 +2743,42 @@ fn launch_options(
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--lang=")) {
             cli_lang = Some(v.to_owned());
         } else {
-            return Err("Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]".into());
+            let value = arg.to_str().ok_or(crate::i18n::tr("Invalid mail request"))?;
+            if target.is_some() || value.starts_with('-') || value.len() > 65536 {
+                return Err(crate::i18n::tr("Invalid mail request").into());
+            }
+            target = Some(if mail_files::is_link(value) {
+                value.to_owned()
+            } else {
+                let path = std::path::absolute(value)?;
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("eml") || e.eq_ignore_ascii_case("msg"))
+                {
+                    return Err(crate::i18n::tr("Invalid mail request").into());
+                }
+                path.to_str().ok_or(crate::i18n::tr("Invalid mail file"))?.to_owned()
+            });
         }
     }
-    Ok((root, custom, cli_lang, update_failed))
+    Ok((root, custom, cli_lang, update_failed, target))
 }
 
 #[test]
 fn update_failure_flag_is_not_a_profile_or_a_command() {
     let parse = |args: &[&str]| launch_options(PathBuf::new(), args.iter().map(std::ffi::OsString::from));
     assert_eq!(parse(&["--update-failed", "--data-dir", "test", "--lang=ar"]).unwrap(),
-               (PathBuf::from("test"), true, Some("ar".into()), true));
+               (PathBuf::from("test"), true, Some("ar".into()), true, None));
     assert!(!parse(&["--data-dir", "--update-failed"]).unwrap().3);
     assert!(parse(&["--update"]).is_err());
+    assert_eq!(
+        parse(&["--open-mail", "MAILTO:x@example.org"]).unwrap().4.as_deref(),
+        Some("MAILTO:x@example.org")
+    );
+    assert!(parse(&["--open-mail", "--viewer"]).is_err());
+    assert!(parse(&["--open-mail", "x.eml", "--data-dir", "x"]).is_err());
+    assert!(parse(&["x.msg.exe"]).is_err());
+    assert!(parse(&["x.MSG"]).unwrap().4.unwrap().ends_with("x.MSG"));
 }
 
 #[test]
@@ -2803,7 +2855,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
         .join("Bareed")
         .join("Desktop");
-    let (root, custom, cli_lang, update_failed) = launch_options(root, args)?;
+    let (root, custom, cli_lang, update_failed, mut target) = launch_options(root, args)?;
+    let inbox = mail_files::connect(&root, custom, target.as_deref());
+    if target.is_some() {
+        match &inbox {
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(crate::i18n::tr("Cannot deliver mail request").into()),
+            _ => {}
+        }
+    }
+    let inbox = inbox.ok().flatten();
     let shared = shared_look::store(custom);
     let (shared_for_theme, shared_for_language) = (shared.clone(), shared.clone());
     let chosen = shared.as_ref().and_then(|s| s.read().ok()).unwrap_or_default();
@@ -2834,6 +2895,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         other => other?,
     };
     let installed = guard.is_some() && !custom;
+    #[cfg(any(windows, target_os = "linux"))]
+    if installed {
+        std::thread::spawn(|| {
+            if mail_files::register().is_err() {
+                compose_pane::note("mail handler registration unavailable")
+            }
+        });
+    }
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     pictures::mail::wire(&ui);
     #[cfg(windows)]
@@ -2983,7 +3052,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let folder_mail_sorts: std::collections::HashMap<_, _> =
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
             calendar::editor::apply(store.calendar_preferences()?);
-            let cal_view = (store.calendar_view()?, store.classic_ribbon()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
+            let cal_view = (store.calendar_view()?, store.classic_ribbon()?, store.ribbon_hidden()?, store.mail_zoom()?, store.shortcut_scheme()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = (store.language()?, seen);
             let hijri = store.hijri_dates()?;
@@ -3055,7 +3124,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     startup,
                     conversations,
                     focused,
-                    (cal_view, classic_ribbon, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
+                    (cal_view, classic_ribbon, ribbon_hidden, mail_zoom, shortcut_scheme, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
                     show_contact_photos,
                     (language, seen),
                     hijri,
@@ -3090,6 +3159,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_cal_view(cal_view.as_str().into());
                 ui.set_classic_ribbon(classic_ribbon);
                 workspace::set_ribbon_hidden(&ui, &ribbon_hidden);
+                ui.set_shortcut_scheme(shortcut_scheme);
+                set_shortcut_help(&ui);
                 ui.set_mail_zoom(mail_zoom);
                 pictures::mail::set_zoom(&ui, mail_zoom);
                 ui.set_mail_sort_field(mail_sort.field.as_str().into());
@@ -3279,6 +3350,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     })
                                 } else if let Some(v) = mode.strip_prefix("ribbon-hidden:") {
                                     settings_store.set_ribbon_hidden(v)
+                                } else if let Some(v) = mode.strip_prefix("shortcut-scheme:") {
+                                    settings_store.set_shortcut_scheme(v.parse().unwrap_or_default())
                                 } else if let Some(v) = mode.strip_prefix("reading:") {
                                     serde_json::from_str(v)
                                         .map_err(Into::into)
@@ -4236,7 +4309,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
         let Some(ui) = link_ui.upgrade().filter(workspace_available) else { return };
-        // Only a cleaned http, https or mailto: link reaches the system.
+        if mail_files::is_link(&url) {
+            with_state(|w| {
+                if w.mail_link(&url, &ui).is_err() {
+                    ui.set_status(i18n::tr("Invalid mail link.").into())
+                }
+            });
+            return;
+        }
         match provider::net::link_allowed(&url) {
             Ok(url) => {
                 let weak = ui.as_weak();
@@ -4405,6 +4485,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
             with_state(|w| {
                 if action == "Open" {
+                    if let Some(mut file) = w.attachment_source(i).filter(|file| {
+                        matches!(attachments::extension(&file.name).as_str(), "eml" | "msg")
+                    }) {
+                        file.can_open = false;
+                        viewer_pane::open_message(file);
+                        return;
+                    }
                     let job = w.attachment_job(i, None).ok_or(i18n::tr("Select an attachment."));
                     dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
                     return;
@@ -4867,6 +4954,50 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    #[cfg(windows)]
+    {
+        ui.set_can_drag_files(true);
+        ui.on_export_row_drag({
+            let weak = ui.as_weak();
+            move || {
+                let Some(store) = DB.with(|c| c.borrow().clone()) else {
+                    return;
+                };
+                let weak = weak.clone();
+                with_state(|w| {
+                    let ids = w.drag_ids();
+                    if ids.is_empty() {
+                        return;
+                    }
+                    let account = w.current().id.clone();
+                    std::thread::spawn(move || {
+                        let prepare = || -> Result<_> {
+                            let dir = tempfile::tempdir()?;
+                            let mut files = vec![];
+                            for (i, id) in ids.iter().enumerate() {
+                                let path = dir.path().join(format!("Message {}.eml", i + 1));
+                                jobs::message_source(&store, &account, id)?.drag_copy(&path)?;
+                                files.push(path);
+                            }
+                            Ok((dir, files))
+                        };
+                        let prepared = prepare().ok();
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            if let Some((_dir, files)) = prepared {
+                                // Don't start a delayed drag after the button has been released.
+                                if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) } < 0
+                                    && mail_files::drag(&files).is_ok()
+                                {
+                                    return;
+                                }
+                            }
+                            ui.set_status(i18n::tr("Cannot save message.").into());
+                        });
+                    });
+                });
+            }
+        });
+    }
     ui.on_begin_row_drag({
         let weak = ui.as_weak();
         move |row| {
@@ -5277,6 +5408,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.
     set_shortcut_help(&ui);
     wire_notices(&ui);
+    ui.on_choose_shortcut_scheme({
+        let weak = ui.as_weak();
+        let tx = theme_tx.clone();
+        move |scheme| {
+            let Some(ui) = weak.upgrade() else { return };
+            if (0..4).contains(&scheme) && scheme != ui.get_shortcut_scheme() {
+                ui.set_shortcut_scheme(scheme);
+                set_shortcut_help(&ui);
+                tracing::info!(event = "shortcuts.scheme_changed", scheme);
+                let _ = tx.send(format!("shortcut-scheme:{scheme}"));
+            }
+        }
+    });
     ui.on_shortcut({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -5456,8 +5600,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
                         let accounts: Vec<(String, String)> =
-                            w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
-                        if reconnect.replace(false) {
+                            w.accounts.iter().filter(|a| a.provider != "local").map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let idle = queue.is_empty();
+                        let resumed = reconnect.replace(false);
+                        if resumed || clock % 150 == 0 {
+                            for id in std::iter::once(calendar::LOCAL).chain(accounts.iter().map(|(a,_)|a.as_str()).filter(|a|*a!=calendar::LOCAL)) {
+                                if (id != calendar::LOCAL || resumed || clock % 1800 == 0)
+                                    && !queue.iter().any(|(a,r)|a==id && r["op"]=="organizer-periodic") {
+                                    queue.push_back((id.to_owned(), json!({"op":"organizer-periodic"})));
+                                }
+                            }
+                        }
+                        if resumed {
                             queue.retain(|(_, request)| request["op"] != "sync");
                             for (id, _) in &accounts {
                                 if id != calendar::LOCAL {
@@ -5469,7 +5623,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 }
                             }
                         }
-                        let idle = queue.is_empty();
                         // Each queued due request is also the pending flag for its
                         // mailbox. Keep it across full channels and coalesce ticks.
                         if clock % 5 == 0 {
@@ -5573,6 +5726,32 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         |ui| leaving::unsaved(ui, updating()),
         leaving::still_leaving,
     );
+    let mail_timer = Timer::default();
+    let weak = ui.as_weak();
+    mail_timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+        let Some(ui) = weak.upgrade().filter(workspace_available) else {
+            return;
+        };
+        if target.is_none() {
+            target = inbox.as_ref().and_then(|i| i.requests.try_recv().ok())
+        }
+        if target.is_none() {
+            return;
+        }
+        with_state(|w| {
+            let Some(request) = target.take() else { return };
+            bring_forward(&ui);
+            if mail_files::is_link(&request) {
+                compose_pane::note("opening a mail link for review");
+                if w.mail_link(&request, &ui).is_err() {
+                    ui.set_status(i18n::tr("Invalid mail link.").into())
+                }
+            } else {
+                compose_pane::note("opening a local message");
+                viewer_pane::external(request.into());
+            }
+        });
+    });
     let ran = slint::run_event_loop();
     // The window can end by itself, for example when a Wayland desktop takes the display
     // away. On X11 its library ends the app at once, and nothing after this line runs.
@@ -5587,7 +5766,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.
-    drop(stop_background());
+    if let Some(store) = stop_background() {
+        if ran.is_ok() && !updating() && store.cleanup_exit().is_err() {
+            tracing::warn!(event="retention.exit_failed");
+        }
+    }
     ran?;
     Ok(())
 }

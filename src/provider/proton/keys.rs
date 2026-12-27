@@ -55,7 +55,7 @@ fn ensure_authenticated(msg: &Message<'_>) -> Result<()> {
         _ => Err(Unauthenticated.into()),
     }
 }
-fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>> {
+pub(crate) fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>> {
     ensure_authenticated(&msg)?;
     let mut msg = msg.decrypt_with_keys(vec![&Password::empty()], keys.iter().collect())?;
     for _ in 0..8 {
@@ -87,7 +87,7 @@ fn live(sig: &Signature, created: u32, at: u32) -> bool {
             .and_then(|t| t.as_secs())
             .is_none_or(|ttl| at - start < ttl)
 }
-pub(super) fn primary(key: &SignedPublicKey, at: u32, sign: bool) -> bool {
+pub(crate) fn primary(key: &SignedPublicKey, at: u32, sign: bool) -> bool {
     key.details.revocation_signatures.is_empty()
         && key
             .details
@@ -140,7 +140,7 @@ fn verify(
                 .any(|(i, sub)| check(&sub.key).is_some_and(|sig| valid_signer(key, Some(i), &sig)))
     })
 }
-fn detached(keys: &[SignedPublicKey], sig: &DetachedSignature, bytes: &[u8]) -> bool {
+pub(crate) fn detached(keys: &[SignedPublicKey], sig: &DetachedSignature, bytes: &[u8]) -> bool {
     keys.iter().any(|key| {
         (valid_signer(key, None, &sig.signature) && sig.verify(&key.primary_key, bytes).is_ok())
             || key.public_subkeys.iter().enumerate().any(|(i, sub)| {

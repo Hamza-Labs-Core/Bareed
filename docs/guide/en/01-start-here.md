@@ -59,3 +59,9 @@ If the computer shuts down or you sign out on Windows or macOS while something i
 - [Accounts](02-accounts.md)
 - [Reading mail](03-reading-mail.md)
 - [Keyboard shortcuts](11-keyboard-shortcuts.md)
+
+## Keep sticky notes with tasks
+
+Open **Tasks** with <kbd>Ctrl+4</kbd> and choose **Sticky notes**. Select **New sticky note** or an existing note, choose **Continue**, edit the text, then **Save**. Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between fields and buttons.
+
+Notes are saved locally for the current mailbox even when offline. To sync them with a Microsoft account, choose **Connect OneNote** and approve access. Bareed stores each saved revision as a separate page in the Bareed section. It checks linked pages on reconnect and every five minutes. Choose **Sync notes** to check immediately. If both versions changed, look for **Conflict copy** and review both texts before combining them. Save a copy of important notes before removing a mailbox.

@@ -128,3 +128,17 @@ When you clear a search, Bareed goes back to the mailbox and folder you searched
 If the list says *Results may be incomplete while indexing*, wait a little and search again.
 
 Microsoft lists mail without the size of its attachments or their names. Bareed asks for the sizes after it syncs, a part at a time, and reads the names when you open a message. Until then, a search with `size:` or `filename:` says above the results that some mail may be missing.
+
+## Check storage and transfer mail
+
+In **Accounts**, select the mailbox and choose **Storage and archives**. The total covers cached mail. Open **Folder sizes** for the breakdown. Bareed estimates missing sizes and shows **Unknown quota** when the provider gives no limit.
+
+Choose **Import PST or mbox** for one file or **Import mail folder** for Thunderbird, Apple Mail or an extracted Google Takeout folder. Without a mailbox, both import actions appear directly in **Accounts**. Imports create a local archive. For export, download attachments first, choose a format and folder, and pick a new file. Review the message and folder counts and choose **Continue**. Bareed verifies the export before publishing it and keeps the originals. The files are unencrypted. Store them somewhere private.
+
+Use batches of up to 256 MB. PST support covers unencoded ANSI and Unicode files with 512-byte pages and ordinary file attachments. Embedded Outlook items and protected files are unsupported. Keep a separate backup and check that your other mail app reads the copy.
+
+## Set daily retention rules
+
+Choose **Archive and retention**. Enter the age in days for moving Inbox mail to Archive and archived mail to Deleted Items. Both rules count from the received date and skip flagged or snoozed mail. Enter 0 to turn a rule off. Choose **Continue** to preview counts, then **Save** to apply the schedule or **Cancel** to leave it unchanged.
+
+All rules and **Empty Deleted Items on exit** start off. Turning on exit cleanup permanently deletes cached messages in Deleted Items at normal exit. Server changes may finish on the next connection. This also affects messages you moved there yourself.

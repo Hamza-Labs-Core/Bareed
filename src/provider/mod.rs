@@ -9,6 +9,7 @@ pub mod google;
 pub mod imap;
 pub mod delivery;
 pub mod mime;
+pub(crate) mod protection;
 pub mod net;
 pub mod oauth;
 pub(crate) mod proton;
@@ -846,6 +847,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     };
     match val(&config, "/provider").as_str() {
         "outlook" => {
+            if op == "onenote" {
+                if config["notesEnabled"] != true {return Err(crate::i18n::tr("Connect OneNote first.").into());}
+                if !oauth::usable(&config["oauth"]) || !val(&config,"/oauth/scope").split_whitespace().any(|s|s.eq_ignore_ascii_case("Notes.ReadWrite")){
+                    io.refresh(&mut config,true,|c|oauth::notes_access(c,env))?;
+                }
+                let g=graph::Graph::new(&val(&config,"/oauth/accessToken"),env);
+                return io.emit(&g.note(&data["note"])?);
+            }
             if op == "connect" {
                 config = oauth::sign_in(&config, env, grant(&config)?)?;
             }
@@ -945,6 +954,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             graph::Step::Handover(id) => json!({"handover":true,"serverDraft":id}),
                         })
                     };
+                    if protection::requested(&data["body"]) {
+                        if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
+                            return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+                        }
+                        let wire = config["protectedWire"].as_str().unwrap_or_default();
+                        g.send_protected(wire, &mut emit_step)?;
+                        return io.borrow_mut().emit(&json!({"ok":true}));
+                    }
                     if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
                         let remote = g.schedule(
                             &data["body"],

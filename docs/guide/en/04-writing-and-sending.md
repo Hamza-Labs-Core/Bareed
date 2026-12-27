@@ -59,6 +59,26 @@ Choose **Attach files**, or drop files on the message. On Windows, a picture dro
 
 A message carries up to 25 MB of attachments and up to 100 files. A picture inside the text can be up to 8 MB, 12 megapixels and 8,192 pixels on a side.
 
+### Share a large file with OneDrive
+
+With a Microsoft account, enter the To and Cc addresses before attaching a file over 25 MB. Leave Bcc empty. Review the file and every address. Use <kbd>Tab</kbd> to move from **Cancel** through the list to **Upload and share**. Press <kbd>Esc</kbd> before or during upload to cancel without granting access.
+
+Sign in to the same Microsoft account and allow file access. Once the upload finishes, sharing starts and cancellation ends. OneDrive grants read access immediately. Bareed checks the permissions before inserting the file address at the cursor. If access cannot be confirmed, check OneDrive. Removing the link or discarding the draft does not revoke access. Manage permissions in OneDrive.
+
+Other accounts keep the attachment limit. Bareed does not request Google Drive access.
+
+## Sign and encrypt mail
+
+In an IMAP, Gmail or Microsoft draft, press <kbd>Ctrl+Shift+D</kbd> for **Delivery options**. Use <kbd>Tab</kbd> to reach **Import trusted keys**. Verify each certificate or key fingerprint with its owner before importing it. A new import replaces the saved file for that address.
+
+- For S/MIME, select the PEM certificate named person@example.org.crt and your matching unencrypted PKCS#8 file named person@example.org.key. Use your own address and import each recipient’s certificate. Certificates must include the email address and an RSA key of at least 2048 bits.
+- For OpenPGP, select your unlocked armored private key and the recipients’ armored public keys. Name each file with the matching address, such as person@example.org.asc.
+- Bareed stores the imported files encrypted on this computer. Secure the original files separately. Removing the account removes the saved keys.
+
+In **Message protection**, choose signing alone or signing and encryption. Signing covers the body and attachments. Encryption also keeps them private. The subject and addresses remain visible. Encryption requires a valid key for every recipient and your own address. Send separate S/MIME messages to blind recipients.
+
+To read protected mail, open **View message source**. Bareed shows the verification result and readable text above the original source. Verification uses your saved keys. S/MIME supports SHA-256 signatures and authenticated AES-256-GCM envelopes with RSA-OAEP. Microsoft protected messages must fit the 4 MB request limit and be sent immediately. Proton uses its own protection.
+
 ## Send now
 
 Press <kbd>Ctrl+Enter</kbd>, or choose **Send**. A sent message cannot be called back.

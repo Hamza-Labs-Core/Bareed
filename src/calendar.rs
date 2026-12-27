@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const LOCAL: &str = "local";
 pub(crate) mod availability;
 pub mod editor;
+pub mod extras;
 
 #[derive(Clone, Debug)]
 pub struct Event {

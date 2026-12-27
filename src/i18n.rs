@@ -318,6 +318,15 @@ pub fn tr1(msgid: &'static str, a: &dyn Display) -> String {
     tr_fmt(msgid, &[a])
 }
 
+/// A missing quota is distinct from a provider reporting a zero-byte limit.
+pub(crate) fn storage_usage(used: u64, quota: Option<u64>) -> String {
+    let quota = quota.map_or_else(
+        || tr("Unknown quota").to_owned(),
+        |q| tr1("Limit {} bytes", &q),
+    );
+    tr_fmt("{} bytes · {}", &[&used, &quota])
+}
+
 /// Convenience for two-argument translated format strings.
 pub fn tr2(msgid: &'static str, a: &dyn Display, b: &dyn Display) -> String {
     tr_fmt(msgid, &[a, b])

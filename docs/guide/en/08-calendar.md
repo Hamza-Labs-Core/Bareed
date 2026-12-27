@@ -2,7 +2,7 @@
 
 Open **Calendar** with <kbd>Ctrl+2</kbd>.
 
-Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. With any other account, or without an account, events are only on this computer. Removing the account deletes the events made in it. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
+Bareed syncs the calendar of Microsoft accounts, from about 4 months back to about 13 months ahead. For other accounts, choose **Manage calendars** to connect CalDAV. You can also save events on this computer without connecting an account. Removing the account deletes the events made in it. See [Accounts](02-accounts.md#what-you-lose-when-you-remove-an-account).
 
 ## Change the view
 
@@ -90,3 +90,15 @@ For a work or school account, choose **Open a shared calendar** and enter the ow
 5. Choose **Save**. Bareed checks the selected room again before sending the invitation. If it is busy or availability is unknown, choose another slot. Check the room's reply for final acceptance.
 
 Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Use the arrow keys to explore choices, <kbd>Enter</kbd> to choose and <kbd>Esc</kbd> to close the list or cancel the form.
+
+## Import events or follow a calendar
+
+Open **Manage calendars**, choose **Import, feeds, holidays, and weather**, then choose **Continue**.
+
+- Choose **Import calendar file**, select **On this computer** or a writable Microsoft or CalDAV calendar, then choose an .ics file. Importing the same file again skips known event IDs and recurring instances. Bareed does not send invitations from imported files.
+- Choose **Subscribe to calendar** and enter an HTTPS or webcal address you trust. While online, Bareed refreshes the calendar at startup and hourly. Choose **Disable** for that source to stop updates and remove its events. Events you added yourself stay in place.
+- Choose **Country holidays** for selected fixed dates with English and Arabic names. These dates work offline and do not include every regional or movable holiday.
+
+## Show the forecast
+
+**Calendar forecast** starts off. Enter latitude and longitude separated by a comma, for example 30.04, 31.24 for Cairo. Bareed sends those coordinates to Open-Meteo and displays today's predicted high in Celsius in the calendar header. Clear both coordinates and save to stop requests.

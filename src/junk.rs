@@ -767,6 +767,10 @@ pub fn ensure_folder(provider: &str, folders: &mut Value) {
         f["role"] = json!(ROLE);
         return;
     }
+    // A local archive has no server on which to create a missing folder.
+    if provider == "local" {
+        return;
+    }
     let mut folder = json!({"id":id,"name":name,"role":ROLE});
     if !matches!(provider, "outlook" | "proton-native") {
         folder["synthetic"] = json!(true);
@@ -981,6 +985,22 @@ mod tests {
         assert_eq!(kept, (vec![flag.clone()], false));
         assert_eq!(filter(vec![flag.clone()], &from("other@x.test"), &s, Some("J"), false), (vec![flag.clone()], false));
         assert_eq!(filter(vec![], &from("bad@x.test"), &s, None, false), (Vec::<Value>::new(), false));
+    }
+
+    #[test]
+    fn local_archives_only_use_junk_folders_present_in_the_source() {
+        let mut folders = json!([{"id":"Work","name":"Work","role":""}]);
+        let original = folders.clone();
+        ensure_folder("local", &mut folders);
+        assert_eq!(folders, original);
+        assert_eq!(
+            synthetic(&json!({"provider":"local","folders":folders})),
+            None
+        );
+
+        let mut listed = json!([{"id":"Junk","name":"Junk","role":""}]);
+        ensure_folder("local", &mut listed);
+        assert_eq!(listed, json!([{"id":"Junk","name":"Junk","role":"junk"}]));
     }
 
     #[test]

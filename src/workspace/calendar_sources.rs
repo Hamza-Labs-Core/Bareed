@@ -10,10 +10,13 @@ impl Workspace {
             .or_else(|| self.month.as_ref().map(|m| m.calendars.as_slice()))
             .unwrap_or_default();
         let mut choices = vec![];
-        if self.current().provider != "outlook" {
+        if self.connected() && self.current().provider != "outlook" {
             choices.push(("connect".to_owned(), i18n::tr("Connect CalDAV").to_owned()));
         }
-        choices.push(("create".into(), i18n::tr("Create calendar").to_owned()));
+        if self.connected() {
+            choices.push(("create".into(), i18n::tr("Create calendar").to_owned()));
+        }
+        choices.push(("sources".into(),i18n::tr("Import, feeds, holidays, and weather").to_owned()));
         let mut targets = vec![];
         for (c, label) in sources.iter().zip(calendar::labels(sources)) {
             if !c.can_edit || c.id == crate::store::local::CALENDAR {
@@ -48,6 +51,9 @@ impl Workspace {
     ) -> Result<Option<Value>> {
         let choice = self.form_value(0);
         match form {
+            "Manage calendars" if choice == "sources" => {
+                return Ok(Some(super::organizer::request(&self.current().id,json!({"action":"sources"}))));
+            }
             "Manage calendars" if choice == "connect" => {
                 self.dialog(
                     ui,

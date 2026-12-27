@@ -17,6 +17,9 @@ use std::{
 mod exchange;
 pub(crate) use exchange::{exchange_access, exchange_permission, has_exchange_scope};
 
+const NOTES_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite Notes.ReadWrite";
+// Only the explicit OneDrive upload action requests file access.
+const DRIVE_SCOPES: &str = "offline_access openid profile User.Read Files.ReadWrite";
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
@@ -663,6 +666,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.remove("loginHint");
     o.remove("directoryConsent");
     o.remove("exchangeConsent");
+    if o.remove("notesConsent") == Some(json!(true)) { o.insert("notesEnabled".into(), json!(true)); }
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
     if let Some((aliases, complete)) = provider_aliases {
@@ -708,6 +712,12 @@ pub(super) fn usable(oauth: &Value) -> bool {
 }
 
 pub fn access(config: &Value, env: &Env) -> Result<Value> {
+    access_for(config,env,SCOPES)
+}
+pub(super) fn notes_access(config:&Value,env:&Env)->Result<Value>{
+    access_for(config,env,NOTES_SCOPES)
+}
+fn access_for(config:&Value,env:&Env,scopes:&str)->Result<Value>{
     let oauth = &config["oauth"];
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
     let prev_scope = oauth["scope"].as_str();
@@ -718,7 +728,7 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
             ("client_id", &client),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
-            ("scope", SCOPES),
+            ("scope", scopes),
         ],
     )?;
     credentials_with_scope(&token, Some(refresh), prev_scope)

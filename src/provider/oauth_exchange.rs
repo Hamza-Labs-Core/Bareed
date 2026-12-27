@@ -27,6 +27,10 @@ pub(crate) fn has_exchange_scope(config: &Value, scope: &str) -> bool {
 pub(super) fn interactive_scopes(config: &Value) -> String {
     if let Some(scope) = exchange_permission(&val(config, "/exchangeConsent")) {
         format!("{SIGN_IN_SCOPES} {scope}")
+    } else if config["notesConsent"] == true {
+        NOTES_SCOPES.into()
+    } else if config["driveConsent"] == true {
+        DRIVE_SCOPES.into()
     } else if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES.into()
     } else {
