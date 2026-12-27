@@ -127,6 +127,11 @@ export struct ComposeView {
     autocomplete-stale: bool,
     has-quote: bool,
     quote-summary: string,
+    library-busy: bool,
+    templates: [string],
+    messages: [string],
+    next-messages: bool,
+    previous-messages: bool,
     delivery-note: string,
     scheduling: bool,
     schedule-preset: string,
@@ -695,6 +700,10 @@ export component ComposePane inherits Rectangle {
     property <bool> subject-focused: false;
     property <bool> schedule-focused: false;
     property <bool> link-focused: false;
+    property <bool> library-open;
+    property <bool> library-focused;
+    property <bool> library-ready: !root.locked && !root.view.library-busy;
+    changed library-open => { root.library-focused = false; }
     property <bool> alt-focused: false;
     property <bool> more-tools: false;
     function review(command: string) {
@@ -705,6 +714,7 @@ export component ComposePane inherits Rectangle {
     // Another draft in the same pane: typing doesn't go on in its recipients.
     property <int> shown-draft: root.view.session-id;
     changed shown-draft => {
+        root.library-open = false;
         root.last-field = root.subject-focused ? 3 : -1;
         if (root.focused-recipient >= 0) { root.focus-body(); }
     }
@@ -797,6 +807,7 @@ export component ComposePane inherits Rectangle {
     // One of the fields has the keyboard, not a button.
     property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
         || root.subject-focused || (root.view.alt-open && root.alt-focused)
+        || root.library-focused
         || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
 
     // Nothing changes while the message is on its way, nor behind the question
@@ -941,6 +952,19 @@ export component ComposePane inherits Rectangle {
                     return reject;
                 }
                 return accept;
+            }
+            if (!root.locked && !root.view.signature && e.modifiers.control && e.modifiers.shift && !e.modifiers.alt) {
+                if (Keys.latin(e.text) == "j") {
+                    root.library-open = !root.library-open;
+                    if (root.library-open) { root.action("templates", ""); }
+                    else { root.focus-body(); }
+                    return accept;
+                }
+                if (Keys.latin(e.text) == "y" && root.view.has-quote && root.library-ready) {
+                    root.action("edit-quote", "");
+                    root.focus-body();
+                    return accept;
+                }
             }
             if (e.text == Key.F7 && !root.locked && !e.modifiers.alt) {
                 if (!e.repeat) {
@@ -1103,6 +1127,16 @@ export component ComposePane inherits Rectangle {
                     enabled: !root.locked;
                     hint: @tr("Attach files");
                     trigger => { root.action("attach", ""); }
+                }
+                if !root.view.signature: Action {
+                    text: @tr("Insert");
+                    hint: @tr("Templates and messages") + (Toolbar.mac ? " (Cmd+Shift+J)" : " (Ctrl+Shift+J)");
+                    enabled: !root.locked;
+                    trigger => {
+                        root.library-open = !root.library-open;
+                        if (root.library-open) { root.action("templates", ""); }
+                        else { root.focus-body(); }
+                    }
                 }
                 if root.signature-choices.length > 0: signature-button := Action {
                     icon: Icons.signature;
@@ -1868,6 +1902,86 @@ export component ComposePane inherits Rectangle {
             Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Colors.edge; }
         }
 
+        if root.library-open && !root.view.signature: library := Rectangle {
+            background: Colors.list;
+            height: 146px;
+            init => { template-name.focus(); }
+            property <int> template-index: 0;
+            property <int> message-index: 0;
+            property <bool> has-template: self.template-index >= 0 && self.template-index < root.view.templates.length;
+            property <bool> has-message: self.message-index >= 0 && self.message-index < root.view.messages.length;
+            VerticalLayout {
+                padding: 6px; spacing: 4px;
+                FlexboxLayout {
+                    flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+                    template-name := LineEdit {
+                        horizontal-stretch: 1; horizontal-alignment: Dir.start;
+                        accessible-label: @tr("Template name");
+                        placeholder-text: @tr("Template name");
+                        changed has-focus => { root.library-focused = self.has-focus; }
+                        accepted(s) => { if (root.library-ready) { root.action("save-template", s); } }
+                    }
+                    Action {
+                        text: @tr("Save selection");
+                        hint: @tr("Save selected text or replace a template with the same name");
+                        enabled: root.library-ready;
+                        trigger => { root.action("save-template", template-name.text); }
+                    }
+                    Action { text: @tr("Close"); trigger => { root.library-open = false; root.focus-body(); } }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+                    DropDown {
+                        horizontal-stretch: 1;
+                        model: root.view.templates;
+                        label: @tr("Templates");
+                        index: library.has-template ? library.template-index : -1;
+                        enabled: root.library-ready && root.view.templates.length > 0;
+                        picked(i, name) => { library.template-index = i; template-name.text = name; }
+                    }
+                    Action {
+                        text: @tr("Insert template");
+                        enabled: root.library-ready && library.has-template;
+                        trigger => { root.action("insert-template", root.view.templates[library.template-index]); root.focus-body(); }
+                    }
+                    Action {
+                        text: @tr("Delete template");
+                        enabled: root.library-ready && library.has-template;
+                        trigger => { root.action("delete-template", root.view.templates[library.template-index]); library.template-index = 0; }
+                    }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+                    query := LineEdit {
+                        horizontal-stretch: 1; horizontal-alignment: Dir.start;
+                        accessible-label: @tr("Search mail");
+                        placeholder-text: @tr("Search mail");
+                        changed has-focus => { root.library-focused = self.has-focus; }
+                        accepted(s) => { if (root.library-ready) { library.message-index = 0; root.action("find-message", s); } }
+                    }
+                    Action { text: @tr("Search"); enabled: root.library-ready; trigger => { library.message-index = 0; root.action("find-message", query.text); } }
+                    Action { text: @tr("Previous"); enabled: root.library-ready && root.view.previous-messages; trigger => { library.message-index = 0; root.action("previous-message", ""); } }
+                    Action { text: @tr("Next"); enabled: root.library-ready && root.view.next-messages; trigger => { library.message-index = 0; root.action("next-message", ""); } }
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+                    DropDown {
+                        horizontal-stretch: 1;
+                        model: root.view.messages;
+                        label: @tr("Stored messages");
+                        index: library.has-message ? library.message-index : -1;
+                        enabled: root.library-ready && root.view.messages.length > 0;
+                        picked(i, _) => { library.message-index = i; }
+                    }
+                    Action {
+                        text: @tr("Attach message");
+                        enabled: root.library-ready && library.has-message;
+                        trigger => { root.action("attach-message", "" + library.message-index); root.focus-body(); }
+                    }
+                }
+            }
+        }
+
         // Rich text editing surface (formatted while typing!).
         editor-box := Rectangle {
             // Keep a line available for typing when recipient suggestions open.
@@ -2162,6 +2276,13 @@ export component ComposePane inherits Rectangle {
                     color: Colors.muted;
                     font-size: 12px;
                     horizontal-stretch: 1;
+                }
+                Action {
+                    text: @tr("Edit quote");
+                    hint: @tr("Edit the original as plain text without inline pictures") + (Toolbar.mac ? " (Cmd+Shift+Y)" : " (Ctrl+Shift+Y)");
+                    height: 24px;
+                    enabled: root.library-ready;
+                    trigger => { root.action("edit-quote", ""); root.focus-body(); }
                 }
                 Action {
                     text: @tr("Remove quoted message");

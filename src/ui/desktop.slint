@@ -9077,7 +9077,7 @@ export component Desktop inherits Window {
                             Action { modal: true; text: @tr("Text spacing") + " " + assist.tracking; trigger => { assist.tracking = mod(assist.tracking + 1, 3); } }
                             Action { modal: true; text: @tr("Line spacing") + " " + assist.leading; trigger => { assist.leading = mod(assist.leading + 1, 3); } }
                             Action { modal: true; text: @tr("Word spacing") + " " + assist.words; trigger => { assist.words = mod(assist.words + 1, 3); } }
-                            Action { modal: true; text: @tr("Line focus") + " " + assist.ruler; hint: @tr("Move with Up and Down");
+                            Action { modal: true; text: @tr("Line focus") + " " + assist.ruler; description: @tr("Move with Up and Down");
                                 trigger => {
                                     assist.ruler = assist.ruler == 5 ? 0 : assist.ruler == 0 ? 1 : assist.ruler + 2;
                                     assist.move-line(0);

@@ -295,7 +295,7 @@ pub(super) fn wire(ui: &Desktop) {
 mod tests {
     use super::*;
     use crate::i18n::{self, Lang};
-    use i_slint_backend_testing::ElementHandle;
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
     use slint::platform::{Key, WindowEvent};
     use std::{cell::RefCell, rc::Rc};
 
@@ -347,12 +347,13 @@ mod tests {
                 ui.window()
                     .dispatch_event(WindowEvent::KeyReleased { text });
             };
-            let click = |key: &'static str| {
-                ElementHandle::find_by_accessible_label(&ui, tr(key))
-                    .next()
-                    .unwrap_or_else(|| panic!("missing {key} in {lang:?}"))
-                    .invoke_accessible_default_action();
+            // Captions are also exposed as text nodes. Only the button activates the action.
+            let button = |label: &str| {
+                ElementHandle::find_by_accessible_label(&ui, label)
+                    .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
+                    .unwrap_or_else(|| panic!("{lang:?}: missing button {label:?}"))
             };
+            let click = |key: &'static str| button(tr(key)).invoke_accessible_default_action();
             ui.invoke_mail_command("Reading tools".into());
             assert!(ui.get_reader_open());
             assert_eq!(ui.get_reader_source(), body);
@@ -382,17 +383,12 @@ mod tests {
             settle();
             for (count, next) in [(0, 1), (1, 3), (3, 5), (5, 0)] {
                 let label = format!("{} {count}", tr("Line focus"));
-                ElementHandle::find_by_accessible_label(&ui, &label)
-                    .next()
-                    .unwrap()
-                    .invoke_accessible_default_action();
+                button(&label).invoke_accessible_default_action();
                 settle();
                 let expected = format!("{} {next}", tr("Line focus"));
-                assert!(
-                    ElementHandle::find_by_accessible_label(&ui, &expected)
-                        .next()
-                        .is_some(),
-                    "{lang:?}: expected {expected}"
+                assert_eq!(
+                    button(&expected).accessible_description().as_deref(),
+                    Some(tr("Move with Up and Down"))
                 );
                 if next > 0 {
                     press(Key::DownArrow);
