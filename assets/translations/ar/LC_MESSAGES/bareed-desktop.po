@@ -9261,6 +9261,132 @@ msgstr "تعذّر فتح نافذة القراءة."
 msgid "Reading and export"
 msgstr "القراءة والتصدير"
 
+msgid "Contact list"
+msgstr "قائمة جهات الاتصال"
+
+msgid "Contact lists"
+msgstr "قوائم جهات الاتصال"
+
+msgid "Contact card"
+msgstr "بطاقة جهة الاتصال"
+
+msgid "Contact actions"
+msgstr "إجراءات جهة الاتصال"
+
+msgid "Task actions"
+msgstr "إجراءات المهمة"
+
+msgid "Copy address"
+msgstr "نسخ العنوان"
+
+msgid "Toggle favorite"
+msgstr "إضافة إلى المفضلة أو إزالة منها"
+
+msgid "Review duplicates"
+msgstr "مراجعة التكرارات"
+
+msgid "Preview merge"
+msgstr "معاينة الدمج"
+
+msgid "Merge preview"
+msgstr "معاينة الدمج"
+
+msgid "Merge"
+msgstr "دمج"
+
+msgid "Contact to remove"
+msgstr "جهة الاتصال التي ستُحذف"
+
+msgid "Merged contact"
+msgstr "جهة الاتصال بعد الدمج"
+
+msgid "Find mail"
+msgstr "البحث في البريد"
+
+msgid "Save contact"
+msgstr "حفظ جهة الاتصال"
+
+msgid "Open contact card for {}"
+msgstr "فتح بطاقة جهة الاتصال {}"
+
+msgid "Contact changed. Review duplicates again."
+msgstr "تغيّرت جهة الاتصال. راجع التكرارات مجددًا."
+
+msgid "Enter valid email addresses separated by commas."
+msgstr "أدخل عناوين بريد إلكتروني صالحة وافصل بينها بفواصل."
+
+msgid "Email addresses (comma separated)"
+msgstr "عناوين البريد الإلكتروني (مفصولة بفواصل)"
+
+msgid "Job title"
+msgstr "المسمى الوظيفي"
+
+msgid "Mobile phone"
+msgstr "الهاتف المحمول"
+
+msgid "Work phones"
+msgstr "هواتف العمل"
+
+msgid "Home phones"
+msgstr "هواتف المنزل"
+
+msgid "Birthday (YYYY-MM-DD)"
+msgstr "تاريخ الميلاد (YYYY-MM-DD)"
+
+msgid "Website"
+msgstr "الموقع الإلكتروني"
+
+msgid "Notes"
+msgstr "ملاحظات"
+
+msgid "Favorite"
+msgstr "المفضلة"
+
+msgid "Home address"
+msgstr "عنوان المنزل"
+
+msgid "Work address"
+msgstr "عنوان العمل"
+
+msgid "Other address"
+msgstr "عنوان آخر"
+
+msgid "Check the birthday (YYYY-MM-DD)."
+msgstr "تحقق من تاريخ الميلاد (YYYY-MM-DD)."
+
+msgid "Contacts are unavailable."
+msgstr "جهات الاتصال غير متاحة."
+
+msgid "Check the sender address."
+msgstr "تحقق من عنوان المرسل."
+
+msgid "Recent mail"
+msgstr "أحدث الرسائل"
+
+msgid "No recent mail"
+msgstr "لا توجد رسائل حديثة"
+
+msgid "Address copied"
+msgstr "تم نسخ العنوان"
+
+msgid "No possible duplicates"
+msgstr "لم يتم العثور على تكرارات محتملة"
+
+msgid "Members (comma separated)"
+msgstr "الأعضاء (مفصولون بفواصل)"
+
+msgid "Delete list?"
+msgstr "هل تريد حذف القائمة؟"
+
+msgid "List deleted"
+msgstr "تم حذف القائمة"
+
+msgid "Enter a unique list name."
+msgstr "أدخل اسمًا غير مستخدم للقائمة."
+
+msgid "List saved"
+msgstr "تم حفظ القائمة"
+
 msgid "Directory search needs a Microsoft work or school account and directory permission."
 msgstr "يتطلب البحث في الدليل حساب عمل أو مدرسة من Microsoft وإذن الوصول إلى الدليل."
 
