@@ -13647,6 +13647,20 @@ impl Store {
         self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
         Ok(())
     }
+    pub fn reading_preferences(&self) -> Result<crate::reading::Preferences> {
+        Ok(self
+            .db
+            .get(key(&["settings", "reading"]))?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_reading_preferences(&self, prefs: &crate::reading::Preferences) -> Result<()> {
+        self.db
+            .put(key(&["settings", "reading"]), serde_json::to_vec(prefs)?)?;
+        Ok(())
+    }
+
     pub fn auto_read(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "auto-read"]))?.as_deref() != Some(b"0"))
     }
