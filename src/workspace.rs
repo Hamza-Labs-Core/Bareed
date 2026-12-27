@@ -486,6 +486,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 pub mod finding;
+mod message_actions;
 mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
@@ -659,6 +660,7 @@ pub struct Workspace {
     pub section: String,
     folder: String,
     page: usize,
+    action_menu: Option<message_actions::Menu>,
     entries: Vec<Entry>,
     row_style: (String, Vec<Category>),
     /// The words of the search marked in the rows, and in the open message.
@@ -1010,6 +1012,7 @@ impl Workspace {
             section: "Mail".into(),
             folder: String::new(),
             page: 0,
+            action_menu: None,
             entries: vec![],
             row_style: Default::default(),
             row_words: Default::default(),
@@ -1290,6 +1293,8 @@ impl Workspace {
             .map(|a| crate::compose_pane::ComposeAccountChoice {
                 id: a.id.clone(),
                 email: a.email.clone(),
+                senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
+                    .filter(|v| !v.eq_ignore_ascii_case(&a.email) && crate::provider::delivery::single(v).as_ref()==Some(*v)).cloned()).collect(),
                 label: crate::bidi::safe_address(&a.email),
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
@@ -5667,12 +5672,16 @@ impl Workspace {
             return vec![];
         };
         let multi = self.is_row_selected(i) && !self.extra_rows.is_empty();
+        self.message_items(row, multi)
+    }
+
+    fn message_items(&self, row: &Entry, multi: bool) -> Vec<&'static str> {
         let Some(target) = (if multi {
             self.list_target()
         } else {
             list_target(
                 "Mail",
-                &self.entries,
+                std::slice::from_ref(row),
                 &row.id,
                 row.child,
                 &self.selected_id,
@@ -5789,6 +5798,10 @@ impl Workspace {
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
         }
+        self.dispatch_row(i, action, ui)
+    }
+
+    fn dispatch_row(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if matches!(action, finding::FROM_SENDER | finding::RELATED) {
             self.find_related(i, action, ui)?;
             return Ok(None);
@@ -5800,6 +5813,11 @@ impl Workspace {
         let preserve_open = matches!(
             action,
             "Block sender"
+                | "Never block sender"
+                | "Message details"
+                | "Export message"
+                | "Reading window"
+                | "Focused reading"
                 | "Unblock sender"
                 | "Report phishing"
                 | "Sweep"
@@ -6186,6 +6204,27 @@ impl Workspace {
     }
 
     fn read_open_message(&mut self, ui: &Desktop) {
+        use crate::provider::delivery::{decision, Decision};
+        let acc = self.current();
+        if matches!(acc.provider.as_str(), "imap" | "outlook") && self.selected["isRead"] != true
+            && !self.selected_id.is_empty() && ui.get_form().is_empty()
+        {
+            let response = decision(&acc.receipt_policy, &self.selected, &acc.email);
+            let automatic = matches!(response, Decision::Send(_));
+            if let Decision::Ask(to) | Decision::Send(to) = response {
+                let request = json!({"op":"read-receipt","account":acc.id,"id":self.selected_id,
+                    "automatic":automatic,"target":to});
+                if automatic {
+                    self.pending_deferred_job = Some(request);
+                } else {
+                    self.dialog(ui, "Read receipt", vec![], None, &["Cancel", "Send"]);
+                    self.draft_base = request;
+                    ui.set_form_message(crate::i18n::tr1("Tell {} that you read this message?", &crate::bidi::safe_address(&to)).into());
+                    ui.set_form_focus_target("Cancel".into());
+                    ui.set_form_focus_tick(1);
+                }
+            }
+        }
         if ui.get_auto_read()
             && self.selected.is_object()
             && self.selected["isRead"] != true
@@ -9475,6 +9514,9 @@ impl Workspace {
         }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
+        if form == "Read receipt" && action == "Send" {
+            return Ok(Some(self.draft_base.clone()));
+        }
         let mut body = match form.as_str() {
             "Edit recurring event" => {
                 if f(0) == "Entire series" {
@@ -9561,6 +9603,9 @@ impl Workspace {
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
                 }
                 if form == "Move" {
+                    if let Some(id) = self.draft_base["cardId"].as_str() {
+                        return Ok(Some(json!({"op":"mail","id":id,"body":move_action(self.current(), &target)})));
+                    }
                     let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                     return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
                 }
@@ -9958,7 +10003,7 @@ impl Workspace {
                     }
                 }
                 return Ok(Some(json!({"op":"sender-identity","account":self.settings_account,
-                    "body":{"name":name,"replyTo":reply_to.trim()}})));
+                    "body":{"name":name,"replyTo":reply_to.trim(),"receiptPolicy":f(if outlook {1} else {2})}})));
             }
             "Send again" => {
                 if action != "Send again" {
@@ -10832,6 +10877,10 @@ impl Workspace {
                 fields.push(field("Your name", acc.sender_name.clone()));
             }
             fields.push(field("Reply-to address (optional)", acc.reply_to.clone()));
+            let policy = match acc.receipt_policy.as_str() {
+                "Always" => "Always", "Never" => "Never", _ => "Ask",
+            };
+            fields.push(choose_value("Respond to read receipt requests", &["Ask", "Never", "Always"], policy.to_owned()));
             self.dialog(ui, "Sender name", fields, None, &["Cancel", "Save"]);
             self.settings_account = acc.id.clone();
             ui.set_form_title(crate::i18n::tr1("Sender name for {}", &crate::bidi::safe_address(&acc.email)).into());
@@ -11189,6 +11238,7 @@ impl Workspace {
         match op {
             "sender-identity" => {
                 acc.sender_name = val(&v["identity"], "/displayName");
+                acc.receipt_policy = val(&v["identity"], "/receiptPolicy");
                 acc.reply_to = val(&v["identity"], "/replyTo");
             }
             "signature" => match serde_json::from_value(v["signature"].clone()) {
@@ -14111,6 +14161,7 @@ impl Workspace {
 
     fn inspect_message(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        ui.set_export_source(false);
         let op = if action == "Message details" { "message-details" } else { "message-source" };
         self.dialog(ui, action, vec![], None, &["Cancel"]);
         Ok(Some(json!({"op":op, "id":id})))
@@ -14132,6 +14183,12 @@ impl Workspace {
                 "kind": self.kind(),
                 "id": intent.id,
             })));
+        }
+        if action == "Never block sender" {
+            let address = crate::junk::RawSender::from_message(record).trust_address()
+                .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
+            return Ok(Some(json!({"op":"sender","body":{"address":address.as_str(),"list":"safe",
+                "folder":intent.captured_folder,"messages":intent.captured_ids}})));
         }
         if matches!(action, "Block sender" | "Unblock sender") {
             let folder = if !intent.captured_folder.is_empty() {
@@ -14162,7 +14219,13 @@ impl Workspace {
             "Sweep" => self.open_sweep_dialog(record, ui)?,
             "Create rule from this message" => return self.rule_from_message(Some(record), ui),
             "Report phishing" => self.confirm_phishing(&intent.id, record, ui)?,
-            "View message source" => return self.inspect_message(action, &intent.id, ui),
+            "Reading window" | "Focused reading" => message_actions::read_window(record, action, ui)?,
+            "Export message" => {
+                let job = self.inspect_message("View message source", &intent.id, ui)?;
+                ui.set_export_source(true);
+                return Ok(job);
+            }
+            "Message details" | "View message source" => return self.inspect_message(action, &intent.id, ui),
             _ => return Ok(None),
         }
         Ok(None)
@@ -17361,6 +17424,7 @@ mod view_tests {
     mod finding;
     mod search_everywhere;
     mod list_parity;
+    mod nested_actions;
     mod meetings;
     mod sorting;
     mod outbox;

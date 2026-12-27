@@ -481,6 +481,17 @@ fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
         "attachments": attachments,
         "importance": if importance.is_empty() { "normal".into() } else { importance },
     });
+    if !m.header_raw("Auto-Submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no"))
+        && !m.header_raw("Content-Type").is_some_and(|v| v.to_ascii_lowercase().contains("multipart/report"))
+    {
+        if let Some(to) = m.header_raw("Disposition-Notification-To")
+            .or_else(|| m.header_raw("X-Confirm-Reading-To"))
+            .and_then(|v| super::delivery::single(v.trim()))
+        {
+            record["receiptTo"] = json!(to);
+            record["isReadReceiptRequested"] = json!(true);
+        }
+    }
     left_out(&mut record, &notes);
     if m.header_raw("List-Unsubscribe")
         .or_else(|| m.header_raw("List-Unsubscribe-Post"))
@@ -657,7 +668,20 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         .from(sender)
         .to(list("to")?)
         .subject(field("subject"));
-    if !identity.reply_to.trim().is_empty() {
+    use mail_builder::headers::raw::Raw;
+    if let Some(level @ ("high" | "low")) = draft["messageImportance"].as_str() {
+        b = b.header("Importance", Raw::new(level.to_owned()));
+    }
+    if let Some(level @ ("Personal" | "Private" | "Company-Confidential")) = draft["messageSensitivity"].as_str() {
+        b = b.header("Sensitivity", Raw::new(level.to_owned()));
+    }
+    if draft["isReadReceiptRequested"] == true {
+        b = b.header("Disposition-Notification-To", Raw::new(from.to_owned()));
+    }
+    if draft["isDeliveryReceiptRequested"] == true {
+        b = b.header("Return-Receipt-To", Raw::new(from.to_owned()));
+    }
+    if !identity.reply_to.trim().is_empty() && !draft["receiptOriginal"].is_string() {
         let reply_to = recipients(&identity.reply_to)?;
         let [(_, address)] = reply_to.as_slice() else {
             return Err("Enter one reply-to address.".into());
@@ -753,6 +777,20 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
         };
         let kind = ContentType::new("text/calendar").attribute("method", method).attribute("charset", "utf-8");
         body = MimePart::new("multipart/alternative", vec![body, MimePart::new(kind, text.to_owned())]);
+    }
+    if let Some(original) = draft["receiptOriginal"].as_str() {
+        let disposition = if draft["automaticReceipt"] == true {
+            "automatic-action/MDN-sent-automatically"
+        } else {
+            "manual-action/MDN-sent-manually"
+        };
+        let mut report = format!("Final-Recipient: rfc822; {from}\r\n");
+        if !original.is_empty() && !original.contains(['\r', '\n']) {
+            report.push_str(&format!("Original-Message-ID: {original}\r\n"));
+        }
+        report.push_str(&format!("Disposition: {disposition}; displayed\r\n"));
+        body = MimePart::new(ContentType::new("multipart/report").attribute("report-type", "disposition-notification"),
+            vec![body, MimePart::new("message/disposition-notification", report)]);
     }
     if !regular.is_empty() {
         regular.insert(0, body);

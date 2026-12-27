@@ -9027,6 +9027,66 @@ msgstr "حدث: {} — {}"
 msgid "All inboxes"
 msgstr "كل صناديق الوارد"
 
+msgid "Ask"
+msgstr "اسألني"
+
+msgid "Never"
+msgstr "أبدًا"
+
+msgid "Always"
+msgstr "دائمًا"
+
+msgid "Respond to read receipt requests"
+msgstr "الرد على طلبات إشعار القراءة"
+
+msgid "Read receipt"
+msgstr "إشعار بالقراءة"
+
+msgid "Tell {} that you read this message?"
+msgstr "هل تريد إبلاغ {} بأنك قرأت هذه الرسالة؟"
+
+msgid "Read receipt submitted."
+msgstr "تم تقديم إشعار القراءة للإرسال."
+
+msgid "No read receipt sent."
+msgstr "لم يُرسل إشعار بالقراءة."
+
+msgid "Your message was displayed."
+msgstr "عُرضت رسالتك."
+
+msgid "Choose an authorized From address."
+msgstr "اختر عنوان مرسِل مصرحًا به."
+
+msgid "Hide delivery options"
+msgstr "إخفاء خيارات التسليم"
+
+msgid "Delivery options"
+msgstr "خيارات التسليم"
+
+msgid "Reply-To for this message"
+msgstr "عنوان الرد لهذه الرسالة"
+
+msgid "Normal importance"
+msgstr "أهمية عادية"
+
+msgid "Normal sensitivity"
+msgstr "حساسية عادية"
+
+msgid "No read receipt"
+msgstr "بدون إشعار قراءة"
+
+msgid "Request read receipt"
+msgstr "طلب إشعار بالقراءة"
+
+msgid "Delivery receipt"
+msgstr "إشعار بالتسليم"
+
+msgid "No delivery receipt"
+msgstr "بدون إشعار تسليم"
+
+msgid "Request delivery receipt"
+msgstr "طلب إشعار بالتسليم"
+
 msgid "bcc"
 msgstr "نسخة مخفية"
 
@@ -9140,3 +9200,45 @@ msgstr "تعذّر تشغيل صوت الإشعار."
 
 msgid "Confirm permanent deletion of matching messages"
 msgstr "تأكيد الحذف النهائي للرسائل المطابقة"
+
+msgid "Smaller text"
+msgstr "تصغير النص"
+
+msgid "Larger text"
+msgstr "تكبير النص"
+
+msgid "Message actions for {}"
+msgstr "إجراءات رسالة من {}"
+
+msgid "Recent: {}"
+msgstr "وجهة حديثة: {}"
+
+msgid "Focused reading"
+msgstr "القراءة المركّزة"
+
+msgid "Filing"
+msgstr "نقل الرسالة وتنظيمها"
+
+msgid "Opened the reading window."
+msgstr "فُتحت نافذة القراءة."
+
+msgid "Junk and sender actions"
+msgstr "البريد غير الهام وإجراءات المرسل"
+
+msgid "Always trust this sender"
+msgstr "الوثوق بهذا المرسل دائمًا"
+
+msgid "Related mail"
+msgstr "الرسائل ذات الصلة"
+
+msgid "The message menu changed. Open it again."
+msgstr "تغيّرت قائمة الرسالة. افتحها مجددًا."
+
+msgid "Submenu"
+msgstr "قائمة فرعية"
+
+msgid "Could not open the reading window."
+msgstr "تعذّر فتح نافذة القراءة."
+
+msgid "Reading and export"
+msgstr "القراءة والتصدير"
