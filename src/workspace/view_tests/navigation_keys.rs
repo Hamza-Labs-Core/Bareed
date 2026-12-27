@@ -24,12 +24,14 @@ fn schemes_dispatch_in_list_and_leave_search_and_editor_alone() {
     let tap = |text: slint::SharedString| {
         ui.window()
             .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-        ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
     };
     ui.set_profile_loaded(true);
     ui.show().unwrap();
     ui.window().set_size(slint::PhysicalSize::new(1440, 900));
-    ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    ui.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
     settled(&v);
     for (scheme, letter, expected) in [
         (0, "r", None),
@@ -55,8 +57,12 @@ fn schemes_dispatch_in_list_and_leave_search_and_editor_alone() {
         ui.set_form_focus_tick(ui.get_form_focus_tick() + 1);
         settled(&v);
         tap(letter.into());
-        assert!(ui.invoke_shortcut(letter.into(), false, false, false, false).is_empty());
-        assert!(ui.invoke_shortcut(".".into(), true, false, false, false).is_empty());
+        assert!(ui
+            .invoke_shortcut(letter.into(), false, false, false, false)
+            .is_empty());
+        assert!(ui
+            .invoke_shortcut(".".into(), true, false, false, false)
+            .is_empty());
         assert!(calls.borrow().iter().all(|c| c == "Clear search"));
         v.w.close_form(ui);
         settled(&v);
@@ -70,9 +76,17 @@ fn cancel_permanent_delete_and_choose_folders_in_arabic() {
     crate::i18n::apply_ui_lang(&v.ui);
     let key = |k: Key| char::from(k).to_string();
     let ui = v.ui.clone_strong();
-    let cmd = |text: &str, ctrl, shift| crate::handle_shortcut(&ui, text, ctrl, shift, false, false, |_| {}, |_| {});
-    assert_eq!(cmd(&key(Key::LeftArrow), false, false), "Expand conversation");
-    assert_eq!(cmd(&key(Key::RightArrow), false, false), "Collapse conversation");
+    let cmd = |text: &str, ctrl, shift| {
+        crate::handle_shortcut(&ui, text, ctrl, shift, false, false, |_| {}, |_| {})
+    };
+    assert_eq!(
+        cmd(&key(Key::LeftArrow), false, false),
+        "Expand conversation"
+    );
+    assert_eq!(
+        cmd(&key(Key::RightArrow), false, false),
+        "Collapse conversation"
+    );
     let id = v.w.selected_id.clone();
     let before = v.store.record("a", "Mail", &id).unwrap();
     let delete = cmd(&key(Key::Delete), false, true);
@@ -141,14 +155,20 @@ fn conversation_arrows_are_idempotent() {
     let mut v = View::new(
         true,
         &[
-            ("a", message("Topic", "Ann", "2026-12-08T09:00:00Z", "<a@x>", "")),
+            (
+                "a",
+                message("Topic", "Ann", "2026-12-08T09:00:00Z", "<a@x>", ""),
+            ),
             (
                 "b",
                 message("Re: Topic", "Bob", "2026-12-09T09:00:00Z", "<b@x>", "<a@x>"),
             ),
         ],
     );
-    for (cmd, open) in [("Expand conversation", true), ("Collapse conversation", false)] {
+    for (cmd, open) in [
+        ("Expand conversation", true),
+        ("Collapse conversation", false),
+    ] {
         for _ in 0..2 {
             v.w.shortcut(cmd, &v.ui).unwrap();
             v.run(Lane::List);
@@ -189,7 +209,8 @@ fn shortcut_settings_are_keyboard_operable_in_both_directions() {
         });
         v.ui.show().unwrap();
         v.ui.window().set_size(slint::PhysicalSize::new(1440, 900));
-        v.ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        v.ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
         v.ui.set_help_open(true);
         settled(&v);
         let tap = |key: Key| {

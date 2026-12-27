@@ -10366,6 +10366,78 @@ msgstr "زيادة {}"
 msgid "When enlarged, use Ctrl+Alt+arrow keys to scroll the window."
 msgstr "عند التكبير، استخدم Ctrl+Alt مع مفاتيح الأسهم لتمرير النافذة."
 
+msgid "Open in new window"
+msgstr "فتح في نافذة جديدة"
+
+msgid "Oldest first"
+msgstr "الأقدم أولًا"
+
+msgid "Newest first"
+msgstr "الأحدث أولًا"
+
+msgid "Expand all"
+msgstr "توسيع الكل"
+
+msgid "Collapse all"
+msgstr "طي الكل"
+
+msgid "Show quoted history"
+msgstr "إظهار الرسائل المقتبسة"
+
+msgid "Hide quoted history"
+msgstr "إخفاء الرسائل المقتبسة"
+
+msgid "Quoted history shown"
+msgstr "ظهرت الرسائل المقتبسة"
+
+msgid "Quoted history hidden"
+msgstr "أُخفيت الرسائل المقتبسة"
+
+msgid "Conversation expanded"
+msgstr "وُسّعت المحادثة"
+
+msgid "Conversation collapsed"
+msgstr "طُويت المحادثة"
+
+msgid "Message expanded"
+msgstr "وُسّعت الرسالة"
+
+msgid "Message collapsed"
+msgstr "طُويت الرسالة"
+
+msgid "Message opened"
+msgstr "فُتحت الرسالة"
+
+msgid "Opening message…"
+msgstr "جارٍ فتح الرسالة…"
+
+msgid "Could not open the message window."
+msgstr "تعذّر فتح نافذة الرسالة."
+
+msgid "Could not load the message."
+msgstr "تعذّر تحميل الرسالة."
+
+msgid "Opened in a new window"
+msgstr "فُتحت الرسالة في نافذة جديدة"
+
+msgid "Could not queue the message change."
+msgstr "تعذّرت إضافة تعديل الرسالة إلى قائمة الانتظار."
+
+msgid "Message change queued"
+msgstr "أُضيف تعديل الرسالة إلى قائمة الانتظار"
+
+msgid "Collapse message"
+msgstr "طي الرسالة"
+
+msgid "Expand message"
+msgstr "توسيع الرسالة"
+
+msgid "Message updated"
+msgstr "حُدّثت الرسالة"
+
+msgid "Could not update the message."
+msgstr "تعذّر تحديث الرسالة."
+
 msgid "Outlook on the web"
 msgstr "Outlook على الويب"
 
@@ -10389,9 +10461,3 @@ msgstr "توسيع المحادثة"
 
 msgid "Collapse conversation"
 msgstr "طي المحادثة"
-
-msgid "Conversation expanded"
-msgstr "تم توسيع المحادثة"
-
-msgid "Conversation collapsed"
-msgstr "تم طي المحادثة"
