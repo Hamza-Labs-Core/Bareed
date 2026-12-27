@@ -4080,6 +4080,18 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     prepare_source(s, account, draft)
 }
+pub(crate) fn pick_message(
+    s: &Store,
+    account: &str,
+    source: &str,
+) -> Result<std::sync::Arc<crate::attachments::Picked>> {
+    let lock = account_lock(&s.root, account);
+    let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    let (bytes, subject) = build_attached_eml(s, account, source)?;
+    let name = safe_eml_filename(&subject, 0, &mut Default::default());
+    Ok(crate::attachments::stage(&name, bytes))
+}
+
 fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
     let mut original = s.record(account, "Mail", source)?;
     if original["protonRefused"].is_string() || original["protonRefused"] == true {

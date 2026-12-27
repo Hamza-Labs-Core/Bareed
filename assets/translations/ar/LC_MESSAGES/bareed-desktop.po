@@ -10237,6 +10237,135 @@ msgstr "استخدام الشريط الكلاسيكي"
 msgid "Use simplified ribbon"
 msgstr "استخدام الشريط المبسّط"
 
+msgid "Insert"
+msgstr "إدراج"
+
+msgid "Templates and messages"
+msgstr "القوالب والرسائل"
+
+msgid "Save selection"
+msgstr "حفظ التحديد"
+
+msgid "Save selected text or replace a template with the same name"
+msgstr "احفظ النص المحدد أو استبدل قالبًا يحمل الاسم نفسه"
+
+msgid "Templates"
+msgstr "القوالب"
+
+msgid "Insert template"
+msgstr "إدراج قالب"
+
+msgid "Delete template"
+msgstr "حذف القالب"
+
+msgid "Search mail"
+msgstr "البحث في البريد"
+
+msgid "Stored messages"
+msgstr "الرسائل المحفوظة"
+
+msgid "Attach message"
+msgstr "إرفاق رسالة"
+
+msgid "Edit quote"
+msgstr "تحرير الاقتباس"
+
+msgid "Edit the original as plain text without inline pictures"
+msgstr "حرّر الرسالة الأصلية كنص عادي دون الصور المضمّنة"
+
+msgid "Quoted text is unavailable."
+msgstr "النص المقتبس غير متاح."
+
+msgid "Templates loaded."
+msgstr "تم تحميل القوالب."
+
+msgid "Template deleted."
+msgstr "تم حذف القالب."
+
+msgid "Template saved."
+msgstr "تم حفظ القالب."
+
+msgid "Select text in the message and enter a template name."
+msgstr "حدّد نصًا في الرسالة وأدخل اسمًا للقالب."
+
+msgid "Template inserted."
+msgstr "تم إدراج القالب."
+
+msgid "Could not load or save this content."
+msgstr "تعذّر تحميل هذا المحتوى أو حفظه."
+
+msgid "Message attached."
+msgstr "تم إرفاق الرسالة."
+
+msgid "No messages found."
+msgstr "لم يتم العثور على رسائل."
+
+msgid "Choose a message to attach."
+msgstr "اختر رسالة لإرفاقها."
+
+msgid "Quoted text added to the end of the message."
+msgstr "أُضيف النص المقتبس إلى نهاية الرسالة."
+
+msgid "Compact"
+msgstr "مضغوط"
+
+msgid "Medium"
+msgstr "متوسط"
+
+msgid "Reading layout"
+msgstr "تخطيط القراءة"
+
+msgid "Right"
+msgstr "يمين"
+
+msgid "Left"
+msgstr "يسار"
+
+msgid "Bottom"
+msgstr "أسفل"
+
+msgid "Message list width"
+msgstr "عرض قائمة الرسائل"
+
+msgid "Row density"
+msgstr "كثافة الصفوف"
+
+msgid "Sender pictures"
+msgstr "صور المرسلين"
+
+msgid "Preview lines"
+msgstr "أسطر المعاينة"
+
+msgid "Immediately"
+msgstr "فورًا"
+
+msgid "After 3 seconds"
+msgstr "بعد ٣ ثوانٍ"
+
+msgid "After 5 seconds"
+msgstr "بعد ٥ ثوانٍ"
+
+msgid "On selection change"
+msgstr "عند تغيير التحديد"
+
+msgid "Delay in seconds"
+msgstr "مدة الانتظار بالثواني"
+
+msgid "Application text size"
+msgstr "حجم نص التطبيق"
+
+msgid "Application density"
+msgstr "كثافة عناصر التطبيق"
+
+msgid "Decrease {}"
+msgstr "تقليل {}"
+
+msgid "Increase {}"
+msgstr "زيادة {}"
+
+msgid "When enlarged, use Ctrl+Alt+arrow keys to scroll the window."
+msgstr "عند التكبير، استخدم Ctrl+Alt مع مفاتيح الأسهم لتمرير النافذة."
+
 msgid "Account actions for {}"
 msgstr "إجراءات الحساب {}"
 

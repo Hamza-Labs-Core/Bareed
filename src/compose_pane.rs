@@ -24,6 +24,7 @@ mod unsaved_copy;
 
 pub use unsaved_copy::{copy_changes, question_opens, remove_left_copies};
 
+mod library;
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
@@ -585,6 +586,7 @@ pub(crate) struct PendingKeyChange {
 
 /// One open draft session (either inline in the reading pane or popped out to its own window).
 pub struct DraftSession {
+    library: library::Library,
     pub id: u64,
     pub account: String,
     // Quotes and forwarded files still belong to the receiving mailbox after a From change.
@@ -775,6 +777,7 @@ impl DraftSession {
             subject: init.subject,
             show_cc_bcc,
             has_quote: init.has_quote,
+            library: Default::default(),
             quote_summary: init.quote_summary,
             delivery_note: init.delivery_note,
             doc,
@@ -1477,6 +1480,7 @@ impl DraftSession {
             }
         }
         self.account = next.id;
+        self.library = Default::default();
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
         self.provider = next.provider;
@@ -3697,6 +3701,11 @@ fn handle_action(id: u64, name: &str, arg: &str) {
         return;
     }
     match name {
+        "templates" | "save-template" | "delete-template" | "insert-template" | "find-message"
+        | "next-message" | "previous-message" | "attach-message" | "edit-quote" => {
+            library::action(id, name, arg);
+            return;
+        }
         "next-spelling" => {
             let lookup = with_session(id, |s| {
                 if s.is_frozen() {
@@ -6294,6 +6303,11 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             autocomplete_index: s.recipients.autocomplete_index,
             autocomplete_stale: s.recipients.autocomplete_stale,
             has_quote: s.has_quote,
+            library_busy: s.library.busy,
+            templates: s.library.names.clone(),
+            messages: s.library.messages.clone(),
+            next_messages: s.library.more,
+            previous_messages: s.library.page > 0,
             quote_summary: s.quote_summary.as_str().into(),
             delivery_note: s.delivery_note.as_str().into(),
             scheduling: s.scheduling,
