@@ -19,10 +19,18 @@ pub struct Due {
     pub at: DateTime<Utc>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+    pub event_id: String,
+    pub link: String,
     pub subject: String,
     pub location: String,
     pub all_day: bool,
 }
+pub fn original_key(key: &str) -> &str {
+    key.strip_prefix("snooze:")
+        .and_then(|s| s.split_once(':'))
+        .map_or(key, |(_, base)| base)
+}
+
 /// The reminder an event asks for. Times Graph keeps as instants are used as
 /// they are; all-day events (and times in a zone Bareed can't read) start at
 /// that wall-clock time in `tz`. None when the reminder is off, the event is
@@ -45,6 +53,8 @@ pub fn reminder<Tz: TimeZone>(tz: &Tz, account: &str, v: &Value) -> Option<Due> 
         at: start - Duration::minutes(minutes),
         start,
         end,
+        event_id: val(v, "/id"),
+        link: calendar::join_link(v).unwrap_or_default(),
         subject: val(v, "/subject"),
         location: val(v, "/location/displayName"),
         all_day,
@@ -67,7 +77,11 @@ const GRACE_MINUTES: i64 = 15;
 pub fn to_fire<'a>(all: &'a [Due], shown: &HashSet<String>, now: DateTime<Utc>) -> Vec<&'a Due> {
     let mut due: Vec<&Due> = all
         .iter()
-        .filter(|d| d.at <= now && now < d.end.max(d.start + Duration::minutes(GRACE_MINUTES)) && !shown.contains(&d.key))
+        .filter(|d| {
+            d.at <= now
+                && (d.key.starts_with("snooze:") || now < d.end.max(d.start + Duration::minutes(GRACE_MINUTES)))
+                && !shown.contains(&d.key)
+        })
         .collect();
     due.sort_by_key(|d| d.at);
     due.dedup_by(|a, b| a.key == b.key);
@@ -142,7 +156,15 @@ impl Backend for crate::store::Store {
         if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
             return Ok(vec![]);
         }
-        Ok(account_reminders(&Local, account, &events, &silent))
+        let mut list = account_reminders(&Local, account, &events, &silent);
+        let pending = self.snoozes(account)?;
+        for d in &mut list {
+            if let Some((key, at)) = pending.get(&d.key) {
+                d.key.clone_from(key);
+                d.at = *at;
+            }
+        }
+        Ok(list)
     }
     fn reminded(&self, account: &str) -> Result<HashSet<String>> {
         crate::store::Store::reminded(self, account)
@@ -269,7 +291,7 @@ impl Clock {
         &mut self,
         b: &dyn Backend,
         now: &dyn Fn() -> DateTime<Utc>,
-        show: &dyn Fn(&str, &str) -> bool,
+        show: &dyn Fn(&Due, &str, &str) -> bool,
         stop: &dyn Fn() -> bool,
     ) -> bool {
         let mut refused: HashSet<String> = HashSet::new();
@@ -285,15 +307,16 @@ impl Clock {
                     return !refused.is_empty();
                 }
                 let (title, text) = text(&Local, &d, at);
-                if !show(&title, &text) {
+                if !show(&d, &title, &text) {
                     refused.insert(d.key);
                     continue;
                 }
                 // Recorded after showing: a crash in between shows it again after
                 // a restart instead of losing it. A failed write is kept and retried.
                 self.shown.insert(d.key.clone());
-                if b.mark_reminded(&d.account, &d.key, d.end).is_err() {
-                    self.unsaved.push((d.account, d.key, d.end));
+                let retain_until = d.end.max(at);
+                if b.mark_reminded(&d.account, &d.key, retain_until).is_err() {
+                    self.unsaved.push((d.account, d.key, retain_until));
                 }
             }
         }
@@ -396,7 +419,7 @@ impl Drop for Running {
 /// title and text and returns whether the notification was delivered; a
 /// reminder is recorded as shown only then. `show` runs on the clock's
 /// thread, never on the UI thread, and may wait.
-pub fn spawn(store: std::sync::Arc<dyn Backend>, show: impl Fn(&str, &str) -> bool + Send + 'static) -> Running {
+pub fn spawn(store: std::sync::Arc<dyn Backend>, show: impl Fn(&Due, &str, &str) -> bool + Send + 'static) -> Running {
     let b = store.clone();
     let (finished, done) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || {
@@ -721,15 +744,15 @@ mod tests {
         let now = at("2026-12-14T08:50:00Z");
         let never = || false;
         // Not delivered: not recorded, tried again shortly.
-        assert!(clock.deliver(&b, &|| now, &|_, _| false, &never));
+        assert!(clock.deliver(&b, &|| now, &|_, _, _| false, &never));
         assert!(clock.shown.is_empty() && b.marked.lock().unwrap().is_empty());
         assert_eq!(clock.wait(now, true), RETRY);
         // Stopping: nothing more is shown.
-        assert!(!clock.deliver(&b, &|| now, &|_, _| panic!("shown while stopping"), &|| true));
+        assert!(!clock.deliver(&b, &|| now, &|_, _, _| panic!("shown while stopping"), &|| true));
         // Delivered while the store can't write: shown once, kept to save.
         b.marks_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let shown = std::sync::atomic::AtomicUsize::new(0);
-        let show = |_: &str, _: &str| {
+        let show = |_: &Due, _: &str, _: &str| {
             shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
         };
@@ -767,7 +790,7 @@ mod tests {
         // after the others fall due (08:50 and 08:55).
         let time = std::sync::Mutex::new(at("2026-12-14T08:46:00Z"));
         let shown = std::sync::Mutex::new(vec![]);
-        let show = |title: &str, _: &str| {
+        let show = |_: &Due, title: &str, _: &str| {
             shown.lock().unwrap().push(title.to_owned());
             *time.lock().unwrap() = at("2026-12-14T08:56:00Z");
             title != "Reminder: \u{2068}refused\u{2069}"
@@ -834,7 +857,7 @@ mod tests {
         let banners = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let b2 = banners.clone();
         let started = std::time::Instant::now();
-        let clock = spawn(b.clone(), move |title, text| {
+        let clock = spawn(b.clone(), move |_, title, text| {
             b2.lock().unwrap().push(format!("{title} · {text}"));
             // As in Bareed: the banner shows it, so it counts as delivered
             // whatever the system notification does.
@@ -859,7 +882,7 @@ mod tests {
         let utc = FixedOffset::east_opt(0).unwrap();
         b.events.lock().unwrap().insert("a".into(), Some(vec![reminder(&utc, "a", &event("now", &start, &end, Some(0))).unwrap()]));
         let (entered, inside) = std::sync::mpsc::channel();
-        let clock = spawn(std::sync::Arc::new(b), move |_, _| {
+        let clock = spawn(std::sync::Arc::new(b), move |_, _, _| {
             let _ = entered.send(());
             // The notification service hangs.
             std::thread::sleep(SECS(30));

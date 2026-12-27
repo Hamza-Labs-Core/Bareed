@@ -66,6 +66,7 @@ export struct CalAllDay { id: string, date: string, text: string, col: int, span
 export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
 export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
+export struct ReminderBanner { key: string, account: string, event-id: string, date: string, line: string, link: string }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool, reminds: bool }
 // One positioned piece of a laid out message. Rust computes every
@@ -2303,7 +2304,11 @@ export component Desktop inherits Window {
     callback select-inbox-tab(string);
     in-out property <string> status;
     // Event reminders, oldest first; each shown over everything until dismissed.
-    in property <[string]> reminders;
+    in property <[ReminderBanner]> reminders;
+    in property <string> cal-join;
+    callback join-meeting(string);
+    callback open-reminder(ReminderBanner);
+    callback snooze-reminder(int, int);
     callback dismiss-reminder(int); callback dismiss-reminders();
     in property <string> sync-state;
     in property <bool> syncing;
@@ -4895,7 +4900,7 @@ export component Desktop inherits Window {
                                         clicked => { root.pick-event(i); } double-clicked => { Modal.opener = ""; root.pick-event(i); root.cmd("Edit"); } }
                                 }
                                 // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
-                                if root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
+                                if root.cal-join != "" || root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
                                     VerticalLayout { padding:10px; spacing:8px;
                                         if root.cal-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:5px; alignment:start; height:22px;
                                             for c in root.cal-chips: Rectangle {
@@ -4909,6 +4914,7 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
+                                        if root.cal-join != "": Action { text:@tr("Join"); hint:@tr("Join meeting"); trigger=>{root.join-meeting(root.cal-join);} }
                                         if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; horizontal-alignment: Dir.start; }
                                         if root.agenda-picked >= 0 && root.cal-can-categorize: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px;
                                             Action { text:@tr("Categorize"); hint:@tr("Categorize event"); trigger=>{root.cmd("Categorize");} }
@@ -8527,8 +8533,8 @@ export component Desktop inherits Window {
 
     if root.reminders.length>0: Rectangle {
         property <length> head: root.reminders.length>1 ? 40px : 0px;
-        width:min(440px,parent.width - 32px);
-        height:min(root.reminders.length * 64px + self.head + 2px,parent.height - 70px);
+        width:min(600px,parent.width - 32px);
+        height:min(root.reminders.length * 112px + self.head + 2px,parent.height - 70px);
         x: Dir.rtl ? 16px : parent.width - self.width - 16px;y:parent.height - self.height - 16px;
         background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;clip:true;
         VerticalLayout{padding:1px;
@@ -8538,9 +8544,23 @@ export component Desktop inherits Window {
             }
             ScrollView{vertical-stretch:1;
                 VerticalLayout{alignment:start;
-                    for line[i] in root.reminders: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:64px;padding:12px;spacing:10px;
-                        Label{text:line;color:Colors.body;wrap:word-wrap;vertical-alignment:center;horizontal-stretch:1;}
-                        Action{text:@tr("Dismiss");hint:@tr("Dismiss reminder: {}", line);trigger=>{root.dismiss-reminder(i);}}
+                    for row[i] in root.reminders: VerticalLayout {
+                        height:112px; padding:10px; spacing:6px;
+                        Label { text:row.line; color:Colors.body; wrap:word-wrap; horizontal-alignment:Dir.start;
+                            accessible-role:text; accessible-label:row.line; accessible-live-region:polite; }
+                        FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; spacing:6px; height:36px;
+                            if row.event-id != "": Action { text:@tr("Open"); hint:@tr("Open event: {}", row.line); trigger=>{root.open-reminder(row);} }
+                            if row.link != "": Action { text:@tr("Join"); hint:@tr("Join meeting: {}", row.line); trigger=>{root.join-meeting(row.link);} }
+                            delay := DropDown {
+                                visible:row.event-id != "";
+                                property <int> choice: 0;
+                                model:[@tr("5 minutes"), @tr("15 minutes"), @tr("30 minutes"), @tr("1 hour"), @tr("4 hours"), @tr("1 day"), @tr("1 week")];
+                                index:self.choice; label:@tr("Snooze for");
+                                picked(at, _) => { self.choice = at; }
+                            }
+                            if row.event-id != "": Action { text:@tr("Snooze"); hint:@tr("Snooze reminder: {}", row.line); trigger=>{root.snooze-reminder(i, delay.choice);} }
+                            Action { text:@tr("Dismiss"); hint:@tr("Dismiss reminder: {}", row.line); trigger=>{root.dismiss-reminder(i);} }
+                        }
                     }
                 }
             }

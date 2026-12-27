@@ -6583,6 +6583,19 @@ pub(crate) fn run_with_clock(
                         };
                         let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
                         "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        if b["teams"] == true {
+                            if !outlook
+                                || !val(b, "/id").is_empty()
+                                || !s
+                                    .calendars(account)?
+                                    .iter()
+                                    .any(|c| val(c, "/id") == calendar && crate::calendar::supports_teams(c))
+                            {
+                                return Err(crate::i18n::tr("Teams meetings are unavailable on this calendar.").into());
+                            }
+                            value["isOnlineMeeting"] = json!(true);
+                            value["onlineMeetingProvider"] = json!("teamsForBusiness");
+                        }
                         if b["recurrence"].is_object() {
                             if !outlook || b["keepSchedule"] != true {
                                 value["recurrence"] = b["recurrence"].clone();
