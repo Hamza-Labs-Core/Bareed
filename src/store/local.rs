@@ -19,6 +19,9 @@ fn marked(mut item: Value) -> Value {
 }
 fn marked_event(event: Value) -> Value {
     let mut event = marked(event);
+    if let Some(master) = event["seriesMasterId"].as_str().filter(|s| !s.is_empty()) {
+        event["seriesMasterId"] = json!(format!("{MARK}{master}"));
+    }
     event["calendarId"] = json!(CALENDAR);
     event
 }
@@ -28,8 +31,11 @@ fn marked_event(event: Value) -> Value {
 pub fn route(account: &str, mut req: Value) -> (&str, Value) {
     let new_here = req["op"] == "item" && req["body"]["calendar"] == CALENDAR;
     let mut here = new_here;
-    if matches!(req["op"].as_str(), Some("item" | "remove-item" | "event-categories")) {
-        for at in ["/id", "/body/id"] {
+    if matches!(
+        req["op"].as_str(),
+        Some("item" | "remove-item" | "event-categories" | "calendar-master")
+    ) {
+        for at in ["/id", "/body/id", "/body/seriesMasterId"] {
             if let Some(id) = req.pointer_mut(at) {
                 if let Some(own) = id.as_str().and_then(own_id).map(str::to_owned) {
                     *id = json!(own);
