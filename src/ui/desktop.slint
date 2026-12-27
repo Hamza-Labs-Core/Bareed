@@ -2953,6 +2953,9 @@ export component Desktop inherits Window {
         if (id == "Run without sending") { return @tr("Run without sending"); }
         if (id == "Run rules") { return @tr("Run rules"); }
         if (id == "Delete") { return @tr("Delete"); }
+        if (id == "Open mail") { return @tr("Open mail"); }
+        if (id == "Task lists") { return @tr("Task lists"); }
+        if (id == "Snooze 10 minutes") { return @tr("Snooze 10 minutes"); }
         if (id == "Complete") { return @tr("Complete"); }
         if (id == "Edit time") { return @tr("Edit time"); }
         if (id == "Cancel & edit") { return @tr("Cancel & edit"); }
@@ -8716,13 +8719,13 @@ export component Desktop inherits Window {
                             if row.event-id != "": Action { text:@tr("Open"); hint:@tr("Open event: {}", row.line); trigger=>{root.open-reminder(row);} }
                             if row.link != "": Action { text:@tr("Join"); hint:@tr("Join meeting: {}", row.line); trigger=>{root.join-meeting(row.link);} }
                             delay := DropDown {
-                                visible:row.event-id != "";
+                                visible:row.account != "";
                                 property <int> choice: 0;
                                 model:[@tr("5 minutes"), @tr("15 minutes"), @tr("30 minutes"), @tr("1 hour"), @tr("4 hours"), @tr("1 day"), @tr("1 week")];
                                 index:self.choice; label:@tr("Snooze for");
                                 picked(at, _) => { self.choice = at; }
                             }
-                            if row.event-id != "": Action { text:@tr("Snooze"); hint:@tr("Snooze reminder: {}", row.line); trigger=>{root.snooze-reminder(i, delay.choice);} }
+                            if row.account != "": Action { text:@tr("Snooze"); hint:@tr("Snooze reminder: {}", row.line); trigger=>{root.snooze-reminder(i, delay.choice);} }
                             Action { text:@tr("Dismiss"); hint:@tr("Dismiss reminder: {}", row.line); trigger=>{root.dismiss-reminder(i);} }
                         }
                     }
