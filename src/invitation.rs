@@ -883,6 +883,24 @@ fn envelope(method: &str, zones: &[String], event: &[String]) -> String {
 /// cancellation. `event` is the calendar's record of it, whose times are UTC
 /// unless it lasts whole days.
 pub fn organize(event: &Value, me: &Person, people: &[Person], cancel: bool, now: DateTime<Utc>) -> Option<String> {
+    render_event(event, Some(me), people, cancel, now)
+}
+
+/// A forwarded file is a separate appointment, never an organizer request.
+pub fn forward_file(event: &Value) -> Option<String> {
+    let mut copy = event.clone();
+    copy["iCalUId"] = json!(format!("{}@bareed.localhost", crate::store::uid()));
+    copy["sequence"] = json!(0);
+    render_event(&copy, None, &[], false, Utc::now())
+}
+
+fn render_event(
+    event: &Value,
+    me: Option<&Person>,
+    people: &[Person],
+    cancel: bool,
+    now: DateTime<Utc>,
+) -> Option<String> {
     let at = |field: &str| -> Option<String> {
         let text = val(event, &format!("/{field}/dateTime"));
         let time = NaiveDateTime::parse_from_str(text.get(..19)?, "%Y-%m-%dT%H:%M:%S").ok()?;
@@ -906,6 +924,12 @@ pub fn organize(event: &Value, me: &Person, people: &[Person], cancel: bool, now
     let place = val(event, "/location/displayName");
     if !place.trim().is_empty() {
         lines.push(format!("LOCATION:{}", escape(&place)));
+    }
+    let Some(me) = me else {
+        return Some(envelope("PUBLISH", &[], &lines));
+    };
+    if cancel {
+        lines.extend(comment_line(&val(event, "/cancelNote")));
     }
     let name = if me.name.trim().is_empty() { String::new() } else { format!(";CN={}", quoted(&me.name)) };
     lines.push(format!("ORGANIZER{name}:mailto:{}", me.address));
@@ -1084,6 +1108,20 @@ mod tests {
         assert_eq!(rule("FREQ=YEARLY").unwrap()["pattern"]["dayOfMonth"], 15);
         assert!(rule("FREQ=MONTHLY;BYMONTHDAY=1,15").is_none());
         assert!(rule("FREQ=HOURLY").is_none());
+    }
+
+    #[test]
+    fn forwarding_uses_an_independent_uid_and_drops_attendees_and_notes() {
+        let event = json!({"iCalUId":"original","sequence":9,"subject":"Review\nATTENDEE:fake","isAllDay":true,
+            "start":{"dateTime":"2027-02-01T00:00:00"},"end":{"dateTime":"2027-02-03T00:00:00"},
+            "attendees":[{"emailAddress":{"address":"secret@example.test"}}],"cancelNote":"internal"});
+        let file = forward_file(&event).unwrap();
+        assert!(file.contains("METHOD:PUBLISH") && file.contains("DTEND;VALUE=DATE:20270203"));
+        for private in ["original", "secret@", "internal", "ORGANIZER:", "\nATTENDEE:"] {
+            assert!(!file.contains(private));
+        }
+        assert_ne!(file, forward_file(&event).unwrap());
+        assert_eq!(event["sequence"], 9);
     }
 
     #[test]
