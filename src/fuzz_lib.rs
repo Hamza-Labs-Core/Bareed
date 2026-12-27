@@ -13,6 +13,7 @@ mod backup;
 mod bidi;
 mod bimi;
 mod body_index;
+mod archive;
 mod calendar;
 mod categories;
 mod compose;

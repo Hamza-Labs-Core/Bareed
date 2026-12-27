@@ -5,6 +5,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 mod sizes;
+mod notes;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.

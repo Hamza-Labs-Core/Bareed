@@ -495,6 +495,7 @@ mod rules_view;
 mod local_editor;
 mod meetings;
 mod calendar_sources;
+mod organizer;
 mod event_form;
 mod rules_import;
 mod rules_link;
@@ -4077,7 +4078,7 @@ impl Workspace {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
             ui.set_cal_agenda_days(self.agenda_days as i32);
-            ui.set_can_manage_calendars(self.connected());
+            ui.set_can_manage_calendars(true);
             ui.set_cal_account(if self.connected() {
                 format!(
                     "{} · {}",
@@ -4734,7 +4735,7 @@ impl Workspace {
         }
         let expanded = picked.is_some() && calendar::is_expanded_occurrence(&self.selected);
         ui.set_cal_chips(detail_chips(&cal_cats, &self.current().categories));
-        ui.set_cal_can_categorize(picked.is_some() && !expanded);
+        ui.set_cal_can_categorize(picked.is_some() && !expanded && !self.selected["feed"].is_string());
         ui.set_cal_invite(
             picked.is_some()
                 && !expanded
@@ -4748,7 +4749,7 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
         }
         let mut actions = vec![];
-        let writable = self.selected["davReadOnly"] != true && picked.is_some_and(|i| !calendars.iter().any(|c| c.id == events[i].calendar && !c.can_edit));
+        let writable = !self.selected["feed"].is_string() && self.selected["davReadOnly"] != true && picked.is_some_and(|i| !calendars.iter().any(|c| c.id == events[i].calendar && !c.can_edit));
         let can_edit = writable && self.selected["isOrganizer"] != false && self.selected["isCancelled"] != true;
         if can_edit {
             actions.push("Edit");
@@ -7317,6 +7318,7 @@ impl Workspace {
                     "Signature",
                     "Automatic replies",
                     "Junk email",
+                    "Storage and archives",
                     "Back up account…",
                     "Restore backup…",
                     "Remove account",
@@ -7329,11 +7331,12 @@ impl Workspace {
                     "Signature",
                     "Automatic replies",
                     "Junk email",
+                    "Storage and archives",
                     "Back up account…",
                     "Restore backup…",
                     "Remove account",
                 ],
-                ("Accounts", false) => &["Add account", "Restore backup…"],
+                ("Accounts", false) => &["Add account", "Import PST or mbox", "Import mail folder", "Restore backup…"],
                 ("Rules", true) => rule_tools.as_slice(),
                 ("Rules", false) => &["New"],
                 ("Drafts", true) if self.folder == "@scheduled" => &["Edit time", "Cancel & edit", "Send now", "Cancel send"],
@@ -7344,10 +7347,10 @@ impl Workspace {
                 ("People", true) => &["New", "Contact lists", "Contact card", "Edit", "Delete"],
                 ("People", false) => &["New", "Contact lists"],
                 ("Tasks", true) if self.selected["source"].is_string() => {
-                    &["New", "Task lists", "Open mail", "Edit", "Complete", "Snooze 10 minutes", "Delete"]
+                    &["New", "Sticky notes", "Task lists", "Open mail", "Edit", "Complete", "Snooze 10 minutes", "Delete"]
                 }
-                ("Tasks", true) => &["New", "Task lists", "Edit", "Complete", "Snooze 10 minutes", "Delete"],
-                ("Tasks", false) => &["New", "Task lists"],
+                ("Tasks", true) => &["New", "Sticky notes", "Task lists", "Edit", "Complete", "Snooze 10 minutes", "Delete"],
+                ("Tasks", false) => &["New", "Sticky notes", "Task lists"],
                 (_, true) => &["New", "Edit", "Delete"],
                 (_, false) => &["New"],
             },
@@ -7528,7 +7531,10 @@ impl Workspace {
         // the same Slint card alive even when the form name is unchanged.
         ui.set_dialog_generation(self.form_version as i32);
         ui.set_form(name.into());
-        if matches!(name, "Event" | "Calendar settings") {
+        if organizer::form(name) && self.fields.is_empty() {
+            ui.set_form_focus_target("Cancel".into());
+            ui.set_form_focus_tick(self.form_version as i32);
+        } else if matches!(name, "Event" | "Calendar settings" | "Manage calendars") || organizer::form(name) {
             ui.set_form_focus_target("first-field".into());
             ui.set_form_focus_tick(self.form_version as i32);
         }
@@ -8603,6 +8609,9 @@ impl Workspace {
         }
         let v = self.selected.clone();
         let id = self.selected_id.clone();
+        if self.section=="Calendar" && v["feed"].is_string() && matches!(action,"Edit"|"Delete"|"Reschedule"|"Cancel meeting"|"Categorize"){
+            return Err(crate::i18n::tr("This event is read-only.").into());
+        }
         check_draft_action(&self.section, action, self.writes_pending, self.stale_draft(&id, &v))?;
         if matches!(
             action,
@@ -8915,7 +8924,13 @@ impl Workspace {
                 self.navigate(section, ui)?;
                 return self.command("New", ui);
             }
-            "Manage calendars" if self.connected() => self.manage_calendars(ui),
+            "Manage calendars" => self.manage_calendars(ui),
+            "Sticky notes" if self.section == "Tasks" => return Ok(Some(organizer::request(&self.current().id,json!({"action":"notes"})))),
+            "Import PST or mbox" | "Import mail folder" if self.section == "Accounts" => {
+                let format = if action == "Import mail folder" { "directory" } else { "import" };
+                return Ok(Some(organizer::request(calendar::LOCAL, json!({"action":"transfer","format":format}))));
+            }
+            "Storage and archives" if self.section=="Accounts" => return Ok(Some(organizer::request(&self.picked_account,json!({"action":"storage"})))),
             "New event" => return self.command("New", ui),
             "Download attachments" => {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
@@ -9763,6 +9778,9 @@ impl Workspace {
                 | "Delete list?"
         ) {
             return self.submit_people(&form, action, ui);
+        }
+        if organizer::form(&form) {
+            return self.submit_organizer(&form,ui);
         }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
@@ -17831,6 +17849,48 @@ mod view_tests {
         }
         fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+
+    #[test]
+    fn organizer_forms_keep_keyboard_order_in_arabic_and_english() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            crate::i18n::apply_ui_lang(&v.ui);
+            assert_eq!(v.ui.get_rtl(), lang.is_rtl());
+            v.ui.window().set_size(slint::PhysicalSize::new(1100, 820));
+            v.ui.show().unwrap();
+            v.w.organizer_panel("a", json!({"panel":"notes","items":[]}), &v.ui);
+            assert_eq!(v.ui.get_form_focus_target(), "first-field");
+            assert_eq!(v.ui.get_form_title(), crate::i18n::tr("Sticky notes"));
+            v.w.submit("Continue", &v.ui).unwrap();
+            assert_eq!(v.ui.get_form(), "Edit sticky note");
+            assert_eq!(v.w.fields[0].label, crate::i18n::tr("Note text"));
+            v.w.fields[0].value = "تذكير 12".into();
+            let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(req["body"]["text"], "تذكير 12");
+            crate::jobs::execute(&v.store, "a", req).unwrap();
+            assert_eq!(v.store.notes("a").unwrap()[0]["text"], "تذكير 12");
+            v.w.organizer_panel("a", v.store.storage_report("a").unwrap(), &v.ui);
+            v.w.submit("Continue", &v.ui).unwrap();
+            assert_eq!(v.w.form_value(2), "Off");
+            let dry = v.w.submit("Continue", &v.ui).unwrap().unwrap();
+            assert_eq!(dry["body"]["action"], "preview-policy");
+            let preview = crate::jobs::execute(&v.store, "a", dry).unwrap();
+            v.w.organizer_panel("a", preview, &v.ui);
+            settled(&v);
+            assert_eq!(v.ui.get_form_focus_target(), "Cancel");
+            assert_eq!(v.ui.get_form_actions().row_data(0).unwrap(), "Cancel");
+            assert_eq!(v.ui.get_form_actions().row_data(1).unwrap(), "Save");
+            assert!(v.ui.get_form_message().contains(crate::i18n::tr("Exit cleanup is off.")));
+            let submitted = Rc::new(std::cell::RefCell::new(String::new()));
+            let value = submitted.clone();
+            v.ui.on_submit(move |action| *value.borrow_mut() = action.to_string());
+            press_keys(&v, &[slint::platform::Key::Tab.into()]);
+            press_keys(&v, &[slint::platform::Key::Return.into()]);
+            assert_eq!(submitted.borrow().as_str(), "Save");
+            v.ui.hide().unwrap();
         }
     }
 

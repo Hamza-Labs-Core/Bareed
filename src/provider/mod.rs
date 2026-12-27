@@ -846,6 +846,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     };
     match val(&config, "/provider").as_str() {
         "outlook" => {
+            if op == "onenote" {
+                if config["notesEnabled"] != true {return Err(crate::i18n::tr("Connect OneNote first.").into());}
+                if !oauth::usable(&config["oauth"]) || !val(&config,"/oauth/scope").split_whitespace().any(|s|s.eq_ignore_ascii_case("Notes.ReadWrite")){
+                    io.refresh(&mut config,true,|c|oauth::notes_access(c,env))?;
+                }
+                let g=graph::Graph::new(&val(&config,"/oauth/accessToken"),env);
+                return io.emit(&g.note(&data["note"])?);
+            }
             if op == "connect" {
                 config = oauth::sign_in(&config, env, grant(&config)?)?;
             }

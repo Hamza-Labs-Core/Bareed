@@ -178,6 +178,7 @@ const RECLASSIFY_BATCH: usize = 64;
 /// Whether a store error is a lock conflict or a busy store, which clears
 /// once the other writer is done.
 const ACCOUNT_FAMILIES: &[&str] = &[
+    "organizer-extra",
     "alias",
     "auto-replies",
     "avatar",
@@ -1283,6 +1284,10 @@ mod recents;
 pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
+mod organizer;
+mod storage;
+#[cfg(test)]
+mod organizer_tests;
 pub mod tasks;
 pub mod unsaved_copy;
 use search_more::Told;
@@ -3853,6 +3858,9 @@ impl Store {
                             && old_cfg["carddavUrl"].is_string()
                         {
                             next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
+                        }
+                        if old_cfg["notesEnabled"] == true && next_cfg["provider"] == "outlook" {
+                            next_cfg["notesEnabled"] = json!(true);
                         }
                         // The sender name and Reply-To stay unless the sign-in form names them.
                         for field in ["displayName", "replyTo", "receiptPolicy"] {

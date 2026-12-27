@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const NOTES_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite Notes.ReadWrite";
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
@@ -407,7 +408,9 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
             cancelled,
         );
     }
-    let scopes = if config["directoryConsent"] == true {
+    let scopes = if config["notesConsent"] == true {
+        NOTES_SCOPES
+    } else if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES
     } else {
         SIGN_IN_SCOPES
@@ -594,7 +597,9 @@ pub(crate) fn fetch_graph_me(
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
     let Grant { code, redirect, verifier } = grant;
-    let req_scopes = if config["directoryConsent"] == true {
+    let req_scopes = if config["notesConsent"] == true {
+        NOTES_SCOPES
+    } else if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES
     } else {
         SIGN_IN_SCOPES
@@ -663,6 +668,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
     o.remove("directoryConsent");
+    if o.remove("notesConsent") == Some(json!(true)) { o.insert("notesEnabled".into(), json!(true)); }
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
     if let Some((aliases, complete)) = provider_aliases {
@@ -708,6 +714,12 @@ pub(super) fn usable(oauth: &Value) -> bool {
 }
 
 pub fn access(config: &Value, env: &Env) -> Result<Value> {
+    access_for(config,env,SCOPES)
+}
+pub(super) fn notes_access(config:&Value,env:&Env)->Result<Value>{
+    access_for(config,env,NOTES_SCOPES)
+}
+fn access_for(config:&Value,env:&Env,scopes:&str)->Result<Value>{
     let oauth = &config["oauth"];
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
     let prev_scope = oauth["scope"].as_str();
@@ -718,7 +730,7 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
             ("client_id", &client),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
-            ("scope", SCOPES),
+            ("scope", scopes),
         ],
     )?;
     credentials_with_scope(&token, Some(refresh), prev_scope)

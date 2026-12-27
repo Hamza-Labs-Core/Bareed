@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// when no mailbox is connected. Never stored as an account.
 pub const LOCAL: &str = "local";
 pub mod editor;
+pub mod extras;
 
 #[derive(Clone, Debug)]
 pub struct Event {

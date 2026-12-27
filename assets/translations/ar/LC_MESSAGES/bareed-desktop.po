@@ -10365,3 +10365,243 @@ msgstr "زيادة {}"
 
 msgid "When enlarged, use Ctrl+Alt+arrow keys to scroll the window."
 msgstr "عند التكبير، استخدم Ctrl+Alt مع مفاتيح الأسهم لتمرير النافذة."
+
+msgid "Unsupported, incomplete, or damaged archive."
+msgstr "الأرشيف غير مدعوم أو ناقص أو تالف."
+
+msgid "The archive or mailbox changed. Preview again."
+msgstr "تغيّر الأرشيف أو صندوق البريد. راجع المعاينة مجددًا."
+
+msgid "Download all attachments before exporting."
+msgstr "نزّل جميع المرفقات قبل التصدير."
+
+msgid "Choose a smaller archive or folder (up to 256 MB)."
+msgstr "اختر أرشيفًا أو مجلدًا أصغر (حتى 256 ميغابايت)."
+
+msgid "Transfer complete. Originals kept."
+msgstr "اكتمل النقل واحتُفظ بالرسائل الأصلية."
+
+msgid "Choose a valid calendar file with event IDs."
+msgstr "اختر ملف تقويم صالحًا يتضمن معرّفات الأحداث."
+
+msgid "Calendar refresh failed. Check the source and try again."
+msgstr "تعذّر تحديث التقويم. تحقّق من المصدر وحاول مجددًا."
+
+msgid "United States"
+msgstr "الولايات المتحدة"
+
+msgid "Canada"
+msgstr "كندا"
+
+msgid "United Kingdom"
+msgstr "المملكة المتحدة"
+
+msgid "Egypt"
+msgstr "مصر"
+
+msgid "Saudi Arabia"
+msgstr "المملكة العربية السعودية"
+
+msgid "United Arab Emirates"
+msgstr "الإمارات العربية المتحدة"
+
+msgid "India"
+msgstr "الهند"
+
+msgid "France"
+msgstr "فرنسا"
+
+msgid "Germany"
+msgstr "ألمانيا"
+
+msgid "Jordan"
+msgstr "الأردن"
+
+msgid "Enter latitude and longitude separated by a comma."
+msgstr "أدخل خط العرض وخط الطول وبينهما فاصلة إنجليزية."
+
+msgid "High {} °C · Open-Meteo"
+msgstr "العظمى {} °م · Open-Meteo"
+
+msgid "Calendar sources"
+msgstr "مصادر التقويم"
+
+msgid "Import calendar file"
+msgstr "استيراد ملف تقويم"
+
+msgid "Subscribe to calendar"
+msgstr "الاشتراك في تقويم"
+
+msgid "Country holidays"
+msgstr "عطلات البلدان"
+
+msgid "Calendar forecast"
+msgstr "الطقس في التقويم"
+
+msgid "Sticky notes"
+msgstr "الملاحظات اللاصقة"
+
+msgid "Edit sticky note"
+msgstr "تحرير ملاحظة لاصقة"
+
+msgid "Storage and archives"
+msgstr "التخزين والأرشيفات"
+
+msgid "Archive and retention"
+msgstr "الأرشفة والاحتفاظ"
+
+msgid "Review transfer"
+msgstr "مراجعة النقل"
+
+msgid "Review retention"
+msgstr "مراجعة الاحتفاظ"
+
+msgid "Unknown quota"
+msgstr "الحصة غير معروفة"
+
+msgid "Limit {} bytes"
+msgstr "الحد {} بايت"
+
+msgid "{} bytes · {}"
+msgstr "{} بايت · {}"
+
+msgid "Disable {}"
+msgstr "تعطيل {}"
+
+msgid "New sticky note"
+msgstr "ملاحظة لاصقة جديدة"
+
+msgid "Sync notes"
+msgstr "مزامنة الملاحظات"
+
+msgid "Connect OneNote"
+msgstr "ربط OneNote"
+
+msgid "Connect OneNote first."
+msgstr "اربط OneNote أولًا."
+
+msgid "Conflict copy"
+msgstr "نسخة تعارض"
+
+msgid "Note"
+msgstr "الملاحظة"
+
+msgid "Both versions of the note were saved."
+msgstr "حُفظت نسختا الملاحظة."
+
+msgid "OneNote sync saves each revision as a new page in Bareed."
+msgstr "تحفظ مزامنة OneNote كل تعديل في صفحة جديدة ضمن قسم Bareed."
+
+msgid "Folder sizes"
+msgstr "أحجام المجلدات"
+
+msgid "Import PST or mbox"
+msgstr "استيراد PST أو mbox"
+
+msgid "Import mail folder"
+msgstr "استيراد مجلد بريد"
+
+msgid "Export Unicode PST"
+msgstr "تصدير PST بترميز Unicode"
+
+msgid "Export ANSI PST"
+msgstr "تصدير PST بترميز ANSI"
+
+msgid "Export mbox"
+msgstr "تصدير mbox"
+
+msgid "Folders to export"
+msgstr "المجلدات المراد تصديرها"
+
+msgid "Cached mail: {}. Estimated sizes: {}."
+msgstr "البريد المخزّن محليًا: {}. عدد الأحجام التقديرية: {}."
+
+msgid "Import into a local archive"
+msgstr "استيراد إلى أرشيف محلي"
+
+msgid "Export unencrypted copies"
+msgstr "تصدير نسخ غير مشفّرة"
+
+msgid "{} · {} messages in {} folders. Originals will be kept."
+msgstr "{} · {} رسالة في {} مجلد. سيُحتفظ بالأصول."
+
+msgid "Empty Deleted Items on every exit ({} messages now)."
+msgstr "إفراغ العناصر المحذوفة عند كل خروج ({} رسالة حاليًا)."
+
+msgid "Exit cleanup is off."
+msgstr "التنظيف عند الخروج معطّل."
+
+msgid "Daily preview: {} to Archive, {} to Deleted Items. {}"
+msgstr "المعاينة اليومية: {} إلى الأرشيف و{} إلى العناصر المحذوفة. {}"
+
+msgid "Feed URL (HTTPS or webcal)"
+msgstr "عنوان التقويم (HTTPS أو webcal)"
+
+msgid "Country"
+msgstr "البلد"
+
+msgid "Selected fixed dates only. No network needed."
+msgstr "تواريخ ثابتة مختارة فقط. لا حاجة إلى الاتصال بالشبكة."
+
+msgid "Latitude, longitude"
+msgstr "خط العرض، خط الطول"
+
+msgid "Open-Meteo receives these coordinates hourly. Clear the field to turn it off."
+msgstr "تتلقى Open-Meteo هذه الإحداثيات كل ساعة. امسح الحقل لإيقاف الخدمة."
+
+msgid "Note text"
+msgstr "نص الملاحظة"
+
+msgid "Move Inbox mail to Archive after days"
+msgstr "نقل بريد الوارد إلى الأرشيف بعد عدد من الأيام"
+
+msgid "Move Archive mail to Deleted Items after days"
+msgstr "نقل بريد الأرشيف إلى العناصر المحذوفة بعد عدد من الأيام"
+
+msgid "Empty Deleted Items on exit"
+msgstr "إفراغ العناصر المحذوفة عند الخروج"
+
+msgid "Use 0 to disable a rule. Both rules use the received date. Exit cleanup permanently deletes cached trash."
+msgstr "استخدم 0 لتعطيل القاعدة. تعتمد القاعدتان على تاريخ الاستلام. يحذف التنظيف عند الخروج الرسائل المخزّنة في سلة المهملات نهائيًا."
+
+msgid "Enter days from 0 to 36500."
+msgstr "أدخل عدد الأيام من 0 إلى 36500."
+
+msgid "Unsupported action."
+msgstr "الإجراء غير مدعوم."
+
+msgid "OneNote is unavailable. Your notes are saved locally."
+msgstr "يتعذر الوصول إلى OneNote. حُفظت ملاحظاتك محليًا."
+
+msgid "Calendar files"
+msgstr "ملفات التقويم"
+
+msgid "Events imported: {}"
+msgstr "الأحداث المستوردة: {}"
+
+msgid "Note saved on this computer."
+msgstr "حُفظت الملاحظة على هذا الجهاز."
+
+msgid "Retention settings saved."
+msgstr "حُفظت إعدادات الاحتفاظ."
+
+msgid "Mail archives"
+msgstr "أرشيفات البريد"
+
+msgid "Invalid file name."
+msgstr "اسم الملف غير صالح."
+
+msgid "Could not open or save the archive. Choose a new file."
+msgstr "تعذّر فتح الأرشيف أو حفظه. اختر ملفًا جديدًا."
+
+msgid "Calendar sources saved."
+msgstr "حُفظت مصادر التقويم."
+
+msgid "This archive is already imported."
+msgstr "سبق استيراد هذا الأرشيف."
+
+msgid "Enter note text."
+msgstr "أدخل نص الملاحظة."
+
+msgid "Import, feeds, holidays, and weather"
+msgstr "الاستيراد والاشتراكات والعطلات والطقس"
