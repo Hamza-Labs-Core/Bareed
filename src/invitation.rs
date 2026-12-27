@@ -655,6 +655,21 @@ impl Meeting {
     pub fn invited(&self, own: &[String]) -> Option<&Person> {
         self.attendees.iter().find(|a| is_own(&a.address, own))
     }
+    /// CalDAV stores the same agenda, privacy and availability fields as the event editor.
+    pub(crate) fn calendar_record(&self) -> Value {
+        let mut v = self.to_json();
+        for line in &self.lines {
+            match line.name.as_str() {
+                "DESCRIPTION" => v["body"] = json!({"contentType":"text","content":unescape(&line.value)}),
+                "CLASS" if line.value.eq_ignore_ascii_case("PRIVATE") => v["sensitivity"] = json!("private"),
+                "CLASS" if line.value.eq_ignore_ascii_case("CONFIDENTIAL") => v["sensitivity"] = json!("confidential"),
+                "TRANSP" if line.value.eq_ignore_ascii_case("TRANSPARENT") => v["showAs"] = json!("free"),
+                _ => {}
+            }
+        }
+        v
+    }
+
     /// The meeting as the reading pane and the calendar take it.
     pub fn to_json(&self) -> Value {
         let mut v = json!({
@@ -923,8 +938,17 @@ fn render_event(
         format!("DTEND{}", at("end")?),
         format!("SUMMARY:{}", escape(&val(event, "/subject"))),
         format!("STATUS:{}", if cancel { "CANCELLED" } else { "CONFIRMED" }),
-        "TRANSP:OPAQUE".into(),
+        if event["showAs"] == "free" { "TRANSP:TRANSPARENT" } else { "TRANSP:OPAQUE" }.into(),
     ];
+    match event["sensitivity"].as_str() {
+        Some("private" | "personal") => lines.push("CLASS:PRIVATE".into()),
+        Some("confidential") => lines.push("CLASS:CONFIDENTIAL".into()),
+        _ => {}
+    }
+    let agenda = crate::calendar::editor::agenda(event);
+    if !agenda.is_empty() {
+        lines.push(format!("DESCRIPTION:{}", escape(&agenda)));
+    }
     let place = val(event, "/location/displayName");
     if !place.trim().is_empty() {
         lines.push(format!("LOCATION:{}", escape(&place)));

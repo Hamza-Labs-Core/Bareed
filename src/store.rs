@@ -10648,6 +10648,14 @@ impl Store {
         }
         Ok(out)
     }
+    pub fn calendar_preferences(&self) -> Result<crate::calendar::editor::Preferences> {
+        Ok(self.db.get(key(&["settings", "calendar-preferences"]))?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default())
+    }
+    pub fn set_calendar_preferences(&self, prefs: &crate::calendar::editor::Preferences) -> Result<()> {
+        self.db.put(key(&["settings", "calendar-preferences"]), serde_json::to_vec(prefs)?)?;
+        Ok(())
+    }
     /// Remembered Calendar view (Day, Work week, Week, Month, Agenda; defaults to Month).
     pub fn calendar_view(&self) -> Result<crate::calendar::CalendarView> {
         Ok(match self.db.get(key(&["settings", "calendar-view"]))? {

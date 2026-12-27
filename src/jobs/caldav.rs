@@ -236,7 +236,7 @@ fn event(c: &Value, url: &Url, raw: &str, tag: &str) -> Result<Value> {
     if m.uid.is_empty() || m.start.is_none() || m.end.is_none() {
         return Err(failed().into());
     }
-    let mut v = m.to_json();
+    let mut v = m.calendar_record();
     v["id"] = json!(format!("dav:{url}"));
     v["calendarId"] = c["id"].clone();
     v["calendarName"] = c["name"].clone();
@@ -380,6 +380,8 @@ fn render(old: &Value, v: &mut Value) -> Result<String> {
                         | "SUMMARY"
                         | "LOCATION"
                         | "STATUS"
+                        | "DESCRIPTION"
+                        | "CLASS"
                         | "TRANSP"
                 );
             }
@@ -540,12 +542,22 @@ mod tests {
                 .replace("END:VEVENT", "DESCRIPTION:Keep me\r\nEND:VEVENT");
             let before = event(&c, &url, &raw, "\"1\"").unwrap();
             assert_eq!(before["calendarId"], c["id"]);
+            assert_eq!(before["body"]["content"], "Keep me");
+            draft = before.clone();
             draft["subject"] = json!("Changed");
             let updated = render(&before, &mut draft).unwrap();
-            assert!(updated.contains("DESCRIPTION:Keep me"));
+            assert_eq!(updated.matches("DESCRIPTION:Keep me").count(), 1);
+            draft["body"]["content"] = json!("Updated agenda");
+            draft["sensitivity"] = json!("private");
+            draft["showAs"] = json!("free");
+            let updated = render(&before, &mut draft).unwrap();
+            assert_eq!(updated.matches("DESCRIPTION:").count(), 1);
             let after = event(&c, &url, &updated, "\"2\"").unwrap();
             assert_eq!(after["iCalUId"], before["iCalUId"]);
             assert_eq!(after["subject"], "Changed");
+            assert_eq!(after["body"]["content"], "Updated agenda");
+            assert_eq!(after["sensitivity"], "private");
+            assert_eq!(after["showAs"], "free");
             assert_ne!(
                 crate::calendar::revision(&before),
                 crate::calendar::revision(&after)
