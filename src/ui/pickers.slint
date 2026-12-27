@@ -42,6 +42,7 @@ component PickerField inherits Rectangle {
 }
 
 export component SearchableCombo inherits PickerField {
+    out property <bool> has-focus: trigger-keys.has-focus;
     in property <bool> rtl;
     restore-focus => { trigger-keys.focus(); }
     trigger-box := Rectangle {
@@ -156,7 +157,8 @@ export component PickerOverlay inherits Rectangle {
     property <[string]> choice-keys: root.anchor.keys;
     property <string> label: root.anchor.label;
     property <string> value: root.anchor.value;
-    init => { filter-edit.focus(); }
+    in property <int> initial-index: 0;
+    init => { filter-edit.focus(); root.show(root.initial-index); }
     in property <string> placeholder: @tr("Type to filter…");
     in-out property <string> query: "";
     in-out property <int> active-pos: 0;
@@ -245,6 +247,7 @@ export component PickerOverlay inherits Rectangle {
                     horizontal-alignment: Dir.start;
                     placeholder-text: root.placeholder;
                     accessible-label: root.label;
+                    accessible-description: root.matched.length > 0 ? root.choices[root.matched[root.active-pos]] : @tr("No matching options");
                     edited(s) => {
                         root.query = s;
                         root.show(0);
