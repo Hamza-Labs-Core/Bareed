@@ -50,7 +50,7 @@ impl Store {
         Ok(Self::entry(&self.unpack(&raw)?))
     }
     pub fn flag_task(&self, account: &str, id: &str) -> Result<Value> {
-        let source = id.strip_prefix(FLAG).ok_or("Invalid flag")?;
+        let source = id.strip_prefix(FLAG).ok_or(crate::i18n::tr("This item is no longer available."))?;
         let mail = self.record(account, "Mail", source)?;
         if mail["flagged"] != true {
             return Err(crate::i18n::tr("This item is no longer available.").into());
@@ -167,7 +167,9 @@ pub fn advance(v: &mut Value) -> Result<()> {
     };
     for field in ["dueDateTime", "reminderDateTime"] {
         if let Some(at) = instant(&v[field]) {
-            let next = at.checked_add_signed(chrono::Duration::days(days)).ok_or("Invalid date")?;
+            let next = at
+                .checked_add_signed(chrono::Duration::days(days))
+                .ok_or(crate::i18n::tr("Choose a follow-up date."))?;
             v[field] = json!({"dateTime":next.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
         }
     }

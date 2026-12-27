@@ -490,6 +490,7 @@ mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
 mod rules_view;
+mod local_editor;
 mod meetings;
 mod rules_import;
 mod rules_link;
@@ -7570,7 +7571,7 @@ impl Workspace {
         let action = canonical_field_value(&self.fields[4]);
         let mut notes: Vec<String> = vec![];
         match action.as_str() {
-            "forward" => {
+            "forward" | "forward as file" => {
                 notes.push(
                     crate::i18n::tr(
                         "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped.",
@@ -7605,7 +7606,20 @@ impl Workspace {
             }
             _ => {}
         }
-        if matches!(action.as_str(), "forward" | "redirect") {
+        let addresses: Vec<_> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                (*i == 4 || f.key == "Additional action")
+                    && matches!(
+                        canonical_field_value(f).as_str(),
+                        "forward" | "forward as file" | "redirect"
+                    )
+            })
+            .map(|(i, _)| self.form_value(i + 1))
+            .collect();
+        if !addresses.is_empty() {
             let own = self.own_account_addresses();
             let acct = self.current();
             let org_domains = acct
@@ -7613,9 +7627,10 @@ impl Workspace {
                 .as_ref()
                 .map(|t| t.domains.as_slice())
                 .unwrap_or(&[]);
-            let targets =
-                crate::rules::parse_target_addresses(&canonical_field_value(&self.fields[5]), &own)
-                    .unwrap_or_default();
+            let targets: Vec<_> = addresses
+                .iter()
+                .flat_map(|v| crate::rules::parse_target_addresses(v, &own).unwrap_or_default())
+                .collect();
             let external = crate::rules::external_target_addresses(&targets, &own, org_domains);
             if !external.is_empty() {
                 let ext_list: Vec<String> = external
@@ -7705,10 +7720,23 @@ impl Workspace {
         let saved_tname = self.rule_field_value("Template name");
         let saved_tsubj = self.rule_field_value("Reply subject (optional)");
         let saved_tbody = self.rule_field_value("Template body");
+        let extra =
+            if let Some(start) = self.fields.iter().position(|f| f.key == "Match conditions") {
+                self.fields.split_off(start)
+            } else {
+                self.local_rows(edited.as_ref())
+            };
         self.fields.truncate(6);
         let mut need_inline_template = false;
         match action {
-            "move" | "mark read and move" => {
+            "set importance" => {
+                self.fields[5] = choose_value(
+                    "importance",
+                    &["low", "normal", "high"],
+                    current_value.into(),
+                )
+            }
+            "copy" | "move" | "mark read and move" => {
                 let mut pairs = self.rule_folder_pairs();
                 // A folder that is gone stays the rule's choice until another
                 // is picked, so nothing starts going somewhere else.
@@ -7730,7 +7758,7 @@ impl Workspace {
                         field("Destination folder or category", current_value.to_owned());
                 }
             }
-            "forward" => {
+            "forward" | "forward as file" => {
                 self.fields[5] = field("Forward to addresses", current_value.to_owned());
             }
             "redirect" => {
@@ -7794,11 +7822,14 @@ impl Workspace {
         }
         let height = if need_inline_template {
             640.0
-        } else if keep_cur != "all" || matches!(action, "forward" | "redirect" | "reply") {
+        } else if keep_cur != "all"
+            || matches!(action, "forward" | "forward as file" | "redirect" | "reply")
+        {
             580.0
         } else {
             540.0
         };
+        self.fields.extend(extra);
         ui.set_form_height(height);
         self.update_rule_editor_notice(ui, true);
         ui.set_fields(model(self.fields.clone()));
@@ -7833,9 +7864,17 @@ impl Workspace {
         }
         if matches!(form.as_str(), "New rule" | "Edit rule") && self.fields.len() > 5 {
             self.local_rule_preview_note.clear();
+            self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
             ui.set_rule_preview_open(false);
-            let edited_key = self.fields.get(i).map(|f| f.key.clone()).unwrap_or_default();
-            if i == 4 {
+            let edited_key = self
+                .fields
+                .get(i)
+                .map(|f| f.key.clone())
+                .unwrap_or_default();
+            if matches!(edited_key.as_str(), "Add to rule" | "Additional action") {
+                self.local_row_changed(i, ui);
+                self.update_rule_editor_notice(ui, true);
+            } else if i == 4 {
                 let action = canonical_field_value(&self.fields[4]);
                 let prev = if self.fields[5].choices.row_count() == 0 {
                     canonical_field_value(&self.fields[5])
@@ -7853,12 +7892,19 @@ impl Workspace {
             } else if i == 5
                 && matches!(
                     canonical_field_value(&self.fields[4]).as_str(),
-                    "forward" | "redirect"
+                    "forward" | "forward as file" | "redirect"
                 )
             {
                 self.update_rule_editor_notice(ui, true);
             } else {
-                self.update_rule_editor_notice(ui, false);
+                self.update_rule_editor_notice(
+                    ui,
+                    i > 0
+                        && self
+                            .fields
+                            .get(i - 1)
+                            .is_some_and(|f| f.key == "Additional action"),
+                );
             }
         }
     }
@@ -7878,6 +7924,7 @@ impl Workspace {
         let include_sub = ui.get_rule_include_subfolders() && folder != "*";
         ui.set_rule_subfolders_visible(folder != "*");
         self.draft_base["ids"] = Value::Null;
+        ui.set_form_check(false);
         ui.set_form_message(crate::i18n::tr("Counting matching messages…").into());
         self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
         self.pending_local_rule_preview = Some(json!({
@@ -7909,6 +7956,8 @@ impl Workspace {
             "This rule matches {} messages now.",
             count,
         );
+        let effects = val(&result, "/effects");
+        let effects = crate::bidi::safe_identity(&effects);
         self.local_rule_preview_note = summary.clone();
         let items: Vec<SharedString> = result["matches"]
             .as_array()
@@ -7919,10 +7968,10 @@ impl Workspace {
             .collect();
         if ui.get_form().as_str() == "Run rule now" {
             self.draft_base["ids"] = result["ids"].clone();
-            ui.set_form_message(summary.into());
+            ui.set_form_message(format!("{summary}\n{effects}").into());
         } else {
             ui.set_rule_preview_summary(summary.into());
-            ui.set_rule_preview_note("".into());
+            ui.set_rule_preview_note(effects.into());
             ui.set_rule_preview_empty(
                 crate::i18n::tr("No messages match this rule right now.").into(),
             );
@@ -8023,6 +8072,17 @@ impl Workspace {
                 "ruleName": crate::store::display_rule_name(&rule),
             });
             self.dialog(ui, "Run rule now", fields, None, &["Cancel", "Run now"]);
+            if rule["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["purgeAfterMove"] == true)
+            {
+                ui.set_form_check_text(
+                    crate::i18n::tr("Confirm permanent deletion of matching messages").into(),
+                );
+                ui.set_form_check(false);
+            }
             ui.set_form_title(
                 crate::i18n::tr1(
                     "Run rule: {}",
@@ -9122,49 +9182,10 @@ impl Workspace {
                         },
                         vec![
                             field("Rule name", String::new()),
-                            choose(
-                                "Match field",
-                                &[
-                                    "subject",
-                                    "sender",
-                                    "to",
-                                    "cc",
-                                    "body",
-                                    "category",
-                                    "importance",
-                                    "attachments",
-                                ],
-                            ),
-                            choose(
-                                "Match type",
-                                &[
-                                    "wildcard",
-                                    "contains",
-                                    "equals",
-                                    "starts with",
-                                    "ends with",
-                                    "domain",
-                                    "regex",
-                                ],
-                            ),
+                            choose("Match field", local_editor::FIELDS),
+                            choose("Match type", &["wildcard", "contains", "equals", "starts with", "ends with", "domain", "regex"]),
                             field("Pattern", String::new()),
-                            choose(
-                                "Action",
-                                &[
-                                    "mark read",
-                                    "flag",
-                                    "unflag",
-                                    "mark unread",
-                                    "move",
-                                    "delete",
-                                    "archive",
-                                    "mark read and move",
-                                    "categorize",
-                                    "forward",
-                                    "redirect",
-                                    "reply",
-                                ],
-                            ),
+                            choose("Action", local_editor::ACTIONS),
                             field("Destination folder or category", String::new()),
                         ],
                     ),
@@ -9475,6 +9496,11 @@ impl Workspace {
                 let folder = f(0);
                 let read_filter = f(1);
                 let include_sub = ui.get_rule_include_subfolders() && folder != "*";
+                if !ui.get_form_check_text().is_empty() && !ui.get_form_check() {
+                    return Err(
+                        crate::i18n::tr("Confirm permanent deletion of matching messages").into(),
+                    );
+                }
                 if !self.draft_base["ids"].is_array() {
                     return Err(crate::i18n::tr("Wait until the matching messages are counted.").into());
                 }
@@ -10093,8 +10119,15 @@ impl Workspace {
                     && kind == shown.kind
                     && (f(5) == shown.target || !ShownRule::has_target(&kind));
                 let mut actions_list: Vec<Value> = vec![];
-                if same_action && !matches!(kind.as_str(), "forward" | "redirect") {
+                if same_action
+                    && !matches!(kind.as_str(), "forward" | "forward as file" | "redirect")
+                {
                     // Kept below, its other details with it.
+                } else if matches!(
+                    kind.as_str(),
+                    "permanently delete" | "copy" | "set importance"
+                ) {
+                    actions_list = self.local_action(&kind, &f(5))?;
                 } else if kind == "move" || kind == "mark read and move" {
                     let picked = f(5);
                     let target = self
@@ -10125,7 +10158,7 @@ impl Workspace {
                     actions_list.push(move_action(self.current(), &arch));
                 } else if kind == "categorize" {
                     actions_list.push(json!({"type": "categorize", "value": f(5)}));
-                } else if matches!(kind.as_str(), "forward" | "redirect") {
+                } else if matches!(kind.as_str(), "forward" | "forward as file" | "redirect") {
                     let own = self.own_account_addresses();
                     let targets = crate::rules::parse_target_addresses(&f(5), &own)?;
                     let org_domains = self
@@ -10198,9 +10231,6 @@ impl Workspace {
                     actions_list.push(json!({"type": kind}));
                 }
 
-                if f(2) == "regex" {
-                    crate::rules::validate_regex(&f(3))?;
-                }
                 let keep_mode = self.rule_field_value("What to keep");
                 let whole = |label: &str| -> Result<String> {
                     let n: u64 = self
@@ -10233,25 +10263,21 @@ impl Workspace {
                 let written = (f(1), f(2), f(3));
                 if form == "New rule" || written != (shown.field.clone(), shown.op.clone(), shown.value.trim().to_owned()) {
                     let (field, op, value) = written;
-                    if form == "New rule" || shown.condition_at.is_some() || !value.trim().is_empty() {
-                        changes.push((shown.condition_at, Some(json!({"field": field, "op": op, "value": value}))));
+                    if form == "New rule"
+                        || shown.condition_at.is_some()
+                        || !value.trim().is_empty()
+                    {
+                        changes.push((shown.condition_at, Some(self.predicate(field, op, value)?)));
                     }
                 }
-                let mut conditions = rule["conditions"].as_array().cloned().unwrap_or_default();
-                put_back(&mut conditions, changes);
-                rule["conditions"] = Value::Array(conditions);
-                if !same_action {
-                    let mut actions = rule["actions"].as_array().cloned().unwrap_or_default();
-                    let mut at = shown.action_at.clone();
-                    at.sort_unstable();
-                    let first = at.first().copied().unwrap_or(0);
-                    for i in at.into_iter().rev() {
-                        actions.remove(i);
-                    }
-                    let first = first.min(actions.len());
-                    actions.splice(first..first, actions_list);
-                    rule["actions"] = Value::Array(actions);
-                }
+                self.merge_local_rows(
+                    &mut rule,
+                    &shown,
+                    &mut changes,
+                    (!same_action).then_some(actions_list),
+                    is_test,
+                    ui,
+                )?;
                 rule["stop"] = json!(ui.get_rule_stop());
                 let scope_folder = self.rule_field_value("Apply to");
                 if matches!(scope_folder.as_str(), "" | ANY_FOLDER) {
@@ -15761,7 +15787,18 @@ impl ShownRule {
     /// Whether an action of this kind is about a folder, address, category or
     /// template.
     fn has_target(kind: &str) -> bool {
-        !matches!(kind, "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin")
+        !matches!(
+            kind,
+            "mark read"
+                | "mark unread"
+                | "flag"
+                | "unflag"
+                | "pin"
+                | "unpin"
+                | "permanently delete"
+                | "show alert"
+                | "play sound"
+        )
     }
 
     fn of(rule: &Value) -> Self {
@@ -15784,13 +15821,21 @@ impl ShownRule {
             (shown.field, shown.op, shown.value) = (val(c, "/field"), val(c, "/op"), val(c, "/value"));
             shown.condition_at = Some(i);
         }
-        let place = |kind: &str| actions.iter().position(|a| a["type"] == kind);
-        if let (Some(read), Some(moved)) = (place("mark read"), place("move")) {
+        if actions.len() == 2
+            && actions[0]["type"] == "mark read"
+            && actions[1]["type"] == "move"
+            && actions[1]["purgeAfterMove"] != true
+        {
+            let (read, moved) = (0, 1);
             shown.kind = "mark read and move".into();
             shown.target = val(&actions[moved], "/value");
             shown.action_at = vec![read, moved];
         } else if let Some(first) = actions.first() {
-            shown.kind = val(first, "/type");
+            shown.kind = if first["purgeAfterMove"] == true {
+                "permanently delete".into()
+            } else {
+                val(first, "/type")
+            };
             shown.target = val(first, "/value");
             shown.action_at = vec![0];
         }

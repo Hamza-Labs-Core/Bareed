@@ -1926,7 +1926,7 @@ impl Graph {
                 let created = self.req("POST", "/me/todo/lists", &[], Some(&json!({"displayName":name})))?;
                 list = val(&created, "/id");
                 if list.is_empty() {
-                    return Err("Missing task list ID".into());
+                    return Err(crate::i18n::tr("Microsoft did not return a task list ID.").into());
                 }
             }
         }

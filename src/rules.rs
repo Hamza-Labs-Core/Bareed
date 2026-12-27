@@ -257,7 +257,10 @@ pub const IN_DELETED: &str = "That folder is in Deleted Items. Choose another fo
 pub fn aims_at_deleted(config: &Value, rule: &Value) -> bool {
     let scope = rule_folder_scope(rule);
     (!matches!(scope.as_str(), "" | "*") && in_deleted(config, &scope))
-        || move_destination(rule).is_some_and(|d| in_deleted(config, d))
+        || rule["actions"].as_array().into_iter().flatten().any(|a| {
+            matches!(a["type"].as_str(), Some("move" | "copy"))
+                && a["value"].as_str().is_some_and(|d| in_deleted(config, d))
+        })
 }
 
 /// `id` and every folder holding it, up to the top. A list that loops ends.
@@ -442,6 +445,15 @@ pub fn filter_combo_choices(choices: &[String], keys: &[String], query: &str) ->
 /// Plain-language inline help shown below the Pattern input in the local rule
 /// editor, explaining case-insensitivity, wildcards/patterns, and examples.
 pub fn pattern_help(field: &str, op: &str) -> &'static str {
+    match field {
+        "size at least" | "size at most" => return crate::i18n::tr("Enter a size in bytes."),
+        "received between" => return crate::i18n::tr("Enter dates as YYYY-MM-DD..YYYY-MM-DD."),
+        "header" => {
+            return crate::i18n::tr("Enter a header name followed by a colon and a pattern.")
+        }
+        "sent only to me" | "meeting request" => return crate::i18n::tr("No pattern is needed."),
+        _ => {}
+    }
     if field == "attachments" {
         return crate::i18n::tr(
             "Case-insensitive. Enter \"yes\" for messages with attachments or \"no\" for messages without them.",
@@ -562,14 +574,29 @@ struct Cond {
     re: Option<regex::Regex>,
 }
 
+pub(crate) fn date_range(text: &str) -> Option<(chrono::NaiveDate, chrono::NaiveDate)> {
+    let (a, b) = text.split_once("..")?;
+    let start = a.trim().parse::<chrono::NaiveDate>().ok()?;
+    let end = b.trim().parse::<chrono::NaiveDate>().ok()?;
+    (start <= end).then_some((start, end))
+}
+
 impl Cond {
     fn new(c: &Value) -> Self {
+        let mut condition = c.clone();
+        if c["field"] == "header" && !c["header"].is_string() {
+            if let Some((name, pattern)) = c["value"].as_str().and_then(|v| v.split_once(':')) {
+                condition["header"] = json!(name.trim());
+                condition["value"] = json!(pattern.trim());
+            }
+        }
+        let c = &condition;
         let raw_pattern = c["value"].as_str().unwrap_or("").trim().to_owned();
         let pattern: String = raw_pattern.case_fold().collect();
         let addr_pattern = fold_address_raw(&raw_pattern);
         let re = (c["op"] == "regex").then(|| validate_regex(&raw_pattern).ok()).flatten();
         Cond {
-            c: c.clone(),
+            c: condition,
             raw_pattern,
             pattern,
             addr_pattern,
@@ -660,7 +687,61 @@ impl Cond {
             Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
                 crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == pattern)
             }),
-            Some("to" | "cc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
+            Some("sent only to me") => {
+                let to = m["toRecipients"].as_array();
+                to.is_some_and(|a| {
+                    a.len() == 1
+                        && a[0]
+                            .pointer("/emailAddress/address")
+                            .and_then(Value::as_str)
+                            .is_some_and(|addr| {
+                                !addr.is_empty() && addr.eq_ignore_ascii_case(&self.raw_pattern)
+                            })
+                }) && ["ccRecipients", "bccRecipients"]
+                    .iter()
+                    .all(|k| m[*k].as_array().is_none_or(Vec::is_empty))
+            }
+            Some("size at least" | "size at most") => m["size"]
+                .as_u64()
+                .zip(self.raw_pattern.parse::<u64>().ok())
+                .is_some_and(|(size, limit)| {
+                    if c["field"] == "size at least" {
+                        size >= limit
+                    } else {
+                        size <= limit
+                    }
+                }),
+            Some("received between") => {
+                date_range(&self.raw_pattern).is_some_and(|(start, end)| {
+                    m["receivedDateTime"]
+                        .as_str()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|dt| (start..=end).contains(&dt.date_naive()))
+                })
+            }
+            Some("header") => {
+                let name = c["header"].as_str().unwrap_or("");
+                !name.is_empty() && header_values(m, name).iter().any(|s| check_text(s))
+            }
+            Some("sensitivity") => {
+                m["sensitivity"].as_str().is_some_and(check_text)
+                    || header_values(m, "Sensitivity")
+                        .iter()
+                        .any(|s| check_text(s))
+            }
+            Some("meeting request") => {
+                m["meetingMessageType"] == "meetingRequest"
+                    || m["@odata.type"] == "#microsoft.graph.eventMessageRequest"
+                    || m["isMeetingRequest"] == true
+                    || header_values(m, "Content-Type").iter().any(|s| {
+                        s.split(';').any(|part| {
+                            part.trim()
+                                .replace('"', "")
+                                .eq_ignore_ascii_case("method=request")
+                        })
+                    })
+            }
+            Some("to" | "cc" | "bcc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -879,6 +960,24 @@ pub fn migrate_sweep_rule(rule: &Value) -> Value {
 /// or no text. It can't say which mail to leave alone, so the rule leaves all
 /// of it alone rather than acting on mail the exception was there to protect.
 fn unreadable_exception(e: &Value) -> bool {
+    if e["field"] == "meeting request" {
+        return false;
+    }
+    if e["field"] == "header" {
+        let cond = Cond::new(e);
+        return cond.c["header"].as_str().is_none_or(|v| v.is_empty())
+            || cond.pattern.is_empty()
+            || (e["op"] == "regex" && cond.re.is_none());
+    }
+    if e["field"] == "received between" {
+        return date_range(e["value"].as_str().unwrap_or("")).is_none();
+    }
+    if matches!(e["field"].as_str(), Some("size at least" | "size at most")) {
+        return e["value"]
+            .as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_none();
+    }
     let text = e["value"].as_str().unwrap_or("").trim();
     match e["op"].as_str() {
         Some("regex") => validate_regex(text).is_err(),
@@ -1264,7 +1363,7 @@ pub fn format_condition_summary(cond: &Value) -> String {
 pub fn is_send_action(action: &Value) -> bool {
     matches!(
         action["type"].as_str(),
-        Some("forward" | "redirect" | "reply")
+        Some("forward" | "forward as file" | "redirect" | "reply")
     )
 }
 
@@ -1966,7 +2065,7 @@ pub fn check_send_safety(
         .collect();
 
     match action["type"].as_str() {
-        Some("forward" | "redirect") => {
+        Some("forward" | "forward as file" | "redirect") => {
             if is_auto_forwarded_or_replied(msg) {
                 return Err(SkipReason::AutoSubmitted);
             }
@@ -2284,6 +2383,14 @@ pub fn build_reply_draft(
 pub fn format_action_summary(action: &Value) -> String {
     let value = action["value"].as_str().unwrap_or("").trim();
     match action["type"].as_str() {
+        Some("move") if action["purgeAfterMove"] == true => {
+            crate::i18n::tr_str("permanently delete")
+        }
+        Some("forward as file") => format!(
+            "{} {}",
+            crate::i18n::tr("forward as file"),
+            format_address_list(value)
+        ),
         Some("forward") => {
             let addrs = format_address_list(value);
             crate::i18n::tr1("Forward to {}", &addrs)
@@ -3168,5 +3275,43 @@ Bcc: keep-this-body-line@example.test\r\n";
             ..Default::default()
         };
         assert!(!senders.sender_may_be_trusted(crate::junk::RawSender::new("")));
+    }
+}
+
+#[cfg(test)]
+mod local_predicates {
+    use super::*;
+    #[test]
+    fn metadata_conditions_and_exceptions_share_the_same_boundaries() {
+        let mut mail = json!({"toRecipients":[{"emailAddress":{"address":"Me@x.test"}}],
+            "size":2048,"receivedDateTime":"2026-12-01T23:59:59Z",
+            "internetMessageHeaders":[{"name":"X-Project","value":"Alpha"}],
+            "sensitivity":"private","meetingMessageType":"meetingRequest"});
+        for (field, value) in [
+            ("sent only to me", "me@x.test"),
+            ("size at least", "2048"),
+            ("size at most", "2048"),
+            ("received between", "2026-12-01..2026-12-01"),
+            ("header", "x-project: alpha"),
+            ("sensitivity", "Private"),
+            ("meeting request", "yes"),
+        ] {
+            let c = json!({"field":field,"op":"equals","value":value});
+            let mut rule = json!({"conditions":[c]});
+            assert!(Conditions::of(&rule).meets(&mail, 0), "{field}");
+            rule["exceptions"] = json!([c]);
+            assert!(!Conditions::of(&rule).meets(&mail, 0), "{field}");
+        }
+        mail["bccRecipients"] = json!([{"emailAddress":{"address":"other@x.test"}}]);
+        let hits = |field: &str, value: &str| {
+            Conditions::of(&json!({"conditions":[{"field":field,"op":"equals","value":value}]}))
+                .meets(&mail, 0)
+        };
+        assert!(hits("bcc", "OTHER@x.test"));
+        assert!(!hits("sent only to me", "me@x.test"));
+        assert!(!hits("size at least", "2049"));
+        assert!(!hits("received between", "2026-11-10..2026-11-30"));
+        assert!(!hits("header", "X-Other: alpha"));
+        assert!(is_send_action(&json!({"type":"forward as file"})));
     }
 }
