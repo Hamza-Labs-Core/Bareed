@@ -372,7 +372,10 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
     } else {
         rows.insert(7, ("Backspace".into(), tr("Archive the message")));
     }
-    rows.push((tr("Search terms").into(), "from: to: cc: bcc: participants: subject: body: filename: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD received:YYYY-MM-DD size:>5mb AND OR NOT \"exact words\""));
+    rows.push((
+        tr("Search terms").into(),
+        tr("from: to: cc: bcc: participants: subject: body: filename: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD received:YYYY-MM-DD size:>5mb AND OR NOT \"exact words\""),
+    ));
     rows
 }
 

@@ -22,7 +22,7 @@ pub(crate) fn show_missing(summary: crate::reader::search::Summary, ui: &Desktop
         let label = if name.is_empty() || name == address {
             display
         } else {
-            format!("{} · {}", crate::bidi::safe_identity(&name), display)
+            crate::i18n::tr_fmt("{} · {}", &[&crate::bidi::safe_identity(&name), &display])
         };
         names.push(SharedString::from(label));
         addresses.push(SharedString::from(address));
