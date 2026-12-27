@@ -483,6 +483,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         rows.insert(7, (k("Ctrl+Shift+E"), tr("Archive the message")));
     } else {
         rows.insert(7, ("Backspace".into(), tr("Archive the message")));
+        rows.push(("\u{2066}F10 \u{2192} 1 / 2 / 3\u{2069}".into(), tr("Home, View or Help tab")));
     }
     rows.push((
         tr("Search terms").into(),
