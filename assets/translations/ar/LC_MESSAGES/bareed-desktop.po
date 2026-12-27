@@ -10046,3 +10046,33 @@ msgstr "وضع علامة بلا تاريخ"
 
 msgid "Microsoft did not return a task list ID."
 msgstr "لم تُرجع Microsoft معرّف قائمة المهام."
+
+msgid "Outlook on the web"
+msgstr "Outlook على الويب"
+
+msgid "Shortcut scheme"
+msgstr "نمط اختصارات لوحة المفاتيح"
+
+msgid "Toggle star"
+msgstr "تبديل النجمة"
+
+msgid "Next item"
+msgstr "العنصر التالي"
+
+msgid "Previous item"
+msgstr "العنصر السابق"
+
+msgid "Go to folder"
+msgstr "الانتقال إلى مجلد"
+
+msgid "Expand conversation"
+msgstr "توسيع المحادثة"
+
+msgid "Collapse conversation"
+msgstr "طي المحادثة"
+
+msgid "Conversation expanded"
+msgstr "تم توسيع المحادثة"
+
+msgid "Conversation collapsed"
+msgstr "تم طي المحادثة"

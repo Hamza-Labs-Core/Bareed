@@ -10709,6 +10709,16 @@ impl Store {
         self.db.put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
         Ok(())
     }
+    pub fn shortcut_scheme(&self) -> Result<i32> {
+        Ok(self.db.get(key(&["settings", "shortcut-scheme"]))?
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse::<i32>().ok())
+            .filter(|n| (0..4).contains(n))
+            .unwrap_or_default())
+    }
+    pub fn set_shortcut_scheme(&self, scheme: i32) -> Result<()> {
+        self.db.put(key(&["settings", "shortcut-scheme"]), scheme.to_string().as_bytes())?;
+        Ok(())
+    }
     /// Reading-pane zoom percentage (70..=200, default 100).
     pub fn mail_zoom(&self) -> Result<i32> {
         Ok(self
@@ -14037,6 +14047,9 @@ impl Store {
                 }
             }
             let old = self.unpack(&bytes.ok_or(crate::i18n::tr("Message not found"))?)?;
+            if action["purgeAfterMove"] == true && (old["folder"] != action["originalFolder"] || old["pendingPurge"].is_string()) {
+                return Err(crate::i18n::tr("Select an available message first.").into());
+            }
             let mut msg = old.clone();
             let mut ctx = WriteBatchCtx::default();
             match action["type"].as_str() {

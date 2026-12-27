@@ -5,6 +5,7 @@ import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarTo
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
+import { ShortcutControls } from "shortcut_controls.slint";
 import { DropDown } from "dropdown.slint";
 import { LeaveQuestion, QuestionKeys } from "leave_question.slint";
 import { Keys } from "keys.slint";
@@ -2721,6 +2722,8 @@ export component Desktop inherits Window {
     in property <[string]> notices;
     callback open-notices();
     in property <[KeyHelp]> shortcut-help;
+    in property <int> shortcut-scheme;
+    callback choose-shortcut-scheme(int);
     // The list scrolls to show a row moved to with the keyboard.
     in property <length> reveal-top; in property <length> reveal-height; in property <int> reveal;
     // Search filters: where to search, and the filter row's state, which
@@ -3305,6 +3308,16 @@ export component Desktop inherits Window {
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }
+        if (root.mode == "Mail" && (root.key-result == "Next item" || root.key-result == "Previous item"
+            || root.key-result == "Expand conversation" || root.key-result == "Collapse conversation")) {
+            root.kb-nav = true;
+        }
+        if (root.key-result == "Folders" && root.show-folders) {
+            root.active-pane = 1;
+            root.pane-navigation = true;
+            root.focus-pane();
+            root.status = @tr("Folders");
+        }
         if (root.key-result == "Next pane") { root.cycle-pane(1); }
         if (root.key-result == "Previous pane") { root.cycle-pane(-1); }
         if (root.key-result == "Clear search") { self.focus(); }
@@ -3554,6 +3567,7 @@ export component Desktop inherits Window {
                         accessible-label: self.has-focus ? root.folder-at-label(root.folder-at) : @tr("Folders");
                         accessible-item-selectable: true;
                         accessible-item-selected: self.has-focus;
+                        init => { if (root.pane-navigation && root.active-pane == 1) { self.focus(); } }
                         property <int> tick: root.folder-focus-tick;
                         changed tick => { self.focus(); }
                         changed has-focus => {
@@ -3737,7 +3751,7 @@ export component Desktop inherits Window {
                     if root.mode == "Mail" && root.account-names.length > 1: Action {
                         height: 34px; preserve-focus: root.keys-in-draft;
                         text: @tr("{}, {} unread", @tr("All inboxes"), root.combined-unread);
-                        hint: @tr("All inboxes") + (Toolbar.mac ? " (Cmd+Shift+I)" : " (Ctrl+Shift+I)");
+                        hint: @tr("All inboxes");
                         show-tip: true; checkable: true; checked: root.combined-inbox;
                         selected: root.combined-inbox;
                         trigger => { root.kb-nav = false; root.cmd("All inboxes"); }
@@ -8522,7 +8536,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Delete permanently" ? root.status : (root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
@@ -8578,11 +8592,17 @@ export component Desktop inherits Window {
             viewport-width: parent.width; viewport-height: parent.height;
             drag-state(active) => { root.dialog-drag(active); }
             VerticalLayout{padding:20px;spacing:10px;
-                FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:38px;
-                    Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{modal:true;text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;root.keys-back();}}
+                ShortcutControls {
+                    scheme: root.shortcut-scheme;
+                    choose(i) => { root.choose-shortcut-scheme(i); help-list.content-y = 0px; }
+                    close => { root.help-open = false; root.keys-back(); }
+                    scroll(direction) => {
+                        let bottom = min(0px, help-list.visible-height - help-list.content-height);
+                        help-list.content-y = direction == -2 ? 0px : direction == 2 ? bottom
+                            : clamp(help-list.content-y - direction * help-list.visible-height, bottom, 0px);
+                    }
                 }
-                ScrollView{content-width:self.width;vertical-stretch:1;outside:14px;
+                help-list := ScrollView{content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{alignment:start;spacing:6px;
                         for k in root.shortcut-help: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:14px;
                             accessible-role:text;accessible-label:k.keys + ": " + k.action;

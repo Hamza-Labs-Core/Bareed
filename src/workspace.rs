@@ -7414,7 +7414,11 @@ impl Workspace {
         // the same Slint card alive even when the form name is unchanged.
         ui.set_dialog_generation(self.form_version as i32);
         ui.set_form(name.into());
-        if matches!(name, "Event" | "Calendar settings") {
+        if name == "Delete permanently" {
+            ui.set_form_focus_target("Cancel".into());
+            ui.set_form_focus_tick(self.form_version as i32);
+        }
+        if matches!(name, "Event" | "Calendar settings" | "Go to folder" | "Copy to") {
             ui.set_form_focus_target("first-field".into());
             ui.set_form_focus_tick(self.form_version as i32);
         }
@@ -8795,13 +8799,14 @@ impl Workspace {
                     "body": {"address": address, "name": name, "classifyAs": tab, "folder": self.folder}
                 })));
             }
-            "New event" | "New contact" | "New task" if self.section == "Mail" => {
+            "New event" | "New contact" | "New task" => {
                 let section = match action { "New event" => "Calendar", "New contact" => "People", _ => "Tasks" };
-                self.navigate(section, ui)?;
+                if self.section != section {
+                    self.navigate(section, ui)?;
+                }
                 return self.command("New", ui);
             }
             "Manage calendars" if self.connected() => self.manage_calendars(ui),
-            "New event" => return self.command("New", ui),
             "Download attachments" => {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
@@ -9134,13 +9139,27 @@ impl Workspace {
             }
             "Empty folder" | "Delete permanently" => {
                 let empty = action == "Empty folder";
-                let purge = self.purge_folder();
-                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into()); }
-                let native = self.current().provider == "proton-native";
+                let direct = self.purge_folder();
+                let purge = direct || !empty;
+                if !empty && (id.is_empty() || v["folder"] != self.folder || v["pendingPurge"].is_string() || !self.extra_rows.is_empty()) {
+                    return Err(crate::i18n::tr("Select an available message first.").into());
+                }
+                let trash = if !empty && !direct {
+                    Some(self.role("trash").ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?)
+                } else {
+                    None
+                };
+                let native = self.current().provider == "proton-native" && trash.is_none();
                 if native && !purge { return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
                 self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
                     "body":{"folder":self.folder,"empty":empty,"purge":purge}});
+                if let Some(trash) = trash {
+                    self.draft_base["body"]["trash"] = json!(trash);
+                }
+                if !empty {
+                    tracing::info!(event = "shortcuts.permanent_delete", decision = "prompt");
+                }
                 let prompt = crate::i18n::tr1(
                     "Permanently delete \"{}\"? This cannot be undone.",
                     &crate::bidi::safe_identity(&val(&v, "/subject")),
@@ -9542,6 +9561,9 @@ impl Workspace {
             if ui.get_busy() && ui.get_form_lock_dismiss() {
                 return Ok(None);
             }
+            if ui.get_form() == "Delete permanently" {
+                tracing::info!(event = "shortcuts.permanent_delete", decision = "cancel");
+            }
             if self.sign_in.is_some() && self.has_pending_create_consent() {
                 let _ = self.cancel_sign_in(ui);
                 return Ok(None);
@@ -9729,6 +9751,14 @@ impl Workspace {
                     "op": "print-calendar",
                     "body": {"day": self.day.format("%Y-%m-%d").to_string(), "week": week}
                 })));
+            }
+            "Go to folder" => {
+                let target = f(0);
+                let index = self.sidebar().iter().position(|folder| folder.0 == target)
+                    .ok_or(crate::i18n::tr("Folder is no longer available."))?;
+                self.close_form(ui);
+                self.pick_folder(index, ui)?;
+                return Ok(None);
             }
             "Copy to" | "Move" | "Run on folder" => {
                 let target = self.destination_id(&form, &f(0))?;
@@ -10117,6 +10147,9 @@ impl Workspace {
                     else if form == "Ignore conversation" { "Ignore" }
                     else if self.draft_base["body"]["purge"] == true { "Permanently delete" } else { "Move to Trash" };
                 if action != expected { return Err(crate::i18n::tr("Confirm the action first.").into()); }
+                if form == "Delete permanently" {
+                    tracing::info!(event = "shortcuts.permanent_delete", decision = "confirm");
+                }
                 return Ok(Some(self.draft_base.clone()));
             }
             "Aliases" => {
@@ -14200,6 +14233,39 @@ impl Workspace {
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
         match command {
+            "Folders" | "Inbox" | "Outbox" | "Go to folder" => {
+                if !self.connected() {
+                    return Err(crate::i18n::tr("No folders available").into());
+                }
+                if command == "Folders" {
+                    if !matches!(self.section.as_str(), "Mail" | "Drafts") {
+                        self.navigate("Mail", ui)?;
+                    }
+                } else if command == "Go to folder" {
+                    let folders: Vec<_> = self.sidebar().into_iter().map(|(id, name, role)| {
+                        let label = crate::i18n::format_folder_name(&id, &name, &role);
+                        (id, label)
+                    }).collect();
+                    self.dialog(ui, command, vec![choose_mapped_value("Folder", &folders, &self.folder)], None, &["Cancel", "Apply"]);
+                } else {
+                    let target = if command == "Outbox" { "@outbox".to_owned() } else {
+                        self.role("inbox").ok_or(crate::i18n::tr("Folder is no longer available."))?
+                    };
+                    let i = self.sidebar().iter().position(|f| f.0 == target)
+                        .ok_or(crate::i18n::tr("Folder is no longer available."))?;
+                    self.pick_folder(i, ui)?;
+                }
+            }
+            "Expand conversation" | "Collapse conversation" => {
+                if let Some(i) = self.picked_row() {
+                    let row = &self.entries[i];
+                    let expand = command == "Expand conversation";
+                    if !row.child && row.count > 1 && (self.expanded == row.conversation) != expand {
+                        self.pick(i, ui)?;
+                        ui.set_status(if expand { crate::i18n::tr("Conversation expanded") } else { crate::i18n::tr("Conversation collapsed") }.into());
+                    }
+                }
+            }
             "Next search scope" if self.section == "Mail" => {
                 let scopes = crate::search::SCOPES;
                 let count = if self.accounts.len() > 1 {
@@ -17672,6 +17738,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod folder_pane;
+    mod navigation_keys;
     mod drop_down;
     mod feature_shots;
     mod shared_look;
