@@ -842,7 +842,10 @@ fn remote_photo_allowed(
     address: &str,
     policy: &AvatarPolicy,
 ) -> bool {
-    if !policy.pictures_allowed || policy.suspicious {
+    if !crate::connectivity::POLICY.optional_downloads()
+        || !policy.pictures_allowed
+        || policy.suspicious
+    {
         return false;
     }
     let provider = ReceivingProvider::from_account_config(config);

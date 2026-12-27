@@ -524,6 +524,7 @@ struct CapturedCompose {
 
 #[derive(Clone, Debug)]
 enum SyncNote {
+    Offline,
     Synced(String),
     Failed,
 }
@@ -2937,9 +2938,34 @@ impl Workspace {
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
     }
+    pub fn sync_offline(&mut self, account: &str, ui: &Desktop) {
+        let previous = self.sync_note.insert(account.to_owned(), SyncNote::Offline);
+        self.sync_finished(account, None, ui);
+        if (!matches!(previous, Some(SyncNote::Offline))
+            || ui.get_status().as_str() == crate::i18n::tr("Reconnecting…"))
+            && !ui.get_work_offline()
+            && self.connected()
+            && self.current().id == account
+        {
+            ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
+        }
+    }
+
     /// The title bar says whether the shown mailbox is syncing and how its
     /// last sync went.
     pub fn show_sync_state(&self, ui: &Desktop) {
+        ui.set_connection_lost(
+            self.connected()
+                && matches!(
+                    self.sync_note.get(&self.current().id),
+                    Some(SyncNote::Offline)
+                ),
+        );
+        if ui.get_work_offline() {
+            ui.set_syncing(false);
+            ui.set_sync_state(crate::i18n::tr("Working offline").into());
+            return;
+        }
         if !self.connected() {
             ui.set_syncing(false);
             ui.set_sync_state(crate::i18n::tr("On this computer").into());
@@ -2953,6 +2979,7 @@ impl Workspace {
         } else {
             match self.sync_note.get(id) {
                 Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
+                Some(SyncNote::Offline) => crate::i18n::tr("Offline").into(),
                 Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
                 None => "".into(),
             }
@@ -12523,15 +12550,21 @@ impl Workspace {
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true
-                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
+            crate::connectivity::requires_connection(&self.current().provider, v),
         );
-        let skipped: Vec<String> = v["attachmentsSkipped"]
+        let mut skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|n| n.as_str().map(crate::bidi::strip_bidi_controls))
             .collect();
+        if v["attachmentsCached"] == true
+            && v["attachmentList"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            skipped.push(crate::i18n::tr("Listed files are available offline.").to_string());
+        }
         ui.set_attachment_note(skipped.join(" ").into());
     }
     /// View: Show as conversations on or off; the folder lists again from
