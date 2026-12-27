@@ -104,6 +104,9 @@ pub fn is_rtl() -> bool {
 /// Sunday for Arabic (Sun–Sat week, Sun–Thu work week),
 /// Monday for English (Mon–Sun week, Mon–Fri work week).
 pub fn first_weekday() -> Weekday {
+    if let Ok(day) = crate::calendar::editor::preferences().week.parse::<Weekday>() {
+        return day;
+    }
     match current_lang() {
         Lang::Ar => Weekday::Sun,
         Lang::En => Weekday::Mon,
