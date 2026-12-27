@@ -757,6 +757,7 @@ impl ComposeRecipientState {
         field_idx: usize,
         current_text: &str,
         address: &str,
+        other_fields: &[String],
     ) -> Option<String> {
         if self.autocomplete_stale || field_idx >= 3 {
             return None;
@@ -790,6 +791,33 @@ impl ComposeRecipientState {
                     .is_some_and(|last| !is_valid_recipient_entry(last)))
         {
             parts.pop();
+        }
+        // Only locally saved lists emit a comma-separated candidate. Never expand
+        // arbitrary text or a stale suggestion as multiple recipients.
+        if let Some(line) = address.strip_prefix('⟦').and_then(|s| s.strip_suffix('⟧')) {
+            if !self
+                .autocomplete_candidates
+                .iter()
+                .any(|(_, a, eligible)| !eligible && a == address)
+            {
+                return None;
+            }
+            let members = crate::provider::mime::recipients(line).ok()?;
+            let mut seen: HashSet<_> = parts.iter().map(|p| recipient_identity(p)).collect();
+            for line in other_fields {
+                for entry in crate::provider::mime::split_mailbox_segments(line) {
+                    seen.insert(recipient_identity(&entry));
+                }
+            }
+            for (_, member) in members {
+                if seen.insert(recipient_identity(&member)) {
+                    parts.push(member);
+                }
+            }
+            let next = parts.join(", ");
+            self.note_recipient_edited(field_idx, &next);
+            self.clear_autocomplete();
+            return Some(next);
         }
         let target = avatar::normalize_email(address);
         let target_id = recipient_identity(address);

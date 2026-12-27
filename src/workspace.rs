@@ -484,6 +484,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+mod contacts;
 mod server;
 pub mod finding;
 mod message_actions;
@@ -843,6 +844,7 @@ pub struct Workspace {
     recent_moves: std::collections::HashMap<String, Vec<String>>,
     /// Background avatar loader (bounded concurrency, encrypted cache, deduplicated).
     pub avatars: Option<Arc<AvatarLoader>>,
+    pub(crate) contact_store: Option<Arc<crate::store::Store>>,
     /// "Show contact photos" preference (default ON).
     pub show_contact_photos: bool,
     /// Bounded LRU UI-thread cache of resolved avatars (max 512 entries, 7-day TTL).
@@ -1123,6 +1125,7 @@ impl Workspace {
             retranslating_detail: false,
             recent_moves: Default::default(),
             avatars: None,
+            contact_store: None,
             show_contact_photos: true,
             favorite_folders: Default::default(),
             folder_sort: Default::default(),
@@ -2807,9 +2810,13 @@ impl Workspace {
             return;
         }
         let current = self.fields[field_idx].value.to_string();
+        let peers: Vec<_> = self.fields.iter().take(3).enumerate()
+            .filter(|(i, _)| *i != field_idx)
+            .map(|(_, f)| f.value.to_string())
+            .collect();
         let Some(next) = self
             .compose_recipients
-            .pick_autocomplete(field_idx, &current, address)
+            .pick_autocomplete(field_idx, &current, address, &peers)
         else {
             if self.compose_recipients.autocomplete_field < 0 && ui.get_autocomplete_field() >= 0 {
                 self.set_autocomplete(-1, vec![], ui);
@@ -3319,6 +3326,26 @@ impl Workspace {
         self.clear_list_view(ui);
         self.refresh(ui)
     }
+    pub fn open_reminder(&mut self, account: &str, id: &str, date: &str, ui: &Desktop) -> Result<()> {
+        let day = NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+        if account != calendar::LOCAL {
+            self.account = self
+                .accounts
+                .iter()
+                .position(|a| a.id == account)
+                .ok_or(crate::i18n::tr("This event is no longer available."))?;
+            self.folder = self.role("inbox").unwrap_or_default();
+        }
+        self.day = day;
+        self.anchor = day;
+        if self.cal_view == CalendarView::WorkWeek && calendar::snap_work_week(day) != day {
+            self.cal_view = CalendarView::Day;
+        }
+        self.navigate("Calendar", ui)?;
+        self.pending_cal_selection = Some(crate::store::Store::entry_id(account, &self.current().id, id.to_owned()));
+        Ok(())
+    }
+
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if i >= self.accounts.len() {
             return Ok(());
@@ -3391,6 +3418,7 @@ impl Workspace {
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
+        ui.set_cal_join("".into());
         ui.set_cal_detail("".into());
         ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
@@ -3422,6 +3450,7 @@ impl Workspace {
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
+        ui.set_cal_join("".into());
         ui.set_cal_detail("".into());
         ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
@@ -4199,6 +4228,14 @@ impl Workspace {
         self.loading.detail_settled();
         ui.set_search_error("".into());
         if let Some(id) = self.pending_cal_selection.take() {
+            ui.set_status(
+                if range.find_event(&id).is_some() {
+                    crate::i18n::tr("Event opened.")
+                } else {
+                    crate::i18n::tr("This event is hidden or no longer available.")
+                }
+                .into(),
+            );
             self.selected_id = id;
         }
         self.month = (view == CalendarView::Month).then(|| range.to_month(anchor));
@@ -4557,6 +4594,7 @@ impl Workspace {
             }
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
+        ui.set_cal_join(calendar::join_link(&self.selected).unwrap_or_default().into());
         ui.set_cal_detail(picked.map(|_| calendar::details(&self.selected)).unwrap_or_default().into());
         let cal_cats = self.overlay_pending(picked.map(|i| events[i].categories.clone()).unwrap_or_default());
         if picked.is_some() {
@@ -4597,7 +4635,7 @@ impl Workspace {
             if self.connected() {
                 actions.push("Forward event");
             }
-            if val(&self.selected, "/onlineMeeting/joinUrl").starts_with("https://") {
+            if !ui.get_cal_join().is_empty() {
                 actions.push("Join meeting");
             }
             if ui.get_cal_invite() {
@@ -5645,6 +5683,22 @@ impl Workspace {
         self.refresh(ui)
     }
     pub fn row_context(&self, i: usize) -> Vec<&'static str> {
+        if !self.loading.rows_stale() && self.entries.get(i).is_some() {
+            match self.section.as_str() {
+                "People" => {
+                    return vec![
+                        "Contact card",
+                        "Copy address",
+                        "Toggle favorite",
+                        "Edit",
+                        "Review duplicates",
+                        "Delete",
+                    ]
+                }
+                "Tasks" => return vec!["Edit", "Complete", "Delete"],
+                _ => {}
+            }
+        }
         if self.section == "Rules" {
             return self.rule_row_context(i);
         }
@@ -5777,6 +5831,14 @@ impl Workspace {
         if !self.row_context(i).contains(&action) {
             tracing::debug!("Ignoring stale message menu");
             return Ok(None);
+        }
+        if matches!(self.section.as_str(), "People" | "Tasks") {
+            let store = self.people_store()?;
+            let item = store.listed_record(&self.current().id, self.kind(), &self.entries[i].id)?;
+            self.row_id = self.entries[i].id.clone();
+            self.loading.detail_called_off();
+            self.show_detail(i, item, ui)?;
+            return self.command(action, ui);
         }
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
@@ -6784,7 +6846,7 @@ impl Workspace {
                     "people" => {
                         title = crate::bidi::safe_identity(&title);
                         sender = crate::bidi::safe_address(&sender);
-                        body = crate::bidi::strip_bidi_controls(&val(&v, "/companyName"));
+                        body = contacts::summary(&v);
                     }
                     "tasks" => {
                         title = crate::bidi::strip_bidi_controls(&title);
@@ -7082,6 +7144,8 @@ impl Workspace {
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
             ("Settings", _) => &[],
+            ("People", true) => &["New", "Contact lists", "Contact card", "Edit", "Delete"],
+            ("People", false) => &["New", "Contact lists"],
             ("Tasks", true) => &["New", "Edit", "Complete", "Delete"],
             (_, true) => &["New", "Edit", "Delete"],
             (_, false) => &["New"],
@@ -8095,12 +8159,30 @@ impl Workspace {
             .map(|r| calendar::writable_labels(&r.calendars))
             .or_else(|| self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)))
             .unwrap_or_default();
-        if new_event && writable.len() > 1 {
-            let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
+        if new_event && !writable.is_empty() {
+            let mut labels: Vec<_> = writable.iter().map(|(_, l)| l.clone()).collect();
+            let mut ids: Vec<_> = writable.iter().map(|(c, _)| c.id.clone()).collect();
             let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
-            fields.push(choose_raw_value("Calendar", &names, writable[default].1.clone()));
-            self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
-            self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
+            // Offer the online variant only for destinations Graph advertised.
+            if self.current().provider == "outlook" {
+                for (c, name) in &writable {
+                    if c.teams {
+                        let mut label = crate::i18n::tr1("Teams meeting on {}", name);
+                        while labels.contains(&label) {
+                            label.push_str(" +");
+                        }
+                        labels.push(label);
+                        ids.push(c.id.clone());
+                    }
+                }
+            }
+            if labels.len() > 1 {
+                let names: Vec<_> = labels.iter().map(String::as_str).collect();
+                fields.push(choose_raw_value("Calendar", &names, labels[default].clone()));
+                self.draft_base["calendars"] = json!(ids);
+                self.draft_base["teamsLabels"] = json!(&labels[writable.len()..]);
+                self.draft_base["calendarLabels"] = json!(labels);
+            }
         }
         for (label, key, choices) in [
             (
@@ -8347,6 +8429,14 @@ impl Workspace {
             }
             return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
         }
+        if self.section == "People"
+            && matches!(action, "Contact lists" | "Contact card" | "Copy address" | "Toggle favorite" | "Review duplicates")
+        {
+            if action != "Contact lists" && (self.selected_id.is_empty() || self.loading.wait("Edit").is_some()) {
+                return Err(crate::i18n::tr("Select an item first.").into());
+            }
+            return self.people_command(action, ui);
+        }
         let wait_action = if action.starts_with("Recent ") {
             "Move"
         } else if !self.extra_rows.is_empty()
@@ -8435,7 +8525,8 @@ impl Workspace {
                     return Ok(None);
                 }
                 "Join meeting" => {
-                    ui.invoke_open_link(val(&v, "/onlineMeeting/joinUrl").into());
+                    let link = calendar::join_link(&v).ok_or(crate::i18n::tr("Could not open the meeting link."))?;
+                    ui.invoke_join_meeting(link.into());
                     return Ok(None);
                 }
                 "Cancel meeting" => {
@@ -9244,14 +9335,7 @@ impl Workspace {
                     return Ok(None);
                 }
                 let (name, mut fields) = match self.kind() {
-                    "people" => (
-                        "Contact",
-                        vec![
-                            field("Name", val(&v, "/displayName")),
-                            field("Email", val(&v, "/emailAddresses/0/address")),
-                            field("Company", val(&v, "/companyName")),
-                        ],
-                    ),
+                    "people" => ("Contact", contacts::fields(&v)),
                     "tasks" => (
                         "Task",
                         vec![
@@ -9369,6 +9453,7 @@ impl Workspace {
                     }
                 }
                 if name == "Contact" {
+                    self.draft_base = v.clone();
                     let cname = val(&v, "/displayName");
                     let caddr = val(&v, "/emailAddresses/0/address");
                     ui.set_form_contact_photo(true);
@@ -9486,6 +9571,17 @@ impl Workspace {
         if form == "New message" && self.attaching == 0 {
             // A picture deleted by an edit not yet reported must leave the plan too.
             self.edit_body(ui.get_editor_body().as_str(), ui);
+        }
+        if matches!(
+            form.as_str(),
+            "Contact lists"
+                | "Contact list"
+                | "Contact card"
+                | "Review duplicates"
+                | "Merge preview"
+                | "Delete list?"
+        ) {
+            return self.submit_people(&form, action, ui);
         }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
@@ -10432,6 +10528,12 @@ impl Workspace {
                         Some(id) => event["calendar"] = json!(id),
                         None => return Err(crate::i18n::tr("Pick a calendar for the event.").into()),
                     }
+                    if self.draft_base["teamsLabels"]
+                        .as_array()
+                        .is_some_and(|labels| labels.iter().any(|label| label.as_str() == Some(picked.as_str())))
+                    {
+                        event["teams"] = json!(true);
+                    }
                 }
                 if let Some(choice) = named("Repeat") {
                     if choice != "Does not repeat" {
@@ -10502,8 +10604,7 @@ impl Workspace {
                 if self.contact_photo_picking || ui.get_form_contact_photo_busy() {
                     return Err(crate::i18n::tr("Wait for the photo to finish loading.").into());
                 }
-                let email = f(1);
-                let mut body = json!({"name":f(0),"email":email,"company":f(2)});
+                let mut body = json!({"name":f(0),"email":f(1),"company":f(2),"contact":contacts::contact_value(&f,&self.draft_base)?});
                 if let Some(photo) = &self.contact_photo_png {
                     body["photoPng"] = json!(photo);
                 }
@@ -11629,6 +11730,7 @@ impl Workspace {
             _ => json!({}),
         };
         let (to, subject, body) = match action {
+            "Compose" => (val(&v, "/contactRecipient"), String::new(), String::new()),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
                 // into a different valid address).
@@ -16818,7 +16920,14 @@ mod event_form_tests {
     #[test]
     fn calendars_with_the_same_name_stay_apart_in_the_picker() {
         let source = |id: &str, name: &str| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit: true, default: false,
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            shown: true,
+            reminds: true,
+            teams: false,
+            can_edit: true,
+            default: false,
         };
         let writable = [source("a", "Work"), source("b", "Calendar"), source("c", "Work"), source("d", "Work 2"), source("e", "work")];
         let labels = crate::calendar::labels(&writable);
@@ -16833,7 +16942,14 @@ mod event_form_tests {
     #[test]
     fn the_picker_and_the_sidebar_give_each_calendar_the_same_label() {
         let source = |id: &str, name: &str, can_edit: bool| crate::calendar::Source {
-            id: id.into(), name: name.into(), color: None, shown: true, reminds: true, can_edit, default: false,
+            id: id.into(),
+            name: name.into(),
+            color: None,
+            shown: true,
+            reminds: true,
+            teams: false,
+            can_edit,
+            default: false,
         };
         // A read-only "Work" first: labelled alone, the writable one would be
         // "Work" in the picker but "Work 2" in the sidebar.
@@ -17402,6 +17518,7 @@ mod view_tests {
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
+    mod contacts;
     mod selection;
     mod signatures;
     mod sweep_and_rules;

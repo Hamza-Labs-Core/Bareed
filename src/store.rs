@@ -239,6 +239,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "body-reindex",
     "unindexable",
     "reminded",
+    "snoozed",
     "remote",
     "rule-pass",
     "rule-rate",
@@ -1272,6 +1273,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod contacts;
 mod file_text;
 pub use file_text::{FileText, Waiting, WaitingFile};
 mod folders;
@@ -10200,6 +10202,32 @@ impl Store {
         self.calendar.bump();
         Ok(())
     }
+    /// Keep the original delivery in history. Each snooze gets a fresh delivery ID.
+    pub fn snooze(&self, account: &str, reminder: &str, at: DateTime<Utc>) -> Result<()> {
+        let base = crate::reminders::original_key(reminder);
+        let delivery = format!("snooze:{}:{base}", at.timestamp_millis());
+        self.db.put(key(&["snoozed", account, &delivery]), delivery.as_bytes())?;
+        self.calendar.bump();
+        Ok(())
+    }
+
+    pub fn snoozes(&self, account: &str) -> Result<std::collections::HashMap<String, (String, DateTime<Utc>)>> {
+        let mut pending = std::collections::HashMap::new();
+        for row in self.rows(key(&["snoozed", account])) {
+            let (_, value) = row?;
+            let delivery = std::str::from_utf8(&value)?;
+            if let Some(at) = delivery
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .and_then(DateTime::from_timestamp_millis)
+            {
+                pending.insert(crate::reminders::original_key(delivery).to_owned(), (delivery.to_owned(), at));
+            }
+        }
+        Ok(pending)
+    }
+
     /// Reminders already shown for one account, kept across restarts.
     pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         let prefix = key(&["reminded", account]);
@@ -10216,7 +10244,12 @@ impl Store {
     /// Records a reminder as shown. Not a user change: the revision stays, so
     /// the views do not redraw for it.
     pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
-        self.db.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        let tx = self.tx();
+        tx.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        if reminder.starts_with("snooze:") {
+            tx.delete(key(&["snoozed", account, reminder]))?;
+        }
+        tx.commit()?;
         Ok(())
     }
     /// Forgets shown reminders of events that ended before `before`.
@@ -10505,6 +10538,20 @@ impl Store {
             vec![account, crate::calendar::LOCAL]
         };
         for scope in scopes {
+            for list in self.contact_lists(scope)? {
+                let name = val(&list, "/displayName");
+                if name.to_lowercase().contains(&q) {
+                    let members = val(&list, "/members");
+                    out.push((
+                        format!("{} · {}", name, crate::i18n::tr("Contact list")),
+                        format!("⟦{members}⟧"),
+                        false,
+                    ));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
             for hit in self.rows(key(&["record", scope, "people"])) {
                 let v = self.unpack(&hit?.1)?;
                 let name = val(&v, "/displayName");
@@ -10553,7 +10600,8 @@ impl Store {
                 }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
-                if norm.is_empty() || seen.contains(&norm) {
+                // A sender cannot masquerade as a local list suggestion.
+                if addr.starts_with('⟦') || norm.is_empty() || seen.contains(&norm) {
                     continue;
                 }
                 if self.is_blocked_sender(account, &norm).unwrap_or(false) {
@@ -12052,7 +12100,14 @@ impl Store {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
                 "people" => (
-                    val(&v, "/displayName"),
+                    if v["categories"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|c| c == "Bareed Favorite"))
+                    {
+                        format!("★ {}", val(&v, "/displayName"))
+                    } else {
+                        val(&v, "/displayName")
+                    },
                     val(&v, "/emailAddresses/0/address"),
                 ),
                 "tasks" => (val(&v, "/title"), val(&v, "/status")),
