@@ -153,6 +153,9 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
             // Outlook for Windows archives with Backspace.
             _ if is(t, Key::Backspace) && shiftless => only_mail("Archive"),
+            _ if calendar && shiftless && is(t, Key::F2) => Some("Edit"),
+            _ if calendar && p.shift && is(t, Key::UpArrow) => Some("Previous event"),
+            _ if calendar && p.shift && is(t, Key::DownArrow) => Some("Next event"),
             _ if calendar && shiftless && is(t, Key::LeftArrow) => {
                 Some(if crate::i18n::is_rtl() { "Next day" } else { "Previous day" })
             }
@@ -248,6 +251,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("p", _) if matches!(c.mode, "Mail" | "Drafts" | "Calendar") => Some("Print"),
         ("q", false) => only_mail("Mark read"),
         ("u", false) => only_mail("Mark unread"),
+        ("i", true) => only_mail("All inboxes"),
         ("v", true) => only_mail("Move"),
         ("g", true) => only_mail("Toggle star"),
         ("z", false) => only_mail("Undo"),
@@ -318,6 +322,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
     let k = |s: &str| if mac { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥") } else { s.to_owned() };
     let mut rows: Vec<(String, &'static str)> = vec![
         (k("Ctrl+N"), tr("New message (new event, contact or task in those views)")),
+        (k("Ctrl+Shift+I"), tr("All inboxes")),
         (k("Ctrl+R"), tr("Reply")),
         (k("Ctrl+Shift+R"), tr("Reply all")),
         (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), tr("Forward")),
@@ -343,6 +348,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         ("↑ ↓ Home End PgUp PgDn".into(), tr("Move through the list")),
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
+        (k("Shift+↑ / Shift+↓, F2"), tr("Calendar: select an event on the chosen day, then edit it")),
         (k("1..5 or Ctrl+Alt+1..5"), tr("Calendar views: Day, Work week, Week, Month, Agenda")),
         if crate::i18n::is_rtl() {
             ("→ ← ↑ ↓ PgUp PgDn T".into(), tr("Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"))
@@ -395,6 +401,15 @@ mod tests {
             }
         }
         assert!(fits_a_draft("Help") && fits_a_draft("Reply") && fits_a_draft("Search"));
+    }
+    #[test]
+    fn combined_inbox_shortcut_works_in_both_layouts() {
+        for key in ["I", "\u{647}"] {
+            assert_eq!(
+                command(press(key, true, true), &mail()),
+                Some("All inboxes")
+            );
+        }
     }
     #[test]
     fn the_windows_table_matches_outlook() {
@@ -472,6 +487,9 @@ mod tests {
         }
         // Calendar moves dates with arrows / PageUp / PageDown and switches views with 1..5 or Ctrl+Alt+1..5.
         let c = Context { mode: "Calendar", ..Default::default() };
+        assert_eq!(command(press(&key(Key::F2), false, false), &c), Some("Edit"));
+        assert_eq!(command(press(&key(Key::DownArrow), false, true), &c), Some("Next event"));
+        assert_eq!(command(press(&key(Key::UpArrow), false, true), &c), Some("Previous event"));
         assert_eq!(command(press(&key(Key::LeftArrow), false, false), &c), Some("Previous day"));
         assert_eq!(command(press(&key(Key::RightArrow), false, false), &c), Some("Next day"));
         assert_eq!(command(press(&key(Key::UpArrow), false, false), &c), Some("Previous week"));

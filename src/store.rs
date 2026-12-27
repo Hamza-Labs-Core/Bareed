@@ -862,7 +862,16 @@ pub struct Entry {
 /// tail. A next page starts after it, so mail arriving or leaving while
 /// paging neither repeats nor skips a row.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Cursor(Vec<u8>);
+pub struct Cursor(Vec<u8>, pub(crate) String);
+
+impl Cursor {
+    /// A combined inbox may have another message with the same key in
+    /// a later mailbox. Single-mailbox cursors always skip the equal key.
+    fn includes(&self, tail: &[u8], account: &str) -> bool {
+        tail < self.0.as_slice()
+            || (tail == self.0.as_slice() && (self.1.is_empty() || account <= self.1.as_str()))
+    }
+}
 /// Where a page of mail starts.
 #[derive(Clone, Copy, Debug)]
 pub enum Start<'a> {
@@ -1181,18 +1190,35 @@ impl UndoEdit {
 
     fn capture(id: &str, action: &Value, before: &Value, after: &Value) -> Option<Self> {
         let (field, inverse) = match action["type"].as_str()? {
-            "move" if !before["wakeAt"].is_number() && before["folder"].is_string() =>
-                ("folder", json!({"type":"move","value":before["folder"]})),
-            "pin" | "unpin" => ("pinned", json!({"type":if before["pinned"] == true {"pin"} else {"unpin"}})),
-            "flag" | "unflag" => ("flag", json!({
-                "type":if before["flagged"] == true {"flag"} else {"unflag"},
-                "followUp":Self::state(before, "flag")
-            })),
-            "mark read" | "mark unread" => ("isRead", json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}})),
-            "categorize" | "uncategorize" => ("categories", json!({
-                "type":if action["type"] == "categorize" {"uncategorize"} else {"categorize"},
-                "value":action["value"]
-            })),
+            "move" if !before["wakeAt"].is_number() && before["folder"].is_string() => {
+                ("folder", json!({"type":"move","value":before["folder"]}))
+            }
+            "set importance" => (
+                "importance",
+                json!({"type":"set importance","value":before["importance"].as_str().unwrap_or("normal")}),
+            ),
+            "pin" | "unpin" => (
+                "pinned",
+                json!({"type":if before["pinned"] == true {"pin"} else {"unpin"}}),
+            ),
+            "flag" | "unflag" => (
+                "flag",
+                json!({
+                    "type":if before["flagged"] == true {"flag"} else {"unflag"},
+                    "followUp":Self::state(before, "flag")
+                }),
+            ),
+            "mark read" | "mark unread" => (
+                "isRead",
+                json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}}),
+            ),
+            "categorize" | "uncategorize" => (
+                "categories",
+                json!({
+                    "type":if action["type"] == "categorize" {"uncategorize"} else {"categorize"},
+                    "value":action["value"]
+                }),
+            ),
             _ => return None,
         };
         let expected = Self::state(after, field);
@@ -4199,6 +4225,17 @@ impl Store {
     /// item deletion, schedule change, or outbox retry) before it enters the in-memory
     /// worker queue so closing Bareed behind a slow sync never drops it (#215).
     pub fn enqueue_pending_action(&self, account: &str, request: &Value) -> Result<String> {
+        let (id, entry) = Self::pending_entry(account, request);
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            tx.put(key(&["pending-action", account, &id]), self.pack(&entry))?;
+            self.commit(tx)
+        })?;
+        tracing::info!(event = "pending_action.enqueued", op = %val(request,"/op"));
+        Ok(id)
+    }
+
+    fn pending_entry(account: &str, request: &Value) -> (String, Value) {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let op = val(request, "/op");
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4211,13 +4248,27 @@ impl Store {
             "state": "queued",
             "createdAt": Utc::now().timestamp(),
         });
-        self.retrying(|| {
-            let tx = self.synced_tx();
-            tx.put(key(&["pending-action", account, &id]), self.pack(&entry))?;
-            self.commit(tx)
-        })?;
-        tracing::info!(event = "pending_action.enqueued", op = %op);
-        Ok(id)
+        (id, entry)
+    }
+
+    // Stage non-idempotent work with the message. A failed transaction must
+    // never play a sound, copy mail or trigger a permanent deletion.
+    fn stage_rule_effect(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &mut Value,
+        action: &Value,
+    ) -> Result<()> {
+        let request = json!({"op":"rule-effect","id":id,"body":action});
+        let (key_id, entry) = Self::pending_entry(account, &request);
+        msg["lastRuleEffect"] = json!(key_id);
+        tx.put(
+            key(&["pending-action", account, &key_id]),
+            self.pack(&entry),
+        )?;
+        Ok(())
     }
 
     /// Atomically claims a queued durable action (`queued` -> `in_flight`) inside a
@@ -8130,7 +8181,7 @@ impl Store {
                 continue;
             }
             let tail = tail(&k);
-            if after.is_some_and(|c| tail.as_slice() <= c.0.as_slice()) {
+            if after.is_some_and(|c| c.includes(&tail, account)) {
                 continue;
             }
             let Some(bytes) = snapshot.get(ptr)? else {
@@ -8156,7 +8207,7 @@ impl Store {
                 }
             }
             entry.categories = self.brief_categories(&snapshot, account, &v)?;
-            entry.cursor = Some(Cursor(tail));
+            entry.cursor = Some(Cursor(tail, String::new()));
             out.push(entry);
             if out.len() > PAGE {
                 break;
@@ -9588,7 +9639,7 @@ impl Store {
             }
             let mut entry = Self::entry(&v);
             entry.categories = categories;
-            entry.cursor = Some(Cursor(sort));
+            entry.cursor = Some(Cursor(sort, String::new()));
             entry.folder = resolved_folder;
             out.push(entry);
             if out.len() > PAGE {
@@ -13567,6 +13618,38 @@ impl Store {
         if Self::skip_archive(msg, action) {
             return Ok(());
         }
+        // Copies discovered on the next sync must not copy themselves again.
+        if action_type == "copy" && msg["folder"] == action["value"] {
+            return Ok(());
+        }
+        if action_type == "copy" && account == "sample" {
+            let destination = val(action, "/value");
+            if !physical_id(&self.config(account)?, &destination) {
+                return Err(crate::i18n::tr("No supported destination for this copy.").into());
+            }
+            let copy_id = uid();
+            let mut copy = msg.clone();
+            copy["id"] = json!(copy_id);
+            copy["folder"] = json!(destination);
+            if let Some(obj) = copy.as_object_mut() {
+                obj.remove("remote");
+            }
+            self.write_mail_with(tx, account, &copy_id, None, &copy, ctx)?;
+            msg["lastRuleEffect"] = json!(copy_id);
+            return Ok(());
+        }
+        if matches!(action_type.as_str(), "copy" | "play sound" | "show alert") {
+            return self.stage_rule_effect(tx, account, id, msg, action);
+        }
+        if action_type == "move" && action["purgeAfterMove"] == true {
+            self.stage_rule_effect(
+                tx,
+                account,
+                id,
+                msg,
+                &json!({"type":"purge","folder":action["value"]}),
+            )?;
+        }
         let mut cleaned;
         let action = if matches!(action_type.as_str(), "categorize" | "uncategorize") {
             cleaned = action.clone();
@@ -13618,6 +13701,11 @@ impl Store {
                 )?;
                 msg["wokeAt"] = action["now"].clone();
                 return Ok(());
+            }
+            "set importance"
+                if matches!(action["value"].as_str(), Some("low" | "normal" | "high")) =>
+            {
+                ("importance", action["value"].clone())
             }
             "mark read" => ("isRead", json!(true)),
             "mark unread" => ("isRead", json!(false)),
@@ -13690,7 +13778,7 @@ impl Store {
                 msg["localEdit"] = json!(uid());
             }
             msg[field] = value;
-            let should_queue = if account == "sample" {
+            let should_queue = if account == "sample" || field == "importance" {
                 false
             } else if in_place_not_junk {
                 // In-place Not junk (already in Inbox, e.g. IMAP $Junk / Gmail label / Proton SpamScore):

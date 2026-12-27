@@ -8790,6 +8790,141 @@ msgstr "نتائج البحث المعروضة: {}"
 msgid "This conversation"
 msgstr "هذه المحادثة"
 
+msgid "Edit recurring event"
+msgstr "تعديل حدث متكرر"
+
+msgid "Apply changes to"
+msgstr "تطبيق التغييرات على"
+
+msgid "This occurrence"
+msgstr "هذا التكرار فقط"
+
+msgid "Entire series"
+msgstr "السلسلة بأكملها"
+
+msgid "Does not repeat"
+msgstr "لا يتكرر"
+
+msgid "Repeat"
+msgstr "التكرار"
+
+msgid "Daily"
+msgstr "يوميًا"
+
+msgid "Weekly"
+msgstr "أسبوعيًا"
+
+msgid "Monthly"
+msgstr "شهريًا"
+
+msgid "Yearly"
+msgstr "سنويًا"
+
+msgid "Keep current schedule"
+msgstr "الإبقاء على الجدول الحالي"
+
+msgid "Custom interval (every N days, weeks, months or years)"
+msgstr "فاصل مخصص (عدد الأيام أو الأسابيع أو الأشهر أو السنوات بين التكرارات)"
+
+msgid "Repeat until (YYYY-MM-DD, optional)"
+msgstr "التكرار حتى (YYYY-MM-DD، اختياري)"
+
+msgid "Enter a repeat interval from 1 to 999."
+msgstr "أدخل فاصل تكرار من 1 إلى 999."
+
+msgid "Choose a repeat schedule."
+msgstr "اختر جدول التكرار."
+
+msgid "Enter a repeat end date on or after the start date."
+msgstr "أدخل تاريخًا لانتهاء التكرار يوافق تاريخ البدء أو يليه."
+
+msgid "Invalid calendar range."
+msgstr "نطاق تواريخ التقويم غير صالح."
+
+msgid "Could not load the recurring series."
+msgstr "تعذّر تحميل سلسلة الأحداث المتكررة."
+
+msgid "Calendar range loaded."
+msgstr "تم تحميل نطاق تواريخ التقويم."
+
+msgid "Could not load this date range. Refresh to try again."
+msgstr "تعذّر تحميل نطاق التواريخ هذا. حدّث التقويم للمحاولة مجددًا."
+
+msgid "Loading calendar range…"
+msgstr "جارٍ تحميل نطاق تواريخ التقويم…"
+
+msgid "Series saved. Refresh to load the updated occurrences."
+msgstr "تم حفظ السلسلة. حدّث التقويم لتحميل التكرارات المحدّثة."
+
+msgid "Recurring series saved."
+msgstr "تم حفظ سلسلة الأحداث المتكررة."
+
+msgid "Occurrence saved."
+msgstr "تم حفظ هذا التكرار."
+
+msgid "Calendar: select an event on the chosen day, then edit it"
+msgstr "التقويم: تحديد حدث في اليوم المختار وتعديله"
+
+msgid "This event is read-only."
+msgstr "هذا الحدث للقراءة فقط."
+
+msgid "Only the meeting organizer can cancel."
+msgstr "لا يمكن إلغاء الاجتماع إلا من قِبل المنظّم."
+
+msgid "Event attached."
+msgstr "تم إرفاق الحدث."
+
+msgid "Event actions"
+msgstr "إجراءات الحدث"
+
+msgid "Reschedule"
+msgstr "إعادة الجدولة"
+
+msgid "Cancel meeting"
+msgstr "إلغاء الاجتماع"
+
+msgid "Undo move"
+msgstr "التراجع عن النقل"
+
+msgid "Duplicate event"
+msgstr "تكرار الحدث"
+
+msgid "Forward event"
+msgstr "إعادة توجيه الحدث"
+
+msgid "Join meeting"
+msgstr "الانضمام إلى الاجتماع"
+
+msgid "Note to attendees"
+msgstr "ملاحظة للحضور"
+
+msgid "Availability"
+msgstr "التوفر"
+
+msgid "Busy"
+msgstr "مشغول"
+
+msgid "Free"
+msgstr "متاح"
+
+msgid "Out of office"
+msgstr "خارج المكتب"
+
+msgid "Working elsewhere"
+msgstr "أعمل من مكان آخر"
+
+msgid "Could not queue the calendar change."
+msgstr "تعذّرت إضافة تغيير التقويم إلى قائمة الانتظار."
+
+msgid "Event saved."
+msgstr "تم حفظ الحدث."
+
+msgid "Meeting cancelled."
+msgstr "تم إلغاء الاجتماع."
+
+msgid "Calendar change queued."
+msgstr "تم وضع تغيير التقويم في قائمة الانتظار."
+
 msgid "Unsubscribe"
 msgstr "إلغاء الاشتراك"
 
@@ -8837,6 +8972,126 @@ msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.exa
 
 msgid "Could not open provider settings."
 msgstr "تعذّر فتح إعدادات المزوّد."
+
+msgid "Event: {} — {}"
+msgstr "حدث: {} — {}"
+
+msgid "All inboxes"
+msgstr "كل صناديق الوارد"
+
+msgid "bcc"
+msgstr "نسخة مخفية"
+
+msgid "sent only to me"
+msgstr "مرسلة إليّ وحدي"
+
+msgid "size at least"
+msgstr "الحجم بالبايت لا يقل عن"
+
+msgid "size at most"
+msgstr "الحجم بالبايت لا يزيد عن"
+
+msgid "received between"
+msgstr "تاريخ الاستلام بين"
+
+msgid "header"
+msgstr "ترويسة الرسالة"
+
+msgid "sensitivity"
+msgstr "درجة الحساسية"
+
+msgid "meeting request"
+msgstr "طلب اجتماع"
+
+msgid "forward as file"
+msgstr "إعادة التوجيه كملف"
+
+msgid "copy"
+msgstr "نسخ"
+
+msgid "pin"
+msgstr "تثبيت"
+
+msgid "unpin"
+msgstr "إلغاء التثبيت"
+
+msgid "set importance"
+msgstr "تعيين الأهمية"
+
+msgid "play sound"
+msgstr "تشغيل صوت"
+
+msgid "show alert"
+msgstr "عرض تنبيه"
+
+msgid "permanently delete"
+msgstr "حذف نهائي"
+
+msgid "Remove entry"
+msgstr "إزالة البند"
+
+msgid "Add to rule"
+msgstr "إضافة إلى القاعدة"
+
+msgid "Match conditions"
+msgstr "مطابقة الشروط"
+
+msgid "Confirm deletion by this rule"
+msgstr "تأكيد الحذف بواسطة هذه القاعدة"
+
+msgid "Exception"
+msgstr "استثناء"
+
+msgid "Additional action"
+msgstr "إجراء إضافي"
+
+msgid "Choose an entry"
+msgstr "اختر بندًا"
+
+msgid "Action value"
+msgstr "قيمة الإجراء"
+
+msgid "all"
+msgstr "كل الشروط"
+
+msgid "any"
+msgstr "أي شرط"
+
+msgid "low"
+msgstr "منخفضة"
+
+msgid "normal"
+msgstr "عادية"
+
+msgid "high"
+msgstr "عالية"
+
+msgid "Enter dates as YYYY-MM-DD..YYYY-MM-DD."
+msgstr "أدخل التاريخين بالصيغة YYYY-MM-DD..YYYY-MM-DD."
+
+msgid "Enter a size in bytes."
+msgstr "أدخل الحجم بالبايت."
+
+msgid "Enter a header name followed by a colon and a pattern."
+msgstr "أدخل اسم الترويسة متبوعًا بنقطتين ثم نمط المطابقة."
+
+msgid "Enter a value."
+msgstr "أدخل قيمة."
+
+msgid "Choose an importance level."
+msgstr "اختر مستوى الأهمية."
+
+msgid "No pattern is needed."
+msgstr "لا يلزم إدخال نمط."
+
+msgid "A message matched a local rule."
+msgstr "طابقت رسالة قاعدة محلية."
+
+msgid "Could not play the notification sound."
+msgstr "تعذّر تشغيل صوت الإشعار."
+
+msgid "Confirm permanent deletion of matching messages"
+msgstr "تأكيد الحذف النهائي للرسائل المطابقة"
 
 msgid "Working offline"
 msgstr "العمل دون اتصال"

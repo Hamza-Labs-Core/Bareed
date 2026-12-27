@@ -5018,6 +5018,12 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
     w.edit_field(4, "move".into(), &ui);
     assert!(w.fields[5].choices.row_count() >= 3, "Action=move must populate mapped folder choices");
     w.edit_field(5, "[Gmail]/All Mail".into(), &ui);
+    w.edit_field(0, "Archive newsletters".into(), &ui);
+    assert_eq!(
+        w.submit("Save", &ui).unwrap_err().to_string(),
+        i18n::tr("Enter a value.")
+    );
+    w.edit_field(3, "*Newsletter*".into(), &ui);
     let created = w.submit("Save", &ui).unwrap().unwrap();
     assert_eq!(
         created["body"]["actions"][0],
