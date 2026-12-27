@@ -50,7 +50,8 @@ thread_local! {
 thread_local! {
     /// How many there are of `FileSave`. Other threads give theirs back here.
     static FILES: Files = Files::default();
-    /// The user closes the main window, not the system at the end of the session.
+    /// Exit and Quit go through the normal draft and Outbox checks.
+    static EXIT_MENU: Cell<bool> = const { Cell::new(false) };
     static USER_CLOSES: Cell<bool> = const { Cell::new(false) };
     /// "Close now" was the answer: running work holds nothing up on this way out.
     static CUT_OFF: Cell<bool> = const { Cell::new(false) };
@@ -185,8 +186,16 @@ fn files_failed() -> usize {
     FILES.with(|files| files.failed.load(Ordering::Acquire))
 }
 
-/// The close button, the keyboard, the tray or the app menu closes the main window next.
-/// The end of the session sends the same request, perhaps while somebody is typing.
+/// Distinguish explicit Exit from the window close gesture and session end.
+pub fn request_exit(ui: &Desktop) {
+    bring_forward(ui);
+    EXIT_MENU.set(true);
+    user_closes();
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    EXIT_MENU.set(false);
+}
+
 pub fn user_closes() {
     USER_CLOSES.set(true);
 }
@@ -260,8 +269,20 @@ fn form_unsaved(ui: &Desktop) -> bool {
 /// The close button, Alt+F4, the tray and Quit in the app menu.
 pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     DROPPED.set(None);
-    let asked_in = compose_pane::quit_asked_in();
     let by_user = USER_CLOSES.take();
+    if let Some(ui) = ui.filter(|ui| {
+        by_user
+            && !EXIT_MENU.get()
+            && ui.get_background_enabled()
+            && !EXIT_CONFIRMED.get()
+            && !ui.get_restarting()
+            && !waits()
+            && !question_open(ui)
+    }) {
+        crate::close_to_tray(ui);
+        return CloseRequestResponse::KeepWindowShown;
+    }
+    let asked_in = compose_pane::quit_asked_in();
     if let Some(ui) = ui.filter(|_| waits() && !EXIT_CONFIRMED.with(Cell::get)) {
         by_person(by_user, || waiting::again(ui));
         return CloseRequestResponse::KeepWindowShown;
@@ -473,6 +494,10 @@ pub fn may_leave(ui: &Desktop, way: &Leave, asked_in: Option<u64>) -> Answer {
         with_state(|w| {
             asked = w.confirm_exit_with_outbox(waiting, ui)
                 || w.confirm_exit_while_saving_sent(saving, ui);
+            if !asked && EXIT_MENU.get() && *way == Leave::Close && ui.get_form().is_empty() {
+                w.confirm_background_exit(ui);
+                asked = true;
+            }
             if asked {
                 w.leaving = way.clone();
             }

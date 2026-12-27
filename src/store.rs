@@ -1373,6 +1373,7 @@ pub struct Store {
     folder_dispatch: Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>,
     folder_events: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     mail_history: Mutex<std::collections::HashMap<String, MailHistory>>,
+    pub(crate) review_before: std::sync::OnceLock<i64>,
     pub(crate) mail_retries: crate::timed::Retries,
     pub(crate) online: crate::timed::Online,
     /// In-flight sends that the server already accepted while Bareed is still
@@ -2126,6 +2127,7 @@ impl Store {
             folder_dispatch: Default::default(),
             folder_events: Default::default(),
             mail_history: Default::default(),
+            review_before: Default::default(),
             mail_retries: Default::default(),
             online: Default::default(),
             saving_sent: std::sync::atomic::AtomicUsize::new(0),
@@ -2222,6 +2224,7 @@ impl Store {
                 inline_cache,
                 folder_dispatch,
                 folder_events,
+                review_before,
                 mail_retries,
                 online,
                 saving_sent,
@@ -2308,6 +2311,7 @@ impl Store {
                 inline_cache,
                 folder_dispatch,
                 folder_events,
+                review_before,
                 mail_retries,
                 online,
                 saving_sent,
@@ -10244,6 +10248,21 @@ impl Store {
         }
         Ok(())
     }
+    pub fn startup_folder(&self) -> Result<Option<(String, String)>> {
+        let Some(bytes) = self.db.get(key(&["settings", "startup-folder"]))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(self.unpack(&bytes)?)?))
+    }
+
+    pub fn set_startup_folder(&self, account: &str, folder: &str) -> Result<()> {
+        self.db.put(
+            key(&["settings", "startup-folder"]),
+            self.pack(&json!([account, folder])),
+        )?;
+        Ok(())
+    }
+
     pub fn connection_policy(&self) -> Result<u8> {
         Ok(
             match self.db.get(key(&["settings", "connection"]))?.as_deref() {
@@ -12124,7 +12143,21 @@ impl Store {
                 }
             }
             let (title, subtitle) = match kind {
-                "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
+                "drafts" if scheduled => {
+                    let label = crate::timed::schedule_label(&v);
+                    let label = if self
+                        .review_before
+                        .get()
+                        .is_some_and(|&t| crate::timed::needs_review(&v, t))
+                    {
+                        crate::i18n::tr1("Missed · {}", &label)
+                    } else if crate::timed::needs_review(&v, i64::MAX) {
+                        crate::i18n::tr1("On this device · {}", &label)
+                    } else {
+                        label
+                    };
+                    (val(&v, "/subject"), label)
+                }
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
                 "people" => (
                     if v["categories"]

@@ -3670,6 +3670,23 @@ impl Workspace {
         out
     }
 
+    pub fn startup_folder(&mut self, account: &str, folder: &str) -> Option<String> {
+        let previous = self.account;
+        self.account = self.accounts.iter().position(|a| a.id == account)?;
+        let Some((id, name, role)) = self.sidebar().into_iter().find(|f| f.0 == folder) else {
+            self.account = previous;
+            return None;
+        };
+        self.section = if matches!(folder, "@draft" | "@scheduled" | "@outbox") {
+            "Drafts"
+        } else {
+            "Mail"
+        }
+        .into();
+        self.folder = id;
+        Some(crate::i18n::format_folder_name(folder, &name, &role))
+    }
+
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(f) = self.sidebar().get(i) {
             self.folder = f.0.clone();
@@ -6825,6 +6842,14 @@ impl Workspace {
                             info.push_str(&format!(" - {}", crate::i18n::tr("Checking delivery...")));
                         } else if v["sendAt"].is_number() {
                             info.push_str(&format!(" · {}", crate::i18n::tr1("Scheduled {}", &crate::timed::display(&v["sendAt"]))));
+                            if !v["serverSchedule"].is_string() {
+                                info.push_str(" - ");
+                                info.push_str(if crate::timed::needs_review(&v, chrono::Utc::now().timestamp()) {
+                                    crate::i18n::tr("Overdue on this device. Choose Send now, reschedule or cancel.")
+                                } else {
+                                    crate::i18n::tr("Requires Bareed running on this device.")
+                                });
+                            }
                         } else if crate::timed::outbox_waiting(&v) {
                             info.push_str(&format!(" · {}", crate::timed::outbox_label(&v)));
                             let reason = val(&v, "/outboxReason");
@@ -9767,7 +9792,7 @@ impl Workspace {
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Back", "Schedule"]));
                     self.show_compose_files(ui);
                     if self.current().provider != "outlook" {
-                        ui.set_status(crate::i18n::tr("Keep Bareed open to send on time. Otherwise it sends on next start.").into());
+                        ui.set_status(crate::i18n::tr("Keep Bareed running on this device. Missed sends wait for review in Scheduled.").into());
                     }
                     return Ok(None);
                 }
@@ -11026,8 +11051,13 @@ impl Workspace {
             json!({"op":"exit-app","allowUnsavedDrafts":true})
         }))
     }
-    /// Bareed is closing with `waiting` messages in the Outbox: ask first, as
-    /// Outlook does. Returns whether the question is now showing.
+    pub fn confirm_background_exit(&mut self, ui: &Desktop) {
+        self.exit_unsaved_snapshot = Some(Vec::new());
+        self.dialog(ui, "Exit Bareed?", vec![], None, &["Cancel", "Exit"]);
+        ui.set_status(crate::i18n::tr("Exit pauses reminders and local sends until restart. Review missed sends in Scheduled.").into());
+    }
+
+    /// Ask before closing with mail waiting in the Outbox.
     pub fn confirm_exit_with_outbox(&mut self, waiting: usize, ui: &Desktop) -> bool {
         if waiting == 0 || !ui.get_form().is_empty() {
             return false;

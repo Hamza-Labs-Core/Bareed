@@ -3806,6 +3806,64 @@ fn broken_timers_do_not_block_later_items_and_scheduled_replies_keep_headers() {
 }
 
 #[test]
+fn startup_folder_is_profile_specific() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.startup_folder().unwrap(), None);
+    s.set_startup_folder("box", "folder:1").unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(
+        s.startup_folder().unwrap(),
+        Some(("box".into(), "folder:1".into()))
+    );
+}
+
+#[test]
+fn restart_holds_missed_mail_until_review_and_sends_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let d = jobs::run_at(
+        &s,
+        "sample",
+        json!({"op":"send","body":{
+        "sendAt":1800000100,"to":"a@example.test","subject":"missed"}}),
+        now,
+    )
+    .unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let later = now + chrono::Duration::seconds(101);
+    s.review_before.set(later.timestamp()).unwrap();
+    assert!(crate::timed::missed(&s, "sample").unwrap());
+    let tick = || jobs::run_at(&s, "sample", json!({"op":"due"}), later).unwrap();
+    let sent = || {
+        s.mail("sample", "Sent", "missed", 0, false, false, &|| false)
+            .unwrap()
+            .len()
+    };
+    tick();
+    tick();
+    assert_eq!(sent(), 0);
+    let send = || {
+        jobs::run_at(
+            &s,
+            "sample",
+            json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]}),
+            later,
+        )
+    };
+    send().unwrap();
+    assert!(send().is_err());
+    tick();
+    assert_eq!(sent(), 1);
+    assert!(!crate::timed::missed(&s, "sample").unwrap());
+}
+
+#[test]
 fn concurrent_due_and_send_now_submit_only_once() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
