@@ -28,8 +28,8 @@ fn folders_mime_and_binary_attachments_survive_both_pst_versions_and_mboxrd() {
             assert_eq!(&bytes[..4], b"!BDN");
             assert_eq!(bytes[10], if format == "pst" { 23 } else { 14 });
         }
-        let restored = decode(&bytes, "Inbox").unwrap();
-        verify(&items, &restored).unwrap();
+        let restored = decode(&bytes, "Inbox").unwrap_or_else(|e| panic!("{format} decode: {e}"));
+        verify(&items, &restored).unwrap_or_else(|e| panic!("{format} verification: {e}"));
         assert_eq!(counts(&restored), (2, 2));
         assert_eq!(restored[1].subject, "خطة");
         assert_eq!(restored[0].files, items[0].files);
@@ -107,6 +107,10 @@ fn two_phase_transfer_does_not_write_until_review_and_rechecks_source() {
     std::fs::write(&path, &original).unwrap();
     transfer(&store, "a", &read["request"]).unwrap();
     let dest = format!("archive-{}", val(&read, "/request/preview"));
+    let accounts = store.accounts().unwrap();
+    let archive = accounts.iter().find(|account| account.id == dest).unwrap();
+    assert_eq!(archive.folders.len(), 1);
+    assert_eq!(archive.folders[0].0, "Inbox");
     let imported = store.record(&dest, "Mail", "copy-0").unwrap();
     assert_eq!(
         imported["attachments"][0]["contentBytes"],
@@ -141,6 +145,9 @@ fn previewed_pst_imports_both_formats_into_a_fresh_local_mailbox() {
         let accounts = store.accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].folders.len(), 2);
+        let paths: BTreeSet<_> = accounts[0].folders.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(paths, BTreeSet::from(["Work/May", "Travel/May"]));
+        assert_eq!(store.junk_folder(&accounts[0].id).unwrap(), None);
         let record = store.record(&accounts[0].id, "Mail", "copy-0").unwrap();
         assert_eq!(
             record["attachments"][0]["contentBytes"],

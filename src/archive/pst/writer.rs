@@ -491,7 +491,9 @@ fn page_tail(p: &mut [u8], w: usize, kind: u8, at: usize, id: u64) {
     p[off + 1] = kind;
     word16(p, off + 2, if kind >= 0x82 { 0 } else { signature(at, id) });
     word32(p, if w == 8 { 500 } else { 508 }, sum);
-    put(p, if w == 8 { 504 } else { 500 }, w, id);
+    // Both layouts put the BID at byte 504. ANSI stores its CRC after
+    // the four-byte BID, Unicode before the eight-byte BID.
+    put(p, 504, w, id);
 }
 pub(in crate::archive) fn write(items: &[Mail], unicode_format: bool) -> Result<Vec<u8>> {
     let mut db = Writer {
@@ -651,4 +653,24 @@ pub(in crate::archive) fn write(items: &[Mail], unicode_format: bool) -> Result<
         }
     }
     db.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_id_preserves_the_type_signature_and_checksum_in_both_pst_formats() {
+        for (width, trailer, checksum) in [(4, 500, 508), (8, 496, 500)] {
+            let mut page = [0u8; 512];
+            page[0] = 1;
+            let sum = crc(&page[..trailer]);
+            let id = 0x1234_5678;
+            page_tail(&mut page, width, 0x80, 0x6000, id);
+            assert_eq!(&page[trailer..trailer + 2], &[0x80, 0x80]);
+            assert_eq!(u16at(&page, trailer + 2), Some(signature(0x6000, id)));
+            assert_eq!(word(&page, 504, width), Some(id));
+            assert_eq!(u32at(&page, checksum), Some(sum));
+        }
+    }
 }
