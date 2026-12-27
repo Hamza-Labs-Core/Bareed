@@ -909,6 +909,7 @@ pub struct Workspace {
     pub folder_sort: std::collections::HashMap<String, Vec<String>>,
     /// The folder the open folder menu is for ("" for the account).
     folder_menu: Option<String>,
+    menu_mailbox: Option<String>,
     /// The folder a folder dialog acts on.
     folder_action: String,
     /// The items Recover deleted items lists, in the dialog's order.
@@ -1146,6 +1147,7 @@ impl Workspace {
             favorite_folders: Default::default(),
             folder_sort: Default::default(),
             folder_menu: None,
+            menu_mailbox: None,
             folder_action: String::new(),
             recover_ids: vec![],
             extra_rows: vec![],
@@ -1317,7 +1319,7 @@ impl Workspace {
                 email: a.email.clone(),
                 senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
                     .filter(|v| !v.eq_ignore_ascii_case(&a.email) && crate::provider::delivery::single(v).as_ref()==Some(*v)).cloned()).collect(),
-                label: crate::bidi::safe_address(&a.email),
+                label: a.mailbox_name(),
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
             })
@@ -3050,7 +3052,9 @@ impl Workspace {
             .map(|f| f.0.clone())
     }
     fn receiving_provider(&self) -> crate::pictures::ReceivingProvider {
-        let acc = self.current();
+        Self::provider_for(self.current())
+    }
+    fn provider_for(acc: &Account) -> crate::pictures::ReceivingProvider {
         if acc.receiving_provider != crate::pictures::ReceivingProvider::Generic {
             return acc.receiving_provider;
         }
@@ -3916,6 +3920,12 @@ impl Workspace {
     }
     fn show_account_names(&self, ui: &Desktop) {
         ui.set_active_account(self.account as i32);
+        ui.set_default_sender(
+            self.accounts
+                .iter()
+                .position(|a| a.mailboxes.sender == a.id)
+                .map_or(-1, |i| i as i32),
+        );
         // Keep the same identity in the switcher, header and message list.
         // Inbox totals exclude virtual folders and duplicate label views.
         let unread: Vec<i32> = self
@@ -3950,7 +3960,7 @@ impl Workspace {
         let expected: Vec<SharedString> = self
             .accounts
             .iter()
-            .map(|a| crate::bidi::safe_address(&a.email).into())
+            .map(|a| a.mailbox_name().into())
             .collect();
         if !names.iter().eq(expected.iter().cloned()) {
             ui.set_account_names(model(expected));
@@ -4035,7 +4045,7 @@ impl Workspace {
         if self.section == "Settings" {
             crate::alerts::show(ui, acc);
         }
-        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+        ui.set_account_name(acc.mailbox_name().into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
@@ -4257,6 +4267,12 @@ impl Workspace {
         preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
         preserve_newer_aliases(&mut accounts, &self.accounts, &mut self.aliases_versions);
         self.local.categories = local;
+        // A list read started before the preference write can finish after it.
+        if let (Some(old), Some(new)) = (self.accounts.first(), accounts.first()) {
+            if old.mailboxes.version > new.mailboxes.version {
+                old.mailboxes.apply(&mut accounts);
+            }
+        }
         self.accounts = accounts;
         *self.folder_tree.borrow_mut() = None;
         for gone in removed_ids {
@@ -4295,7 +4311,7 @@ impl Workspace {
                 self.folder = self.role("inbox").unwrap_or_default();
             }
             let acc = self.current();
-            ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+            ui.set_account_name(acc.mailbox_name().into());
             ui.set_account_provider(provider_label(&acc.provider).into());
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
@@ -9517,10 +9533,10 @@ impl Workspace {
                     crate::compose_pane::open_draft(
                         crate::compose_pane::DraftInit {
                             account: self.current().id.clone(),
-                            account_label: crate::bidi::safe_address(&self.current().email),
+                            account_label: self.current().mailbox_name(),
                             provider: self.current().provider.clone(),
+                            can_switch_account: accounts.len() > 1,
                             accounts,
-                            can_switch_account: false,
                             draft_id: None,
                             draft_base,
                             to: String::new(),
@@ -10432,6 +10448,31 @@ impl Workspace {
                     "body": {"aliases": self.alias_edit},
                 })));
             }
+            "Rename mailbox" if action == "Save" => {
+                return Ok(Some(
+                    json!({"op":"mailbox-preferences","account":self.settings_account,
+                    "body":{"action":"Rename mailbox","name":f(0)}}),
+                ));
+            }
+            "Mark all as read" if action == "Mark all as read" => {
+                let acc = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == self.settings_account)
+                    .ok_or(crate::i18n::tr("Account not found"))?;
+                let folders: Vec<_> = acc
+                    .folders
+                    .iter()
+                    .filter(|f| {
+                        crate::store::physical_folder(&f.2, f.3)
+                            && !matches!(f.2.as_str(), "trash" | "junk" | "spam")
+                    })
+                    .map(|f| &f.0)
+                    .collect();
+                return Ok(Some(
+                    json!({"op":"mark-folder-read","account":acc.id,"body":{"folders":folders}}),
+                ));
+            }
             "Sender name" => {
                 let outlook = self.accounts.iter().any(|a| a.id == self.settings_account && a.provider == "outlook");
                 let (name, reply_to) = if outlook { (String::new(), f(0)) } else { (f(0), f(1)) };
@@ -11249,7 +11290,37 @@ impl Workspace {
         let Some(id) = self.accounts.get(i).map(|a| a.id.clone()) else {
             return Ok(None);
         };
-        self.open_account_setting(action, &id, ui)
+        match action {
+            "Rename mailbox" => {
+                let name = self.accounts[i]
+                    .mailboxes
+                    .labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                let address = crate::bidi::safe_address(&self.accounts[i].email);
+                self.dialog(
+                    ui,
+                    action,
+                    vec![field("Mailbox name", name)],
+                    None,
+                    &["Cancel", "Save"],
+                );
+                self.settings_account = id;
+                ui.set_form_message(
+                    crate::i18n::tr1("Leave blank to show only {}.", &address).into(),
+                );
+                Ok(None)
+            }
+            "Move up" | "Move down" | "Default sender" => Ok(Some(json!({
+                "op":"mailbox-preferences","account":id,"body":{"action":action}
+            }))),
+            "Remove account" => {
+                self.picked_account = id;
+                self.command(action, ui)
+            }
+            _ => self.open_account_setting(action, &id, ui),
+        }
     }
     fn open_account_setting(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() else {
@@ -11701,6 +11772,30 @@ impl Workspace {
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
     pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
+        if op == "mailbox-preferences" {
+            if let Ok(prefs) =
+                serde_json::from_value::<crate::store::Mailboxes>(v["mailboxes"].clone())
+            {
+                if self
+                    .accounts
+                    .first()
+                    .is_some_and(|a| a.mailboxes.version <= prefs.version)
+                {
+                    let current = self.current().id.clone();
+                    std::sync::Arc::new(prefs).apply(&mut self.accounts);
+                    crate::compose_pane::update_mailboxes(&self.compose_account_choices());
+                    self.account = self
+                        .accounts
+                        .iter()
+                        .position(|a| a.id == current)
+                        .unwrap_or_default();
+                    self.show_account_names(ui);
+                    ui.set_account_name(self.current().mailbox_name().into());
+                    self.sync_sidebar_nav(ui);
+                }
+            }
+            return;
+        }
         if op == "account" {
             if let Some(aid) = v["account"].as_str().filter(|s| !s.is_empty()) {
                 let aid = aid.to_owned();
@@ -12115,6 +12210,15 @@ impl Workspace {
         Ok(())
     }
 
+    fn compose_sender(&self, action: &str) -> &Account {
+        if action == "Compose" {
+            if let Some(sender) = self.accounts.iter().find(|a| a.id == a.mailboxes.sender) {
+                return sender;
+            }
+        }
+        self.current()
+    }
+
     fn open_compose_action(
         &mut self,
         action: &str,
@@ -12209,7 +12313,7 @@ impl Workspace {
         if let Some((ref step, _)) = pending_step {
             self.draft_base["afterReply"] = step.clone();
         }
-        let account = self.current().clone();
+        let account = self.compose_sender(action).clone();
         let signed = crate::compose_pane::is_installed()
             .then(|| signatures::sign(action, &body, &account, &mut self.draft_base));
         let (body, signature_files) = match signed {
@@ -12291,12 +12395,12 @@ impl Workspace {
             };
             files.extend(signature_files);
             let accounts = self.compose_account_choices();
-            let can_switch = action == "Compose" && accounts.len() > 1;
+            let can_switch = action != "Edit" && accounts.len() > 1;
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
-                    account: self.current().id.clone(),
-                    account_label: crate::bidi::safe_address(&self.current().email),
-                    provider: self.current().provider.clone(),
+                    account: account.id.clone(),
+                    account_label: account.mailbox_name(),
+                    provider: account.provider.clone(),
                     accounts,
                     can_switch_account: can_switch,
                     draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
@@ -12313,7 +12417,7 @@ impl Workspace {
                     files,
                     default_rtl: crate::i18n::is_rtl(),
                     prefilled_init,
-                    receiving_provider: self.receiving_provider(),
+                    receiving_provider: Self::provider_for(&account),
                     restored_schedule: None,
                 },
                 Some(self),
@@ -12660,7 +12764,7 @@ impl Workspace {
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: acct_obj.id.clone(),
-                    account_label: crate::bidi::safe_address(&acct_obj.email),
+                    account_label: acct_obj.mailbox_name(),
                     provider: acct_obj.provider.clone(),
                     accounts,
                     can_switch_account: false,
@@ -14897,10 +15001,10 @@ impl Workspace {
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: self.current().id.clone(),
-                    account_label: crate::bidi::safe_address(&self.current().email),
+                    account_label: self.current().mailbox_name(),
                     provider: self.current().provider.clone(),
+                    can_switch_account: accounts.len() > 1,
                     accounts,
-                    can_switch_account: false,
                     draft_id: None,
                     draft_base,
                     to: String::new(),
