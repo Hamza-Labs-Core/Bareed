@@ -483,6 +483,16 @@ fn arabic_and_mixed_bidi_visual_caret_movement_and_hit_testing() {
 }
 
 #[test]
+fn empty_body_fits_the_smallest_compose_viewport() {
+    let doc = RichDocument::new();
+    let mut layout = EditorLayout::new();
+    layout.rebuild(&doc, 620.0, &HashMap::new());
+    let caret = layout.caret_rect(doc.selection.focus);
+    assert!(layout.content_height() >= caret.y + caret.height);
+    assert!(layout.content_height() <= 50.0);
+}
+
+#[test]
 fn vertical_caret_navigation_across_wrapped_lines_and_blocks() {
     let mut doc = RichDocument::from_plain_text("First line with enough words to wrap across multiple visual lines easily\nSecond paragraph");
     let mut layout = EditorLayout::new();

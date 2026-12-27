@@ -35,7 +35,7 @@ const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit,
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
-const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
+const EVENT_FIELDS: &str = "id,changeKey,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
 responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,\
 body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone,isOnlineMeeting,onlineMeetingProvider,onlineMeeting";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
@@ -306,6 +306,9 @@ impl Graph {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<std::result::Result<Response, ureq::Error>> {
+        self.conditional_call(method, path, query, body, None)
+    }
+    fn conditional_call(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>, etag: Option<&str>) -> Result<std::result::Result<Response, ureq::Error>> {
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
         let mut prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
@@ -315,6 +318,9 @@ impl Graph {
         macro_rules! go {
             ($b:expr) => {{
                 let mut b = $b.header("Authorization", &auth).header("Prefer", &prefer);
+                if let Some(tag) = etag {
+                    b = b.header("If-Match", tag);
+                }
                 for (k, v) in query {
                     b = b.query(*k, *v);
                 }
@@ -1915,6 +1921,22 @@ impl Graph {
         }
         Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id"),"details":details}))
     }
+    pub fn calendar_source(&self, data: &Value) -> Result<Value> {
+        let id = val(data, "/id");
+        let path = format!("/me/calendars/{}", quote(&id));
+        match data["action"].as_str() {
+            Some("create") => self.req("POST", "/me/calendars", &[], Some(&data["properties"])),
+            Some("remove") if !id.is_empty() => {
+                self.req("DELETE", &path, &[], None)?;
+                Ok(json!({"ok":true}))
+            }
+            Some("update") if !id.is_empty() => {
+                self.req("PATCH", &path, &[], Some(&data["properties"]))?;
+                Ok(json!({"ok":true}))
+            }
+            _ => Err(crate::i18n::tr("That calendar is no longer available.").into()),
+        }
+    }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");
         let mut calendar = val(data, "/calendar");
@@ -1963,6 +1985,28 @@ impl Graph {
         }
         if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
             return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+        }
+        if kind == "calendar" && !id.is_empty() && data["etag"].is_string() {
+            let mut body = data["body"].clone();
+            if let Some(o) = body.as_object_mut() { o.remove("id"); }
+            let (method, payload) = if data["remove"] != true {
+                ("PATCH", Some(&body))
+            } else if data["body"]["cancelNote"].is_string() {
+                path.push_str("/cancel");
+                body = json!({"comment":data["body"]["cancelNote"]});
+                ("POST", Some(&body))
+            } else { ("DELETE", None) };
+            let response = self.conditional_call(method, &path, &[], payload, data["etag"].as_str())??;
+            if matches!(response.status().as_u16(), 404 | 409 | 412) {
+                tracing::warn!(provider="graph", "Calendar revision conflict");
+                return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+            }
+            let result = Self::read(response)?;
+            if data["remove"] == true { return Ok(json!({"ok":true})); }
+            if result.get("id").is_none() || (result.get("@odata.etag").is_none() && result.get("changeKey").is_none()) {
+                return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+            }
+            return Ok(result);
         }
         if kind == "calendar" && data["remove"] == true && data["body"]["cancelNote"].is_string() {
             self.req(

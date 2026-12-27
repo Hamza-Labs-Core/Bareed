@@ -25,6 +25,13 @@ pub struct Event {
     pub categories: Vec<String>,
     pub raw: Value,
 }
+pub fn revision(v: &Value) -> Value {
+    if let Some(tag) = v["@odata.etag"].as_str().filter(|s| !s.is_empty()) {
+        return Value::String(tag.to_owned());
+    }
+    v["changeKey"].as_str().filter(|s| !s.is_empty()).map(|key| Value::String(format!("W/\"{key}\""))).unwrap_or_default()
+}
+
 pub fn supports_teams(v: &Value) -> bool {
     v["canEdit"] == true
         && v["allowedOnlineMeetingProviders"]
@@ -315,7 +322,7 @@ pub fn labels(sources: &[Source]) -> Vec<String> {
     let names: std::collections::HashSet<String> = sources.iter().map(|c| c.name.to_lowercase()).collect();
     let mut out = vec![];
     for c in sources {
-        let base = if c.name.trim().is_empty() { "Calendar".to_owned() } else { c.name.clone() };
+        let base = if c.name.trim().is_empty() { crate::i18n::tr("Calendar").to_owned() } else { c.name.clone() };
         let mut label = base.clone();
         let mut n = 1;
         while used.contains(&label.to_lowercase()) || (n > 1 && names.contains(&label.to_lowercase())) {

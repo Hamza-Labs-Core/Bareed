@@ -1223,6 +1223,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"matches":results["value"]}))
                 }
                 "list-organizer" => g.list_organizer(io, &data),
+                "calendar-source" => io.emit(&g.calendar_source(&data)?),
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "copy-message" => {
                     let to = val(&data, "/destination");
