@@ -309,7 +309,19 @@ mod tests {
 
     #[test]
     fn bilingual_reading_tools_restore_the_message_and_require_fresh_consent() {
-        i_slint_backend_testing::init_no_event_loop();
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+        // The focus ruler needs a rendered layout before the arrow keys move it.
+        struct Headless;
+        impl slint::platform::Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
         for lang in [Lang::En, Lang::Ar] {
             let _guard = i18n::test_support::ScopedLang::new(lang);
             i18n::register_bundled_fonts();
