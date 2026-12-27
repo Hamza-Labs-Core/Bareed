@@ -5,6 +5,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 mod sizes;
+mod notes;
 pub(crate) mod drive;
 
 pub(crate) fn check_protected_size(encoded: &str) -> Result<()> {

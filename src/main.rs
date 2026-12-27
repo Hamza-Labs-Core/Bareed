@@ -10,6 +10,7 @@ mod backup;
 mod bidi;
 mod bimi;
 mod body_index;
+mod archive;
 mod calendar;
 mod categories;
 mod compose;
@@ -495,7 +496,7 @@ static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 
 fn mutates(op:&str) -> bool {
-    !matches!(op, "sync" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
+    !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
@@ -771,6 +772,8 @@ impl WorkQueues {
             return self.inspect.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
+            Some("organizer-periodic") => true,
+            Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
@@ -1642,6 +1645,21 @@ fn workers(
                         }
                         return;
                     }
+                    if matches!(op.as_str(), "organizer-tools" | "organizer-periodic") {
+                        if let Ok(v) = &result {
+                            if let Some(display) = v["forecast"].as_str() {
+                                ui.set_cal_forecast(display.into());
+                            }
+                            if !ui.get_work_offline() && (v["refreshSources"] == true || v["syncNotes"] == true) {
+                                let target = if v["refreshSources"] == true { calendar::LOCAL } else { &account };
+                                background(target, json!({"op":"organizer-periodic"}));
+                            }
+                            if v["conflicts"].as_u64().unwrap_or(0) > 0 && account == w.current().id {
+                                ui.set_status(i18n::tr("Both versions of the note were saved.").into());
+                            }
+                        }
+                        if op == "organizer-periodic" { return; }
+                    }
                     if let Some(request) = range_request {
                         w.calendar_loaded(request, result.as_ref().is_ok_and(|v| !v["error"].is_string()), &ui);
                         return;
@@ -1925,7 +1943,7 @@ fn workers(
                         return;
                     }
                     if let Ok(v) = &result {
-                        if v["folders"].is_array() {
+                        if op != "organizer-tools" && v["folders"].is_array() {
                             w.folders_changed(&account, v);
                         }
                     }
@@ -1934,7 +1952,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "rule-preview" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "organizer-tools" | "rule-preview" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "signature" | "aliases" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -2086,6 +2104,7 @@ fn workers(
                                 &ui,
                             );
                         }
+                        Ok(v) if op == "organizer-tools" && v["panel"].is_string() => w.organizer_panel(&account, v, &ui),
                         Ok(v) if op == "calendar-master" => w.edit_calendar_master(v, &ui),
                         Ok(v) if matches!(op.as_str(), "run-rule-now" | "rule") && v["confirmSends"] == true => {
                             w.confirm_rule_sends_for_rule(
@@ -5575,8 +5594,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
                         let accounts: Vec<(String, String)> =
-                            w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
-                        if reconnect.replace(false) {
+                            w.accounts.iter().filter(|a| a.provider != "local").map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let idle = queue.is_empty();
+                        let resumed = reconnect.replace(false);
+                        if resumed || clock % 150 == 0 {
+                            for id in std::iter::once(calendar::LOCAL).chain(accounts.iter().map(|(a,_)|a.as_str()).filter(|a|*a!=calendar::LOCAL)) {
+                                if (id != calendar::LOCAL || resumed || clock % 1800 == 0)
+                                    && !queue.iter().any(|(a,r)|a==id && r["op"]=="organizer-periodic") {
+                                    queue.push_back((id.to_owned(), json!({"op":"organizer-periodic"})));
+                                }
+                            }
+                        }
+                        if resumed {
                             queue.retain(|(_, request)| request["op"] != "sync");
                             for (id, _) in &accounts {
                                 if id != calendar::LOCAL {
@@ -5588,7 +5617,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 }
                             }
                         }
-                        let idle = queue.is_empty();
                         // Each queued due request is also the pending flag for its
                         // mailbox. Keep it across full channels and coalesce ticks.
                         if clock % 5 == 0 {
@@ -5732,7 +5760,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock and the other background parts before the
     // window and tray go away.
-    drop(stop_background());
+    if let Some(store) = stop_background() {
+        if ran.is_ok() && !updating() && store.cleanup_exit().is_err() {
+            tracing::warn!(event="retention.exit_failed");
+        }
+    }
     ran?;
     Ok(())
 }

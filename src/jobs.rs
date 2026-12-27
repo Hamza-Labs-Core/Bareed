@@ -23,7 +23,8 @@ pub(crate) mod live;
 mod rule_effects;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
-mod caldav;
+pub(crate) mod caldav;
+mod organizer;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
@@ -4741,6 +4742,8 @@ pub(crate) fn run_with_clock(
                 json!({"op":"autoconfig","email":email}),
             );
         }
+        "organizer-tools" => return organizer::action(s, account, b, now.timestamp()),
+        "organizer-periodic" => return organizer::periodic(s, account, now.timestamp()),
         "calendar-source" => {
             let config = s.config(account)?;
             let action = val(&req, "/action");

@@ -459,7 +459,8 @@ pub fn is_calendar(content_type: &str, name: &str) -> bool {
 }
 
 /// Reads the meeting in a calendar file; none when it holds no event.
-pub fn read(bytes: &[u8]) -> Option<Meeting> {
+type CalendarParts = (String, Vec<Vec<Line>>, Vec<(OwnZone, Vec<String>)>);
+fn parse_parts(bytes: &[u8], strict: bool) -> Option<CalendarParts> {
     if bytes.len() > MAX_FILE {
         return None;
     }
@@ -471,6 +472,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
             (Some(more), Some(last)) => last.push_str(more),
             _ => {
                 if joined.len() >= MAX_LINES {
+                    if strict { return None; }
                     break;
                 }
                 joined.push(line.to_owned());
@@ -488,6 +490,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
         if line.name == "BEGIN" {
             // A second calendar in one file is another message.
             if what == "VCALENDAR" && calendar {
+                if strict { return None; }
                 break;
             }
             calendar |= what == "VCALENDAR";
@@ -522,6 +525,7 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
         }
         if line.name == "END" {
             if stack.pop().is_none_or(|open| open != what) {
+                if strict { return None; }
                 break;
             }
             match what.as_str() {
@@ -539,6 +543,19 @@ pub fn read(bytes: &[u8]) -> Option<Meeting> {
             }
         }
     }
+    if strict && (!calendar || !stack.is_empty()) { return None; }
+    Some((method, events, zones))
+}
+
+/// Import every UID and exception using the invitation reader's time-zone rules.
+pub(crate) fn calendar_items(bytes: &[u8]) -> Option<Vec<Meeting>> {
+    let (method, events, zones) = parse_parts(bytes, true)?;
+    let own = zones.into_iter().map(|(zone,_)| zone).collect::<Vec<_>>();
+    Some(events.into_iter().map(|lines| meeting(method.clone(), lines, &own, vec![])).collect())
+}
+
+pub fn read(bytes: &[u8]) -> Option<Meeting> {
+    let (method, mut events, zones) = parse_parts(bytes, false)?;
     let single = |e: &Vec<Line>| e.iter().any(|l| l.name == "RECURRENCE-ID");
     // The series itself when the file also lists its changed occurrences.
     let at = events.iter().position(|e| !single(e)).unwrap_or(0);

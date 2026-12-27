@@ -393,7 +393,7 @@ fn render(old: &Value, v: &mut Value) -> Result<String> {
     }
     Ok(out)
 }
-pub(super) fn write(
+pub(crate) fn write(
     settings: &Value,
     c: &Value,
     old: &Value,

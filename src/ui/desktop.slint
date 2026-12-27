@@ -2647,6 +2647,7 @@ export component Desktop inherits Window {
     in property <bool> updates-enabled;
     callback choose-profile();
     in property <bool> can-manage-calendars;
+    in property <string> cal-forecast;
     in property <string> cal-title; in property <string> cal-account;
     in property <string> cal-view: "month";
     in property <[string]> cal-weekdays;
@@ -3166,6 +3167,10 @@ export component Desktop inherits Window {
         if (id == "Run rules") { return @tr("Run rules"); }
         if (id == "Delete") { return @tr("Delete"); }
         if (id == "Open mail") { return @tr("Open mail"); }
+        if (id == "Sticky notes") { return @tr("Sticky notes"); }
+        if (id == "Import PST or mbox") { return @tr("Import PST or mbox"); }
+        if (id == "Import mail folder") { return @tr("Import mail folder"); }
+        if (id == "Storage and archives") { return @tr("Storage and archives"); }
         if (id == "Task lists") { return @tr("Task lists"); }
         if (id == "Snooze 10 minutes") { return @tr("Snooze 10 minutes"); }
         if (id == "Complete") { return @tr("Complete"); }
@@ -4971,7 +4976,7 @@ export component Desktop inherits Window {
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                         if root.can-manage-calendars: Action {
-                            text: @tr("Manage calendars"); height: 30px;
+                            focus-id: "Manage calendars"; text: @tr("Manage calendars"); height: 30px;
                             trigger => { root.cmd("Manage calendars"); }
                         }
                         // Calendar visibility toggles
@@ -5010,7 +5015,11 @@ export component Desktop inherits Window {
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 8px : 12px; padding-right: Dir.rtl ? 12px : 8px; spacing:4px;
                                 VerticalLayout { alignment:center; spacing:0px; horizontal-stretch:1;
                                     Label { text:root.cal-title; font-size:16px; font-weight:700; height:21px; }
-                                    Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
+                                    Label {
+                                        text: root.cal-forecast == "" ? root.cal-account : root.cal-forecast + " · " + root.cal-account;
+                                        font-size:11px; color:Colors.muted; height:15px;
+                                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                                    }
                                 }
                                 Action { icon:Icons.settings; hint:@tr("Calendar settings"); width:28px; height:28px; trigger=>{root.cmd("Calendar settings");} }
                                 IconAction { command:"Print"; width:28px; height:28px; trigger=>{root.cmd("Print");} }
@@ -5484,19 +5493,19 @@ export component Desktop inherits Window {
                     // The wrapping row is the Rectangle's own layout (never behind an
                     // `if`), so its height follows the rows it wraps into; the reader
                     // below takes the rest of the height.
-                    if root.mode == "Rules" || root.mode == "Accounts" || root.mode == "People": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
+                    if root.mode == "Rules" || root.mode == "Accounts" || root.mode == "People" || root.mode == "Tasks": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
                             padding-left:8px; padding-right:8px; padding-top:5px; padding-bottom:5px; spacing:6px;
                             for action in root.tools: Action {
                                 property <bool> iconic: root.mode == "Rules" && action != "New" && root.rule-icon(action).width > 0;
                                 focus-id: action; text: self.iconic ? "" : root.tr-action(action); show-tip: true;
                                 icon: self.iconic ? root.rule-icon(action) : root.no-image;
-                                hint: root.mode == "Rules" ? root.rule-tip(action) : root.mode == "People" ? root.tr-action(action) : Toolbar.lookup(action).hint;
+                                hint: root.mode == "Rules" ? root.rule-tip(action) : (root.mode == "People" || root.mode == "Tasks" || action == "Storage and archives" || action == "Import PST or mbox" || action == "Import mail folder") ? root.tr-action(action) : Toolbar.lookup(action).hint;
                                 primary: action == "New" || action == "Add account" || action == "Reconnect";
                                 trigger=>{root.cmd(action);} }
                         }
                     }
-                    if (root.mode != "Mail" && root.mode != "Rules" && root.mode != "Accounts" && root.mode != "People") || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
+                    if (root.mode != "Mail" && root.mode != "Rules" && root.mode != "Accounts" && root.mode != "People" && root.mode != "Tasks") || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
                         if root.tools.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
@@ -9077,7 +9086,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Delete permanently" ? root.status : (root.form == "Unsupported account type" || root.form == "IMAP / SMTP" || root.form == "Mark all as read" || root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Delete permanently" ? root.status : (root.form == "Unsupported account type" || root.form == "IMAP / SMTP" || root.form == "Mark all as read" || root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change" || root.form == "Review retention" || root.form == "Review transfer") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
