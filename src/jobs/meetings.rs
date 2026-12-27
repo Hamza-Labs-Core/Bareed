@@ -109,7 +109,7 @@ pub(crate) fn describe(s: &Store, account: &str, record: &mut Value) -> Result<(
                     meeting["from"] = json!(if a.name.is_empty() { &a.address } else { &a.name });
                     meeting["response"] = json!(a.response);
                     let mine = own_event(s, account, &m)?;
-                    meeting["unrecorded"] = json!(mine.is_some_and(|e| status_of(&e, &a.address, written(&m, record)).is_some_and(|r| r != a.response)));
+                    meeting["unrecorded"] = json!(mine.is_some_and(|e| status_of(&e, &m, &a.address, written(&m, record)).is_some_and(|r| r != a.response)));
                 }
                 None => return Ok(()),
             }
@@ -180,16 +180,19 @@ pub(super) fn check(s: &Store, account: &str, id: &str) -> Result<Value> {
     let _guard = s.lock_event(account, &id);
     let Some(mut event) = s.record_if_present(account, "calendar", &id)? else { return Ok(json!({"ok":true})) };
     let at = written(&m, &message);
-    if status_of(&event, &who.address, at).is_none() {
-        // A later answer of theirs is already noted.
+    if status_of(&event, &m, &who.address, at).is_none() {
+        tracing::debug!("Ignoring an inapplicable or superseded meeting reply");
         return Ok(json!({"ok":true}));
     }
     for a in event["attendees"].as_array_mut().into_iter().flatten() {
         if val(a, "/emailAddress/address").eq_ignore_ascii_case(&who.address) {
-            a["status"] = json!({"response":who.response,"time":at.map(|t| t.to_rfc3339())});
+            a["status"]["response"] = json!(who.response);
+            a["status"]["time"] = json!(at.map(|t| t.to_rfc3339()));
+            a["status"]["sequence"] = json!(m.sequence);
         }
     }
     s.save_item(account, "calendar", event)?;
+    tracing::debug!("Recorded meeting reply");
     Ok(json!({"ok":true}))
 }
 /// When an answer was written; the mail's own date when it doesn't say.
@@ -203,19 +206,49 @@ fn own_event(s: &Store, account: &str, m: &Meeting) -> Result<Option<Value>> {
         return Ok(None);
     }
     Ok(s.events(account)?.into_iter().find(|e| {
-        e["isOrganizer"] == true && val(e, "/iCalUId") == m.uid && e["sequence"].as_i64().unwrap_or(0) == m.sequence
+        e["isOrganizer"] == true
+            && val(e, "/iCalUId") == m.uid
+            && (m.method == "REPLY" || e["sequence"].as_i64().unwrap_or(0) == m.sequence)
     }))
 }
-/// The answer noted for someone; none when it is later than the one of `at`.
-fn status_of(event: &Value, address: &str, at: Option<DateTime<Utc>>) -> Option<String> {
-    let a = event["attendees"].as_array()?.iter().find(|a| val(a, "/emailAddress/address").eq_ignore_ascii_case(address))?;
-    if let Some(noted) = a["status"]["time"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()) {
-        if at.is_none_or(|at| at < noted) {
-            return None;
-        }
+/// Recheck the locked record too. A reply is current only for versions
+/// since this guest was invited to this schedule. For legacy records the
+/// current version is the earliest one we can safely establish.
+fn status_of(
+    event: &Value,
+    m: &Meeting,
+    address: &str,
+    at: Option<DateTime<Utc>>,
+) -> Option<String> {
+    let current = event["sequence"].as_i64().unwrap_or(0);
+    if event["isOrganizer"] != true || val(event, "/iCalUId") != m.uid || m.sequence > current {
+        return None;
+    }
+    let a = event["attendees"]
+        .as_array()?
+        .iter()
+        .find(|a| val(a, "/emailAddress/address").eq_ignore_ascii_case(address))?;
+    let status = &a["status"];
+    let first = status["firstSequence"].as_i64().unwrap_or(current);
+    let noted = status["sequence"].as_i64().unwrap_or(first);
+    if m.sequence < first || m.sequence < noted {
+        return None;
+    }
+    // RFC 5546 orders by SEQUENCE first, then DTSTAMP within a version.
+    if m.sequence == noted
+        && status["time"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .is_some_and(|stamp| at.is_none_or(|at| at < stamp))
+    {
+        return None;
     }
     let response = val(a, "/status/response");
-    Some(if response.is_empty() { "none".into() } else { response })
+    Some(if response.is_empty() {
+        "none".into()
+    } else {
+        response
+    })
 }
 
 /// Proton sends from the account's first address only.
@@ -520,12 +553,26 @@ fn exception(m: &Meeting, series: &Value, mut event: Value) -> Value {
     event
 }
 
+fn schedule_changed(old: &Value, event: &Value) -> bool {
+    [
+        "start",
+        "end",
+        "isAllDay",
+        "duration",
+        "location",
+        "recurrence",
+        "rrule",
+        "rdate",
+        "exdate",
+    ]
+    .iter()
+    .any(|field| old[*field] != event[*field])
+}
+
 /// Tells the people a user's own meeting invites about it before the
 /// calendar kept with the account changes: an invitation, an update when
 /// something they see changed, or a cancellation. `event` becomes the record
-/// to keep. An error means nobody was told. Once anybody may have been, the
-/// event is kept with the ID and version they got, and the text returned says
-/// who may not know.
+/// to keep. A warning says who may not have received the change.
 pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remove: bool, event: &mut Value) -> Result<Option<String>> {
     let old = if id.is_empty() { Value::Null } else { s.record_if_present(account, "calendar", id)?.unwrap_or_default() };
     if !remove {
@@ -542,20 +589,73 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
     if old["isOrganizer"] == false {
         return Ok(None);
     }
-    let (before, now) = (ics::people(&old), if remove { vec![] } else { ics::people(event) });
+    // A successful replacement consumes the receipt with the old record.
+    if let Some(fields) = event.as_object_mut() {
+        fields.remove("pendingCancellation");
+    }
+    let (before, now) = (
+        ics::people(&old),
+        if remove { vec![] } else { ics::people(event) },
+    );
     if before.is_empty() && now.is_empty() {
         return Ok(None);
     }
-    let me = Person { name: val(config, "/displayName"), address: val(config, "/email"), ..Default::default() };
+    let me = Person {
+        name: val(config, "/displayName"),
+        address: val(config, "/email"),
+        ..Default::default()
+    };
     let sequence = old["sequence"].as_i64().map_or(0, |n| n + 1);
-    let named = |list: &[Person], p: &Person| list.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address));
-    let gone: Vec<Person> = before.iter().filter(|p| !named(&now, p)).cloned().collect();
-    let same = ["subject", "start", "end", "isAllDay", "location", "body", "showAs", "sensitivity"]
-        .iter().all(|f| old[*f] == event[*f])
-        && now.iter().all(|p| before.iter().any(|o| o.address.eq_ignore_ascii_case(&p.address) && o.kind == p.kind));
+    let named = |list: &[Person], p: &Person| {
+        list.iter()
+            .any(|o| o.address.eq_ignore_ascii_case(&p.address))
+    };
+    let pending = &old["pendingCancellation"];
+    let mut cancelled: Vec<String> = pending["recipients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let gone: Vec<Person> = before
+        .iter()
+        .filter(|p| {
+            !named(&now, p)
+                && !cancelled
+                    .iter()
+                    .any(|address| address.eq_ignore_ascii_case(&p.address))
+        })
+        .cloned()
+        .collect();
+    if !cancelled.is_empty() {
+        tracing::debug!("Resuming calendar change after cancellation");
+    }
+    let rescheduled = schedule_changed(&old, event);
+    let same = !rescheduled
+        && ["subject", "body", "showAs", "sensitivity"]
+            .iter()
+            .all(|f| old[*f] == event[*f])
+        && now.iter().all(|p| {
+            before
+                .iter()
+                .any(|o| o.address.eq_ignore_ascii_case(&p.address) && o.kind == p.kind)
+        });
     // Saved again after an unclear delivery, it goes to everyone once more.
-    let news = !now.is_empty() && !(old["unclear"] != true && same && gone.is_empty() && now.iter().all(|p| named(&before, p)));
-    let note = if remove { val(event, "/cancelNote") } else { String::new() };
+    let news = !now.is_empty() && (old["unclear"] == true || !same || before.len() != now.len());
+    // A guest removal can also send a REQUEST. Identify that exact edit
+    // separately so retries skip both submissions, even after a restart.
+    let update = if news && (!gone.is_empty() || !cancelled.is_empty()) {
+        use sha2::{Digest, Sha256};
+        Some(format!("{:x}", Sha256::digest(serde_json::to_vec(event)?)))
+    } else {
+        None
+    };
+    let note = if remove {
+        val(event, "/cancelNote")
+    } else {
+        String::new()
+    };
     let deliver = |event: &Value, people: &[Person], cancel: bool| -> Result<Option<String>> {
         let subject: String = val(event, "/subject").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let title = match (cancel, sequence) {
@@ -571,24 +671,49 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
     };
     // An address no server takes must not keep a meeting from being changed
     // or deleted; any other failure does, unless somebody already knows.
-    let dismiss = |told: bool| -> Result<Option<String>> {
+    let mut dismiss = |told: bool, warning: Option<&str>| -> Result<Option<String>> {
         let over = crate::calendar::instants(&Utc, &old).is_some_and(|(_, end)| end < Utc::now());
-        if gone.is_empty() || val(&old, "/iCalUId").is_empty() || remove && over {
+        if gone.is_empty() {
+            return Ok(pending["cancelWarning"].as_str().map(str::to_owned));
+        }
+        if val(&old, "/iCalUId").is_empty() || remove && over {
             return Ok(None);
         }
         let mut last = old.clone();
         last["sequence"] = json!(sequence);
         last["cancelNote"] = json!(note);
+        tracing::debug!("Submitting meeting cancellation");
         match deliver(&last, &gone, true) {
-            Err(e) if told || e.to_string().contains(crate::provider::smtp::REFUSED_ALL) => {
-                let names = gone.iter().map(|p| crate::bidi::isolate_ltr(&p.address)).collect::<Vec<_>>().join(crate::i18n::tr(", "));
-                Ok(Some(crate::i18n::tr2("{} couldn't be told that the meeting is off. {}", &names, &e)))
+            Ok(result) => {
+                cancelled.extend(gone.iter().map(|p| p.address.clone()));
+                let mut checkpoint = old.clone();
+                checkpoint["pendingCancellation"] = json!({"recipients": cancelled, "update": update,
+                    "requestWarning": warning, "cancelWarning": result});
+                s.save_item(account, "calendar", checkpoint)
+                    .and_then(|_| s.sync_for_update())
+                    .inspect_err(|_| {
+                        tracing::error!("Could not persist meeting cancellation receipt")
+                    })?;
+                tracing::debug!("Saved meeting cancellation receipt");
+                Ok(result)
             }
-            other => other,
+            Err(e) if told || e.to_string().contains(crate::provider::smtp::REFUSED_ALL) => {
+                let names = gone
+                    .iter()
+                    .map(|p| crate::bidi::isolate_ltr(&p.address))
+                    .collect::<Vec<_>>()
+                    .join(crate::i18n::tr(", "));
+                Ok(Some(crate::i18n::tr2(
+                    "{} couldn't be told that the meeting is off. {}",
+                    &names,
+                    &e,
+                )))
+            }
+            Err(e) => Err(e),
         }
     };
     if remove {
-        return dismiss(false);
+        return dismiss(false, None);
     }
     if val(event, "/iCalUId").is_empty() {
         let domain = val(config, "/email").rsplit_once('@').map(|(_, d)| d.to_owned()).filter(|d| !d.is_empty() && !d.contains(char::is_whitespace));
@@ -598,24 +723,35 @@ pub(super) fn organize(s: &Store, account: &str, config: &Value, id: &str, remov
     event["organizer"] = json!({"emailAddress":{"name":me.name,"address":me.address}});
     if news {
         event["sequence"] = json!(sequence);
-        if old["start"] != event["start"] || old["end"] != event["end"] {
-            // A new time is a new question.
-            for a in event["attendees"].as_array_mut().into_iter().flatten() {
-                a["status"] = json!({"response":"none"});
+        tracing::debug!(rescheduled, "Preparing meeting update");
+        for a in event["attendees"].as_array_mut().into_iter().flatten() {
+            let address = val(a, "/emailAddress/address");
+            if rescheduled
+                || !before
+                    .iter()
+                    .any(|p| p.address.eq_ignore_ascii_case(&address))
+            {
+                a["status"] = json!({"response":"none", "firstSequence":sequence});
+            } else if !a["status"]["firstSequence"].is_number() {
+                a["status"]["firstSequence"] = json!(old["sequence"].as_i64().unwrap_or(0));
             }
         }
-        let record = event.clone();
-        let warning = deliver(&record, &now, false)?;
+        let warning = if update.is_some() && pending["update"].as_str() == update.as_deref() {
+            pending["requestWarning"].as_str().map(str::to_owned)
+        } else {
+            deliver(event, &ics::people(event), false)?
+        };
         if warning.is_some() {
             event["unclear"] = json!(true);
         }
-        let all: Vec<String> = warning.into_iter().chain(dismiss(true)?).collect();
+        let cancellation = dismiss(true, warning.as_deref())?;
+        let all: Vec<String> = warning.into_iter().chain(cancellation).collect();
         return Ok((!all.is_empty()).then(|| all.join(" ")));
     }
-    if !gone.is_empty() {
+    if now.is_empty() {
         event["sequence"] = json!(sequence);
     }
-    dismiss(false)
+    dismiss(false, None)
 }
 
 #[cfg(test)]

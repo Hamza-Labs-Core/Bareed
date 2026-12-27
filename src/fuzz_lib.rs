@@ -43,6 +43,7 @@ mod proton_keys;
 mod proton_prompt;
 mod provider;
 mod reader;
+mod reading;
 mod reminders;
 mod rich;
 mod rich_editor;
