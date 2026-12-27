@@ -761,6 +761,11 @@ fn read_selected(
                         }
                     }
                     let html = fields.remove("html");
+                    if kind == "Mail" && part == 0 {
+                        if let Some(summary) = crate::message_window::preview("", html.as_ref().and_then(Value::as_str)) {
+                            fields.insert("historyPreview".into(), Value::String(summary));
+                        }
+                    }
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
                         if let Some(blocks) = crate::pictures::bidi_blocks(html) {
                             if blocks.len() > 1 {

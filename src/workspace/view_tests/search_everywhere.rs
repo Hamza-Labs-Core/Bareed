@@ -76,10 +76,10 @@ fn results_of_every_mailbox_are_one_list_and_only_open_in_their_own() {
     assert!(v.w.entries[0].preview.contains("work@y.test"));
     let marks: Vec<bool> = v.ui.get_rows().iter().map(|r| r.mailbox >= 0).collect();
     assert_eq!(marks, [true, false, false]);
-    // It is not opened by itself, and nothing acts on it.
+    // The foreign result only offers a detached reader. It stays unselected.
     assert_eq!(v.w.current().id, first);
     assert_eq!(v.w.selected_id(), "");
-    assert!(v.w.row_context(0).is_empty());
+    assert_eq!(v.w.row_context(0), ["Open in new window"]);
     assert!(v.w.row_quick_action(0, "Trash", &v.ui).unwrap().is_none());
     v.command("Select all").unwrap();
     v.run(Lane::Detail);
@@ -543,6 +543,40 @@ fn combined_reply_archive_and_move_use_the_opened_account() {
     assert_eq!(v.w.current().email, "work@y.test");
     assert_eq!(v.w.form_value(0), "sam@x.test");
     assert_eq!(v.w.draft_base["replySource"], "a");
+}
+
+#[test]
+fn detached_readers_keep_their_mailbox_even_with_identical_message_ids() {
+    let mut v = two_mailboxes();
+    find(&mut v, "All mailboxes", "launch");
+    let work = v.w.window_target(0).unwrap();
+    let personal = v.w.window_target(2).unwrap();
+    assert_eq!(work.id, personal.id);
+    assert_ne!(work.account, personal.account);
+    let first = crate::MessageWindow::new().unwrap();
+    let second = crate::MessageWindow::new().unwrap();
+    let (first_heading, first_cards) = work.load(&v.store).unwrap();
+    let (second_heading, second_cards) = personal.load(&v.store).unwrap();
+    let (owner, job) = work.request(&work.id, "mark read");
+    let owner = owner.to_owned();
+    crate::message_window::populate(&first, work, first_heading, first_cards);
+    crate::message_window::populate(&second, personal, second_heading, second_cards);
+    let other = v.w.accounts.iter().position(|a| a.id == "z").unwrap();
+    v.w.switch_account(other, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(first.get_heading(), "Launch party");
+    assert_eq!(second.get_heading(), "Launch plan");
+    assert!(first.get_letters().row_data(0).unwrap().text.contains("Sam"));
+    assert!(second.get_letters().row_data(0).unwrap().text.contains("Ann"));
+    first.invoke_command(0, "collapse".into());
+    assert!(!first.get_letters().row_data(0).unwrap().open);
+    assert!(second.get_letters().row_data(0).unwrap().open);
+    first.invoke_command(0, "expand".into());
+    assert!(first.get_letters().row_data(0).unwrap().open);
+    crate::jobs::execute(&v.store, &owner, job).unwrap();
+    assert_eq!(v.store.record("z", "Mail", "a").unwrap()["isRead"], true);
+    assert_eq!(v.store.record("a", "Mail", "a").unwrap()["isRead"], false);
 }
 
 #[test]

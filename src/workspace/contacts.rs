@@ -246,13 +246,20 @@ impl Workspace {
         }) else {
             return Ok(());
         };
-        let address = val(msg, "/from/emailAddress/address");
+        // Store::thread returns compact rows in the current display order.
+        let (address, name) = if index == 0 {
+            (
+                val(msg, "/from/emailAddress/address"),
+                val(msg, "/from/emailAddress/name"),
+            )
+        } else {
+            (val(msg, "/address"), val(msg, "/sender"))
+        };
         if !crate::compose_recipients::is_valid_recipient_entry(&address)
             || addresses(&address)?.as_slice() != [address.clone()]
         {
             return Err(tr("Check the sender address.").into());
         }
-        let name = val(msg, "/from/emailAddress/name");
         let contact = self
             .people_store()?
             .listed_contact(&self.current().id, &address)?;

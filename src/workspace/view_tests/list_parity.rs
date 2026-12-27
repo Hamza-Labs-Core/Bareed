@@ -520,10 +520,23 @@ fn right_click_menu_fits_small_window_and_works_in_arabic_rtl_with_keyboard_and_
             assert_ne!(create_rule_caption.as_str(), "Create rule", "Arabic caption must be translated");
         }
 
+        let caption = v.ui.invoke_row_caption("Open in new window".into());
+        assert_eq!(caption.as_str(), crate::i18n::tr("Open in new window"));
+        if lang == crate::i18n::Lang::Ar {
+            assert_ne!(caption.as_str(), "Open in new window");
+            assert!(v.ui.get_rtl());
+        }
         // Keyboard End + Return reaches and activates the last menu item ("View message source").
         press_keys(&v, &[Key::End.into(), Key::Return.into()]);
         assert_eq!(v.ui.get_mail_menu().row_count(), 0);
         assert_eq!(*taken.borrow(), [(0, "View message source".to_owned())]);
+        v.ui.set_picked(0);
+        press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+        update_timers_and_animations();
+        for key in [Key::End, Key::UpArrow, Key::UpArrow, Key::Return] {
+            press_keys(&v, &[key.into()]);
+        }
+        assert_eq!(taken.borrow().last(), Some(&(0, "Open in new window".to_owned())));
         v.ui.hide().unwrap();
     }
 }
