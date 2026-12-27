@@ -1374,6 +1374,8 @@ export component Desktop inherits Window {
     // A row picked up: its messages are kept, so mail arriving meanwhile
     // never takes its place.
     callback begin-row-drag(int);
+    callback export-row-drag();
+    in property <bool> can-drag-files;
     callback cancel-row-drag();
     in-out property <string> drag-kind;
     in-out property <string> drag-from;
@@ -1438,7 +1440,13 @@ export component Desktop inherits Window {
         if (root.mode == "Mail" && down && far && root.drag-armed && root.drag-kind == "") {
             root.drag-kind = "row"; root.drag-from = ""; root.drag-row = i; root.begin-row-drag(i);
         }
-        if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
+        if (root.drag-kind == "row" && root.drag-row == i) {
+            root.drag-to(x, y);
+            if (root.can-drag-files && (x < 0px || y < 0px || x >= root.width || y >= root.height)) {
+                root.export-row-drag();
+                root.cancel-drag();
+            }
+        }
     }
     callback detach-row(int);
     function open-row-window(i: int) {
@@ -1758,7 +1766,7 @@ export component Desktop inherits Window {
         if (item == "Recent 2") { return @tr("Recent: {}", root.message-recents[2]); }
         if (item == "Reading window") { return @tr("Open in a window"); }
         if (item == "Focused reading") { return @tr("Focused reading"); }
-        if (item == "Export message") { return @tr("Save as .eml"); }
+        if (item == "Export message") { return @tr("Save as"); }
         if (item == "Never block sender") { return @tr("Always trust this sender"); }
         if (item == "Snooze" && root.branch == ">later") { return @tr("Custom..."); }
         if (item == "Mark read") { return @tr("row" => "Mark as read"); }
@@ -1803,6 +1811,7 @@ export component Desktop inherits Window {
         if (item == "Report phishing") { return Icons.phishing; }
         if (item == "Find from sender") { return Icons.people; }
         if (item == "Find related") { return Icons.threads; }
+        if (item == "Export message") { return Icons.source; }
         if (item == "View message source") { return Icons.source; }
         if (item == "Delete permanently") { return Icons.trash; }
         return Toolbar.lookup(item).icon;
@@ -6031,9 +6040,14 @@ export component Desktop inherits Window {
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
                                     // As in Outlook: a click shows the file here, a double click opens it in its app.
-                                    filehit := TouchArea { enabled: a.viewable || !a.risky; mouse-cursor: a.viewable ? pointer : default;
+                                    filehit := TouchArea { enabled: a.menu.length > 0 || a.viewable || !a.risky;
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && a.menu.length > 0) {
+                                                root.file-menu-show(i, self.absolute-position.x + self.mouse-x - (Dir.rtl ? 250px : 0px), self.absolute-position.y + self.mouse-y);
+                                            }
+                                        } mouse-cursor: a.viewable ? pointer : default;
                                         clicked => { if (a.viewable) { root.file-preview(i); } }
-                                        double-clicked => { if (!a.risky) { root.attachment("Open", i); } }
+                                        double-clicked => { if (a.risky && a.viewable) { root.file-preview(i); } else if (!a.risky) { root.attachment("Open", i); } }
                                     }
                                     FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
                                         Rectangle {width:18px; Image {width:16px;height:16px;source:Icons.attach;colorize:Colors.muted;} }
@@ -7467,7 +7481,7 @@ export component Desktop inherits Window {
                             trigger => { inspect.page += 1; }
                         }
                         if !root.source-too-large: Action { modal: true; text: @tr("Copy"); trigger => { root.copy-source(); } }
-                        Action { modal: true; text: @tr("Save as .eml"); enabled: !root.source-saving; trigger => { root.save-source(@tr("Save as .eml")); } }
+                        Action { modal: true; text: @tr("Save as"); hint: @tr("Save as EML, MSG, text, HTML or PDF"); enabled: !root.source-saving; trigger => { root.save-source(@tr("Save as")); } }
                     }
                 }
                 if !inspect.source && root.message-fields.length > 0: ScrollView {

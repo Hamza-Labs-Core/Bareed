@@ -105,7 +105,7 @@ pub fn file_menu(name: &str, risky: bool) -> Vec<SharedString> {
     let viewable = crate::viewers::viewable(name);
     [
         ("Preview", viewable),
-        ("Open", !risky),
+        ("Open", !risky || matches!(crate::attachments::extension(name).as_str(), "eml" | "msg")),
         ("Quick print", viewable),
         ("Print", viewable),
         ("Save as", true),
@@ -12243,8 +12243,49 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn import_mail(&self, path: std::path::PathBuf, ui: &Desktop) {
+        let failure = crate::i18n::tr("Cannot import this message into the selected folder.");
+        if self.section != "Mail"
+            || self.in_virtual_folder()
+            || !self.current().folders.iter().any(|f| f.0 == self.folder)
+        {
+            ui.set_status(failure.into());
+            return;
+        }
+        let Some(store) = crate::DB.with(|db| db.borrow().clone()) else {
+            return;
+        };
+        let account = self.current().id.clone();
+        let folder = self.folder.clone();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let ok = crate::jobs::import_mail(&store, &account, &folder, &path).is_ok();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if ok {
+                    crate::with_state(|w| {
+                        let _ = w.refresh(&ui);
+                    });
+                }
+                ui.set_status(
+                    if ok {
+                        crate::i18n::tr("Message imported locally.")
+                    } else {
+                        crate::i18n::tr("Cannot import this message into the selected folder.")
+                    }
+                    .into(),
+                );
+            });
+        });
+    }
+
+    pub(crate) fn mail_link(&mut self, link: &str, ui: &Desktop) -> Result<()> {
+        let draft = crate::mail_files::parse(link).ok_or(crate::i18n::tr("Invalid mail link."))?;
+        self.open_compose_action("Mail link", String::new(), draft, ui)?;
+        Ok(())
+    }
+
     fn compose_sender(&self, action: &str) -> &Account {
-        if action == "Compose" {
+        if matches!(action, "Compose" | "Mail link") {
             if let Some(sender) = self.accounts.iter().find(|a| a.id == a.mailboxes.sender) {
                 return sender;
             }
@@ -12265,6 +12306,7 @@ impl Workspace {
             String::new()
         };
         self.draft_base = match action {
+            "Mail link" => json!({"cc":v["cc"],"bcc":v["bcc"]}),
             "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
             "Reply all" => {
                 let (_, cc) = reply_all(&v, &self.current().email);
@@ -12289,6 +12331,7 @@ impl Workspace {
         };
         let (to, subject, body) = match action {
             "Compose" => (val(&v, "/contactRecipient"), String::new(), String::new()),
+            "Mail link" => (val(&v, "/to"), val(&v, "/subject"), val(&v, "/body")),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
                 // into a different valid address).
@@ -18281,6 +18324,31 @@ mod view_tests {
             v.w.submit("Apply", &v.ui).unwrap().unwrap()["body"]["preview"],
             preview["preview"]
         );
+    }
+
+    #[test]
+    fn mail_link_is_an_editable_unsent_draft() {
+        for rtl in [false, true] {
+            let mut v = View::new(false, &[]);
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            assert!(v.w.mail_link("mailto:?subject=%0dBcc:bad", &v.ui).is_err());
+            assert!(v.ui.get_form().is_empty());
+            v.w.mail_link(
+                "mailto:a@example.org?cc=c@example.org&bcc=b@example.org&subject=%D9%85%20123&body=Hello%0Aworld",
+                &v.ui,
+            )
+            .unwrap();
+            assert_eq!(v.ui.get_form(), "New message");
+            for (i, wanted) in ["a@example.org", "c@example.org", "b@example.org", "\u{645} 123"]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(v.ui.get_fields().row_data(i).unwrap().value.as_str(), *wanted);
+            }
+            assert!(v.w.editing.is_empty());
+            assert!(v.w.compose_files.is_empty());
+        }
     }
 
     struct View {

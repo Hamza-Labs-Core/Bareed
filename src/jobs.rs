@@ -805,11 +805,44 @@ fn read_source(s: &Store, config: &Value, remote: &str, cancel: Option<&crate::m
     }
 }
 
+pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::path::Path) -> Result<()> {
+    use base64::Engine as _;
+    let bytes = crate::mail_files::read(path)?;
+    let parsed = mail_parser::MessageParser::default()
+        .parse(&bytes)
+        .ok_or(crate::i18n::tr("Invalid mail file"))?;
+    if parsed.subject().is_none() && parsed.from().is_none() && parsed.to().is_none() {
+        return Err(crate::i18n::tr("Invalid mail file").into());
+    }
+    let date = parsed
+        .date()
+        .and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0))
+        .unwrap_or_else(chrono::Utc::now);
+    let mut message = crate::provider::mime::read(&bytes, date.fixed_offset());
+    message["folder"] = json!(folder);
+    message["isRead"] = json!(true);
+    message["importedSource"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    if !s
+        .accounts()?
+        .iter()
+        .any(|a| a.id == account && a.folders.iter().any(|f| f.0 == folder))
+    {
+        return Err(crate::i18n::tr("Folder unavailable").into());
+    }
+    s.import_mail(account, message)
+}
+
 pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Result<crate::message_view::Source> {
     use crate::message_view::Source;
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     let message = s.record(account, "Mail", id)?;
+    if let Some(raw) = message["importedSource"].as_str() {
+        use base64::Engine as _;
+        return Ok(Source::new(base64::engine::general_purpose::STANDARD.decode(raw)?));
+    }
     let config = s.config(account)?;
     let remote = val(&message, "/remote");
     if remote.trim().is_empty() || config["provider"] == "sample" {

@@ -2011,6 +2011,15 @@ fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
             }
         };
         let Some(id) = target_id else {
+            if let winit::event::WindowEvent::DroppedFile(path) = event {
+                if let Some(ui) = main_ui().filter(|ui| ui.get_form().is_empty()) {
+                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
+                        crate::with_state(|w| w.import_mail(path.clone(), &ui));
+                    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("msg")) {
+                        crate::viewer_pane::external(path.clone());
+                    }
+                }
+            }
             return EventResult::Propagate;
         };
         let windowed = session_override.is_some();

@@ -14549,6 +14549,16 @@ impl Store {
         self.flush_batch_ctx(&tx, &mut ctx)?;
         self.commit(tx)
     }
+    pub(crate) fn import_mail(&self, account: &str, mut msg: Value) -> Result<()> {
+        let id = format!("import-{}", uuid::Uuid::new_v4());
+        msg["id"] = json!(id);
+        let tx = self.tx();
+        let mut ctx = WriteBatchCtx::default();
+        self.write_mail_with(&tx, account, &id, None, &msg, &mut ctx)?;
+        self.flush_batch_ctx(&tx, &mut ctx)?;
+        self.commit(tx)
+    }
+
     /// Stores many new messages, a transaction per thousand, for large fixtures.
     #[cfg(test)]
     pub fn ingest_many(&self, account: &str, messages: Vec<(String, Value)>) -> Result<()> {

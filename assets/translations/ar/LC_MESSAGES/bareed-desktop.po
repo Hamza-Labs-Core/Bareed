@@ -10438,6 +10438,102 @@ msgstr "حُدّثت الرسالة"
 msgid "Could not update the message."
 msgstr "تعذّر تحديث الرسالة."
 
+msgid "Invalid mail link."
+msgstr "رابط البريد غير صالح."
+
+msgid "Cannot save message."
+msgstr "تعذر حفظ الرسالة."
+
+msgid "Cannot import this message into the selected folder."
+msgstr "تعذر استيراد هذه الرسالة إلى المجلد المحدد."
+
+msgid "Message imported locally."
+msgstr "تم استيراد الرسالة محليًا."
+
+msgid "Save as"
+msgstr "حفظ باسم"
+
+msgid "Save as EML, MSG, text, HTML or PDF"
+msgstr "حفظ بتنسيق EML أو MSG أو نص أو HTML أو PDF"
+
+msgid "Confirm removal of {}"
+msgstr "تأكيد إزالة {}"
+
+msgid "Invalid mail file"
+msgstr "ملف البريد غير صالح"
+
+msgid "Folder unavailable"
+msgstr "المجلد غير متاح"
+
+msgid "Invalid mail request"
+msgstr "طلب البريد غير صالح"
+
+msgid "Cannot deliver mail request"
+msgstr "تعذّر تمرير طلب البريد إلى التطبيق"
+
+msgid "Missing mail request"
+msgstr "طلب البريد مفقود"
+
+msgid "Mail file too large"
+msgstr "ملف البريد كبير جدًا"
+
+msgid "Missing profile"
+msgstr "ملف التعريف مفقود"
+
+msgid "Mail handoff unavailable"
+msgstr "تمرير طلب البريد غير متاح"
+
+msgid "Too many recipients"
+msgstr "عدد المستلمين كبير جدًا"
+
+msgid "Too many files"
+msgstr "عدد الملفات كبير جدًا"
+
+msgid "Message too large"
+msgstr "الرسالة كبيرة جدًا"
+
+msgid "Incomplete print"
+msgstr "لم تكتمل الطباعة"
+
+msgid "Cannot encode page"
+msgstr "تعذّر ترميز الصفحة"
+
+msgid "Invalid message"
+msgstr "الرسالة غير صالحة"
+
+msgid "Invalid format"
+msgstr "التنسيق غير صالح"
+
+msgid "No message"
+msgstr "لا توجد رسالة"
+
+msgid "OLE unavailable"
+msgstr "خدمة OLE غير متاحة"
+
+msgid "Unknown shell item"
+msgstr "عنصر غير معروف في واجهة النظام"
+
+msgid "Cannot drag message"
+msgstr "تعذّر سحب الرسالة"
+
+msgid "Drag failed"
+msgstr "فشل السحب"
+
+msgid "Missing system directory"
+msgstr "مجلد النظام مفقود"
+
+msgid "Registration failed"
+msgstr "فشل التسجيل"
+
+msgid "No data directory"
+msgstr "لا يوجد مجلد للبيانات"
+
+msgid "Invalid executable"
+msgstr "الملف التنفيذي غير صالح"
+
+msgid "Unsupported path"
+msgstr "المسار غير مدعوم"
+
 msgid "Outlook on the web"
 msgstr "Outlook على الويب"
 
