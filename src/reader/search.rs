@@ -159,3 +159,81 @@ fn one(
     }
     Ok(Some((rows, missing)))
 }
+
+/// Auxiliary results travel with the list generation so a stale reply cannot
+/// replace the people or sync state of a newer query.
+#[derive(Default)]
+pub struct Summary {
+    pub missing: Missing,
+    pub partial: bool,
+    pub people: Vec<(String, String)>,
+}
+
+pub fn summary(
+    store: &Store,
+    accounts: &[Account],
+    ask: &Ask,
+    missing: Missing,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Summary> {
+    let mut result = Summary {
+        missing,
+        ..Default::default()
+    };
+    let mut filter = crate::search::parse(ask.query)?;
+    let folder_name = filter.folder.clone();
+    let words = std::mem::take(&mut filter.words);
+    let name = std::mem::take(&mut filter.raw_indexed).join(" ");
+    let find_people = ask.page == 0 && !words.is_empty() && name.chars().count() >= 2 && filter == Default::default();
+    let mut seen = std::collections::HashSet::new();
+    for account in accounts
+        .iter()
+        .filter(|a| ask.reach == Reach::Everywhere || a.id == ask.account)
+    {
+        if cancelled() {
+            break;
+        }
+        if !result.partial {
+            let folders = match folder_name.as_deref() {
+                Some(name) => crate::search::folder_named(&account.folders, name)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                None if ask.reach == Reach::Folder && !ask.label => vec![ask.folder.to_owned()],
+                None if ask.reach == Reach::Below && !ask.label => {
+                    crate::rules::folder_and_below(&store.config(&account.id)?, ask.folder)
+                }
+                None if matches!(ask.reach, Reach::Mailbox | Reach::Everywhere) => account
+                    .folders
+                    .iter()
+                    .filter(|f| crate::store::physical_folder(&f.2, f.3))
+                    .map(|f| f.0.clone())
+                    .collect(),
+                _ => vec![],
+            };
+            for id in folders {
+                if cancelled() {
+                    break;
+                }
+                if !id.starts_with('@') && store.folder_search_partial(&account.id, &account.provider, &id)? {
+                    result.partial = true;
+                    break;
+                }
+            }
+        }
+        // A plain name or address can also match a contact with no mail.
+        // Never turn an operator or a negative term into a contact lookup.
+        if find_people && result.people.len() < 5 {
+            for (name, address, _) in store.autocomplete_people_with_eligibility(&account.id, &name, 5)? {
+                if seen.insert(address.to_lowercase()) {
+                    result.people.push((name, address));
+                    if result.people.len() == 5 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    tracing::debug!(scope = ?ask.reach, partial = result.partial, people = result.people.len(), "Local mail search");
+    Ok(result)
+}
