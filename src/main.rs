@@ -32,6 +32,7 @@ mod junk;
 mod keyboard_layout;
 mod leaving;
 mod list_sort;
+mod login;
 mod lookalike;
 mod physical_key;
 mod pictures;
@@ -298,6 +299,19 @@ fn share(ui: &Desktop, shared: Option<&maktab_kit::shared::Store>, choice: makta
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
+    if action == "close" {
+        // Only our title bar requests the tray. Posting WM_CLOSE here would
+        // make the button indistinguishable from CloseMainWindow.
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = weak.upgrade() {
+                leaving::user_closes();
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+        return;
+    }
     let binding = ui.window().window_handle();
     let Ok(handle) = binding.window_handle() else {
         return;
@@ -309,9 +323,6 @@ fn chrome(ui: &Desktop, action: &str) {
     match action {
         "minimize" => ui.window().set_minimized(true),
         "maximize" => snap::toggle_maximize(ui),
-        "close" => unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        },
         name => {
             let mode = if name == "drag" {
                 HTCAPTION
@@ -949,15 +960,45 @@ fn wire_quit(ui: &Desktop) {
         let weak = weak.clone();
         Timer::single_shot(Duration::ZERO, move || {
             if let Some(ui) = weak.upgrade() {
-                leaving::user_closes();
-                ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                leaving::request_exit(&ui);
             }
         });
     });
 }
 
+fn tray_ready() -> bool {
+    #[cfg(windows)]
+    {
+        tray::ready()
+    }
+    #[cfg(unix)]
+    {
+        unix::TRAY_READY.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+// Keep Slint's window and native handle alive for timers, shutdown and tray events.
+fn close_to_tray(ui: &Desktop) {
+    if tray_ready()
+        && ui
+            .window()
+            .with_winit_window(|w| w.set_visible(false))
+            .is_some()
+    {
+        ui.set_in_tray(true);
+        tracing::debug!("window hidden in tray");
+    } else {
+        ui.set_status(
+            i18n::tr("Tray unavailable. Bareed stays open. Choose Exit in Settings to quit.")
+                .into(),
+        );
+    }
+}
+
 /// A question in the main window must not stay behind a draft's own window.
 fn bring_forward(ui: &Desktop) {
+    ui.set_in_tray(false);
+    let _ = ui.window().with_winit_window(|w| w.set_visible(true));
     ui.window().set_minimized(false);
     let _ = ui.window().with_winit_window(|win| win.focus_window());
 }
@@ -2893,7 +2934,22 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let theme = store.theme()?;
             let _ = save_theme_hint(&resolved_root, &theme);
             let seen = store.shared_seen()?;
-            let sync = (store.sync_minutes()?, store.connection_policy()?);
+            let _ = store.review_before.set(chrono::Utc::now().timestamp());
+            let mut missed = Vec::new();
+            for account in &accounts {
+                match timed::missed(&store, &account.id) {
+                    Ok(true) => missed.push(account.id.clone()),
+                    Ok(false) => (),
+                    Err(_) => tracing::warn!("could not inspect scheduled mail at startup"),
+                }
+            }
+            let startup = (
+                store.sync_minutes()?,
+                store.connection_policy()?,
+                store.startup_folder().unwrap_or_default(),
+                login::enabled(),
+                missed,
+            );
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let recent_searches: std::collections::HashMap<_, _> =
@@ -2935,7 +2991,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 theme,
                 dark,
                 (
-                    sync,
+                    startup,
                     conversations,
                     focused,
                     cal_view,
@@ -2970,7 +3026,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 theme,
                 system_dark,
                 (
-                    sync,
+                    startup,
                     conversations,
                     focused,
                     (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
@@ -2996,11 +3052,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 follow_look(&ui, shared, kept, cli_lang_for_open.clone(), follower_tx);
                 // Nothing is listed yet that has to be drawn again.
                 RETRANSLATE.set(false);
-                ui.set_sync_minutes(sync.0);
-                connectivity::POLICY.set(sync.1);
-                ui.set_work_offline(sync.1 & 1 != 0);
-                ui.set_reduced_data(sync.1 & 2 != 0);
-                ui.set_history_months(i32::from(sync.1 >> 2));
+                let (sync, policy, startup, login, missed) = startup;
+                ui.set_launch_at_login(login);
+                ui.set_sync_minutes(sync);
+                connectivity::POLICY.set(policy);
+                ui.set_work_offline(policy & 1 != 0);
+                ui.set_reduced_data(policy & 2 != 0);
+                ui.set_history_months(i32::from(policy >> 2));
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
@@ -3157,7 +3215,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         match next {
                             Ok((mode, _pending)) => {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
-                                let saved = if let Some(n) = mode.strip_prefix("connection:") {
+                                let saved = if let Some(value) = mode.strip_prefix("startup-folder:") {
+                                    serde_json::from_str::<(String, String)>(value)
+                                        .map_err(|_| i18n::tr("Could not save the startup folder.").into())
+                                        .and_then(|(a, f)| settings_store.set_startup_folder(&a, &f))
+                                } else if let Some(value) = mode.strip_prefix("login:") {
+                                    let on = value == "true";
+                                    let result = login::set(on);
+                                    let enabled = login::enabled();
+                                    let _ = settings_ui.upgrade_in_event_loop(move |ui| {
+                                        ui.set_launch_at_login(enabled);
+                                        ui.set_login_pending(false);
+                                    });
+                                    result
+                                } else if let Some(n) = mode.strip_prefix("connection:") {
                                     n.parse()
                                         .map_err(|_| i18n::tr("Invalid connection settings").into())
                                         .and_then(|n| settings_store.set_connection_policy(n))
@@ -3433,9 +3504,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             }
                         }
                         w.folder_sort = folder_sort;
+                        if let Some((account, folder)) = startup {
+                            if let Some(name) = w.startup_folder(&account, &folder) {
+                                ui.set_startup_folder(name.into());
+                            }
+                        }
                         w.load_pending_undo_sends(pending_undo_sends, chrono::Utc::now(), &ui);
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
+                        if let Some(account) = missed.first() {
+                            tracing::info!(accounts = missed.len(), "holding missed local schedules for review");
+                            let _ = w.startup_folder(account, "@scheduled");
+                            ui.set_status(i18n::tr1("Review missed sends in Scheduled before sending. Mailboxes affected: {}.", &missed.len()).into());
+                        }
                         let _ = w.refresh(&ui);
+                        ui.set_background_enabled(true);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
                         DB.with(|s| *s.borrow_mut() = Some(store));
                         update::bind(&ui, installed, resolved_root, update_failed);
@@ -3535,6 +3617,44 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 }
             }
             queued
+        }
+    });
+    ui.on_toggle_login({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if theme_tx
+                    .send(format!("login:{}", !ui.get_launch_at_login()))
+                    .is_ok()
+                {
+                    ui.set_login_pending(true);
+                } else {
+                    ui.set_status(i18n::tr("Could not change launch at sign-in.").into());
+                }
+            }
+        }
+    });
+    ui.on_use_current_folder({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move || {
+            use slint::Model;
+            let Some(ui) = weak.upgrade() else { return };
+            let id = ui.get_current_folder();
+            let Some(folder) = ui.get_folders().iter().find(|f| f.id == id) else {
+                ui.set_status(i18n::tr("Choose a mail folder first.").into());
+                return;
+            };
+            with_state(|w| {
+                let value = json!([w.current().id, id.as_str()]);
+                if theme_tx.send(format!("startup-folder:{value}")).is_ok() {
+                    ui.set_startup_folder(folder.name.clone());
+                    ui.set_status(i18n::tr1("Startup folder: {}", &folder.name).into());
+                } else {
+                    ui.set_status(i18n::tr("Could not save the startup folder.").into());
+                }
+            });
         }
     });
     let reconnect = Rc::new(Cell::new(false));
@@ -5221,6 +5341,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let recents_tx = theme_tx.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
+                if ui.get_in_tray() && !tray_ready() {
+                    bring_forward(&ui);
+                }
                 DB.with(|d| {
                     let db = d.borrow();
                     let Some(store) = db.as_ref() else { return };
@@ -5532,7 +5655,7 @@ pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> Strin
             if provider == "outlook" {
                 i18n::tr("Scheduled with Microsoft.").to_owned()
             } else {
-                i18n::tr("Scheduled. If Bareed is closed, it will send on next start.").to_owned()
+                i18n::tr("Keep Bareed running on this device. Missed sends wait for review in Scheduled.").to_owned()
             }
         }
         "schedule-change" if v["sent"] == true => {

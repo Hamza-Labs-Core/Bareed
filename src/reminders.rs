@@ -1,5 +1,5 @@
-//! Event reminders. The schedule is pure data worked out from stored events;
-//! a background thread wakes when the next reminder is due or calendar data
+//! Reminders for calendar events, tasks and flagged mail.
+//! A background thread wakes when the next reminder is due or calendar data
 //! changes, raises the notification and only then records it, so a restart
 //! never loses a reminder and at worst shows one twice.
 use crate::{calendar, store::val, Result};
@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// One event's reminder.
+/// One scheduled reminder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Due {
     /// Names this reminder: account, event, start and lead time. Moving the
@@ -153,18 +153,24 @@ impl Backend for crate::store::Store {
             .collect();
         let silent = self.silent_calendars(account)?;
         // Events kept on this computer have no calendar of their own to name.
-        if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
-            return Ok(vec![]);
-        }
-        let mut list = account_reminders(&Local, account, &events, &silent);
+        let mut due = if account == calendar::LOCAL && silent.contains(crate::store::local::CALENDAR) {
+            vec![]
+        } else {
+            account_reminders(&Local, account, &events, &silent)
+        };
+        due.extend(
+            self.task_values(account, &|| false)?
+                .iter()
+                .filter_map(|v| crate::store::tasks::reminder(account, v)),
+        );
         let pending = self.snoozes(account)?;
-        for d in &mut list {
+        for d in &mut due {
             if let Some((key, at)) = pending.get(&d.key) {
                 d.key.clone_from(key);
                 d.at = *at;
             }
         }
-        Ok(list)
+        Ok(due)
     }
     fn reminded(&self, account: &str) -> Result<HashSet<String>> {
         crate::store::Store::reminded(self, account)

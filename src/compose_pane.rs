@@ -1719,7 +1719,7 @@ fn with_session<R>(id: u64, f: impl FnOnce(&mut DraftSession) -> R) -> Option<R>
     })
 }
 
-fn main_ui() -> Option<Desktop> {
+pub(crate) fn main_ui() -> Option<Desktop> {
     HOST.with(|h| h.borrow().as_ref().and_then(|host| host.ui.upgrade()))
 }
 
@@ -1923,23 +1923,29 @@ pub fn uninstall_for_test() {
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
 }
 
+fn note_main_window_event(event: &winit::event::WindowEvent) {
+    // Windows delivers WM_CLOSE here, including CloseMainWindow from
+    // update automation. Leave it on the ordinary shutdown path.
+    #[cfg(unix)]
+    if matches!(event, winit::event::WindowEvent::CloseRequested) {
+        crate::leaving::user_closes();
+    }
+    // Alt+Tab takes the Tab, so the ribbon may see only Alt being released.
+    if matches!(event, winit::event::WindowEvent::Focused(false)) {
+        if let Some(ui) = main_ui() {
+            ui.set_key_tips(false);
+        }
+    }
+}
+
 /// Installs OS drag-and-drop (`DroppedFile`, `HoveredFile`) and IME (`WindowEvent::Ime`)
 /// hooks on either the main `Desktop` window (`session_override == None`) or a popped-out
 /// `ComposeWindow` (`session_override == Some(id)`).
 fn install_winit_hooks(window: &slint::Window, session_override: Option<u64>) {
     window.on_winit_window_event(move |_win, event| {
         crate::physical_key::note(event);
-        if session_override.is_none() && matches!(event, winit::event::WindowEvent::CloseRequested)
-        {
-            crate::leaving::user_closes();
-        }
-        // Alt+Tab: the system keeps the Tab, and Alt alone seems to be let go.
-        // The ribbon letters that shows must not wait for the user to come back.
-        if session_override.is_none() && matches!(event, winit::event::WindowEvent::Focused(false))
-        {
-            if let Some(ui) = main_ui() {
-                ui.set_key_tips(false);
-            }
+        if session_override.is_none() {
+            note_main_window_event(event);
         }
         let target_id = match session_override {
             Some(id) => Some(id),
@@ -6254,7 +6260,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             schedule_preset: s.schedule_preset.as_str().into(),
             schedule_custom: s.schedule_custom.as_str().into(),
             schedule_note: if s.scheduling && s.provider != "outlook" {
-                i18n::tr("Keep Bareed open to send on time. Otherwise it sends on next start.")
+                i18n::tr("Keep Bareed running on this device. Missed sends wait for review in Scheduled.")
                     .into()
             } else {
                 SharedString::default()

@@ -30,6 +30,7 @@ mod jobs;
 mod junk;
 mod keyboard_layout;
 mod list_sort;
+mod login;
 mod lookalike;
 mod mail_files;
 mod message_view;
