@@ -103,6 +103,14 @@ export struct ComposeView {
     // A signature is being written, not a message.
     signature: bool,
     title: string,
+    delivery-supported: bool,
+    senders: [string],
+    sender-index: int,
+    message-reply-to: string,
+    importance-index: int,
+    sensitivity-index: int,
+    read-receipt: bool,
+    delivery-receipt: bool,
     account-label: string,
     can-switch-account: bool,
     // The account could be chosen when the draft was opened: its row keeps its height.
@@ -676,6 +684,9 @@ export component ComposePane inherits Rectangle {
         root.focus-body();
     }
     // Whether one of the other fields is being typed in.
+    property <bool> delivery-open: false;
+    property <int> delivery-session: root.view.session-id;
+    changed delivery-session => { root.delivery-open = false; }
     property <bool> subject-focused: false;
     property <bool> schedule-focused: false;
     property <bool> link-focused: false;
@@ -917,6 +928,11 @@ export component ComposePane inherits Rectangle {
                     if (root.in-a-field) { root.question-focus += 1; return accept; }
                     return reject;
                 }
+                return accept;
+            }
+            if (root.view.delivery-supported && !root.view.signature && !root.locked
+                && e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && (e.text == "d" || e.text == "D" || Keys.latin(e.text) == "d")) {
+                if (!e.repeat) { root.delivery-open = !root.delivery-open; if (!root.delivery-open) { root.back-to-text(); } }
                 return accept;
             }
             if (e.text == Key.Return && e.modifiers.control && !e.modifiers.alt) {
@@ -1294,6 +1310,62 @@ export component ComposePane inherits Rectangle {
                     font-size: 11.5px;
                 }
 
+                if !root.view.signature && root.view.delivery-supported: FlexboxLayout {
+                    flex-direction: Dir.row; spacing: 6px; height: 30px;
+                    if root.view.senders.length > 1 || root.view.sender-index < 0: DropDown {
+                        label: @tr("From"); model: root.view.senders; index: root.view.sender-index;
+                        enabled: !root.locked;
+                        picked(i, _) => { root.field-edited("deliveryFrom", "" + i); }
+                    }
+                    Action {
+                        text: root.delivery-open ? @tr("Hide delivery options") : @tr("Delivery options");
+                        enabled: !root.locked;
+                        trigger => { root.delivery-open = !root.delivery-open; }
+                    }
+                }
+                if !root.view.signature && root.view.delivery-supported && root.delivery-open: VerticalLayout {
+                    spacing: 5px;
+                    LineEdit {
+                        init => { self.focus(); }
+                        accessible-label: @tr("Reply-To for this message");
+                        placeholder-text: @tr("Reply-To for this message");
+                        read-only: root.locked;
+                        property <string> shown: root.view.message-reply-to;
+                        text: self.shown;
+                        changed shown => { if (self.text != self.shown) { self.text = self.shown; } }
+                        edited(s) => { root.field-edited("messageReplyTo", s); }
+                    }
+                    FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 30px;
+                        DropDown {
+                            label: @tr("Importance"); enabled: !root.locked;
+                            model: [@tr("Normal importance"), @tr("High importance"), @tr("Low importance")];
+                            index: root.view.importance-index;
+                            picked(i, _) => { root.field-edited("messageImportance", "" + i); }
+                        }
+                        DropDown {
+                            label: @tr("Sensitivity"); enabled: !root.locked;
+                            model: [@tr("Normal sensitivity"), @tr("Personal"), @tr("Private"), @tr("Confidential")];
+                            index: root.view.sensitivity-index;
+                            picked(i, _) => { root.field-edited("messageSensitivity", "" + i); }
+                        }
+                    }
+                    FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 30px;
+                        DropDown {
+                            label: @tr("Read receipt"); enabled: !root.locked;
+                            model: [@tr("No read receipt"), @tr("Request read receipt")];
+                            index: root.view.read-receipt ? 1 : 0;
+                            picked(i, _) => { root.field-edited("isReadReceiptRequested", "" + i); }
+                        }
+                        DropDown {
+                            label: @tr("Delivery receipt"); enabled: !root.locked;
+                            model: [@tr("No delivery receipt"), @tr("Request delivery receipt")];
+                            index: root.view.delivery-receipt ? 1 : 0;
+                            picked(i, _) => { root.field-edited("isDeliveryReceiptRequested", "" + i); }
+                        }
+                    }
+                }
                 if !root.view.signature: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;
                     Label { text: @tr("To"); color: Colors.muted; width: 66px; font-weight: 500; }
@@ -2082,6 +2154,9 @@ export component ComposePane inherits Rectangle {
                 x: 12px;
                 width: parent.width - 24px;
                 height: parent.height;
+                accessible-role: text;
+                accessible-label: root.view.status;
+                accessible-live-region: polite;
                 text: root.view.status;
                 color: Colors.muted;
                 font-size: 12px;

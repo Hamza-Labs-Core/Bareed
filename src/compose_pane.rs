@@ -523,6 +523,7 @@ impl DraftLifecycle {
 #[derive(Clone, Debug)]
 pub struct ComposeAccountChoice {
     pub id: String,
+    pub senders: Vec<String>,
     #[allow(dead_code)]
     pub email: String,
     pub label: String,
@@ -1447,6 +1448,15 @@ impl DraftSession {
             self.unsigned = true;
         }
         self.drop_copies();
+        if let Some(fields) = self.draft_base.as_object_mut() {
+            fields.remove("deliveryFrom");
+            fields.remove("messageReplyTo");
+            if !matches!(next.provider.as_str(), "imap" | "outlook") {
+                for key in ["messageImportance", "messageSensitivity", "isReadReceiptRequested", "isDeliveryReceiptRequested"] {
+                    fields.remove(key);
+                }
+            }
+        }
         self.account = next.id;
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
@@ -3540,6 +3550,18 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
             s.status = i18n::tr("Check the recipients and subject.").to_owned();
             return (SendDecision::AlreadySending, None);
         }
+        if let Some(reply) = s.draft_base["messageReplyTo"].as_str().filter(|v| !v.trim().is_empty()) {
+            if crate::provider::delivery::single(reply).is_none() {
+                s.status = i18n::tr("Enter one reply-to address.").to_owned();
+                return (SendDecision::AlreadySending, None);
+            }
+        }
+        if let Some(from) = s.draft_base["deliveryFrom"].as_str().filter(|v| !v.is_empty()) {
+            if !s.accounts.iter().any(|a| a.id == s.account && a.senders.iter().any(|v| v.eq_ignore_ascii_case(from))) {
+                s.status = i18n::tr("Choose an authorized From address.").to_owned();
+                return (SendDecision::AlreadySending, None);
+            }
+        }
         // Pre-send risky-reply / external / missing-attachment guard (#77).
         let split_addrs = |raw: &str| -> Vec<String> {
             raw.split([',', ';'])
@@ -4074,6 +4096,23 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 }
                 refresh_avatars = true;
             }
+            "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
+                let index = value.parse::<usize>().unwrap_or_default();
+                let selected = match field {
+                    "deliveryFrom" => {
+                        let Some(address) = s.accounts.iter().find(|a| a.id == s.account).and_then(|a| a.senders.get(index)) else {return};
+                        json!(if index == 0 { "" } else { address.as_str() })
+                    }
+                    "messageImportance" => json!(["normal","high","low"].get(index)),
+                    "messageSensitivity" => json!(["Normal","Personal","Private","Company-Confidential"].get(index)),
+                    "messageReplyTo" => json!(value),
+                    _ => json!(index == 1),
+                };
+                if !s.draft_base.is_object() {s.draft_base=json!({});}
+                s.draft_base[field] = selected;
+                s.mark_dirty();
+                tracing::debug!("Message delivery option changed");
+            }
             "subject" => {
                 s.subject = value.to_owned();
                 s.mark_dirty();
@@ -4232,9 +4271,13 @@ fn handle_pick_autocomplete(id: u64, field_idx: usize, address: &str) {
             return false;
         }
         let combined = s.combined_recipient(field_idx);
+        let peers: Vec<_> = (0..3)
+            .filter(|i| *i != field_idx)
+            .map(|i| s.combined_recipient(i))
+            .collect();
         let Some(next) = s
             .recipients
-            .pick_autocomplete(field_idx, &combined, address)
+            .pick_autocomplete(field_idx, &combined, address, &peers)
         else {
             return false;
         };
@@ -5602,6 +5645,7 @@ pub(crate) fn pop_out_session(id: u64) {
         win.set_dark(ui.get_dark());
         win.set_rtl(ui.get_rtl());
     }
+    win.global::<crate::Keys>().on_latin(|text| crate::keyboard_layout::normalize_shortcut_key(&text).into());
     crate::drop_down::install(&win.global::<crate::DropDownKeys>());
     // Quit closes the main window, which asks about every draft.
     win.set_app_menu(cfg!(target_os = "macos"));
@@ -6106,12 +6150,24 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 None => (String::new(), 0, 0, 0, 0.0, 0.0, Vec::new()),
             };
 
+        let d = &s.draft_base;
+        let senders = s.accounts.iter().find(|a| a.id == s.account).map(|a| a.senders.as_slice()).unwrap_or_default();
+        let chosen = d["deliveryFrom"].as_str().unwrap_or_default();
+        let sender_index = if chosen.is_empty() {0} else {senders.iter().position(|v| v.eq_ignore_ascii_case(chosen)).map_or(-1, |v| v as i32)};
         let view = ComposeView {
             open: s.window.is_some() || (inline_visible && active_inline == Some(s.id)),
             session_id: s.id as i32,
             windowed: s.window.is_some(),
             signature: s.is_signature(),
             title: s.display_title().into(),
+            delivery_supported: matches!(s.provider.as_str(), "imap" | "outlook"),
+            senders: ModelRc::new(VecModel::from(senders.iter().map(|a| SharedString::from(crate::bidi::safe_address(a))).collect::<Vec<_>>())),
+            sender_index,
+            message_reply_to: d["messageReplyTo"].as_str().unwrap_or_default().into(),
+            importance_index: match d["messageImportance"].as_str(){Some("high")=>1,Some("low")=>2,_=>0},
+            sensitivity_index: match d["messageSensitivity"].as_str(){Some("Personal")=>1,Some("Private")=>2,Some("Company-Confidential")=>3,_=>0},
+            read_receipt: d["isReadReceiptRequested"]==true,
+            delivery_receipt: d["isDeliveryReceiptRequested"]==true,
             account_label: s.account_label.as_str().into(),
             can_switch_account: s.can_switch_account
                 && s.draft_id.is_none()
