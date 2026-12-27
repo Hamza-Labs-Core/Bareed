@@ -8,6 +8,7 @@
 //!
 //! Nothing here loads anything. Pictures arrive from the picture worker
 //! after the policy has decided, attached to the blocks this module made.
+mod assist;
 pub(crate) mod css;
 mod engine;
 #[cfg(test)]
@@ -1382,6 +1383,7 @@ fn drift(old: &crate::BodyBlock, new: &crate::BodyBlock) -> f32 {
 /// Connect the reading pane's width to the layout.
 pub(crate) fn wire(ui: &crate::Desktop) {
     use slint::ComponentHandle;
+    assist::wire(ui);
     let weak = ui.as_weak();
     ui.on_mail_width(move |width| {
         let Some(ui) = weak.upgrade() else { return };
@@ -1486,6 +1488,20 @@ pub(crate) fn wire(ui: &crate::Desktop) {
             }
             items.push("Select all message text".into());
             items.push("Copy message text".into());
+            if !link.is_empty() && !ui.get_junk_message() {
+                items.push("Open link".into());
+            }
+            items.push("Reading tools".into());
+            if ui.get_mail_chosen() {
+                items.extend(
+                    [
+                        "Translate selection",
+                        "Print selection",
+                        "Search selected text",
+                    ]
+                    .map(slint::SharedString::from),
+                );
+            }
             SCREEN.with(|screen| {
                 let mut screen = screen.borrow_mut();
                 screen.active = doc;
@@ -2224,6 +2240,13 @@ fn command(ui: &crate::Desktop, name: &str) {
                 });
             }
         }
+        "Open link" if !ui.get_junk_message() => assist::open_link(ui, &link),
+        "Reading tools" | "Translate selection" | "Print selection" | "Search selected text" => {
+            let selected = chosen
+                .and_then(|(doc, a, b)| Some(mapped(doc)?.0.text(a, b)))
+                .unwrap_or_default();
+            assist::open(ui, name, &selected);
+        }
         "Copy link address" => copy(link),
         "Leave links" => unring(ui),
         "Select all message text" | "Copy message text" => {
@@ -2249,6 +2272,7 @@ fn command(ui: &crate::Desktop, name: &str) {
 /// Another message is opened, or none: nothing of the last one is kept.
 /// Not its place in the pane, and not what was selected in it.
 pub(crate) fn forget(ui: &crate::Desktop) {
+    assist::close(ui);
     forget_inner(ui, false);
 }
 
