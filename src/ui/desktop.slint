@@ -12,7 +12,8 @@ import { Keys } from "keys.slint";
 import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposePane, ComposeWindow } from "compose.slint";
 // The shared chrome of the Maktab suite: the title bar, the menus, the state
 // icons, the tooltip and the icon set are the kit's.
-import { BareedTheme, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
+import { BareedCashmere } from "@maktab_kit/cashmere/bareed.slint";
+import { BareedTheme, BarGraphic, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
 export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
@@ -1232,6 +1233,8 @@ component ReadingStep inherits VerticalLayout {
 }
 
 export component Desktop inherits Window {
+    in property <bool> bar-graphics: !Colors.high-contrast;
+    property <BarGraphic> plain-bar;
     // The app menu of macOS. Without one, Slint adds its own, and its Quit
     // asks nothing.
     in property <bool> app-menu;
@@ -3591,6 +3594,8 @@ export component Desktop inherits Window {
         // The kit's title bar: the logo, the name and the window buttons are
         // its own; the controls between them are Bareed's.
         title-bar := PlainTitleBar {
+            graphic: !root.bar-graphics ? root.plain-bar
+                : BareedTheme.dark ? BareedCashmere.dark : BareedCashmere.light;
             icon: @image-url("../../website/logo-small.svg"); title: @tr("Bareed");
             minimize-text: @tr("Minimize"); maximize-text: @tr("Maximize or restore"); close-text: @tr("Close");
             maximize-hovered: root.maximize-hovered; maximize-pressed: root.maximize-pressed;
@@ -3601,15 +3606,18 @@ export component Desktop inherits Window {
                     root.form-return-tick += 1;
                 }
             }
-            if root.has-account: Action { preserve-focus: root.keys-in-draft; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : @tr("Sync"); show-tip: true; height: 28px;
+            if root.has-account: Action {
+                bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : @tr("Sync"); show-tip: true; height: 28px;
                 hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                 trigger => {
                     if (root.work-offline || root.connection-lost) {
                         root.connection-settings(false, root.reduced-data, root.history-months, true);
                     } else if (!root.syncing) { root.cmd("Refresh"); }
                 } }
-            Label { accessible-role: text; accessible-label: root.sync-state; text: root.sync-state; color: Colors.muted; width: root.mode == "Mail" && root.width < 1100px ? 60px : root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-            if root.profile-loaded && (root.available != "" || root.update-blocked): Action { preserve-focus: root.keys-in-draft;
+            Label { accessible-role: text; accessible-label: root.sync-state; text: root.sync-state;
+                color: title-bar.bar-ink == transparent ? Colors.muted : title-bar.bar-ink; width: root.mode == "Mail" && root.width < 1100px ? 60px : root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
+            if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
+                bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft;
                 ribbon: true; width: self.ribbon-width; height: 28px;
                 icon: Icons.refresh; selected: true;
                 text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
@@ -3622,6 +3630,7 @@ export component Desktop inherits Window {
                 height: 32px; width: Dir.rtl ? 205px : 180px; flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center;
                 spacing: 3px;
                 for tab-label[i] in [@tr("Home"), @tr("View"), @tr("Help")]: Action {
+                    bar-ink: title-bar.bar-ink;
                     height: 28px; min-btn-width: 40px; text: tab-label; checkable: true; checked: root.ribbon-tab == i; selected: self.checked;
                     enabled: !Modal.open;
                     property <int> focus-tick: root.tab-focus-tick;
