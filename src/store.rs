@@ -2361,7 +2361,7 @@ impl Store {
         let v2_done = store.db.get(&search)?.is_some()
             && store.rows(key(&["reindex"])).next().is_none();
         store.search_v2_ready.store(v2_done, Ordering::Release);
-        let body_search = key(&["settings", "search-body-index-v2"]);
+        let body_search = key(&["settings", "search-body-index-v3"]);
         if store.db.get(&body_search)?.is_none()
             && store.rows(key(&["brief"])).next().is_none()
             && store.rows(key(&["body-reindex"])).next().is_none()
@@ -5775,7 +5775,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool> {
         let mut indexed = self.index_bodies_set_aside(cancelled)?;
-        let done = key(&["settings", "search-body-index-v2"]);
+        let done = key(&["settings", "search-body-index-v3"]);
         if self.db.get(&done)?.is_some() {
             let mut audited = false;
             if !self.body_audit_done.load(Ordering::Acquire) {
@@ -5805,7 +5805,7 @@ impl Store {
             self.db.delete(&legacy_done)?;
             self.db.delete(&legacy_cp)?;
         }
-        let checkpoint = key(&["settings", "search-body-index-v2-at"]);
+        let checkpoint = key(&["settings", "search-body-index-v3-at"]);
         let resume = self.db.get(&checkpoint)?;
         let prefix = key(&["brief"]);
         let mut bounds = ReadOptions::default();
@@ -9095,7 +9095,9 @@ impl Store {
             filter
         };
         let mine;
-        let filter = if filter.asks_for_me() && filter.own.is_empty() {
+        let filter = if filter.own.is_empty() && (filter.asks_for_me()
+            || (filter.searches_words() || !filter.bcc.is_empty() || !filter.participants.is_empty())
+                && self.try_config(account)?.is_some()) {
             let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
             let mut asked = filter.clone();
             asked.sent_from(&own);
@@ -9849,11 +9851,17 @@ impl Store {
                         ok = false;
                     } else {
                         let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        let own = f.own.is_empty() || f.own.contains(&address);
+                        let fields: Vec<_> = crate::body_index::mail_fields(m, own)
+                            .iter()
+                            .map(|field| crate::search::normalize(field))
+                            .collect();
                         ok = f.words.iter().all(|w| {
                             title.contains(w)
                                 || sender.contains(w)
                                 || address.contains(w)
                                 || body.contains(w)
+                                || fields.iter().any(|field| field.contains(w))
                                 || in_files(&files, w)
                         }) && f.body.iter().all(|w| body.contains(w));
                     }
@@ -10229,6 +10237,44 @@ impl Store {
         }
         Ok(())
     }
+    pub fn connection_policy(&self) -> Result<u8> {
+        Ok(
+            match self.db.get(key(&["settings", "connection"]))?.as_deref() {
+                Some([v]) if matches!(v >> 2, 0 | 1 | 3 | 12) => *v,
+                _ => 0,
+            },
+        )
+    }
+
+    pub fn set_connection_policy(&self, value: u8) -> Result<()> {
+        self.db.put(key(&["settings", "connection"]), [value])?;
+        Ok(())
+    }
+
+    // A wider window must revisit messages skipped under an earlier cursor.
+    pub fn prepare_history(&self, account: &str, months: u8) -> Result<()> {
+        let k = key(&["history-months", account]);
+        let previous = self
+            .db
+            .get(&k)?
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0);
+        if previous != months {
+            if previous != 0 && (months == 0 || months > previous) {
+                let (cursors, generations) = self.cursors_with_scan_gens(account)?;
+                if let Some(map) = cursors.as_object() {
+                    for folder in map.keys() {
+                        let generation = generations.get(folder).copied().unwrap_or_default();
+                        self.set_scan_if_gen(account, folder, &Value::Null, generation)?;
+                        self.set_cursor(account, folder, &Value::Null)?;
+                    }
+                }
+            }
+            self.db.put(k, [months])?;
+        }
+        Ok(())
+    }
+
     pub fn sync_minutes(&self)->Result<i32>{
         Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {
             Some([v @ (0|1|5|15)])=>*v as i32,_=>1,
@@ -14304,8 +14350,8 @@ impl Store {
         }
         self.db.delete(key(&["settings", "search-body-index"]))?;
         self.db.delete(key(&["settings", "search-body-index-at"]))?;
-        self.db.delete(key(&["settings", "search-body-index-v2"]))?;
-        self.db.delete(key(&["settings", "search-body-index-v2-at"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v3"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v3-at"]))?;
         self.search_body_ready.store(false, Ordering::Release);
         Ok(())
     }
