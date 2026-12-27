@@ -261,7 +261,7 @@ impl Write for Stream {
 
 /// HTTP for Microsoft and autoconfig: no redirects (a token must never follow
 /// one), statuses returned rather than raised, bounded time.
-fn http_config(seconds: u64, https_only: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+pub(crate) fn http_config(seconds: u64, https_only: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .https_only(https_only)
         .http_status_as_error(false)

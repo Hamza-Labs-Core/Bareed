@@ -894,6 +894,10 @@ pub fn forward_file(event: &Value) -> Option<String> {
     render_event(&copy, None, &[], false, Utc::now())
 }
 
+pub(crate) fn calendar_file(event: &Value) -> Option<String> {
+    Some(render_event(event, None, &[], false, Utc::now())?.replace("METHOD:PUBLISH\r\n", ""))
+}
+
 fn render_event(
     event: &Value,
     me: Option<&Person>,
