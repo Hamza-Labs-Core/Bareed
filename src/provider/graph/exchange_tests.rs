@@ -168,7 +168,10 @@ fn voting_round_trips_including_arabic_and_other_properties() {
     assert_eq!(votes::choices(&msg), ["نعم", "No", "Maybe"]);
     let reply = Graph::message(&json!({"voteResponse":"نعم"})).unwrap();
     assert_eq!(votes::response(&reply), "نعم");
-    for bad in ["yes;YES", "yes;", "yes", "yes\n;no"] {
+    // Spaces and line breaks around a choice are trimmed, not sent.
+    let trimmed = Graph::message(&json!({"voting":" Yes\n; No "})).unwrap();
+    assert_eq!(votes::choices(&trimmed), ["Yes", "No"]);
+    for bad in ["yes;YES", "yes;", "yes", "ye\ns;no"] {
         assert!(Graph::message(&json!({"voting":bad})).is_err());
     }
 }
