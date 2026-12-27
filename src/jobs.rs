@@ -6629,6 +6629,10 @@ pub(crate) fn run_with_clock(
                         }
                         value
                     }
+                    "people" if b["contact"].is_object() => {
+                        required(&b["contact"], "/displayName")?;
+                        b["contact"].clone()
+                    }
                     "people" => {
                         json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
                     }
@@ -6854,7 +6858,27 @@ pub(crate) fn run_with_clock(
                         }
                     }
                 }
-                s.save_item(account, &kind, v)?;
+                if kind == "people" && b["mergeSource"].is_object() {
+                    // Never remove a source if the provider dropped any email.
+                    let source = &b["mergeSource"];
+                    let source_id = required(source, "/id")?;
+                    let saved = v["emailAddresses"].as_array().cloned().unwrap_or_default();
+                    let complete = b["contact"]["emailAddresses"].as_array().is_some_and(|emails| {
+                        emails.iter().all(|e| saved.iter().any(|a| {
+                            val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
+                        }))
+                    });
+                    s.save_item(account, &kind, v)?;
+                    if !complete || source_id == val(b, "/id") || s.record(account, "people", &source_id)? != *source {
+                        return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
+                    }
+                    if let Some(c) = provider.as_ref().filter(|_| outlook) {
+                        call(s, c, json!({"op":"organizer","kind":"people","id":source_id,"remove":true}))?;
+                    }
+                    s.remove(account, "people", &source_id)?;
+                } else {
+                    s.save_item(account, &kind, v)?;
+                }
             }
             if let Some(warning) = warning {
                 return Ok(json!({"ok":true,"note":warning}));
