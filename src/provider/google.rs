@@ -409,6 +409,9 @@ fn verified_email(reply: &Value, id: &str) -> Result<String> {
 }
 
 pub fn revoke(config: &Value) {
+    if crate::connectivity::POLICY.paused() {
+        return;
+    }
     if let Some(refresh) = config["oauth"]["refreshToken"].as_str() {
         #[cfg(test)]
         let Some(base) = config["testEnv"]["authority"]

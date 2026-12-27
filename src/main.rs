@@ -13,6 +13,7 @@ mod categories;
 mod compose;
 mod compose_pane;
 mod compose_recipients;
+mod connectivity;
 mod drop_down;
 mod file_search;
 mod focused;
@@ -1553,6 +1554,7 @@ fn workers(
             let sync_busy = op == "sync"
                 && (result.as_ref().is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
                     || result.as_ref().is_ok_and(|v| v["busy"] == true));
+            let offline = op == "sync" && result.as_ref().is_err_and(|e| e.is::<jobs::Offline>());
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -1614,7 +1616,17 @@ fn workers(
                     }
                     if op == "sync" {
                         let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        if offline {
+                            w.sync_offline(&account, &ui);
+                            return;
+                        }
                         w.sync_finished(&account, (!sync_busy).then_some(ok), &ui);
+                        if !sync_busy && w.current().id == account
+                            && (ui.get_status().as_str() == i18n::tr("Reconnecting…")
+                                || ui.get_status().as_str() == i18n::tr("Offline. Choose Reconnect to retry sync."))
+                        {
+                            ui.set_status(ui.get_sync_state());
+                        }
                     }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -1744,7 +1756,7 @@ fn workers(
                     if view == u64::MAX {
                         if let Err(message) = result {
                             // A calendar that keeps failing warns once; Refresh shows it again.
-                            if fresh_failure && w.current().id == account && ui.get_form().is_empty() {
+                            if fresh_failure && !ui.get_work_offline() && w.current().id == account && ui.get_form().is_empty() {
                                 ui.set_status(i18n::tr_str(&message).into());
                             }
                         }
@@ -2871,7 +2883,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let theme = store.theme()?;
             let _ = save_theme_hint(&resolved_root, &theme);
             let seen = store.shared_seen()?;
-            let sync = store.sync_minutes()?;
+            let sync = (store.sync_minutes()?, store.connection_policy()?);
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let recent_searches: std::collections::HashMap<_, _> =
@@ -2973,7 +2985,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 follow_look(&ui, shared, kept, cli_lang_for_open.clone(), follower_tx);
                 // Nothing is listed yet that has to be drawn again.
                 RETRANSLATE.set(false);
-                ui.set_sync_minutes(sync);
+                ui.set_sync_minutes(sync.0);
+                connectivity::POLICY.set(sync.1);
+                ui.set_work_offline(sync.1 & 1 != 0);
+                ui.set_reduced_data(sync.1 & 2 != 0);
+                ui.set_history_months(i32::from(sync.1 >> 2));
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
@@ -3130,7 +3146,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         match next {
                             Ok((mode, _pending)) => {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
-                                let saved = if let Some(n) = mode.strip_prefix("sync:") {
+                                let saved = if let Some(n) = mode.strip_prefix("connection:") {
+                                    n.parse()
+                                        .map_err(|_| i18n::tr("Invalid connection settings").into())
+                                        .and_then(|n| settings_store.set_connection_policy(n))
+                                } else if let Some(n) = mode.strip_prefix("sync:") {
                                     n.parse()
                                         .map_err(|_| i18n::tr("Unsupported sync interval").into())
                                         .and_then(|n| settings_store.set_sync_minutes(n))
@@ -3504,6 +3524,33 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 }
             }
             queued
+        }
+    });
+    let reconnect = Rc::new(Cell::new(false));
+    ui.on_connection_settings({
+        let reconnect = reconnect.clone();
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |paused, reduced, months, retry| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !workspace_available(&ui) || !matches!(months, 0 | 1 | 3 | 12) {
+                return;
+            }
+            let value = u8::from(paused) | (u8::from(reduced) << 1) | ((months as u8) << 2);
+            let resumed = connectivity::POLICY.set(value);
+            tracing::info!(paused, reduced, months, "Connection preferences changed");
+            ui.set_work_offline(paused);
+            ui.set_reduced_data(reduced);
+            ui.set_history_months(months);
+            let _ = theme_tx.send(format!("connection:{value}"));
+            with_state(|w| w.show_sync_state(&ui));
+            if paused {
+                reconnect.set(false);
+                ui.set_status(i18n::tr("Working offline").into());
+            } else if resumed || retry {
+                reconnect.set(true);
+                ui.set_status(i18n::tr("Reconnecting…").into());
+            }
         }
     });
     ui.on_sync_every({
@@ -5180,7 +5227,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         }
                         // Never wait for the worker or read RocksDB on the UI thread.
                         let id = &w.current().id;
-                        if w.is_syncing(id) {
+                        if !ui.get_work_offline() && w.is_syncing(id) {
                             if let Ok(progress) = store.sync_progress.try_lock() {
                                 if let Some((folder, count)) = progress.get(id) {
                                     let name = w
@@ -5200,10 +5247,25 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             w.update_now_line(&ui);
                         }
                         let mut queue = scheduled.borrow_mut();
+                        if ui.get_work_offline() {
+                            return;
+                        }
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
                         let accounts: Vec<(String, String)> =
                             w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        if reconnect.replace(false) {
+                            queue.retain(|(_, request)| request["op"] != "sync");
+                            for (id, _) in &accounts {
+                                if id != calendar::LOCAL {
+                                    store.online.lost(id);
+                                    queue.push_back((
+                                        id.clone(),
+                                        json!({"op":"sync","reconnect":true}),
+                                    ));
+                                }
+                            }
+                        }
                         let idle = queue.is_empty();
                         // Each queued due request is also the pending flag for its
                         // mailbox. Keep it across full channels and coalesce ticks.
@@ -5230,6 +5292,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
                             if syncs && w.is_syncing(account) {
+                                if request["reconnect"] == true {
+                                    break;
+                                }
                                 // The last sync of this mailbox is still running.
                                 queue.pop_front();
                                 continue;
