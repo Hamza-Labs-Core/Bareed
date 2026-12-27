@@ -16618,7 +16618,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
     });
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
-    assert_eq!(provider::graph::SYNC_SCHEMA_VERSION, 2, "unchanged SYNC_FIELDS keeps schema version 2");
+    assert_eq!(provider::graph::SYNC_SCHEMA_VERSION, 3, "read receipt requests require refreshed delta fields");
     let a = outlook_account(&s, &url);
     jobs::execute(&s, &a, json!({"op": "sync"})).unwrap();
     assert!(

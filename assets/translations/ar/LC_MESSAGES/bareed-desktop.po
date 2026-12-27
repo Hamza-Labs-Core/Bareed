@@ -8979,6 +8979,66 @@ msgstr "حدث: {} — {}"
 msgid "All inboxes"
 msgstr "كل صناديق الوارد"
 
+msgid "Ask"
+msgstr "اسألني"
+
+msgid "Never"
+msgstr "أبدًا"
+
+msgid "Always"
+msgstr "دائمًا"
+
+msgid "Respond to read receipt requests"
+msgstr "الرد على طلبات إشعار القراءة"
+
+msgid "Read receipt"
+msgstr "إشعار بالقراءة"
+
+msgid "Tell {} that you read this message?"
+msgstr "هل تريد إبلاغ {} بأنك قرأت هذه الرسالة؟"
+
+msgid "Read receipt submitted."
+msgstr "تم تقديم إشعار القراءة للإرسال."
+
+msgid "No read receipt sent."
+msgstr "لم يُرسل إشعار بالقراءة."
+
+msgid "Your message was displayed."
+msgstr "عُرضت رسالتك."
+
+msgid "Choose an authorized From address."
+msgstr "اختر عنوان مرسِل مصرحًا به."
+
+msgid "Hide delivery options"
+msgstr "إخفاء خيارات التسليم"
+
+msgid "Delivery options"
+msgstr "خيارات التسليم"
+
+msgid "Reply-To for this message"
+msgstr "عنوان الرد لهذه الرسالة"
+
+msgid "Normal importance"
+msgstr "أهمية عادية"
+
+msgid "Normal sensitivity"
+msgstr "حساسية عادية"
+
+msgid "No read receipt"
+msgstr "بدون إشعار قراءة"
+
+msgid "Request read receipt"
+msgstr "طلب إشعار بالقراءة"
+
+msgid "Delivery receipt"
+msgstr "إشعار بالتسليم"
+
+msgid "No delivery receipt"
+msgstr "بدون إشعار تسليم"
+
+msgid "Request delivery receipt"
+msgstr "طلب إشعار بالتسليم"
+
 msgid "bcc"
 msgstr "نسخة مخفية"
 

@@ -74,6 +74,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
         provider: provider.into(),
         accounts: vec![
             ComposeAccountChoice {
+                senders: vec![],
                 id: account.into(),
                 email: format!("{account}@example.test"),
                 label: format!("{account}@example.test"),
@@ -84,6 +85,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 },
             },
             ComposeAccountChoice {
+                senders: vec![],
                 id: "acct2".into(),
                 email: "second@example.test".into(),
                 label: "second@example.test".into(),
@@ -3131,6 +3133,7 @@ fn q1_account_removal_freezes_sessions_refuses_from_switch_and_unfreezes_on_fail
     let mut other = sample_init("other-acct", "sample");
     other.accounts = vec![
         ComposeAccountChoice {
+            senders: vec![],
             id: "other-acct".into(),
             email: "other@example.test".into(),
             label: "other@example.test".into(),
@@ -3138,6 +3141,7 @@ fn q1_account_removal_freezes_sessions_refuses_from_switch_and_unfreezes_on_fail
             signature: crate::signature::Signature::default(),
         },
         ComposeAccountChoice {
+            senders: vec![],
             id: acct.clone(),
             email: "removing@example.test".into(),
             label: "removing@example.test".into(),
@@ -3938,6 +3942,7 @@ fn r5_removing_account_b_removes_it_from_surviving_session_a_from_choices() {
     init_a.account_label = "a@example.test".into();
     init_a.accounts = vec![
         ComposeAccountChoice {
+            senders: vec![],
             id: "acct-a".into(),
             email: "a@example.test".into(),
             label: "a@example.test".into(),
@@ -3945,6 +3950,7 @@ fn r5_removing_account_b_removes_it_from_surviving_session_a_from_choices() {
             signature: crate::signature::Signature::default(),
         },
         ComposeAccountChoice {
+            senders: vec![],
             id: "acct-b".into(),
             email: "b@example.test".into(),
             label: "b@example.test".into(),
@@ -4553,6 +4559,52 @@ fn ctrl_k_check_names_resolves_disambiguates_and_reports_unresolved() {
     with_session(id, |s| {
         assert!(s.status.contains("تعذّر التعرّف على المستلم"));
     });
+}
+
+#[test]
+fn delivery_keyboard_and_arabic_draft_options() {
+    use slint::platform::WindowEvent;
+    use i_slint_backend_testing::ElementHandle;
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    for rtl in [false, true] {
+        if rtl {
+            crate::i18n::set_lang(crate::i18n::Lang::Ar);
+        }
+        let ui = Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        let (_guard, _, _) = install_controlled_host(&ui);
+        let mut init = sample_init("a1", "imap");
+        init.default_rtl = rtl;
+        init.accounts[0].senders = vec!["a1@example.test".into(), "team2@example.test".into()];
+        let id = open_draft(init, None);
+        pop_out_session(id);
+        let win = draft_window(id);
+        win.window().set_size(slint::PhysicalSize::new(900, 800));
+        win.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        for text in [char::from(Key::Control), char::from(Key::Shift), 'd'] {
+            win.window().dispatch_event(WindowEvent::KeyPressed { text: text.to_string().into() });
+        }
+        for text in ['d', char::from(Key::Shift), char::from(Key::Control)] {
+            win.window().dispatch_event(WindowEvent::KeyReleased { text: text.to_string().into() });
+        }
+        slint::platform::update_timers_and_animations();
+        let label = i18n::tr("Reply-To for this message");
+        if rtl { assert!(label.contains("الرد")); }
+        assert!(ElementHandle::find_by_accessible_label(&win, label).next().is_some());
+        handle_field_edited(id, "deliveryFrom", "1");
+        handle_field_edited(id, "messageReplyTo", "reply3@example.test");
+        handle_field_edited(id, "messageImportance", "1");
+        handle_field_edited(id, "messageSensitivity", "2");
+        handle_field_edited(id, "isReadReceiptRequested", "1");
+        let job = with_session(id, |s| s.build_job("send", false, None).0).unwrap();
+        assert_eq!(job["body"]["deliveryFrom"], "team2@example.test");
+        assert_eq!(job["body"]["messageReplyTo"], "reply3@example.test");
+        assert_eq!(job["body"]["messageImportance"], "high");
+        assert_eq!(job["body"]["messageSensitivity"], "Private");
+        assert_eq!(job["body"]["isReadReceiptRequested"], true);
+    }
 }
 
 #[test]

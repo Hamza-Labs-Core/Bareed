@@ -243,6 +243,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "rule-pass",
     "rule-rate",
     "rule-replied",
+    "read-receipt",
     "rule-sent",
     "rule-touch",
     "search",
@@ -927,6 +928,7 @@ pub struct Account {
     pub outbox_count: u64,
     /// The name mail goes out under, and the Reply-To address, if set.
     pub sender_name: String,
+    pub receipt_policy: String,
     pub reply_to: String,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
@@ -3428,6 +3430,7 @@ impl Store {
                 provider_aliases,
                 outbox_count,
                 sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
+                receipt_policy: val(&v, "/receiptPolicy"),
                 reply_to: val(&v, "/replyTo"),
             });
         }
@@ -3840,7 +3843,7 @@ impl Store {
                             next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
                         }
                         // The sender name and Reply-To stay unless the sign-in form names them.
-                        for field in ["displayName", "replyTo"] {
+                        for field in ["displayName", "replyTo", "receiptPolicy"] {
                             if next_cfg.get(field).is_none_or(Value::is_null) && old_cfg[field].is_string() {
                                 next_cfg[field] = old_cfg[field].clone();
                             }
@@ -11064,7 +11067,22 @@ impl Store {
     }
     /// Saves the name an account sends under and its Reply-To address. An
     /// empty name sends from the bare address; an empty Reply-To sends none.
+    #[cfg(test)]
     pub fn set_sender_identity(&self, account: &str, name: &str, reply_to: &str) -> Result<Value> {
+        self.save_identity(account, name, reply_to, "")
+    }
+    pub fn claim_receipt(&self, account: &str, original: &str) -> Result<bool> {
+        let tag = self.keyed_tag(b"read-receipt", original);
+        let k = key(&["read-receipt", account, &tag]);
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&k, true)?.is_some() { return Ok(false); }
+            tx.put(&k, [1u8])?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    pub fn save_identity(&self, account: &str, name: &str, reply_to: &str, policy: &str) -> Result<Value> {
         let name = crate::provider::mime::clean_name(name);
         let reply_to = reply_to.trim().to_owned();
         if !reply_to.is_empty() {
@@ -11081,12 +11099,13 @@ impl Store {
             };
             let mut cfg = self.unpack(&raw)?;
             cfg["displayName"] = json!(name);
+            if matches!(policy, "Ask" | "Never" | "Always") { cfg["receiptPolicy"] = json!(policy); }
             cfg["replyTo"] = json!(reply_to);
             tx.put(&ak, self.pack(&cfg))?;
             self.commit(tx)?;
             Ok(())
         })?;
-        Ok(json!({"displayName":name,"replyTo":reply_to}))
+        Ok(json!({"displayName":name,"replyTo":reply_to,"receiptPolicy":policy}))
     }
     /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
     pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
