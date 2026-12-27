@@ -3,6 +3,7 @@
 //! service and writes newline-delimited JSON events to stdout. It never
 //! opens the mailbox database; the desktop process owns all storage.
 pub mod autoconfig;
+mod address_book;
 pub mod graph;
 pub mod google;
 pub mod imap;
@@ -1200,6 +1201,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     })?;
                     io.emit(&json!({"ok":true}))
                 }
+                "search-directory" => {
+                    if !oauth::has_directory_scope(&config) {
+                        io.refresh(&mut config, true, |c| oauth::directory_access(c, env))?;
+                    }
+                    let directory = graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 5);
+                    let q = val(&data, "/query").replace('\'', "''");
+                    let filter = format!("startswith(displayName,'{q}') or startswith(mail,'{q}')");
+                    let results = directory.req("GET", "/users", &[("$select","displayName,mail"), ("$filter",&filter), ("$top","10")], None)?;
+                    io.emit(&json!({"matches":results["value"]}))
+                }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "copy-message" => {
@@ -1255,6 +1266,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         "imap" | "proton" => {
             if op == "contact-photo" {
                 return fetch_imap_contact_photo(io, &mut config, env, &data);
+            }
+            if data["kind"] == "people" && matches!(op.as_str(), "list-organizer" | "organizer") && crate::contacts::dav(&config) {
+                return address_book::run(io, &config, env, &data)
+                    .map_err(|_| crate::i18n::tr("CardDAV sync failed. Check the address book URL and refresh before editing.").into());
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;

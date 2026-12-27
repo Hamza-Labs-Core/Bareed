@@ -9260,3 +9260,81 @@ msgstr "تعذّر فتح نافذة القراءة."
 
 msgid "Reading and export"
 msgstr "القراءة والتصدير"
+
+msgid "Directory search needs a Microsoft work or school account and directory permission."
+msgstr "يتطلب البحث في الدليل حساب عمل أو مدرسة من Microsoft وإذن الوصول إلى الدليل."
+
+msgid "Enter at least two characters in Search."
+msgstr "أدخل حرفين على الأقل في حقل البحث."
+
+msgid "Directory (read-only) · {}"
+msgstr "الدليل (للقراءة فقط) · {}"
+
+msgid "Read-only directory matches: {}"
+msgstr "نتائج الدليل المطابقة (للقراءة فقط): {}"
+
+msgid "Organization directory (read-only)"
+msgstr "دليل المؤسسة (للقراءة فقط)"
+
+msgid "Check the contact file. Each contact needs a name and an email address."
+msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وعنوان بريد إلكتروني."
+
+msgid "Contact transfer cancelled."
+msgstr "أُلغي نقل جهات الاتصال."
+
+msgid "Could not write the contact file."
+msgstr "تعذّرت كتابة ملف جهات الاتصال."
+
+msgid "Contacts exported: {}"
+msgstr "جهات الاتصال المُصدّرة: {}"
+
+msgid "Contact files"
+msgstr "ملفات جهات الاتصال"
+
+msgid "Could not read the contact file as UTF-8."
+msgstr "تعذّرت قراءة ملف جهات الاتصال بترميز UTF-8."
+
+msgid "Import {} contacts into this account? Duplicates skipped: {}"
+msgstr "هل تريد استيراد {} من جهات الاتصال إلى هذا الحساب؟ عدد التكرارات التي سيجري تخطيها: {}"
+
+msgid "New contacts"
+msgstr "جهات الاتصال الجديدة"
+
+msgid "Duplicates"
+msgstr "جهات الاتصال المكررة"
+
+msgid "Preview contacts"
+msgstr "معاينة جهات الاتصال"
+
+msgid "Import stopped after {} contacts. Check the account and try again."
+msgstr "توقف الاستيراد بعد {} من جهات الاتصال. تحقق من الحساب وحاول مرة أخرى."
+
+msgid "Contacts imported: {}"
+msgstr "جهات الاتصال المستوردة: {}"
+
+msgid "CardDAV sync failed. Check the address book URL and refresh before editing."
+msgstr "فشلت مزامنة CardDAV. تحقق من رابط دفتر العناوين وحدّث البيانات قبل التعديل."
+
+msgid "Configure a CardDAV address book or use a Microsoft account."
+msgstr "أعدّ دفتر عناوين CardDAV أو استخدم حساب Microsoft."
+
+msgid "Open or import"
+msgstr "فتح أو استيراد"
+
+msgid "Open or import CSV or vCard contacts"
+msgstr "فتح جهات اتصال بصيغة CSV أو vCard أو استيرادها"
+
+msgid "Export CSV"
+msgstr "تصدير بصيغة CSV"
+
+msgid "Export vCard"
+msgstr "تصدير بصيغة vCard"
+
+msgid "Sync contacts"
+msgstr "مزامنة جهات الاتصال"
+
+msgid "Search directory"
+msgstr "البحث في الدليل"
+
+msgid "Find read-only directory matches for the search text"
+msgstr "العثور على نتائج مطابقة لنص البحث في الدليل للقراءة فقط"

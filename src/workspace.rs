@@ -8216,6 +8216,10 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if self.section == "People" && matches!(action, "import-contacts" | "export-csv" | "export-vcf" | "people-directory" | "sync-contacts") {
+            let op = if action == "sync-contacts" { "refresh-organizer" } else { action };
+            return Ok(Some(json!({"op":op,"kind":"people","query":ui.get_search().as_str()})));
+        }
         if action == "All inboxes" && self.section == "Mail" {
             if self.accounts.len() > 1 {
                 let combined = !ui.get_combined_inbox();

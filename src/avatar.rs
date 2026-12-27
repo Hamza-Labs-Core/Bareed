@@ -2285,10 +2285,15 @@ impl AutocompleteWorker {
                     }
                 };
 
-                let items = store
+                let mut items = store
                     .autocomplete_people_with_eligibility(&job.account, &job.query, 6)
                     .unwrap_or_default();
 
+                if matches!(job.field, 0 | 1) && job.query.chars().count() >= 2 {
+                    if let Ok(rows) = crate::contacts::directory(&store, &job.account, &job.query, false) {
+                        crate::contacts::append_directory(&mut items, rows);
+                    }
+                }
                 let still_current = {
                     let (lock, _) = &*w_shared;
                     let st = lock.lock().unwrap_or_else(|e| e.into_inner());
