@@ -222,6 +222,33 @@ fn explicit_exit_explains_local_work_in_both_languages() {
     }
 }
 
+// The locked update fixture calls CloseMainWindow after Setup has timed out.
+// Its WM_CLOSE must release the mailbox even with background work enabled.
+#[cfg(windows)]
+#[test]
+fn windows_close_main_window_exits_after_a_title_bar_close() {
+    let app = App::new();
+    app.ui.set_background_enabled(true);
+    let kept = std::rc::Rc::new(std::cell::Cell::new(false));
+    app.ui.window().on_close_requested({
+        let weak = app.ui.as_weak();
+        let kept = kept.clone();
+        move || {
+            let answer = leaving::close_requested(weak.upgrade().as_ref());
+            kept.set(answer == KeepWindowShown);
+            answer
+        }
+    });
+    crate::chrome(&app.ui, "close");
+    app.pass(70);
+    assert!(kept.get());
+    assert!(!leaving::still_leaving(&app.ui));
+
+    note_main_window_event(&winit::event::WindowEvent::CloseRequested);
+    assert_eq!(app.asked_to_close(), HideWindow);
+    assert!(leaving::still_leaving(&app.ui));
+}
+
 #[test]
 fn no_tray_keeps_the_window_but_session_end_still_closes() {
     let app = App::new();
@@ -942,6 +969,7 @@ fn the_dialog_of_the_categories_asks_too() {
 #[test]
 fn a_waiting_setup_asks_once_and_goes_on_when_nothing_is_unsaved() {
     let app = App::new();
+    app.ui.set_background_enabled(true);
     app.typed_folder();
     let asked = AtomicBool::new(false);
     let look = || {

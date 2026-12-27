@@ -296,6 +296,19 @@ fn share(ui: &Desktop, shared: Option<&maktab_kit::shared::Store>, choice: makta
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
+    if action == "close" {
+        // Only our title bar requests the tray. Posting WM_CLOSE here would
+        // make the button indistinguishable from CloseMainWindow.
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = weak.upgrade() {
+                leaving::user_closes();
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+            }
+        });
+        return;
+    }
     let binding = ui.window().window_handle();
     let Ok(handle) = binding.window_handle() else {
         return;
@@ -307,9 +320,6 @@ fn chrome(ui: &Desktop, action: &str) {
     match action {
         "minimize" => ui.window().set_minimized(true),
         "maximize" => snap::toggle_maximize(ui),
-        "close" => unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        },
         name => {
             let mode = if name == "drag" {
                 HTCAPTION
