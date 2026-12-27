@@ -546,10 +546,6 @@ impl Source {
                 });
             });
         });
-        if ui.get_save_on_load() {
-            ui.set_save_on_load(false);
-            ui.invoke_save_source(crate::i18n::tr("Save as").into());
-        }
     }
 }
 
@@ -584,7 +580,7 @@ pub fn install_clipboard(ui: &Desktop) {
 }
 
 pub fn clear(ui: &Desktop) {
-    ui.set_save_on_load(false);
+    ui.set_export_source(false);
     ui.invoke_cancel_export();
     ui.on_cancel_export(|| {});
     ui.set_source_saving(false);

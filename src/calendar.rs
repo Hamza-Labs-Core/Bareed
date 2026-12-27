@@ -89,6 +89,62 @@ fn person(v: &Value) -> String {
     let (name, address) = (val(v, "/emailAddress/name"), val(v, "/emailAddress/address"));
     crate::bidi::format_person(&name, &address, crate::i18n::is_rtl())
 }
+#[cfg(test)]
+#[test]
+fn recurrence_patterns_use_the_selected_day_and_interval() {
+    let date = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
+    for (choice, kind) in [
+        ("Daily", "daily"),
+        ("Weekly", "weekly"),
+        ("Monthly", "absoluteMonthly"),
+        ("Yearly", "absoluteYearly"),
+    ] {
+        let rule = recurrence_rule(choice, "2", date, "2028-12-31").unwrap();
+        assert_eq!(rule["pattern"]["type"], kind);
+        assert_eq!(rule["pattern"]["interval"], 2);
+        assert_eq!(rule["range"]["type"], "endDate");
+    }
+    assert_eq!(
+        recurrence_rule("Weekly", "3", date, "").unwrap()["pattern"]["daysOfWeek"],
+        json!(["tuesday"])
+    );
+    assert!(recurrence_rule("Daily", "0", date, "").is_err());
+    assert!(recurrence_rule("Monthly", "1", date, "2028-01-01").is_err());
+}
+
+/// An interval greater than one gives a custom schedule in the chosen unit.
+pub fn recurrence_rule(choice: &str, every: &str, day: NaiveDate, until: &str) -> Result<Value> {
+    let interval = every
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (1..=999).contains(n))
+        .ok_or(crate::i18n::tr("Enter a repeat interval from 1 to 999."))?;
+    let mut pattern = match choice {
+        "Daily" => json!({"type":"daily"}),
+        "Weekly" => {
+            let weekday = day.format("%A").to_string().to_ascii_lowercase();
+            json!({"type":"weekly","daysOfWeek":[weekday],"firstDayOfWeek":"monday"})
+        }
+        "Monthly" => json!({"type":"absoluteMonthly","dayOfMonth":day.day()}),
+        "Yearly" => json!({"type":"absoluteYearly","month":day.month(),"dayOfMonth":day.day()}),
+        _ => return Err(crate::i18n::tr("Choose a repeat schedule.").into()),
+    };
+    pattern["interval"] = json!(interval);
+    let mut range = json!({"type":"noEnd","startDate":day.to_string()});
+    if !until.trim().is_empty() {
+        let end = until
+            .trim()
+            .parse::<NaiveDate>()
+            .ok()
+            .filter(|end| *end >= day)
+            .ok_or(crate::i18n::tr("Enter a repeat end date on or after the start date."))?;
+        range["type"] = json!("endDate");
+        range["endDate"] = json!(end.to_string());
+    }
+    Ok(json!({"pattern":pattern,"range":range}))
+}
+
 /// JSON marker set on occurrences synthesized locally from a recurring master.
 pub const EXPANDED_MARKER: &str = "bareedExpanded";
 
