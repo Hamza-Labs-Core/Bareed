@@ -216,6 +216,7 @@ impl Workspace {
         let agenda = editor::agenda(v);
         fields.push(multiline_field(AGENDA, agenda.clone()));
         self.draft_base = json!({
+            "etag": crate::calendar::revision(v),
             "attendees": required, "optional": optional, "agenda": agenda,
             "showAs": show, "sensitivity": privacy, "lead": lead, "times": time_keys(&fields), "startZone": start.zone
         });
@@ -411,6 +412,11 @@ impl Workspace {
             for key in ["seriesMasterId", "originalStart"] {
                 event[key] = self.draft_base[key].clone();
             }
+        }
+        if !self.editing.is_empty()
+            && (self.current().provider == "outlook" || self.draft_base["etag"].is_string())
+        {
+            event["etag"] = self.draft_base["etag"].clone();
         }
         Ok(event)
     }

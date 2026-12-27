@@ -655,6 +655,21 @@ impl Meeting {
     pub fn invited(&self, own: &[String]) -> Option<&Person> {
         self.attendees.iter().find(|a| is_own(&a.address, own))
     }
+    /// CalDAV stores the same agenda, privacy and availability fields as the event editor.
+    pub(crate) fn calendar_record(&self) -> Value {
+        let mut v = self.to_json();
+        for line in &self.lines {
+            match line.name.as_str() {
+                "DESCRIPTION" => v["body"] = json!({"contentType":"text","content":unescape(&line.value)}),
+                "CLASS" if line.value.eq_ignore_ascii_case("PRIVATE") => v["sensitivity"] = json!("private"),
+                "CLASS" if line.value.eq_ignore_ascii_case("CONFIDENTIAL") => v["sensitivity"] = json!("confidential"),
+                "TRANSP" if line.value.eq_ignore_ascii_case("TRANSPARENT") => v["showAs"] = json!("free"),
+                _ => {}
+            }
+        }
+        v
+    }
+
     /// The meeting as the reading pane and the calendar take it.
     pub fn to_json(&self) -> Value {
         let mut v = json!({
@@ -892,6 +907,10 @@ pub fn forward_file(event: &Value) -> Option<String> {
     copy["iCalUId"] = json!(format!("{}@bareed.localhost", crate::store::uid()));
     copy["sequence"] = json!(0);
     render_event(&copy, None, &[], false, Utc::now())
+}
+
+pub(crate) fn calendar_file(event: &Value) -> Option<String> {
+    Some(render_event(event, None, &[], false, Utc::now())?.replace("METHOD:PUBLISH\r\n", ""))
 }
 
 fn render_event(

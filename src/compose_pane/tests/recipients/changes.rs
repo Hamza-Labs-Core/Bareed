@@ -147,7 +147,11 @@ fn enter_in_the_message_after_pasting_from_the_system_menu() {
     d.click_at(&d.part("holder"), 20., PointerEventButton::Right);
     d.paste("ann@example.com"); // what the menu's Paste does
     suggest(&d, 0, "ann@example.com", &["joann@example.com", "ann@example.com"]);
+    // The center of the empty body must stay clickable when the toolbar
+    // wraps and the recipient list is taking up part of the window.
     d.click_at(&body(&d), 60., PointerEventButton::Left);
+    assert!(with_session(d.id, |s| s.editor_focused).unwrap());
+    assert!(!list_open(&d));
     d.type_text("Hello");
     d.key(Key::Return);
     d.type_text("there");

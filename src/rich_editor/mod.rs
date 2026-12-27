@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+mod authoring;
 pub mod blocks;
 pub mod clipboard;
 pub mod html;
@@ -57,6 +58,8 @@ pub enum BlockKind {
     #[default]
     Paragraph,
     Heading(u8),
+    TableHeader,
+    TableRow,
     BulletItem,
     NumberedItem,
     Quote,
@@ -1640,6 +1643,7 @@ impl RichDocument {
                 let tail = blocks[pos.block].slice(pos.offset, blocks[pos.block].text.len());
                 let next_kind = match blocks[pos.block].kind {
                     BlockKind::Heading(_) => BlockKind::Paragraph,
+                    BlockKind::TableHeader => BlockKind::TableRow,
                     other => other,
                 };
                 let cur_len = blocks[pos.block].text.len();
@@ -2556,12 +2560,14 @@ impl RichDocument {
         match fmt.kind {
             BlockKind::BulletItem => parts.push("Bulleted list"),
             BlockKind::NumberedItem => parts.push("Numbered list"),
-            BlockKind::Quote => parts.push("Quote"),
-            BlockKind::Heading(1) => parts.push("Heading 1"),
-            BlockKind::Heading(2) => parts.push("Heading 2"),
-            BlockKind::Heading(_) => parts.push("Heading 3"),
+            BlockKind::Quote => parts.push(crate::i18n::tr("Quote")),
+            BlockKind::Heading(1) => parts.push(crate::i18n::tr("Heading 1")),
+            BlockKind::Heading(2) => parts.push(crate::i18n::tr("Heading 2")),
+            BlockKind::Heading(_) => parts.push(crate::i18n::tr("Heading 3")),
             BlockKind::CodeBlock => parts.push("Code block"),
             BlockKind::HorizontalRule => parts.push("Horizontal line"),
+            BlockKind::TableHeader => parts.push(crate::i18n::tr("Table header")),
+            BlockKind::TableRow => parts.push(crate::i18n::tr("Table row")),
             BlockKind::Paragraph => {}
         }
         AccessibleSnapshot {
