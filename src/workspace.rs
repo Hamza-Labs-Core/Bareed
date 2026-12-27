@@ -494,6 +494,7 @@ mod sorting;
 mod rules_view;
 mod local_editor;
 mod meetings;
+mod calendar_sources;
 mod event_form;
 mod rules_import;
 mod rules_link;
@@ -3988,6 +3989,7 @@ impl Workspace {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
             ui.set_cal_agenda_days(self.agenda_days as i32);
+            ui.set_can_manage_calendars(self.connected());
             ui.set_cal_account(if self.connected() {
                 format!(
                     "{} · {}",
@@ -4367,6 +4369,7 @@ impl Workspace {
                 .zip(names)
                 .map(|(c, name)| {
                     let (tint, tinted) = source_tint(&range.calendars, &c.id);
+                    let name = if c.can_edit { name } else { crate::i18n::tr1("{} (read-only)", &crate::bidi::safe_identity(&name)) };
                     CalSource { id: c.id.clone().into(), name: name.into(), tint, tinted, shown: c.shown, reminds: c.reminds }
                 })
                 .collect(),
@@ -4653,7 +4656,7 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
         }
         let mut actions = vec![];
-        let writable = picked.is_some_and(|i| !calendars.iter().any(|c| c.id == events[i].calendar && !c.can_edit));
+        let writable = self.selected["davReadOnly"] != true && picked.is_some_and(|i| !calendars.iter().any(|c| c.id == events[i].calendar && !c.can_edit));
         let can_edit = writable && self.selected["isOrganizer"] != false && self.selected["isCancelled"] != true;
         if can_edit {
             actions.push("Edit");
@@ -8719,6 +8722,7 @@ impl Workspace {
                 self.navigate(section, ui)?;
                 return self.command("New", ui);
             }
+            "Manage calendars" if self.connected() => self.manage_calendars(ui),
             "New event" => return self.command("New", ui),
             "Download attachments" => {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
@@ -8867,8 +8871,12 @@ impl Workspace {
                 self.ask_remove_account(&account, &email, unsent, ui);
             }
             "Refresh" => {
+                let dav = self.section == "Calendar" && self.cal_range.as_ref().is_some_and(|r| r.calendars.iter().any(|c| c.id.starts_with("dav:")));
                 self.calendar_loaded = None;
                 self.refresh(ui)?;
+                if dav {
+                    return Ok(Some(json!({"op":"refresh-organizer","kind":"calendar"})));
+                }
                 if self.section == "Calendar" && self.calendar_requested.is_some() {
                     return Ok(None);
                 }
@@ -9541,6 +9549,9 @@ impl Workspace {
         let id = self.selected_id.clone();
         if form == "Read receipt" && action == "Send" {
             return Ok(Some(self.draft_base.clone()));
+        }
+        if matches!(form.as_str(), "Manage calendars" | "Connect CalDAV" | "Calendar details" | "Confirm calendar change") {
+            return self.submit_calendar_source(&form, ui);
         }
         let mut body = match form.as_str() {
             "Edit recurring event" => {
@@ -29905,6 +29916,8 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         v.ui.show().unwrap();
 
         let allow_open = std::rc::Rc::new(std::cell::Cell::new(false));
+        let manage_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let manage_c = manage_hits.clone();
         let next_period_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let new_event_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let new_rule_hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -29917,6 +29930,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         let rule_c = new_rule_hits.clone();
         let weak_cmd = v.ui.as_weak();
         v.ui.on_cmd(move |name| match name.as_str() {
+            "Manage calendars" => manage_c.set(manage_c.get() + 1),
             "Next period" => next_c.set(next_c.get() + 1),
             "New event" => {
                 event_c.set(event_c.get() + 1);
@@ -29993,6 +30007,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
                 break;
             }
         }
+        assert!(manage_hits.get() > 0, "Tab and Return must activate calendar management before the period controls");
         assert_eq!(
             next_period_hits.get(),
             1,
@@ -34570,6 +34585,30 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.w.shortcut("Today", &v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert_eq!(v.w.day, Local::now().date_naive());
+    }
+
+    #[test]
+    fn arabic_calendar_management_keeps_action_order_and_confirmation() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        v.command("Manage calendars").unwrap();
+        assert!(crate::i18n::is_rtl());
+        assert_eq!(v.w.form_value(0), "connect");
+        v.w.edit_field(0, crate::i18n::tr("Create calendar").into(), &v.ui);
+        assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+        assert_eq!(v.w.fields[0].key, "Calendar name");
+        assert_eq!(v.w.fields[1].key, "Color");
+        v.w.edit_field(0, "عمل 2026 Team".into(), &v.ui);
+        assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Confirm calendar change");
+        assert!(v.ui.get_form_message().contains("2026"));
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(job["properties"]["name"], "عمل 2026 Team");
+        assert_eq!(job["properties"]["color"], "lightBlue");
+        assert_eq!(job["confirmed"], true);
     }
 
     #[test]
