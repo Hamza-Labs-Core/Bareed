@@ -11699,7 +11699,7 @@ impl Workspace {
                 .map(|(_, note)| note.clone())
                 .unwrap_or_default();
             if action == "Forward" {
-                let mut skipped: Vec<String> = v["attachmentsSkipped"]
+                let skipped: Vec<String> = v["attachmentsSkipped"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -12363,7 +12363,7 @@ impl Workspace {
         ui.set_attachment_download(
             crate::connectivity::requires_connection(&self.current().provider, v),
         );
-        let skipped: Vec<String> = v["attachmentsSkipped"]
+        let mut skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
             .into_iter()
             .flatten()
