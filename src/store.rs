@@ -798,6 +798,7 @@ pub struct Entry {
     pub pinned: bool,
     /// Whether the message (or any member in a conversation) has attachments.
     pub attach: bool,
+    pub mentioned: bool,
     /// Message importance: `1` = High, `0` = Normal, `-1` = Low.
     pub importance: i8,
     /// Approximate message size in bytes (for Size sorting).
@@ -12245,6 +12246,11 @@ impl Store {
             };
             out.push(Entry {
                 id: Self::entry_id(owner, accounts[0], val(&v, "/id")),
+                to: if kind == "drafts" {
+                    val(&v, "/to")
+                } else {
+                    String::new()
+                },
                 title,
                 subtitle,
                 address,

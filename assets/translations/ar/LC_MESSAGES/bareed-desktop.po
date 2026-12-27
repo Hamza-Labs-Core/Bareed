@@ -10437,3 +10437,27 @@ msgstr "حُدّثت الرسالة"
 
 msgid "Could not update the message."
 msgstr "تعذّر تحديث الرسالة."
+
+msgid "Jump to date"
+msgstr "الانتقال إلى تاريخ"
+
+msgid "Date (YYYY-MM-DD)"
+msgstr "التاريخ (YYYY-MM-DD)"
+
+msgid "{} messages loaded"
+msgstr "تم تحميل {} من الرسائل"
+
+msgid "Future"
+msgstr "المستقبل"
+
+msgid "Yesterday"
+msgstr "أمس"
+
+msgid "Earlier this week"
+msgstr "في وقت سابق من هذا الأسبوع"
+
+msgid "Last week"
+msgstr "الأسبوع الماضي"
+
+msgid "Older"
+msgstr "أقدم"
