@@ -2923,7 +2923,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let folder_mail_sorts: std::collections::HashMap<_, _> =
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
             calendar::editor::apply(store.calendar_preferences()?);
-            let cal_view = (store.calendar_view()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
+            let cal_view = (store.calendar_view()?, store.classic_ribbon()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = (store.language()?, seen);
             let hijri = store.hijri_dates()?;
@@ -2993,7 +2993,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     startup,
                     conversations,
                     focused,
-                    (cal_view, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
+                    (cal_view, classic_ribbon, ribbon_hidden, mail_zoom, (mail_sort, folder_mail_sorts, recent_searches, saved_searches)),
                     show_contact_photos,
                     (language, seen),
                     hijri,
@@ -3026,6 +3026,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_classic_ribbon(classic_ribbon);
                 workspace::set_ribbon_hidden(&ui, &ribbon_hidden);
                 ui.set_mail_zoom(mail_zoom);
                 pictures::mail::set_zoom(&ui, mail_zoom);
@@ -3206,6 +3207,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_focused_inbox(on == "1")
                                 } else if let Some(v) = mode.strip_prefix("cal-view:") {
                                     settings_store.set_calendar_view(calendar::CalendarView::parse(v))
+                                } else if let Some(v) = mode.strip_prefix("classic-ribbon:") {
+                                    settings_store.set_classic_ribbon(v == "1").map_err(|_| {
+                                        tracing::warn!("Ribbon layout save failed");
+                                        i18n::tr("Could not save the ribbon layout.").into()
+                                    })
                                 } else if let Some(v) = mode.strip_prefix("ribbon-hidden:") {
                                     settings_store.set_ribbon_hidden(v)
                                 } else if let Some(v) = mode.strip_prefix("mail-zoom:") {
@@ -4103,9 +4109,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         // Only a cleaned http, https or mailto: link reaches the system.
         match provider::net::link_allowed(&url) {
             Ok(url) => {
+                let weak = ui.as_weak();
                 // Starting a browser can take a moment; never on the UI thread.
                 std::thread::spawn(move || {
-                    let _ = provider::net::open_link(&url, provider::net::open_browser);
+                    if provider::net::open_link(&url, provider::net::open_browser).is_err() {
+                        tracing::warn!("Browser launch failed");
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            ui.set_status(i18n::tr("Could not open the link.").into());
+                        });
+                    }
                 });
             }
             Err(why) => ui.set_status(why.message().into()),
@@ -5110,6 +5122,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     }
                 },
             );
+        }
+    });
+    ui.on_save_ribbon_mode({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |classic| {
+            tracing::info!(classic = classic, "Ribbon layout changed");
+            if theme_tx.send(format!("classic-ribbon:{}", u8::from(classic))).is_err() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_status(i18n::tr("Could not save the ribbon layout.").into());
+                }
+            }
         }
     });
     ui.on_ribbon_hidden_changed({
