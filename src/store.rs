@@ -10130,6 +10130,13 @@ impl Store {
         self.rows(key(&["record", account, "calendar"])).map(|row| self.unpack(&row?.1)).collect()
     }
     /// The account's calendars as the provider last listed them.
+    pub fn dav_settings(&self, account: &str) -> Result<Option<Value>> {
+        self.db.get(key(&["calendars", account, "dav"]))?.map(|v| self.unpack(&v)).transpose()
+    }
+    pub fn save_dav_settings(&self, account: &str, settings: &Value) -> Result<()> {
+        self.db.put(key(&["calendars", account, "dav"]), self.pack(settings))?;
+        Ok(())
+    }
     pub fn calendars(&self, account: &str) -> Result<Vec<Value>> {
         Ok(match self.db.get(key(&["calendars", account, "list"]))? {
             Some(data) => self.unpack(&data)?.as_array().cloned().unwrap_or_default(),
