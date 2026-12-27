@@ -1352,7 +1352,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
 fn outlook_contacts_sync_pages_and_create_and_edit() {
     let (url, log) = graph_fixture(|method, path, query, body, base| match (method, path) {
         ("GET", "/v1.0/me/contacts") => {
-            assert_eq!(query, "$select=id,displayName,companyName,emailAddresses");
+            assert_eq!(query, "$select=id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,birthday,personalNotes,businessHomePage,categories");
             (
                 200,
                 json!({"value":[{"id":"c1","displayName":"Ann","companyName":"Contoso","emailAddresses":[{"address":"ann@example.test"}]}],
@@ -1715,6 +1715,38 @@ fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
     let query = crate::search::parse("zeppelin").unwrap();
     let (rows, missing) = s.search_mail_sorted(&account, &crate::store::Scope::All, &query, 0, 0, Default::default(), &|| false).unwrap();
     assert_eq!((rows.len(), missing.unjudged), (11, true));
+}
+
+#[test]
+fn microsoft_and_proton_cached_attachments_survive_reopen_without_network() {
+    for provider in ["outlook", "proton-native"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = {
+            let s = Store::open(tmp.path()).unwrap();
+            let id = s.connect_account(json!({
+                "provider":provider, "homeId":"user", "email":"me@example.test", "folders":[], "testOffline":true
+            })).unwrap();
+            let mut m = mail("File");
+            m["hasAttachments"] = json!(true);
+            m["remote"] = json!("remote");
+            s.ingest(&id, "one", m, &[]).unwrap();
+            let files = json!([{"name":"file.txt","contentBytes":"YWJj","fileId":"one"}]);
+            s.set_attachments(&id, "one", "remote", files, json!([]))
+                .unwrap();
+            id
+        };
+        let s = Store::open(tmp.path()).unwrap();
+        jobs::execute(
+            &s,
+            &account,
+            json!({"op":"download-attachments","id":"one"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.record(&account, "Mail", "one").unwrap()["attachments"][0]["contentBytes"],
+            "YWJj"
+        );
+    }
 }
 
 #[test]
@@ -19068,7 +19100,7 @@ fn maximize_bounds_follow_the_caption_button_on_resize_and_direction_change() {
 #[test]
 fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     use i_slint_backend_testing::ElementHandle;
-    use slint::Model;
+    use slint::{platform::WindowEvent, LogicalPosition, Model};
     let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
     i_slint_backend_testing::init_no_event_loop();
     let ui = Desktop::new().unwrap();
@@ -19078,12 +19110,24 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.show().unwrap();
-    ui.window().set_size(slint::LogicalSize::new(1180., 2400.));
+    ui.window().set_size(slint::LogicalSize::new(1180., 900.));
     let one = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
             .unwrap_or_else(|| panic!("no element labelled {label:?}"))
     };
+
+    // About Bareed is the last section. Scroll there regardless of how many
+    // settings precede it and let the wheel animation finish on the mock clock.
+    let position = LogicalPosition::new(720., 450.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -20_000.,
+    });
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
 
     // Slint's royalty-free licence, section 2 (a): the AboutSlint widget in an About screen.
     let about: Vec<_> = ElementHandle::find_by_element_type_name(&ui, "AboutSlint").collect();

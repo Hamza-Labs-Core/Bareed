@@ -484,6 +484,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+mod contacts;
 mod server;
 pub mod finding;
 mod message_actions;
@@ -523,6 +524,7 @@ struct CapturedCompose {
 
 #[derive(Clone, Debug)]
 enum SyncNote {
+    Offline,
     Synced(String),
     Failed,
 }
@@ -843,6 +845,7 @@ pub struct Workspace {
     recent_moves: std::collections::HashMap<String, Vec<String>>,
     /// Background avatar loader (bounded concurrency, encrypted cache, deduplicated).
     pub avatars: Option<Arc<AvatarLoader>>,
+    pub(crate) contact_store: Option<Arc<crate::store::Store>>,
     /// "Show contact photos" preference (default ON).
     pub show_contact_photos: bool,
     /// Bounded LRU UI-thread cache of resolved avatars (max 512 entries, 7-day TTL).
@@ -1123,6 +1126,7 @@ impl Workspace {
             retranslating_detail: false,
             recent_moves: Default::default(),
             avatars: None,
+            contact_store: None,
             show_contact_photos: true,
             favorite_folders: Default::default(),
             folder_sort: Default::default(),
@@ -2807,9 +2811,13 @@ impl Workspace {
             return;
         }
         let current = self.fields[field_idx].value.to_string();
+        let peers: Vec<_> = self.fields.iter().take(3).enumerate()
+            .filter(|(i, _)| *i != field_idx)
+            .map(|(_, f)| f.value.to_string())
+            .collect();
         let Some(next) = self
             .compose_recipients
-            .pick_autocomplete(field_idx, &current, address)
+            .pick_autocomplete(field_idx, &current, address, &peers)
         else {
             if self.compose_recipients.autocomplete_field < 0 && ui.get_autocomplete_field() >= 0 {
                 self.set_autocomplete(-1, vec![], ui);
@@ -2930,9 +2938,34 @@ impl Workspace {
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
     }
+    pub fn sync_offline(&mut self, account: &str, ui: &Desktop) {
+        let previous = self.sync_note.insert(account.to_owned(), SyncNote::Offline);
+        self.sync_finished(account, None, ui);
+        if (!matches!(previous, Some(SyncNote::Offline))
+            || ui.get_status().as_str() == crate::i18n::tr("Reconnecting…"))
+            && !ui.get_work_offline()
+            && self.connected()
+            && self.current().id == account
+        {
+            ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
+        }
+    }
+
     /// The title bar says whether the shown mailbox is syncing and how its
     /// last sync went.
     pub fn show_sync_state(&self, ui: &Desktop) {
+        ui.set_connection_lost(
+            self.connected()
+                && matches!(
+                    self.sync_note.get(&self.current().id),
+                    Some(SyncNote::Offline)
+                ),
+        );
+        if ui.get_work_offline() {
+            ui.set_syncing(false);
+            ui.set_sync_state(crate::i18n::tr("Working offline").into());
+            return;
+        }
         if !self.connected() {
             ui.set_syncing(false);
             ui.set_sync_state(crate::i18n::tr("On this computer").into());
@@ -2946,6 +2979,7 @@ impl Workspace {
         } else {
             match self.sync_note.get(id) {
                 Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
+                Some(SyncNote::Offline) => crate::i18n::tr("Offline").into(),
                 Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
                 None => "".into(),
             }
@@ -5202,7 +5236,7 @@ impl Workspace {
                         e.meta.clone()
                     };
                     let row_preview = crate::bidi::strip_bidi_controls(&e.preview);
-                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.text)]
+                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.preview)]
                         .map(|(text, words)| crate::search::marks::marked(text, words));
                     let marked = marks.iter().any(Option::is_some);
                     let [title_marked, subtitle_marked, preview_marked] = marks.map(|m| m.and_then(|md| slint::StyledText::from_markdown(&md).ok()));
@@ -5676,6 +5710,22 @@ impl Workspace {
         self.refresh(ui)
     }
     pub fn row_context(&self, i: usize) -> Vec<&'static str> {
+        if !self.loading.rows_stale() && self.entries.get(i).is_some() {
+            match self.section.as_str() {
+                "People" => {
+                    return vec![
+                        "Contact card",
+                        "Copy address",
+                        "Toggle favorite",
+                        "Edit",
+                        "Review duplicates",
+                        "Delete",
+                    ]
+                }
+                "Tasks" => return vec!["Edit", "Complete", "Delete"],
+                _ => {}
+            }
+        }
         if self.section == "Rules" {
             return self.rule_row_context(i);
         }
@@ -5808,6 +5858,14 @@ impl Workspace {
         if !self.row_context(i).contains(&action) {
             tracing::debug!("Ignoring stale message menu");
             return Ok(None);
+        }
+        if matches!(self.section.as_str(), "People" | "Tasks") {
+            let store = self.people_store()?;
+            let item = store.listed_record(&self.current().id, self.kind(), &self.entries[i].id)?;
+            self.row_id = self.entries[i].id.clone();
+            self.loading.detail_called_off();
+            self.show_detail(i, item, ui)?;
+            return self.command(action, ui);
         }
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
@@ -6106,7 +6164,7 @@ impl Workspace {
         accounts: Vec<Account>,
         local: Vec<Category>,
         unread: (u64, u64),
-        missing: crate::store::Missing,
+        missing: crate::reader::search::Summary,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -6815,7 +6873,7 @@ impl Workspace {
                     "people" => {
                         title = crate::bidi::safe_identity(&title);
                         sender = crate::bidi::safe_address(&sender);
-                        body = crate::bidi::strip_bidi_controls(&val(&v, "/companyName"));
+                        body = contacts::summary(&v);
                     }
                     "tasks" => {
                         title = crate::bidi::strip_bidi_controls(&title);
@@ -7113,6 +7171,8 @@ impl Workspace {
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
             ("Settings", _) => &[],
+            ("People", true) => &["New", "Contact lists", "Contact card", "Edit", "Delete"],
+            ("People", false) => &["New", "Contact lists"],
             ("Tasks", true) => &["New", "Edit", "Complete", "Delete"],
             (_, true) => &["New", "Edit", "Delete"],
             (_, false) => &["New"],
@@ -8396,6 +8456,14 @@ impl Workspace {
             }
             return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
         }
+        if self.section == "People"
+            && matches!(action, "Contact lists" | "Contact card" | "Copy address" | "Toggle favorite" | "Review duplicates")
+        {
+            if action != "Contact lists" && (self.selected_id.is_empty() || self.loading.wait("Edit").is_some()) {
+                return Err(crate::i18n::tr("Select an item first.").into());
+            }
+            return self.people_command(action, ui);
+        }
         let wait_action = if action.starts_with("Recent ") {
             "Move"
         } else if !self.extra_rows.is_empty()
@@ -9294,14 +9362,7 @@ impl Workspace {
                     return Ok(None);
                 }
                 let (name, mut fields) = match self.kind() {
-                    "people" => (
-                        "Contact",
-                        vec![
-                            field("Name", val(&v, "/displayName")),
-                            field("Email", val(&v, "/emailAddresses/0/address")),
-                            field("Company", val(&v, "/companyName")),
-                        ],
-                    ),
+                    "people" => ("Contact", contacts::fields(&v)),
                     "tasks" => (
                         "Task",
                         vec![
@@ -9419,6 +9480,7 @@ impl Workspace {
                     }
                 }
                 if name == "Contact" {
+                    self.draft_base = v.clone();
                     let cname = val(&v, "/displayName");
                     let caddr = val(&v, "/emailAddresses/0/address");
                     ui.set_form_contact_photo(true);
@@ -9536,6 +9598,17 @@ impl Workspace {
         if form == "New message" && self.attaching == 0 {
             // A picture deleted by an edit not yet reported must leave the plan too.
             self.edit_body(ui.get_editor_body().as_str(), ui);
+        }
+        if matches!(
+            form.as_str(),
+            "Contact lists"
+                | "Contact list"
+                | "Contact card"
+                | "Review duplicates"
+                | "Merge preview"
+                | "Delete list?"
+        ) {
+            return self.submit_people(&form, action, ui);
         }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
@@ -10558,8 +10631,7 @@ impl Workspace {
                 if self.contact_photo_picking || ui.get_form_contact_photo_busy() {
                     return Err(crate::i18n::tr("Wait for the photo to finish loading.").into());
                 }
-                let email = f(1);
-                let mut body = json!({"name":f(0),"email":email,"company":f(2)});
+                let mut body = json!({"name":f(0),"email":f(1),"company":f(2),"contact":contacts::contact_value(&f,&self.draft_base)?});
                 if let Some(photo) = &self.contact_photo_png {
                     body["photoPng"] = json!(photo);
                 }
@@ -11685,6 +11757,7 @@ impl Workspace {
             _ => json!({}),
         };
         let (to, subject, body) = match action {
+            "Compose" => (val(&v, "/contactRecipient"), String::new(), String::new()),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
                 // into a different valid address).
@@ -12440,15 +12513,21 @@ impl Workspace {
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true
-                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
+            crate::connectivity::requires_connection(&self.current().provider, v),
         );
-        let skipped: Vec<String> = v["attachmentsSkipped"]
+        let mut skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|n| n.as_str().map(crate::bidi::strip_bidi_controls))
             .collect();
+        if v["attachmentsCached"] == true
+            && v["attachmentList"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            skipped.push(crate::i18n::tr("Listed files are available offline.").to_string());
+        }
         ui.set_attachment_note(skipped.join(" ").into());
     }
     /// View: Show as conversations on or off; the folder lists again from
@@ -14026,6 +14105,19 @@ impl Workspace {
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
         match command {
+            "Next search scope" if self.section == "Mail" => {
+                let scopes = crate::search::SCOPES;
+                let count = if self.accounts.len() > 1 {
+                    scopes.len()
+                } else {
+                    scopes.len() - 1
+                };
+                let at = scopes
+                    .iter()
+                    .position(|s| *s == ui.get_search_scope().as_str())
+                    .unwrap_or_default();
+                self.filter_choice(scopes[(at + 1) % count], ui)?;
+            }
             "Clear search" => {
                 ui.set_search("".into());
                 self.search(ui)?;
@@ -17473,6 +17565,7 @@ mod view_tests {
     mod rules_copy;
     mod rules_link;
     mod rules_stale;
+    mod contacts;
     mod selection;
     mod signatures;
     mod sweep_and_rules;

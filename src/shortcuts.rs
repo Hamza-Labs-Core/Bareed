@@ -134,6 +134,13 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     if is(p.text, Key::F6) && !p.alt {
         return Some(if p.shift { "Previous pane" } else { "Next pane" });
     }
+    if c.mode == "Mail" && p.ctrl && !p.alt && (c.typing || c.searching) {
+        match (arabic_key_to_latin(p.text).as_str(), p.shift) {
+            ("s", false) if c.searching => return Some("Save search"),
+            ("s", true) => return Some("Next search scope"),
+            _ => {}
+        }
+    }
     // Typing in the search box keeps every other key for the text.
     if c.typing {
         return None;
@@ -358,6 +365,8 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k("Ctrl+Z"), tr("Undo the last action")),
         (k("Ctrl+P"), tr("Print")),
         (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, tr("Search")),
+        (k("Ctrl+S"), tr("Save search")),
+        (k("Ctrl+Shift+S"), tr("Next search scope")),
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),
         (if mac { "?".into() } else { "F1 or ?".into() }, tr("This list")),
     ];
@@ -368,7 +377,10 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         rows.insert(7, ("Backspace".into(), tr("Archive the message")));
         rows.push(("\u{2066}F10 \u{2192} 1 / 2 / 3\u{2069}".into(), tr("Home, View or Help tab")));
     }
-    rows.push((tr("Search terms").into(), "from: to: cc: subject: body: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
+    rows.push((
+        tr("Search terms").into(),
+        tr("from: to: cc: bcc: participants: subject: body: filename: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD received:YYYY-MM-DD size:>5mb AND OR NOT \"exact words\""),
+    ));
     rows
 }
 
@@ -383,6 +395,49 @@ mod tests {
     }
     fn mail() -> Context<'static> {
         Context { mode: "Mail", ..Default::default() }
+    }
+
+    #[test]
+    fn search_keys_respect_focus_dialogs_and_arabic_layouts() {
+        let active = Context {
+            typing: true,
+            searching: true,
+            ..mail()
+        };
+        for key in ["s", "س", "ٍ"] {
+            assert_eq!(command(press(key, true, false), &active), Some("Save search"));
+            assert_eq!(command(press(key, true, true), &active), Some("Next search scope"));
+            assert_eq!(
+                command(
+                    press(key, true, false),
+                    &Context {
+                        form: COMPOSE,
+                        ..active
+                    }
+                ),
+                None
+            );
+            assert_eq!(
+                command(
+                    press(key, true, true),
+                    &Context {
+                        mode: "People",
+                        ..active
+                    }
+                ),
+                None
+            );
+            assert_eq!(
+                command(
+                    press(key, true, false),
+                    &Context {
+                        searching: false,
+                        ..active
+                    }
+                ),
+                None
+            );
+        }
     }
 
     #[test]
