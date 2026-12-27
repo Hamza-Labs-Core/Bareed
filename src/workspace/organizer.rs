@@ -177,7 +177,7 @@ impl Workspace {
                         &v["deleted"],
                     )
                 } else {
-                    tr("Exit cleanup is off.")
+                    tr("Exit cleanup is off.").to_string()
                 };
                 ui.set_form_message(
                     tr_fmt(
