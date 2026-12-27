@@ -153,7 +153,18 @@ fn shares(lengths: &[usize], room: usize) -> Vec<usize> {
 
 /// The words a search looks for, without the ones it leaves out.
 fn wanted(filter: &crate::search::Filter, out: &mut Vec<String>) {
-    out.extend(filter.words.iter().cloned());
+    out.extend(
+        filter
+            .words
+            .iter()
+            .chain(&filter.body)
+            .chain(&filter.to)
+            .chain(&filter.cc)
+            .chain(&filter.bcc)
+            .chain(&filter.participants)
+            .chain(&filter.filename)
+            .cloned(),
+    );
     for one in filter.any.iter().flatten() {
         wanted(one, out);
     }
@@ -403,7 +414,16 @@ impl Store {
         if old["pendingPurge"].is_string()
             || msg["pendingPurge"].is_string()
             || !old["attachments"].is_array()
-            || ["body", "html", "attachments"].iter().any(|field| old[*field] != msg[*field])
+            || [
+                "body",
+                "html",
+                "attachments",
+                "toRecipients",
+                "ccRecipients",
+                "bccRecipients",
+            ]
+            .iter()
+            .any(|field| old[*field] != msg[*field])
         {
             return Ok(None);
         }
@@ -445,8 +465,8 @@ impl Store {
         Ok(stored.map(|v| Self::texts_of(&v)).unwrap_or_default())
     }
 
-    /// Shows in a result's preview line the place in a file that a word was
-    /// found, when the line and the headers do not have the word themselves.
+    /// Show the matching recipient, filename, body excerpt or file excerpt
+    /// when the ordinary row does not already contain the search term.
     pub(super) fn show_file_found(
         &self,
         get: &dyn Fn(Vec<u8>) -> Result<Option<Vec<u8>>>,
@@ -461,6 +481,22 @@ impl Store {
         words.retain(|w| !seen.iter().any(|t| t.contains(w)));
         if words.is_empty() {
             return Ok(());
+        }
+        if let Some(raw) = get(Self::record_key(account, "Mail", &entry.id))? {
+            let msg = self.unpack(&raw)?;
+            if !msg["pendingPurge"].is_string() {
+                let own = filter.own.is_empty() || filter.own.contains(&crate::search::normalize(&entry.address));
+                for field in crate::body_index::mail_fields(&msg, own) {
+                    if let Some(part) = around(&field, &words) {
+                        entry.preview = crate::bidi::safe_identity(&part);
+                        return Ok(());
+                    }
+                }
+                if let Some(part) = around(&crate::body_index::extract_body_text(&msg), &words) {
+                    entry.preview = part;
+                    return Ok(());
+                }
+            }
         }
         let forms: Vec<String> = words.iter().map(|w| crate::search::in_files(w)).collect();
         words.extend(forms.into_iter().filter(|w| !w.is_empty()));

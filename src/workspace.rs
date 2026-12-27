@@ -524,6 +524,7 @@ struct CapturedCompose {
 
 #[derive(Clone, Debug)]
 enum SyncNote {
+    Offline,
     Synced(String),
     Failed,
 }
@@ -2937,9 +2938,34 @@ impl Workspace {
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
     }
+    pub fn sync_offline(&mut self, account: &str, ui: &Desktop) {
+        let previous = self.sync_note.insert(account.to_owned(), SyncNote::Offline);
+        self.sync_finished(account, None, ui);
+        if (!matches!(previous, Some(SyncNote::Offline))
+            || ui.get_status().as_str() == crate::i18n::tr("Reconnecting…"))
+            && !ui.get_work_offline()
+            && self.connected()
+            && self.current().id == account
+        {
+            ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
+        }
+    }
+
     /// The title bar says whether the shown mailbox is syncing and how its
     /// last sync went.
     pub fn show_sync_state(&self, ui: &Desktop) {
+        ui.set_connection_lost(
+            self.connected()
+                && matches!(
+                    self.sync_note.get(&self.current().id),
+                    Some(SyncNote::Offline)
+                ),
+        );
+        if ui.get_work_offline() {
+            ui.set_syncing(false);
+            ui.set_sync_state(crate::i18n::tr("Working offline").into());
+            return;
+        }
         if !self.connected() {
             ui.set_syncing(false);
             ui.set_sync_state(crate::i18n::tr("On this computer").into());
@@ -2953,6 +2979,7 @@ impl Workspace {
         } else {
             match self.sync_note.get(id) {
                 Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
+                Some(SyncNote::Offline) => crate::i18n::tr("Offline").into(),
                 Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
                 None => "".into(),
             }
@@ -5209,7 +5236,7 @@ impl Workspace {
                         e.meta.clone()
                     };
                     let row_preview = crate::bidi::strip_bidi_controls(&e.preview);
-                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.text)]
+                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.preview)]
                         .map(|(text, words)| crate::search::marks::marked(text, words));
                     let marked = marks.iter().any(Option::is_some);
                     let [title_marked, subtitle_marked, preview_marked] = marks.map(|m| m.and_then(|md| slint::StyledText::from_markdown(&md).ok()));
@@ -6137,7 +6164,7 @@ impl Workspace {
         accounts: Vec<Account>,
         local: Vec<Category>,
         unread: (u64, u64),
-        missing: crate::store::Missing,
+        missing: crate::reader::search::Summary,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -12490,15 +12517,21 @@ impl Workspace {
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true
-                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
+            crate::connectivity::requires_connection(&self.current().provider, v),
         );
-        let skipped: Vec<String> = v["attachmentsSkipped"]
+        let mut skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|n| n.as_str().map(crate::bidi::strip_bidi_controls))
             .collect();
+        if v["attachmentsCached"] == true
+            && v["attachmentList"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            skipped.push(crate::i18n::tr("Listed files are available offline.").to_string());
+        }
         ui.set_attachment_note(skipped.join(" ").into());
     }
     /// View: Show as conversations on or off; the folder lists again from
@@ -14076,6 +14109,19 @@ impl Workspace {
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
         match command {
+            "Next search scope" if self.section == "Mail" => {
+                let scopes = crate::search::SCOPES;
+                let count = if self.accounts.len() > 1 {
+                    scopes.len()
+                } else {
+                    scopes.len() - 1
+                };
+                let at = scopes
+                    .iter()
+                    .position(|s| *s == ui.get_search_scope().as_str())
+                    .unwrap_or_default();
+                self.filter_choice(scopes[(at + 1) % count], ui)?;
+            }
             "Clear search" => {
                 ui.set_search("".into());
                 self.search(ui)?;

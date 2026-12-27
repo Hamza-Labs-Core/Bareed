@@ -350,6 +350,9 @@ fn remote_config() -> ureq::config::Config {
         .build()
 }
 fn fetch(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+    if !crate::connectivity::POLICY.optional_downloads() {
+        return None;
+    }
     let mut response = agent.get(url).call().ok()?;
     if !response.status().is_success() {
         return None;

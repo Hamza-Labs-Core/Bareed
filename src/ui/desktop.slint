@@ -2482,6 +2482,11 @@ export component Desktop inherits Window {
     callback mini-shift-year(int);
     callback mini-jump-year(string);
     callback mini-pick-month(int);
+    in property <bool> work-offline;
+    in property <bool> connection-lost;
+    in property <bool> reduced-data;
+    in property <int> history-months;
+    callback connection-settings(bool, bool, int, bool);
     in property <int> sync-minutes: 1;
     callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
@@ -2709,7 +2714,7 @@ export component Desktop inherits Window {
     callback select-saved-search(int);
     in-out property <string> filter-date: "Any time";
     pure function tr-search-scope(key: string) -> string {
-        return key == "All folders" ? @tr("All folders") : key == "With subfolders" ? @tr("With subfolders")
+        return key == "All folders" ? @tr("Current account") : key == "With subfolders" ? @tr("With subfolders")
             : key == "All mailboxes" ? @tr("All mailboxes") : @tr("This folder");
     }
     pure function tr-filter-date(key: string) -> string {
@@ -2740,6 +2745,9 @@ export component Desktop inherits Window {
     in property <string> search-error;
     in property <bool> search-indexing;
     in property <bool> search-incomplete;
+    in property <bool> search-partial;
+    in property <[string]> search-people;
+    in property <[string]> search-addresses;
     // Mail left out of a search by size or file name because that is not known yet.
     in property <bool> search-sizes-unknown;
     in property <bool> search-files-unknown;
@@ -3294,10 +3302,14 @@ export component Desktop inherits Window {
                     root.form-return-tick += 1;
                 }
             }
-            if root.has-account: Action { preserve-focus: root.keys-in-draft; text: @tr("Sync"); show-tip: true; height: 28px;
-                hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
-                trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
-            Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
+            if root.has-account: Action { preserve-focus: root.keys-in-draft; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : @tr("Sync"); show-tip: true; height: 28px;
+                hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
+                trigger => {
+                    if (root.work-offline || root.connection-lost) {
+                        root.connection-settings(false, root.reduced-data, root.history-months, true);
+                    } else if (!root.syncing) { root.cmd("Refresh"); }
+                } }
+            Label { accessible-role: text; accessible-label: root.sync-state; text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
             if root.profile-loaded && (root.available != "" || root.update-blocked): Action { preserve-focus: root.keys-in-draft;
                 ribbon: true; width: self.ribbon-width; height: 28px;
                 icon: Icons.refresh; selected: true;
@@ -3311,6 +3323,7 @@ export component Desktop inherits Window {
             search-input := LineEdit { enabled: root.profile-loaded && root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                 horizontal-alignment: Dir.start;
                 placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
+                accessible-description: root.mode == "Mail" ? root.tr-search-scope(root.search-scope) : "";
                 edited(s) => { root.search-now(s); } }
             Rectangle { horizontal-stretch: 1; }
         }
@@ -3818,8 +3831,8 @@ export component Desktop inherits Window {
                             DropDown {
                                 enabled: !Modal.open;
                                 model: root.account-names.length > 1
-                                    ? [@tr("This folder"), @tr("With subfolders"), @tr("All folders"), @tr("All mailboxes")]
-                                    : [@tr("This folder"), @tr("With subfolders"), @tr("All folders")];
+                                    ? [@tr("This folder"), @tr("With subfolders"), @tr("Current account"), @tr("All mailboxes")]
+                                    : [@tr("This folder"), @tr("With subfolders"), @tr("Current account")];
                                 value: root.tr-search-scope(root.search-scope);
                                 label: @tr("Search in");
                                 picked(at, _) => {
@@ -3896,6 +3909,29 @@ export component Desktop inherits Window {
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
+                    if root.mode == "Mail" && root.has-account && root.search != "" && root.search-people.length > 0: DropDown {
+                        height: 30px; enabled: !Modal.open;
+                        label: @tr("Matching people");
+                        model: root.search-people;
+                        value: @tr("Matching people") + " · " + root.search-people[0];
+                        picked(at, _) => {
+                            root.search-filter("Person:" + root.search-addresses[at]);
+                            search-input.focus();
+                        }
+                    }
+                    if root.mode == "Mail" && root.has-account && root.search != "" && root.search-partial: VerticalLayout {
+                        padding-left: 12px; padding-right: 12px; vertical-stretch: 0;
+                        Label {
+                            text: @tr("Partial results. Some mail has not finished syncing.");
+                            wrap: word-wrap; color: Colors.muted; accessible-role: text; accessible-live-region: polite;
+                        }
+                        if !root.searches-everywhere: Action {
+                            enabled: !Modal.open && !root.syncing; height: 28px;
+                            text: @tr("Fetch server mail and search again");
+                            hint: @tr("Sync this mailbox and search locally. Your query stays on this device.");
+                            trigger => { root.cmd("Refresh"); }
+                        }
+                    }
                     if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
@@ -3909,7 +3945,7 @@ export component Desktop inherits Window {
                         Label { text: root.search-files-unread ? @tr("Results may be incomplete: Bareed has not read the text of some attachments yet.") : root.search-files-unreadable ? @tr("Words inside attachments are not found: this computer does not let Bareed open files safely.") : @tr("Some attachments are not searched: Bareed could not check yet whether their messages are suspicious. It checks when the mailbox syncs, or when you open a Microsoft or Proton message."); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
-                        Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
+                        Label { text:root.search-error; accessible-role:text; color:Colors.body; wrap:word-wrap; }
                     }
                     if root.mode == "Mail" && root.selection-summary != "": Rectangle {
                         background: Colors.toolbar;
@@ -3946,7 +3982,8 @@ export component Desktop inherits Window {
                             accessible-role: text;
                             accessible-live-region: polite;
                             accessible-label: root.mode != "Mail" || root.search == "" ? ""
-                                : root.search-error != "" ? root.search-error : @tr("Search results shown: {}", root.rows.length);
+                                : root.search-error != "" ? root.search-error
+                                : root.tr-search-scope(root.search-scope) + " · " + @tr("Search results shown: {}", root.rows.length);
                         }
                         // Polite live region announcing Ctrl+Up/Down selection cursor moves.
                         selection-cursor-live := Rectangle {
@@ -4566,7 +4603,7 @@ export component Desktop inherits Window {
                             Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                         }
                         if root.search-error != "": VerticalLayout { padding-left:14px; padding-right:14px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
-                            Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
+                            Label { text:root.search-error; accessible-role:text; accessible-live-region:polite; color:Colors.body; wrap:word-wrap; }
                         }
 
                         // === MONTH VIEW ===
@@ -5557,9 +5594,9 @@ export component Desktop inherits Window {
                                 }
                                 if root.attachment-download: InfoBar {
                                     icon: Icons.attach;
-                                    message: @tr("This message has attachments on the server");
+                                    message: @tr("These files need a connection. Download them to keep them offline.");
                                     rtl: root.rtl;
-                                    action1-text: @tr("Download attachments");
+                                    action1-text: root.work-offline ? "" : @tr("Keep offline");
                                     action1-hint: @tr("Download attachments");
                                     action1 => { root.cmd("Download attachments"); }
                                 }
@@ -5569,7 +5606,7 @@ export component Desktop inherits Window {
                                     border-color: Colors.edge;
                                     background: Colors.list;
                                     accessible-role: text;
-                                    accessible-label: root.attachment-note;
+                                    accessible-label: root.attachment-note; accessible-live-region: polite;
                                     HorizontalLayout {
                                         padding-left: 8px;
                                         padding-right: 8px;
@@ -5968,12 +6005,31 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:@tr("Sync"); note:@tr("How often Bareed checks your mailboxes for new mail in the background. Refresh always syncs right away.");
+                        Section { title:@tr("Sync"); note:@tr("How often Bareed checks your mailboxes for new mail in the background. Refresh syncs right away when online.");
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
                                 for n in [1,5,15,0]: Action{text:n==0?@tr("Manually"):n==1?@tr("Every minute"):@tr("Every {} minutes", n);primary:root.sync-minutes==n;checkable:true;checked:root.sync-minutes==n;trigger=>{root.sync-every(n);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title: @tr("Offline access"); note: @tr("Reduce data use by skipping pictures, contact photos and extra file information.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+                                Action { text: @tr("Work offline"); checkable: true; checked: root.work-offline; primary: root.work-offline;
+                                    trigger => { root.connection-settings(!root.work-offline, root.reduced-data, root.history-months, false); }
+                                }
+                                Action { text: @tr("Reduce data use"); checkable: true; checked: root.reduced-data; primary: root.reduced-data;
+                                    trigger => { root.connection-settings(root.work-offline, !root.reduced-data, root.history-months, false); }
+                                }
+                            }
+                        }
+                        Section { title: @tr("Mail history"); note: @tr("Choose how much mail to cache on the next sync. Already cached mail stays on this computer.");
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+                                for n in [0,1,3,12]: Action {
+                                    text: n == 0 ? @tr("All") : n == 1 ? @tr("1 month") : n == 3 ? @tr("3 months") : @tr("12 months");
+                                    checkable: true; checked: root.history-months == n; primary: root.history-months == n;
+                                    trigger => { root.connection-settings(root.work-offline, root.reduced-data, n, false); }
+                                }
+                            }
+                        }
                         Section { title:@tr("Undo send"); note:@tr("Hold outgoing mail briefly so you can cancel sending and return it to the editor.");
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
                                 for n in [0, 5, 10]: Action {
