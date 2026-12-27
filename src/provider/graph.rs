@@ -14,11 +14,11 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// are fetched asynchronously on demand via [`Graph::policy_headers`] to enrich
 /// messages after open without blocking initial picture display.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
-isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
+isRead,isReadReceiptRequested,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
 /// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
 /// so saved Graph delta URLs (which encode the old `$select` server-side) are
 /// dropped and the next sync re-selects the new fields.
-pub const SYNC_SCHEMA_VERSION: u32 = 2;
+pub const SYNC_SCHEMA_VERSION: u32 = 3;
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
@@ -1365,6 +1365,7 @@ impl Graph {
             msg["singleValueExtendedProperties"] =
                 json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
+        super::delivery::graph(draft, &mut msg);
         // Microsoft Graph rejects standard headers such as `Auto-Submitted` in
         // `internetMessageHeaders` (only custom `X-*` headers are accepted).
         // Stamp both Bareed's loop marker and Exchange's `X-Auto-Response-Suppress: All`,
@@ -1723,8 +1724,23 @@ impl Graph {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
-        step(Step::Handover(""))?;
-        match self.call("POST", &path, &[], Some(&payload))? {
+        // Graph JSON has no multipart/report representation. Send the same
+        // disposition notification as SMTP through the MIME sendMail endpoint.
+        let response = if draft["receiptOriginal"].is_string() {
+            use base64::Engine;
+            let bytes = mime::build(&val(draft, "/receiptSender"), draft)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let url = self.url("/me/sendMail")?;
+            let request = self.agent.post(&url)
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .content_type("text/plain");
+            step(Step::Handover(""))?;
+            request.send(encoded.as_bytes())
+        } else {
+            step(Step::Handover(""))?;
+            self.call("POST", &path, &[], Some(&payload))?
+        };
+        match response {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
