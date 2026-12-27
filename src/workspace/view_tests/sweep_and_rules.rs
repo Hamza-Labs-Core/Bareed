@@ -634,3 +634,57 @@ fn review_picking_another_accounts_rule_keeps_mail_consistent() {
 mod floating_picker;
 #[path = "window_size.rs"]
 mod window_size;
+
+#[test]
+fn local_editor_multiple_rows_preview_save_and_deletion_confirmation() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut v = setup_account_view("imap", false, false, false);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Receipts ١٢".into(), &v.ui);
+        v.w.edit_field(3, "*invoice*".into(), &v.ui);
+        for (label, kind, pattern) in [
+            ("Condition", "to", "me@example.test"),
+            ("Exception", "header", "X-Test: skip"),
+            ("Exception", "subject", "refund"),
+            ("Additional action", "pin", ""),
+            ("Additional action", "set importance", "high"),
+        ] {
+            let i = field_at(&v, "Add to rule");
+            v.w.edit_field(i, label.into(), &v.ui);
+            assert_eq!(v.w.fields[i].key, label);
+            assert!(!v.w.fields[i].label.is_empty());
+            v.w.edit_field(i, kind.into(), &v.ui);
+            if !pattern.is_empty() {
+                v.w.edit_field(
+                    i + if label == "Additional action" { 1 } else { 2 },
+                    pattern.into(),
+                    &v.ui,
+                );
+            }
+        }
+        v.ui.set_rule_stop(true);
+        let preview = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
+        let saved = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(saved["body"], preview["body"]);
+        let rule = &saved["body"];
+        assert_eq!(rule["stop"], true);
+        assert_eq!(rule["conditions"][1]["value"], "me@example.test");
+        assert_eq!(rule["exceptions"][1]["value"], "refund");
+        assert_eq!(
+            rule["actions"],
+            json!([{"type":"mark read"},{"type":"pin"},{"type":"set importance","value":"high"}])
+        );
+        let i = field_at(&v, "Exception");
+        v.w.edit_field(i, "Remove entry".into(), &v.ui);
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        let i = field_at(&v, "Confirm deletion by this rule");
+        v.w.edit_field(i, "Yes".into(), &v.ui);
+        let saved = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(saved["body"]["actions"][0]["purgeAfterMove"], true);
+        assert_eq!(saved["body"]["exceptions"].as_array().unwrap().len(), 1);
+    }
+}
