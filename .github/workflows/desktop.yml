@@ -113,11 +113,15 @@ jobs:
       - id: linux-tests
         if: runner.os == 'Linux'
         run: |
-          BAREED_FUZZ_SECS=10 cargo test --release --locked -j 2 -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -j 2 -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+          # The app, its unit tests and the title bar test each compile the whole UI. Side by
+          # side they run the runner out of memory, so build them one after the other.
+          cargo test --release --locked --bin bareed-desktop --no-run
+          cargo test --release --locked -j 1 --no-run
+          BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
+          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked -j 2 --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
+            cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
             xvfb-run -a cargo xtask smoke
           '
       - if: runner.os == 'macOS'
@@ -161,7 +165,7 @@ jobs:
           BAREED_SESSION_END: test
         run: |
           log="$RUNNER_TEMP/session-end.log"
-          dbus-run-session -- xvfb-run -a cargo test --release --locked -j 2 --bin bareed-desktop \
+          dbus-run-session -- xvfb-run -a cargo test --release --locked --bin bareed-desktop \
             a_signal_ends_bareed_with_an_open_draft -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
           cat "$log"
           grep -q 'the draft was in the mailbox after a shutdown' "$log"
@@ -173,7 +177,7 @@ jobs:
         run: |
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked -j 2 --bin bareed-desktop website_shots -- --test-threads=1
+            cargo test --release --locked --bin bareed-desktop website_shots -- --test-threads=1
           '
           for theme in en-light en-dark ar-light ar-dark; do
             test -s "$BAREED_WEBSITE_SHOTS/inbox-$theme.png"
@@ -196,7 +200,7 @@ jobs:
         run: |
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked -j 2 --bin bareed-desktop feature_shots -- --test-threads=1
+            cargo test --release --locked --bin bareed-desktop feature_shots -- --test-threads=1
           '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.feature-pictures.outcome == 'success' }}
@@ -415,7 +419,7 @@ jobs:
           $env:BAREED_TEST_ROOT = $homeDir
           New-Item -ItemType Directory -Force $env:LOCALAPPDATA,$env:APPDATA | Out-Null
           try {
-            cargo test --release --locked -j 2 --bin bareed-desktop -- update::tests::local_signed_release_uses_one_manifest --exact --nocapture
+            cargo test --release --locked --bin bareed-desktop -- update::tests::local_signed_release_uses_one_manifest --exact --nocapture
             if ($LASTEXITCODE) { throw 'Signed setup integration failed' }
             $install = Start-Process $env:BAREED_TEST_SETUP -ArgumentList '--quiet' -WindowStyle Hidden -PassThru -Wait
             if ($install.ExitCode -ne 0) { throw 'Recovery fixture installation failed' }
@@ -437,7 +441,7 @@ jobs:
             # Stops the test's worker right after it moved the old version aside.
             $env:BAREED_TEST_SWAP_CRASH_AFTER_PREVIOUS = '1'
             $env:MAKTAB_SETUP_TEST_UI = '1'
-            cargo test --manifest-path $kitManifest --target-dir $kitTarget --release --locked -j 2 -p maktab-setup -- tests::interrupted_update_relaunches_managed_desktop --exact --nocapture
+            cargo test --manifest-path $kitManifest --target-dir $kitTarget --release --locked -p maktab-setup -- tests::interrupted_update_relaunches_managed_desktop --exact --nocapture
             if ($LASTEXITCODE) { throw 'Interrupted setup integration failed' }
           } finally {
             Remove-Item -LiteralPath "HKCU:\$testKey" -Recurse -Force -ErrorAction SilentlyContinue
