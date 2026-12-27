@@ -9093,6 +9093,48 @@ msgstr "تعذّر تشغيل صوت الإشعار."
 msgid "Confirm permanent deletion of matching messages"
 msgstr "تأكيد الحذف النهائي للرسائل المطابقة"
 
+msgid "Smaller text"
+msgstr "تصغير النص"
+
+msgid "Larger text"
+msgstr "تكبير النص"
+
+msgid "Message actions for {}"
+msgstr "إجراءات رسالة من {}"
+
+msgid "Recent: {}"
+msgstr "وجهة حديثة: {}"
+
+msgid "Focused reading"
+msgstr "القراءة المركّزة"
+
+msgid "Filing"
+msgstr "نقل الرسالة وتنظيمها"
+
+msgid "Opened the reading window."
+msgstr "فُتحت نافذة القراءة."
+
+msgid "Junk and sender actions"
+msgstr "البريد غير الهام وإجراءات المرسل"
+
+msgid "Always trust this sender"
+msgstr "الوثوق بهذا المرسل دائمًا"
+
+msgid "Related mail"
+msgstr "الرسائل ذات الصلة"
+
+msgid "The message menu changed. Open it again."
+msgstr "تغيّرت قائمة الرسالة. افتحها مجددًا."
+
+msgid "Submenu"
+msgstr "قائمة فرعية"
+
+msgid "Could not open the reading window."
+msgstr "تعذّر فتح نافذة القراءة."
+
+msgid "Reading and export"
+msgstr "القراءة والتصدير"
+
 msgid "Open in new window"
 msgstr "فتح في نافذة جديدة"
 
