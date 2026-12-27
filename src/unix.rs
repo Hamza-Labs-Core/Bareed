@@ -210,6 +210,62 @@ pub fn install(ui: &Desktop) -> Timer {
     timer
 }
 
+fn tone(sound: u8) -> &'static str {
+    #[cfg(target_os = "macos")]
+    let sounds = ["Glass", "Ping", "Sosumi"];
+    #[cfg(not(target_os = "macos"))]
+    let sounds = ["message-new-email", "dialog-information", "dialog-warning"];
+    sounds.get(sound as usize).copied().unwrap_or_default()
+}
+pub fn play(sound: u8) {
+    if !tone(sound).is_empty() {
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("/usr/bin/afplay")
+                .arg(format!("/System/Library/Sounds/{}.aiff", tone(sound)))
+                .status();
+            #[cfg(not(target_os = "macos"))]
+            let _ = std::process::Command::new("canberra-gtk-play")
+                .args(["-i", tone(sound)])
+                .status();
+        });
+    }
+}
+fn set_sound(n: &mut notify_rust::Notification, sound: u8) {
+    if sound == 3 {
+        #[cfg(not(target_os = "macos"))]
+        n.hint(notify_rust::Hint::SuppressSound(true));
+    } else {
+        n.sound_name(tone(sound));
+    }
+}
+pub fn mail(title: &str, text: &str, sound: u8, activate: impl Fn(String) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    let _ = notify_rust::set_application("dev.hamzalabs.bareed");
+    let mut n = notify_rust::Notification::new();
+    n.appname("Bareed")
+        .summary(title)
+        .body(text)
+        .action("default", crate::i18n::tr("Open"));
+    for (key, label) in crate::alerts::actions() {
+        n.action(key, label);
+    }
+    set_sound(&mut n, sound);
+    std::thread::spawn(move || {
+        if let Ok(handle) = n.show() {
+            handle.wait_for_action(|key| {
+                if key != "__closed" {
+                    activate(if key == "default" {
+                        "open".into()
+                    } else {
+                        key.into()
+                    })
+                }
+            });
+        }
+    });
+}
+
 /// Shows a desktop notification and returns whether the system took it.
 /// The system call can block (a stalled notification daemon), so reminders
 /// call it through `reminders::Courier`, which waits a bounded time; never
@@ -217,7 +273,14 @@ pub fn install(ui: &Desktop) -> Timer {
 pub fn notify(title: &str, text: &str) -> bool {
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("dev.hamzalabs.bareed");
-    notify_rust::Notification::new().appname("Bareed").summary(title).body(text).show().is_ok()
+    let mut n = notify_rust::Notification::new();
+    n.appname("Bareed").summary(title).body(text);
+    let sound = crate::alerts::PREFS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .reminder_sound();
+    set_sound(&mut n, sound);
+    n.show().is_ok()
 }
 
 /// After several crashes macOS asks at the next start whether to reopen the

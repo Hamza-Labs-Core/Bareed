@@ -52,14 +52,23 @@ pub(super) fn perform(
                 now,
             );
         }
+        Some("show alert" | "play sound")
+            if crate::alerts::PREFS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .quiet_now() =>
+        {
+            return Ok(json!({"skipped":true}));
+        }
         Some("show alert") => {
             #[cfg(not(test))]
             {
+                let title = crate::i18n::tr("Bareed");
                 let text = crate::i18n::tr("A message matched a local rule.");
                 #[cfg(windows)]
-                crate::tray::notify("Bareed", text);
+                crate::tray::notify(title, text);
                 #[cfg(unix)]
-                crate::unix::notify("Bareed", text);
+                crate::unix::notify(title, text);
             }
         }
         Some("play sound") => {

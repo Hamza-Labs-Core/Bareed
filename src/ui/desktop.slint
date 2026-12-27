@@ -1444,6 +1444,20 @@ export component Desktop inherits Window {
     in property <bool> writing-own-window;
     callback change-writing(string, string);
     in-out property <bool> auto-read: true;
+    in-out property <bool> alert-enabled;
+    in-out property <bool> alert-focused;
+    in-out property <bool> alert-favorites;
+    in-out property <bool> alert-folder-on;
+    in-out property <bool> alert-quiet;
+    in-out property <string> alert-folder;
+    in-out property <string> alert-folder-id;
+    in-out property <string> alert-addresses;
+    in-out property <string> alert-sound;
+    in-out property <string> reminder-sound;
+    in-out property <string> alert-start;
+    in-out property <string> alert-end;
+    in-out property <string> alert-status;
+    callback change-alert(string);
     callback toggle-auto-read(bool);
     callback dialog-drag(bool);
     in property <int> dialog-generation;
@@ -6540,6 +6554,48 @@ export component Desktop inherits Window {
                                     description:@tr("Write in"); trigger => { root.change-writing("own-window", "0"); } }
                                 Action { text:@tr("A separate window"); primary:root.writing-own-window; checkable:true; checked:root.writing-own-window;
                                     description:@tr("Write in"); trigger => { root.change-writing("own-window", "1"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title: @tr("Mail alerts"); note: root.account-name;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: @tr("Mailbox alerts"); checkable: true; checked: root.alert-enabled; primary: root.alert-enabled; trigger => { root.change-alert("enabled"); } }
+                                Action { text: @tr("Focused only"); checkable: true; checked: root.alert-focused; primary: root.alert-focused; trigger => { root.change-alert("focused"); } }
+                                Action { text: @tr("Favorite senders only"); checkable: true; checked: root.alert-favorites; primary: root.alert-favorites; trigger => { root.change-alert("favorites"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: root.alert-folder; description: @tr("Next folder"); trigger => { root.change-alert("folder"); } }
+                                Action { text: @tr("Alert for this folder"); checkable: true; checked: root.alert-folder-on; primary: root.alert-folder-on; trigger => { root.change-alert("toggle"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                LineEdit { text <=> root.alert-addresses; accessible-label: @tr("Favorite sender addresses"); placeholder-text: @tr("Favorite addresses separated by commas"); horizontal-stretch: 1; }
+                                Action { text: @tr("Save senders");  trigger => { root.change-alert("addresses"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Mail sound"); color: Colors.body; }
+                                Action { text: root.alert-sound; description: @tr("Mail sound"); trigger => { root.change-alert("mail"); } }
+                                Action { text: @tr("Preview"); description: @tr("Mail sound"); trigger => { root.change-alert("preview-mail"); } }
+                            }
+                        }
+                        Section { title: @tr("All mailboxes and reminders"); note: root.alert-status;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Reminder sound"); color: Colors.body; }
+                                Action { text: root.reminder-sound; description: @tr("Reminder sound"); trigger => { root.change-alert("reminder"); } }
+                                Action { text: @tr("Preview"); description: @tr("Reminder sound"); trigger => { root.change-alert("preview-reminder"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Quiet hours (0–23)"); color: Colors.body; }
+                                LineEdit { width: 56px; text <=> root.alert-start; accessible-label: @tr("Start hour"); }
+                                LineEdit { width: 56px; text <=> root.alert-end; accessible-label: @tr("End hour"); }
+                                Action { text: @tr("Set hours"); checkable: true; checked: root.alert-quiet; primary: root.alert-quiet; trigger => { root.change-alert("quiet"); } }
+                                Action { text: @tr("Off"); description: @tr("Quiet hours"); trigger => { root.change-alert("off"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Pause alerts"); color: Colors.body; }
+                                Action { text: @tr("15 minutes");  trigger => { root.change-alert("15"); } }
+                                Action { text: @tr("1 hour");  trigger => { root.change-alert("60"); } }
+                                Action { text: @tr("4 hours");  trigger => { root.change-alert("240"); } }
+                                Action { text: @tr("Resume");  trigger => { root.change-alert("resume"); } }
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
