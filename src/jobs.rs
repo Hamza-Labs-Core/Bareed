@@ -4470,6 +4470,39 @@ pub(crate) fn run_with_clock(
     let id = val(&req, "/id");
     let kind = val(&req, "/kind");
     match op.as_str() {
+        "read-receipt" => {
+            use crate::provider::delivery::{decision, Decision};
+            let config = s.config(account)?;
+            let message = s.record(account, "Mail", &id)?;
+            let original = val(&message, "/internetMessageId");
+            let automatic = req["automatic"] == true;
+            let to = match decision(
+                &val(&config, "/receiptPolicy"),
+                &message,
+                &val(&config, "/email"),
+            ) {
+                Decision::Send(to) => to,
+                Decision::Ask(to) if !automatic => to,
+                _ => return Ok(json!({"ok":true,"note":crate::i18n::tr("No read receipt sent.")})),
+            };
+            if req["target"] != to
+                || !s.claim_receipt(account, if original.is_empty() { &id } else { &original })?
+            {
+                return Ok(json!({"ok":true,"note":crate::i18n::tr("No read receipt sent.")}));
+            }
+            tracing::info!(automatic, "Submitting read receipt");
+            return run_at(
+                s,
+                account,
+                json!({"op":"send","bypassUndo":true,"body":{
+                    "to":to,"subject":crate::i18n::tr("Read receipt"),
+                    "body":crate::i18n::tr("Your message was displayed."),
+                    "receiptOriginal":original,"inReplyTo":original,"automaticReceipt":automatic,
+                    "autoSubmitted":"auto-replied","bareedAuto":"receipt"
+                }}),
+                now,
+            );
+        }
         "rule-effect" => return rule_effects::perform(s, account, &id, b, now),
         "archive-inbox" => return archive_inbox(s, account, &req),
         "folder-layout" => return s.edit_layout(account, b),
@@ -6217,7 +6250,7 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
         "sender-identity" => {
-            let saved = s.set_sender_identity(account, &val(b, "/name"), &val(b, "/replyTo"))?;
+            let saved = s.save_identity(account, &val(b, "/name"), &val(b, "/replyTo"), &val(b, "/receiptPolicy"))?;
             return Ok(json!({"ok":true,"identity":saved}));
         }
         "outbox-edit" => {
@@ -6564,6 +6597,10 @@ pub(crate) fn run_with_clock(
                         }
                         value
                     }
+                    "people" if b["contact"].is_object() => {
+                        required(&b["contact"], "/displayName")?;
+                        b["contact"].clone()
+                    }
                     "people" => {
                         json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
                     }
@@ -6582,6 +6619,19 @@ pub(crate) fn run_with_clock(
                         };
                         let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
                         "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        if b["teams"] == true {
+                            if !outlook
+                                || !val(b, "/id").is_empty()
+                                || !s
+                                    .calendars(account)?
+                                    .iter()
+                                    .any(|c| val(c, "/id") == calendar && crate::calendar::supports_teams(c))
+                            {
+                                return Err(crate::i18n::tr("Teams meetings are unavailable on this calendar.").into());
+                            }
+                            value["isOnlineMeeting"] = json!(true);
+                            value["onlineMeetingProvider"] = json!("teamsForBusiness");
+                        }
                         if b["recurrence"].is_object() {
                             if !outlook || b["keepSchedule"] != true {
                                 value["recurrence"] = b["recurrence"].clone();
@@ -6733,7 +6783,27 @@ pub(crate) fn run_with_clock(
                         }
                     }
                 }
-                s.save_item(account, &kind, v)?;
+                if kind == "people" && b["mergeSource"].is_object() {
+                    // Never remove a source if the provider dropped any email.
+                    let source = &b["mergeSource"];
+                    let source_id = required(source, "/id")?;
+                    let saved = v["emailAddresses"].as_array().cloned().unwrap_or_default();
+                    let complete = b["contact"]["emailAddresses"].as_array().is_some_and(|emails| {
+                        emails.iter().all(|e| saved.iter().any(|a| {
+                            val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
+                        }))
+                    });
+                    s.save_item(account, &kind, v)?;
+                    if !complete || source_id == val(b, "/id") || s.record(account, "people", &source_id)? != *source {
+                        return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
+                    }
+                    if let Some(c) = provider.as_ref().filter(|_| outlook) {
+                        call(s, c, json!({"op":"organizer","kind":"people","id":source_id,"remove":true}))?;
+                    }
+                    s.remove(account, "people", &source_id)?;
+                } else {
+                    s.save_item(account, &kind, v)?;
+                }
             }
             if let Some(warning) = warning {
                 return Ok(json!({"ok":true,"note":warning}));
@@ -6882,6 +6952,7 @@ pub(crate) fn run_with_clock(
                 draft.as_object_mut().unwrap().remove(field);
             }
             let config = s.config(account)?;
+            if op == "send" { crate::provider::delivery::validate(&config, &draft)?; }
             let due = req["due"] == true;
             if let Some(source) = draft["replySource"].as_str().filter(|_| !due) {
                 if let Ok(m) = s.record(account, "Mail", source) {

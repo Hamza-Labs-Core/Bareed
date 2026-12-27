@@ -14,11 +14,11 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// are fetched asynchronously on demand via [`Graph::policy_headers`] to enrich
 /// messages after open without blocking initial picture display.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
-isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
+isRead,isReadReceiptRequested,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
 /// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
 /// so saved Graph delta URLs (which encode the old `$select` server-side) are
 /// dropped and the next sync re-selects the new fields.
-pub const SYNC_SCHEMA_VERSION: u32 = 2;
+pub const SYNC_SCHEMA_VERSION: u32 = 3;
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
@@ -31,12 +31,12 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
-const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit";
+const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,showAs,sensitivity,onlineMeeting";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,showAs,sensitivity,isOnlineMeeting,onlineMeetingProvider,onlineMeeting";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
 pub const BATCH_LIMIT: usize = 20;
 /// Maximum retries on HTTP 429 / 503 throttling responses.
@@ -1365,6 +1365,7 @@ impl Graph {
             msg["singleValueExtendedProperties"] =
                 json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
+        super::delivery::graph(draft, &mut msg);
         // Microsoft Graph rejects standard headers such as `Auto-Submitted` in
         // `internetMessageHeaders` (only custom `X-*` headers are accepted).
         // Stamp both Bareed's loop marker and Exchange's `X-Auto-Response-Suppress: All`,
@@ -1723,8 +1724,23 @@ impl Graph {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
-        step(Step::Handover(""))?;
-        match self.call("POST", &path, &[], Some(&payload))? {
+        // Graph JSON has no multipart/report representation. Send the same
+        // disposition notification as SMTP through the MIME sendMail endpoint.
+        let response = if draft["receiptOriginal"].is_string() {
+            use base64::Engine;
+            let bytes = mime::build(&val(draft, "/receiptSender"), draft)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let url = self.url("/me/sendMail")?;
+            let request = self.agent.post(&url)
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .content_type("text/plain");
+            step(Step::Handover(""))?;
+            request.send(encoded.as_bytes())
+        } else {
+            step(Step::Handover(""))?;
+            self.call("POST", &path, &[], Some(&payload))?
+        };
+        match response {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
@@ -1763,7 +1779,7 @@ impl Graph {
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
-            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
+            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,birthday,personalNotes,businessHomePage,categories")]),
             "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
             _ => return Err("Unknown collection.".into()),
         };
