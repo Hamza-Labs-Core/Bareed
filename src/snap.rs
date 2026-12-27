@@ -505,7 +505,11 @@ mod tests {
         let combo = ElementHandle::find_by_accessible_label(&ui, "Search in")
             .next().expect("loaded mailbox shows the search scope selector");
         // Only the expanded dropdown shows the unselected scope.
-        let open = || ElementHandle::find_by_accessible_label(&ui, "All folders").next().is_some();
+        let open = || {
+            ElementHandle::find_by_accessible_label(&ui, "Current account")
+                .next()
+                .is_some()
+        };
         let state = State::new(ui.as_weak());
         assert!(!open());
         for (msg, w) in [
@@ -526,7 +530,7 @@ mod tests {
         }
         // Keyboard and accessibility activation still use the direct chrome path.
         combo.invoke_accessible_expand_action();
-        assert!(open(), "expanding Search in should show All folders");
+        assert!(open(), "expanding Search in should show Current account");
         assert_eq!(resize_strip(&ui), 4.);
         toggle_maximize(&ui);
         assert!(!open(), "maximizing should dismiss the dropdown");
