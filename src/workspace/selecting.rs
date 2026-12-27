@@ -179,6 +179,14 @@ impl Workspace {
         self.drag_over("", false, ui);
     }
 
+    #[cfg(windows)]
+    pub(crate) fn drag_ids(&self) -> Vec<String> {
+        self.row_drag
+            .as_ref()
+            .map(|r| r.target.messages.clone())
+            .unwrap_or_default()
+    }
+
     /// Cancels an active row drag without performing any move or copy.
     pub fn cancel_row_drag(&mut self) {
         self.row_drag = None;

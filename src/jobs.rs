@@ -805,11 +805,44 @@ fn read_source(s: &Store, config: &Value, remote: &str, cancel: Option<&crate::m
     }
 }
 
+pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::path::Path) -> Result<()> {
+    use base64::Engine as _;
+    let bytes = crate::mail_files::read(path)?;
+    let parsed = mail_parser::MessageParser::default()
+        .parse(&bytes)
+        .ok_or(crate::i18n::tr("Invalid mail file"))?;
+    if parsed.subject().is_none() && parsed.from().is_none() && parsed.to().is_none() {
+        return Err(crate::i18n::tr("Invalid mail file").into());
+    }
+    let date = parsed
+        .date()
+        .and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0))
+        .unwrap_or_else(chrono::Utc::now);
+    let mut message = crate::provider::mime::read(&bytes, date.fixed_offset());
+    message["folder"] = json!(folder);
+    message["isRead"] = json!(true);
+    message["importedSource"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    if !s
+        .accounts()?
+        .iter()
+        .any(|a| a.id == account && a.folders.iter().any(|f| f.0 == folder))
+    {
+        return Err(crate::i18n::tr("Folder unavailable").into());
+    }
+    s.import_mail(account, message)
+}
+
 pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Result<crate::message_view::Source> {
     use crate::message_view::Source;
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     let message = s.record(account, "Mail", id)?;
+    if let Some(raw) = message["importedSource"].as_str() {
+        use base64::Engine as _;
+        return Ok(Source::new(base64::engine::general_purpose::STANDARD.decode(raw)?));
+    }
     let config = s.config(account)?;
     let remote = val(&message, "/remote");
     if remote.trim().is_empty() || config["provider"] == "sample" {
@@ -820,7 +853,10 @@ pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Res
         || !read_source(s, &config, &remote, None, &mut bytes)? {
         Source::remote(s.clone(), account, id, remote)
     } else {
-        Source::new(bytes)
+        let protection = if matches!(config["provider"].as_str(), Some("imap" | "outlook")) {
+            crate::provider::protection::inspect(&bytes, &val(&config, "/email"), &s.protection_keys(account)?.0)
+        } else { None };
+        Source::new(bytes).with_protection(protection)
     };
     Ok(source.for_provider(&val(&config, "/provider")))
 }
@@ -4876,6 +4912,19 @@ pub(crate) fn run_with_clock(
             )}));
         }
         "ribbon-delete" => {
+            if b["empty"] == false && b["purge"] == true && b["trash"].is_string() {
+                // Stage the purge atomically with the move. The durable effect
+                // waits for the new remote identity and rechecks Trash membership.
+                let trash = required(b, "/trash")?;
+                if crate::timed::folder(&s.config(account)?, "role", "trash").as_deref() != Some(trash.as_str()) {
+                    return Err(crate::i18n::tr("Folder is no longer available.").into());
+                }
+                s.mail_action(account, &required(&req, "/id")?, json!({
+                    "type":"move", "value":trash, "purgeAfterMove":true,
+                    "originalFolder":required(b, "/folder")?
+                }))?;
+                return Ok(json!({"ok":true}));
+            }
             // The prompt explicitly covers the current cached folder. Do
             // not pull in additional mail or change the confirmed operation.
             let snapshot = s.folder_snapshot(account)?;
@@ -6326,6 +6375,10 @@ pub(crate) fn run_with_clock(
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
+        "mailbox-preferences" => {
+            let prefs = s.change_mailbox(account, b)?;
+            return Ok(json!({"ok":true,"mailboxes":prefs}));
+        }
         "sender-identity" => {
             let saved = s.save_identity(account, &val(b, "/name"), &val(b, "/replyTo"), &val(b, "/receiptPolicy"))?;
             return Ok(json!({"ok":true,"identity":saved}));
@@ -7005,8 +7058,16 @@ pub(crate) fn run_with_clock(
                 }
             }
             let forward = draft["forwardSource"].is_string();
-            let mut base = prepare_source(s, account, &mut draft)?;
+            // The session supplies this separately from saved draft data. Read the
+            // original from its mailbox, but never reuse provider IDs across accounts.
+            let source_account = req["sourceAccount"].as_str().unwrap_or(account);
+            let mut base = prepare_source(s, source_account, &mut draft)?;
             let fields = draft.as_object_mut().ok_or(crate::i18n::tr("Malformed draft."))?;
+            if source_account != account {
+                for key in ["protonParent", "protonAction", "replyRemote", "afterReply"] {
+                    fields.remove(key);
+                }
+            }
             for key in ["quoteSource", "forwardSource", "includeOriginal"] {
                 fields.remove(key);
             }
@@ -7115,11 +7176,19 @@ pub(crate) fn run_with_clock(
             if op == "send" { crate::provider::delivery::validate(&config, &draft)?; }
             let due = req["due"] == true;
             if let Some(source) = draft["replySource"].as_str().filter(|_| !due) {
-                if let Ok(m) = s.record(account, "Mail", source) {
-                    draft["replyRemote"] = m["remote"].clone();
+                if let Ok(m) = s.record(source_account, "Mail", source) {
+                    if source_account == account {
+                        draft["replyRemote"] = m["remote"].clone();
+                    }
                     draft["inReplyTo"] = m["internetMessageId"].clone();
                     let refs = format!("{} {}", val(&m, "/references"), val(&m, "/internetMessageId"));
                     draft["references"] = json!(refs.trim());
+                }
+            }
+            if source_account != account {
+                if let Some(fields) = draft.as_object_mut() {
+                    fields.remove("replySource");
+                    fields.remove("replyMethod");
                 }
             }
             // A message from the Outbox stays there until it goes or is edited.
@@ -7145,6 +7214,21 @@ pub(crate) fn run_with_clock(
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            // Recheck the final recipient set on every retry, including undo-send.
+            // Nothing protected enters Graph's JSON draft/upload/scheduling path.
+            let mut config = config;
+            if op == "send" && crate::provider::protection::requested(&draft) {
+                use base64::Engine;
+                if config["provider"] == "outlook" && (scheduled || req["replacement"] == true) {
+                    return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+                }
+                let wire = crate::provider::protection::protect(&config, &draft, &s.protection_keys(account)?.0)?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(wire);
+                if config["provider"] == "outlook" {
+                    crate::provider::graph::check_protected_size(&encoded)?;
+                }
+                config["protectedWire"] = json!(encoded);
+            }
             // Set until the provider says the message leaves next: cut off
             // before that, it certainly wasn't sent. Server-side scheduling
             // keeps its own checkpoint, while Outlook still checkpoints draft

@@ -901,8 +901,32 @@ pub struct RuleSendPreview {
     pub new_sends: usize,
     pub already_sent: usize,
 }
+/// Local presentation preferences, independent of provider identity and reconnects.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Mailboxes {
+    pub version: u64,
+    pub order: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub sender: String,
+}
+
+impl Mailboxes {
+    pub fn apply(self: &std::sync::Arc<Self>, accounts: &mut [Account]) {
+        for account in accounts.iter_mut() {
+            account.mailboxes = self.clone();
+        }
+        accounts.sort_by_key(|a| {
+            self.order
+                .iter()
+                .position(|id| id == &a.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Account {
+    pub(crate) mailboxes: std::sync::Arc<Mailboxes>,
     pub gmail: bool,
     pub bridge: bool,
     pub id: String,
@@ -955,6 +979,14 @@ pub struct Account {
     pub connection: Value,
 }
 impl Account {
+    pub(crate) fn mailbox_name(&self) -> String {
+        let address = crate::bidi::safe_address(&self.email);
+        match self.mailboxes.labels.get(&self.id) {
+            Some(label) => format!("{} ({address})", crate::bidi::safe_identity(label)),
+            None => address,
+        }
+    }
+
     /// True when an IMAP account has a Sent folder whose role was inferred only from
     /// its display name (`RoleSource::NameInferred`) instead of server `SPECIAL-USE` flags.
     pub fn has_unverified_sent_role(&self) -> bool {
@@ -3414,6 +3446,7 @@ impl Store {
             }
             let outbox_count = self.outbox_count(&id) as u64;
             out.push(Account {
+                mailboxes: Default::default(),
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 bridge: crate::rules::is_proton_bridge_config(&v),
                 signature,
@@ -3447,7 +3480,91 @@ impl Store {
                 reply_to: val(&v, "/replyTo"),
             });
         }
+        if let Some(raw) = snapshot.get(key(&["mailboxes"]))? {
+            let prefs: Mailboxes = serde_json::from_value(self.unpack(&raw)?)?;
+            std::sync::Arc::new(prefs).apply(&mut out);
+        }
         Ok(out)
+    }
+    // Explicitly outside account configs, portable backups, and draft records.
+    fn decode_protection(&self, bytes: Option<&[u8]>) -> Result<crate::provider::protection::KeyRing> {
+        let value = match bytes {
+            Some(raw) => self.unpack(raw)?,
+            None => json!({}),
+        };
+        Ok(crate::provider::protection::KeyRing(value))
+    }
+
+    pub(crate) fn protection_keys(&self, account: &str) -> Result<crate::provider::protection::KeyRing> {
+        self.decode_protection(self.db.get(key(&["mailProtection", account]))?.as_deref())
+    }
+
+    pub(crate) fn import_protection(&self, account: &str, paths: Vec<PathBuf>) -> Result<()> {
+        let k = key(&["mailProtection", account]);
+        let prior = self.db.get(&k)?;
+        let mut ring = self.decode_protection(prior.as_deref())?;
+        crate::provider::protection::import(&mut ring.0, paths)?;
+        let tx = self.tx();
+        if tx.get_for_update(key(&["account", account]), true)?.is_none()
+            || tx.get_for_update(&k, true)? != prior {
+            return Err(crate::i18n::tr("Account not found").into());
+        }
+        let plain = Zeroizing::new(serde_json::to_vec(&ring.0)?);
+        tx.put(k, self.cipher.encrypt(&plain).into_bytes())?;
+        self.commit(tx)
+    }
+
+    pub(crate) fn change_mailbox(&self, account: &str, body: &Value) -> Result<Mailboxes> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
+                return Err(crate::i18n::tr("Account not found").into());
+            }
+            let k = key(&["mailboxes"]);
+            let mut prefs: Mailboxes = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Mailboxes::default(),
+            };
+            match body["action"].as_str() {
+                Some("Rename mailbox") => {
+                    let name = crate::bidi::strip_bidi_controls(&val(body, "/name"));
+                    let name = name.trim();
+                    if name.chars().any(char::is_control) || name.chars().count() > 80 {
+                        return Err(
+                            crate::i18n::tr("Use a single line of up to 80 characters.").into()
+                        );
+                    }
+                    if name.is_empty() {
+                        prefs.labels.remove(account);
+                    } else {
+                        prefs.labels.insert(account.to_owned(), name.to_owned());
+                    }
+                }
+                Some("Default sender") => prefs.sender = account.to_owned(),
+                Some(direction @ ("Move up" | "Move down")) => {
+                    let mut ids: Vec<_> = self.accounts()?.into_iter().map(|a| a.id).collect();
+                    let i = ids
+                        .iter()
+                        .position(|id| id == account)
+                        .ok_or(crate::i18n::tr("Account not found"))?;
+                    let next = if direction == "Move up" {
+                        i.saturating_sub(1)
+                    } else {
+                        (i + 1).min(ids.len() - 1)
+                    };
+                    ids.swap(i, next);
+                    prefs.order = ids;
+                }
+                _ => return Err(crate::i18n::tr("Select an account first.").into()),
+            }
+            prefs.version += 1;
+            tx.put(k, self.pack(&serde_json::to_value(&prefs)?))?;
+            self.commit(tx)?;
+            Ok(prefs)
+        })
     }
     pub fn config(&self, account: &str) -> Result<Value> {
         self.try_config(account)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))
@@ -3924,9 +4041,21 @@ impl Store {
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))?)?;
             tx.delete(&k)?;
+            tx.delete(key(&["mailProtection", account]))?;
             #[cfg(test)]
             if let Some(locked) = REMOVAL_LOCKED.take() {
                 locked();
+            }
+            let preferences = key(&["mailboxes"]);
+            if let Some(raw) = tx.get_for_update(&preferences, true)? {
+                let mut prefs: Mailboxes = serde_json::from_value(self.unpack(&raw)?)?;
+                prefs.order.retain(|id| id != account);
+                prefs.labels.remove(account);
+                if prefs.sender == account {
+                    prefs.sender.clear();
+                }
+                prefs.version += 1;
+                tx.put(preferences, self.pack(&serde_json::to_value(prefs)?))?;
             }
             for family in ACCOUNT_FAMILIES {
                 for row in self.rows(key(&[family, account])) {
@@ -10753,6 +10882,16 @@ impl Store {
         self.db.put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
         Ok(())
     }
+    pub fn shortcut_scheme(&self) -> Result<i32> {
+        Ok(self.db.get(key(&["settings", "shortcut-scheme"]))?
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse::<i32>().ok())
+            .filter(|n| (0..4).contains(n))
+            .unwrap_or_default())
+    }
+    pub fn set_shortcut_scheme(&self, scheme: i32) -> Result<()> {
+        self.db.put(key(&["settings", "shortcut-scheme"]), scheme.to_string().as_bytes())?;
+        Ok(())
+    }
     /// Reading-pane zoom percentage (70..=200, default 100).
     pub fn mail_zoom(&self) -> Result<i32> {
         Ok(self
@@ -14126,6 +14265,9 @@ impl Store {
                 }
             }
             let old = self.unpack(&bytes.ok_or(crate::i18n::tr("Message not found"))?)?;
+            if action["purgeAfterMove"] == true && (old["folder"] != action["originalFolder"] || old["pendingPurge"].is_string()) {
+                return Err(crate::i18n::tr("Select an available message first.").into());
+            }
             let mut msg = old.clone();
             let mut ctx = WriteBatchCtx::default();
             match action["type"].as_str() {
@@ -14435,6 +14577,16 @@ impl Store {
         self.flush_batch_ctx(&tx, &mut ctx)?;
         self.commit(tx)
     }
+    pub(crate) fn import_mail(&self, account: &str, mut msg: Value) -> Result<()> {
+        let id = format!("import-{}", uuid::Uuid::new_v4());
+        msg["id"] = json!(id);
+        let tx = self.tx();
+        let mut ctx = WriteBatchCtx::default();
+        self.write_mail_with(&tx, account, &id, None, &msg, &mut ctx)?;
+        self.flush_batch_ctx(&tx, &mut ctx)?;
+        self.commit(tx)
+    }
+
     /// Stores many new messages, a transaction per thousand, for large fixtures.
     #[cfg(test)]
     pub fn ingest_many(&self, account: &str, messages: Vec<(String, Value)>) -> Result<()> {

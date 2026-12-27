@@ -12,6 +12,26 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// The most Bareed sends with one message, counting every attachment, like Outlook.com.
 pub const SEND_LIMIT: u64 = 25 << 20;
+
+/// Keep the reviewed handle open, so changing the path cannot swap in
+/// another file between confirmation and the upload worker.
+pub struct Oversize {
+    pub file: std::fs::File,
+    pub name: String,
+    pub size: u64,
+}
+
+impl Oversize {
+    pub fn open(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() <= SEND_LIMIT { return None; }
+        let file = std::fs::File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        (size > SEND_LIMIT).then(|| Self {
+            file, size, name: safe_name(&path.file_name().unwrap_or_default().to_string_lossy()),
+        })
+    }
+}
 /// The most files one message carries.
 pub const MAX_FILES: usize = 100;
 /// The largest single file Bareed downloads from Microsoft Graph.

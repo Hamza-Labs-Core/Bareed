@@ -354,6 +354,11 @@ fn attach(id: u32) {
 
 /// A stored file's safe name and bytes. Runs off the UI thread.
 fn load(store: &store::Store, source: &Source) -> Result<(String, Vec<u8>), String> {
+    if source.kind == "external" {
+        return crate::mail_files::read(std::path::Path::new(&source.file))
+            .map(|bytes| (source.name.clone(), bytes))
+            .map_err(|_| Refusal::Unreadable.message());
+    }
     let record = store.record(&source.account, &source.kind, &source.id).map_err(|e| e.to_string())?;
     let file = attachments::find(&record["attachments"], &source.file).ok_or(if record["attachments"].is_array() {
         i18n::tr("This attachment is no longer in the message. Select the message again.")
@@ -1097,13 +1102,40 @@ fn panel_ended(id: u32) {
 /// Moves the reading pane's preview to a window of its own.
 fn pop_out(id: u32) {
     let Some(source) = with_surface(id, |s| s.source.clone()) else { return };
+    show_window(source, Some(id));
+}
+
+pub(crate) fn open_message(source: Source) {
+    show_window(source, None);
+}
+
+pub(crate) fn external(path: std::path::PathBuf) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    show_window(
+        Source {
+            account: String::new(),
+            kind: "external".into(),
+            id: String::new(),
+            file: path.to_string_lossy().into_owned(),
+            name: name.to_owned(),
+            can_open: false,
+        },
+        None,
+    );
+}
+
+fn show_window(source: Source, previous: Option<u32>) {
     let Ok(window) = FileWindow::new() else { return };
     window.global::<crate::Keys>().on_latin(|text| crate::keyboard_layout::normalize_shortcut_key(&text).into());
     window.window().on_winit_window_event(|_, event| {
         crate::physical_key::note(event);
         slint::winit_030::EventResult::Propagate
     });
-    close(id);
+    if let Some(id) = previous {
+        close(id);
+    }
     let id = next() as u32;
     window.on_action(move |name| action(id, name.as_str()));
     window.set_app_menu(cfg!(target_os = "macos"));
@@ -1178,6 +1210,27 @@ fn save(id: u32) {
     let saving = crate::leaving::FileSave::begin();
     std::thread::spawn(move || {
         let file = attachments::block_on(dialog);
+        if source.kind == "external" {
+            use std::io::Write;
+            let mut saving = saving;
+            let failed = file.is_some_and(|file| {
+                saving.chosen();
+                let result = crate::mail_files::read(std::path::Path::new(&source.file)).and_then(|bytes| {
+                    crate::message_view::atomic_save(file.path(), &Default::default(), |f| Ok(f.write_all(&bytes)?))
+                });
+                if result.is_err() {
+                    saving.failed();
+                }
+                result.is_err()
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                panel_ended(id);
+                if failed {
+                    status(crate::i18n::tr("Cannot save message."));
+                }
+            });
+            return;
+        }
         let _ = slint::invoke_from_event_loop(move || {
             // Until the job in the queue counts by itself.
             let _saving = saving;

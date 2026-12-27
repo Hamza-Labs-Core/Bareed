@@ -12,7 +12,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{collections::BTreeMap, io::Write};
 
 const AES: SymmetricKeyAlgorithm = SymmetricKeyAlgorithm::AES256;
-pub(super) fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
+pub(crate) fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
     let now = chrono::Utc::now().timestamp();
     if !keys::primary(key, now as u32, false) {
         return Err("Recipient key is not valid.".into());

@@ -38,7 +38,7 @@ You see the items of one account at a time. Items you added before you connected
 
 ## A message was not sent
 
-- A message carries up to 25 MB of attachments and 100 files. Remove some files.
+- A message carries up to 25 MB of attachments and 100 files. Remove some files or share a large file with OneDrive on a Microsoft account.
 - Mail that waits for a connection is in the **Outbox**. Bareed must be open to send it.
 - If the **Outbox** says a message may have been sent, look in your sent mail before you send it again.
 - A scheduled message is in **Scheduled**. Choose **Send now** to send it at once.

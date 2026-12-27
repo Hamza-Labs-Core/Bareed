@@ -23,9 +23,9 @@ impl std::error::Error for HttpStatus {}
 pub(super) fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<HttpStatus>().map(|s| s.0)
 }
-mod keys;
+pub(super) mod keys;
 mod mail;
-mod send;
+pub(super) mod send;
 mod srp;
 #[cfg(test)]
 mod tests;

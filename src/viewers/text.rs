@@ -742,7 +742,7 @@ fn headers(out: &mut Writer, rows: &[(&str, String)]) {
     out.rule();
 }
 
-fn people(list: Option<&mail_parser::Address<'_>>) -> String {
+pub(crate) fn people(list: Option<&mail_parser::Address<'_>>) -> String {
     list.into_iter()
         .flat_map(|all| all.iter())
         .filter_map(|one| {

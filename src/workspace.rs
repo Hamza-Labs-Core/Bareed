@@ -105,7 +105,7 @@ pub fn file_menu(name: &str, risky: bool) -> Vec<SharedString> {
     let viewable = crate::viewers::viewable(name);
     [
         ("Preview", viewable),
-        ("Open", !risky),
+        ("Open", !risky || matches!(crate::attachments::extension(name).as_str(), "eml" | "msg")),
         ("Quick print", viewable),
         ("Print", viewable),
         ("Save as", true),
@@ -909,6 +909,7 @@ pub struct Workspace {
     pub folder_sort: std::collections::HashMap<String, Vec<String>>,
     /// The folder the open folder menu is for ("" for the account).
     folder_menu: Option<String>,
+    menu_mailbox: Option<String>,
     /// The folder a folder dialog acts on.
     folder_action: String,
     /// The items Recover deleted items lists, in the dialog's order.
@@ -1146,6 +1147,7 @@ impl Workspace {
             favorite_folders: Default::default(),
             folder_sort: Default::default(),
             folder_menu: None,
+            menu_mailbox: None,
             folder_action: String::new(),
             recover_ids: vec![],
             extra_rows: vec![],
@@ -1317,7 +1319,7 @@ impl Workspace {
                 email: a.email.clone(),
                 senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
                     .filter(|v| !v.eq_ignore_ascii_case(&a.email) && crate::provider::delivery::single(v).as_ref()==Some(*v)).cloned()).collect(),
-                label: crate::bidi::safe_address(&a.email),
+                label: a.mailbox_name(),
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
             })
@@ -3050,7 +3052,9 @@ impl Workspace {
             .map(|f| f.0.clone())
     }
     fn receiving_provider(&self) -> crate::pictures::ReceivingProvider {
-        let acc = self.current();
+        Self::provider_for(self.current())
+    }
+    fn provider_for(acc: &Account) -> crate::pictures::ReceivingProvider {
         if acc.receiving_provider != crate::pictures::ReceivingProvider::Generic {
             return acc.receiving_provider;
         }
@@ -3916,6 +3920,12 @@ impl Workspace {
     }
     fn show_account_names(&self, ui: &Desktop) {
         ui.set_active_account(self.account as i32);
+        ui.set_default_sender(
+            self.accounts
+                .iter()
+                .position(|a| a.mailboxes.sender == a.id)
+                .map_or(-1, |i| i as i32),
+        );
         // Keep the same identity in the switcher, header and message list.
         // Inbox totals exclude virtual folders and duplicate label views.
         let unread: Vec<i32> = self
@@ -3950,7 +3960,7 @@ impl Workspace {
         let expected: Vec<SharedString> = self
             .accounts
             .iter()
-            .map(|a| crate::bidi::safe_address(&a.email).into())
+            .map(|a| a.mailbox_name().into())
             .collect();
         if !names.iter().eq(expected.iter().cloned()) {
             ui.set_account_names(model(expected));
@@ -4035,7 +4045,7 @@ impl Workspace {
         if self.section == "Settings" {
             crate::alerts::show(ui, acc);
         }
-        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+        ui.set_account_name(acc.mailbox_name().into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
@@ -4257,6 +4267,12 @@ impl Workspace {
         preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
         preserve_newer_aliases(&mut accounts, &self.accounts, &mut self.aliases_versions);
         self.local.categories = local;
+        // A list read started before the preference write can finish after it.
+        if let (Some(old), Some(new)) = (self.accounts.first(), accounts.first()) {
+            if old.mailboxes.version > new.mailboxes.version {
+                old.mailboxes.apply(&mut accounts);
+            }
+        }
         self.accounts = accounts;
         *self.folder_tree.borrow_mut() = None;
         for gone in removed_ids {
@@ -4295,7 +4311,7 @@ impl Workspace {
                 self.folder = self.role("inbox").unwrap_or_default();
             }
             let acc = self.current();
-            ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
+            ui.set_account_name(acc.mailbox_name().into());
             ui.set_account_provider(provider_label(&acc.provider).into());
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
@@ -7690,7 +7706,11 @@ impl Workspace {
         // the same Slint card alive even when the form name is unchanged.
         ui.set_dialog_generation(self.form_version as i32);
         ui.set_form(name.into());
-        if matches!(name, "Event" | "Calendar settings") {
+        if name == "Delete permanently" {
+            ui.set_form_focus_target("Cancel".into());
+            ui.set_form_focus_tick(self.form_version as i32);
+        }
+        if matches!(name, "Event" | "Calendar settings" | "Go to folder" | "Copy to") {
             ui.set_form_focus_target("first-field".into());
             ui.set_form_focus_tick(self.form_version as i32);
         }
@@ -8318,7 +8338,7 @@ impl Workspace {
             && self
                 .setup_keys
                 .get(i)
-                .is_some_and(|k| matches!(*k, "imapHost" | "smtpHost" | "email"))
+                .is_some_and(|k| matches!(*k, "imapHost" | "imapPort" | "smtpHost" | "email"))
         {
             self.refresh_setup_note(ui);
             return;
@@ -9072,13 +9092,14 @@ impl Workspace {
                     "body": {"address": address, "name": name, "classifyAs": tab, "folder": self.folder}
                 })));
             }
-            "New event" | "New contact" | "New task" if self.section == "Mail" => {
+            "New event" | "New contact" | "New task" => {
                 let section = match action { "New event" => "Calendar", "New contact" => "People", _ => "Tasks" };
-                self.navigate(section, ui)?;
+                if self.section != section {
+                    self.navigate(section, ui)?;
+                }
                 return self.command("New", ui);
             }
             "Manage calendars" if self.connected() => self.manage_calendars(ui),
-            "New event" => return self.command("New", ui),
             "Download attachments" => {
                 ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
@@ -9423,13 +9444,27 @@ impl Workspace {
             }
             "Empty folder" | "Delete permanently" => {
                 let empty = action == "Empty folder";
-                let purge = self.purge_folder();
-                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err(crate::i18n::tr("Choose a message in Trash or Junk.").into()); }
-                let native = self.current().provider == "proton-native";
+                let direct = self.purge_folder();
+                let purge = direct || !empty;
+                if !empty && (id.is_empty() || v["folder"] != self.folder || v["pendingPurge"].is_string() || !self.extra_rows.is_empty()) {
+                    return Err(crate::i18n::tr("Select an available message first.").into());
+                }
+                let trash = if !empty && !direct {
+                    Some(self.role("trash").ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?)
+                } else {
+                    None
+                };
+                let native = self.current().provider == "proton-native" && trash.is_none();
                 if native && !purge { return Err(crate::i18n::tr("Choose Trash or Spam in Proton Mail.").into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
                 self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
                     "body":{"folder":self.folder,"empty":empty,"purge":purge}});
+                if let Some(trash) = trash {
+                    self.draft_base["body"]["trash"] = json!(trash);
+                }
+                if !empty {
+                    tracing::info!(event = "shortcuts.permanent_delete", decision = "prompt");
+                }
                 let prompt = crate::i18n::tr1(
                     "Permanently delete \"{}\"? This cannot be undone.",
                     &crate::bidi::safe_identity(&val(&v, "/subject")),
@@ -9517,10 +9552,10 @@ impl Workspace {
                     crate::compose_pane::open_draft(
                         crate::compose_pane::DraftInit {
                             account: self.current().id.clone(),
-                            account_label: crate::bidi::safe_address(&self.current().email),
+                            account_label: self.current().mailbox_name(),
                             provider: self.current().provider.clone(),
+                            can_switch_account: accounts.len() > 1,
                             accounts,
-                            can_switch_account: false,
                             draft_id: None,
                             draft_base,
                             to: String::new(),
@@ -9831,6 +9866,9 @@ impl Workspace {
             if ui.get_busy() && ui.get_form_lock_dismiss() {
                 return Ok(None);
             }
+            if ui.get_form() == "Delete permanently" {
+                tracing::info!(event = "shortcuts.permanent_delete", decision = "cancel");
+            }
             if self.sign_in.is_some() && self.has_pending_create_consent() {
                 let _ = self.cancel_sign_in(ui);
                 return Ok(None);
@@ -10028,6 +10066,14 @@ impl Workspace {
                     "op": "print-calendar",
                     "body": {"day": self.day.format("%Y-%m-%d").to_string(), "week": week}
                 })));
+            }
+            "Go to folder" => {
+                let target = f(0);
+                let index = self.sidebar().iter().position(|folder| folder.0 == target)
+                    .ok_or(crate::i18n::tr("Folder is no longer available."))?;
+                self.close_form(ui);
+                self.pick_folder(index, ui)?;
+                return Ok(None);
             }
             "Copy to" | "Move" | "Run on folder" => {
                 let target = self.destination_id(&form, &f(0))?;
@@ -10416,6 +10462,9 @@ impl Workspace {
                     else if form == "Ignore conversation" { "Ignore" }
                     else if self.draft_base["body"]["purge"] == true { "Permanently delete" } else { "Move to Trash" };
                 if action != expected { return Err(crate::i18n::tr("Confirm the action first.").into()); }
+                if form == "Delete permanently" {
+                    tracing::info!(event = "shortcuts.permanent_delete", decision = "confirm");
+                }
                 return Ok(Some(self.draft_base.clone()));
             }
             "Aliases" => {
@@ -10431,6 +10480,31 @@ impl Workspace {
                     "account": self.settings_account,
                     "body": {"aliases": self.alias_edit},
                 })));
+            }
+            "Rename mailbox" if action == "Save" => {
+                return Ok(Some(
+                    json!({"op":"mailbox-preferences","account":self.settings_account,
+                    "body":{"action":"Rename mailbox","name":f(0)}}),
+                ));
+            }
+            "Mark all as read" if action == "Mark all as read" => {
+                let acc = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == self.settings_account)
+                    .ok_or(crate::i18n::tr("Account not found"))?;
+                let folders: Vec<_> = acc
+                    .folders
+                    .iter()
+                    .filter(|f| {
+                        crate::store::physical_folder(&f.2, f.3)
+                            && !matches!(f.2.as_str(), "trash" | "junk" | "spam")
+                    })
+                    .map(|f| &f.0)
+                    .collect();
+                return Ok(Some(
+                    json!({"op":"mark-folder-read","account":acc.id,"body":{"folders":folders}}),
+                ));
             }
             "Sender name" => {
                 let outlook = self.accounts.iter().any(|a| a.id == self.settings_account && a.provider == "outlook");
@@ -10541,11 +10615,18 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose_raw("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
+                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail", "POP3", "On-premises Exchange"])],
                         None,
                         &["Cancel", "Continue"],
                     );
                     return Ok(None);
+                }
+                if !email.contains('@') {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&email, "") {
+                        self.setup_email.clear();
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
                 }
                 let (normalized, kind) = add_account_plan(&email)?;
                 self.setup_email = normalized.clone();
@@ -10571,8 +10652,31 @@ impl Workspace {
                     }
                 };
             }
+            "Unsupported account type" => {
+                if action == "Microsoft 365" {
+                    return Ok(Some(json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}})));
+                }
+                let domain = self.setup_email.rsplit_once('@').map_or("", |(_, domain)| domain);
+                match preset(domain) {
+                    Preset::Imap(v) if v["imapHost"] == "imap.gmail.com" => self.google_setup(ui),
+                    Preset::Imap(v) => self.setup_form("IMAP / SMTP", &v, false, ui),
+                    _ if !domain.is_empty() && self.setup["checkedDomain"] != true => {
+                        return Ok(Some(json!({"op":"autoconfig","body":{"email":self.setup_email}})));
+                    }
+                    _ => self.setup_form("IMAP / SMTP", &guess_servers(&self.setup_email), true, ui),
+                }
+                return Ok(None);
+            }
             "Advanced setup" => {
+                if !self.setup_email.contains('@') {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&self.setup_email, "") {
+                        self.setup_email.clear();
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
+                }
                 return match f(0).as_str() {
+                    kind @ ("POP3" | "On-premises Exchange") => { self.legacy_setup(kind, ui); Ok(None) }
                     "Proton Mail" => { self.proton_form(ui); Ok(None) }
                     "Google" => {
                         self.google_setup(ui);
@@ -10612,6 +10716,20 @@ impl Workspace {
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
                 let values = self.setup_values();
+                if form == "IMAP / SMTP" && action != "Back" {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&val(&values, "/imapHost"), &val(&values, "/imapPort")) {
+                        self.setup_email = val(&values, "/email");
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
+                    if !self.setup_keys.contains(&"password") {
+                        if val(&values, "/imapHost").is_empty() || val(&values, "/smtpHost").is_empty() {
+                            return Err(crate::i18n::tr("Enter both server names before continuing.").into());
+                        }
+                        self.setup_form("IMAP / SMTP", &values, false, ui);
+                        return Ok(None);
+                    }
+                }
                 match action {
                     "Back" => {
                         let email = val(&values, "/email");
@@ -11073,6 +11191,7 @@ impl Workspace {
                     settings["imapHost"] = json!(acc.trusted_auth_host);
                 }
                 saved(&mut settings);
+                settings["existingConnection"] = json!(true);
                 self.setup_form("IMAP / SMTP", &settings, true, ui);
                 "IMAP / SMTP"
             }
@@ -11088,6 +11207,17 @@ impl Workspace {
         );
         Ok(None)
     }
+    fn legacy_setup(&mut self, kind: &str, ui: &Desktop) {
+        tracing::info!(pop = kind == "POP3", "Stopped unsupported setup before sign-in");
+        self.setup = json!({});
+        let actions: &[&str] = if kind == "POP3" { &["Cancel", "Use IMAP"] }
+            else { &["Cancel", "Microsoft 365", "Use IMAP"] };
+        self.dialog(ui, "Unsupported account type", vec![], None, actions);
+        ui.set_form_message(crate::provider::autoconfig::guidance(kind).into());
+        ui.set_form_focus_target("Use IMAP".into());
+        ui.set_form_focus_tick(ui.get_form_focus_tick() + 1);
+    }
+
     fn google_setup(&mut self, ui: &Desktop) {
         self.dialog(ui, "Google", vec![field("Email address", self.setup_email.clone())], None,
             &["Cancel", "Sign in with Google", "Use an app password instead"]);
@@ -11115,6 +11245,14 @@ impl Workspace {
         }
         let known = !val(&settings, "/imapHost").is_empty() && !val(&settings, "/smtpHost").is_empty();
         let full = full || !known;
+        if !proton {
+            if let Some(kind) = crate::provider::autoconfig::unsupported(&val(&settings, "/imapHost"), &val(&settings, "/imapPort")) {
+                self.legacy_setup(kind, ui);
+                return;
+            }
+        }
+        let server_step = full && !proton && settings["existingConnection"] != true;
+        if let Some(map) = settings.as_object_mut() { map.remove("password"); }
         let security = |label: &str, v: String| {
             if v == "STARTTLS" { choose_raw(label, &["STARTTLS", "TLS"]) } else { choose_raw(label, &["TLS", "STARTTLS"]) }
         };
@@ -11129,7 +11267,7 @@ impl Workspace {
         if full {
             rows.push(("username", field("Username", val(&settings, "/username"))));
         }
-        rows.push(("password", password));
+        if !server_step { rows.push(("password", password)); }
         if full {
             rows.extend([
                 ("imapHost", field("Incoming (IMAP) server", val(&settings, "/imapHost"))),
@@ -11151,7 +11289,7 @@ impl Workspace {
         let note = val(&settings, "/note");
         self.setup = settings;
         self.setup_keys = rows.iter().map(|r| r.0).collect();
-        let actions: &[&str] = if full { &["Cancel", "Back", "Connect"] } else { &["Cancel", "Back", "Server settings", "Connect"] };
+        let actions: &[&str] = if server_step { &["Cancel", "Back", "Continue"] } else if full { &["Cancel", "Back", "Connect"] } else { &["Cancel", "Back", "Server settings", "Connect"] };
         self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
         let who = val(&self.setup, "/email");
         if !who.is_empty() {
@@ -11179,7 +11317,9 @@ impl Workspace {
         let note = val(&values, "/note");
         let imap = val(&values, "/imapHost");
         let smtp = val(&values, "/smtpHost");
-        let message = if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
+        let message = if let Some(kind) = crate::provider::autoconfig::unsupported(&imap, &val(&values, "/imapPort")) {
+            crate::provider::autoconfig::guidance(kind).to_owned()
+        } else if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
             crate::provider::autoconfig::current_setup_note(&values, &self.setup_email)
         } else if !imap.trim().is_empty() && !smtp.trim().is_empty() {
             crate::provider::autoconfig::known_servers_note(&imap, &smtp)
@@ -11205,6 +11345,13 @@ impl Workspace {
     /// The email-first lookup came back (or failed): continue to the password step.
     pub fn autoconfig_done(&mut self, found: std::result::Result<Value, String>, ui: &Desktop) {
         ui.set_busy(false);
+        if let Ok(v) = &found {
+            if let Some(kind) = v["unsupported"].as_str() {
+                self.legacy_setup(kind, ui);
+                self.setup["checkedDomain"] = json!(true);
+                return;
+            }
+        }
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
@@ -11249,7 +11396,37 @@ impl Workspace {
         let Some(id) = self.accounts.get(i).map(|a| a.id.clone()) else {
             return Ok(None);
         };
-        self.open_account_setting(action, &id, ui)
+        match action {
+            "Rename mailbox" => {
+                let name = self.accounts[i]
+                    .mailboxes
+                    .labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                let address = crate::bidi::safe_address(&self.accounts[i].email);
+                self.dialog(
+                    ui,
+                    action,
+                    vec![field("Mailbox name", name)],
+                    None,
+                    &["Cancel", "Save"],
+                );
+                self.settings_account = id;
+                ui.set_form_message(
+                    crate::i18n::tr1("Leave blank to show only {}.", &address).into(),
+                );
+                Ok(None)
+            }
+            "Move up" | "Move down" | "Default sender" => Ok(Some(json!({
+                "op":"mailbox-preferences","account":id,"body":{"action":action}
+            }))),
+            "Remove account" => {
+                self.picked_account = id;
+                self.command(action, ui)
+            }
+            _ => self.open_account_setting(action, &id, ui),
+        }
     }
     fn open_account_setting(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() else {
@@ -11701,6 +11878,30 @@ impl Workspace {
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
     pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
+        if op == "mailbox-preferences" {
+            if let Ok(prefs) =
+                serde_json::from_value::<crate::store::Mailboxes>(v["mailboxes"].clone())
+            {
+                if self
+                    .accounts
+                    .first()
+                    .is_some_and(|a| a.mailboxes.version <= prefs.version)
+                {
+                    let current = self.current().id.clone();
+                    std::sync::Arc::new(prefs).apply(&mut self.accounts);
+                    crate::compose_pane::update_mailboxes(&self.compose_account_choices());
+                    self.account = self
+                        .accounts
+                        .iter()
+                        .position(|a| a.id == current)
+                        .unwrap_or_default();
+                    self.show_account_names(ui);
+                    ui.set_account_name(self.current().mailbox_name().into());
+                    self.sync_sidebar_nav(ui);
+                }
+            }
+            return;
+        }
         if op == "account" {
             if let Some(aid) = v["account"].as_str().filter(|s| !s.is_empty()) {
                 let aid = aid.to_owned();
@@ -12115,6 +12316,56 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn import_mail(&self, path: std::path::PathBuf, ui: &Desktop) {
+        let failure = crate::i18n::tr("Cannot import this message into the selected folder.");
+        if self.section != "Mail"
+            || self.in_virtual_folder()
+            || !self.current().folders.iter().any(|f| f.0 == self.folder)
+        {
+            ui.set_status(failure.into());
+            return;
+        }
+        let Some(store) = crate::DB.with(|db| db.borrow().clone()) else {
+            return;
+        };
+        let account = self.current().id.clone();
+        let folder = self.folder.clone();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let ok = crate::jobs::import_mail(&store, &account, &folder, &path).is_ok();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if ok {
+                    crate::with_state(|w| {
+                        let _ = w.refresh(&ui);
+                    });
+                }
+                ui.set_status(
+                    if ok {
+                        crate::i18n::tr("Message imported locally.")
+                    } else {
+                        crate::i18n::tr("Cannot import this message into the selected folder.")
+                    }
+                    .into(),
+                );
+            });
+        });
+    }
+
+    pub(crate) fn mail_link(&mut self, link: &str, ui: &Desktop) -> Result<()> {
+        let draft = crate::mail_files::parse(link).ok_or(crate::i18n::tr("Invalid mail link."))?;
+        self.open_compose_action("Mail link", String::new(), draft, ui)?;
+        Ok(())
+    }
+
+    fn compose_sender(&self, action: &str) -> &Account {
+        if matches!(action, "Compose" | "Mail link") {
+            if let Some(sender) = self.accounts.iter().find(|a| a.id == a.mailboxes.sender) {
+                return sender;
+            }
+        }
+        self.current()
+    }
+
     fn open_compose_action(
         &mut self,
         action: &str,
@@ -12128,6 +12379,7 @@ impl Workspace {
             String::new()
         };
         self.draft_base = match action {
+            "Mail link" => json!({"cc":v["cc"],"bcc":v["bcc"]}),
             "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
             "Reply all" => {
                 let (_, cc) = reply_all(&v, &self.current().email);
@@ -12152,6 +12404,7 @@ impl Workspace {
         };
         let (to, subject, body) = match action {
             "Compose" => (val(&v, "/contactRecipient"), String::new(), String::new()),
+            "Mail link" => (val(&v, "/to"), val(&v, "/subject"), val(&v, "/body")),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
                 // into a different valid address).
@@ -12209,7 +12462,7 @@ impl Workspace {
         if let Some((ref step, _)) = pending_step {
             self.draft_base["afterReply"] = step.clone();
         }
-        let account = self.current().clone();
+        let account = self.compose_sender(action).clone();
         let signed = crate::compose_pane::is_installed()
             .then(|| signatures::sign(action, &body, &account, &mut self.draft_base));
         let (body, signature_files) = match signed {
@@ -12291,12 +12544,12 @@ impl Workspace {
             };
             files.extend(signature_files);
             let accounts = self.compose_account_choices();
-            let can_switch = action == "Compose" && accounts.len() > 1;
+            let can_switch = action != "Edit" && accounts.len() > 1;
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
-                    account: self.current().id.clone(),
-                    account_label: crate::bidi::safe_address(&self.current().email),
-                    provider: self.current().provider.clone(),
+                    account: account.id.clone(),
+                    account_label: account.mailbox_name(),
+                    provider: account.provider.clone(),
                     accounts,
                     can_switch_account: can_switch,
                     draft_id: (action == "Edit" && !id.is_empty()).then(|| id.clone()),
@@ -12313,7 +12566,7 @@ impl Workspace {
                     files,
                     default_rtl: crate::i18n::is_rtl(),
                     prefilled_init,
-                    receiving_provider: self.receiving_provider(),
+                    receiving_provider: Self::provider_for(&account),
                     restored_schedule: None,
                 },
                 Some(self),
@@ -12660,7 +12913,7 @@ impl Workspace {
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: acct_obj.id.clone(),
-                    account_label: crate::bidi::safe_address(&acct_obj.email),
+                    account_label: acct_obj.mailbox_name(),
                     provider: acct_obj.provider.clone(),
                     accounts,
                     can_switch_account: false,
@@ -14499,6 +14752,39 @@ impl Workspace {
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
         match command {
+            "Folders" | "Inbox" | "Outbox" | "Go to folder" => {
+                if !self.connected() {
+                    return Err(crate::i18n::tr("No folders available").into());
+                }
+                if command == "Folders" {
+                    if !matches!(self.section.as_str(), "Mail" | "Drafts") {
+                        self.navigate("Mail", ui)?;
+                    }
+                } else if command == "Go to folder" {
+                    let folders: Vec<_> = self.sidebar().into_iter().map(|(id, name, role)| {
+                        let label = crate::i18n::format_folder_name(&id, &name, &role);
+                        (id, label)
+                    }).collect();
+                    self.dialog(ui, command, vec![choose_mapped_value("Folder", &folders, &self.folder)], None, &["Cancel", "Apply"]);
+                } else {
+                    let target = if command == "Outbox" { "@outbox".to_owned() } else {
+                        self.role("inbox").ok_or(crate::i18n::tr("Folder is no longer available."))?
+                    };
+                    let i = self.sidebar().iter().position(|f| f.0 == target)
+                        .ok_or(crate::i18n::tr("Folder is no longer available."))?;
+                    self.pick_folder(i, ui)?;
+                }
+            }
+            "Expand conversation" | "Collapse conversation" => {
+                if let Some(i) = self.picked_row() {
+                    let row = &self.entries[i];
+                    let expand = command == "Expand conversation";
+                    if !row.child && row.count > 1 && (self.expanded == row.conversation) != expand {
+                        self.pick(i, ui)?;
+                        ui.set_status(if expand { crate::i18n::tr("Conversation expanded") } else { crate::i18n::tr("Conversation collapsed") }.into());
+                    }
+                }
+            }
             "Next search scope" if self.section == "Mail" => {
                 let scopes = crate::search::SCOPES;
                 let count = if self.accounts.len() > 1 {
@@ -14897,10 +15183,10 @@ impl Workspace {
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: self.current().id.clone(),
-                    account_label: crate::bidi::safe_address(&self.current().email),
+                    account_label: self.current().mailbox_name(),
                     provider: self.current().provider.clone(),
+                    can_switch_account: accounts.len() > 1,
                     accounts,
-                    can_switch_account: false,
                     draft_id: None,
                     draft_base,
                     to: String::new(),
@@ -18027,6 +18313,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod folder_pane;
+    mod navigation_keys;
     mod drop_down;
     mod feature_shots;
     mod shared_look;
@@ -18110,6 +18397,31 @@ mod view_tests {
             v.w.submit("Apply", &v.ui).unwrap().unwrap()["body"]["preview"],
             preview["preview"]
         );
+    }
+
+    #[test]
+    fn mail_link_is_an_editable_unsent_draft() {
+        for rtl in [false, true] {
+            let mut v = View::new(false, &[]);
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            assert!(v.w.mail_link("mailto:?subject=%0dBcc:bad", &v.ui).is_err());
+            assert!(v.ui.get_form().is_empty());
+            v.w.mail_link(
+                "mailto:a@example.org?cc=c@example.org&bcc=b@example.org&subject=%D9%85%20123&body=Hello%0Aworld",
+                &v.ui,
+            )
+            .unwrap();
+            assert_eq!(v.ui.get_form(), "New message");
+            for (i, wanted) in ["a@example.org", "c@example.org", "b@example.org", "\u{645} 123"]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(v.ui.get_fields().row_data(i).unwrap().value.as_str(), *wanted);
+            }
+            assert!(v.w.editing.is_empty());
+            assert!(v.w.compose_files.is_empty());
+        }
     }
 
     struct View {
@@ -20532,7 +20844,13 @@ mod view_tests {
         on_the_terms(&v);
         press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
         assert!(menu_is_open(&v));
-        let labels = ["Copy link address", "Select all message text", "Copy message text"];
+        let labels = [
+            "Copy link address",
+            "Select all message text",
+            "Copy message text",
+            "Open link",
+            "Reading tools",
+        ];
         // For each item: whether a screen reader is told it is the selected
         // one, the colour it is painted on, and the colour of its edge.
         let state = |v: &View| -> Vec<(Option<bool>, [u8; 3], [u8; 3])> {
@@ -20561,14 +20879,21 @@ mod view_tests {
             for (k, row) in rows.iter().enumerate() {
                 assert_eq!(row.0, Some(k == at), "{} is told as selected: {:?}, with the keys on {}", labels[k], row.0, labels[at]);
             }
-            let (other, third) = (rows[(at + 1) % 3].1, rows[(at + 2) % 3].1);
+            let (other, third) = (
+                rows[(at + 1) % labels.len()].1,
+                rows[(at + 2) % labels.len()].1,
+            );
             assert_eq!(other, third, "the two items the keys are not on look alike");
             assert_ne!(rows[at].1, other, "{} is painted like the others: {:?}", labels[at], rows[at].1);
             // The fill is faint. The outline is what is seen: it stands out
             // 3 to 1 or better from the menu around the row, from the fill
             // inside it, and from the edge of a row the keys are not on.
             let outline = rows[at].2;
-            for (what, colour) in [("the menu", other), ("the fill of the row", rows[at].1), ("the edge of another row", rows[(at + 1) % 3].2)] {
+            for (what, colour) in [
+                ("the menu", other),
+                ("the fill of the row", rows[at].1),
+                ("the edge of another row", rows[(at + 1) % labels.len()].2),
+            ] {
                 let ratio = contrast(outline, colour);
                 assert!(ratio >= 3., "the outline {outline:?} is {ratio:.2} to 1 against {what}, {colour:?}");
             }
@@ -20576,13 +20901,24 @@ mod view_tests {
         // The menu opens with the keys on its first item, for all to see.
         on(&v, 0);
         shot(&v, "eleventh-menu-selection");
-        for (key, at) in [(Key::DownArrow, 1), (Key::DownArrow, 2), (Key::DownArrow, 0), (Key::UpArrow, 2), (Key::Home, 0), (Key::End, 2), (Key::UpArrow, 1)] {
+        for (key, at) in [
+            (Key::DownArrow, 1),
+            (Key::DownArrow, 2),
+            (Key::DownArrow, 3),
+            (Key::DownArrow, 4),
+            (Key::DownArrow, 0),
+            (Key::UpArrow, 4),
+            (Key::Home, 0),
+            (Key::End, 4),
+            (Key::Home, 0),
+            (Key::DownArrow, 1),
+        ] {
             press_keys(&v, &[key.into()]);
             on(&v, at);
         }
         // The menu itself is told as a list of that many items.
         let list = ElementHandle::find_by_accessible_label(&v.ui, "Message text").find(|e| e.accessible_role() == Some(AccessibleRole::List));
-        assert_eq!(list.and_then(|l| l.accessible_item_count()), Some(3));
+        assert_eq!(list.and_then(|l| l.accessible_item_count()), Some(5));
         // Enter takes the item the keys are on: the second.
         press_keys(&v, &[Key::Return.into()]);
         assert!(!menu_is_open(&v));
@@ -34581,6 +34917,40 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert!(v.ui.get_form().is_empty());
         assert!(v.run(Lane::List));
         assert!(v.w.accounts.iter().any(|a| a.id == id));
+    }
+
+    #[test]
+    fn legacy_setup_offers_alternatives_without_credentials() {
+        let mut v = View::new(false, &[]);
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            crate::i18n::set_lang(lang);
+            crate::i18n::apply_ui_lang(&v.ui);
+            for kind in ["POP3", "On-premises Exchange"] {
+                v.command("Add account").unwrap();
+                v.w.fields[0].value = "person@gmail.com".into();
+                v.w.submit("Advanced setup", &v.ui).unwrap();
+                v.w.edit_field(0, crate::i18n::tr_str(kind).into(), &v.ui);
+                assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+                assert!(!v.w.fields.iter().any(|f| f.secret));
+                assert_eq!(v.ui.get_form_focus_target(), "Use IMAP");
+                assert!(v.ui.get_form_message().contains("IMAP"));
+                v.w.submit("Use IMAP", &v.ui).unwrap();
+                assert_eq!(v.ui.get_form(), "Google");
+                v.w.submit("Cancel", &v.ui).unwrap();
+            }
+            v.w.autoconfig_done(Ok(json!({"unsupported":"POP3"})), &v.ui);
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.w.setup_form("IMAP / SMTP", &guess_servers("me@example.org"), true, &v.ui);
+            let i = v.w.setup_keys.iter().position(|k| *k == "imapPort").unwrap();
+            v.w.edit_field(i, "995".into(), &v.ui);
+            assert!(v.ui.get_form_message().contains("POP3"));
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            v.w.submit("Cancel", &v.ui).unwrap();
+        }
+        crate::i18n::set_lang(crate::i18n::Lang::En);
     }
 
     #[test]
