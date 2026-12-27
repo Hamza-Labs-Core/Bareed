@@ -10461,3 +10461,195 @@ msgstr "توسيع المحادثة"
 
 msgid "Collapse conversation"
 msgstr "طي المحادثة"
+
+msgid "Business phrases installed."
+msgstr "تم تثبيت عبارات الأعمال."
+
+msgid "Close reading tools"
+msgstr "إغلاق أدوات القراءة"
+
+msgid "Could not install the phrase pack."
+msgstr "تعذر تثبيت حزمة العبارات."
+
+msgid "Could not print the text."
+msgstr "تعذرت طباعة النص."
+
+msgid "Download English and Arabic phrases from GitHub"
+msgstr "تنزيل عبارات إنجليزية وعربية من GitHub"
+
+msgid "Download business phrases"
+msgstr "تنزيل عبارات الأعمال"
+
+msgid "Downloading the business phrase pack…"
+msgstr "جارٍ تنزيل حزمة عبارات الأعمال…"
+
+msgid "Full message"
+msgstr "الرسالة كاملة"
+
+msgid "Line"
+msgstr "السطر"
+
+msgid "Line focus"
+msgstr "تركيز الأسطر"
+
+msgid "Line spacing"
+msgstr "تباعد الأسطر"
+
+msgid "Local translation"
+msgstr "ترجمة محلية"
+
+msgid "Local translation. Unmatched words stay unchanged."
+msgstr "ترجمة محلية. تبقى الكلمات غير الموجودة في القاموس كما هي."
+
+msgid "Local voice unavailable. Check installed voices."
+msgstr "الصوت المحلي غير متاح. تحقق من الأصوات المثبتة."
+
+msgid "Move with Up and Down"
+msgstr "تنقّل بالسهمين لأعلى ولأسفل"
+
+msgid "No matching phrases in the local dictionary."
+msgstr "لا توجد عبارات مطابقة في القاموس المحلي."
+
+msgid "No text to read."
+msgstr "لا يوجد نص للقراءة."
+
+msgid "Pause"
+msgstr "إيقاف مؤقت"
+
+msgid "Print message"
+msgstr "طباعة الرسالة"
+
+msgid "Print selection"
+msgstr "طباعة النص المحدد"
+
+msgid "Read aloud"
+msgstr "قراءة بصوت عالٍ"
+
+msgid "Reading aloud"
+msgstr "تجري القراءة بصوت عالٍ"
+
+msgid "Reading finished."
+msgstr "انتهت القراءة."
+
+msgid "Reading paused."
+msgstr "توقفت القراءة مؤقتًا."
+
+msgid "Reading stopped."
+msgstr "توقفت القراءة."
+
+msgid "Reading the message"
+msgstr "قراءة الرسالة"
+
+msgid "Reading the selection"
+msgstr "قراءة النص المحدد"
+
+msgid "Reading tools"
+msgstr "أدوات القراءة"
+
+msgid "Replace original"
+msgstr "استبدال الأصل"
+
+msgid "Search selected text"
+msgstr "البحث عن النص المحدد"
+
+msgid "Send this text to DuckDuckGo in your browser?"
+msgstr "هل تريد إرسال هذا النص إلى DuckDuckGo في متصفحك؟"
+
+msgid "Send to DuckDuckGo"
+msgstr "إرسال إلى DuckDuckGo"
+
+msgid "Show alongside"
+msgstr "عرض بجانب الأصل"
+
+msgid "Show original"
+msgstr "عرض الأصل"
+
+msgid "Speed · Fast"
+msgstr "السرعة · سريعة"
+
+msgid "Speed · Normal"
+msgstr "السرعة · عادية"
+
+msgid "Speed · Slow"
+msgstr "السرعة · بطيئة"
+
+msgid "Text copied."
+msgstr "تم نسخ النص."
+
+msgid "Text spacing"
+msgstr "تباعد الأحرف"
+
+msgid "Translate message"
+msgstr "ترجمة الرسالة"
+
+msgid "Translate or read aloud (Alt+R)"
+msgstr "الترجمة أو القراءة بصوت عالٍ (Alt+R)"
+
+msgid "Translate selection"
+msgstr "ترجمة النص المحدد"
+
+msgid "Voice · Arabic"
+msgstr "الصوت · العربية"
+
+msgid "Voice · English"
+msgstr "الصوت · الإنجليزية"
+
+msgid "Word spacing"
+msgstr "تباعد الكلمات"
+
+msgid "Account actions for {}"
+msgstr "إجراءات الحساب {}"
+
+msgid "Rename mailbox"
+msgstr "تغيير اسم صندوق البريد"
+
+msgid "Move {} up"
+msgstr "نقل {} لأعلى"
+
+msgid "Move {} down"
+msgstr "نقل {} لأسفل"
+
+msgid "Default sender"
+msgstr "المرسل الافتراضي"
+
+msgid "Use {} as default sender"
+msgstr "استخدام {} كمرسل افتراضي"
+
+msgid "Mailbox name"
+msgstr "اسم صندوق البريد"
+
+msgid "Leave blank to show only {}."
+msgstr "اترك الحقل فارغًا لعرض {} فقط."
+
+msgid "Use a single line of up to 80 characters."
+msgstr "استخدم سطرًا واحدًا لا يتجاوز 80 حرفًا."
+
+msgid "Mailbox settings saved."
+msgstr "تم حفظ إعدادات صندوق البريد."
+
+msgid "Mark all messages in {} as read, except junk and trash?"
+msgstr "هل تريد وضع علامة مقروءة على كل الرسائل في {} باستثناء البريد العشوائي والمحذوفات؟"
+
+msgid "Jump to date"
+msgstr "الانتقال إلى تاريخ"
+
+msgid "Date (YYYY-MM-DD)"
+msgstr "التاريخ (YYYY-MM-DD)"
+
+msgid "{} messages loaded"
+msgstr "تم تحميل {} من الرسائل"
+
+msgid "Future"
+msgstr "المستقبل"
+
+msgid "Yesterday"
+msgstr "أمس"
+
+msgid "Earlier this week"
+msgstr "في وقت سابق من هذا الأسبوع"
+
+msgid "Last week"
+msgstr "الأسبوع الماضي"
+
+msgid "Older"
+msgstr "أقدم"

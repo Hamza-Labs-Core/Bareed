@@ -89,3 +89,13 @@ In a preview with text, you can select and copy the text, and find in it with <k
 - **Message details** shows the sender checks. **View message source** shows the whole message, and **Save as .eml** keeps it as a file.
 - Right-click in the text for **Copy**, **Copy image**, **Save image as...**, **Copy link address** and **Select all message text**.
 - **Print** opens the message in your browser. Print it from there, or save it as a PDF.
+
+## Translate and read aloud
+
+Open a message and choose **Reading tools** beside the zoom controls, or press <kbd>Alt+R</kbd>. Select text with the mouse or Shift and the arrow keys. Use **Select All**, **Copy**, **Open link**, **Print selection** or **Print message**. Printing opens a local print copy in your browser. **Search selected text** shows exactly what would be sent. Only **Send to DuckDuckGo** opens an external search. Cancel or press Escape to keep the text private.
+
+**Translate message** and **Translate selection** look up English and Arabic words and phrases on this computer. The first strong letter determines the direction. Unknown phrases stay as written. Choose **Replace original**, **Show alongside** or **Show original**. **Download business phrases** contacts GitHub only when you choose it and saves an optional dictionary in this profile. No message text is sent.
+
+**Read aloud** uses a local voice. Choose English or Arabic, cycle through three speeds, pause, resume or stop. Changing voice or speed restarts playback. Install an appropriate desktop speech voice on Windows, Samantha or Maged on macOS, or eSpeak NG on Linux.
+
+Cycle text, line and word spacing independently. **Line focus** highlights one, three or five lines. Move it with Up and Down. Set all four controls to zero for text selection. Escape closes the tools, stops speech and restores the original view.

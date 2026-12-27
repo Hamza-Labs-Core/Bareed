@@ -1899,6 +1899,24 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         acct_btn.size().width
     );
 
+    // The action stays on the trailing side of the switcher in RTL.
+    let name = "\u{2068}فريق Work 42\u{2069} (\u{2066}team42@example.test\u{2069})";
+    ui.set_account_names(workspace::model(vec![slint::SharedString::from(name)]));
+    let more = find_one(&i18n::tr1("Account actions for {}", &name));
+    let switch = find_one(&i18n::tr1("Switch to {}", &name));
+    assert!(more.absolute_position().x + more.size().width <= switch.absolute_position().x + 1.);
+    ui.set_mode("Settings".into());
+    ui.set_manage_mailboxes(true);
+    let rename = find_one(&i18n::tr1("Rename {}", &name));
+    let sender = find_one(&i18n::tr1("Use {} as default sender", &name));
+    assert!(rename.absolute_position().x > sender.absolute_position().x);
+    for control in [rename, sender] {
+        let x = control.absolute_position().x;
+        assert!(x >= 0. && x + control.size().width <= ui.window().size().width as f32);
+        assert!(control.size().height >= 24.);
+    }
+    ui.set_manage_mailboxes(false);
+
     // Settings Privacy, Language, and Hijri sections render cleanly in Arabic.
     ui.set_mode("Settings".into());
     ui.set_language_mode("ar".into());

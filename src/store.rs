@@ -798,6 +798,7 @@ pub struct Entry {
     pub pinned: bool,
     /// Whether the message (or any member in a conversation) has attachments.
     pub attach: bool,
+    pub mentioned: bool,
     /// Message importance: `1` = High, `0` = Normal, `-1` = Low.
     pub importance: i8,
     /// Approximate message size in bytes (for Size sorting).
@@ -900,8 +901,32 @@ pub struct RuleSendPreview {
     pub new_sends: usize,
     pub already_sent: usize,
 }
+/// Local presentation preferences, independent of provider identity and reconnects.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Mailboxes {
+    pub version: u64,
+    pub order: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub sender: String,
+}
+
+impl Mailboxes {
+    pub fn apply(self: &std::sync::Arc<Self>, accounts: &mut [Account]) {
+        for account in accounts.iter_mut() {
+            account.mailboxes = self.clone();
+        }
+        accounts.sort_by_key(|a| {
+            self.order
+                .iter()
+                .position(|id| id == &a.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Account {
+    pub(crate) mailboxes: std::sync::Arc<Mailboxes>,
     pub gmail: bool,
     pub bridge: bool,
     pub id: String,
@@ -954,6 +979,14 @@ pub struct Account {
     pub connection: Value,
 }
 impl Account {
+    pub(crate) fn mailbox_name(&self) -> String {
+        let address = crate::bidi::safe_address(&self.email);
+        match self.mailboxes.labels.get(&self.id) {
+            Some(label) => format!("{} ({address})", crate::bidi::safe_identity(label)),
+            None => address,
+        }
+    }
+
     /// True when an IMAP account has a Sent folder whose role was inferred only from
     /// its display name (`RoleSource::NameInferred`) instead of server `SPECIAL-USE` flags.
     pub fn has_unverified_sent_role(&self) -> bool {
@@ -3413,6 +3446,7 @@ impl Store {
             }
             let outbox_count = self.outbox_count(&id) as u64;
             out.push(Account {
+                mailboxes: Default::default(),
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 bridge: crate::rules::is_proton_bridge_config(&v),
                 signature,
@@ -3446,7 +3480,64 @@ impl Store {
                 reply_to: val(&v, "/replyTo"),
             });
         }
+        if let Some(raw) = snapshot.get(key(&["mailboxes"]))? {
+            let prefs: Mailboxes = serde_json::from_value(self.unpack(&raw)?)?;
+            std::sync::Arc::new(prefs).apply(&mut out);
+        }
         Ok(out)
+    }
+
+    pub(crate) fn change_mailbox(&self, account: &str, body: &Value) -> Result<Mailboxes> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
+                return Err(crate::i18n::tr("Account not found").into());
+            }
+            let k = key(&["mailboxes"]);
+            let mut prefs: Mailboxes = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Mailboxes::default(),
+            };
+            match body["action"].as_str() {
+                Some("Rename mailbox") => {
+                    let name = crate::bidi::strip_bidi_controls(&val(body, "/name"));
+                    let name = name.trim();
+                    if name.chars().any(char::is_control) || name.chars().count() > 80 {
+                        return Err(
+                            crate::i18n::tr("Use a single line of up to 80 characters.").into()
+                        );
+                    }
+                    if name.is_empty() {
+                        prefs.labels.remove(account);
+                    } else {
+                        prefs.labels.insert(account.to_owned(), name.to_owned());
+                    }
+                }
+                Some("Default sender") => prefs.sender = account.to_owned(),
+                Some(direction @ ("Move up" | "Move down")) => {
+                    let mut ids: Vec<_> = self.accounts()?.into_iter().map(|a| a.id).collect();
+                    let i = ids
+                        .iter()
+                        .position(|id| id == account)
+                        .ok_or(crate::i18n::tr("Account not found"))?;
+                    let next = if direction == "Move up" {
+                        i.saturating_sub(1)
+                    } else {
+                        (i + 1).min(ids.len() - 1)
+                    };
+                    ids.swap(i, next);
+                    prefs.order = ids;
+                }
+                _ => return Err(crate::i18n::tr("Select an account first.").into()),
+            }
+            prefs.version += 1;
+            tx.put(k, self.pack(&serde_json::to_value(&prefs)?))?;
+            self.commit(tx)?;
+            Ok(prefs)
+        })
     }
     pub fn config(&self, account: &str) -> Result<Value> {
         self.try_config(account)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))
@@ -3926,6 +4017,17 @@ impl Store {
             #[cfg(test)]
             if let Some(locked) = REMOVAL_LOCKED.take() {
                 locked();
+            }
+            let preferences = key(&["mailboxes"]);
+            if let Some(raw) = tx.get_for_update(&preferences, true)? {
+                let mut prefs: Mailboxes = serde_json::from_value(self.unpack(&raw)?)?;
+                prefs.order.retain(|id| id != account);
+                prefs.labels.remove(account);
+                if prefs.sender == account {
+                    prefs.sender.clear();
+                }
+                prefs.version += 1;
+                tx.put(preferences, self.pack(&serde_json::to_value(prefs)?))?;
             }
             for family in ACCOUNT_FAMILIES {
                 for row in self.rows(key(&[family, account])) {
@@ -12255,6 +12357,11 @@ impl Store {
             };
             out.push(Entry {
                 id: Self::entry_id(owner, accounts[0], val(&v, "/id")),
+                to: if kind == "drafts" {
+                    val(&v, "/to")
+                } else {
+                    String::new()
+                },
                 title,
                 subtitle,
                 address,
