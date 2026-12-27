@@ -270,6 +270,8 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
     // The folder is named only where more than one is searched.
     assert_eq!(shown(&v), "In Inbox · In plan.txt: pottery on Tuesday");
     assert!(row(&v).marked);
+    assert_eq!(row(&v).badge_preview, "In plan.txt: pottery on Tuesday");
+    assert!(row(&v).source_folder.contains("Inbox"));
     find(&mut v, "This folder", "pottery");
     assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
 }

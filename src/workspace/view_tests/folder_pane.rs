@@ -64,7 +64,17 @@ fn menus_follow_outlooks_order_per_folder_type() {
     assert_eq!(find(&trash, RECOVER).tip, "Recovering deleted items needs a Microsoft account.");
     assert!(!ids(&menu(&mut v, "Inbox")).contains(&RECOVER.to_owned()));
     // The account: Outlook's account menu.
-    assert_eq!(ids(&menu(&mut v, "")), [NEW_FOLDER, SORT_ALL, MARK_READ, ACCOUNT_SETTINGS]);
+    assert_eq!(
+        ids(&menu(&mut v, "")),
+        [
+            "Sync now",
+            NEW_FOLDER,
+            SORT_ALL,
+            MARK_READ,
+            ACCOUNT_SETTINGS,
+            "Remove account"
+        ]
+    );
     // Favorites rows also move up and down in Favorites.
     let fav = v.w.folder_context("favorite:0");
     assert!(ids(&fav).contains(&REMOVE_FAVORITE.to_owned()));
@@ -203,7 +213,12 @@ fn commands_open_outlooks_dialogs_and_queue_the_provider_jobs() {
     assert_eq!(job["body"], json!({"folder":"Trash","empty":true,"purge":true}));
     // Mark all as read, Properties: straight to work.
     assert_eq!(run(&mut v, "Clients", MARK_READ).unwrap().job.unwrap(), json!({"op":"mark-folder-read","body":{"folders":["Clients"]}}));
-    let all = run(&mut v, "", MARK_READ).unwrap().job.unwrap();
+    assert!(run(&mut v, "", MARK_READ).unwrap().job.is_none());
+    assert_eq!(v.ui.get_form(), MARK_READ);
+    assert!(v.w.submit("Cancel", &v.ui).unwrap().is_none());
+    assert!(run(&mut v, "", MARK_READ).unwrap().job.is_none());
+    let all = v.w.submit(MARK_READ, &v.ui).unwrap().unwrap();
+    assert_eq!(all["account"], "a");
     assert_eq!(all["body"]["folders"], json!(["Inbox", "Archive", "Projects", "Projects/2026", "Clients"]));
     assert_eq!(run(&mut v, "Inbox", PROPERTIES).unwrap().job.unwrap(), json!({"op":"folder-properties","body":{"folder":"Inbox"}}));
     // A menu is taken once: a second command from it is stale.
@@ -1322,4 +1337,109 @@ fn clicks_under_the_folders_leave_the_keys_to_the_folder_pane() {
         );
     }
     v.ui.hide().unwrap();
+}
+
+#[test]
+fn mailbox_menu_tracks_the_id_and_requires_separate_removal_confirmation() {
+    let _lang = english();
+    let mut v = pane();
+    let mut other = v.w.accounts[0].clone();
+    other.id = "b".into();
+    other.email = "sales2@example.test".into();
+    v.w.accounts.push(other);
+    v.w.folder_context("mailbox:1");
+    let sync = v.w.folder_command("Sync now", &v.ui).unwrap().job.unwrap();
+    assert_eq!(sync, json!({"op":"sync","account":"b"}));
+    assert_eq!(v.w.current().id, "a");
+    v.w.folder_context("mailbox:1");
+    v.w.accounts.swap(0, 1);
+    v.w.account = 1;
+    assert!(v
+        .w
+        .folder_command("Remove account", &v.ui)
+        .unwrap()
+        .job
+        .is_none());
+    assert_eq!(v.ui.get_form(), "Remove account");
+    assert!(v.ui.get_status().contains("sales2@example.test"));
+    assert!(v.w.submit("Cancel", &v.ui).unwrap().is_none());
+    assert_eq!(v.w.accounts.len(), 2);
+    v.w.folder_context("mailbox:0");
+    assert!(v
+        .w
+        .folder_command("Remove account", &v.ui)
+        .unwrap()
+        .job
+        .is_none());
+    let job = v.w.submit("Remove without backup", &v.ui).unwrap().unwrap();
+    assert_eq!(job["op"], "remove-account");
+    assert_eq!(job["account"], "b");
+    crate::compose_pane::finish_account_removal("b", false);
+}
+
+#[test]
+fn mailbox_preferences_survive_restart_and_keep_the_receiving_sender() {
+    let _lang = english();
+    let mut v = pane();
+    let config =
+        json!({"id":"b","provider":"imap","email":"team42@example.test","username":"login"});
+    v.store.save_config("b", &config).unwrap();
+    let before = v.store.accounts().unwrap();
+    v.w.set_accounts(before.clone(), vec![], &v.ui);
+    for (action, index, label) in [
+        ("Rename mailbox", 0, "Home 10"),
+        ("Rename mailbox", 1, "فريق Work 42"),
+        ("Move up", 1, ""),
+        ("Move down", 0, ""),
+        ("Move up", 1, ""),
+        ("Default sender", 0, ""),
+    ] {
+        let request = v.w.account_setting(action, index, &v.ui).unwrap();
+        let job = if let Some(job) = request {
+            job
+        } else {
+            assert_eq!(v.ui.get_form(), "Rename mailbox");
+            v.w.fields[0].value = label.into();
+            v.ui.set_fields(model(v.w.fields.clone()));
+            let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            v.w.close_form(&v.ui);
+            job
+        };
+        let id = job["account"].as_str().unwrap().to_owned();
+        let result = crate::jobs::execute(&v.store, &id, job).unwrap();
+        v.w.account_setting_saved(&id, "mailbox-preferences", &result, &v.ui);
+        assert_eq!(v.w.current().id, "a");
+    }
+    v.w.set_accounts(before, vec![], &v.ui);
+    assert_eq!(v.ui.get_default_sender(), 0);
+    let choices = v.w.compose_account_choices();
+    assert_eq!(choices[0].id, "b");
+    assert_eq!(choices[1].id, "a");
+    assert_eq!(
+        choices[0].label,
+        "\u{2068}فريق Work 42\u{2069} (\u{2066}team42@example.test\u{2069})"
+    );
+    assert!(choices[1].label.contains("Home 10"));
+    assert_eq!(
+        v.ui.get_account_names().row_data(0).unwrap().as_str(),
+        choices[0].label
+    );
+    assert_eq!(v.w.compose_sender("Compose").id, "b");
+    for action in ["Reply", "Reply all", "Forward", "Edit"] {
+        assert_eq!(v.w.compose_sender(action).id, "a");
+    }
+    let View { _tmp: tmp, .. } = v;
+    // Release the original RocksDB handle before opening the same profile again.
+    drop(v.store);
+    let store = Store::open(tmp.path()).unwrap();
+    let accounts = store.accounts().unwrap();
+    assert_eq!(accounts[0].mailbox_name(), choices[0].label);
+    assert_eq!(accounts[1].mailbox_name(), choices[1].label);
+    assert_eq!(accounts[0].mailboxes.sender, "b");
+    assert_eq!(store.config("b").unwrap()["username"], "login");
+    assert_eq!(accounts[0].email, "team42@example.test");
+    store.remove_account("b").unwrap();
+    let remaining = store.accounts().unwrap();
+    assert!(remaining[0].mailboxes.sender.is_empty());
+    assert!(!remaining[0].mailboxes.labels.contains_key("b"));
 }
