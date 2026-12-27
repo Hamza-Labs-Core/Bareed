@@ -243,6 +243,7 @@ impl<'a> Transport<'a> {
     }
     #[cfg(not(test))]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+        require_connection()?;
         let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
@@ -289,6 +290,7 @@ impl<'a> Transport<'a> {
     }
     #[cfg(test)]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+        require_connection()?;
         if config["testOffline"] == true {
             return Err("Offline fixture".into());
         }
@@ -330,6 +332,7 @@ impl<'a> Transport<'a> {
         self.write(request)
     }
     fn write(&mut self, v: &Value) -> Result<()> {
+        require_connection()?;
         serde_json::to_writer(&mut self.input, v)?;
         self.input.write_all(b"\n")?;
         self.input.flush()?;
@@ -356,7 +359,9 @@ impl<'a> Transport<'a> {
             if interruptible && crate::updating() {
                 return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
             }
-            let wait = provider_wait(remaining, cancel.is_some(), interruptible);
+            require_connection()?;
+            let wait = provider_wait(remaining, cancel.is_some(), interruptible)
+                .min(Duration::from_millis(200));
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -423,6 +428,16 @@ pub(crate) fn checked_reply(v: Value) -> Result<Value> {
 /// No server answered: the connection is down.
 #[derive(Debug)]
 pub(crate) struct Offline(String);
+
+fn require_connection() -> Result<()> {
+    if crate::connectivity::POLICY.paused() {
+        return Err(Box::new(Offline(
+            crate::i18n::tr("Working offline").to_string(),
+        )));
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Offline {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -586,6 +601,7 @@ impl SignIn {
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
 pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+    require_connection()?;
     let expected_account = take_expected_account(&mut config);
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
@@ -594,7 +610,7 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     let env = crate::provider::Env::for_tests(&json!({"config":config}));
     #[cfg(not(test))]
     let env = crate::provider::Env::default();
-    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled())?;
+    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled() || crate::connectivity::POLICY.paused())?;
     if attempt.cancelled() {
         return Err(crate::i18n::tr("Sign-in was cancelled.").into());
     }
@@ -618,6 +634,7 @@ fn sign_in_reply(
     let start = Instant::now();
     let mut last_update = 0;
     loop {
+        require_connection()?;
         if attempt.cancelled() {
             return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
@@ -2846,8 +2863,10 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
-        let _ = read_sizes(s, account);
-        let _ = fetch_headers_for_files(s, account);
+        if crate::connectivity::POLICY.optional_downloads() {
+            let _ = read_sizes(s, account);
+            let _ = fetch_headers_for_files(s, account);
+        }
     }
     synced
 }
@@ -2956,6 +2975,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     if config["provider"] == "sample" {
         return Ok(json!({}));
     }
+    require_connection()?;
+    let months = crate::connectivity::POLICY.months();
+    s.prepare_history(account, months)?;
     let queue_result = drain_at(s, account, &config, now.timestamp());
     let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
@@ -3011,7 +3033,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         .collect();
     let bridge_generation = crate::store::uid();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
-    let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
+    let recover_images = crate::connectivity::POLICY.optional_downloads()
+        && config["provider"] != "outlook"
+        && s.needs_picture_sync(account)?;
     let mut pending_headers = if recover_images {
         s.pending_policy_headers(account)?
     } else {
@@ -3279,6 +3303,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
             }
             let remote = required(msg, "/remote")?;
+            if crate::connectivity::outside_history(msg, now, months)
+                && s.remote_id(account, &remote)?.is_none()
+            {
+                continue;
+            }
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
             let is_new = new_inbox_arrival(s, account, &remote, inbox)?;
@@ -3976,6 +4005,9 @@ fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection
         .find(|(k, _)| k == &key)
     {
         return Ok(files.clone());
+    }
+    if selection.is_some() && !crate::connectivity::POLICY.optional_downloads() {
+        return Ok(Value::Null);
     }
     if outdated(selection) { return Err(crate::i18n::tr("Selection changed.").into()); }
     let mut transport = Transport::open(
@@ -6573,20 +6605,10 @@ pub(crate) fn run_with_clock(
                         json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
                     }
                     "calendar" => {
-                        let start = DateTime::parse_from_rfc3339(&required(b, "/start")?)?;
-                        let end = DateTime::parse_from_rfc3339(&required(b, "/end")?)?;
-                        if end <= start {
-                            return Err(crate::i18n::tr("End must follow start.").into());
+                        for path in ["/title", "/start", "/end"] {
+                            required(b, path)?;
                         }
-                        // All-day events keep their written dates, as Microsoft Graph stores them.
-                        let all_day = b["allDay"] == true;
-                        let at = |t: DateTime<chrono::FixedOffset>| {
-                            if all_day { t.naive_local() } else { t.with_timezone(&Utc).naive_utc() }
-                                .format("%Y-%m-%dT%H:%M:%S")
-                                .to_string()
-                        };
-                        let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
-                        "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        let mut value = crate::calendar::editor::patch(b, &previous, outlook)?;
                         if b["teams"] == true {
                             if !outlook
                                 || !val(b, "/id").is_empty()
@@ -6600,70 +6622,8 @@ pub(crate) fn run_with_clock(
                             value["isOnlineMeeting"] = json!(true);
                             value["onlineMeetingProvider"] = json!("teamsForBusiness");
                         }
-                        if b["recurrence"].is_object() {
-                            if !outlook || b["keepSchedule"] != true {
-                                value["recurrence"] = b["recurrence"].clone();
-                                if !all_day && value["recurrence"]["range"]["recurrenceTimeZone"].is_null() {
-                                    if let Ok(zone) = iana_time_zone::get_timezone() {
-                                        value["recurrence"]["range"]["recurrenceTimeZone"] = json!(zone);
-                                        for (key, at) in [("start", start), ("end", end)] {
-                                            if let Some(local) = crate::zones::wall_clock(at.with_timezone(&Utc), &zone) {
-                                                value[key] = json!({"dateTime":local.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone});
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !outlook {
-                                value["type"] = json!("seriesMaster");
-                            }
-                        } else if b["seriesMasterId"].is_string() && !outlook {
-                            value["type"] = json!("exception");
-                            value["seriesMasterId"] = b["seriesMasterId"].clone();
-                            value["originalStart"] = b["originalStart"].clone();
-                        }
-                        for (key, allowed) in [
-                            ("showAs", &["free", "tentative", "busy", "oof", "workingElsewhere"][..]),
-                            ("sensitivity", &["normal", "personal", "private", "confidential"][..]),
-                        ] {
-                            if b[key].as_str().is_some_and(|s| allowed.contains(&s)) {
-                                value[key] = b[key].clone();
-                            } else if !outlook && previous[key].is_string() {
-                                value[key] = previous[key].clone();
-                            }
-                        }
-                        // Minutes before the start; a negative value turns the reminder off.
-                        match b["reminder"].as_i64() {
-                            Some(m) if m >= 0 => {
-                                value["isReminderOn"] = json!(true);
-                                value["reminderMinutesBeforeStart"] = json!(m);
-                            }
-                            Some(_) => value["isReminderOn"] = json!(false),
-                            None => {}
-                        }
-                        // Microsoft sends the invitations when the event is saved with attendees.
-                        if let Some(line) = b["attendees"].as_str() {
-                            let typed = crate::provider::mime::graph_recipients(line)
-                                .map_err(|e| crate::i18n::tr1("Check the invited addresses. {}", &e))?;
-                            // People already invited keep their attendee type and response.
-                            let existing = match b["id"].as_str() {
-                                Some(id) => s.record(account, "calendar", id).unwrap_or_default(),
-                                None => Value::Null,
-                            };
-                            let people = crate::calendar::merge_attendees(&typed, &existing);
-                            if people.as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
-                                return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
-                            }
-                            value["attendees"] = people;
-                        }
-                        if !outlook {
-                            if let Some(id) = b["id"].as_str() {
-                                if let Ok(existing) = s.record(account, "calendar", id) {
-                                    if existing["categories"].is_array() {
-                                        value["categories"] = existing["categories"].clone();
-                                    }
-                                }
-                            }
+                        if b["attendees"].is_string() && value["attendees"].as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
+                            return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
                         }
                         value
                     }
@@ -6706,6 +6666,15 @@ pub(crate) fn run_with_clock(
                     if v["originalStart"].is_null() {
                         v["originalStart"] = b["originalStart"].clone();
                     }
+                }
+            }
+            // A partial PATCH response (including an empty 204) must not
+            // discard fields we deliberately left off the wire.
+            if outlook && kind == "calendar" && op == "item" && !existing_event_id.is_empty() {
+                let mut old = previous;
+                if let (Some(record), Some(changes)) = (old.as_object_mut(), v.as_object()) {
+                    record.extend(changes.clone());
+                    v = old;
                 }
             }
             // Every other mailbox tells the people invited by mail.

@@ -2380,7 +2380,7 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         });
         let cal_details = crate::calendar::details(&ev);
         assert_clean_isolated(&cal_details, "calendar::details");
-        let attendee_line = crate::calendar::attendee_line(&ev);
+        let attendee_line = crate::calendar::attendee_group(&ev, false);
         assert!(!attendee_line.contains('\u{202E}') && !attendee_line.contains('\u{2069}'), "{attendee_line:?}");
 
         // 4. Print HTML for both Mail and Drafts (From/To/Cc/Bcc/Subject) + Calendar event location/calendarName
@@ -2518,7 +2518,15 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
     i18n::set_lang(i18n::Lang::Ar);
     w.retranslate(&ui).unwrap();
     assert!(ui.get_sync_state().starts_with("تمت المزامنة "), "AR sync state: {}", ui.get_sync_state());
+    w.sync_offline("a", &ui);
+    assert_eq!(ui.get_sync_state().as_str(), "غير متصل");
+    assert!(ui.get_connection_lost());
+    assert!(ui.get_status().contains("إعادة الاتصال"));
+    ui.set_status(i18n::tr("Working offline").into());
+    w.sync_offline("a", &ui);
+    assert_eq!(ui.get_status().as_str(), i18n::tr("Working offline"));
     w.sync_finished("a", Some(false), &ui);
+    assert!(!ui.get_connection_lost());
     assert_eq!(ui.get_sync_state().as_str(), "فشلت المزامنة");
     i18n::set_lang(i18n::Lang::En);
     w.retranslate(&ui).unwrap();
@@ -3670,7 +3678,7 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
         reader::answer(&mut w, &ui, reader::Lane::List, list_token, Ok(data));
         w.pick_event(0, &ui).unwrap();
         w.command("Edit", &ui).unwrap();
-        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date (YYYY-MM-DD)")).unwrap();
+        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date")).unwrap();
         let all_day_field = w.fields.iter().find(|f| f.label == i18n::tr("All day")).unwrap();
         assert_eq!(all_day_field.value, i18n::tr("Yes"), "Edit in Arabic must keep All day = Yes");
         assert_eq!(

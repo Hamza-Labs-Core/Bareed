@@ -1212,6 +1212,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
             ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
                 assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
+                assert!(query.contains("body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone,isOnlineMeeting,onlineMeetingProvider,onlineMeeting"), "{query}");
                 assert!(query.contains(",type,originalStart"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
                 let value: Vec<Value> = events.values().cloned().collect();
@@ -1718,6 +1719,38 @@ fn headers_that_files_wait_for_are_fetched_a_few_at_a_time_after_a_sync() {
 }
 
 #[test]
+fn microsoft_and_proton_cached_attachments_survive_reopen_without_network() {
+    for provider in ["outlook", "proton-native"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = {
+            let s = Store::open(tmp.path()).unwrap();
+            let id = s.connect_account(json!({
+                "provider":provider, "homeId":"user", "email":"me@example.test", "folders":[], "testOffline":true
+            })).unwrap();
+            let mut m = mail("File");
+            m["hasAttachments"] = json!(true);
+            m["remote"] = json!("remote");
+            s.ingest(&id, "one", m, &[]).unwrap();
+            let files = json!([{"name":"file.txt","contentBytes":"YWJj","fileId":"one"}]);
+            s.set_attachments(&id, "one", "remote", files, json!([]))
+                .unwrap();
+            id
+        };
+        let s = Store::open(tmp.path()).unwrap();
+        jobs::execute(
+            &s,
+            &account,
+            json!({"op":"download-attachments","id":"one"}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.record(&account, "Mail", "one").unwrap()["attachments"][0]["contentBytes"],
+            "YWJj"
+        );
+    }
+}
+
+#[test]
 fn outlook_attachments_download_on_request_then_forward_open_and_save() {
     let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
         ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[
@@ -2047,6 +2080,31 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     )
     .is_err());
     assert!(writes(&log).is_empty());
+    // The two wall clocks span the US spring transition. London is still on GMT.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Review",
+        "start":"2026-03-08T06:30:00Z","end":"2026-03-08T07:30:00Z","calendar":"fam",
+        "startZone":"America/New_York","endZone":"Europe/London",
+        "agenda":"**Plan** [Join](https://example.org/join)\nDial +1 555 0100",
+        "showAs":"workingElsewhere","sensitivity":"private","attendees":"","optional":"bo@y.test"}})).unwrap();
+    let sent = writes(&log);
+    let saved = &sent[0].2;
+    assert_eq!(saved["start"], json!({"dateTime":"2026-03-08T01:30:00","timeZone":"America/New_York"}));
+    assert_eq!(saved["end"], json!({"dateTime":"2026-03-08T07:30:00","timeZone":"Europe/London"}));
+    assert_eq!(saved["attendees"][0]["type"], "optional");
+    assert_eq!(saved["sensitivity"], "private");
+    assert_eq!(saved["showAs"], "workingElsewhere");
+    let agenda = crate::calendar::editor::agenda(saved);
+    assert!(agenda.contains("**Plan**") && agenda.contains("https://example.org/join") && agenda.contains("555 0100"));
+    let original = s.record(&id, "calendar", "new-fam").unwrap();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"new-fam",
+        "title":"Updated review","start":"2026-03-08T06:30:00Z","end":"2026-03-08T07:30:00Z",
+        "keepTimes":true,"attendees":"bo@y.test","optional":""}})).unwrap();
+    let reopened = s.record(&id, "calendar", "new-fam").unwrap();
+    assert_eq!(reopened["attendees"][0]["type"], "required");
+    for key in ["start", "end", "body", "showAs", "sensitivity"] {
+        assert_eq!(reopened[key], original[key], "{key}");
+    }
     // A reminder can be switched off.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Quiet","start":"2026-12-19T09:00:00Z",
@@ -19068,7 +19126,7 @@ fn maximize_bounds_follow_the_caption_button_on_resize_and_direction_change() {
 #[test]
 fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     use i_slint_backend_testing::ElementHandle;
-    use slint::Model;
+    use slint::{platform::WindowEvent, LogicalPosition, Model};
     let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
     i_slint_backend_testing::init_no_event_loop();
     let ui = Desktop::new().unwrap();
@@ -19078,12 +19136,24 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     ui.set_mode("Settings".into());
     ui.set_release_version(env!("CARGO_PKG_VERSION").into());
     ui.show().unwrap();
-    ui.window().set_size(slint::LogicalSize::new(1180., 2400.));
+    ui.window().set_size(slint::LogicalSize::new(1180., 900.));
     let one = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
             .unwrap_or_else(|| panic!("no element labelled {label:?}"))
     };
+
+    // About Bareed is the last section. Scroll there regardless of how many
+    // settings precede it and let the wheel animation finish on the mock clock.
+    let position = LogicalPosition::new(720., 450.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -20_000.,
+    });
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
 
     // Slint's royalty-free licence, section 2 (a): the AboutSlint widget in an About screen.
     let about: Vec<_> = ElementHandle::find_by_element_type_name(&ui, "AboutSlint").collect();

@@ -9414,6 +9414,135 @@ msgstr "{} من {}. {}"
 msgid "Format painter"
 msgstr "نسخ التنسيق"
 
+msgid "Calendar settings"
+msgstr "إعدادات التقويم"
+
+msgid "Required attendees (separate addresses with commas)"
+msgstr "الحضور المطلوبون (افصل بين العناوين بفواصل)"
+
+msgid "Optional attendees"
+msgstr "الحضور الاختياريون"
+
+msgid "Start time zone"
+msgstr "المنطقة الزمنية للبدء"
+
+msgid "End time zone"
+msgstr "المنطقة الزمنية للانتهاء"
+
+msgid "Agenda (Markdown: **bold**, [link](https://…))"
+msgstr "جدول الأعمال (ماركداون: **عريض**، [رابط](https://…))"
+
+msgid "Away"
+msgstr "بالخارج"
+
+msgid "Start date"
+msgstr "تاريخ البدء"
+
+msgid "Start time"
+msgstr "وقت البدء"
+
+msgid "End date"
+msgstr "تاريخ الانتهاء"
+
+msgid "End time"
+msgstr "وقت الانتهاء"
+
+msgid "Week starts on"
+msgstr "يبدأ الأسبوع يوم"
+
+msgid "Monday"
+msgstr "الاثنين"
+
+msgid "Tuesday"
+msgstr "الثلاثاء"
+
+msgid "Wednesday"
+msgstr "الأربعاء"
+
+msgid "Thursday"
+msgstr "الخميس"
+
+msgid "Friday"
+msgstr "الجمعة"
+
+msgid "Saturday"
+msgstr "السبت"
+
+msgid "Sunday"
+msgstr "الأحد"
+
+msgid "Work day starts"
+msgstr "بداية يوم العمل"
+
+msgid "Work day ends"
+msgstr "نهاية يوم العمل"
+
+msgid "Week numbers"
+msgstr "أرقام الأسابيع"
+
+msgid "Default reminder"
+msgstr "التذكير الافتراضي"
+
+msgid "Default duration"
+msgstr "المدة الافتراضية"
+
+msgid "Time scale"
+msgstr "الفاصل الزمني"
+
+msgid "Clock format"
+msgstr "تنسيق الساعة"
+
+msgid "24-hour"
+msgstr "٢٤ ساعة"
+
+msgid "12-hour"
+msgstr "١٢ ساعة"
+
+msgid "Date style"
+msgstr "تنسيق التاريخ"
+
+msgid "Default time zone"
+msgstr "المنطقة الزمنية الافتراضية"
+
+msgid "Second time zone"
+msgstr "المنطقة الزمنية الثانية"
+
+msgid "System time zone"
+msgstr "المنطقة الزمنية للنظام"
+
+msgid "Work hours must end after they start."
+msgstr "يجب أن تكون نهاية ساعات العمل بعد بدايتها."
+
+msgid "Calendar settings are unavailable."
+msgstr "إعدادات التقويم غير متاحة."
+
+msgid "List each attendee only once."
+msgstr "أدرج كل مدعو مرة واحدة فقط."
+
+msgid "Choose a valid time zone."
+msgstr "اختر منطقة زمنية صالحة."
+
+msgid "Starts {}"
+msgstr "يبدأ {}"
+
+msgid "Ends {}"
+msgstr "ينتهي {}"
+
+msgid "{} minutes"
+msgstr "{} دقيقة"
+
+msgid "W{}"
+msgstr "أ{}"
+
+msgid "AM"
+msgstr "ص"
+
+msgid "PM"
+msgstr "م"
+
+msgid "Week {}"
+msgstr "الأسبوع {}"
+
 msgid "Contact list"
 msgstr "قائمة جهات الاتصال"
 
@@ -9539,3 +9668,57 @@ msgstr "أدخل اسمًا غير مستخدم للقائمة."
 
 msgid "List saved"
 msgstr "تم حفظ القائمة"
+
+msgid "Working offline"
+msgstr "العمل دون اتصال"
+
+msgid "Offline"
+msgstr "غير متصل"
+
+msgid "Offline. Choose Reconnect to retry sync."
+msgstr "لا يوجد اتصال. اختر إعادة الاتصال لإعادة محاولة المزامنة."
+
+msgid "Listed files are available offline."
+msgstr "الملفات المدرجة متاحة دون اتصال."
+
+msgid "Invalid connection settings"
+msgstr "إعدادات الاتصال غير صالحة"
+
+msgid "Reconnecting…"
+msgstr "جارٍ إعادة الاتصال…"
+
+msgid "These files need a connection. Download them to keep them offline."
+msgstr "تحتاج هذه الملفات إلى اتصال. نزّلها للاحتفاظ بها دون اتصال."
+
+msgid "Keep offline"
+msgstr "الاحتفاظ دون اتصال"
+
+msgid "Offline access"
+msgstr "الوصول دون اتصال"
+
+msgid "Reduce data use by skipping pictures, contact photos and extra file information."
+msgstr "قلّل استخدام البيانات بتخطي الصور وصور جهات الاتصال ومعلومات الملفات الإضافية."
+
+msgid "Work offline"
+msgstr "العمل دون اتصال"
+
+msgid "Reduce data use"
+msgstr "تقليل استخدام البيانات"
+
+msgid "Mail history"
+msgstr "سجل البريد"
+
+msgid "Choose how much mail to cache on the next sync. Already cached mail stays on this computer."
+msgstr "اختر مدة البريد المراد حفظه عند المزامنة التالية. يبقى البريد المحفوظ سابقًا على هذا الكمبيوتر."
+
+msgid "1 month"
+msgstr "شهر واحد"
+
+msgid "3 months"
+msgstr "٣ أشهر"
+
+msgid "12 months"
+msgstr "١٢ شهرًا"
+
+msgid "How often Bareed checks your mailboxes for new mail in the background. Refresh syncs right away when online."
+msgstr "وتيرة تحقق بريد من وصول رسائل جديدة في الخلفية. يبدأ التحديث المزامنة فورًا عند الاتصال."
