@@ -8790,6 +8790,81 @@ msgstr "نتائج البحث المعروضة: {}"
 msgid "This conversation"
 msgstr "هذه المحادثة"
 
+msgid "Edit recurring event"
+msgstr "تعديل حدث متكرر"
+
+msgid "Apply changes to"
+msgstr "تطبيق التغييرات على"
+
+msgid "This occurrence"
+msgstr "هذا التكرار فقط"
+
+msgid "Entire series"
+msgstr "السلسلة بأكملها"
+
+msgid "Does not repeat"
+msgstr "لا يتكرر"
+
+msgid "Repeat"
+msgstr "التكرار"
+
+msgid "Daily"
+msgstr "يوميًا"
+
+msgid "Weekly"
+msgstr "أسبوعيًا"
+
+msgid "Monthly"
+msgstr "شهريًا"
+
+msgid "Yearly"
+msgstr "سنويًا"
+
+msgid "Keep current schedule"
+msgstr "الإبقاء على الجدول الحالي"
+
+msgid "Custom interval (every N days, weeks, months or years)"
+msgstr "فاصل مخصص (عدد الأيام أو الأسابيع أو الأشهر أو السنوات بين التكرارات)"
+
+msgid "Repeat until (YYYY-MM-DD, optional)"
+msgstr "التكرار حتى (YYYY-MM-DD، اختياري)"
+
+msgid "Enter a repeat interval from 1 to 999."
+msgstr "أدخل فاصل تكرار من 1 إلى 999."
+
+msgid "Choose a repeat schedule."
+msgstr "اختر جدول التكرار."
+
+msgid "Enter a repeat end date on or after the start date."
+msgstr "أدخل تاريخًا لانتهاء التكرار يوافق تاريخ البدء أو يليه."
+
+msgid "Invalid calendar range."
+msgstr "نطاق تواريخ التقويم غير صالح."
+
+msgid "Could not load the recurring series."
+msgstr "تعذّر تحميل سلسلة الأحداث المتكررة."
+
+msgid "Calendar range loaded."
+msgstr "تم تحميل نطاق تواريخ التقويم."
+
+msgid "Could not load this date range. Refresh to try again."
+msgstr "تعذّر تحميل نطاق التواريخ هذا. حدّث التقويم للمحاولة مجددًا."
+
+msgid "Loading calendar range…"
+msgstr "جارٍ تحميل نطاق تواريخ التقويم…"
+
+msgid "Series saved. Refresh to load the updated occurrences."
+msgstr "تم حفظ السلسلة. حدّث التقويم لتحميل التكرارات المحدّثة."
+
+msgid "Recurring series saved."
+msgstr "تم حفظ سلسلة الأحداث المتكررة."
+
+msgid "Occurrence saved."
+msgstr "تم حفظ هذا التكرار."
+
+msgid "Calendar: select an event on the chosen day, then edit it"
+msgstr "التقويم: تحديد حدث في اليوم المختار وتعديله"
+
 msgid "This event is read-only."
 msgstr "هذا الحدث للقراءة فقط."
 
@@ -8897,6 +8972,9 @@ msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.exa
 
 msgid "Could not open provider settings."
 msgstr "تعذّر فتح إعدادات المزوّد."
+
+msgid "Event: {} — {}"
+msgstr "حدث: {} — {}"
 
 msgid "All inboxes"
 msgstr "كل صناديق الوارد"
