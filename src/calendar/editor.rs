@@ -236,11 +236,20 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
         return Err(tr("End must follow start.").into());
     }
     let all_day = b["allDay"] == true;
+    // Legacy series requests omit the zone. New forms supply each boundary
+    // independently, with the start zone defining the recurrence clock.
+    let recurring = b["recurrence"].is_object();
+    let fallback =
+        if recurring && !all_day && b["recurrence"]["range"]["recurrenceTimeZone"].is_null() {
+            preferences().zone_name()
+        } else {
+            "UTC".to_owned()
+        };
     let at = |t: DateTime<chrono::FixedOffset>, key: &str| -> Result<Value> {
         let zone = if all_day {
             "UTC"
         } else {
-            b[key].as_str().unwrap_or("UTC")
+            b[key].as_str().unwrap_or(&fallback)
         };
         let time = if all_day {
             t.naive_local()
@@ -250,10 +259,32 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
         Ok(json!({"dateTime":time.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone}))
     };
     let mut value = json!({"subject": b["title"]});
-    if b["keepTimes"] != true || !old.is_object() {
+    // The first exception borrows metadata from its master, never its dates.
+    let first_exception = b["seriesMasterId"].is_string() && super::is_series_master(old);
+    if b["keepTimes"] != true || !old.is_object() || first_exception {
         value["isAllDay"] = json!(all_day);
         value["start"] = at(start, "startZone")?;
         value["end"] = at(end, "endZone")?;
+    }
+    if recurring {
+        if !outlook || b["keepSchedule"] != true {
+            value["recurrence"] = b["recurrence"].clone();
+            if !all_day
+                && b["keepSchedule"] != true
+                && value["recurrence"]["range"]["recurrenceTimeZone"].is_null()
+            {
+                value["recurrence"]["range"]["recurrenceTimeZone"] =
+                    json!(b["startZone"].as_str().unwrap_or(&fallback));
+            }
+        }
+        if !outlook {
+            value["type"] = json!("seriesMaster");
+        }
+    } else if !outlook && b["seriesMasterId"].is_string() {
+        value["type"] = json!("exception");
+        value["seriesMasterId"] = b["seriesMasterId"].clone();
+        value["originalStart"] = b["originalStart"].clone();
+        value["recurrence"] = Value::Null;
     }
     if old.is_null() || val(old, "/location/displayName") != val(b, "/location") {
         value["location"] = json!({"displayName":b["location"]});

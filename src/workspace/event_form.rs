@@ -217,7 +217,7 @@ impl Workspace {
         fields.push(multiline_field(AGENDA, agenda.clone()));
         self.draft_base = json!({
             "attendees": required, "optional": optional, "agenda": agenda,
-            "showAs": show, "sensitivity": privacy, "lead": lead, "times": time_keys(&fields)
+            "showAs": show, "sensitivity": privacy, "lead": lead, "times": time_keys(&fields), "startZone": start.zone
         });
         Ok(fields)
     }
@@ -329,18 +329,78 @@ impl Workspace {
             }
         }
         if let Some(show) = named("Availability") {
-            if self.editing.is_empty() || self.draft_base["showAs"] != show {
+            if self.editing.is_empty()
+                || self.draft_base["seriesMasterId"].is_string()
+                || self.draft_base["showAs"] != show
+            {
                 event["showAs"] = json!(show);
             }
         }
         if let Some(privacy) = named("Privacy") {
-            if self.editing.is_empty() || self.draft_base["sensitivity"] != privacy {
+            if self.editing.is_empty()
+                || self.draft_base["seriesMasterId"].is_string()
+                || self.draft_base["sensitivity"] != privacy
+            {
                 event["sensitivity"] = json!(privacy);
             }
         }
         if let Some(picked) = named("Calendar") {
             event["calendar"] = json!(picked_calendar(&self.draft_base, &picked)
                 .ok_or(tr("Pick a calendar for the event."))?);
+        }
+        if let Some(choice) = named("Repeat") {
+            if choice != "Does not repeat" {
+                let day = f(1).trim().parse::<NaiveDate>()?;
+                let every = named("Custom interval (every N days, weeks, months or years)")
+                    .unwrap_or_default();
+                let until = named("Repeat until (YYYY-MM-DD, optional)").unwrap_or_default();
+                if choice == "Keep current schedule" {
+                    let old = &self.draft_base["recurrence"];
+                    let mut rule = old.clone();
+                    let validated = calendar::recurrence_rule("Daily", &every, day, &until)?;
+                    rule["pattern"]["interval"] = validated["pattern"]["interval"].clone();
+                    if f(1).trim() != val(&self.draft_base, "/date") {
+                        rule["range"]["startDate"] = json!(day.to_string());
+                    }
+                    let old_end = if old["range"]["type"] == "endDate" {
+                        val(old, "/range/endDate")
+                    } else {
+                        String::new()
+                    };
+                    if until.trim() != old_end {
+                        rule["range"]["type"] = validated["range"]["type"].clone();
+                        if let Some(range) = rule["range"].as_object_mut() {
+                            range.remove("numberOfOccurrences");
+                            range.remove("endDate");
+                        }
+                        if !until.trim().is_empty() {
+                            rule["range"]["endDate"] = validated["range"]["endDate"].clone();
+                        }
+                    }
+                    if !all_day && self.draft_base["startZone"] != event["startZone"] {
+                        rule["range"]["recurrenceTimeZone"] = event["startZone"].clone();
+                    }
+                    event["keepSchedule"] = json!(&rule == old);
+                    event["recurrence"] = rule;
+                } else {
+                    event["recurrence"] = calendar::recurrence_rule(&choice, &every, day, &until)?;
+                }
+            }
+            if event["recurrence"].is_object() {
+                let (lo, hi) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+                if self.calendar_requested.is_some() {
+                    event["visible"] = json!({"start":lo.to_string(),"end":hi.to_string()});
+                }
+                if self.draft_base["recurrence"].is_object() {
+                    event["calendar"] = self.draft_base["calendar"].clone();
+                    event["previousStart"] = self.draft_base["start"].clone();
+                    event["previousEnd"] = self.draft_base["end"].clone();
+                }
+            }
+        } else if self.draft_base["seriesMasterId"].is_string() {
+            for key in ["seriesMasterId", "originalStart"] {
+                event[key] = self.draft_base[key].clone();
+            }
         }
         Ok(event)
     }
