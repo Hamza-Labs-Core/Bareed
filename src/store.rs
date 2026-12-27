@@ -238,10 +238,12 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "body-reindex",
     "unindexable",
     "reminded",
+    "snoozed",
     "remote",
     "rule-pass",
     "rule-rate",
     "rule-replied",
+    "read-receipt",
     "rule-sent",
     "rule-touch",
     "search",
@@ -926,6 +928,7 @@ pub struct Account {
     pub outbox_count: u64,
     /// The name mail goes out under, and the Reply-To address, if set.
     pub sender_name: String,
+    pub receipt_policy: String,
     pub reply_to: String,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
@@ -3427,6 +3430,7 @@ impl Store {
                 provider_aliases,
                 outbox_count,
                 sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
+                receipt_policy: val(&v, "/receiptPolicy"),
                 reply_to: val(&v, "/replyTo"),
             });
         }
@@ -3806,7 +3810,7 @@ impl Store {
                             next_cfg["carddavUrl"] = old_cfg["carddavUrl"].clone();
                         }
                         // The sender name and Reply-To stay unless the sign-in form names them.
-                        for field in ["displayName", "replyTo"] {
+                        for field in ["displayName", "replyTo", "receiptPolicy"] {
                             if next_cfg.get(field).is_none_or(Value::is_null) && old_cfg[field].is_string() {
                                 next_cfg[field] = old_cfg[field].clone();
                             }
@@ -10163,6 +10167,32 @@ impl Store {
         self.calendar.bump();
         Ok(())
     }
+    /// Keep the original delivery in history. Each snooze gets a fresh delivery ID.
+    pub fn snooze(&self, account: &str, reminder: &str, at: DateTime<Utc>) -> Result<()> {
+        let base = crate::reminders::original_key(reminder);
+        let delivery = format!("snooze:{}:{base}", at.timestamp_millis());
+        self.db.put(key(&["snoozed", account, &delivery]), delivery.as_bytes())?;
+        self.calendar.bump();
+        Ok(())
+    }
+
+    pub fn snoozes(&self, account: &str) -> Result<std::collections::HashMap<String, (String, DateTime<Utc>)>> {
+        let mut pending = std::collections::HashMap::new();
+        for row in self.rows(key(&["snoozed", account])) {
+            let (_, value) = row?;
+            let delivery = std::str::from_utf8(&value)?;
+            if let Some(at) = delivery
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .and_then(DateTime::from_timestamp_millis)
+            {
+                pending.insert(crate::reminders::original_key(delivery).to_owned(), (delivery.to_owned(), at));
+            }
+        }
+        Ok(pending)
+    }
+
     /// Reminders already shown for one account, kept across restarts.
     pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         let prefix = key(&["reminded", account]);
@@ -10179,7 +10209,12 @@ impl Store {
     /// Records a reminder as shown. Not a user change: the revision stays, so
     /// the views do not redraw for it.
     pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
-        self.db.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        let tx = self.tx();
+        tx.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        if reminder.starts_with("snooze:") {
+            tx.delete(key(&["snoozed", account, reminder]))?;
+        }
+        tx.commit()?;
         Ok(())
     }
     /// Forgets shown reminders of events that ended before `before`.
@@ -11030,7 +11065,22 @@ impl Store {
     }
     /// Saves the name an account sends under and its Reply-To address. An
     /// empty name sends from the bare address; an empty Reply-To sends none.
+    #[cfg(test)]
     pub fn set_sender_identity(&self, account: &str, name: &str, reply_to: &str) -> Result<Value> {
+        self.save_identity(account, name, reply_to, "")
+    }
+    pub fn claim_receipt(&self, account: &str, original: &str) -> Result<bool> {
+        let tag = self.keyed_tag(b"read-receipt", original);
+        let k = key(&["read-receipt", account, &tag]);
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(&k, true)?.is_some() { return Ok(false); }
+            tx.put(&k, [1u8])?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    pub fn save_identity(&self, account: &str, name: &str, reply_to: &str, policy: &str) -> Result<Value> {
         let name = crate::provider::mime::clean_name(name);
         let reply_to = reply_to.trim().to_owned();
         if !reply_to.is_empty() {
@@ -11047,12 +11097,13 @@ impl Store {
             };
             let mut cfg = self.unpack(&raw)?;
             cfg["displayName"] = json!(name);
+            if matches!(policy, "Ask" | "Never" | "Always") { cfg["receiptPolicy"] = json!(policy); }
             cfg["replyTo"] = json!(reply_to);
             tx.put(&ak, self.pack(&cfg))?;
             self.commit(tx)?;
             Ok(())
         })?;
-        Ok(json!({"displayName":name,"replyTo":reply_to}))
+        Ok(json!({"displayName":name,"replyTo":reply_to,"receiptPolicy":policy}))
     }
     /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
     pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
