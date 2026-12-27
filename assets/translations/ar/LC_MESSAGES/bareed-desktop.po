@@ -20,6 +20,103 @@ msgstr "فتح بريد"
 msgid "Exit"
 msgstr "خروج"
 
+# Mail alerts and quiet hours
+msgid "Focused only"
+msgstr "المركّز عليه فقط"
+
+msgid "Information"
+msgstr "معلومات"
+
+msgid "End hour"
+msgstr "ساعة الانتهاء"
+
+msgid "Mail chime"
+msgstr "نغمة البريد"
+
+msgid "Mail alerts"
+msgstr "تنبيهات البريد"
+
+msgid "Reminder sound"
+msgstr "صوت التذكير"
+
+msgid "Warning"
+msgstr "تحذير"
+
+msgid "Save senders"
+msgstr "حفظ المرسلين"
+
+msgid "Mail action queued."
+msgstr "أُضيف إجراء البريد إلى قائمة الانتظار."
+
+msgid "No folders"
+msgstr "لا توجد مجلدات"
+
+msgid "Favorite sender addresses"
+msgstr "عناوين المرسلين المفضلين"
+
+msgid "Favorite senders only"
+msgstr "المرسلون المفضلون فقط"
+
+msgid "All mailboxes and reminders"
+msgstr "كل علب البريد والتذكيرات"
+
+msgid "Alerts active"
+msgstr "التنبيهات مفعّلة"
+
+msgid "Close the dialog before opening mail."
+msgstr "أغلق مربع الحوار قبل فتح البريد."
+
+msgid "Silent"
+msgstr "صامت"
+
+msgid "Start hour"
+msgstr "ساعة البدء"
+
+msgid "Alert settings updated. {}"
+msgstr "حُدّثت إعدادات التنبيهات. {}"
+
+msgid "Mailbox alerts"
+msgstr "تنبيهات علبة البريد"
+
+msgid "Enter two different hours from 0 to 23."
+msgstr "أدخل ساعتين مختلفتين من ٠ إلى ٢٣."
+
+msgid "Quiet hours"
+msgstr "ساعات الهدوء"
+
+msgid "Favorite addresses separated by commas"
+msgstr "عناوين المفضلين مفصولة بفواصل"
+
+msgid "Bareed · {} unread"
+msgstr "بريد · {} غير مقروءة"
+
+msgid "Paused until {}"
+msgstr "متوقفة مؤقتًا حتى {}"
+
+msgid "Set hours"
+msgstr "تعيين الساعات"
+
+msgid "Quiet hours (0–23)"
+msgstr "ساعات الهدوء (٠–٢٣)"
+
+msgid "Alert for this folder"
+msgstr "تنبيهات هذا المجلد"
+
+msgid "Pause alerts"
+msgstr "إيقاف التنبيهات مؤقتًا"
+
+msgid "Next folder"
+msgstr "المجلد التالي"
+
+msgid "Mail sound"
+msgstr "صوت البريد"
+
+msgid "Windows window required"
+msgstr "يلزم وجود نافذة ويندوز"
+
+msgid "Unable to install tray icon"
+msgstr "تعذّر إضافة أيقونة علبة النظام"
+
 msgid "Quit Bareed"
 msgstr "إنهاء بريد"
 

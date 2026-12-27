@@ -1487,6 +1487,20 @@ export component Desktop inherits Window {
     in property <bool> writing-own-window;
     callback change-writing(string, string);
     in-out property <bool> auto-read: true;
+    in-out property <bool> alert-enabled;
+    in-out property <bool> alert-focused;
+    in-out property <bool> alert-favorites;
+    in-out property <bool> alert-folder-on;
+    in-out property <bool> alert-quiet;
+    in-out property <string> alert-folder;
+    in-out property <string> alert-folder-id;
+    in-out property <string> alert-addresses;
+    in-out property <string> alert-sound;
+    in-out property <string> reminder-sound;
+    in-out property <string> alert-start;
+    in-out property <string> alert-end;
+    in-out property <string> alert-status;
+    callback change-alert(string);
     callback toggle-auto-read(bool);
     callback read-due();
     callback save-reading();
@@ -3212,18 +3226,20 @@ export component Desktop inherits Window {
         root.status = root.active-pane == 0 ? @tr("Search") : root.active-pane == 1 ? @tr("Folders")
             : root.active-pane == 2 ? @tr("Message list") : @tr("Reading pane");
     }
+    public function pan-surface(dx: length, dy: length) {
+        surface.content-x = clamp(surface.content-x + dx, surface.width - surface.content-width, 0px);
+        surface.content-y = clamp(surface.content-y + dy, surface.height - surface.content-height, 0px);
+    }
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
             if (root.text-percent > 100 && e.modifiers.control && e.modifiers.alt) {
                 if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
-                    surface.content-x = clamp(surface.content-x + (e.text == Key.LeftArrow ? 120px : -120px),
-                        surface.width - surface.content-width, 0px);
+                    root.pan-surface(e.text == Key.LeftArrow ? 120px : -120px, 0px);
                     return accept;
                 }
                 if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
-                    surface.content-y = clamp(surface.content-y + (e.text == Key.UpArrow ? 100px : -100px),
-                        surface.height - surface.content-height, 0px);
+                    root.pan-surface(0px, e.text == Key.UpArrow ? 100px : -100px);
                     return accept;
                 }
             }
@@ -3435,12 +3451,19 @@ export component Desktop inherits Window {
     // Keep logical control sizes and pointer targets together when enlarging text.
     // At the minimum window size the outer scrollbars give access to the full surface.
     surface := ScrollView {
-        x: 0px; y: 0px; width: root.width; height: root.height;
-        content-width: max(root.width, 870px * root.ui-scale);
-        content-height: max(root.height, 510px * root.ui-scale);
+        // Before a backend reports its initial size, use the preferred window
+        // dimensions so the accessibility tree has a nonempty viewport.
+        x: 0px; y: 0px;
+        width: root.width > 0px ? root.width : 1180px;
+        height: root.height > 0px ? root.height : 740px;
+        // At normal size even a compositor-constrained window must reflow
+        // instead of pushing the RTL end of the Undo bar out of view.
+        content-width: root.text-percent == 100 ? self.width : max(self.width, 870px * root.ui-scale);
+        content-height: root.text-percent == 100 ? self.height : max(self.height, 510px * root.ui-scale);
         property <bool> rtl: Dir.rtl;
         changed rtl => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
         changed content-width => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
+        changed content-height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
         Rectangle {
             x: 0px; y: 0px;
             width: surface.content-width / root.ui-scale; height: surface.content-height / root.ui-scale;
@@ -6654,6 +6677,48 @@ export component Desktop inherits Window {
                                     description:@tr("Write in"); trigger => { root.change-writing("own-window", "0"); } }
                                 Action { text:@tr("A separate window"); primary:root.writing-own-window; checkable:true; checked:root.writing-own-window;
                                     description:@tr("Write in"); trigger => { root.change-writing("own-window", "1"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title: @tr("Mail alerts"); note: root.account-name;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: @tr("Mailbox alerts"); checkable: true; checked: root.alert-enabled; primary: root.alert-enabled; trigger => { root.change-alert("enabled"); } }
+                                Action { text: @tr("Focused only"); checkable: true; checked: root.alert-focused; primary: root.alert-focused; trigger => { root.change-alert("focused"); } }
+                                Action { text: @tr("Favorite senders only"); checkable: true; checked: root.alert-favorites; primary: root.alert-favorites; trigger => { root.change-alert("favorites"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: root.alert-folder; description: @tr("Next folder"); trigger => { root.change-alert("folder"); } }
+                                Action { text: @tr("Alert for this folder"); checkable: true; checked: root.alert-folder-on; primary: root.alert-folder-on; trigger => { root.change-alert("toggle"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                LineEdit { text <=> root.alert-addresses; accessible-label: @tr("Favorite sender addresses"); placeholder-text: @tr("Favorite addresses separated by commas"); horizontal-stretch: 1; }
+                                Action { text: @tr("Save senders");  trigger => { root.change-alert("addresses"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Mail sound"); color: Colors.body; }
+                                Action { text: root.alert-sound; description: @tr("Mail sound"); trigger => { root.change-alert("mail"); } }
+                                Action { text: @tr("Preview"); description: @tr("Mail sound"); trigger => { root.change-alert("preview-mail"); } }
+                            }
+                        }
+                        Section { title: @tr("All mailboxes and reminders"); note: root.alert-status;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Reminder sound"); color: Colors.body; }
+                                Action { text: root.reminder-sound; description: @tr("Reminder sound"); trigger => { root.change-alert("reminder"); } }
+                                Action { text: @tr("Preview"); description: @tr("Reminder sound"); trigger => { root.change-alert("preview-reminder"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Quiet hours (0–23)"); color: Colors.body; }
+                                LineEdit { width: 56px; text <=> root.alert-start; accessible-label: @tr("Start hour"); }
+                                LineEdit { width: 56px; text <=> root.alert-end; accessible-label: @tr("End hour"); }
+                                Action { text: @tr("Set hours"); checkable: true; checked: root.alert-quiet; primary: root.alert-quiet; trigger => { root.change-alert("quiet"); } }
+                                Action { text: @tr("Off"); description: @tr("Quiet hours"); trigger => { root.change-alert("off"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Pause alerts"); color: Colors.body; }
+                                Action { text: @tr("15 minutes");  trigger => { root.change-alert("15"); } }
+                                Action { text: @tr("1 hour");  trigger => { root.change-alert("60"); } }
+                                Action { text: @tr("4 hours");  trigger => { root.change-alert("240"); } }
+                                Action { text: @tr("Resume");  trigger => { root.change-alert("resume"); } }
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

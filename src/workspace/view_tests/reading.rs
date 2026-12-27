@@ -98,9 +98,18 @@ fn narrow_reading_geometry_and_row_metrics_in_both_directions() {
         ui.set_profile_loaded(true);
         ui.show().unwrap();
         ui.window().set_size(slint::LogicalSize::new(870., 510.));
+        ui.set_show_folders(false);
         ui.set_list_width(360);
         for scale in [100, 200] {
             ui.set_text_percent(scale);
+            slint::platform::update_timers_and_animations();
+            if scale == 200 {
+                // Slint only exposes items intersecting the scroll viewport.
+                // Pan toward the divider so both panes are visible together.
+                let width = 870.;
+                ui.invoke_pan_surface(-width, -200.);
+                ui.invoke_pan_surface(width / 2., 0.);
+            }
             for layout in [0, 1, 2] {
                 ui.set_reading_layout(layout);
                 let list = ElementHandle::find_by_element_id(ui, "Desktop::message-list")
@@ -127,6 +136,8 @@ fn narrow_reading_geometry_and_row_metrics_in_both_directions() {
             }
         }
         ui.set_text_percent(100);
+        ui.invoke_pan_surface(0., 0.);
+        slint::platform::update_timers_and_animations();
         ui.set_reading_layout(0);
         ui.set_list_width(300);
         let find = |id: &str| ElementHandle::find_by_element_id(ui, id).next();
@@ -172,6 +183,18 @@ fn settings_actions_apply_independently_and_report_checked_state() {
     ui.set_profile_loaded(true);
     ui.set_mode("Settings".into());
     ui.show().unwrap();
+    // The reading section precedes About, below the initial viewport.
+    use slint::{platform::WindowEvent, LogicalPosition, LogicalSize};
+    ui.window().set_size(LogicalSize::new(1180., 1200.));
+    let position = LogicalPosition::new(720., 450.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -20_000.,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
     let button = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
