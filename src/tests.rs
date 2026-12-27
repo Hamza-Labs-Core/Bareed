@@ -1927,7 +1927,19 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     }
     assert!(writes(&log).is_empty());
 
-    // Edit and delete go to the calendar that holds the event.
+    // An attendee cannot reschedule. Switch the fixture to the organizer's
+    // copy to check that edit and delete target the correct calendars.
+    let mut organizer = s.record(&id, "calendar", "w1").unwrap();
+    assert_eq!(organizer["isOrganizer"], false);
+    assert!(jobs::execute(
+        &s,
+        &id,
+        json!({"op":"item","kind":"calendar","body":{"id":"w1","title":"Moved",
+        "start":"2026-12-14T11:00:00Z","end":"2026-12-14T12:00:00Z"}})
+    )
+    .is_err());
+    organizer["isOrganizer"] = json!(true);
+    s.save_item(&id, "calendar", organizer).unwrap();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"w1","title":"Moved","start":"2026-12-14T11:00:00Z","end":"2026-12-14T12:00:00Z"}})).unwrap();
     jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"f1"})).unwrap();
     let sent: Vec<(String, String)> = writes(&log).into_iter().map(|w| (w.0, w.1)).collect();
@@ -1949,6 +1961,47 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     // Removing the mailbox forgets its calendars and choices.
     jobs::execute(&s, &id, json!({"op":"remove-account"})).unwrap();
     assert!(s.calendars(&id).unwrap().is_empty() && s.hidden_calendars(&id).unwrap().is_empty());
+}
+
+#[test]
+fn outlook_cancel_posts_the_note_once_and_checks_permissions_before_writing() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("POST", "/v1.0/me/events/meeting/cancel") => (202, Value::Null),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let request =
+        json!({"op":"remove-item","kind":"calendar","id":"meeting","body":{"cancelNote":"See you next week"}});
+    let mut event = json!({"id":"meeting","calendarId":"team","subject":"Sync","isOrganizer":false,
+        "attendees":[{"emailAddress":{"address":"ann@example.test"}}]});
+    s.save_item(&id, "calendar", event.clone()).unwrap();
+    assert!(jobs::execute(&s, &id, request.clone()).is_err());
+    event["isOrganizer"] = json!(true);
+    s.save_item(&id, "calendar", event).unwrap();
+    s.set_calendars(&id, &json!([{"id":"team","canEdit":false}])).unwrap();
+    assert!(jobs::execute(
+        &s,
+        &id,
+        json!({"op":"item","kind":"calendar","body":{"id":"meeting","title":"Sync",
+        "start":"2027-01-10T10:00:00Z","end":"2027-01-10T12:00:00Z"}})
+    )
+    .is_err());
+    assert!(jobs::execute(&s, &id, request.clone()).is_err());
+    assert!(writes(&log).is_empty());
+    s.set_calendars(&id, &json!([{"id":"team","canEdit":true}])).unwrap();
+    jobs::execute(&s, &id, request.clone()).unwrap();
+    assert!(jobs::execute(&s, &id, request).is_err());
+    assert_eq!(
+        writes(&log),
+        [(
+            "POST".to_owned(),
+            "/v1.0/me/events/meeting/cancel".to_owned(),
+            json!({"comment":"See you next week"})
+        )]
+    );
+    assert!(s.record(&id, "calendar", "meeting").is_err());
 }
 
 #[test]
@@ -21913,4 +21966,78 @@ fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
         "keepLatest must still rescan when a newly arrived matching message has a corrupt brief"
     );
     assert_eq!(rv_folder(&s, "keep_new_corrupt_brief"), "Inbox");
+}
+
+#[test]
+fn local_rule_rows_restart_preview_and_run_agree() {
+    let (tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"rows","name":"Ordered","enabled":true,"stop":true,"order":1,"folder":"Inbox","mode":"all",
+        "conditions":[{"field":"subject","op":"contains","value":"invoice"},{"field":"received between","op":"equals","value":"2026-12-01..2026-12-31"}],
+        "exceptions":[{"field":"subject","op":"contains","value":"cancelled"},{"field":"sender","op":"equals","value":"other@x.test"}],
+        "actions":[{"type":"pin"},{"type":"set importance","value":"high"},{"type":"mark read"},{"type":"play sound"},{"type":"show alert"}]});
+    rv_rule(&s, rule.clone());
+    rv_add(&s, "one", "Inbox", "shop@x.test", "invoice", "2026-12-01");
+    rv_add(
+        &s,
+        "two",
+        "Inbox",
+        "shop@x.test",
+        "invoice cancelled",
+        "2026-12-02",
+    );
+    rv_add(
+        &s,
+        "three",
+        "Inbox",
+        "other@x.test",
+        "invoice",
+        "2026-12-03",
+    );
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let stored = s.record("a", "Rules", "rows").unwrap();
+    for k in ["conditions", "exceptions", "actions", "enabled", "stop"] {
+        assert_eq!(stored[k], rule[k]);
+    }
+    let found = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"local-rule-preview","ruleId":"rows","folder":"Inbox"}),
+    )
+    .unwrap();
+    assert_eq!(found["ids"], json!(["one"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    let ran = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"run-rule-now","body":{"ruleId":"rows","folder":"Inbox","ids":found["ids"]}}),
+    )
+    .unwrap();
+    assert_eq!(ran["matched"], 1);
+    let one = s.record("a", "Mail", "one").unwrap();
+    assert_eq!(one["pinned"], true);
+    assert_eq!(one["importance"], "high");
+    assert_eq!(one["isRead"], true);
+    assert_ne!(s.record("a", "Mail", "two").unwrap()["pinned"], true);
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+}
+
+#[test]
+fn permanent_rule_stages_only_the_matched_message_and_waits_for_trash() {
+    let (_tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"purge","name":"Discard","enabled":true,"folder":"Inbox",
+        "conditions":[{"field":"subject","op":"equals","value":"discard"}],
+        "actions":[{"type":"move","value":"Trash","purgeAfterMove":true}]});
+    rv_add(&s,"gone","Inbox","shop@x.test","discard","2026-12-01");
+    rv_add(&s,"keep","Inbox","shop@x.test","keep","2026-12-01");
+    let preview = s.preview_local_rule_details("a",&rule,None,None,None,rv_now()).unwrap();
+    assert_eq!(preview["ids"],json!(["gone"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    assert_eq!(s.run_rule_now("a",&rule,None,None,None,None,rv_now()).unwrap(),1);
+    assert_eq!(rv_folder(&s,"gone"),"Trash");
+    assert_eq!(rv_folder(&s,"keep"),"Inbox");
+    let queued = s.list_queued_pending_actions("a").unwrap();
+    assert_eq!(queued.len(),1);
+    assert_eq!(queued[0].1,json!({"op":"rule-effect","id":"gone","body":{"type":"purge","folder":"Trash"}}));
+    assert!(s.queued_actions("a","gone").unwrap().iter().any(|a|a["type"]=="move"));
 }
