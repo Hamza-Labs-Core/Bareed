@@ -10438,6 +10438,30 @@ msgstr "حُدّثت الرسالة"
 msgid "Could not update the message."
 msgstr "تعذّر تحديث الرسالة."
 
+msgid "Outlook on the web"
+msgstr "Outlook على الويب"
+
+msgid "Shortcut scheme"
+msgstr "نمط اختصارات لوحة المفاتيح"
+
+msgid "Toggle star"
+msgstr "تبديل النجمة"
+
+msgid "Next item"
+msgstr "العنصر التالي"
+
+msgid "Previous item"
+msgstr "العنصر السابق"
+
+msgid "Go to folder"
+msgstr "الانتقال إلى مجلد"
+
+msgid "Expand conversation"
+msgstr "توسيع المحادثة"
+
+msgid "Collapse conversation"
+msgstr "طي المحادثة"
+
 msgid "Business phrases installed."
 msgstr "تم تثبيت عبارات الأعمال."
 

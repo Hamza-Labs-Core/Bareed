@@ -4876,6 +4876,19 @@ pub(crate) fn run_with_clock(
             )}));
         }
         "ribbon-delete" => {
+            if b["empty"] == false && b["purge"] == true && b["trash"].is_string() {
+                // Stage the purge atomically with the move. The durable effect
+                // waits for the new remote identity and rechecks Trash membership.
+                let trash = required(b, "/trash")?;
+                if crate::timed::folder(&s.config(account)?, "role", "trash").as_deref() != Some(trash.as_str()) {
+                    return Err(crate::i18n::tr("Folder is no longer available.").into());
+                }
+                s.mail_action(account, &required(&req, "/id")?, json!({
+                    "type":"move", "value":trash, "purgeAfterMove":true,
+                    "originalFolder":required(b, "/folder")?
+                }))?;
+                return Ok(json!({"ok":true}));
+            }
             // The prompt explicitly covers the current cached folder. Do
             // not pull in additional mail or change the confirmed operation.
             let snapshot = s.folder_snapshot(account)?;
