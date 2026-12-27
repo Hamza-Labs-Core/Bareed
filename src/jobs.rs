@@ -6328,8 +6328,15 @@ pub(crate) fn run_with_clock(
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
-            if config["provider"] != "outlook" {
-                return Err(crate::autoreply::NOT_AVAILABLE.into());
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap")) || config["google"] == true {
+                return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
+            }
+            if op == "auto-replies" && b["calendar"].is_object() && !b["preview"].is_array() {
+                let result = call(s, &config, json!({"op":"set-auto-replies","setting":b}))?;
+                if !result["preview"].is_array() {
+                    return Err(crate::i18n::tr("Could not preview calendar changes.").into());
+                }
+                return Ok(json!({"ok":true,"preview":result["preview"],"change":b}));
             }
             let (request, read_at) = if op == "auto-replies" {
                 crate::autoreply::to_graph(b)?;

@@ -1872,7 +1872,15 @@ fn workers(
                         w.autoconfig_done(result, &ui);
                         return;
                     }
-                    // Read before the form opens, so it shows what Microsoft has now.
+                    if op == "auto-replies" {
+                        if let Ok(v) = &result {
+                            if v["preview"].is_array() {
+                                w.vacation_preview(&account, v, &ui);
+                                return;
+                            }
+                        }
+                    }
+                    // Read before the form opens, so it shows the current setting.
                     if op == "auto-replies-read" {
                         match result {
                             Ok(v) => w.auto_replies_form(&account, &v["autoReplies"], &ui),
@@ -2087,6 +2095,7 @@ fn workers(
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "unsubscribe" | "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
+                                    "auto-replies" if v["autoReplies"]["calendarIncomplete"] == true => i18n::tr("Replies were saved, but calendar changes may be incomplete. Check your calendar before trying again.").to_owned(),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
                                         _ => i18n::tr("Automatic replies saved.").to_owned(),

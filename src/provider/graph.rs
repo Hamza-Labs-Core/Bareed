@@ -173,6 +173,8 @@ pub enum Step<'a> {
     /// The message leaves next. From here it may be delivered.
     Handover(&'a str),
 }
+mod vacation;
+
 impl Graph {
     /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
     /// 404 is treated as `NotFound` (definite "no photo").
