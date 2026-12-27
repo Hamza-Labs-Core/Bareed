@@ -66,6 +66,7 @@ export struct CalAllDay { id: string, date: string, text: string, col: int, span
 export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
 export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
+export struct ReminderBanner { key: string, account: string, event-id: string, date: string, line: string, link: string }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool, reminds: bool }
 // One positioned piece of a laid out message. Rust computes every
@@ -484,6 +485,7 @@ component ThreadCard inherits Rectangle {
     in property <bool> rtl;
     in property <int> zoom: 100;
     callback pick;
+    callback contact;
     callback context(length, length);
     border-radius:6px; border-width:1px; border-color:Colors.edge;
     property <bool> history-open;
@@ -519,7 +521,20 @@ component ThreadCard inherits Rectangle {
         VerticalLayout { spacing:4px; horizontal-stretch:1;
             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:6px; height:18px;
                 if item.unread: Rectangle { width:6px; height:6px; border-radius:3px; background:Colors.accent; }
-                Label { text:item.sender; font-weight:600; horizontal-stretch:1; }
+                Rectangle { horizontal-stretch:1; height:18px;
+                    Label { text:item.sender; font-weight:600; horizontal-alignment:Dir.start; }
+                    accessible-role: button; accessible-label: @tr("Open contact card for {}", item.sender);
+                    accessible-action-default => { root.contact(); }
+                    TouchArea {
+                        mouse-cursor:pointer;
+                        clicked => { root.contact(); }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
+                }
                 Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
             }
             Action {
@@ -1607,13 +1622,14 @@ export component Desktop inherits Window {
     in-out property <string> mail-sort-dir: "desc";
     in-out property <int> mail-zoom: 100;
     function show-row-menu(i: int, px: length, py: length) {
-        if ((root.mode != "Mail" && root.mode != "Rules") || root.modal-open) { return; }
+        if ((root.mode != "Mail" && root.mode != "Rules" && root.mode != "People" && root.mode != "Tasks") || root.modal-open) { return; }
         if (!root.keys-in-draft) { shortcuts.focus(); }
         root.mail-menu-show(root.row-context(i), root.rtl ? px - (root.mode == "Mail" ? 310px : 250px) : px, py, true);
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
     public pure function row-caption(item: string) -> string {
         if (item == "Open in new window") { return @tr("Open in new window"); }
+        if (root.mode == "People" || root.mode == "Tasks") { return root.tr-action(item); }
         if (item == ">file") { return @tr("Filing"); }
         if (item == ">flag") { return @tr("Follow up"); }
         if (item == ">rules") { return @tr("Rules"); }
@@ -2339,6 +2355,7 @@ export component Desktop inherits Window {
     property <bool> history-folded: history-preview != "" && !history-open;
     in property <int> thread-focus: -1; in property <bool> focus-open: true;
     callback thread-pick(int);
+    callback sender-card(int);
     in property <bool> conversations: true; callback show-conversations(bool);
     in property <bool> is-inbox;
     in property <bool> focused-enabled: true;
@@ -2349,7 +2366,11 @@ export component Desktop inherits Window {
     callback select-inbox-tab(string);
     in-out property <string> status;
     // Event reminders, oldest first; each shown over everything until dismissed.
-    in property <[string]> reminders;
+    in property <[ReminderBanner]> reminders;
+    in property <string> cal-join;
+    callback join-meeting(string);
+    callback open-reminder(ReminderBanner);
+    callback snooze-reminder(int, int);
     callback dismiss-reminder(int); callback dismiss-reminders();
     in property <string> sync-state;
     in property <bool> syncing;
@@ -3048,6 +3069,16 @@ export component Desktop inherits Window {
         if (id == "Turn off and delete") { return @tr("Turn off and delete"); }
         if (id == "Turn back on") { return @tr("Turn back on"); }
         if (id == "Refresh") { return @tr("Refresh"); }
+        if (id == "Contact lists") { return @tr("Contact lists"); }
+        if (id == "Contact card") { return @tr("Contact card"); }
+        if (id == "Copy address") { return @tr("Copy address"); }
+        if (id == "Toggle favorite") { return @tr("Toggle favorite"); }
+        if (id == "Review duplicates") { return @tr("Review duplicates"); }
+        if (id == "Preview merge") { return @tr("Preview merge"); }
+        if (id == "Merge") { return @tr("Merge"); }
+        if (id == "Meeting") { return @tr("Meeting"); }
+        if (id == "Find mail") { return @tr("Find mail"); }
+        if (id == "Save contact") { return @tr("Save contact"); }
         return id;
     }
     property <[image]> folder-icons: [Icons.inbox, Icons.starred, Icons.sent, Icons.drafts, Icons.archive, Icons.trash];
@@ -3246,10 +3277,14 @@ export component Desktop inherits Window {
                 if (e.text == Key.Escape) { root.mail-command("Leave links"); return accept; }
             }
         }
-        if (root.mode == "Mail" && !root.keys-in-draft && root.form == "" && !root.help-open && !root.cat-manage-open
+        if (root.mode == "Mail" && !root.modal-open && !root.keys-in-draft && e.modifiers.alt && !e.modifiers.control && Keys.latin(e.text) == "i" && root.sender != "") {
+            root.sender-card(0);
+            return accept;
+        }
+        if ((root.mode == "Mail" || root.mode == "People" || root.mode == "Tasks") && !root.keys-in-draft && root.form == "" && !root.help-open && !root.cat-manage-open
             && !search-input.has-focus && !e.modifiers.control && !e.modifiers.alt && root.mail-ring-doc == 0
             && (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10))) {
-            let target = root.selection-cursor >= 0 && root.selection-cursor < root.rows.length
+            let target = root.mode == "Mail" && root.selection-cursor >= 0 && root.selection-cursor < root.rows.length
                 ? root.selection-cursor : root.picked;
             if (target >= 0 && target < root.rows.length) {
                 root.show-row-menu(target, root.rtl ? root.width - 360px : 320px, 160px);
@@ -4934,7 +4969,7 @@ export component Desktop inherits Window {
                                         clicked => { root.pick-event(i); } double-clicked => { Modal.opener = ""; root.pick-event(i); root.cmd("Edit"); } }
                                 }
                                 // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
-                                if root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
+                                if root.cal-join != "" || root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
                                     VerticalLayout { padding:10px; spacing:8px;
                                         if root.cal-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:5px; alignment:start; height:22px;
                                             for c in root.cal-chips: Rectangle {
@@ -4948,6 +4983,7 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
+                                        if root.cal-join != "": Action { text:@tr("Join"); hint:@tr("Join meeting"); trigger=>{root.join-meeting(root.cal-join);} }
                                         if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; horizontal-alignment: Dir.start; }
                                         if root.agenda-picked >= 0 && root.cal-can-categorize: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px;
                                             Action { text:@tr("Categorize"); hint:@tr("Categorize event"); trigger=>{root.cmd("Categorize");} }
@@ -4972,19 +5008,19 @@ export component Desktop inherits Window {
                     // The wrapping row is the Rectangle's own layout (never behind an
                     // `if`), so its height follows the rows it wraps into; the reader
                     // below takes the rest of the height.
-                    if root.mode == "Rules" || root.mode == "Accounts": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
+                    if root.mode == "Rules" || root.mode == "Accounts" || root.mode == "People": Rectangle { min-height:42px; vertical-stretch:0; background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center;
                             padding-left:8px; padding-right:8px; padding-top:5px; padding-bottom:5px; spacing:6px;
                             for action in root.tools: Action {
                                 property <bool> iconic: root.mode == "Rules" && action != "New" && root.rule-icon(action).width > 0;
                                 focus-id: action; text: self.iconic ? "" : root.tr-action(action); show-tip: true;
                                 icon: self.iconic ? root.rule-icon(action) : root.no-image;
-                                hint: root.mode == "Rules" ? root.rule-tip(action) : Toolbar.lookup(action).hint;
+                                hint: root.mode == "Rules" ? root.rule-tip(action) : root.mode == "People" ? root.tr-action(action) : Toolbar.lookup(action).hint;
                                 primary: action == "New" || action == "Add account" || action == "Reconnect";
                                 trigger=>{root.cmd(action);} }
                         }
                     }
-                    if (root.mode != "Mail" && root.mode != "Rules" && root.mode != "Accounts") || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
+                    if (root.mode != "Mail" && root.mode != "Rules" && root.mode != "Accounts" && root.mode != "People") || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
                         if root.tools.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
@@ -5234,7 +5270,7 @@ export component Desktop inherits Window {
                                 oldest: root.oldest-first;
                                 action(cmd) => { root.conversation-action(cmd); }
                             }
-                            for t[k] in root.thread-before: ThreadCard { item:t; announce(result) => { root.status = result; } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
+                            for t[k] in root.thread-before: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(k + 1); } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
@@ -5430,6 +5466,21 @@ export component Desktop inherits Window {
                                                     root.sender-verified-org != "" ? @tr("{}, verified brand {}", root.sender, root.sender-verified-org)
                                                                                    : @tr("{}, verified sender", root.sender)
                                                 ) : root.sender;
+                                            }
+                                            if root.mode == "Mail" && root.sender != "": TouchArea {
+                                                x: root.rtl && reader-head.has-menu ? 38px : 0px;
+                                                width: parent.width - (reader-head.has-menu ? 38px : 0px);
+                                                height: parent.height;
+                                                mouse-cursor: pointer;
+                                                accessible-role: button;
+                                                accessible-label: @tr("Open contact card for {}", root.sender) + " (Alt+I)";
+                                                accessible-action-default => { root.sender-card(0); }
+                                                clicked => { root.sender-card(0); }
+                                                pointer-event(e) => {
+                                                    if (root.thread-focus >= 0 && e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                                        root.show-card-menu(root.thread-focus, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    }
+                                                }
                                             }
                                             if reader-head.has-menu: reader-more := IconAction {
                                                 x: root.rtl ? 0px : parent.width - self.width;
@@ -5902,7 +5953,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; announce(result) => { root.status = result; } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(root.thread-focus + 2 + k); } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
                         }
                     }
                     if (root.mode == "Mail" || root.mode == "Drafts") && root.subject != "": Rectangle {
@@ -6584,7 +6635,7 @@ export component Desktop inherits Window {
     // screen reader as the selected one, and Escape gives the keys back.
     if root.mail-menu-open: mails := RibbonMenu {
         anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: root.mode == "Mail" && root.row-menu-index >= 0 ? 310px : 250px;
-        title: root.branch != "" ? root.row-caption(root.branch) : root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
+        title: root.branch != "" ? root.row-caption(root.branch) : root.mode == "People" ? @tr("Contact actions") : root.mode == "Tasks" ? @tr("Task actions") : root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
         current <=> root.mail-menu-at;
         capture-key-pressed(e) => {
             if (root.menu-direction(e.text)) { return accept; }
@@ -7045,7 +7096,7 @@ export component Desktop inherits Window {
             drag-state(active) => { root.dialog-drag(active); }
             generation: root.dialog-generation;
             property <bool> rule-editor-form: root.mode == "Rules" && root.fields.length > 0;
-            width: min(root.rule-conflict-server != "" ? 760px : 580px, parent.width - 60px);
+            width: min(root.rule-conflict-server != "" || root.form == "Contact card" ? 760px : 580px, parent.width - 60px);
             height: min(root.form-height + (self.rule-editor-form ? 24px : 0px) + (root.status-details != "" && root.status-details-open ? 84px : 0px), parent.height - (self.rule-editor-form ? 40px : 60px));
             initial-y: self.rule-editor-form
                 ? min(max(12px, (parent.height - min(root.form-height, parent.height - 60px)) / 2), parent.height - self.height - 12px)
@@ -7053,6 +7104,26 @@ export component Desktop inherits Window {
             background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding-left:20px;padding-right:20px;padding-top:20px;padding-bottom:formcard.rule-editor-form ? 14px : 20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
+                if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
+                    if !root.rtl: Avatar {
+                        size: 48px;
+                        photo: root.contact-photo-preview;
+                        has-photo: root.contact-has-photo;
+                        initials: root.contact-photo-initials;
+                        label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                    }
+                    HorizontalLayout { spacing: 6px; alignment: center;
+                        Action { modal: true; text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
+                        if root.contact-has-photo: Action { modal: true; text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
+                    }
+                    if root.rtl: Avatar {
+                        size: 48px;
+                        photo: root.contact-photo-preview;
+                        has-photo: root.contact-has-photo;
+                        initials: root.contact-photo-initials;
+                        label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
+                    }
+                }
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;outside:14px;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-editor-account != "" && (root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now"): Label {
@@ -7220,6 +7291,9 @@ export component Desktop inherits Window {
                                 accessible-description: is-err ? root.rule-error : "";
                                 input-type:field.secret?InputType.password:InputType.text;
                                 changed has-focus => {
+                                    if (root.form == "Contact" && self.has-focus) {
+                                        form-scroll.content-y = -clamp(field-row.y - 24px, 0px, max(0px, form-scroll.content-height - form-scroll.visible-height));
+                                    }
                                     if (root.form == "New message" && i < 3) {
                                         if (self.has-focus) {
                                             root.focused-recipient-field = i;
@@ -7517,26 +7591,6 @@ export component Desktop inherits Window {
                             runnow-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.rule-run-now = !root.rule-run-now; }
-                            }
-                        }
-                        if root.form-contact-photo: HorizontalLayout { spacing: 10px; alignment: root.rtl ? end : start; height: 52px;
-                            if !root.rtl: Avatar {
-                                size: 48px;
-                                photo: root.contact-photo-preview;
-                                has-photo: root.contact-has-photo;
-                                initials: root.contact-photo-initials;
-                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
-                            }
-                            HorizontalLayout { spacing: 6px; alignment: center;
-                                Action { modal: true; text: @tr("Choose photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(true); } } }
-                                if root.contact-has-photo: Action { modal: true; text: @tr("Remove photo"); enabled: !root.busy; trigger => { if (!root.busy) { root.pick-contact-photo(false); } } }
-                            }
-                            if root.rtl: Avatar {
-                                size: 48px;
-                                photo: root.contact-photo-preview;
-                                has-photo: root.contact-has-photo;
-                                initials: root.contact-photo-initials;
-                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                         }
                         if root.form == "Sweep": sweep-panel := VerticalLayout {
@@ -8390,7 +8444,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Read receipt" ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
@@ -8568,8 +8622,8 @@ export component Desktop inherits Window {
 
     if root.reminders.length>0: Rectangle {
         property <length> head: root.reminders.length>1 ? 40px : 0px;
-        width:min(440px,parent.width - 32px);
-        height:min(root.reminders.length * 64px + self.head + 2px,parent.height - 70px);
+        width:min(600px,parent.width - 32px);
+        height:min(root.reminders.length * 112px + self.head + 2px,parent.height - 70px);
         x: Dir.rtl ? 16px : parent.width - self.width - 16px;y:parent.height - self.height - 16px;
         background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;clip:true;
         VerticalLayout{padding:1px;
@@ -8579,9 +8633,23 @@ export component Desktop inherits Window {
             }
             ScrollView{vertical-stretch:1;
                 VerticalLayout{alignment:start;
-                    for line[i] in root.reminders: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:64px;padding:12px;spacing:10px;
-                        Label{text:line;color:Colors.body;wrap:word-wrap;vertical-alignment:center;horizontal-stretch:1;}
-                        Action{text:@tr("Dismiss");hint:@tr("Dismiss reminder: {}", line);trigger=>{root.dismiss-reminder(i);}}
+                    for row[i] in root.reminders: VerticalLayout {
+                        height:112px; padding:10px; spacing:6px;
+                        Label { text:row.line; color:Colors.body; wrap:word-wrap; horizontal-alignment:Dir.start;
+                            accessible-role:text; accessible-label:row.line; accessible-live-region:polite; }
+                        FlexboxLayout { flex-direction:Dir.row; flex-wrap:no-wrap; spacing:6px; height:36px;
+                            if row.event-id != "": Action { text:@tr("Open"); hint:@tr("Open event: {}", row.line); trigger=>{root.open-reminder(row);} }
+                            if row.link != "": Action { text:@tr("Join"); hint:@tr("Join meeting: {}", row.line); trigger=>{root.join-meeting(row.link);} }
+                            delay := DropDown {
+                                visible:row.event-id != "";
+                                property <int> choice: 0;
+                                model:[@tr("5 minutes"), @tr("15 minutes"), @tr("30 minutes"), @tr("1 hour"), @tr("4 hours"), @tr("1 day"), @tr("1 week")];
+                                index:self.choice; label:@tr("Snooze for");
+                                picked(at, _) => { self.choice = at; }
+                            }
+                            if row.event-id != "": Action { text:@tr("Snooze"); hint:@tr("Snooze reminder: {}", row.line); trigger=>{root.snooze-reminder(i, delay.choice);} }
+                            Action { text:@tr("Dismiss"); hint:@tr("Dismiss reminder: {}", row.line); trigger=>{root.dismiss-reminder(i);} }
+                        }
                     }
                 }
             }

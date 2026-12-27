@@ -179,7 +179,7 @@ impl Workspace {
         ui: &Desktop,
     ) -> ModelRc<SharedString> {
         self.action_menu = self.message_menu(index, card);
-        if !card && self.section == "Rules" {
+        if !card && matches!(self.section.as_str(), "Rules" | "People" | "Tasks") {
             return strings(&self.row_context(index));
         }
         let Some(menu) = &self.action_menu else {
@@ -226,7 +226,7 @@ impl Workspace {
         action: &str,
         ui: &Desktop,
     ) -> Result<Option<Value>> {
-        if self.section == "Rules" {
+        if matches!(self.section.as_str(), "Rules" | "People" | "Tasks") {
             return self.row_command(i, action, ui);
         }
         let Some(menu) = self.action_menu.take() else {

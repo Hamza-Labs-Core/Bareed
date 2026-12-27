@@ -6,6 +6,7 @@ pub mod autoconfig;
 pub mod graph;
 pub mod google;
 pub mod imap;
+pub mod delivery;
 pub mod mime;
 pub mod net;
 pub mod oauth;
@@ -821,6 +822,7 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
 pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     io.coordinate_refresh = data["coordinateRefresh"] == true;
     let op = val(&data, "/op");
+    if op == "send" { delivery::validate(&data["config"], &data["body"])?; }
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
     }
@@ -884,7 +886,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             match op.as_str() {
                 "send" => {
                     let mut data = data.clone();
-                    let reply_to = mime::Identity::of(&config).reply_to;
+                    if data["body"]["receiptOriginal"].is_string() {
+                        data["body"]["receiptSender"] = config["email"].clone();
+                    }
+                    let reply_to = delivery::identity(&config, &data["body"]).reply_to;
                     if !reply_to.is_empty() && data["body"].is_object() {
                         data["body"]["senderReplyTo"] = json!(reply_to);
                     }
