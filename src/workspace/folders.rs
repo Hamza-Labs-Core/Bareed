@@ -404,7 +404,11 @@ impl Workspace {
             }
         }
         let Some(id) = self.folder_target(target) else { return vec![] };
-        let menu = if id.is_empty() { self.account_menu(&self.current().id) } else { self.folder_menu_items(&id, target.starts_with("favorite:")) };
+        let menu = if id.is_empty() {
+            self.account_menu(&self.current().id)
+        } else {
+            self.folder_menu_items(&id, target.starts_with("favorite:"))
+        };
         if !menu.is_empty() {
             self.folder_menu = Some(id);
         }

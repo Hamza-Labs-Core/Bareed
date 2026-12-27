@@ -82,6 +82,7 @@ mod verified_file;
 mod vault;
 mod spool;
 mod viewer_pane;
+mod message_window;
 mod viewers;
 mod window_theme;
 mod workspace;
@@ -1518,6 +1519,9 @@ fn workers(
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
             let request_id = store::val(&work.request, "/id");
+            let reader_token = work.request.as_object_mut()
+                .and_then(|fields| fields.remove("_readerToken"))
+                .and_then(|token| token.as_u64());
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
                 .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
@@ -1629,6 +1633,14 @@ fn workers(
                 let mut resume_check: Option<(u64, Duration)> = None;
                 let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
+                    if let Some(token) = reader_token {
+                        let success = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        message_window::finished(token, success);
+                        if success && workspace_available(&ui) && w.current().id == account && w.section == "Mail" {
+                            let _ = w.refresh(&ui);
+                        }
+                        return;
+                    }
                     if let Some(request) = range_request {
                         w.calendar_loaded(request, result.as_ref().is_ok_and(|v| !v["error"].is_string()), &ui);
                         return;
@@ -1724,6 +1736,7 @@ fn workers(
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
+                            message_window::close(Some(&account));
                             compose_pane::finish_account_removal(&account, true);
                             w.drop_undo_sends_for_account(&account, &ui);
                         } else if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
@@ -4884,7 +4897,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     nav!(on_select_row, pick);
+    nav!(on_detach_row, detach_row);
     nav!(on_thread_pick, thread_pick);
+    ui.on_conversation_action({
+        let weak = ui.as_weak();
+        move |action| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.conversation_action(&action, &ui));
+            }
+        }
+    });
     nav!(on_sender_card, sender_card);
     nav!(on_pick_day, pick_day);
     nav!(on_pick_event, pick_event);
@@ -5554,6 +5576,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
     compose_done().clear();
     viewer_pane::close_all();
+    message_window::close(None);
     // Whoever gave changes up did that before the loop ended.
     compose_pane::close_all_at_the_end();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -49,7 +49,7 @@ export struct Row {
 export struct RuleRow { index: int, order: int, title: string, summary: string, state: string, status: string, switch: int, marked: bool, kind: string }
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem {
-    sender: string, info: string, preview: string, text: string, open: bool, unread: bool,
+    sender: string, info: string, preview: string, text: string, history-preview: string, open: bool, unread: bool, changing: bool, flagged: bool, text-rtl: bool,
     avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
     avatar-bg: color, avatar-fg: color,
 }
@@ -427,6 +427,27 @@ export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
 
+component HistoryButton inherits Action {
+    in-out property <bool> expanded;
+    callback announce(string);
+    text: expanded ? @tr("Hide quoted history") : @tr("Show quoted history");
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    trigger => {
+        root.expanded = !root.expanded;
+        root.announce(root.expanded ? @tr("Quoted history shown") : @tr("Quoted history hidden"));
+    }
+}
+
+component ConversationTools inherits FlexboxLayout {
+    in property <bool> oldest;
+    callback action(string);
+    flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+    Action { text: root.oldest ? @tr("Newest first") : @tr("Oldest first"); trigger => { root.action("reverse"); } }
+    Action { text: @tr("Expand all"); trigger => { root.action("expand"); } }
+    Action { text: @tr("Collapse all"); trigger => { root.action("collapse"); } }
+}
+
 export component MessageReader inherits Window {
     in property <string> subject;
     in property <string> sender;
@@ -467,9 +488,12 @@ component ThreadCard inherits Rectangle {
     callback contact;
     callback context(length, length);
     border-radius:6px; border-width:1px; border-color:Colors.edge;
+    property <bool> history-open;
+    property <string> message-text: item.text;
+    changed message-text => { root.history-open = false; }
+    callback announce(string);
     background: th.has-hover ? Colors.hover : Colors.list;
-    accessible-role:button; accessible-label:item.sender + ", " + item.info;
-    accessible-action-default => { root.pick(); }
+    accessible-role: groupbox; accessible-label:item.sender + ", " + item.info;
     th := TouchArea {
         mouse-cursor:pointer; clicked => { root.pick(); }
         pointer-event(e) => {
@@ -513,8 +537,18 @@ component ThreadCard inherits Rectangle {
                 }
                 Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
             }
+            Action {
+                text: item.open ? @tr("Collapse message") : @tr("Expand message");
+                description: item.sender + " " + item.info;
+                accessible-expandable: true; accessible-expanded: item.open;
+                trigger => { root.pick(); }
+            }
             if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
-            if item.open: Text { text:item.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:Dir.start; }
+            if item.open && item.history-preview != "": HistoryButton {
+                expanded <=> root.history-open;
+                announce(result) => { root.announce(result); }
+            }
+            if item.open: Text { text:root.history-open || item.history-preview == "" ? item.text : item.history-preview; accessible-role:text; accessible-label:self.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:item.text-rtl ? right : left; }
         }
         if !root.rtl: IconAction {
             command: "More"; hint: @tr("Message actions"); width: 30px; height: 30px;
@@ -1404,6 +1438,12 @@ export component Desktop inherits Window {
         }
         if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
     }
+    callback detach-row(int);
+    function open-row-window(i: int) {
+        if (root.mode == "Mail" && !root.row-ctrl && !root.row-shift && root.drag-kind == "") {
+            root.detach-row(i);
+        }
+    }
     function row-clicked(i: int) {
         root.active-pane = 2;
         if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
@@ -1679,6 +1719,7 @@ export component Desktop inherits Window {
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
     public pure function row-caption(item: string) -> string {
+        if (item == "Open in new window") { return @tr("Open in new window"); }
         if (root.mode == "People" || root.mode == "Tasks") { return root.tr-action(item); }
         if (item == ">file") { return @tr("Filing"); }
         if (item == ">flag") { return @tr("Follow up"); }
@@ -2425,6 +2466,11 @@ export component Desktop inherits Window {
     }
     // The conversation of the message shown: newer and older messages around it.
     in property <[ThreadItem]> thread-before; in property <[ThreadItem]> thread-after;
+    callback conversation-action(string);
+    in-out property <bool> oldest-first;
+    in property <string> history-preview;
+    in-out property <bool> history-open;
+    property <bool> history-folded: history-preview != "" && !history-open;
     in property <int> thread-focus: -1; in property <bool> focus-open: true;
     callback thread-pick(int);
     callback sender-card(int);
@@ -2550,7 +2596,8 @@ export component Desktop inherits Window {
     in property <string> available;
     in property <bool> update-busy;
     in property <bool> update-blocked;
-    out property <bool> restarting: update-busy && available != "";
+    in property <bool> update-installing;
+    out property <bool> restarting: update-installing || (update-busy && available != "");
     in property <bool> has-account;
     in property <bool> show-folders: false;
     in property <bool> profile-loaded;
@@ -3376,7 +3423,7 @@ export component Desktop inherits Window {
         // not a link is not a stop. Only while the keys are with the list
         // and the message: a Tab another control passed on is not taken, and
         // after the last link Tab goes on to the rest of the window.
-        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+        if (root.mode == "Mail" && !root.history-folded && root.form == "" && !root.help-open && !root.cat-manage-open
             && !e.modifiers.control && !e.modifiers.alt && self.has-focus) {
             if (!root.mail-toured && e.text == Key.Tab && !e.modifiers.shift) {
                 if (root.mail-step(1)) { return accept; }
@@ -4346,7 +4393,7 @@ export component Desktop inherits Window {
                                         root.row-moved(mailrow.i, self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
                                             self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     }
-                                    clicked => { root.row-clicked(mailrow.i); }
+                                    clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); }
                                 }
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px) + (root.mode == "Mail" && !root.list-avatars ? 22px : 0px);
@@ -4420,7 +4467,7 @@ export component Desktop inherits Window {
                                                 text: "↓"; color: Colors.muted; font-size: 11px; font-weight: 600; vertical-alignment: center;
                                                 accessible-role: none;
                                             }
-                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                             if !r.marked: Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
@@ -4558,9 +4605,9 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
-                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                        if r.marked && root.preview-lines > 0: MarkedLine { height: root.preview-lines * root.preview-height; text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if r.marked && root.preview-lines > 0: MarkedLine { height: root.preview-lines * root.preview-height; text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if root.mode=="Mail" && !r.marked && root.preview-lines > 0: list-preview := Text {
                                             text: r.preview; color: Colors.muted; font-size: 11px;
                                             wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start;
@@ -5561,7 +5608,11 @@ export component Desktop inherits Window {
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             // Rules and Accounts read as a page: its title, then what it is.
                             if root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts"): Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; contact => { root.sender-card(k + 1); } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
+                            if root.thread-focus >= 0: ConversationTools {
+                                oldest: root.oldest-first;
+                                action(cmd) => { root.conversation-action(cmd); }
+                            }
+                            for t[k] in root.thread-before: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(k + 1); } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
@@ -6078,7 +6129,17 @@ export component Desktop inherits Window {
                                 action1-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
                                 action1 => { root.mail-original = !root.mail-original; }
                             }
-                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                            if root.focus-open && root.history-preview != "": HistoryButton {
+                                expanded <=> root.history-open;
+                                announce(result) => { root.status = result; }
+                            }
+                            if root.focus-open && root.history-folded: Text {
+                                text: root.history-preview; color: Colors.body; wrap: word-wrap;
+                                font-size: 14px * root.mail-zoom / 100;
+                                horizontal-alignment: root.body-rtl ? right : left;
+                                accessible-role: text; accessible-label: self.text;
+                            }
+                            if root.focus-open && !root.history-folded && root.body-blocks.length > 0: VerticalLayout {
                                 // Room kept over the message when more went from above it than
                                 // the pane was scrolled. It is inside this layout, and is no
                                 // part of what stands above it.
@@ -6223,8 +6284,8 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px * root.mail-zoom / 100;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
-                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px * root.mail-zoom / 100;selectable:true;
+                            if root.focus-open && !root.history-folded && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px * root.mail-zoom / 100;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
+                            if root.focus-open && !root.history-folded && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px * root.mail-zoom / 100;selectable:true;
                                 horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
                             if root.profile-loaded && root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
@@ -6234,7 +6295,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; contact => { root.sender-card(root.thread-focus + 2 + k); } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(root.thread-focus + 2 + k); } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
                         }
                     }
                     if (root.mode == "Mail" || root.mode == "Drafts") && root.subject != "": Rectangle {
@@ -9122,5 +9183,103 @@ export component Desktop inherits Window {
         init => { self.focus(); }
         key-pressed(e) => { return accept; }
         TouchArea { mouse-cursor: wait; }
+    }
+}
+
+// The source index is stable even while the view is in chronological order.
+export component MessageWindow inherits Window {
+    in property <string> heading;
+    in property <[ThreadItem]> letters;
+    in-out property <string> notice;
+    in property <bool> rtl;
+    in property <bool> dark;
+    in-out property <bool> oldest;
+    callback command(int, string);
+    callback dismiss();
+    title: root.heading == "" ? @tr("Message") : root.heading;
+    preferred-width: 740px; preferred-height: 710px;
+    min-width: 420px; min-height: 320px;
+    background: Colors.paper;
+    default-font-family: BareedTheme.font;
+    changed dark => { BareedTheme.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed rtl => { Dir.rtl = root.rtl; }
+    init => { Dir.rtl = root.rtl; BareedTheme.dark = root.dark; reader-keys.focus(); }
+    reader-keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            if (e.text == Key.PageDown || e.text == Key.PageUp) {
+                let step = max(32px, page.visible-height - 40px);
+                page.content-y = clamp(page.content-y + (e.text == Key.PageDown ? -step : step),
+                    min(0px, page.visible-height - page.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            FlexboxLayout {
+                flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                if root.letters.length > 1: ConversationTools {
+                    oldest: root.oldest;
+                    action(cmd) => {
+                        if (cmd == "reverse") {
+                            root.oldest = !root.oldest;
+                            root.notice = root.oldest ? @tr("Oldest first") : @tr("Newest first");
+                            page.content-y = 0px;
+                        } else { root.command(0, cmd); }
+                    }
+                }
+                Action { text: @tr("Close"); trigger => { root.dismiss(); } }
+            }
+            page := ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    padding: 8px; spacing: 14px; alignment: start;
+                    Text { text: root.heading; wrap: word-wrap; color: Colors.ink; font-size: 22px;
+                        font-weight: 600; horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                    for letter[i] in root.letters: letter-card := VerticalLayout {
+                        property <int> source-index: root.oldest ? root.letters.length - 1 - i : i;
+                        property <ThreadItem> entry: root.letters[self.source-index];
+                        property <bool> revealed;
+                        changed source-index => { self.revealed = false; }
+                        spacing: 6px;
+                        Rectangle { height: 1px; background: Colors.edge; }
+                        Text { text: letter-card.entry.sender; color: Colors.ink; font-weight: 600; wrap: word-wrap;
+                            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                        Text { text: letter-card.entry.info; color: Colors.muted; wrap: word-wrap;
+                            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                        FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            Action {
+                                text: letter-card.entry.open ? @tr("Collapse message") : @tr("Expand message");
+                                accessible-expandable: true; accessible-expanded: letter-card.entry.open;
+                                trigger => { root.command(letter-card.source-index, "toggle"); }
+                            }
+                            Action {
+                                enabled: !letter-card.entry.changing;
+                                text: letter-card.entry.unread ? @tr("Mark read") : @tr("Mark unread");
+                                trigger => { root.command(letter-card.source-index, "read"); }
+                            }
+                            Action {
+                                enabled: !letter-card.entry.changing;
+                                text: letter-card.entry.flagged ? @tr("Unflag") : @tr("row" => "Flag");
+                                trigger => { root.command(letter-card.source-index, "flag"); }
+                            }
+                        }
+                        if letter-card.entry.open && letter-card.entry.history-preview != "": HistoryButton {
+                            expanded <=> letter-card.revealed;
+                            announce(result) => { root.notice = result; }
+                        }
+                        if letter-card.entry.open: Text {
+                            text: letter-card.revealed || letter-card.entry.history-preview == "" ? letter-card.entry.text : letter-card.entry.history-preview;
+                            color: Colors.body; wrap: word-wrap; font-size: 15px; horizontal-alignment: letter-card.entry.text-rtl ? right : left;
+                            accessible-role: text; accessible-label: self.text;
+                        }
+                    }
+                }
+            }
+            Text { text: root.notice; color: Colors.body; wrap: word-wrap; horizontal-alignment: Dir.start;
+                accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
+        }
     }
 }
