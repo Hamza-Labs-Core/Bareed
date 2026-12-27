@@ -18,6 +18,7 @@
 //! - Handles OS drag-and-drop hit-tested against actual compose and body bounds.
 //! - Handles OS IME composition events via winit without persisting preedit text.
 
+mod review;
 pub mod signing;
 mod unsaved_copy;
 
@@ -676,6 +677,7 @@ pub struct DraftSession {
     pub last_cursor: Option<(f32, f32)>,
     pub pointer_in_body: bool,
     pub editor_focused: bool,
+    review: review::Review,
     pub link_open: bool,
     pub link_url: String,
     pub spell_lang: SpellLang,
@@ -838,6 +840,7 @@ impl DraftSession {
             last_cursor: None,
             pointer_in_body: false,
             editor_focused: false,
+            review: review::Review::default(),
             link_open: false,
             link_url: String::new(),
             spell_lang: SpellLang::Auto,
@@ -3639,6 +3642,50 @@ fn handle_action(id: u64, name: &str, arg: &str) {
         return;
     }
     match name {
+        "next-spelling" => {
+            let lookup = with_session(id, |s| {
+                if s.is_frozen() {
+                    return None;
+                }
+                s.active_spell = None;
+                let pos = s.doc.selection.focus;
+                let mut hits = s.misspellings.iter().filter(|m| {
+                    s.doc
+                        .blocks()
+                        .get(m.block)
+                        .and_then(|b| b.text.get(m.start..m.end))
+                        == Some(m.word.as_str())
+                });
+                let Some(m) = hits
+                    .clone()
+                    .find(|m| (m.block, m.start) >= (pos.block, pos.offset))
+                    .or_else(|| hits.next())
+                else {
+                    s.status = i18n::tr("No spelling suggestions.").into();
+                    return None;
+                };
+                let caret = s.layout.caret_rect(DocPos::new(m.block, m.start));
+                let hit = SpellHitRect {
+                    block: m.block,
+                    start: m.start,
+                    end: m.end,
+                    word: m.word.clone(),
+                    x: caret.x,
+                    y: caret.y,
+                    w: 0.,
+                    h: caret.height,
+                };
+                s.doc.set_selection(DocSelection {
+                    anchor: DocPos::new(hit.block, hit.start),
+                    focus: DocPos::new(hit.block, hit.end),
+                });
+                Some((hit, s.doc.revision(), s.spell_lang))
+            })
+            .flatten();
+            refresh_session(id);
+            request_spelling(id, lookup);
+            return;
+        }
         "key-change-cancel" => {
             with_session(id, |s| {
                 s.key_change = None;
@@ -3998,7 +4045,15 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                 s.link_url.clear();
                 s.mark_dirty();
             }
+            "style" | "copy-format" | "apply-format" | "insert-table" | "grammar"
+            | "grammar-ignore" | "check-access" | "review-fix" | "edit-alt" | "save-alt" => {
+                let revision = s.doc.revision();
+                s.review_action(name, arg);
+                need_spell = revision != s.doc.revision();
+            }
+            "close-alt" => s.review.alt = None,
             "spell-lang" => {
+                s.review.reset_proofing();
                 s.spell_lang = SpellLang::from_key(arg);
                 need_spell = true;
                 spell_immediate = true;
@@ -4710,6 +4765,10 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
 
     let mut edited = false;
     let handled = with_session(id, |s| {
+        // Let focus reach the suggestion buttons even inside a list.
+        if is_key(Key::Tab) && s.active_spell.is_some() {
+            return false;
+        }
         s.active_spell = None;
         if is_key(Key::LeftArrow) && !alt {
             if ctrl {
@@ -4889,6 +4948,10 @@ fn handle_pointer_down(id: u64, x: f32, y: f32, shift: bool, clicks: i32) {
     });
     refresh_session(id);
 
+    request_spelling(id, spell_lookup);
+}
+
+fn request_spelling(id: u64, spell_lookup: Option<(SpellHitRect, u64, SpellLang)>) {
     if let Some((hit, expected_rev, lang)) = spell_lookup {
         let word = hit.word.clone();
         HOST.with(|h| {
@@ -4908,6 +4971,10 @@ fn handle_pointer_down(id: u64, x: f32, y: f32, shift: bool, clicks: i32) {
                             if current_word != Some(hit.word.as_str()) {
                                 return false;
                             }
+                            s.status = i18n::tr_fmt(
+                                "Spelling: {}",
+                                &[&format!("\u{2068}{}\u{2069}", hit.word)],
+                            );
                             s.active_spell = Some((hit, expected_rev, suggestions));
                             true
                         })
@@ -5042,7 +5109,7 @@ fn handle_apply_spell(id: u64, suggestion: &str) {
             Ok(false) => (false, true),
             Err(msg) => {
                 // T5: tell the user plainly when a spelling correction is refused by size limits.
-                s.status = msg.to_owned();
+                s.status = i18n::tr(msg).to_owned();
                 (false, true)
             }
         }
@@ -5556,11 +5623,6 @@ fn finish_picture_insert_decoded(
                             .map(|(_, w, h)| (*w, *h))
                             .unwrap_or((180, 120));
                         let fid = file.id.clone();
-                        let alt = Path::new(&file.name)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_owned();
                         let raw = Arc::new(file.bytes.clone());
                         let entry = SessionFile {
                             id: fid.clone(),
@@ -5571,8 +5633,8 @@ fn finish_picture_insert_decoded(
                             raw_bytes: Some(raw),
                             preview: decoded,
                         };
-                        if let Err(msg) = s.doc.try_insert_picture(&fid, &alt, Some(w), Some(h)) {
-                            s.status = msg.to_owned();
+                        if let Err(msg) = s.doc.try_insert_picture(&fid, "", Some(w), Some(h)) {
+                            s.status = i18n::tr(msg).to_owned();
                         } else {
                             s.bytes += size;
                             s.picture_sizes.insert(fid.clone(), (w, h));
@@ -6055,12 +6117,14 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             match fmt.kind {
                 BlockKind::BulletItem => parts.push("Bulleted list"),
                 BlockKind::NumberedItem => parts.push("Numbered list"),
-                BlockKind::Quote => parts.push("Quote"),
-                BlockKind::Heading(1) => parts.push("Heading 1"),
-                BlockKind::Heading(2) => parts.push("Heading 2"),
-                BlockKind::Heading(_) => parts.push("Heading 3"),
+                BlockKind::Quote => parts.push(crate::i18n::tr("Quote")),
+                BlockKind::Heading(1) => parts.push(crate::i18n::tr("Heading 1")),
+                BlockKind::Heading(2) => parts.push(crate::i18n::tr("Heading 2")),
+                BlockKind::Heading(_) => parts.push(crate::i18n::tr("Heading 3")),
                 BlockKind::CodeBlock => parts.push("Code block"),
                 BlockKind::HorizontalRule => parts.push("Horizontal line"),
+                BlockKind::TableHeader => parts.push(crate::i18n::tr("Table header")),
+                BlockKind::TableRow => parts.push(crate::i18n::tr("Table row")),
                 BlockKind::Paragraph => {}
             }
             parts.join(", ")
@@ -6204,6 +6268,16 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 .join("\n")
                 .into(),
             drop_hover: s.drop_hover,
+            review_subject: s.review.subject,
+            can_apply_fix: s.review.can_apply(&s.doc),
+            can_ignore_grammar: s.review.can_ignore(&s.doc),
+            alt_open: s.review.alt.is_some(),
+            image_alt: s.review.alt.as_deref().unwrap_or_default().into(),
+            table_style: match fmt.kind {
+                BlockKind::TableHeader => 5,
+                BlockKind::TableRow => 6,
+                _ => 0,
+            },
             link_open: s.link_open,
             link_url: s.link_url.as_str().into(),
             spell_word: spell_word.into(),

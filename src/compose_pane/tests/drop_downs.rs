@@ -420,3 +420,23 @@ fn size_and_language_are_picked_with_the_keys_and_a_font_from_an_arabic_keyboard
     win.type_text("Bye");
     assert_eq!(body(id), "Bye");
 }
+
+#[test]
+fn paragraph_style_keyboard_pick_keeps_body_focus() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let (id, win) = window(800);
+    win.click_in("Message body");
+    win.with_control("a");
+    open_list(&win, "Paragraph style");
+    press(&win, Key::DownArrow);
+    press(&win, Key::Return);
+    assert_eq!(
+        with_session(id, |s| s.doc.blocks()[0].kind),
+        Some(BlockKind::Heading(1))
+    );
+    win.type_text("New");
+    assert_eq!(body(id), "New");
+}

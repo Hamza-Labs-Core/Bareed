@@ -340,6 +340,7 @@ impl EditorLayout {
                 BlockKind::Heading(1) => (22.0, true, false),
                 BlockKind::Heading(2) => (18.0, true, false),
                 BlockKind::Heading(3) => (16.0, true, false),
+                BlockKind::TableHeader => (14.0, true, false),
                 BlockKind::CodeBlock => (13.0, false, true),
                 _ => (f32::from(DEFAULT_FONT_SIZE), false, false),
             };
@@ -1068,7 +1069,11 @@ impl EditorLayout {
                             let run_w = grun.advance().max(1.0);
                             let run_rtl = run.is_rtl();
                             let font_size = grun.run().font_size();
-                            let bold = style.bold || matches!(bl.kind, BlockKind::Heading(_));
+                            let bold = style.bold
+                                || matches!(
+                                    bl.kind,
+                                    BlockKind::Heading(_) | BlockKind::TableHeader
+                                );
                             let code = style.code || bl.kind == BlockKind::CodeBlock;
                             let is_link = style.link.is_some();
                             let underline = style.underline || is_link;
