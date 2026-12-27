@@ -119,6 +119,19 @@ mod leaving {
     pub fn cut_off() -> bool {
         false
     }
+    // The fuzz harness has no file dialogs, pending saves or discarded drafts.
+    pub fn choosing_file() -> bool {
+        false
+    }
+    pub fn writing_file() -> bool {
+        false
+    }
+    pub fn question_open(_ui: &crate::Desktop) -> bool {
+        false
+    }
+    pub fn copies_are_gone(_ui: &crate::Desktop) -> bool {
+        true
+    }
     pub fn for_update(_ui: &crate::Desktop) -> bool {
         true
     }

@@ -2546,7 +2546,8 @@ export component Desktop inherits Window {
     in property <string> available;
     in property <bool> update-busy;
     in property <bool> update-blocked;
-    out property <bool> restarting: update-busy && available != "";
+    in property <bool> update-installing;
+    out property <bool> restarting: update-installing || (update-busy && available != "");
     in property <bool> has-account;
     in property <bool> show-folders: false;
     in property <bool> profile-loaded;

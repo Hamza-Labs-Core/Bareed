@@ -1497,12 +1497,17 @@ fn point_at(html: &str, version: &str) -> Result<String> {
 fn manifest(dir: &Path, version: &str) -> Result<String> {
     let mut assets = serde_json::Map::new();
     for t in TARGETS {
-        let file = dir.join(format!("BareedSetup-{version}-{t}{}", exe(t)));
+        // Kit defaults to Unix archives. Bareed uses supervised setup on every OS.
+        let filename = format!("BareedSetup-{version}-{t}{}", exe(t));
+        let file = dir.join(&filename);
         let size = fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
         if !(1..=MAX_SETUP).contains(&size) {
             return Err(format!("Invalid size for {}: {size} bytes, the limit is {MAX_SETUP}", file.display()).into());
         }
-        assets.insert(t.into(), serde_json::json!({"sha256": sha256(&file)?, "size": size}));
+        assets.insert(
+            t.into(),
+            serde_json::json!({"filename": filename, "sha256": sha256(&file)?, "size": size}),
+        );
     }
     let published = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     Ok(serde_json::json!({"version": version, "published": published, "assets": assets}).to_string())
@@ -1852,7 +1857,14 @@ mod tests {
             fs::write(dir.path().join(format!("BareedSetup-{v}-{t}{}", exe(t))), t).unwrap();
         }
         let body = manifest(dir.path(), v).unwrap();
-        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["published"].as_u64().unwrap() > 0);
+        let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(signed["published"].as_u64().unwrap() > 0);
+        for t in TARGETS {
+            assert_eq!(
+                signed["assets"][t]["filename"],
+                format!("BareedSetup-{v}-{t}{}", exe(t))
+            );
+        }
         let feed = dir.path().join("feed.json");
         let sig = hex(&key.sign(body.as_bytes()).to_bytes());
         fs::write(&feed, serde_json::json!({"body": body, "signature": sig}).to_string()).unwrap();
