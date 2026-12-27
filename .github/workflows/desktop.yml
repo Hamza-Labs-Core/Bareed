@@ -113,11 +113,11 @@ jobs:
       - id: linux-tests
         if: runner.os == 'Linux'
         run: |
-          BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+          BAREED_FUZZ_SECS=10 cargo test --release --locked -j 2 -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
+          cargo test --release --locked -j 2 -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
+            cargo test --release --locked -j 2 --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
             xvfb-run -a cargo xtask smoke
           '
       - if: runner.os == 'macOS'
@@ -161,7 +161,7 @@ jobs:
           BAREED_SESSION_END: test
         run: |
           log="$RUNNER_TEMP/session-end.log"
-          dbus-run-session -- xvfb-run -a cargo test --release --locked --bin bareed-desktop \
+          dbus-run-session -- xvfb-run -a cargo test --release --locked -j 2 --bin bareed-desktop \
             a_signal_ends_bareed_with_an_open_draft -- --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
           cat "$log"
           grep -q 'the draft was in the mailbox after a shutdown' "$log"

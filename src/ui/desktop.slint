@@ -50,7 +50,7 @@ export struct Row {
 export struct RuleRow { index: int, order: int, title: string, summary: string, state: string, status: string, switch: int, marked: bool, kind: string }
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem {
-    sender: string, info: string, preview: string, text: string, open: bool, unread: bool,
+    sender: string, info: string, preview: string, text: string, history-preview: string, open: bool, unread: bool, changing: bool, flagged: bool, text-rtl: bool,
     avatar-photo: image, has-avatar-photo: bool, avatar-initials: string,
     avatar-bg: color, avatar-fg: color,
 }
@@ -428,6 +428,27 @@ export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
 
+component HistoryButton inherits Action {
+    in-out property <bool> expanded;
+    callback announce(string);
+    text: expanded ? @tr("Hide quoted history") : @tr("Show quoted history");
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    trigger => {
+        root.expanded = !root.expanded;
+        root.announce(root.expanded ? @tr("Quoted history shown") : @tr("Quoted history hidden"));
+    }
+}
+
+component ConversationTools inherits FlexboxLayout {
+    in property <bool> oldest;
+    callback action(string);
+    flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+    Action { text: root.oldest ? @tr("Newest first") : @tr("Oldest first"); trigger => { root.action("reverse"); } }
+    Action { text: @tr("Expand all"); trigger => { root.action("expand"); } }
+    Action { text: @tr("Collapse all"); trigger => { root.action("collapse"); } }
+}
+
 export component MessageReader inherits Window {
     in property <string> subject;
     in property <string> sender;
@@ -468,9 +489,12 @@ component ThreadCard inherits Rectangle {
     callback contact;
     callback context(length, length);
     border-radius:6px; border-width:1px; border-color:Colors.edge;
+    property <bool> history-open;
+    property <string> message-text: item.text;
+    changed message-text => { root.history-open = false; }
+    callback announce(string);
     background: th.has-hover ? Colors.hover : Colors.list;
-    accessible-role:button; accessible-label:item.sender + ", " + item.info;
-    accessible-action-default => { root.pick(); }
+    accessible-role: groupbox; accessible-label:item.sender + ", " + item.info;
     th := TouchArea {
         mouse-cursor:pointer; clicked => { root.pick(); }
         pointer-event(e) => {
@@ -514,8 +538,18 @@ component ThreadCard inherits Rectangle {
                 }
                 Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
             }
+            Action {
+                text: item.open ? @tr("Collapse message") : @tr("Expand message");
+                description: item.sender + " " + item.info;
+                accessible-expandable: true; accessible-expanded: item.open;
+                trigger => { root.pick(); }
+            }
             if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
-            if item.open: Text { text:item.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:Dir.start; }
+            if item.open && item.history-preview != "": HistoryButton {
+                expanded <=> root.history-open;
+                announce(result) => { root.announce(result); }
+            }
+            if item.open: Text { text:root.history-open || item.history-preview == "" ? item.text : item.history-preview; accessible-role:text; accessible-label:self.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:item.text-rtl ? right : left; }
         }
         if !root.rtl: IconAction {
             command: "More"; hint: @tr("Message actions"); width: 30px; height: 30px;
@@ -1153,6 +1187,49 @@ export component FileWindow inherits Window {
     }
 }
 
+component ReadingChoice inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> options;
+    in property <int> value;
+    callback choose(int);
+    spacing: 4px;
+    Label {
+        text: root.title; height: 22px;
+        accessible-role: text; accessible-live-region: polite;
+        accessible-label: root.value >= 0 && root.value < root.options.length
+            ? root.title + " " + root.options[root.value] : root.title;
+    }
+    FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+        for option[i] in root.options: Action {
+            text: option; description: root.title; height: 32px;
+            primary: i == root.value; checkable: true; checked: i == root.value;
+            trigger => { root.choose(i); }
+        }
+    }
+}
+
+component ReadingStep inherits VerticalLayout {
+    in property <string> title;
+    in property <string> suffix;
+    in property <int> value;
+    in property <int> low;
+    in property <int> high;
+    in property <int> step: 1;
+    callback choose(int);
+    spacing: 4px;
+    Label { text: root.title; height: 22px; }
+    FlexboxLayout {
+        flex-direction: Dir.row; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
+        Action { text: "−"; hint: @tr("Decrease {}", root.title); enabled: root.value > root.low;
+            trigger => { root.choose(max(root.low, root.value - root.step)); } }
+        Label { text: root.value + root.suffix; accessible-role: text; accessible-live-region: polite;
+            accessible-label: root.title + " " + self.text; horizontal-alignment: center; width: 92px; }
+        Action { text: "+"; hint: @tr("Increase {}", root.title); enabled: root.value < root.high;
+            trigger => { root.choose(min(root.high, root.value + root.step)); } }
+    }
+}
+
 export component Desktop inherits Window {
     in property <bool> bar-graphics: !Colors.high-contrast;
     property <BarGraphic> plain-bar;
@@ -1360,6 +1437,12 @@ export component Desktop inherits Window {
         }
         if (root.drag-kind == "row" && root.drag-row == i) { root.drag-to(x, y); }
     }
+    callback detach-row(int);
+    function open-row-window(i: int) {
+        if (root.mode == "Mail" && !root.row-ctrl && !root.row-shift && root.drag-kind == "") {
+            root.detach-row(i);
+        }
+    }
     function row-clicked(i: int) {
         root.active-pane = 2;
         if (root.drag-ended || root.drag-kind != "") { root.drag-ended = false; }
@@ -1415,7 +1498,7 @@ export component Desktop inherits Window {
     public pure function row-height(mail: bool, child: bool, has-chips: bool) -> length {
         return mail
             ? ((child ? root.row-height-child : root.row-height-mail)
-                + (has-chips ? (Dir.rtl ? 26px : 22px) : 0px))
+                + (has-chips ? root.row-height-chips : 0px))
             : (Dir.rtl ? 68px : 60px);
     }
     in property <[RecipientChip]> recipient-chips;
@@ -1462,6 +1545,36 @@ export component Desktop inherits Window {
     in-out property <string> alert-status;
     callback change-alert(string);
     callback toggle-auto-read(bool);
+    callback read-due();
+    callback save-reading();
+    in-out property <int> reading-layout: 0;
+    in-out property <int> list-width: 324;
+    in-out property <int> row-density: 1;
+    in-out property <bool> list-avatars: true;
+    in-out property <int> preview-lines: 1;
+    in-out property <int> read-seconds: 0;
+    in-out property <bool> read-on-change: false;
+    in-out property <int> text-percent: 100;
+    in-out property <int> app-density: 1;
+    property <length> app-gap: 4px + 4px * root.app-density;
+    property <float> ui-scale: root.text-percent / 100;
+    property <bool> stacked: root.mode == "Mail" && root.reading-layout == 1 && !root.draft-shown && !root.file-view.open;
+    property <bool> reader-hidden: root.mode == "Mail" && root.reading-layout == 2 && !root.draft-shown && !root.file-view.open;
+    property <length> preview-height: Dir.rtl ? 21px : 16px;
+    property <length> row-extra: (root.preview-lines - 1) * root.preview-height + (root.row-density - 1) * 10px;
+    changed reader-hidden => {
+        if (root.reader-hidden && root.active-pane == 3) {
+            root.active-pane = 2;
+            root.mail-active = false;
+        }
+    }
+    property <[string]> densities: [@tr("Compact"), @tr("Medium"), @tr("Roomy")];
+    function set-timing(seconds: int, on-change: bool) {
+        root.read-seconds = seconds;
+        root.read-on-change = on-change;
+        root.toggle-auto-read(true);
+        root.save-reading();
+    }
     callback dialog-drag(bool);
     in property <int> dialog-generation;
     callback queue-read(string, string) -> bool;
@@ -1545,7 +1658,7 @@ export component Desktop inherits Window {
     in property <int> mail-found-doc;
     // Text is selected in the message; the pointer last worked in it.
     in property <bool> mail-chosen;
-    in property <bool> mail-active;
+    in-out property <bool> mail-active;
     in-out property <[string]> mail-menu;
     out property <int> row-menu-index: -1;
     callback row-context(int) -> [string];
@@ -1605,6 +1718,7 @@ export component Desktop inherits Window {
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
     public pure function row-caption(item: string) -> string {
+        if (item == "Open in new window") { return @tr("Open in new window"); }
         if (root.mode == "People" || root.mode == "Tasks") { return root.tr-action(item); }
         if (item == ">file") { return @tr("Filing"); }
         if (item == ">flag") { return @tr("Follow up"); }
@@ -1941,7 +2055,6 @@ export component Desktop inherits Window {
     callback save-ribbon-mode(bool);
     in-out property <int> ribbon-tab;
     property <int> tab-focus-tick;
-    in-out property <bool> spacious-mail;
     in-out property <bool> reader-first;
     in-out property <bool> folders-hidden;
     out property <bool> grouping-read: mail-sort-field == "read" && !searches-everywhere;
@@ -2352,6 +2465,11 @@ export component Desktop inherits Window {
     }
     // The conversation of the message shown: newer and older messages around it.
     in property <[ThreadItem]> thread-before; in property <[ThreadItem]> thread-after;
+    callback conversation-action(string);
+    in-out property <bool> oldest-first;
+    in property <string> history-preview;
+    in-out property <bool> history-open;
+    property <bool> history-folded: history-preview != "" && !history-open;
     in property <int> thread-focus: -1; in property <bool> focus-open: true;
     callback thread-pick(int);
     callback sender-card(int);
@@ -2477,7 +2595,8 @@ export component Desktop inherits Window {
     in property <string> available;
     in property <bool> update-busy;
     in property <bool> update-blocked;
-    out property <bool> restarting: update-busy && available != "";
+    in property <bool> update-installing;
+    out property <bool> restarting: update-installing || (update-busy && available != "");
     in property <bool> has-account;
     in property <bool> show-folders: false;
     in property <bool> profile-loaded;
@@ -2829,8 +2948,8 @@ export component Desktop inherits Window {
     changed other-modal => { if (root.other-modal) { root.close-picker(); } }
     property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
-    out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + (root.spacious-mail ? 16px : 0px);
-    out property <length> row-height-child: (Dir.rtl ? 70px : 58px) + (root.spacious-mail ? 16px : 0px);
+    out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + root.row-extra;
+    out property <length> row-height-child: max(36px, (Dir.rtl ? 70px : 58px) + root.row-extra);
     out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
     out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
@@ -3134,7 +3253,7 @@ export component Desktop inherits Window {
     property <int> form-return-tick;
     pure function pane-visible(p: int) -> bool {
         return p == 0 ? search-input.enabled : p == 1 ? root.folders-visible
-            : p == 2 ? root.list-view : !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
+            : p == 2 ? root.list-view : !root.reader-hidden && !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
     }
     function focus-pane() {
         root.kb-nav = root.active-pane == 2;
@@ -3157,9 +3276,23 @@ export component Desktop inherits Window {
         root.status = root.active-pane == 0 ? @tr("Search") : root.active-pane == 1 ? @tr("Folders")
             : root.active-pane == 2 ? @tr("Message list") : @tr("Reading pane");
     }
+    public function pan-surface(dx: length, dy: length) {
+        surface.content-x = clamp(surface.content-x + dx, surface.width - surface.content-width, 0px);
+        surface.content-y = clamp(surface.content-y + dy, surface.height - surface.content-height, 0px);
+    }
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
+            if (root.text-percent > 100 && e.modifiers.control && e.modifiers.alt) {
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                    root.pan-surface(e.text == Key.LeftArrow ? 120px : -120px, 0px);
+                    return accept;
+                }
+                if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                    root.pan-surface(0px, e.text == Key.UpArrow ? 100px : -100px);
+                    return accept;
+                }
+            }
             // Alt with another key is not Alt on its own, whoever uses that key.
             if (e.text != Key.Alt) { root.key-tips-armed = false; }
             // The ribbon letters are on screen: a letter is for them, also
@@ -3288,7 +3421,7 @@ export component Desktop inherits Window {
         // not a link is not a stop. Only while the keys are with the list
         // and the message: a Tab another control passed on is not taken, and
         // after the last link Tab goes on to the rest of the window.
-        if (root.mode == "Mail" && root.form == "" && !root.help-open && !root.cat-manage-open
+        if (root.mode == "Mail" && !root.history-folded && root.form == "" && !root.help-open && !root.cat-manage-open
             && !e.modifiers.control && !e.modifiers.alt && self.has-focus) {
             if (!root.mail-toured && e.text == Key.Tab && !e.modifiers.shift) {
                 if (root.mail-step(1)) { return accept; }
@@ -3365,6 +3498,27 @@ export component Desktop inherits Window {
         if (root.key-result == "Clear search") { self.focus(); }
         return accept;
     }
+    // Keep logical control sizes and pointer targets together when enlarging text.
+    // At the minimum window size the outer scrollbars give access to the full surface.
+    surface := ScrollView {
+        // Before a backend reports its initial size, use the preferred window
+        // dimensions so the accessibility tree has a nonempty viewport.
+        x: 0px; y: 0px;
+        width: root.width > 0px ? root.width : 1180px;
+        height: root.height > 0px ? root.height : 740px;
+        // At normal size even a compositor-constrained window must reflow
+        // instead of pushing the RTL end of the Undo bar out of view.
+        content-width: root.text-percent == 100 ? self.width : max(self.width, 870px * root.ui-scale);
+        content-height: root.text-percent == 100 ? self.height : max(self.height, 510px * root.ui-scale);
+        property <bool> rtl: Dir.rtl;
+        changed rtl => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
+        changed content-width => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
+        changed content-height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
+        Rectangle {
+            x: 0px; y: 0px;
+            width: surface.content-width / root.ui-scale; height: surface.content-height / root.ui-scale;
+            transform-origin: { x: 0px, y: 0px };
+            transform-scale: root.ui-scale;
     VerticalLayout {
         x: 0px; width: parent.width; height: parent.height;
         // The kit's title bar: the logo, the name and the window buttons are
@@ -3451,10 +3605,10 @@ export component Desktop inherits Window {
                 show-tip: true; trigger => { root.toggle-ribbon-mode(); } }
             Action { text: @tr("Folder pane"); checkable: true; checked: !root.folders-hidden; selected: self.checked;
                 trigger => { root.folders-hidden = !root.folders-hidden; root.status = root.folders-hidden ? @tr("Folder pane hidden") : @tr("Folder pane shown"); } }
-            Action { text: root.spacious-mail ? @tr("Roomy") : @tr("Standard"); hint: @tr("Message density"); description: self.text;
-                trigger => { root.spacious-mail = !root.spacious-mail; root.status = self.hint + " " + self.text; } }
-            Action { text: root.reader-first != Dir.rtl ? @tr("Pane on left") : @tr("Pane on right"); hint: @tr("Reading pane position"); description: self.text;
-                trigger => { root.reader-first = !root.reader-first; root.status = self.hint + " " + self.text; } }
+            Action { text: root.densities[root.row-density]; hint: @tr("Message density"); description: self.text;
+                trigger => { root.row-density = mod(root.row-density + 1, 3); root.save-reading(); root.status = self.hint + " " + self.text; } }
+            Action { text: root.reading-layout == 2 ? @tr("Off") : root.reading-layout == 1 ? @tr("Bottom") : root.reader-first != Dir.rtl ? @tr("Pane on left") : @tr("Pane on right"); hint: @tr("Reading pane position"); description: self.text;
+                trigger => { root.reader-first = root.reading-layout == 0 && !root.reader-first; root.reading-layout = 0; root.save-reading(); root.status = self.hint + " " + self.text; } }
             Action { text: @tr("Sort messages"); enabled: !Modal.open && !root.searches-everywhere;
                 trigger => {
                     root.open-menu("Mail sort", root.menu-start(self.absolute-position.x, self.width));
@@ -3632,7 +3786,7 @@ export component Desktop inherits Window {
         }
         if root.profile-loaded: HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
-                VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
+                VerticalLayout { padding: 8px; padding-top: 12px; spacing: root.app-gap;
                     Action { preserve-focus: root.keys-in-draft; icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
                     for name[i] in root.pages: Action { preserve-focus: root.keys-in-draft; icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
@@ -3640,7 +3794,7 @@ export component Desktop inherits Window {
                 }
             }
             if root.folders-visible: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
-                VerticalLayout { padding: 12px; spacing: 5px;
+                VerticalLayout { padding: 12px; spacing: root.app-gap - 3px;
                     // The account: its menu is Outlook's account menu, and a
                     // folder dropped on it goes to the top of the mailbox.
                     acct := Rectangle { height: 52px; border-radius: 6px;
@@ -3897,8 +4051,17 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
-            if root.list-view: Rectangle { width:324px; layout-order: root.reader-leading ? (Dir.rtl ? 0 : 6) : 3; background:Colors.list;border-color:root.list-focused ? Colors.accent : Colors.edge;border-width:root.list-focused ? 3px : 1px;border-radius:6px;
+            Rectangle { width:root.app-gap + 2px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
+            panes := Rectangle {
+                layout-order: 3; horizontal-stretch: 1; min-width: 0px; min-height: 0px;
+                property <length> side: !root.list-view || root.stacked || root.reader-hidden ? 0px
+                    : root.mode != "Mail" ? 324px : min(root.list-width * 1px, max(280px, self.width - 258px - self.gap));
+                property <length> gap: !root.list-view || root.stacked || root.reader-hidden ? 0px : root.app-gap + 2px;
+                property <length> above: root.stacked ? round(self.height * 0.45 / 1px) * 1px : 0px;
+            if root.list-view: message-list := Rectangle {
+                width: panes.side > 0px ? panes.side : panes.width;
+                height: root.stacked ? panes.above : panes.height;
+                x: Dir.rtl != root.reader-leading ? panes.width - self.width : 0px; y: 0px; background:Colors.list;border-color:root.list-focused ? Colors.accent : Colors.edge;border-width:root.list-focused ? 3px : 1px;border-radius:6px;
                 accessible-role: list;
                 accessible-label: @tr("Message list");
                 VerticalLayout {
@@ -4226,16 +4389,16 @@ export component Desktop inherits Window {
                                         root.row-moved(mailrow.i, self.pressed, abs(self.mouse-x - self.pressed-x) > 8px || abs(self.mouse-y - self.pressed-y) > 8px,
                                             self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     }
-                                    clicked => { root.row-clicked(mailrow.i); }
+                                    clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); }
                                 }
                                 HorizontalLayout {
-                                    padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
-                                    padding-right: Dir.rtl ? (r.child ? 32px : 11px) : 10px;
-                                    padding-top: 9px;
-                                    padding-bottom: 9px;
+                                    padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px) + (root.mode == "Mail" && !root.list-avatars ? 22px : 0px);
+                                    padding-right: Dir.rtl ? (r.child ? 32px : 11px) + (root.mode == "Mail" && !root.list-avatars ? 22px : 0px) : 10px;
+                                    padding-top: root.mode == "Mail" ? 4px + root.row-density * 5px : 9px;
+                                    padding-bottom: root.mode == "Mail" ? 4px + root.row-density * 5px : 9px;
                                     spacing: 10px;
-                                    if !Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
-                                        Rectangle {
+                                    if !Dir.rtl && (root.mode == "Mail" ? root.list-avatars : r.show-avatar): VerticalLayout { alignment: center;
+                                        list-picture := Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
                                             if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
@@ -4300,7 +4463,7 @@ export component Desktop inherits Window {
                                                 text: "↓"; color: Colors.muted; font-size: 11px; font-weight: 600; vertical-alignment: center;
                                                 accessible-role: none;
                                             }
-                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                            if r.marked: MarkedLine { text: r.subtitle-marked; ink: Colors.ink; size: 12px; horizontal-stretch: 1; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                             if !r.marked: Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
@@ -4438,10 +4601,15 @@ export component Desktop inherits Window {
                                                 }
                                             }
                                         }
-                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                        if r.marked: MarkedLine { text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
-                                        if root.mode=="Mail" && !r.marked: Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                        if r.marked && root.preview-lines > 0: MarkedLine { height: root.preview-lines * root.preview-height; text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } double-clicked => { root.open-row-window(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if root.mode=="Mail" && !r.marked && root.preview-lines > 0: list-preview := Text {
+                                            text: r.preview; color: Colors.muted; font-size: 11px;
+                                            wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start;
+                                            height: root.preview-lines * root.preview-height;
+                                            max-lines: root.preview-lines;
+                                        }
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {
                                                 height:18px; border-radius:9px;
@@ -4456,8 +4624,8 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
-                                    if Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
-                                        Rectangle {
+                                    if Dir.rtl && (root.mode == "Mail" ? root.list-avatars : r.show-avatar): VerticalLayout { alignment: center;
+                                        list-picture-rtl := Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
                                             if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
@@ -4554,8 +4722,7 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.list-view: Rectangle {width:10px; layout-order: Dir.rtl ? 2 : 4; background:Colors.paper;}
-            if root.mode=="Calendar": calendar := HorizontalLayout { layout-order: Dir.rtl ? 1 : 5; horizontal-stretch:1; spacing:8px;
+            if root.mode=="Calendar": calendar := HorizontalLayout { x: 0px; y: 0px; width: panes.width; height: panes.height; spacing:8px;
                 // Left pane (rightmost in RTL): mini-month calendar (with year picker) + calendar visibility list.
                 Rectangle { width: 196px; layout-order: Dir.rtl ? 3 : 0; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
                     VerticalLayout { padding:8px; spacing:8px;
@@ -5167,7 +5334,11 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.mode != "Calendar": Rectangle { layout-order: root.reader-leading ? 3 : (Dir.rtl ? 0 : 6); horizontal-stretch:1;background:Colors.paper;border-width:root.reader-focused ? 3px : 1px;border-color:root.reader-focused ? Colors.accent : Colors.edge;border-radius:6px;
+            if root.mode != "Calendar" && !root.reader-hidden: reading-panel := Rectangle {
+                x: Dir.rtl != root.reader-leading ? 0px : panes.side + panes.gap;
+                y: root.stacked ? panes.above + root.app-gap - 2px : 0px;
+                width: panes.width - panes.side - panes.gap; height: max(0px, panes.height - self.y);
+                background:Colors.paper;border-width:root.reader-focused ? 3px : 1px;border-color:root.reader-focused ? Colors.accent : Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
                     // Same height as the list header beside it, so the two line up.
                     // Rules and Accounts name every action: their actions have no
@@ -5433,7 +5604,11 @@ export component Desktop inherits Window {
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             // Rules and Accounts read as a page: its title, then what it is.
                             if root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts"): Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; contact => { root.sender-card(k + 1); } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
+                            if root.thread-focus >= 0: ConversationTools {
+                                oldest: root.oldest-first;
+                                action(cmd) => { root.conversation-action(cmd); }
+                            }
+                            for t[k] in root.thread-before: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(k + 1); } card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
@@ -5950,7 +6125,17 @@ export component Desktop inherits Window {
                                 action1-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
                                 action1 => { root.mail-original = !root.mail-original; }
                             }
-                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                            if root.focus-open && root.history-preview != "": HistoryButton {
+                                expanded <=> root.history-open;
+                                announce(result) => { root.status = result; }
+                            }
+                            if root.focus-open && root.history-folded: Text {
+                                text: root.history-preview; color: Colors.body; wrap: word-wrap;
+                                font-size: 14px * root.mail-zoom / 100;
+                                horizontal-alignment: root.body-rtl ? right : left;
+                                accessible-role: text; accessible-label: self.text;
+                            }
+                            if root.focus-open && !root.history-folded && root.body-blocks.length > 0: VerticalLayout {
                                 // Room kept over the message when more went from above it than
                                 // the pane was scrolled. It is inside this layout, and is no
                                 // part of what stands above it.
@@ -6095,8 +6280,8 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px * root.mail-zoom / 100;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
-                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px * root.mail-zoom / 100;selectable:true;
+                            if root.focus-open && !root.history-folded && root.body-blocks.length == 0 && !root.rich: detailbody := Text{text:root.body;color:Colors.body;font-size:14px * root.mail-zoom / 100;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;accessible-role:text;accessible-label:root.body;}
+                            if root.focus-open && !root.history-folded && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px * root.mail-zoom / 100;selectable:true;
                                 horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
                             if root.profile-loaded && root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
@@ -6106,7 +6291,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; contact => { root.sender-card(root.thread-focus + 2 + k); } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; announce(result) => { root.status = result; } contact => { root.sender-card(root.thread-focus + 2 + k); } card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
                         }
                     }
                     if (root.mode == "Mail" || root.mode == "Drafts") && root.subject != "": Rectangle {
@@ -6122,8 +6307,8 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.mode=="Settings": ScrollView { content-width:self.width;
-                    VerticalLayout {padding:28px;spacing:22px;alignment:start;
+                if root.mode=="Settings": settings-scroll := ScrollView { content-width:self.width;
+                    VerticalLayout {padding:28px;spacing:14px + root.app-gap;alignment:start;
                         // The title row keeps its height: the page below it does not move.
                         FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
                             Label{text:@tr("Settings");font-size:22px;font-weight:600;height:34px;horizontal-stretch:1;}
@@ -6607,15 +6792,32 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
-                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
-                                Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
-                                    description:@tr("Automatically mark messages as read when opened");
-                                    trigger => { root.toggle-auto-read(false); } }
-                                Action { text:@tr("On"); primary:root.auto-read; checkable:true; checked:root.auto-read;
-                                    description:@tr("Automatically mark messages as read when opened");
-                                    trigger => { root.toggle-auto-read(true); } }
+                        Section { title:@tr("Reading pane");
+                            ReadingChoice { title: @tr("Reading layout"); options: [Dir.rtl ? @tr("Left") : @tr("Right"), @tr("Bottom"), @tr("Off"), Dir.rtl ? @tr("Right") : @tr("Left")];
+                                value: root.reader-first && root.reading-layout == 0 ? 3 : root.reading-layout; choose(i) => { root.reader-first = i == 3; root.reading-layout = i == 3 ? 0 : i; root.save-reading(); } }
+                            ReadingStep { title: @tr("Message list width"); value: root.list-width; suffix: " px"; low: 280; high: 640; step: 20;
+                                choose(i) => { root.list-width = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Row density"); options: root.densities; value: root.row-density;
+                                choose(i) => { root.row-density = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Sender pictures"); options: [@tr("Off"), @tr("On")]; value: root.list-avatars ? 1 : 0;
+                                choose(i) => { root.list-avatars = i == 1; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Preview lines"); options: ["0", "1", "2", "3"]; value: root.preview-lines;
+                                choose(i) => { root.preview-lines = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Mark as read"); options: [@tr("Immediately"), @tr("After 3 seconds"), @tr("After 5 seconds"), @tr("On selection change"), @tr("Off")];
+                                value: !root.auto-read ? 4 : root.read-on-change ? 3 : root.read-seconds == 0 ? 0 : root.read-seconds == 3 ? 1 : root.read-seconds == 5 ? 2 : -1;
+                                choose(i) => {
+                                    if (i == 4) { root.toggle-auto-read(false); }
+                                    else { root.set-timing(i == 1 ? 3 : i == 2 ? 5 : 0, i == 3); }
+                                }
                             }
+                            ReadingStep { title: @tr("Delay in seconds"); value: root.read-seconds; low: 0; high: 300;
+                                choose(i) => { root.set-timing(i, false); } }
+                            Text { text: @tr("When enlarged, use Ctrl+Alt+arrow keys to scroll the window.");
+                                color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
+                            ReadingStep { title: @tr("Application text size"); value: root.text-percent; suffix: "%"; low: 100; high: 200; step: 10;
+                                choose(i) => { root.text-percent = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Application density"); options: root.densities; value: root.app-density;
+                                choose(i) => { root.app-density = i; root.save-reading(); } }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
                                 Label { text:@tr("Text size"); color:Colors.body; }
                                 Action { text:@tr("Small"); primary:root.mail-zoom == 90; checkable:true; checked:root.mail-zoom == 90;
@@ -6734,6 +6936,7 @@ export component Desktop inherits Window {
                     resized(w, h) => { root.file-resized(w, h); }
                 }
             }
+            }
         }
         if root.profile-loaded && root.undo-send-visible && root.form=="" && !root.cat-manage-open: Rectangle {
             background: Colors.toolbar;
@@ -6802,7 +7005,7 @@ export component Desktop inherits Window {
                 }
             }
         }
-    } }
+    } } } }
     // A click anywhere puts the key letters away, as in Outlook. The click
     // only does that: it never lands on something the user was not looking
     // at while the letters covered the ribbon.
@@ -8957,5 +9160,103 @@ export component Desktop inherits Window {
         init => { self.focus(); }
         key-pressed(e) => { return accept; }
         TouchArea { mouse-cursor: wait; }
+    }
+}
+
+// The source index is stable even while the view is in chronological order.
+export component MessageWindow inherits Window {
+    in property <string> heading;
+    in property <[ThreadItem]> letters;
+    in-out property <string> notice;
+    in property <bool> rtl;
+    in property <bool> dark;
+    in-out property <bool> oldest;
+    callback command(int, string);
+    callback dismiss();
+    title: root.heading == "" ? @tr("Message") : root.heading;
+    preferred-width: 740px; preferred-height: 710px;
+    min-width: 420px; min-height: 320px;
+    background: Colors.paper;
+    default-font-family: BareedTheme.font;
+    changed dark => { BareedTheme.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed rtl => { Dir.rtl = root.rtl; }
+    init => { Dir.rtl = root.rtl; BareedTheme.dark = root.dark; reader-keys.focus(); }
+    reader-keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            if (e.text == Key.PageDown || e.text == Key.PageUp) {
+                let step = max(32px, page.visible-height - 40px);
+                page.content-y = clamp(page.content-y + (e.text == Key.PageDown ? -step : step),
+                    min(0px, page.visible-height - page.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px; spacing: 10px;
+            FlexboxLayout {
+                flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                if root.letters.length > 1: ConversationTools {
+                    oldest: root.oldest;
+                    action(cmd) => {
+                        if (cmd == "reverse") {
+                            root.oldest = !root.oldest;
+                            root.notice = root.oldest ? @tr("Oldest first") : @tr("Newest first");
+                            page.content-y = 0px;
+                        } else { root.command(0, cmd); }
+                    }
+                }
+                Action { text: @tr("Close"); trigger => { root.dismiss(); } }
+            }
+            page := ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    padding: 8px; spacing: 14px; alignment: start;
+                    Text { text: root.heading; wrap: word-wrap; color: Colors.ink; font-size: 22px;
+                        font-weight: 600; horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                    for letter[i] in root.letters: letter-card := VerticalLayout {
+                        property <int> source-index: root.oldest ? root.letters.length - 1 - i : i;
+                        property <ThreadItem> entry: root.letters[self.source-index];
+                        property <bool> revealed;
+                        changed source-index => { self.revealed = false; }
+                        spacing: 6px;
+                        Rectangle { height: 1px; background: Colors.edge; }
+                        Text { text: letter-card.entry.sender; color: Colors.ink; font-weight: 600; wrap: word-wrap;
+                            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                        Text { text: letter-card.entry.info; color: Colors.muted; wrap: word-wrap;
+                            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; }
+                        FlexboxLayout {
+                            flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            Action {
+                                text: letter-card.entry.open ? @tr("Collapse message") : @tr("Expand message");
+                                accessible-expandable: true; accessible-expanded: letter-card.entry.open;
+                                trigger => { root.command(letter-card.source-index, "toggle"); }
+                            }
+                            Action {
+                                enabled: !letter-card.entry.changing;
+                                text: letter-card.entry.unread ? @tr("Mark read") : @tr("Mark unread");
+                                trigger => { root.command(letter-card.source-index, "read"); }
+                            }
+                            Action {
+                                enabled: !letter-card.entry.changing;
+                                text: letter-card.entry.flagged ? @tr("Unflag") : @tr("row" => "Flag");
+                                trigger => { root.command(letter-card.source-index, "flag"); }
+                            }
+                        }
+                        if letter-card.entry.open && letter-card.entry.history-preview != "": HistoryButton {
+                            expanded <=> letter-card.revealed;
+                            announce(result) => { root.notice = result; }
+                        }
+                        if letter-card.entry.open: Text {
+                            text: letter-card.revealed || letter-card.entry.history-preview == "" ? letter-card.entry.text : letter-card.entry.history-preview;
+                            color: Colors.body; wrap: word-wrap; font-size: 15px; horizontal-alignment: letter-card.entry.text-rtl ? right : left;
+                            accessible-role: text; accessible-label: self.text;
+                        }
+                    }
+                }
+            }
+            Text { text: root.notice; color: Colors.body; wrap: word-wrap; horizontal-alignment: Dir.start;
+                accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
+        }
     }
 }

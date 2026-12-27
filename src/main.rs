@@ -42,6 +42,7 @@ mod proton_keys;
 mod proton_prompt;
 mod provider;
 mod reader;
+mod reading;
 mod reminders;
 mod rich;
 mod rich_editor;
@@ -81,6 +82,7 @@ mod verified_file;
 mod vault;
 mod spool;
 mod viewer_pane;
+mod message_window;
 mod viewers;
 mod window_theme;
 mod workspace;
@@ -1517,6 +1519,9 @@ fn workers(
             jobs::set_refresh_worker(work.pending.is_none());
             let op = store::val(&work.request, "/op");
             let request_id = store::val(&work.request, "/id");
+            let reader_token = work.request.as_object_mut()
+                .and_then(|fields| fields.remove("_readerToken"))
+                .and_then(|token| token.as_u64());
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
                 .then(|| store::val(&work.request, "/id"));
             let check_revision = work.request["revision"].as_u64();
@@ -1628,6 +1633,14 @@ fn workers(
                 let mut resume_check: Option<(u64, Duration)> = None;
                 let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
+                    if let Some(token) = reader_token {
+                        let success = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        message_window::finished(token, success);
+                        if success && workspace_available(&ui) && w.current().id == account && w.section == "Mail" {
+                            let _ = w.refresh(&ui);
+                        }
+                        return;
+                    }
                     if let Some(request) = range_request {
                         w.calendar_loaded(request, result.as_ref().is_ok_and(|v| !v["error"].is_string()), &ui);
                         return;
@@ -1723,6 +1736,7 @@ fn workers(
                             w.purge_account_avatars(&account);
                             // Its mail is gone: so are the previews of its files.
                             viewer_pane::close_account(&account);
+                            message_window::close(Some(&account));
                             compose_pane::finish_account_removal(&account, true);
                             w.drop_undo_sends_for_account(&account, &ui);
                         } else if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
@@ -2971,7 +2985,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
-            let auto_read = store.auto_read()?;
+            let auto_read = (store.auto_read()?, store.reading_preferences()?);
             *alerts::PREFS.write().unwrap_or_else(|e| e.into_inner()) =
                 store.alert_preferences()?;
             let writing = store.writing()?;
@@ -3077,7 +3091,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_show_contact_photos(show_contact_photos);
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
-                ui.set_auto_read(auto_read);
+                ui.set_auto_read(auto_read.0);
+                auto_read.1.apply(&ui);
                 show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
@@ -3258,6 +3273,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     })
                                 } else if let Some(v) = mode.strip_prefix("ribbon-hidden:") {
                                     settings_store.set_ribbon_hidden(v)
+                                } else if let Some(v) = mode.strip_prefix("reading:") {
+                                    serde_json::from_str(v)
+                                        .map_err(Into::into)
+                                        .and_then(|prefs| settings_store.set_reading_preferences(&prefs))
                                 } else if let Some(v) = mode.strip_prefix("mail-zoom:") {
                                     v.parse::<i32>()
                                         .map_err(|_| i18n::tr("Unsupported zoom level").into())
@@ -3603,6 +3622,40 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             });
         }
     });
+    ui.on_read_due({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.read_due(&ui));
+            }
+        }
+    });
+    ui.on_save_reading({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move || {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    w.cancel_read();
+                    w.update_list_metrics(&ui);
+                });
+                let prefs = reading::Preferences::capture(&ui);
+                tracing::debug!(
+                    layout = ui.get_reading_layout(),
+                    width = ui.get_list_width(),
+                    density = ui.get_row_density(),
+                    app_density = ui.get_app_density(),
+                    text = ui.get_text_percent(),
+                    seconds = ui.get_read_seconds(),
+                    on_change = ui.get_read_on_change(),
+                    "Reading preferences changed"
+                );
+                if let Ok(data) = serde_json::to_string(&prefs) {
+                    let _ = theme_tx.send(format!("reading:{data}"));
+                }
+            }
+        }
+    });
     ui.on_change_alert({
         let theme_tx = theme_tx.clone();
         let weak = ui.as_weak();
@@ -3621,6 +3674,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.cancel_read());
                 ui.set_auto_read(on);
                 let _ = theme_tx.send(format!("auto-read:{}", u8::from(on)));
             }
@@ -3950,8 +4004,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     ui.on_list_viewport({
+        let weak = ui.as_weak();
         move |top, height| {
-            with_state(|w| w.set_list_viewport(top, height));
+            with_state(|w| {
+                if let Some(ui) = weak.upgrade() {
+                    w.update_list_metrics(&ui);
+                }
+                w.set_list_viewport(top, height);
+            });
         }
     });
     ui.on_remove_recipient({
@@ -4836,7 +4896,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     nav!(on_select_row, pick);
+    nav!(on_detach_row, detach_row);
     nav!(on_thread_pick, thread_pick);
+    ui.on_conversation_action({
+        let weak = ui.as_weak();
+        move |action| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.conversation_action(&action, &ui));
+            }
+        }
+    });
     nav!(on_sender_card, sender_card);
     nav!(on_pick_day, pick_day);
     nav!(on_pick_event, pick_event);
@@ -5506,6 +5575,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     NOBODY_HEARS.store(true, std::sync::atomic::Ordering::Release);
     compose_done().clear();
     viewer_pane::close_all();
+    message_window::close(None);
     // Whoever gave changes up did that before the loop ended.
     compose_pane::close_all_at_the_end();
     closing.store(true, std::sync::atomic::Ordering::Relaxed);
