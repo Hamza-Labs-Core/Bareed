@@ -1437,7 +1437,13 @@ fn finish_inspection(w: &Workspace, ui: &Desktop, account: &str, view: u64, form
     ui.set_busy(false);
     match (result,source) {
         (Err(e), _) => ui.set_status(e.into()),
-        (Ok(_), Some(source)) => source.show(ui),
+        (Ok(_), Some(source)) => {
+            source.show(ui);
+            if ui.get_export_source() {
+                ui.set_export_source(false);
+                ui.invoke_save_source(i18n::tr("Save as .eml").into());
+            }
+        }
         (Ok(details), None) => message_view::show_details(ui, &details),
     }
 }
@@ -4224,11 +4230,26 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |i| {
             let mut menu = Default::default();
-            if weak.upgrade().is_some_and(|ui| workspace_available(&ui)) {
-                with_state(|w| menu = workspace::strings(&w.row_context(i as usize)));
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| menu = w.begin_message_menu(i as usize, false, &ui));
             }
             menu
         }
+    });
+    ui.on_card_context({
+        let weak = ui.as_weak();
+        move |i| {
+            let mut menu = Default::default();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| menu = w.begin_message_menu(i as usize, true, &ui));
+            }
+            menu
+        }
+    });
+    ui.on_message_children(move |group| {
+        let mut items = Default::default();
+        with_state(|w| items = w.message_children(&group));
+        items
     });
     ui.on_row_command({
         let weak = ui.as_weak();
@@ -4237,7 +4258,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             leaving::person_works();
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
                 with_state(|w| {
-                    let result = w.row_command(i as usize, &action, &ui);
+                    let result = w.take_message_action(i as usize, &action, &ui);
                     dispatch(&send, w, &ui, result);
                 });
             }

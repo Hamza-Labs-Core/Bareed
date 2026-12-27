@@ -486,6 +486,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 
 mod server;
 pub mod finding;
+mod message_actions;
 mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
@@ -660,6 +661,7 @@ pub struct Workspace {
     pub section: String,
     folder: String,
     page: usize,
+    action_menu: Option<message_actions::Menu>,
     entries: Vec<Entry>,
     row_style: (String, Vec<Category>),
     /// The words of the search marked in the rows, and in the open message.
@@ -1011,6 +1013,7 @@ impl Workspace {
             section: "Mail".into(),
             folder: String::new(),
             page: 0,
+            action_menu: None,
             entries: vec![],
             row_style: Default::default(),
             row_words: Default::default(),
@@ -5628,12 +5631,16 @@ impl Workspace {
             return vec![];
         };
         let multi = self.is_row_selected(i) && !self.extra_rows.is_empty();
+        self.message_items(row, multi)
+    }
+
+    fn message_items(&self, row: &Entry, multi: bool) -> Vec<&'static str> {
         let Some(target) = (if multi {
             self.list_target()
         } else {
             list_target(
                 "Mail",
-                &self.entries,
+                std::slice::from_ref(row),
                 &row.id,
                 row.child,
                 &self.selected_id,
@@ -5750,6 +5757,10 @@ impl Workspace {
         if self.section == "Rules" {
             return self.rule_row_command(i, action, ui);
         }
+        self.dispatch_row(i, action, ui)
+    }
+
+    fn dispatch_row(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if matches!(action, finding::FROM_SENDER | finding::RELATED) {
             self.find_related(i, action, ui)?;
             return Ok(None);
@@ -5761,6 +5772,11 @@ impl Workspace {
         let preserve_open = matches!(
             action,
             "Block sender"
+                | "Never block sender"
+                | "Message details"
+                | "Export message"
+                | "Reading window"
+                | "Focused reading"
                 | "Unblock sender"
                 | "Report phishing"
                 | "Sweep"
@@ -9444,6 +9460,9 @@ impl Workspace {
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
                 }
                 if form == "Move" {
+                    if let Some(id) = self.draft_base["cardId"].as_str() {
+                        return Ok(Some(json!({"op":"mail","id":id,"body":move_action(self.current(), &target)})));
+                    }
                     let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                     return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
                 }
@@ -13911,6 +13930,7 @@ impl Workspace {
 
     fn inspect_message(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         if self.section != "Mail" || id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
+        ui.set_export_source(false);
         let op = if action == "Message details" { "message-details" } else { "message-source" };
         self.dialog(ui, action, vec![], None, &["Cancel"]);
         Ok(Some(json!({"op":op, "id":id})))
@@ -13932,6 +13952,12 @@ impl Workspace {
                 "kind": self.kind(),
                 "id": intent.id,
             })));
+        }
+        if action == "Never block sender" {
+            let address = crate::junk::RawSender::from_message(record).trust_address()
+                .ok_or(crate::i18n::tr(crate::junk::NO_ADDRESS))?;
+            return Ok(Some(json!({"op":"sender","body":{"address":address.as_str(),"list":"safe",
+                "folder":intent.captured_folder,"messages":intent.captured_ids}})));
         }
         if matches!(action, "Block sender" | "Unblock sender") {
             let folder = if !intent.captured_folder.is_empty() {
@@ -13962,7 +13988,13 @@ impl Workspace {
             "Sweep" => self.open_sweep_dialog(record, ui)?,
             "Create rule from this message" => return self.rule_from_message(Some(record), ui),
             "Report phishing" => self.confirm_phishing(&intent.id, record, ui)?,
-            "View message source" => return self.inspect_message(action, &intent.id, ui),
+            "Reading window" | "Focused reading" => message_actions::read_window(record, action, ui)?,
+            "Export message" => {
+                let job = self.inspect_message("View message source", &intent.id, ui)?;
+                ui.set_export_source(true);
+                return Ok(job);
+            }
+            "Message details" | "View message source" => return self.inspect_message(action, &intent.id, ui),
             _ => return Ok(None),
         }
         Ok(None)
@@ -17164,6 +17196,7 @@ mod view_tests {
     mod finding;
     mod search_everywhere;
     mod list_parity;
+    mod nested_actions;
     mod meetings;
     mod sorting;
     mod outbox;
