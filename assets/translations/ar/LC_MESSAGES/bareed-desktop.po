@@ -10046,3 +10046,27 @@ msgstr "وضع علامة بلا تاريخ"
 
 msgid "Microsoft did not return a task list ID."
 msgstr "لم تُرجع Microsoft معرّف قائمة المهام."
+
+msgid "Jump to date"
+msgstr "الانتقال إلى تاريخ"
+
+msgid "Date (YYYY-MM-DD)"
+msgstr "التاريخ (YYYY-MM-DD)"
+
+msgid "{} messages loaded"
+msgstr "تم تحميل {} من الرسائل"
+
+msgid "Future"
+msgstr "المستقبل"
+
+msgid "Yesterday"
+msgstr "أمس"
+
+msgid "Earlier this week"
+msgstr "في وقت سابق من هذا الأسبوع"
+
+msgid "Last week"
+msgstr "الأسبوع الماضي"
+
+msgid "Older"
+msgstr "أقدم"
