@@ -28,7 +28,8 @@ use std::collections::HashSet;
 /// v2 embeds an 8-byte `brief_fingerprint` (SHA-256 prefix of the encrypted
 /// `brief` ciphertext) so post-startup background audits detect in-place
 /// downgrade writes by older Bareed builds without decrypting any records.
-pub const BLOOM_VERSION: u8 = 2;
+/// v3 includes recipients and attachment names in the same keyed record.
+pub const BLOOM_VERSION: u8 = 3;
 /// Byte length of the encrypted-brief fingerprint stored in every v2 Bloom record.
 pub const BRIEF_TAG_LEN: usize = 8;
 /// Header flag: body exceeded the Bloom cap; search must verify full body directly.
@@ -220,6 +221,38 @@ pub fn query_trigrams(term: &str) -> Vec<String> {
     out
 }
 
+/// Keep fields separate during verification so a phrase cannot straddle
+/// two recipients, an attachment and the body, or two different files.
+pub fn mail_fields(msg: &Value, include_bcc: bool) -> Vec<String> {
+    let mut fields = Vec::new();
+    for key in ["toRecipients", "ccRecipients", "bccRecipients"] {
+        if key == "bccRecipients" && !include_bcc {
+            continue;
+        }
+        for person in msg[key].as_array().into_iter().flatten() {
+            let email = &person["emailAddress"];
+            let name = email["name"].as_str().unwrap_or_default();
+            let address = email["address"].as_str().unwrap_or_default();
+            fields.push(collapse_whitespace(&format!("{name} {address}")));
+        }
+    }
+    for file in msg["attachments"].as_array().into_iter().flatten() {
+        if let Some(name) = file["name"].as_str() {
+            fields.push(collapse_whitespace(name));
+        }
+    }
+    fields
+}
+
+fn indexed_text(msg: &Value) -> String {
+    let mut text = extract_body_text(msg);
+    for field in mail_fields(msg, true) {
+        text.push('\n');
+        text.push_str(&field);
+    }
+    text
+}
+
 /// Builds the compact binary Bloom record for `msg` under `(account, id)`,
 /// tagging it with `brief_tag = brief_fingerprint(raw_brief)`.
 pub fn build_body_bloom(
@@ -232,7 +265,7 @@ pub fn build_body_bloom(
     if msg["pendingPurge"].is_string() {
         return Vec::new();
     }
-    let text = extract_body_text(msg);
+    let text = indexed_text(msg);
     let (trigrams, truncated) =
         collect_trigrams(&text, MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
     encode_bloom(base, account, id, &trigrams, truncated, brief_tag)
@@ -251,7 +284,7 @@ pub fn build_mail_bloom(
         return build_body_bloom(base, account, id, msg, brief_tag);
     };
     let (mut trigrams, cut) =
-        collect_trigrams(&extract_body_text(msg), MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
+        collect_trigrams(&indexed_text(msg), MAX_BODY_BLOOM_CHARS, MAX_BODY_BLOOM_TRIGRAMS);
     let (more, files_cut) = collect_trigrams(files, MAX_FILE_BLOOM_CHARS, MAX_FILE_BLOOM_TRIGRAMS);
     trigrams.extend(more);
     trigrams.sort_unstable();
@@ -358,6 +391,11 @@ pub fn bloom_matches(
     let Some(&header) = record.first() else {
         return false;
     };
+    // A v2 filter cannot rule out a recipient or filename. Verify the
+    // original message while the resumable background upgrade runs.
+    if (header & 0x0F) == 2 {
+        return true;
+    }
     if (header & 0x0F) != BLOOM_VERSION {
         return false;
     }
@@ -560,6 +598,20 @@ mod tests {
         let trunc = encode_bloom(&base, "acct", "big-1", &["abc".to_owned()], true, tag);
         assert_ne!(trunc[0] & FLAG_TRUNCATED, 0);
         assert!(bloom_matches(&trunc, &base, "acct", "big-1", &query_trigrams("anything")));
+    }
+
+    #[test]
+    fn old_bloom_cannot_exclude_new_search_fields() {
+        let base = base_hmac(&[7; 32]);
+        let old = [2 | FLAG_EMPTY; 1 + BRIEF_TAG_LEN];
+        assert!(!is_current_bloom(&old));
+        assert!(bloom_matches(&old, &base, "a", "1", &query_trigrams("invoice.pdf")));
+        let msg = json!({"toRecipients":[{"emailAddress":{"address":"lee@example.test"}}],
+            "attachments":[{"name":"invoice.pdf"}]});
+        let record = build_body_bloom(&base, "a", "1", &msg, [0; BRIEF_TAG_LEN]);
+        for word in ["lee@example.test", "invoice.pdf"] {
+            assert!(bloom_matches(&record, &base, "a", "1", &query_trigrams(word)));
+        }
     }
 
     #[test]
