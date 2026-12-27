@@ -39,6 +39,34 @@ fn titles(v: &View) -> Vec<String> {
 }
 
 #[test]
+fn old_alert_opens_only_its_original_message_even_with_colliding_mailbox_ids() {
+    let mut v = two_mailboxes();
+    let target = crate::alerts::Target {
+        account: "z".into(),
+        folder: "Inbox".into(),
+        id: "a".into(),
+    };
+    let work = v.w.accounts.iter().position(|a| a.id == "z").unwrap();
+    v.w.switch_account(work, &v.ui).unwrap();
+    let home = v.w.accounts.iter().position(|a| a.id == "a").unwrap();
+    v.w.switch_account(home, &v.ui).unwrap();
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = reads.clone();
+    v.ui.set_auto_read(true);
+    v.ui.on_queue_read(move |account, id| {
+        received
+            .borrow_mut()
+            .push((account.to_string(), id.to_string()));
+        true
+    });
+    v.w.open_alert(work, &target, false, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.ui.get_subject(), "Launch party");
+    assert_eq!(*reads.borrow(), vec![("z".to_owned(), "a".to_owned())]);
+}
+
+#[test]
 fn results_of_every_mailbox_are_one_list_and_only_open_in_their_own() {
     let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
     let mut v = two_mailboxes();
@@ -242,6 +270,8 @@ fn a_word_inside_an_attachment_is_marked_in_the_result() {
     // The folder is named only where more than one is searched.
     assert_eq!(shown(&v), "In Inbox · In plan.txt: pottery on Tuesday");
     assert!(row(&v).marked);
+    assert_eq!(row(&v).badge_preview, "In plan.txt: pottery on Tuesday");
+    assert!(row(&v).source_folder.contains("Inbox"));
     find(&mut v, "This folder", "pottery");
     assert_eq!((v.rows().len(), shown(&v).as_str()), (1, "In plan.txt: pottery on Tuesday"));
 }
