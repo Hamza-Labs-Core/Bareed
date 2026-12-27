@@ -1376,3 +1376,99 @@ fn final_review_deferred_menu_block_and_unblock_lookalike_sender_without_blockin
         "expected look-alike refusal from server Sweep, got: {sweep_err}"
     );
 }
+
+#[test]
+fn continuous_mail_keeps_the_visible_message_and_intra_row_offset() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let (mail, order) = notes(3 * PAGE);
+    let mut v = view_of(&mail);
+    for pages in 2..=3 {
+        assert!(v.ui.get_has_next());
+        v.command("Load more mail").unwrap();
+        v.command("Load more mail").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), order[..pages * PAGE]);
+    }
+    assert!(!v.ui.get_has_next());
+    let height = v.ui.get_row_height_mail();
+    let top = height * 60. + 31.;
+    v.w.set_list_viewport(top, 500.);
+    v.store
+        .ingest(
+            "a",
+            "new",
+            message("New", "Ben", "2026-12-01T07:00:00Z", "<new@x>", ""),
+            &[],
+        )
+        .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.ui.get_restore_top(), top + height);
+    assert_eq!(&v.rows()[1..], &order[..3 * PAGE - 1]);
+    assert!(v.ui.get_has_next());
+}
+
+#[test]
+fn mail_row_exposes_mentions_folder_and_recipient_in_both_directions() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _l = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut m = message("Report", "Ann", "2026-12-01T07:00:00Z", "<one@x>", "");
+        m["body"]["content"] = json!(format!("{} @me@x.test", "text ".repeat(100)));
+        m["toRecipients"] =
+            json!([{"emailAddress":{"name":"ليلى 42","address":"lee42@example.org"}}]);
+        let mut v = View::new(false, &[("one", m)]);
+        let row = v.ui.get_rows().row_data(0).unwrap();
+        assert!(row.mentioned);
+        assert!(row.subtitle.contains("Ann"));
+        v.w.set_test_folder_role("a", "Inbox", "sent");
+        v.ui.set_search("Report".into());
+        let mut entries = v.w.entries.clone();
+        entries[0].folder = "Inbox".into();
+        entries[0].pinned = true;
+        v.w.test_show_rows(entries, &v.ui).unwrap();
+        let row = v.ui.get_rows().row_data(0).unwrap();
+        assert_eq!(row.group_heading, crate::i18n::tr("Pinned"));
+        assert!(!row.source_folder.is_empty());
+        assert!(row.subtitle.contains("\u{2066}lee42@example.org\u{2069}"));
+        assert!(row.subtitle.contains("ليلى 42"));
+        assert!(!row.subtitle.contains("Ann"));
+        assert!(row
+            .subtitle
+            .contains(crate::i18n::tr("To: {}").split("{}").next().unwrap().trim()));
+        v.ui.show().unwrap();
+        v.ui.window().set_size(slint::PhysicalSize::new(1200, 720));
+        dressed(&v, false, lang == crate::i18n::Lang::Ar);
+        let item =
+            i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow")
+                .next()
+                .unwrap();
+        assert!(item
+            .accessible_label()
+            .unwrap()
+            .contains("lee42@example.org"));
+        let description = item.accessible_description().unwrap();
+        assert!(description.contains(crate::i18n::tr("Mentions me")));
+        assert!(description.contains(row.source_folder.as_str()));
+        assert!(description.contains(crate::i18n::tr("Pinned")));
+        v.ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn jump_to_date_crosses_a_page_boundary_without_selecting_a_pin() {
+    let _l = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let (mut mail, _) = notes(PAGE + 2);
+    mail[0].1["receivedDateTime"] = json!("2026-10-01T12:00:00Z");
+    mail[0].1["pinned"] = json!(true);
+    mail[1].1["receivedDateTime"] = json!("2026-11-10T12:00:00Z");
+    let mut v = view_of(&mail);
+    v.command("Jump to date").unwrap();
+    v.w.edit_field(0, "2026-02-30".into(), &v.ui);
+    assert!(v.w.submit("Jump to date", &v.ui).is_err());
+    v.w.edit_field(0, "2026-11-11".into(), &v.ui);
+    v.w.submit("Jump to date", &v.ui).unwrap();
+    assert!(v.run(Lane::List));
+    assert_eq!(v.rows()[0], "m000");
+    assert_eq!(v.rows()[v.ui.get_picked() as usize], "m001");
+    assert!(v.ui.get_reveal_top() > v.ui.get_row_height_mail() * PAGE as f32);
+}

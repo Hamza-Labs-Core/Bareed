@@ -1133,7 +1133,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     }
 
     // 1a. Verify every Slint @tr(...) call is present and translated.
-    let slint_src = ["desktop.slint", "widgets.slint", "compose.slint", "meeting_card.slint", "leave_question.slint"]
+    let slint_src = ["desktop.slint", "widgets.slint", "compose.slint", "meeting_card.slint", "leave_question.slint", "shortcut_controls.slint"]
         .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
         .join("\n");
     let slint_keys = extract_slint_tr_keys(&slint_src);
@@ -1899,6 +1899,24 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         "Account switcher button must fit inside 216px folder pane, got width={}",
         acct_btn.size().width
     );
+
+    // The action stays on the trailing side of the switcher in RTL.
+    let name = "\u{2068}فريق Work 42\u{2069} (\u{2066}team42@example.test\u{2069})";
+    ui.set_account_names(workspace::model(vec![slint::SharedString::from(name)]));
+    let more = find_one(&i18n::tr1("Account actions for {}", &name));
+    let switch = find_one(&i18n::tr1("Switch to {}", &name));
+    assert!(more.absolute_position().x + more.size().width <= switch.absolute_position().x + 1.);
+    ui.set_mode("Settings".into());
+    ui.set_manage_mailboxes(true);
+    let rename = find_one(&i18n::tr1("Rename {}", &name));
+    let sender = find_one(&i18n::tr1("Use {} as default sender", &name));
+    assert!(rename.absolute_position().x > sender.absolute_position().x);
+    for control in [rename, sender] {
+        let x = control.absolute_position().x;
+        assert!(x >= 0. && x + control.size().width <= ui.window().size().width as f32);
+        assert!(control.size().height >= 24.);
+    }
+    ui.set_manage_mailboxes(false);
 
     // Settings Privacy, Language, and Hijri sections render cleanly in Arabic.
     ui.set_mode("Settings".into());

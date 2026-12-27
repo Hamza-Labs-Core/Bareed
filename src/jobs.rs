@@ -4909,6 +4909,19 @@ pub(crate) fn run_with_clock(
             )}));
         }
         "ribbon-delete" => {
+            if b["empty"] == false && b["purge"] == true && b["trash"].is_string() {
+                // Stage the purge atomically with the move. The durable effect
+                // waits for the new remote identity and rechecks Trash membership.
+                let trash = required(b, "/trash")?;
+                if crate::timed::folder(&s.config(account)?, "role", "trash").as_deref() != Some(trash.as_str()) {
+                    return Err(crate::i18n::tr("Folder is no longer available.").into());
+                }
+                s.mail_action(account, &required(&req, "/id")?, json!({
+                    "type":"move", "value":trash, "purgeAfterMove":true,
+                    "originalFolder":required(b, "/folder")?
+                }))?;
+                return Ok(json!({"ok":true}));
+            }
             // The prompt explicitly covers the current cached folder. Do
             // not pull in additional mail or change the confirmed operation.
             let snapshot = s.folder_snapshot(account)?;
@@ -6359,6 +6372,10 @@ pub(crate) fn run_with_clock(
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
         }
+        "mailbox-preferences" => {
+            let prefs = s.change_mailbox(account, b)?;
+            return Ok(json!({"ok":true,"mailboxes":prefs}));
+        }
         "sender-identity" => {
             let saved = s.save_identity(account, &val(b, "/name"), &val(b, "/replyTo"), &val(b, "/receiptPolicy"))?;
             return Ok(json!({"ok":true,"identity":saved}));
@@ -7038,8 +7055,16 @@ pub(crate) fn run_with_clock(
                 }
             }
             let forward = draft["forwardSource"].is_string();
-            let mut base = prepare_source(s, account, &mut draft)?;
+            // The session supplies this separately from saved draft data. Read the
+            // original from its mailbox, but never reuse provider IDs across accounts.
+            let source_account = req["sourceAccount"].as_str().unwrap_or(account);
+            let mut base = prepare_source(s, source_account, &mut draft)?;
             let fields = draft.as_object_mut().ok_or(crate::i18n::tr("Malformed draft."))?;
+            if source_account != account {
+                for key in ["protonParent", "protonAction", "replyRemote", "afterReply"] {
+                    fields.remove(key);
+                }
+            }
             for key in ["quoteSource", "forwardSource", "includeOriginal"] {
                 fields.remove(key);
             }
@@ -7148,11 +7173,19 @@ pub(crate) fn run_with_clock(
             if op == "send" { crate::provider::delivery::validate(&config, &draft)?; }
             let due = req["due"] == true;
             if let Some(source) = draft["replySource"].as_str().filter(|_| !due) {
-                if let Ok(m) = s.record(account, "Mail", source) {
-                    draft["replyRemote"] = m["remote"].clone();
+                if let Ok(m) = s.record(source_account, "Mail", source) {
+                    if source_account == account {
+                        draft["replyRemote"] = m["remote"].clone();
+                    }
                     draft["inReplyTo"] = m["internetMessageId"].clone();
                     let refs = format!("{} {}", val(&m, "/references"), val(&m, "/internetMessageId"));
                     draft["references"] = json!(refs.trim());
+                }
+            }
+            if source_account != account {
+                if let Some(fields) = draft.as_object_mut() {
+                    fields.remove("replySource");
+                    fields.remove("replyMethod");
                 }
             }
             // A message from the Outbox stays there until it goes or is edited.

@@ -6,6 +6,8 @@ Shortcuts for messages do not work while you type in a text box or write a messa
 
 Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 
+In **Settings → Keyboard shortcuts**, choose Outlook, Outlook on the web, Gmail or Yahoo. The list updates when you change the scheme. Use Page Up and Page Down to read it, then Esc to return.
+
 ## Anywhere
 
 | Keys | What it does |
@@ -15,6 +17,11 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 | <kbd>Esc</kbd> | Close the dialog, clear the selection, or leave the search |
 | <kbd>F5</kbd> or <kbd>F9</kbd> | Sync now. On a Mac also <kbd>Cmd+K</kbd> |
 | <kbd>Ctrl+1</kbd>, <kbd>Ctrl+2</kbd>, <kbd>Ctrl+3</kbd>, <kbd>Ctrl+4</kbd> | Mail, Calendar, People, Tasks |
+| <kbd>Ctrl+Shift+M</kbd> | New message from any section (Windows and Linux) |
+| <kbd>Ctrl+Shift+A</kbd>, <kbd>Ctrl+Shift+C</kbd>, <kbd>Ctrl+Shift+K</kbd> | New event, contact or task |
+| <kbd>Ctrl+Y</kbd> | Choose a folder to open |
+| <kbd>Ctrl+Shift+I</kbd>, <kbd>Ctrl+Shift+O</kbd> | Inbox or Outbox |
+| <kbd>Ctrl+6</kbd> | Focus the folders pane |
 | <kbd>Ctrl+N</kbd> | New message. In the other views: a new event, contact, task or rule |
 | Arrow keys, <kbd>Home</kbd>, <kbd>End</kbd>, <kbd>PgUp</kbd>, <kbd>PgDn</kbd> | Move through the list |
 | <kbd>Enter</kbd> | Open the row |
@@ -24,6 +31,12 @@ Press <kbd>F1</kbd> or `?` for a list inside Bareed.
 
 | Keys | What it does |
 | --- | --- |
+| <kbd>Ctrl+.</kbd>, <kbd>Ctrl+,</kbd> | Next or previous message |
+| <kbd>→</kbd>, <kbd>←</kbd> | Expand or collapse a conversation |
+| <kbd>Ctrl+Shift+Y</kbd> | Copy to folder |
+| <kbd>Ctrl+Alt+J</kbd> | Move to Junk |
+| <kbd>Ctrl+Delete</kbd> | Ignore conversation |
+| <kbd>Shift+Delete</kbd> | Ask to delete permanently. Esc cancels. |
 | <kbd>Ctrl+R</kbd> | Reply |
 | <kbd>Ctrl+Shift+R</kbd> | Reply all |
 | <kbd>Ctrl+F</kbd> | Forward. On a Mac: <kbd>Cmd+J</kbd> |
