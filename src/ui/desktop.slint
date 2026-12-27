@@ -2497,6 +2497,13 @@ export component Desktop inherits Window {
     callback mini-shift-year(int);
     callback mini-jump-year(string);
     callback mini-pick-month(int);
+    in property <bool> background-enabled;
+    in property <bool> in-tray;
+    in property <bool> launch-at-login;
+    in property <bool> login-pending;
+    in property <string> startup-folder;
+    callback toggle-login();
+    callback use-current-folder();
     in property <bool> work-offline;
     in property <bool> connection-lost;
     in property <bool> reduced-data;
@@ -6038,6 +6045,18 @@ export component Desktop inherits Window {
                             FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
                                 Action{text:@tr("Show contact photos"); primary:root.show-contact-photos; checkable:true; checked:root.show-contact-photos; trigger=>{root.toggle-contact-photos(true);}}
                                 Action{text:@tr("Initials only"); primary:!root.show-contact-photos; checkable:true; checked:!root.show-contact-photos; trigger=>{root.toggle-contact-photos(false);}}
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title: @tr("Startup and background"); note: @tr("Closing keeps Bareed in the tray. Exit pauses reminders and local sends until restart. Review missed sends in Scheduled.");
+                            Text { text: @tr("Startup folder: {}", root.startup-folder == "" ? @tr("Inbox") : root.startup-folder);
+                                color: Colors.body; horizontal-alignment: Dir.start; wrap: word-wrap;
+                                accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+                                Action { text: @tr("Use current mail folder"); trigger => { root.use-current-folder(); } }
+                                Action { text: @tr("Launch at sign-in"); checkable: true; checked: root.launch-at-login;
+                                    primary: root.launch-at-login; enabled: !root.login-pending; trigger => { root.toggle-login(); } }
+                                Action { text: @tr("Exit"); trigger => { root.ask-to-quit(); } }
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}

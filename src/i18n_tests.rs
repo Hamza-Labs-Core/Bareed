@@ -1900,18 +1900,35 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     );
 
     // Settings Privacy, Language, and Hijri sections render cleanly in Arabic.
-    // Size the window tall enough for the full un-scrolled Settings ScrollView
-    // (Accounts + Appearance + Contact photos + Sync + Privacy/BIMI + Updates + Language + Hijri).
-    ui.window().set_size(slint::LogicalSize::new(1280., 2000.));
     ui.set_mode("Settings".into());
     ui.set_language_mode("ar".into());
     ui.set_hijri_dates(true);
-    let _privacy_toggle = find_one("السؤال قبل تنزيل الصور");
+    // Slint only exposes visible controls. Scroll in steps smaller than the
+    // viewport and finish each wheel animation before querying the next frame.
+    let scroll_to = |label: &str| {
+        use slint::{platform::WindowEvent, LogicalPosition};
+        let position = LogicalPosition::new(720., 450.);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        for _ in 0..20 {
+            if let Some(element) = ElementHandle::find_by_accessible_label(&ui, label).next() {
+                return element;
+            }
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.,
+                delta_y: -240.,
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+        }
+        find_one(label)
+    };
+    let _privacy_toggle = scroll_to("السؤال قبل تنزيل الصور");
+    let _hijri_label = scroll_to(i18n::tr("Hijri dates (Umm al-Qura)"));
     let _ar_choice = find_one("العربية");
     let _en_choice = find_one("English");
     let _hijri_on = find_one("تشغيل");
     let _hijri_off = find_one("إيقاف");
-    ui.window().set_size(slint::LogicalSize::new(1280., 820.));
 
     // Arabic Calendar navigation order (Previous right of Next):
     ui.set_mode("Calendar".into());
