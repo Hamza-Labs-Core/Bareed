@@ -238,6 +238,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "body-reindex",
     "unindexable",
     "reminded",
+    "snoozed",
     "remote",
     "rule-pass",
     "rule-rate",
@@ -10166,6 +10167,32 @@ impl Store {
         self.calendar.bump();
         Ok(())
     }
+    /// Keep the original delivery in history. Each snooze gets a fresh delivery ID.
+    pub fn snooze(&self, account: &str, reminder: &str, at: DateTime<Utc>) -> Result<()> {
+        let base = crate::reminders::original_key(reminder);
+        let delivery = format!("snooze:{}:{base}", at.timestamp_millis());
+        self.db.put(key(&["snoozed", account, &delivery]), delivery.as_bytes())?;
+        self.calendar.bump();
+        Ok(())
+    }
+
+    pub fn snoozes(&self, account: &str) -> Result<std::collections::HashMap<String, (String, DateTime<Utc>)>> {
+        let mut pending = std::collections::HashMap::new();
+        for row in self.rows(key(&["snoozed", account])) {
+            let (_, value) = row?;
+            let delivery = std::str::from_utf8(&value)?;
+            if let Some(at) = delivery
+                .split(':')
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .and_then(DateTime::from_timestamp_millis)
+            {
+                pending.insert(crate::reminders::original_key(delivery).to_owned(), (delivery.to_owned(), at));
+            }
+        }
+        Ok(pending)
+    }
+
     /// Reminders already shown for one account, kept across restarts.
     pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         let prefix = key(&["reminded", account]);
@@ -10182,7 +10209,12 @@ impl Store {
     /// Records a reminder as shown. Not a user change: the revision stays, so
     /// the views do not redraw for it.
     pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
-        self.db.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        let tx = self.tx();
+        tx.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        if reminder.starts_with("snooze:") {
+            tx.delete(key(&["snoozed", account, reminder]))?;
+        }
+        tx.commit()?;
         Ok(())
     }
     /// Forgets shown reminders of events that ended before `before`.

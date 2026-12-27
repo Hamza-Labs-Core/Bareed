@@ -8973,6 +8973,72 @@ msgstr "أدخل معرّف قائمة بريدية صالحًا مثل news.exa
 msgid "Could not open provider settings."
 msgstr "تعذّر فتح إعدادات المزوّد."
 
+msgid "Teams meeting on {}"
+msgstr "اجتماع Teams في تقويم {}"
+
+msgid "Teams meetings are unavailable on this calendar."
+msgstr "اجتماعات Teams غير متاحة في هذا التقويم."
+
+msgid "This event is no longer available."
+msgstr "لم يعد هذا الحدث متاحًا."
+
+msgid "Event opened."
+msgstr "فُتح الحدث."
+
+msgid "This event is hidden or no longer available."
+msgstr "هذا الحدث مخفي أو لم يعد متاحًا."
+
+msgid "Meeting opened in your browser."
+msgstr "فُتح الاجتماع في المتصفح."
+
+msgid "Could not open the meeting link."
+msgstr "تعذّر فتح رابط الاجتماع."
+
+msgid "Close the editor before opening an event."
+msgstr "أغلق المحرر قبل فتح الحدث."
+
+msgid "Reminder snoozed."
+msgstr "أُجّل التذكير."
+
+msgid "Could not snooze the reminder."
+msgstr "تعذّر تأجيل التذكير."
+
+msgid "Join"
+msgstr "انضمام"
+
+msgid "Open event: {}"
+msgstr "فتح الحدث: {}"
+
+msgid "Join meeting: {}"
+msgstr "الانضمام إلى الاجتماع: {}"
+
+msgid "5 minutes"
+msgstr "٥ دقائق"
+
+msgid "15 minutes"
+msgstr "١٥ دقيقة"
+
+msgid "30 minutes"
+msgstr "٣٠ دقيقة"
+
+msgid "1 hour"
+msgstr "ساعة واحدة"
+
+msgid "4 hours"
+msgstr "٤ ساعات"
+
+msgid "1 day"
+msgstr "يوم واحد"
+
+msgid "1 week"
+msgstr "أسبوع واحد"
+
+msgid "Snooze for"
+msgstr "تأجيل لمدة"
+
+msgid "Snooze reminder: {}"
+msgstr "تأجيل التذكير: {}"
+
 msgid "Event: {} — {}"
 msgstr "حدث: {} — {}"
 
