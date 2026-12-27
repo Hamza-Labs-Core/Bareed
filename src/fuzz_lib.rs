@@ -31,6 +31,7 @@ mod jobs;
 mod junk;
 mod keyboard_layout;
 mod list_sort;
+mod login;
 mod lookalike;
 mod message_view;
 mod physical_key;

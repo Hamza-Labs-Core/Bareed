@@ -98,6 +98,7 @@ unsafe fn update_badge(hwnd: HWND) -> bool {
 
 const OPEN: usize = 1;
 const EXIT: usize = 2;
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
@@ -127,8 +128,8 @@ unsafe extern "system" fn callback(
 ) -> isize {
     if msg == TRAY {
         let command = match l as u32 {
-            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => OPEN,
-            WM_RBUTTONUP => {
+            WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => OPEN,
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
                 let menu = CreatePopupMenu();
                 if menu.is_null() {
                     return 0;
@@ -154,16 +155,23 @@ unsafe extern "system" fn callback(
             _ => return 0,
         };
         if command == OPEN {
+            if let Some(ui) = crate::compose_pane::main_ui() {
+                ui.set_in_tray(false);
+            }
+            ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
             SetForegroundWindow(hwnd);
         } else if command == EXIT {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            if let Some(ui) = crate::compose_pane::main_ui() {
+                ui.invoke_ask_to_quit();
+            }
         }
         return 0;
     }
     if restart != 0 && msg as usize == restart && WANTED.load(Ordering::Acquire) {
+        ICON.store(std::ptr::null_mut(), Ordering::Release);
         // Explorer restarted: put the icon back, off this thread.
         shell().send(Call::Add(hwnd as usize), None);
     }
@@ -284,6 +292,10 @@ unsafe fn system(call: &Call) -> bool {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(*hwnd as HWND)) != 0
         }
     }
+}
+
+pub fn ready() -> bool {
+    !ICON.load(Ordering::Acquire).is_null()
 }
 
 /// Refreshes the Windows tray tooltip in the active UI language (off the UI thread).
