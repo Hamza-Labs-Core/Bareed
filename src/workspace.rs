@@ -5187,7 +5187,7 @@ impl Workspace {
                         e.meta.clone()
                     };
                     let row_preview = crate::bidi::strip_bidi_controls(&e.preview);
-                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.text)]
+                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.preview)]
                         .map(|(text, words)| crate::search::marks::marked(text, words));
                     let marked = marks.iter().any(Option::is_some);
                     let [title_marked, subtitle_marked, preview_marked] = marks.map(|m| m.and_then(|md| slint::StyledText::from_markdown(&md).ok()));
@@ -6115,7 +6115,7 @@ impl Workspace {
         accounts: Vec<Account>,
         local: Vec<Category>,
         unread: (u64, u64),
-        missing: crate::store::Missing,
+        missing: crate::reader::search::Summary,
         ui: &Desktop,
     ) -> Result<()> {
         if !self.loading.list_done(token) {
@@ -13896,6 +13896,19 @@ impl Workspace {
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
         match command {
+            "Next search scope" if self.section == "Mail" => {
+                let scopes = crate::search::SCOPES;
+                let count = if self.accounts.len() > 1 {
+                    scopes.len()
+                } else {
+                    scopes.len() - 1
+                };
+                let at = scopes
+                    .iter()
+                    .position(|s| *s == ui.get_search_scope().as_str())
+                    .unwrap_or_default();
+                self.filter_choice(scopes[(at + 1) % count], ui)?;
+            }
             "Clear search" => {
                 ui.set_search("".into());
                 self.search(ui)?;

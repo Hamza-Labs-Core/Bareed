@@ -61,13 +61,17 @@ fn words_inside_files_find_the_message_and_the_result_shows_where() {
     let long = format!("{}the zeppelin lands on Monday {}", "before it ".repeat(20), "and after ".repeat(40));
     put(&s, "1", message("Plans", "See the file", &[file("notes.txt", "nothing"), file("trip.txt", &long)]));
     put(&s, "2", message("Zeppelin", "By name", &[file("trip.txt", "a zeppelin")]));
-    put(&s, "3", message("Photos", "Here", &[file("zeppelin.png", "a zeppelin")]));
-    // Not read yet: said beside the results, and only for words.
-    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["2".to_owned()], true));
+    put(&s, "3", message("Photos", "Here", &[file("zeppelin.png", "airship")]));
+    // The subject and PNG filename already match before text extraction.
+    assert_eq!(ids(&s, "zeppelin"), ["2", "3"]);
+    assert!(find(&s, "zeppelin").1);
+    assert_eq!(ids(&s, "filename:zeppelin"), ["3"]);
     assert!(!find(&s, "from:ann").1);
     assert_eq!(kept(&s, "3"), [false; 3]);
     assert_eq!(read(&s), Round::Done);
-    assert_eq!((ids(&s, "zeppelin"), find(&s, "zeppelin").1), (vec!["1".to_owned(), "2".to_owned()], false));
+    assert_eq!(ids(&s, "zeppelin"), ["1", "2", "3"]);
+    assert!(!find(&s, "zeppelin").1);
+    assert!(ids(&s, "airship").is_empty(), "PNG contents are not indexed");
     let (rows, _) = find(&s, "zeppelin");
     let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
     let shown = crate::bidi::strip_bidi_controls(&row("1").preview);
@@ -78,7 +82,8 @@ fn words_inside_files_find_the_message_and_the_result_shows_where() {
     assert_eq!(ids(&s, "plans monday"), ["1"]);
     assert_eq!(ids(&s, "\"zeppelin lands\" from:ann"), ["1"]);
     assert_eq!(ids(&s, "zeppelin OR photos"), ["1", "2", "3"]);
-    assert_eq!(ids(&s, "ann -zeppelin"), ["3"]);
+    assert!(ids(&s, "ann -zeppelin").is_empty());
+    assert_eq!(ids(&s, "ann -filename:zeppelin"), ["1", "2"]);
     assert!(ids(&s, "body:zeppelin").is_empty() && ids(&s, "subject:monday").is_empty());
     assert!(ids(&s, "\"nothing before\"").is_empty(), "two files are not one text");
 }

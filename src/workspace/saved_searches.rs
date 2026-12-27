@@ -12,7 +12,23 @@ const MENU: &str = "\u{2}";
 const PRESETS: &[(&str, &str)] = &[("Unread mail", "is:unread"), ("Large mail", "size:>5mb")];
 
 /// Says beside the results why some may be missing.
-pub(crate) fn show_missing(missing: crate::store::Missing, ui: &Desktop) {
+pub(crate) fn show_missing(summary: crate::reader::search::Summary, ui: &Desktop) {
+    let missing = summary.missing;
+    ui.set_search_partial(summary.partial);
+    let mut names = Vec::new();
+    let mut addresses = Vec::new();
+    for (name, address) in summary.people {
+        let display = crate::bidi::safe_address(&address);
+        let label = if name.is_empty() || name == address {
+            display
+        } else {
+            crate::i18n::tr_fmt("{} · {}", &[&crate::bidi::safe_identity(&name), &display])
+        };
+        names.push(SharedString::from(label));
+        addresses.push(SharedString::from(address));
+    }
+    ui.set_search_people(model(names));
+    ui.set_search_addresses(model(addresses));
     ui.set_search_incomplete(missing.indexing);
     ui.set_search_sizes_unknown(missing.sizes);
     ui.set_search_files_unknown(missing.files);
@@ -47,7 +63,10 @@ impl Workspace {
         let Some((account, at, search)) = self.deleted_search.take() else { return false };
         let mut list = self.saved_searches.get(&account).cloned().unwrap_or_default();
         ui.set_show_undo(false);
-        if list.iter().any(|s| s.name == search.name) {
+        if list
+            .iter()
+            .any(|s| crate::search::normalize(&s.name) == crate::search::normalize(&search.name))
+        {
             ui.set_status(crate::i18n::tr("There is already a saved search with this name.").into());
             return true;
         }
@@ -95,7 +114,7 @@ impl Workspace {
     pub fn open_saved_search(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let Some(saved) = self.listed_searches().into_iter().nth(i) else { return Ok(()) };
         let here = (self.section == "Mail").then(|| (self.current().id.clone(), self.folder.clone()));
-        let from = self.search_from.take().or(here);
+        let from = self.search_from.clone().or(here);
         if !saved.folder.is_empty() {
             if !self.sidebar().iter().any(|f| f.0 == saved.folder) {
                 return Err(crate::i18n::tr("The folder of this search is no longer there.").into());
