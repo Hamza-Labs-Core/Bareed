@@ -546,8 +546,16 @@ pub fn install_clipboard(ui: &Desktop) {
             }
             slot.as_mut().unwrap().set_text(text.as_str())
         })();
-        if result.is_err() {
-            if let Some(ui) = weak.upgrade() {
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_reviewing_diagnostics() && text == ui.get_diagnostics_preview() {
+                tracing::debug!(copied = result.is_ok(), "Diagnostics clipboard operation");
+                let message = if result.is_ok() {
+                    crate::i18n::tr("Diagnostics copied.")
+                } else {
+                    crate::i18n::tr("Could not copy diagnostics.")
+                };
+                ui.set_status(message.into());
+            } else if result.is_err() {
                 ui.set_status(crate::i18n::tr("Could not copy the message source.").into());
             }
         }

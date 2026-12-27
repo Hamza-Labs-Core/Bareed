@@ -1432,8 +1432,14 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
                 200,
                 json!({"value":[{"id":"list/1","wellknownListName":"defaultList"},{"id":"other","wellknownListName":"none"}]}),
             ),
+            ("GET", "/v1.0/me/todo/lists/other/tasks") => {
+                (200, json!({"value":[{"id":"other-task","title":"Plan","status":"notStarted"}]}))
+            }
             ("GET", p) if p == list => {
-                assert_eq!(query, "$select=id,title,status,dueDateTime");
+                assert_eq!(
+                    query,
+                    "$select=id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence"
+                );
                 (200, json!({"value":tasks.values().cloned().collect::<Vec<_>>()}))
             }
             ("POST", p) if p == list => {
@@ -1467,7 +1473,20 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
     assert_eq!(s.record(&id, "tasks", "t1").unwrap()["dueDateTime"]["dateTime"], "2027-01-10T00:00:00.0000000");
     assert_eq!(s.record(&id, "tasks", "t2").unwrap()["status"], "completed");
     let paths: Vec<String> = log.lock().unwrap().iter().map(|r| call_of(r).1).collect();
-    assert_eq!(paths, ["/v1.0/me/todo/lists", "/v1.0/lists-page2", list]);
+    assert_eq!(
+        paths,
+        ["/v1.0/me/todo/lists", "/v1.0/lists-page2", list, "/v1.0/me/todo/lists/other/tasks"]
+    );
+    assert_eq!(s.record(&id, "tasks", "other-task").unwrap()["listId"], "other");
+    jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"tasks"})).unwrap();
+    assert_eq!(
+        s.task_values(&id, &|| false)
+            .unwrap()
+            .iter()
+            .filter(|t| t["id"] == "other-task")
+            .count(),
+        1
+    );
 
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"title":"File taxes","due":"2027-01-15"}})).unwrap();
