@@ -11,6 +11,12 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use jiff::tz::{TimeZone, TimeZoneDatabase};
 use std::sync::LazyLock;
 
+pub fn names() -> Vec<String> {
+    let mut names: Vec<_> = DATABASE.available().map(|name| name.to_string()).collect();
+    names.sort_unstable();
+    names
+}
+
 static DATABASE: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
 
 /// Windows time zone names and the IANA zone each stands for: CLDR's
