@@ -820,7 +820,10 @@ pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Res
         || !read_source(s, &config, &remote, None, &mut bytes)? {
         Source::remote(s.clone(), account, id, remote)
     } else {
-        Source::new(bytes)
+        let protection = if matches!(config["provider"].as_str(), Some("imap" | "outlook")) {
+            crate::provider::protection::inspect(&bytes, &val(&config, "/email"), &s.protection_keys(account)?.0)
+        } else { None };
+        Source::new(bytes).with_protection(protection)
     };
     Ok(source.for_provider(&val(&config, "/provider")))
 }
@@ -7145,6 +7148,21 @@ pub(crate) fn run_with_clock(
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            // Recheck the final recipient set on every retry, including undo-send.
+            // Nothing protected enters Graph's JSON draft/upload/scheduling path.
+            let mut config = config;
+            if op == "send" && crate::provider::protection::requested(&draft) {
+                use base64::Engine;
+                if config["provider"] == "outlook" && (scheduled || req["replacement"] == true) {
+                    return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+                }
+                let wire = crate::provider::protection::protect(&config, &draft, &s.protection_keys(account)?.0)?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(wire);
+                if config["provider"] == "outlook" {
+                    crate::provider::graph::check_protected_size(&encoded)?;
+                }
+                config["protectedWire"] = json!(encoded);
+            }
             // Set until the provider says the message leaves next: cut off
             // before that, it certainly wasn't sent. Server-side scheduling
             // keeps its own checkpoint, while Outlook still checkpoints draft

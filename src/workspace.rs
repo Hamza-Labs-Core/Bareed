@@ -8156,7 +8156,7 @@ impl Workspace {
             && self
                 .setup_keys
                 .get(i)
-                .is_some_and(|k| matches!(*k, "imapHost" | "smtpHost" | "email"))
+                .is_some_and(|k| matches!(*k, "imapHost" | "imapPort" | "smtpHost" | "email"))
         {
             self.refresh_setup_note(ui);
             return;
@@ -10357,11 +10357,18 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose_raw("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
+                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail", "POP3", "On-premises Exchange"])],
                         None,
                         &["Cancel", "Continue"],
                     );
                     return Ok(None);
+                }
+                if !email.contains('@') {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&email, "") {
+                        self.setup_email.clear();
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
                 }
                 let (normalized, kind) = add_account_plan(&email)?;
                 self.setup_email = normalized.clone();
@@ -10387,8 +10394,31 @@ impl Workspace {
                     }
                 };
             }
+            "Unsupported account type" => {
+                if action == "Microsoft 365" {
+                    return Ok(Some(json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}})));
+                }
+                let domain = self.setup_email.rsplit_once('@').map_or("", |(_, domain)| domain);
+                match preset(domain) {
+                    Preset::Imap(v) if v["imapHost"] == "imap.gmail.com" => self.google_setup(ui),
+                    Preset::Imap(v) => self.setup_form("IMAP / SMTP", &v, false, ui),
+                    _ if !domain.is_empty() && self.setup["checkedDomain"] != true => {
+                        return Ok(Some(json!({"op":"autoconfig","body":{"email":self.setup_email}})));
+                    }
+                    _ => self.setup_form("IMAP / SMTP", &guess_servers(&self.setup_email), true, ui),
+                }
+                return Ok(None);
+            }
             "Advanced setup" => {
+                if !self.setup_email.contains('@') {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&self.setup_email, "") {
+                        self.setup_email.clear();
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
+                }
                 return match f(0).as_str() {
+                    kind @ ("POP3" | "On-premises Exchange") => { self.legacy_setup(kind, ui); Ok(None) }
                     "Proton Mail" => { self.proton_form(ui); Ok(None) }
                     "Google" => {
                         self.google_setup(ui);
@@ -10428,6 +10458,20 @@ impl Workspace {
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
                 let values = self.setup_values();
+                if form == "IMAP / SMTP" && action != "Back" {
+                    if let Some(kind) = crate::provider::autoconfig::unsupported(&val(&values, "/imapHost"), &val(&values, "/imapPort")) {
+                        self.setup_email = val(&values, "/email");
+                        self.legacy_setup(kind, ui);
+                        return Ok(None);
+                    }
+                    if !self.setup_keys.contains(&"password") {
+                        if val(&values, "/imapHost").is_empty() || val(&values, "/smtpHost").is_empty() {
+                            return Err(crate::i18n::tr("Enter both server names before continuing.").into());
+                        }
+                        self.setup_form("IMAP / SMTP", &values, false, ui);
+                        return Ok(None);
+                    }
+                }
                 match action {
                     "Back" => {
                         let email = val(&values, "/email");
@@ -10889,6 +10933,7 @@ impl Workspace {
                     settings["imapHost"] = json!(acc.trusted_auth_host);
                 }
                 saved(&mut settings);
+                settings["existingConnection"] = json!(true);
                 self.setup_form("IMAP / SMTP", &settings, true, ui);
                 "IMAP / SMTP"
             }
@@ -10904,6 +10949,17 @@ impl Workspace {
         );
         Ok(None)
     }
+    fn legacy_setup(&mut self, kind: &str, ui: &Desktop) {
+        tracing::info!(pop = kind == "POP3", "Stopped unsupported setup before sign-in");
+        self.setup = json!({});
+        let actions: &[&str] = if kind == "POP3" { &["Cancel", "Use IMAP"] }
+            else { &["Cancel", "Microsoft 365", "Use IMAP"] };
+        self.dialog(ui, "Unsupported account type", vec![], None, actions);
+        ui.set_form_message(crate::provider::autoconfig::guidance(kind).into());
+        ui.set_form_focus_target("Use IMAP".into());
+        ui.set_form_focus_tick(ui.get_form_focus_tick() + 1);
+    }
+
     fn google_setup(&mut self, ui: &Desktop) {
         self.dialog(ui, "Google", vec![field("Email address", self.setup_email.clone())], None,
             &["Cancel", "Sign in with Google", "Use an app password instead"]);
@@ -10931,6 +10987,14 @@ impl Workspace {
         }
         let known = !val(&settings, "/imapHost").is_empty() && !val(&settings, "/smtpHost").is_empty();
         let full = full || !known;
+        if !proton {
+            if let Some(kind) = crate::provider::autoconfig::unsupported(&val(&settings, "/imapHost"), &val(&settings, "/imapPort")) {
+                self.legacy_setup(kind, ui);
+                return;
+            }
+        }
+        let server_step = full && !proton && settings["existingConnection"] != true;
+        if let Some(map) = settings.as_object_mut() { map.remove("password"); }
         let security = |label: &str, v: String| {
             if v == "STARTTLS" { choose_raw(label, &["STARTTLS", "TLS"]) } else { choose_raw(label, &["TLS", "STARTTLS"]) }
         };
@@ -10945,7 +11009,7 @@ impl Workspace {
         if full {
             rows.push(("username", field("Username", val(&settings, "/username"))));
         }
-        rows.push(("password", password));
+        if !server_step { rows.push(("password", password)); }
         if full {
             rows.extend([
                 ("imapHost", field("Incoming (IMAP) server", val(&settings, "/imapHost"))),
@@ -10967,7 +11031,7 @@ impl Workspace {
         let note = val(&settings, "/note");
         self.setup = settings;
         self.setup_keys = rows.iter().map(|r| r.0).collect();
-        let actions: &[&str] = if full { &["Cancel", "Back", "Connect"] } else { &["Cancel", "Back", "Server settings", "Connect"] };
+        let actions: &[&str] = if server_step { &["Cancel", "Back", "Continue"] } else if full { &["Cancel", "Back", "Connect"] } else { &["Cancel", "Back", "Server settings", "Connect"] };
         self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
         let who = val(&self.setup, "/email");
         if !who.is_empty() {
@@ -10995,7 +11059,9 @@ impl Workspace {
         let note = val(&values, "/note");
         let imap = val(&values, "/imapHost");
         let smtp = val(&values, "/smtpHost");
-        let message = if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
+        let message = if let Some(kind) = crate::provider::autoconfig::unsupported(&imap, &val(&values, "/imapPort")) {
+            crate::provider::autoconfig::guidance(kind).to_owned()
+        } else if values["found"] == true || values["autoconfigFailed"] == true || !note.is_empty() {
             crate::provider::autoconfig::current_setup_note(&values, &self.setup_email)
         } else if !imap.trim().is_empty() && !smtp.trim().is_empty() {
             crate::provider::autoconfig::known_servers_note(&imap, &smtp)
@@ -11021,6 +11087,13 @@ impl Workspace {
     /// The email-first lookup came back (or failed): continue to the password step.
     pub fn autoconfig_done(&mut self, found: std::result::Result<Value, String>, ui: &Desktop) {
         ui.set_busy(false);
+        if let Ok(v) = &found {
+            if let Some(kind) = v["unsupported"].as_str() {
+                self.legacy_setup(kind, ui);
+                self.setup["checkedDomain"] = json!(true);
+                return;
+            }
+        }
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
@@ -34305,6 +34378,40 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert!(v.ui.get_form().is_empty());
         assert!(v.run(Lane::List));
         assert!(v.w.accounts.iter().any(|a| a.id == id));
+    }
+
+    #[test]
+    fn legacy_setup_offers_alternatives_without_credentials() {
+        let mut v = View::new(false, &[]);
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            crate::i18n::set_lang(lang);
+            crate::i18n::apply_ui_lang(&v.ui);
+            for kind in ["POP3", "On-premises Exchange"] {
+                v.command("Add account").unwrap();
+                v.w.fields[0].value = "person@gmail.com".into();
+                v.w.submit("Advanced setup", &v.ui).unwrap();
+                v.w.edit_field(0, crate::i18n::tr_str(kind).into(), &v.ui);
+                assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+                assert!(!v.w.fields.iter().any(|f| f.secret));
+                assert_eq!(v.ui.get_form_focus_target(), "Use IMAP");
+                assert!(v.ui.get_form_message().contains("IMAP"));
+                v.w.submit("Use IMAP", &v.ui).unwrap();
+                assert_eq!(v.ui.get_form(), "Google");
+                v.w.submit("Cancel", &v.ui).unwrap();
+            }
+            v.w.autoconfig_done(Ok(json!({"unsupported":"POP3"})), &v.ui);
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            v.w.submit("Cancel", &v.ui).unwrap();
+            v.w.setup_form("IMAP / SMTP", &guess_servers("me@example.org"), true, &v.ui);
+            let i = v.w.setup_keys.iter().position(|k| *k == "imapPort").unwrap();
+            v.w.edit_field(i, "995".into(), &v.ui);
+            assert!(v.ui.get_form_message().contains("POP3"));
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+            assert!(!v.w.fields.iter().any(|f| f.secret));
+            v.w.submit("Cancel", &v.ui).unwrap();
+        }
+        crate::i18n::set_lang(crate::i18n::Lang::En);
     }
 
     #[test]

@@ -7,6 +7,49 @@ use serde_json::{json, Map, Value};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+pub const POP: &str = "POP3";
+pub const EXCHANGE: &str = "On-premises Exchange";
+
+pub fn guidance(kind: &str) -> &'static str {
+    crate::i18n::tr(if kind == POP {
+        "POP3 downloads messages without syncing folders and changes. Bareed requires IMAP. Use IMAP if your provider supports it."
+    } else {
+        "Bareed uses Microsoft Graph for Microsoft 365 cloud mail. It cannot connect to on-premises Exchange or EWS. Ask your administrator about IMAP."
+    })
+}
+
+pub fn unsupported(raw: &str, port: &str) -> Option<&'static str> {
+    let raw = raw.trim().to_ascii_lowercase();
+    if matches!(port.trim().parse::<u16>(), Ok(110 | 995)) { return Some(POP); }
+    let url = url::Url::parse(&if raw.contains("://") { raw.clone() } else { format!("https://{raw}") }).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    if matches!(url.scheme(), "pop" | "pop3" | "pop3s") || matches!(url.port(), Some(110 | 995))
+        || matches!(host.split('.').next(), Some("pop" | "pop3")) {
+        Some(POP)
+    } else if matches!(url.scheme(), "ews" | "exchange") || super::graph::on_premises(host, url.path()) {
+        Some(EXCHANGE)
+    } else { None }
+}
+
+fn legacy_xml(xml: &str) -> Option<&'static str> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if n.has_tag_name("incomingServer") {
+            match n.attribute("type").unwrap_or("").to_ascii_lowercase().as_str() {
+                "pop" | "pop3" => return Some(POP),
+                "imap" if n.children().any(|child| child.has_tag_name("port")
+                    && matches!(child.text().unwrap_or("").trim(), "110" | "995")) => return Some(POP),
+                "exchange" | "ews" | "exchange-ews" => return Some(EXCHANGE),
+                _ => {}
+            }
+        }
+        if matches!(n.tag_name().name(), "EwsUrl" | "ASUrl" | "hostname") {
+            if let Some(kind) = unsupported(n.text().unwrap_or(""), "") { return Some(kind); }
+        }
+    }
+    None
+}
+
 const LIMIT: u64 = 200_000;
 const ISPDB_HOST: &str = "autoconfig.thunderbird.net";
 
@@ -309,6 +352,9 @@ pub fn parse(xml: &str, email: &str) -> Option<Map<String, Value>> {
             let Some(port) = valid_port(&text("port")) else {
                 continue;
             };
+            if kind == "imap" && unsupported(&host, &port.to_string()).is_some() {
+                continue;
+            }
             let user = text("username");
             let user = if user.is_empty() { "%EMAILADDRESS%".into() } else { user };
             found.insert(format!("{prefix}Host"), json!(host));
@@ -377,9 +423,14 @@ fn lookup_with(
     deadline: Instant,
 ) -> Value {
     let mut autoconfig_reached = false;
-    let try_parse = |outcome: FetchOutcome| -> (Option<Map<String, Value>>, bool) {
+    let mut legacy = None;
+    let mut try_parse = |outcome: FetchOutcome| -> (Option<Map<String, Value>>, bool) {
         match outcome {
-            FetchOutcome::Ok(xml) => (parse(&xml, email), true),
+            FetchOutcome::Ok(xml) => {
+                let parsed = parse(&xml, email);
+                if parsed.is_none() && legacy.is_none() { legacy = legacy_xml(&xml); }
+                (parsed, true)
+            },
             FetchOutcome::HttpStatus => (None, true),
             FetchOutcome::NetworkError => (None, false),
         }
@@ -461,6 +512,10 @@ fn lookup_with(
         return v;
     }
 
+    if let Some(kind) = legacy {
+        tracing::info!(protocol = kind, "Only unsupported incoming settings found");
+        return json!({"found":false, "unsupported":kind});
+    }
     json!({"found":false,"imapHost":format!("imap.{domain}"),"imapPort":"993","imapTls":"TLS",
            "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS","username":email})
 }
@@ -568,6 +623,62 @@ mod tests {
             .build()
             .into();
         (port, agent, seen)
+    }
+
+    #[test]
+    fn legacy_detection_precedes_authentication_and_prefers_secure_imap() {
+        for endpoint in ["pop.example.org", "POP3.example.org:995", "pop3://example.org", "mail.example.org:110"] {
+            assert_eq!(unsupported(endpoint, ""), Some(POP));
+        }
+        for port in ["995", "110"] {
+            assert_eq!(unsupported("mail.example.org", port), Some(POP));
+        }
+        for endpoint in ["https://mail.example.org/EWS/Exchange.asmx", "autodiscover.corp.test", "exchange.example.org", "ews://mail.example.org"] {
+            assert_eq!(unsupported(endpoint, ""), Some(EXCHANGE));
+        }
+        for endpoint in ["imap.gmail.com", "outlook.office365.com", "https://outlook.office365.com/EWS/Exchange.asmx", "autodiscover.outlook.com"] {
+            assert_eq!(unsupported(endpoint, "993"), None);
+        }
+        let xml = sample_xml("imap.example.org", "993", "smtp.example.org", "465");
+        let only = xml.replace("type=\"imap\"", "type=\"pop3\"");
+        assert_eq!(legacy_xml(&only), Some(POP));
+        assert!(parse(&only, "me@example.org").is_none());
+        assert!(parse(&xml, "me@example.org").is_some());
+    }
+
+    #[test]
+    fn pop_only_discovery_gives_way_to_an_imap_alternative() {
+        for imap_available in [true, false] {
+            let imap = sample_xml("imap.bank.test", "993", "smtp.bank.test", "587");
+            let pop = imap.replace("type=\"imap\"", "type=\"pop3\"");
+            let (port, agent, _) = mock_https_server(move |path| {
+                if path == "/domain" {
+                    (200, pop.clone())
+                } else if imap_available && path == "/ispdb" {
+                    (200, imap.clone())
+                } else {
+                    (404, String::new())
+                }
+            });
+            let url = format!("https://127.0.0.1:{port}");
+            let endpoints = LookupEndpoints {
+                autoconfig_domain: format!("{url}/domain"),
+                well_known: format!("{url}/well-known"),
+                autoconfig_email: format!("{url}/address"),
+                ispdb: format!("{url}/ispdb"),
+            };
+            let found = lookup_with(
+                "ann@bank.test", "bank.test", &agent, &endpoints,
+                Instant::now() + Duration::from_secs(5),
+            );
+            assert_eq!(found["found"], imap_available);
+            if imap_available {
+                assert_eq!(found["imapHost"], "imap.bank.test");
+            } else {
+                assert_eq!(found["unsupported"], POP);
+                assert!(found.get("imapHost").is_none());
+            }
+        }
     }
 
     #[test]

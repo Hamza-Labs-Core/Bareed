@@ -4594,12 +4594,15 @@ fn delivery_keyboard_and_arabic_draft_options() {
         let label = i18n::tr("Reply-To for this message");
         if rtl { assert!(label.contains("الرد")); }
         assert!(ElementHandle::find_by_accessible_label(&win, label).next().is_some());
+        assert!(ElementHandle::find_by_accessible_label(&win, i18n::tr("Message protection")).next().is_some());
+        handle_field_edited(id, "mailProtection", "4");
         handle_field_edited(id, "deliveryFrom", "1");
         handle_field_edited(id, "messageReplyTo", "reply3@example.test");
         handle_field_edited(id, "messageImportance", "1");
         handle_field_edited(id, "messageSensitivity", "2");
         handle_field_edited(id, "isReadReceiptRequested", "1");
         let job = with_session(id, |s| s.build_job("send", false, None).0).unwrap();
+        assert_eq!(job["body"]["mailProtection"], "pgp-encrypt");
         assert_eq!(job["body"]["deliveryFrom"], "team2@example.test");
         assert_eq!(job["body"]["messageReplyTo"], "reply3@example.test");
         assert_eq!(job["body"]["messageImportance"], "high");
@@ -4673,4 +4676,52 @@ fn reusable_reply_survives_reopening_and_mime_rendering() {
         .compose_templates("sample", Some(("Greeting", None)))
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn onedrive_review_keyboard_cancel_and_rtl_do_not_send() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::{WindowEvent, update_timers_and_animations};
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    for rtl in [false, true] {
+        if rtl {
+            i18n::set_lang(i18n::Lang::Ar);
+        }
+        let ui = empty_clicks::desktop();
+        i18n::apply_ui_lang(&ui);
+        let (_guard, jobs, _) = install_controlled_host(&ui);
+        let mut init = sample_init("a1", "outlook");
+        init.default_rtl = rtl;
+        init.to = "person@example.test".into();
+        let id = open_draft(init, None);
+        pop_out_session(id);
+        let win = draft_window(id);
+        win.window().set_size(slint::PhysicalSize::new(800, 700));
+        win.show().unwrap();
+        let token = with_session(id, mail_tools::review_for_test).unwrap();
+        refresh_session(id);
+        update_timers_and_animations();
+        let button = |label| {
+            ElementHandle::find_by_accessible_label(&win, i18n::tr(label))
+                .find(|e| e.size().width > 0.)
+                .unwrap()
+        };
+        let cancel = button("Cancel");
+        let share = button("Upload and share");
+        assert_eq!(
+            cancel.absolute_position().x > share.absolute_position().x,
+            rtl
+        );
+        for key in [Key::Tab, Key::Tab, Key::Backtab, Key::Escape] {
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            win.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            update_timers_and_animations();
+        }
+        assert!(token.load(std::sync::atomic::Ordering::Acquire));
+        assert!(with_session(id, |s| !s.is_locked()).unwrap());
+        assert!(jobs.borrow().is_empty());
+    }
 }

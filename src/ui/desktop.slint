@@ -2457,6 +2457,8 @@ export component Desktop inherits Window {
     in property <[MailHop]> message-hops;
     in property <bool> multiple-from;
     in property <bool> reconstructed;
+    in property <string> protection-note;
+    in property <string> protected-text;
     in property <bool> proton-source;
     in property <bool> source-saving;
     callback cancel-export();
@@ -3138,6 +3140,8 @@ export component Desktop inherits Window {
         if (id == "Load server version") { return @tr("Load server version"); }
         if (id == "Apply") { return @tr("Apply"); }
         if (id == "Use an app password instead") { return @tr("Use an app password instead"); }
+        if (id == "Use IMAP") { return @tr("Use IMAP"); }
+        if (id == "Microsoft 365") { return @tr("Microsoft 365"); }
         if (id == "Server settings") { return @tr("Server settings"); }
         if (id == "Sign in") { return @tr("Sign in"); }
         if (id == "Check") { return @tr("Check"); }
@@ -7231,6 +7235,20 @@ export component Desktop inherits Window {
                 }
                 if inspect.source && (root.source-pages > 0 || root.source-too-large): VerticalLayout {
                     vertical-stretch: 1; spacing: 8px;
+                    if root.protection-note != "": Rectangle {
+                        height: 52px;
+                        Text {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            text: root.protection-note; color: Colors.ink; wrap: word-wrap;
+                            horizontal-alignment: Dir.start; accessible-role: text;
+                            accessible-label: self.text; accessible-live-region: polite;
+                        }
+                    }
+                    if root.protected-text != "": TextEdit {
+                        read-only: true; wrap: word-wrap; horizontal-alignment: Dir.start;
+                        accessible-label: @tr("Protected message"); text: root.protected-text;
+                        vertical-stretch: 2;
+                    }
                     if root.reconstructed: Label {
                         text: root.proton-source ? @tr("Reconstructed from decrypted Proton Mail content") : @tr("Reconstructed from the local copy");
                         horizontal-alignment: Dir.start;
@@ -8828,7 +8846,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.form == "Unsupported account type" || root.form == "IMAP / SMTP" || root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }

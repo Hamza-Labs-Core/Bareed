@@ -9,7 +9,7 @@ Bareed does not have these in this version.
 - Google sign-in for addresses that are not Gmail or Google Workspace.
 - Proton sign-in when a FIDO2 key is the only second step.
 - Password-protected messages to people outside Proton.
-- Signed or encrypted mail with S/MIME, or with your own PGP keys.
+- Microsoft rights protection and Do Not Forward. A sensitivity label does not prevent forwarding.
 - Shared mailboxes.
 - Calling back a message after you send it.
 - Checking mail after you close Bareed.

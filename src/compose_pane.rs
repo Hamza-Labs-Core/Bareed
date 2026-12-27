@@ -25,6 +25,7 @@ mod unsaved_copy;
 pub use unsaved_copy::{copy_changes, question_opens, remove_left_copies};
 
 mod library;
+mod mail_tools;
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
@@ -587,6 +588,7 @@ pub(crate) struct PendingKeyChange {
 /// One open draft session (either inline in the reading pane or popped out to its own window).
 pub struct DraftSession {
     library: library::Library,
+    file_link: Option<mail_tools::Review>,
     pub id: u64,
     pub account: String,
     pub account_gen: u64,
@@ -830,6 +832,7 @@ impl DraftSession {
                 .unwrap_or_default(),
             discard_confirm: false,
             key_change: None,
+            file_link: None,
             key_change_focus_tick: 0,
             send_guard_warnings: Vec::new(),
             send_guard_fingerprint: None,
@@ -866,6 +869,7 @@ impl DraftSession {
 
     pub fn is_frozen(&self) -> bool {
         self.lifecycle.is_frozen()
+            || self.file_link.is_some()
             || self.key_change.is_some()
             || self.pending_close_after_attach
             || self.pending_send_after_attach.is_some()
@@ -1423,7 +1427,7 @@ impl DraftSession {
     /// through the unified projected-size gate (R6), and invalidating both layout
     /// and accessibility caches when swapping signature (N16 & Q7).
     pub fn switch_account(&mut self, idx: usize) -> bool {
-        if !self.can_switch_account
+        if self.attaching > 0 || !self.can_switch_account
             || self.draft_id.is_some()
             || self.is_locked()
             || self.lifecycle.has_active_io()
@@ -1434,6 +1438,10 @@ impl DraftSession {
             return false;
         };
         if next.id == self.account {
+            return false;
+        }
+        if crate::provider::protection::requested(&self.draft_base) && !matches!(next.provider.as_str(),"imap"|"outlook") {
+            self.status = i18n::tr("Turn off message protection before switching to this account.").into();
             return false;
         }
         if is_account_removing(&next.id) {
@@ -3644,6 +3652,15 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
 }
 
 fn handle_action(id: u64, name: &str, arg: &str) {
+    if with_session(id, |s| s.file_link.is_some()).unwrap_or(false) {
+        match name {
+            "file-link-cancel" => mail_tools::cancel(id),
+            "file-link-upload" => mail_tools::upload(id),
+            _ => {}
+        }
+        return;
+    }
+    if name == "import-protection" { return mail_tools::import(id); }
     // Nothing is sent, saved or changed behind the question about unsaved
     // changes: it is answered first.
     let beside_it = name.starts_with("discard")
@@ -4157,12 +4174,17 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 }
                 refresh_avatars = true;
             }
-            "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
+            "mailProtection" | "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
                 let index = value.parse::<usize>().unwrap_or_default();
                 let selected = match field {
                     "deliveryFrom" => {
                         let Some(address) = s.accounts.iter().find(|a| a.id == s.account).and_then(|a| a.senders.get(index)) else {return};
                         json!(if index == 0 { "" } else { address.as_str() })
+                    }
+                    "mailProtection" => {
+                        let Ok(i) = value.parse::<usize>() else {return};
+                        let Some(mode) = crate::provider::protection::OPTIONS.get(i) else {return};
+                        json!(mode)
                     }
                     "messageImportance" => json!(["normal","high","low"].get(index)),
                     "messageSensitivity" => json!(["Normal","Personal","Private","Company-Confidential"].get(index)),
@@ -5425,10 +5447,7 @@ fn handle_dropped_file(id: u64, path: PathBuf) {
             });
         }
         DropKind::Attachment => {
-            let (files, problems) = attachments::read_picked(&[path], used, count);
-            let _ = slint::invoke_from_event_loop(move || {
-                finish_files_attach(id, files, problems);
-            });
+            mail_tools::attach(id, vec![path], used, count);
         }
     });
 }
@@ -5458,10 +5477,7 @@ fn pick_files_for_session(id: u64) {
         let picked = attachments::block_on(dialog).unwrap_or_default();
         drop(picking);
         let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
-        let (files, problems) = attachments::read_picked(&paths, used, count);
-        let _ = slint::invoke_from_event_loop(move || {
-            finish_files_attach(id, files, problems);
-        });
+        mail_tools::attach(id, paths, used, count);
     });
 }
 
@@ -6230,6 +6246,11 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             windowed: s.window.is_some(),
             signature: s.is_signature(),
             title: s.display_title().into(),
+            microsoft_mail: s.provider == "outlook",
+            protection_index: crate::provider::protection::OPTIONS.iter().position(|v|d["mailProtection"] == *v).unwrap_or(0) as i32,
+            file_link_prompt: s.file_link.as_ref().map_or("",|r|r.prompt.as_str()).into(),
+            file_uploading: s.file_link.as_ref().is_some_and(|r|r.uploading),
+            file_sharing: s.file_link.as_ref().is_some_and(|r|r.sharing),
             delivery_supported: matches!(s.provider.as_str(), "imap" | "outlook"),
             senders: ModelRc::new(VecModel::from(senders.iter().map(|a| SharedString::from(crate::bidi::safe_address(a))).collect::<Vec<_>>())),
             sender_index,
@@ -6272,6 +6293,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             },
             autosave_note: s.autosave_note.as_str().into(),
             status: s.status.as_str().into(),
+            detailed_status: s.status.chars().count() > 64 || s.status.contains('\n'),
             busy: s.is_frozen(),
             dirty: s.lifecycle.is_dirty(),
             discard_confirm: s.discard_confirm,

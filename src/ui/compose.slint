@@ -2,7 +2,7 @@
 // Non-blocking rich-text compose pane (shown inline in the reading pane) and
 // pop-out ComposeWindow (multiple drafts open side by side).
 import { ScrollView } from "scroller.slint";
-import { LineEdit, Palette } from "std-widgets.slint";
+import { LineEdit, Palette, TextEdit } from "std-widgets.slint";
 import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Icon, TipBubble } from "@maktab_kit/kit.slint";
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
 import { DropDown } from "dropdown.slint";
@@ -104,6 +104,11 @@ export struct ComposeView {
     signature: bool,
     title: string,
     delivery-supported: bool,
+    microsoft-mail: bool,
+    protection-index: int,
+    file-link-prompt: string,
+    file-uploading: bool,
+    file-sharing: bool,
     senders: [string],
     sender-index: int,
     message-reply-to: string,
@@ -139,6 +144,7 @@ export struct ComposeView {
     schedule-note: string,
     autosave-note: string,
     status: string,
+    detailed-status: bool,
     busy: bool,
     dirty: bool,
     discard-confirm: bool,
@@ -694,6 +700,8 @@ export component ComposePane inherits Rectangle {
         root.focus-body();
     }
     // Whether one of the other fields is being typed in.
+    property <bool> reviewing-file: root.view.file-link-prompt != "";
+    changed reviewing-file => { if (!root.reviewing-file) { root.back-to-text(); } }
     property <bool> delivery-open: false;
     property <int> delivery-session: root.view.session-id;
     changed delivery-session => { root.delivery-open = false; }
@@ -868,7 +876,7 @@ export component ComposePane inherits Rectangle {
         root.last-field = field;
         root.writing = true;
         // A question in the pane takes the keyboard itself.
-        if (root.asking || root.view.key-change-open || root.view.send-guard-open) { return; }
+        if (root.reviewing-file || root.asking || root.view.key-change-open || root.view.send-guard-open) { return; }
         if (field == 0 || ((field == 1 || field == 2) && root.view.show-cc-bcc)) { root.wanted-field = field; }
         root.focus-field(field);
         // Nor can the subject.
@@ -912,6 +920,14 @@ export component ComposePane inherits Rectangle {
         focus-on-click: false;
         capture-key-pressed(e) => {
             root.writing = true;
+            if (root.reviewing-file) {
+                if (e.text == Key.Escape) {
+                    if (!root.view.file-sharing) { root.action("file-link-cancel", ""); }
+                    return accept;
+                }
+                if ((e.text == Key.Return || e.text == " ") && (e.repeat || e.modifiers.control)) { return accept; }
+                return reject;
+            }
             if (root.view.key-change-open) {
                 if (e.text == Key.Escape) {
                     root.action("key-change-cancel", "");
@@ -1387,6 +1403,29 @@ export component ComposePane inherits Rectangle {
                         text: self.shown;
                         changed shown => { if (self.text != self.shown) { self.text = self.shown; } }
                         edited(s) => { root.field-edited("messageReplyTo", s); }
+                    }
+                    FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 32px;
+                        DropDown {
+                            label: @tr("Message protection"); enabled: !root.locked;
+                            model: [@tr("No protection"), @tr("Sign with S/MIME"), @tr("Sign and encrypt with S/MIME"), @tr("Sign with OpenPGP"), @tr("Sign and encrypt with OpenPGP")];
+                            index: root.view.protection-index;
+                            picked(i, _) => { root.field-edited("mailProtection", "" + i); }
+                        }
+                        Action {
+                            text: @tr("Import trusted keys"); enabled: !root.locked;
+                            description: @tr("Choose trusted files named with the email address and .crt, .key or .asc.");
+                            trigger => { root.action("import-protection", ""); }
+                        }
+                    }
+                    if root.view.microsoft-mail: Rectangle {
+                        height: 40px;
+                        Text {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            text: @tr("Microsoft rights protection and Do Not Forward are unavailable through Graph mail.");
+                            wrap: word-wrap; color: Colors.muted; font-size: 12px; horizontal-alignment: Dir.start;
+                            accessible-role: text; accessible-label: self.text;
+                        }
                     }
                     FlexboxLayout {
                         flex-direction: Dir.row; spacing: 6px; height: 30px;
@@ -2332,9 +2371,16 @@ export component ComposePane inherits Rectangle {
 
         // Status line for errors / notices inside compose.
         if root.view.status != "": Rectangle {
-            height: 28px;
+            height: root.view.detailed-status ? 76px : 28px;
             background: Colors.toolbar;
-            Label {
+            if root.view.detailed-status: TextEdit {
+                x: 12px; y: 4px; width: parent.width - 24px; height: parent.height - 8px;
+                read-only: true; wrap: word-wrap; horizontal-alignment: Dir.start;
+                text: root.view.status;
+                accessible-label: root.view.status;
+                accessible-live-region: polite;
+            }
+            if !root.view.detailed-status: Label {
                 x: 12px;
                 width: parent.width - 24px;
                 height: parent.height;
@@ -2486,6 +2532,62 @@ export component ComposePane inherits Rectangle {
             }
         }
     }
+    // Hold focus here through the review, private upload and access check.
+    if root.reviewing-file: review := Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        background: #00000055;
+        TouchArea { width: parent.width; height: parent.height; }
+        property <int> at: 0;
+        property <bool> uploading: root.view.file-uploading;
+        property <bool> sharing: root.view.file-sharing;
+        changed uploading => { review.at = 0; cancel-upload.focus(); }
+        changed sharing => { review.at = 1; access-text.focus(); }
+        init => { cancel-upload.focus(); }
+        Rectangle {
+            width: min(530px, parent.width - 24px);
+            height: min(300px, parent.height - 24px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Colors.paper; border-radius: 10px; border-color: Colors.edge; border-width: 1px;
+            FocusScope {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                focus-on-click: false; focus-on-tab-navigation: false;
+                capture-key-pressed(e) => {
+                    if (e.text == Key.Backtab || e.text == Key.Tab) {
+                        let count = review.uploading ? 2 : 3;
+                        let next = review.at + (e.text == Key.Backtab || e.modifiers.shift ? -1 : 1);
+                        review.at = review.sharing ? 1 : next < 0 ? count - 1 : next >= count ? 0 : next;
+                        if (review.at == 0) { cancel-upload.focus(); }
+                        else if (review.at == 1) { access-text.focus(); }
+                        else { confirm-upload.focus(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 16px; spacing: 10px;
+                    Label { text: @tr("Review OneDrive access"); horizontal-alignment: Dir.start; font-weight: 600; }
+                    access-text := TextEdit {
+                        text: root.view.file-link-prompt; read-only: true; wrap: word-wrap;
+                        horizontal-alignment: Dir.start; vertical-stretch: 1;
+                        accessible-label: root.view.file-link-prompt; accessible-live-region: polite;
+                    }
+                    FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 8px; alignment: end; height: 32px;
+                        cancel-upload := Action {
+                            text: @tr("Cancel"); enabled: !review.sharing;
+                            description: root.view.file-link-prompt;
+                            trigger => { root.action("file-link-cancel", ""); }
+                        }
+                        confirm-upload := Action {
+                            text: @tr("Upload and share"); primary: true; enabled: !review.uploading;
+                            trigger => { root.action("file-link-upload", ""); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Session-scoped pre-send risky-reply / external / missing-attachment guard (#77).
     if root.view.send-guard-open: Rectangle {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
