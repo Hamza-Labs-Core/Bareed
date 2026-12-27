@@ -4607,3 +4607,70 @@ fn delivery_keyboard_and_arabic_draft_options() {
         assert_eq!(job["body"]["isReadReceiptRequested"], true);
     }
 }
+
+#[test]
+fn reusable_reply_survives_reopening_and_mime_rendering() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.seed().unwrap();
+    store
+        .compose_templates("sample", Some(("Greeting", Some("Hello"))))
+        .unwrap();
+    store
+        .compose_templates("sample", Some(("Greeting", Some("مرحبا"))))
+        .unwrap();
+    let saved = store.compose_templates("sample", None).unwrap();
+    assert_eq!(saved.len(), 1);
+    let mut session = DraftSession::from_init(1, sample_init("sample", "sample"));
+    session.doc = RichDocument::new();
+    session.doc.try_paste_plain(&saved["Greeting"]).unwrap();
+    session.has_quote = true;
+    session.edit_quote("First\nLast").unwrap();
+    session
+        .doc
+        .accessible_set_selection("مرحبا\n\n> First".len(), "مرحبا\n\n> First".len());
+    session.doc.try_insert_text("\nReply").unwrap();
+    let picked = crate::jobs::pick_message(&store, "sample", "1").unwrap();
+    session.files.push(SessionFile {
+        id: picked.id.clone(),
+        name: picked.name.clone(),
+        size: picked.bytes.len() as u64,
+        kind: AttachmentKind::Regular,
+        picked: Some(picked.clone()),
+        raw_bytes: None,
+        preview: None,
+    });
+    let saved =
+        crate::jobs::execute(&store, "sample", session.build_job("draft", false, None).0).unwrap();
+    let mut draft = store
+        .record("sample", "drafts", saved["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(draft["attachments"][0]["contentType"], "message/rfc822");
+    use base64::Engine;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(draft["attachments"][0]["contentBytes"].as_str().unwrap())
+            .unwrap(),
+        picked.bytes
+    );
+    draft["to"] = json!("to@example.test");
+    let wire = crate::provider::mime::build("from@example.test", &draft).unwrap();
+    assert!(String::from_utf8_lossy(&wire)
+        .to_ascii_lowercase()
+        .contains("message/rfc822"));
+    let received = crate::provider::mime::read(&wire, chrono::Utc::now().fixed_offset());
+    let body = crate::store::val(&received, "/body/content");
+    for part in ["مرحبا", "First", "Reply", "Last"] {
+        assert!(body.contains(part));
+    }
+    let reopened =
+        RichDocument::try_open_from_draft(draft["editorText"].as_str().unwrap(), &draft).unwrap();
+    assert_eq!(reopened.to_plain_text(), "مرحبا\n\n> First\nReply\n> Last");
+    assert_eq!(draft["quoted"], false);
+    assert!(store
+        .compose_templates("sample", Some(("Greeting", None)))
+        .unwrap()
+        .is_empty());
+}
