@@ -849,6 +849,29 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             if op == "connect" {
                 config = oauth::sign_in(&config, env, grant(&config)?)?;
             }
+            if op == "exchange" {
+                let b = &data["body"];
+                let action = val(b, "/action");
+                let permission = if action == "schedule" && b["rooms"] == true {
+                    oauth::exchange_permission("rooms")
+                } else {
+                    oauth::exchange_permission(&action)
+                };
+                if let Some(scope) = permission {
+                    if !crate::avatar::is_microsoft_work_account(&config) {
+                        return Err(crate::i18n::tr("Choose a Microsoft work or school account.").into());
+                    }
+                    if !oauth::usable(&config["oauth"]) || !oauth::has_exchange_scope(&config, scope) {
+                        io.refresh(&mut config, true, |c| oauth::exchange_access(c, env, scope))?;
+                    }
+                } else if !oauth::usable(&config["oauth"]) {
+                    io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                }
+                let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
+                let result = g.exchange(&config, b);
+                tracing::info!(success = result.is_ok(), delegated = b["owner"].is_string(), "Microsoft resource request finished");
+                return io.emit(&result?);
+            }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
                 io.refresh(&mut config, true, |c| oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT))?;

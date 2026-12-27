@@ -309,6 +309,9 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
     if let Some(line) = b["attendees"].as_str() {
         value["attendees"] = attendees(line, b["optional"].as_str(), old)?;
     }
+    if outlook && b["room"].is_object() {
+        super::availability::attach_room(&mut value, old, &b["room"])?;
+    }
     if !outlook {
         if let Some(record) = old.as_object() {
             for (key, field) in record {

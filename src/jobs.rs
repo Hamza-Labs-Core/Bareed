@@ -4915,6 +4915,18 @@ pub(crate) fn run_with_clock(
             call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
             return sync(s, account, now);
         }
+        "exchange" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" || b["account"] != account {
+                return Err(crate::i18n::tr("Select a Microsoft resource.").into());
+            }
+            let mut body = b.clone();
+            if b["action"] == "message" {
+                let message = s.record(account, "Mail", &required(b, "/id")?)?;
+                body["remote"] = json!(required(&message, "/remote")?);
+            }
+            return call(s, &config, json!({"op":"exchange","body":body}));
+        }
         "message-details" => {
             let mut message = s.record(account, "Mail", &id)?;
             let config = s.config(account)?;
@@ -6833,6 +6845,9 @@ pub(crate) fn run_with_clock(
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
+                }
+                if kind == "calendar" && b["room"].is_object() && op == "item" {
+                    request["roomCheck"] = json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"]});
                 }
                 if kind == "calendar" && !previous_event.is_null() {
                     if b.get("etag").is_some() && crate::calendar::revision(&previous_event).is_null() {

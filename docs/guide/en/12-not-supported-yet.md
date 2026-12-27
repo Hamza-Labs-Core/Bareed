@@ -10,7 +10,7 @@ Bareed does not have these in this version.
 - Proton sign-in when a FIDO2 key is the only second step.
 - Password-protected messages to people outside Proton.
 - Signed or encrypted mail with S/MIME, or with your own PGP keys.
-- Shared mailboxes.
+- Offline synchronization of shared inboxes.
 - Calling back a message after you send it.
 - Checking mail after you close Bareed.
 
@@ -23,7 +23,7 @@ Bareed does not have these in this version.
 ## Calendar and contacts
 
 - Making or changing repeating events.
-- Shared calendars.
+- Offline synchronization of delegated calendars opened by address.
 - Calendar sync for accounts that are not Microsoft accounts.
 - Importing calendar files.
 

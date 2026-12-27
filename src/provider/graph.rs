@@ -4,7 +4,11 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
+pub(crate) mod exchange;
+#[cfg(test)]
+mod exchange_tests;
 mod sizes;
+pub(crate) mod votes;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
@@ -318,6 +322,10 @@ impl Graph {
         macro_rules! go {
             ($b:expr) => {{
                 let mut b = $b.header("Authorization", &auth).header("Prefer", &prefer);
+                // Directory casts require this header on every page, including nextLink.
+                if path.contains("/memberOf/microsoft.graph.group") {
+                    b = b.header("ConsistencyLevel", "eventual");
+                }
                 if let Some(tag) = etag {
                     b = b.header("If-Match", tag);
                 }
@@ -1375,6 +1383,7 @@ impl Graph {
                 json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
         super::delivery::graph(draft, &mut msg);
+        votes::apply(draft, &mut msg)?;
         // Microsoft Graph rejects standard headers such as `Auto-Submitted` in
         // `internetMessageHeaders` (only custom `X-*` headers are accepted).
         // Stamp both Bareed's loop marker and Exchange's `X-Auto-Response-Suppress: All`,
@@ -1985,6 +1994,9 @@ impl Graph {
         }
         if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
             return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+        }
+        if kind == "calendar" && data["remove"] != true && data["roomCheck"].is_object() {
+            self.check_room(&data["roomCheck"])?;
         }
         if kind == "calendar" && !id.is_empty() && data["etag"].is_string() {
             let mut body = data["body"].clone();

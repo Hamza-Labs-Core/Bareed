@@ -13,6 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "oauth_exchange.rs"]
+mod exchange;
+pub(crate) use exchange::{exchange_access, exchange_permission, has_exchange_scope};
+
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
@@ -407,18 +411,14 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
             cancelled,
         );
     }
-    let scopes = if config["directoryConsent"] == true {
-        DIRECTORY_SIGN_IN_SCOPES
-    } else {
-        SIGN_IN_SCOPES
-    };
-    let options = if config["directoryConsent"] == true {
+    let scopes = exchange::interactive_scopes(config);
+    let options = if config["directoryConsent"] == true || config["exchangeConsent"].is_string() {
         "response_mode=query&prompt=consent"
     } else {
         "response_mode=query&prompt=select_account"
     };
     authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
-        &client_id(config)?, scopes, options, &hint, cancelled)
+        &client_id(config)?, &scopes, options, &hint, cancelled)
 }
 
 fn loopback(microsoft: bool, mut bind_v6: impl FnMut(u16) -> std::io::Result<TcpListener>) -> Result<Vec<TcpListener>> {
@@ -594,11 +594,7 @@ pub(crate) fn fetch_graph_me(
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
     let Grant { code, redirect, verifier } = grant;
-    let req_scopes = if config["directoryConsent"] == true {
-        DIRECTORY_SIGN_IN_SCOPES
-    } else {
-        SIGN_IN_SCOPES
-    };
+    let req_scopes = exchange::interactive_scopes(config);
     let token = token_request(
         env,
         &[
@@ -607,7 +603,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
             ("code", &code),
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
-            ("scope", req_scopes),
+            ("scope", &req_scopes),
             ("client_info", "1"),
         ],
     )?;
@@ -644,6 +640,9 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         .map(|(me, complete)| (extract_graph_mailbox_aliases(me, &email), *complete));
     let requested_dir = config["directoryConsent"] == true;
     let expected_home = val(config, "/expectedHomeId");
+    if config["exchangeConsent"].is_string() && expected_home.trim().is_empty() {
+        return Err(crate::i18n::tr("Reconnect this Microsoft account first.").into());
+    }
     if requested_dir && expected_home.trim().is_empty() {
         return Err(crate::i18n::tr(
             "Cannot verify account identity for directory photos. Reconnect this account first.",
@@ -663,6 +662,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
     o.remove("directoryConsent");
+    o.remove("exchangeConsent");
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
     if let Some((aliases, complete)) = provider_aliases {

@@ -10365,3 +10365,282 @@ msgstr "زيادة {}"
 
 msgid "When enlarged, use Ctrl+Alt+arrow keys to scroll the window."
 msgstr "عند التكبير، استخدم Ctrl+Alt مع مفاتيح الأسهم لتمرير النافذة."
+
+msgid "@Mention"
+msgstr "@إشارة"
+
+msgid "Add a reaction in Outlook"
+msgstr "إضافة تفاعل في Outlook"
+
+msgid "Added to To: {}"
+msgstr "أُضيف إلى حقل «إلى»: {}"
+
+msgid "Already in To: {}"
+msgstr "موجود في حقل «إلى»: {}"
+
+msgid "Approve;Reject"
+msgstr "موافقة؛رفض"
+
+msgid "Assign a folder policy in Outlook"
+msgstr "تعيين سياسة احتفاظ لمجلد في Outlook"
+
+msgid "Assign a message policy in Outlook"
+msgstr "تعيين سياسة احتفاظ للرسالة في Outlook"
+
+msgid "Availability by time"
+msgstr "التوفر حسب الوقت"
+
+msgid "Available options: {}"
+msgstr "الخيارات المتاحة: {}"
+
+msgid "Building"
+msgstr "المبنى"
+
+msgid "Calendar shared."
+msgstr "تمت مشاركة التقويم."
+
+msgid "Can edit"
+msgstr "يمكنه التعديل"
+
+msgid "Can view"
+msgstr "يمكنه العرض"
+
+msgid "Check the voting options."
+msgstr "تحقق من خيارات التصويت."
+
+msgid "Choose a Microsoft calendar to book a room."
+msgstr "اختر تقويم Microsoft لحجز قاعة."
+
+msgid "Choose a Microsoft work or school account."
+msgstr "اختر حساب Microsoft للعمل أو المؤسسة التعليمية."
+
+msgid "Choose a single meeting to book a suggested time."
+msgstr "اختر اجتماعًا غير متكرر لحجز وقت مقترح."
+
+msgid "Choose a timed meeting of up to 24 hours."
+msgstr "اختر اجتماعًا بوقت محدد لا تتجاوز مدته ٢٤ ساعة."
+
+msgid "Complete the change in Outlook with the selected account."
+msgstr "أكمل التغيير في Outlook باستخدام الحساب المحدد."
+
+msgid "Confirm delegated sending."
+msgstr "تأكيد الإرسال بالتفويض."
+
+msgid "Could not open Outlook in your browser."
+msgstr "تعذّر فتح Outlook في متصفحك."
+
+msgid "Create an event on the shared calendar of {}"
+msgstr "إنشاء حدث في التقويم المشترك الخاص بـ {}"
+
+msgid "Custom choices"
+msgstr "خيارات مخصصة"
+
+msgid "Custom voting choices"
+msgstr "خيارات التصويت المخصصة"
+
+msgid "Delegated access"
+msgstr "الوصول بالتفويض"
+
+msgid "Delegated mailbox {} · Signed in as {}"
+msgstr "صندوق البريد المفوَّض {} · الحساب المستخدم {}"
+
+msgid "Edit shared calendars"
+msgstr "تعديل التقويمات المشتركة"
+
+msgid "Enable Microsoft permissions"
+msgstr "تفعيل أذونات Microsoft"
+
+msgid "Enable the required Microsoft permissions and try again."
+msgstr "فعّل أذونات Microsoft المطلوبة ثم أعد المحاولة."
+
+msgid "Enter 2 to 32 different choices separated by semicolons."
+msgstr "أدخل من خيارين إلى ٣٢ خيارًا مختلفًا وافصل بينها بفواصل منقوطة."
+
+msgid "Enter a different shared mailbox address."
+msgstr "أدخل عنوان صندوق بريد مشترك آخر."
+
+msgid "Enter a subject."
+msgstr "أدخل موضوعًا."
+
+msgid "Enter a whole number for capacity."
+msgstr "أدخل عددًا صحيحًا للسعة."
+
+msgid "Enter one email address."
+msgstr "أدخل عنوان بريد إلكتروني واحدًا."
+
+msgid "Exchange accepted the delegated message."
+msgstr "قبل Exchange الرسالة المرسلة بالتفويض."
+
+msgid "Find rooms"
+msgstr "البحث عن قاعات"
+
+msgid "Find times"
+msgstr "البحث عن أوقات"
+
+msgid "Insert a mention and add the address to To"
+msgstr "أدرج إشارة وأضف العنوان إلى حقل «إلى»"
+
+msgid "Keep the entered time and location"
+msgstr "الاحتفاظ بالوقت والموقع المحددين"
+
+msgid "Mailbox address"
+msgstr "عنوان صندوق البريد"
+
+msgid "Meeting details changed. Find times again."
+msgstr "تغيرت تفاصيل الاجتماع. ابحث عن أوقات مجددًا."
+
+msgid "Mention an email address"
+msgstr "الإشارة إلى عنوان بريد إلكتروني"
+
+msgid "Microsoft could not complete this request. Check permissions, then try again."
+msgstr "تعذّر على Microsoft إكمال الطلب. تحقق من الأذونات ثم أعد المحاولة."
+
+msgid "Microsoft message options"
+msgstr "خيارات رسالة Microsoft"
+
+msgid "Microsoft resources"
+msgstr "موارد Microsoft"
+
+msgid "Minimum capacity"
+msgstr "الحد الأدنى للسعة"
+
+msgid "My Microsoft 365 groups"
+msgstr "مجموعاتي في Microsoft 365"
+
+msgid "Next 30 days"
+msgstr "الأيام الثلاثون القادمة"
+
+msgid "No available Microsoft resources were found."
+msgstr "لم يُعثر على موارد Microsoft متاحة."
+
+msgid "No events in the next 30 days for {}"
+msgstr "لا توجد أحداث خلال الثلاثين يومًا القادمة لدى {}"
+
+msgid "No rooms matched the building and capacity."
+msgstr "لا توجد قاعات تطابق المبنى والسعة المحددين."
+
+msgid "No time is confirmed free for everyone."
+msgstr "لا يوجد وقت تأكد توفر الجميع فيه."
+
+msgid "No voting"
+msgstr "بلا تصويت"
+
+msgid "Only the owner can share this calendar."
+msgstr "يمكن للمالك وحده مشاركة هذا التقويم."
+
+msgid "Open a shared calendar"
+msgstr "فتح تقويم مشترك"
+
+msgid "Open a shared mailbox"
+msgstr "فتح صندوق بريد مشترك"
+
+msgid "Open in Outlook"
+msgstr "فتح في Outlook"
+
+msgid "Permission"
+msgstr "الإذن"
+
+msgid "Publish a calendar in Outlook"
+msgstr "نشر تقويم في Outlook"
+
+msgid "Read group memberships"
+msgstr "عرض عضويات المجموعات"
+
+msgid "Read shared calendars"
+msgstr "عرض التقويمات المشتركة"
+
+msgid "Read shared mail"
+msgstr "قراءة البريد المشترك"
+
+msgid "Recent messages"
+msgstr "الرسائل الأخيرة"
+
+msgid "Reconnect this Microsoft account first."
+msgstr "أعد ربط حساب Microsoft هذا أولًا."
+
+msgid "Remove a reaction in Outlook"
+msgstr "إزالة تفاعل في Outlook"
+
+msgid "Remove this address from Bcc before mentioning it."
+msgstr "احذف هذا العنوان من حقل النسخة المخفية قبل الإشارة إليه."
+
+msgid "Reply with vote {}"
+msgstr "الرد بالتصويت {}"
+
+msgid "Select a Microsoft resource."
+msgstr "اختر موردًا من موارد Microsoft."
+
+msgid "Select an available room."
+msgstr "اختر قاعة متاحة."
+
+msgid "Send as or on behalf of a mailbox"
+msgstr "الإرسال باسم صندوق بريد أو بالنيابة عنه"
+
+msgid "Send delegated mail"
+msgstr "إرسال بريد بالتفويض"
+
+msgid "Send from {} to {}? Exchange uses your Send As or Send on Behalf permission."
+msgstr "هل تريد الإرسال من {} إلى {}؟ يستخدم Exchange إذن الإرسال باسم المالك أو بالنيابة عنه."
+
+msgid "Sending was not confirmed. Check Sent Items and your delegated rights before retrying."
+msgstr "لم يُؤكَّد الإرسال. تحقق من العناصر المرسلة وأذونات التفويض قبل إعادة المحاولة."
+
+msgid "Separate choices with semicolons"
+msgstr "افصل الخيارات بفواصل منقوطة"
+
+msgid "Share"
+msgstr "مشاركة"
+
+msgid "Share my calendar"
+msgstr "مشاركة تقويمي"
+
+msgid "Share or open a Microsoft calendar"
+msgstr "مشاركة تقويم Microsoft أو فتحه"
+
+msgid "Shared calendar event created."
+msgstr "أُنشئ الحدث في التقويم المشترك."
+
+msgid "Shared calendar · Can edit"
+msgstr "تقويم مشترك · قابل للتعديل"
+
+msgid "Shared calendar · Read only"
+msgstr "تقويم مشترك · للقراءة فقط"
+
+msgid "Shared inbox"
+msgstr "البريد الوارد المشترك"
+
+msgid "Shared message"
+msgstr "رسالة مشتركة"
+
+msgid "Suggested time and room"
+msgstr "الوقت والقاعة المقترحان"
+
+msgid "The room is busy or unavailable. Find times again."
+msgstr "القاعة مشغولة أو لا تتوفر معلومات عنها. ابحث عن أوقات مجددًا."
+
+msgid "Unknown availability"
+msgstr "التوفر غير معروف"
+
+msgid "Vote received: {}"
+msgstr "التصويت المستلم: {}"
+
+msgid "Voting options"
+msgstr "خيارات التصويت"
+
+msgid "Yes;No;Maybe"
+msgstr "نعم؛لا؛ربما"
+
+msgid "Your vote: {}"
+msgstr "تصويتك: {}"
+
+msgid "In Outlook, choose Reactions on this message and select a reaction."
+msgstr "في Outlook، افتح التفاعلات في هذه الرسالة واختر تفاعلًا."
+
+msgid "In Outlook, select your current reaction again to remove it."
+msgstr "في Outlook، اختر تفاعلك الحالي مجددًا لإزالته."
+
+msgid "In Outlook, choose Assign policy and select an available retention policy."
+msgstr "في Outlook، اختر «تعيين نهج» وحدد إحدى سياسات الاحتفاظ المتاحة."
+
+msgid "Opened in Outlook."
+msgstr "فُتحت الرسالة في Outlook."
