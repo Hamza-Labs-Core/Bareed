@@ -145,3 +145,32 @@ fn a_form_that_gets_shorter_comes_back_into_view() {
     assert!(first().is_some_and(|y| (y - before).abs() < 1.), "two fields left, the first at {:?} instead of {before}", first());
     v.ui.hide().unwrap();
 }
+
+#[test]
+fn wheel_and_keyboard_reveal_request_more_mail_near_the_end() {
+    for rtl in [false, true] {
+        let v = long_folder();
+        let requested = Rc::new(std::cell::Cell::new(false));
+        let seen = requested.clone();
+        v.ui.on_cmd(move |action| {
+            if action == "Load more mail" {
+                seen.set(true);
+            }
+        });
+        v.ui.show().unwrap();
+        v.ui.window().set_size(slint::PhysicalSize::new(1400, 700));
+        dressed(&v, false, rtl);
+        assert!(!requested.get());
+        if rtl {
+            v.w.reveal(PAGE - 1, &v.ui);
+            settled(&v);
+        } else {
+            let list = ElementHandle::find_by_element_id(&v.ui, "Desktop::list-scroll")
+                .next()
+                .unwrap();
+            to_the_end(&v, &list);
+        }
+        assert!(requested.get(), "rtl {rtl}");
+        v.ui.hide().unwrap();
+    }
+}

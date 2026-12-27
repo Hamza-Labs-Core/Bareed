@@ -494,6 +494,7 @@ mod sorting;
 mod rules_view;
 mod local_editor;
 mod meetings;
+pub(crate) mod long_lists;
 mod calendar_sources;
 mod event_form;
 mod rules_import;
@@ -834,6 +835,8 @@ pub struct Workspace {
     /// The view (all but its page) the cursors were recorded in: they are
     /// kept, so moving back and forth finds the same pages, until it changes.
     cursor_view: String,
+    window_pages: usize,
+    jump_day: Option<NaiveDate>,
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
@@ -1131,6 +1134,8 @@ impl Workspace {
             loading: Loading::default(),
             cursors: vec![],
             cursor_view: String::new(),
+            window_pages: 1,
+            jump_day: None,
             delete_target: None,
             remove_account_target: None,
             bidi_blocks: vec![],
@@ -2088,7 +2093,12 @@ impl Workspace {
             };
             let min_y = (top - 240.0).max(0.0);
             let rtl = crate::i18n::is_rtl();
-            for e in &self.entries {
+            for (i, e) in self.entries.iter().enumerate() {
+                let grouped = self
+                    .row_model
+                    .as_ref()
+                    .and_then(|rows| rows.row_data(i))
+                    .is_some_and(|r| !r.group_heading.is_empty());
                 let h = match (self.section.as_str(), self.list_metrics) {
                     ("Mail", Some((_, _, _, false))) => break,
                     ("Mail", Some((mail, child, chips, true))) => {
@@ -2096,6 +2106,12 @@ impl Workspace {
                         base + if e.categories.is_empty() { 0.0 } else { chips }
                     }
                     _ => list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl),
+                } + if !grouped {
+                    0.
+                } else if rtl {
+                    28.
+                } else {
+                    24.
                 };
                 if y + h >= min_y && y <= bottom {
                     if let Some((name, addr)) = self.entry_avatar_target(e) {
@@ -4017,6 +4033,10 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
+        self.read_window(ui, false)
+    }
+
+    fn read_window(&mut self, ui: &Desktop, append: bool) -> Result<()> {
         ui.set_profile_loaded(true);
         if self.section == "Mail" {
             self.take_folder_sort(ui);
@@ -4188,9 +4208,23 @@ impl Workspace {
             self.page = 0;
             self.cursors.clear();
             self.cursor_view = base.clone();
+            self.window_pages = 1;
+            self.jump_day = None;
+            self.viewport_top = 0.;
         }
         let view = format!("{shown}\u{1}{}\u{1}{}", self.page, self.expanded);
         let picked = if mail { self.picked_messages() } else { vec![] };
+        // Only a cursor can safely continue an existing prefix across inserts.
+        // Sorted views without one re-read their pages together on the worker.
+        let resume = append
+            && self.window_pages > 1
+            && self.loading.shown == view
+            && self.entries.last().is_some_and(|e| e.cursor.is_some());
+        let window = crate::reader::MailWindow {
+            pages: if resume { 1 } else { self.window_pages },
+            day: self.jump_day,
+            prefix: if resume { self.entries.clone() } else { vec![] },
+        };
         let job = crate::reader::Query::List {
             account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
@@ -4201,6 +4235,7 @@ impl Workspace {
                 query.to_string()
             },
             page: self.page,
+            window,
             label,
             // Proton's All Mail and Starred are secondary views of the same
             // message, so they share the single-message indexes.
@@ -5183,12 +5218,20 @@ impl Workspace {
         } else {
             // A page holds PAGE rows, not counting messages listed under their
             // conversation; one more tells there is a next page.
+            if let Some(day) = self.jump_day {
+                let count = entries
+                    .iter()
+                    .filter(|e| !e.child)
+                    .position(|e| long_lists::reaches(e, day))
+                    .map_or_else(|| entries.iter().filter(|e| !e.child).count(), |i| i + 1);
+                self.window_pages = count.div_ceil(PAGE).max(1);
+            }
             let mut tops = 0;
             let end = entries
                 .iter()
                 .position(|e| {
                     tops += usize::from(!e.child);
-                    tops > PAGE
+                    tops > PAGE * self.window_pages
                 })
                 .unwrap_or(entries.len());
             ui.set_has_next(end < entries.len());
@@ -5223,7 +5266,29 @@ impl Workspace {
         }
         // Keep the ListView delegates (and their scroll position) across sync ticks.
         let sought = self.sought(ui);
-        if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
+        let headings = if section == "Mail" {
+            long_lists::headings(
+                &entries,
+                if ui.get_combined_inbox() || self.searches_everywhere(ui) {
+                    crate::list_sort::SortField::Date
+                } else {
+                    self.mail_sort.field
+                },
+            )
+        } else {
+            vec![String::new(); entries.len()]
+        };
+        let searching = !ui.get_search().trim().is_empty() || ui.get_combined_inbox();
+        let changed_labels = || {
+            section == "Mail"
+                && headings.iter().enumerate().any(|(i, h)| {
+                    ui.get_rows().row_data(i).is_none_or(|r| {
+                        r.group_heading.as_str() != h.as_str()
+                            || r.source_folder.as_str() != self.row_place(&entries[i], searching).1
+                    })
+                })
+        };
+        if entries != self.entries || changed_labels() || self.row_style.0 != self.expanded || self.row_style.1 != master
             || self.row_words != sought
             || ui.get_rows().row_count() != entries.len()
             // A source folded or opened with no rule listed under it.
@@ -5264,9 +5329,24 @@ impl Workspace {
                         "Accounts" => crate::bidi::safe_address(&e.title),
                         _ => crate::bidi::strip_bidi_controls(&e.title),
                     };
+                    let (outgoing, source_folder) = self.row_place(e, is_mail && searching);
                     let row_subtitle = match section {
+                        "Mail" if outgoing => {
+                            crate::i18n::tr1("To: {}", &crate::bidi::safe_recipient_list(&e.to))
+                        }
                         "Mail" => crate::bidi::safe_sender_list(&e.subtitle),
-                        "Drafts" => crate::bidi::safe_recipient_list(&e.subtitle),
+                        "Drafts" if e.to.is_empty() => crate::bidi::safe_identity(&e.subtitle),
+                        "Drafts" => {
+                            let to = crate::i18n::tr1(
+                                "To: {}",
+                                &crate::bidi::safe_recipient_list(&e.to),
+                            );
+                            if e.subtitle == e.to {
+                                to
+                            } else {
+                                format!("{to} · {}", crate::bidi::safe_identity(&e.subtitle))
+                            }
+                        }
                         "People" => crate::bidi::safe_address(&e.subtitle),
                         _ => crate::bidi::strip_bidi_controls(&e.subtitle),
                     };
@@ -5326,8 +5406,24 @@ impl Workspace {
                     } else {
                         e.meta.clone()
                     };
-                    let row_preview = crate::bidi::strip_bidi_controls(&e.preview);
-                    let marks = [(&row_title, &sought.subject), (&row_subtitle, &sought.sender), (&row_preview, &sought.preview)]
+                    let preview = crate::bidi::strip_bidi_controls(&e.preview);
+                    let prefix = crate::bidi::strip_bidi_controls(&crate::i18n::tr2(
+                        "In {} · {}",
+                        &source_folder,
+                        &"",
+                    ));
+                    // Keep the complete search snippet for consumers of Row.preview.
+                    // Only the line next to the folder badge omits its repeated prefix.
+                    let row_preview = if source_folder.is_empty() {
+                        preview.as_str()
+                    } else {
+                        preview.strip_prefix(&prefix).unwrap_or(&preview)
+                    };
+                    let marks = [
+                        (row_title.as_str(), &sought.subject),
+                        (row_subtitle.as_str(), &sought.sender),
+                        (row_preview, &sought.preview),
+                    ]
                         .map(|(text, words)| crate::search::marks::marked(text, words));
                     let marked = marks.iter().any(Option::is_some);
                     let [title_marked, subtitle_marked, preview_marked] = marks.map(|m| m.and_then(|md| slint::StyledText::from_markdown(&md).ok()));
@@ -5335,10 +5431,13 @@ impl Workspace {
                         styled.unwrap_or_else(|| if marked { slint::StyledText::from_plain_text(text) } else { Default::default() })
                     };
                     Row {
+                        group_heading: headings[i].as_str().into(),
+                        source_folder: source_folder.into(),
+                        mentioned: e.mentioned,
                         marked,
                         title_marked: plain(&row_title, title_marked),
                         subtitle_marked: plain(&row_subtitle, subtitle_marked),
-                        preview_marked: plain(&row_preview, preview_marked),
+                        preview_marked: plain(row_preview, preview_marked),
                         title: row_title.into(),
                         subtitle: row_subtitle.into(),
                         meta: row_meta.into(),
@@ -5347,7 +5446,12 @@ impl Workspace {
                         pinned: e.pinned,
                         has_attachments: e.attach,
                         importance: i32::from(e.importance),
-                        preview: row_preview.into(),
+                        badge_preview: if searching {
+                            row_preview.into()
+                        } else {
+                            Default::default()
+                        },
+                        preview: preview.into(),
                         count: e.count.min(i32::MAX as usize) as i32,
                         child: e.child,
                         expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
@@ -5387,7 +5491,16 @@ impl Workspace {
                 ui.set_mail_menu(ModelRc::default());
             }
             let rm = std::rc::Rc::new(slint::VecModel::from(built));
+            let anchor = if is_mail {
+                self.scroll_anchor(&entries, &headings, ui)
+            } else {
+                None
+            };
             ui.set_rows(ModelRc::from(rm.clone()));
+            if let Some(top) = anchor {
+                ui.set_restore_top(top);
+                ui.set_restore_tick(ui.get_restore_tick().wrapping_add(1));
+            }
             self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
             self.row_words = sought;
@@ -5510,6 +5623,17 @@ impl Workspace {
             self.enqueue_visible_bimi(ui);
         }
         self.request_visible_avatars();
+        if let Some(day) = self.jump_day.take() {
+            if let Some(i) = self
+                .entries
+                .iter()
+                .position(|e| long_lists::reaches(e, day))
+                .or_else(|| self.entries.len().checked_sub(1))
+            {
+                self.reveal(i, ui);
+                return self.open_row(i, ui);
+            }
+        }
         let paged = self.page > 0 || ui.get_has_next();
         if self.section == "Mail" && self.anchor_off_page && !self.extra_rows.is_empty() {
             if let Some((pos, idx)) = self.extra_rows.iter().enumerate().find_map(|(pos, (eid, ec))| {
@@ -6328,6 +6452,7 @@ impl Workspace {
         ui.set_rows(model(vec![]));
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
+        self.jump_day = None;
         ui.set_search_error(error.into());
         show_missing(Default::default(), ui);
         self.clear_thread(ui);
@@ -9130,7 +9255,19 @@ impl Workspace {
                     return Ok(Some(refresh_request(&self.section, &self.current().provider)));
                 }
             }
+            "Load more mail" if self.section == "Mail" => {
+                if ui.get_has_next() && self.loading.list.is_none() && !self.loading.edited {
+                    self.window_pages += 1;
+                    tracing::debug!(pages = self.window_pages, "extending mail list");
+                    self.read_window(ui, true)?;
+                }
+            }
+            "Jump to date" if self.section == "Mail" => {
+                self.dialog(ui, "Jump to date", vec![field("Date (YYYY-MM-DD)", Local::now().date_naive().to_string())], None, &["Cancel", "Jump to date"]);
+            }
             "Next page" | "Previous page" => {
+                self.window_pages = 1;
+                self.viewport_top = 0.;
                 // The buttons come back with the page (see `Loading::wait`).
                 self.clear_extra_rows(ui);
                 ui.set_has_next(false);
@@ -9826,6 +9963,16 @@ impl Workspace {
             return self.submit_calendar_source(&form, ui);
         }
         let mut body = match form.as_str() {
+            "Jump to date" => {
+                let day = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d")
+                    .map_err(|_| crate::i18n::tr("Enter a date as YYYY-MM-DD."))?;
+                self.close_form(ui);
+                self.page = 0;
+                self.window_pages = 1;
+                self.jump_day = Some(day);
+                self.refresh(ui)?;
+                return Ok(None);
+            }
             "Edit recurring event" => {
                 if f(0) == "Entire series" {
                     return Ok(Some(json!({"op":"calendar-master","id":self.draft_base["seriesMasterId"],
@@ -14585,9 +14732,28 @@ impl Workspace {
             let base = if e.child { child_h } else { mail_h };
             base + if e.categories.is_empty() { 0.0 } else { chips_h }
         };
-        let top: f32 = self.entries.iter().take(i).map(height).sum();
+        let rows = ui.get_rows();
+        let with_heading = |(idx, e): (usize, &Entry)| {
+            height(e)
+                + if mail
+                    && rows
+                        .row_data(idx)
+                        .is_some_and(|r| !r.group_heading.is_empty())
+                {
+                    ui.get_group_height()
+                } else {
+                    0.
+                }
+        };
+        let top: f32 = self
+            .entries
+            .iter()
+            .take(i)
+            .enumerate()
+            .map(with_heading)
+            .sum();
         ui.set_reveal_top(top);
-        ui.set_reveal_height(self.entries.get(i).map_or(0.0, height));
+        ui.set_reveal_height(self.entries.get(i).map_or(0.0, |e| with_heading((i, e))));
         ui.set_reveal(ui.get_reveal().wrapping_add(1));
     }
     /// Computes the source folder string to pass to `ListTarget::job`:

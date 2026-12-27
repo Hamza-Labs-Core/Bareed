@@ -11,6 +11,15 @@ use std::sync::{
 
 pub mod search;
 
+/// A normal refresh re-reads all visible pages. A continuation carries the
+/// displayed prefix and reads only the next page after its last cursor.
+#[derive(Default)]
+pub struct MailWindow {
+    pub pages: usize,
+    pub day: Option<chrono::NaiveDate>,
+    pub prefix: Vec<Entry>,
+}
+
 pub enum Query {
     Alert(crate::alerts::Target),
     List {
@@ -19,6 +28,7 @@ pub enum Query {
         folder: String,
         query: String,
         page: usize,
+        window: MailWindow,
         label: bool,
         /// Group the folder into conversations (Show as conversations).
         conversations: bool,
@@ -794,6 +804,7 @@ fn read_selected(
             folder,
             query,
             page,
+            window,
             label,
             conversations,
             expanded,
@@ -804,81 +815,158 @@ fn read_selected(
             sort,
             picked,
         } => {
-            let start = match &after {
-                Some(cursor) => crate::store::Start::After(cursor),
-                None => crate::store::Start::Page(page),
-            };
             let accounts = store.accounts()?;
             let mut missing = Default::default();
-            let rows = match kind.as_str() {
-                "Settings" | "none" => vec![],
-                "Accounts" => accounts
+            let mut rows = window.prefix;
+            let retained = rows.len();
+            let mut after = rows.last().and_then(|e| e.cursor.clone()).or(after);
+            let mut page = page;
+            // Re-read a coherent prefix on refresh. Never concatenate a new
+            // numbered page with a stale prefix after inserts or removals.
+            for depth in 1.. {
+                let start = match &after {
+                    Some(cursor) => crate::store::Start::After(cursor),
+                    None => crate::store::Start::Page(page),
+                };
+                let mut batch = match kind.as_str() {
+                    "Settings" | "none" => vec![],
+                    "Accounts" => accounts
+                        .iter()
+                        .filter(|a| a.email.to_lowercase().contains(&query.to_lowercase()))
+                        .map(|a| Entry {
+                            id: a.id.clone(),
+                            title: a.email.clone(),
+                            subtitle: a.provider.clone(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    "Mail" if folder.starts_with("@task-mail/") => {
+                        vec![store.source_entry(&account, &folder["@task-mail/".len()..])?]
+                    }
+                    // Search, Starred and labels list single messages.
+                    "Mail"
+                        if conversations
+                            && query.trim().is_empty()
+                            && folder != "@star"
+                            && !label
+                            && store.conversations_ready()? =>
+                    {
+                        store.conversations_sorted(&account, &folder, page, &expanded, tab.as_deref(), sort, &cancelled)?
+                    }
+                    // A search: filters like Outlook's, in this folder or all of them.
+                    "Mail" if !query.trim().is_empty() || reach == crate::search::Reach::Inboxes => {
+                        let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
+                        let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
+                        missing = search::summary(store, &accounts, &ask, why, &cancelled)?;
+                        rows
+                    }
+                    "Mail" => store.mail_sorted(
+                        &account,
+                        &folder,
+                        &query,
+                        start,
+                        page,
+                        folder == "@star",
+                        label,
+                        tab.as_deref(),
+                        sort,
+                        &cancelled,
+                    )?,
+                    "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
+                    "drafts" if folder == "@outbox" => store.items(&account, "waiting", &query, page, &cancelled)?,
+                    "Rules" => {
+                        let mut all_rules = Vec::new();
+                        for a in &accounts {
+                            if cancelled() {
+                                break;
+                            }
+                            let mut acct_rules = store.rule_entries(&a.id, &query, &cancelled)?;
+                            for entry in &mut acct_rules {
+                                entry.folder = a.id.clone();
+                            }
+                            all_rules.extend(acct_rules);
+                        }
+                        if accounts.is_empty() {
+                            let mut acct_rules = store.rule_entries(&account, &query, &cancelled)?;
+                            for entry in &mut acct_rules {
+                                entry.folder = account.clone();
+                            }
+                            all_rules.extend(acct_rules);
+                        }
+                        all_rules
+                    }
+                    k => store.listed_items(&account, k, &query, page, &cancelled)?,
+                };
+                if kind != "Mail" || cancelled() {
+                    rows.extend(batch);
+                    break;
+                }
+                let boundary = batch
                     .iter()
-                    .filter(|a| a.email.to_lowercase().contains(&query.to_lowercase()))
-                    .map(|a| Entry {
-                        id: a.id.clone(),
-                        title: a.email.clone(),
-                        subtitle: a.provider.clone(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                "Mail" if folder.starts_with("@task-mail/") => {
-                    vec![store.source_entry(&account, &folder["@task-mail/".len()..])?]
+                    .enumerate()
+                    .filter(|(_, e)| !e.child)
+                    .nth(crate::store::PAGE)
+                    .map(|(i, _)| i);
+                let seeking = window.day.is_some_and(|day| {
+                    !batch[..boundary.unwrap_or(batch.len())]
+                        .iter()
+                        .any(|e| crate::workspace::long_lists::reaches(e, day))
+                });
+                if boundary.is_none() || (depth >= window.pages && !seeking) {
+                    rows.extend(batch);
+                    break;
                 }
-                // Search, Starred and labels list single messages.
-                "Mail"
-                    if conversations
-                        && query.trim().is_empty()
-                        && folder != "@star"
-                        && !label
-                        && store.conversations_ready()? =>
-                {
-                    store.conversations_sorted(&account, &folder, page, &expanded, tab.as_deref(), sort, &cancelled)?
-                }
-                // A search: filters like Outlook's, in this folder or all of them.
-                "Mail" if !query.trim().is_empty() || reach == crate::search::Reach::Inboxes => {
-                    let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
-                    let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
-                    missing = search::summary(store, &accounts, &ask, why, &cancelled)?;
-                    rows
-                }
-                "Mail" => store.mail_sorted(
-                    &account,
-                    &folder,
-                    &query,
-                    start,
-                    page,
-                    folder == "@star",
-                    label,
-                    tab.as_deref(),
-                    sort,
-                    &cancelled,
-                )?,
-                "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
-                "drafts" if folder == "@outbox" => store.items(&account, "waiting", &query, page, &cancelled)?,
-                "Rules" => {
-                    let mut all_rules = Vec::new();
-                    for a in &accounts {
-                        if cancelled() {
-                            break;
-                        }
-                        let mut acct_rules = store.rule_entries(&a.id, &query, &cancelled)?;
-                        for entry in &mut acct_rules {
-                            entry.folder = a.id.clone();
-                        }
-                        all_rules.extend(acct_rules);
+                batch.truncate(boundary.unwrap_or_default());
+                after = batch.last().and_then(|e| e.cursor.clone());
+                rows.extend(batch);
+                page += 1;
+            }
+            if kind == "Mail" {
+                let _span = tracing::debug_span!("mail_list_metadata", rows = rows.len()).entered();
+                let mut identities = std::collections::HashMap::new();
+                for row in &mut rows[retained..] {
+                    if cancelled() {
+                        break;
                     }
-                    if accounts.is_empty() {
-                        let mut acct_rules = store.rule_entries(&account, &query, &cancelled)?;
-                        for entry in &mut acct_rules {
-                            entry.folder = account.clone();
+                    let owner = if row.mailbox.is_empty() {
+                        &account
+                    } else {
+                        &row.mailbox
+                    };
+                    let own = identities.entry(owner.clone()).or_insert_with(|| {
+                        store
+                            .own_addresses(owner)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|a| crate::search::normalize(a))
+                            .collect::<Vec<_>>()
+                    });
+                    let id = search::message_id(&row.id);
+                    if let Ok(m) = store.record(owner, "Mail", id) {
+                        row.mentioned = crate::search::mentions_me(
+                            &crate::body_index::extract_body_text(&m),
+                            own,
+                        );
+                        // The stored sort key flattens names and addresses. Keep the
+                        // original boundary for quoting and bidi isolation in Sent.
+                        if let Some(to) = m["toRecipients"].as_array().filter(|to| !to.is_empty()) {
+                            row.to = to
+                                .iter()
+                                .map(|r| {
+                                    let name = crate::store::val(r, "/emailAddress/name");
+                                    let addr = crate::store::val(r, "/emailAddress/address");
+                                    if name.is_empty() {
+                                        addr
+                                    } else {
+                                        format!("{} <{addr}>", serde_json::Value::String(name))
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
                         }
-                        all_rules.extend(acct_rules);
                     }
-                    all_rules
                 }
-                k => store.listed_items(&account, k, &query, page, &cancelled)?,
-            };
+            }
             let unread = match inbox_folder.as_deref() {
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
@@ -942,7 +1030,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     w.present_month(u64::MAX, &id, month, accounts, local, &ui).unwrap();
     assert_eq!(w.current().categories[0].name, "Work");
     let list = Query::List {
-        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, reach: Default::default(), after: None, page: 0, label: false, conversations: false,
+        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, reach: Default::default(), after: None, page: 0, window: Default::default(), label: false, conversations: false,
         folder: String::new(), query: String::new(), expanded: String::new(),
         sort: crate::list_sort::MailSort::default(), picked: vec![],
     };
