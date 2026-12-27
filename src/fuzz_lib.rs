@@ -34,6 +34,7 @@ mod list_sort;
 mod login;
 mod lookalike;
 mod message_view;
+mod message_window;
 mod physical_key;
 mod pictures;
 mod print;
