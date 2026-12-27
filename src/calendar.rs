@@ -24,6 +24,25 @@ pub struct Event {
     pub categories: Vec<String>,
     pub raw: Value,
 }
+pub fn supports_teams(v: &Value) -> bool {
+    v["canEdit"] == true
+        && v["allowedOnlineMeetingProviders"]
+            .as_array()
+            .is_some_and(|providers| providers.iter().any(|p| p == "teamsForBusiness"))
+}
+
+pub fn meeting_url(raw: &str) -> Option<String> {
+    let link = crate::provider::net::link_allowed(raw).ok()?;
+    link.starts_with("https://").then_some(link)
+}
+
+pub fn join_link(event: &Value) -> Option<String> {
+    if event["isCancelled"] == true {
+        return None;
+    }
+    meeting_url(event.pointer("/onlineMeeting/joinUrl")?.as_str()?)
+}
+
 /// One of the account's calendars, as the calendar list shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
@@ -33,6 +52,7 @@ pub struct Source {
     pub shown: bool,
     /// Its events remind, whether the calendar is shown or not.
     pub reminds: bool,
+    pub teams: bool,
     pub can_edit: bool,
     pub default: bool,
 }
@@ -45,6 +65,7 @@ impl Source {
             id,
             name: val(v, "/name"),
             color: color(&val(v, "/color"), &val(v, "/hexColor")),
+            teams: supports_teams(v),
             can_edit: v["canEdit"] != false,
             default: v["isDefaultCalendar"] == true,
         }

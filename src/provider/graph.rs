@@ -31,12 +31,12 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
-const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit";
+const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,showAs,sensitivity,onlineMeeting";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart,showAs,sensitivity,isOnlineMeeting,onlineMeetingProvider,onlineMeeting";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
 pub const BATCH_LIMIT: usize = 20;
 /// Maximum retries on HTTP 429 / 503 throttling responses.
@@ -1781,7 +1781,7 @@ impl Graph {
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
-            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
+            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,birthday,personalNotes,businessHomePage,categories")]),
             "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
             _ => return Err("Unknown collection.".into()),
         };
