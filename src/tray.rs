@@ -9,6 +9,93 @@ use windows_sys::Win32::{
 };
 
 pub(crate) const TRAY: u32 = WM_APP + 81;
+static UNREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn unread(count: u64) {
+    if UNREAD.swap(count, Ordering::AcqRel) != count {
+        refresh_lang();
+    }
+}
+
+// Small pixel numerals stay legible at native tray resolution. The tooltip
+// and accessible overlay description always carry the unabridged count.
+unsafe fn badge(count: u64) -> HICON {
+    if count == 0 {
+        return std::ptr::null_mut();
+    }
+    let digits = [
+        0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717,
+        0o02720,
+    ];
+    let mut pixels = [0xffbd3030u32; 16 * 16];
+    let mut draw = |digit: usize, left: usize, scale: usize| {
+        for y in 0..5 {
+            for x in 0..3 {
+                if digits[digit] & (1 << (14 - y * 3 - x)) != 0 {
+                    for dy in 0..2 {
+                        let offset = (3 + y * 2 + dy) * 16 + left + x * scale;
+                        pixels[offset..offset + scale].fill(u32::MAX);
+                    }
+                }
+            }
+        }
+    };
+    match count {
+        1..=9 => draw(count as usize, 5, 2),
+        10..=99 => {
+            draw(count as usize / 10, 1, 2);
+            draw(count as usize % 10, 9, 2);
+        }
+        _ => {
+            draw(9, 1, 1);
+            draw(9, 6, 1);
+            draw(10, 11, 1);
+        }
+    }
+    CreateIcon(
+        std::ptr::null_mut(),
+        16,
+        16,
+        1,
+        32,
+        [0u8; 32].as_ptr(),
+        pixels.as_ptr().cast(),
+    )
+}
+
+unsafe fn update_badge(hwnd: HWND) -> bool {
+    use windows::Win32::{
+        System::Com::*,
+        UI::Shell::{ITaskbarList3, TaskbarList},
+    };
+    let mut data = icon_data(hwnd);
+    let count = UNREAD.load(Ordering::Acquire);
+    let icon = badge(count);
+    if !icon.is_null() {
+        data.hIcon = icon;
+    }
+    data.uFlags = NIF_ICON | NIF_TIP;
+    let done = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
+    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+        let taskbar: windows::core::Result<ITaskbarList3> =
+            CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER);
+        if let Ok(bar) = taskbar {
+            if bar.HrInit().is_ok() {
+                let _ = bar.SetOverlayIcon(
+                    windows::Win32::Foundation::HWND(hwnd),
+                    windows::Win32::UI::WindowsAndMessaging::HICON(icon),
+                    windows::core::PCWSTR(data.szTip.as_ptr()),
+                );
+            }
+        }
+        CoUninitialize();
+    }
+    if !icon.is_null() {
+        DestroyIcon(icon);
+    }
+    done
+}
+
 const OPEN: usize = 1;
 const EXIT: usize = 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -23,7 +110,10 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         hIcon: unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 101usize as _) },
         ..Default::default()
     };
-    let tip = wide(crate::i18n::tr("Bareed"));
+    let tip = wide(&crate::i18n::tr1(
+        "Bareed · {} unread",
+        &UNREAD.load(Ordering::Acquire),
+    ));
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -161,6 +251,7 @@ unsafe fn system(call: &Call) -> bool {
                 {
                     if WANTED.load(Ordering::Acquire) {
                         ICON.store(hwnd as _, Ordering::Release);
+                        update_badge(hwnd);
                     }
                     return true;
                 }
@@ -175,14 +266,12 @@ unsafe fn system(call: &Call) -> bool {
             if !WANTED.load(Ordering::Acquire) {
                 return false;
             }
-            let mut data = icon_data(*hwnd as HWND);
-            data.uFlags = NIF_TIP;
-            Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+            update_badge(*hwnd as HWND)
         }
         Call::Notify(hwnd, title, text) => {
             let mut data = icon_data(*hwnd as HWND);
             data.uFlags = NIF_INFO;
-            data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+            data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
             data.hBalloonIcon = data.hIcon;
             let copy = |dst: &mut [u16], src: &str| {
                 // Leave room for the terminating zero and never split a character.
@@ -226,7 +315,116 @@ pub fn notify(title: &str, text: &str) -> bool {
     if hwnd.is_null() {
         return false;
     }
+    let sound = crate::alerts::PREFS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .reminder_sound();
+    play(sound);
     shell().send(Call::Notify(hwnd as usize, title.to_owned(), text.to_owned()), Some(NOTIFY_WAIT)) == Some(true)
+}
+
+pub fn play(sound: u8) {
+    use windows::{core::w, Win32::Media::Audio::*};
+    let alias = match sound {
+        0 => w!("MailBeep"),
+        1 => w!("SystemAsterisk"),
+        2 => w!("SystemExclamation"),
+        _ => return,
+    };
+    unsafe {
+        let _ = PlaySoundW(alias, None, SND_ALIAS | SND_ASYNC);
+    }
+}
+
+// A balloon callback only identifies the tray icon. Each toast instead owns
+// its own activation handler, including when opened later from Action Center.
+type Toast = Box<dyn FnOnce() + Send>;
+
+pub fn mail(title: String, text: String, sound: u8, activate: impl Fn(String) + Send + 'static) {
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+    static WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<Toast>> = std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Toast>();
+        // Keep the activation apartment alive while notifications are in Action Center.
+        std::thread::spawn(move || {
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                tracing::warn!("Could not initialize notification worker");
+                return;
+            }
+            for show in rx {
+                show();
+            }
+        });
+        tx
+    });
+    let _ = tx.send(Box::new(move || {
+        if show_mail(&title, &text, sound, activate).is_err() {
+            tracing::warn!("Could not deliver actionable mail notification");
+        }
+    }));
+}
+
+fn show_mail(
+    title: &str,
+    text: &str,
+    sound: u8,
+    activate: impl Fn(String) + Send + 'static,
+) -> windows::core::Result<()> {
+    use windows::{
+        core::{w, IInspectable, Interface, HSTRING},
+        Data::Xml::Dom::XmlDocument,
+        Foundation::TypedEventHandler,
+        Win32::System::Registry::*,
+        UI::Notifications::*,
+    };
+    let app = HSTRING::from("HamzaLabs.Bareed");
+    let display = wide(crate::i18n::tr("Bareed"));
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Classes\\AppUserModelId\\HamzaLabs.Bareed"),
+            w!("DisplayName"),
+            REG_SZ.0,
+            Some(display.as_ptr().cast()),
+            (display.len() * 2) as u32,
+        )
+        .ok()?;
+    }
+    let escape = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect::<String>()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut xml = format!(
+        r#"<toast launch="open"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><actions>"#,
+        escape(title),
+        escape(text)
+    );
+    for (key, label) in crate::alerts::actions() {
+        xml.push_str(&format!(
+            r#"<action content="{}" arguments="{key}"/>"#,
+            escape(label)
+        ));
+    }
+    xml.push_str(r#"</actions><audio silent="true"/></toast>"#);
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+        move |_, args| {
+            let event = args.ok()?.cast::<ToastActivatedEventArgs>()?;
+            activate(event.Arguments()?.to_string());
+            Ok(())
+        },
+    ))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&app)?.Show(&toast)?;
+    play(sound);
+    Ok(())
 }
 
 // The window and its subclass belong to the Slint thread; the icon itself is
@@ -236,7 +434,7 @@ impl Tray {
     pub fn install(ui: &Desktop) -> Result<Self> {
         let binding = ui.window().window_handle();
         let RawWindowHandle::Win32(handle) = binding.window_handle()?.as_raw() else {
-            return Err("Windows window required".into());
+            return Err(crate::i18n::tr("Windows window required").into());
         };
         let hwnd = handle.hwnd.get() as HWND;
         let data = icon_data(hwnd);
@@ -245,7 +443,7 @@ impl Tray {
             if data.hIcon.is_null()
                 || SetWindowSubclass(hwnd, Some(callback), 1, restart as usize) == 0
             {
-                return Err("Unable to install tray icon".into());
+                return Err(crate::i18n::tr("Unable to install tray icon").into());
             }
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, data.hIcon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, data.hIcon as isize);
