@@ -200,6 +200,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filequeue",
     "filetext",
     "fileunjudged",
+    "compose-templates",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -3663,6 +3664,39 @@ impl Store {
             }
             tx.put(key(&["folder-sort", account]), self.pack(&json!(ids)))?;
             self.commit(tx)
+        })
+    }
+
+    /// Read or atomically update one named plain-text block in the account.
+    pub(crate) fn compose_templates(
+        &self,
+        account: &str,
+        change: Option<(&str, Option<&str>)>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            }
+            let k = key(&["compose-templates", account]);
+            let mut blocks: std::collections::BTreeMap<String, String> =
+                match tx.get_for_update(&k, true)? {
+                    Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                    None => Default::default(),
+                };
+            if let Some((name, text)) = change {
+                if let Some(text) = text {
+                    blocks.insert(name.to_owned(), text.to_owned());
+                } else {
+                    blocks.remove(name);
+                }
+                tx.put(k, self.pack(&json!(blocks)))?;
+                self.commit(tx)?;
+            }
+            Ok(blocks)
         })
     }
 
