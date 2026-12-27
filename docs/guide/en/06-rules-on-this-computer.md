@@ -12,12 +12,14 @@ Each rule has a box to turn it on or off, what it matches, and what it does. The
 
 1. Press <kbd>Ctrl+N</kbd>, or choose **New**.
 2. Fill in the form:
+
 - **Rule name**.
 - **Match field**: **subject**, **sender**, **to**, **cc**, **body**, **category**, **importance** or **attachments**.
 - **Match type**: **wildcard**, **contains**, **equals**, **starts with**, **ends with**, **domain** or **regex**.
 - **Pattern**: the text to match.
 - **Action**: **mark read**, **flag**, **unflag**, **mark unread**, **move**, **delete**, **archive**, **mark read and move**, **categorize**, **forward**, **redirect** or **reply**.
 - **Destination folder or category**, or the addresses or the reply text, when the action needs one.
+
 3. In **Apply to**, choose the folder the rule watches. Choose **Include subfolders** to watch its subfolders too.
 4. In **What to keep**, leave **All messages**, or choose **Keep the latest messages** or **Messages older than** and type a number.
 5. Choose **Stop processing more rules** to run no rule after this one.

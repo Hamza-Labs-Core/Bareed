@@ -1,0 +1,42 @@
+import { Action, Dir, Label } from "widgets.slint";
+import { DropDown } from "dropdown.slint";
+
+// Both stops belong to the modal. Page keys scroll the map even when the
+// scheme selector has focus, while its own arrows still change the choice.
+export component ShortcutControls inherits FocusScope {
+    in property <int> scheme;
+    callback choose(int);
+    callback close();
+    callback scroll(int);
+    height: 80px;
+    init => { picker.focus(); }
+    key-pressed(e) => {
+        if (e.text == Key.Escape || e.text == Key.F1) { root.close(); }
+        else if (e.text == Key.Tab || e.text == Key.Backtab) {
+            if (picker.has-focus) { dismiss.focus(); } else { picker.focus(); }
+        }
+        else if (e.text == Key.PageDown) { root.scroll(1); }
+        else if (e.text == Key.PageUp) { root.scroll(-1); }
+        else if (e.text == Key.Home) { root.scroll(-2); }
+        else if (e.text == Key.End) { root.scroll(2); }
+        return accept;
+    }
+    VerticalLayout {
+        spacing: 6px;
+        FlexboxLayout {
+            flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height: 38px;
+            Label { text: @tr("Keyboard shortcuts"); font-size: 20px; font-weight: 600; horizontal-stretch: 1; }
+            dismiss := Action { modal: true; text: @tr("Close"); hint: @tr("Close keyboard shortcuts"); trigger => { root.close(); } }
+        }
+        FlexboxLayout {
+            flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing: 12px;
+            Label { text: @tr("Shortcut scheme"); }
+            picker := DropDown {
+                label: @tr("Shortcut scheme");
+                model: ["Outlook", @tr("Outlook on the web"), "Gmail", "Yahoo"];
+                index: root.scheme;
+                picked(i, value) => { root.choose(i); }
+            }
+        }
+    }
+}

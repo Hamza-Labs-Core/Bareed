@@ -63,6 +63,25 @@ fn card_deadlines_and_print_use_only_the_individual_message() {
 }
 
 #[test]
+fn card_export_targets_one_message_and_resets_on_close() {
+    let mut v = parity_view();
+    v.w.thread = vec![
+        json!({"id":"a","folder":"Inbox"}),
+        json!({"id":"b","folder":"Inbox","address":"sender@example.org"}),
+    ];
+    v.w.begin_message_menu(1, true, &v.ui);
+    v.w.take_message_action(1, "Export message", &v.ui).unwrap();
+    assert!(v.run(Lane::Detail));
+    let job = v.w.take_pending_deferred_job().unwrap();
+    assert_eq!(job["op"], "message-source");
+    assert_eq!(job["id"], "b");
+    assert_eq!(v.w.selected_id, "a");
+    assert!(v.ui.get_export_source());
+    v.w.close_form(&v.ui);
+    assert!(!v.ui.get_export_source());
+}
+
+#[test]
 fn nested_keyboard_drill_down_and_escape_keep_the_row_in_both_directions() {
     for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
         let _lang = crate::i18n::test_support::ScopedLang::new(lang);

@@ -2918,7 +2918,6 @@ END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:props
         let val = match label.as_str() {
             "Email" => "me@dav.test",
             "Username" => "me@dav.test",
-            "Password" => "secret-pass",
             "Incoming (IMAP) server" => "127.0.0.1",
             "Outgoing (SMTP) server" => "127.0.0.1",
             "CardDAV address book URL (optional)" => carddav_url.as_str(),
@@ -2927,6 +2926,10 @@ END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:props
         crate::workspace::change_field(&mut w.fields, i, val.into(), ui.get_fields());
     }
 
+    assert!(!w.fields.iter().any(|field| field.secret));
+    w.submit("Continue", &ui).unwrap();
+    let secret = uuid::Uuid::new_v4().to_string();
+    w.fields.iter_mut().find(|field| field.secret).unwrap().value = secret.into();
     let req = w.submit("Connect", &ui).unwrap().expect("Connect must emit account op");
     assert_eq!(
         req["body"]["carddavUrl"], carddav_url,
@@ -14977,6 +14980,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             folder: String::new(),
             query: String::new(),
             page: 0,
+            window: Default::default(),
             label: false,
             conversations: false,
             expanded: String::new(),

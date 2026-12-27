@@ -21,6 +21,12 @@ Some providers, such as iCloud and Yahoo, need an app password instead of your u
 
 Choose **Advanced setup** to pick the **Account type** yourself: Microsoft, Google, IMAP / SMTP, Proton Mail Bridge or Proton Mail. If your address has your own domain and the mail is with Google or Proton, use this.
 
+For manual setup, check the incoming and outgoing servers first. Choose **Continue** to enter your password. Bareed checks the protocol before asking for a password.
+
+**POP3** downloads messages without syncing your folders and changes. Choose **Use IMAP** to look for compatible settings. If your provider offers only POP3, ask whether it can enable IMAP. Do not use a POP server or ports 110 and 995 for IMAP.
+
+**On-premises Exchange** uses a server your organization runs. Bareed cannot use its EWS or Autodiscover endpoint. Ask your administrator about IMAP. For a cloud mailbox, choose **Microsoft 365** and sign in with Microsoft.
+
 For IMAP / SMTP, the form has:
 
 - **Email**, **Password** and **Your name**. Your name is what people see next to your address.

@@ -6,6 +6,8 @@
 
 اضغط <kbd>F1</kbd> أو `?` لترى قائمة الاختصارات داخل بريد.
 
+اختر Outlook أو Outlook على الويب أو Gmail أو Yahoo من **الإعدادات ← اختصارات لوحة المفاتيح**. تتحدّث القائمة عند تغيير النمط. تنقّل فيها بمفتاحي Page Up وPage Down واضغط Esc للعودة.
+
 ## في كل الأقسام
 
 | المفاتيح | ما تفعله |
@@ -15,6 +17,11 @@
 | <kbd>Esc</kbd> | إغلاق مربع الحوار، أو مسح التحديد، أو الخروج من البحث |
 | <kbd>F5</kbd> أو <kbd>F9</kbd> | المزامنة الآن. وعلى Mac أيضًا <kbd>Cmd+K</kbd> |
 | <kbd>Ctrl+1</kbd>، <kbd>Ctrl+2</kbd>، <kbd>Ctrl+3</kbd>، <kbd>Ctrl+4</kbd> | البريد، التقويم، الأشخاص، المهام |
+| <kbd>Ctrl+Shift+M</kbd> | رسالة جديدة من أي قسم على Windows وLinux |
+| <kbd>Ctrl+Shift+A</kbd>، <kbd>Ctrl+Shift+C</kbd>، <kbd>Ctrl+Shift+K</kbd> | حدث أو جهة اتصال أو مهمة جديدة |
+| <kbd>Ctrl+Y</kbd> | اختيار مجلد لفتحه |
+| <kbd>Ctrl+Shift+I</kbd>، <kbd>Ctrl+Shift+O</kbd> | علبة الوارد أو علبة الصادر |
+| <kbd>Ctrl+6</kbd> | نقل التركيز إلى جزء المجلدات |
 | <kbd>Ctrl+N</kbd> | رسالة جديدة. وفي الأقسام الأخرى: حدث أو جهة اتصال أو مهمة أو قاعدة جديدة |
 | مفاتيح الأسهم، <kbd>Home</kbd>، <kbd>End</kbd>، <kbd>PgUp</kbd>، <kbd>PgDn</kbd> | التنقل في القائمة |
 | <kbd>Enter</kbd> | فتح الصف |
@@ -24,6 +31,12 @@
 
 | المفاتيح | ما تفعله |
 | --- | --- |
+| <kbd>Ctrl+.</kbd>، <kbd>Ctrl+,</kbd> | الرسالة التالية أو السابقة |
+| <kbd>←</kbd>، <kbd>→</kbd> | توسيع المحادثة أو طيها |
+| <kbd>Ctrl+Shift+Y</kbd> | نسخ إلى مجلد |
+| <kbd>Ctrl+Alt+J</kbd> | نقل إلى البريد العشوائي |
+| <kbd>Ctrl+Delete</kbd> | تجاهل المحادثة |
+| <kbd>Shift+Delete</kbd> | طلب تأكيد الحذف النهائي. اضغط Esc للإلغاء. |
 | <kbd>Ctrl+R</kbd> | الرد |
 | <kbd>Ctrl+Shift+R</kbd> | الرد على الكل |
 | <kbd>Ctrl+F</kbd> | إعادة التوجيه. على Mac: <kbd>Cmd+J</kbd> |

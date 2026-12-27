@@ -30,6 +30,12 @@ fn outbox_folder_shows_its_count_lists_waiting_mail_and_offers_retry() {
     v.run(Lane::Detail);
     assert_eq!(v.rows(), [id.clone()]);
     assert_eq!(v.w.entries[0].subtitle.to_string(), format!("Waiting to send · next try {}", crate::timed::display(&json!(2_000_000_000))));
+    let recipient = v.ui.get_rows().row_data(0).unwrap().subtitle;
+    assert!(
+        recipient.starts_with("To: ")
+            && recipient.contains("friend@x.test")
+            && recipient.contains("Waiting to send")
+    );
     assert_eq!(v.tools(), ["Edit", "Retry", "Delete"]);
     let job = v.command("Retry").unwrap().unwrap();
     assert_eq!((job["op"].clone(), job["id"].clone()), (json!("outbox-retry"), json!(id)));

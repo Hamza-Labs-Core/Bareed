@@ -259,7 +259,12 @@ fn port(config: &Value) -> Result<u16> {
 /// nothing is sent.
 pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
     let from = val(config, "/email");
-    let data = if let Some(encoded) = draft["rawMime"].as_str().filter(|s| !s.is_empty()) {
+    let data = if super::protection::requested(draft) {
+        super::delivery::validate(config, draft)?;
+        let encoded = config["protectedWire"].as_str().filter(|s| !s.is_empty())
+            .ok_or(crate::i18n::tr("Protected mail requires a verified MIME envelope."))?;
+        base64::engine::general_purpose::STANDARD.decode(encoded)?
+    } else if let Some(encoded) = draft["rawMime"].as_str().filter(|s| !s.is_empty()) {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|_| "Redirected message payload is damaged.")?
