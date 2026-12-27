@@ -201,8 +201,12 @@ fn an_own_meeting_invites_updates_and_cancels_by_mail() {
     assert_eq!((b.count(), off.method.as_str(), off.sequence, off.uid == m.uid), (3, "CANCEL", 1, true));
     assert_eq!(val(&mail, "/toRecipients/0/emailAddress/address"), "kim@example.test");
     assert_eq!(b.s.events(&b.id).unwrap()[0]["sequence"], 1);
-    execute(&b.s, &b.id, json!({"op":"remove-item","kind":"calendar","id":id})).unwrap();
+    let cancel = json!({"op":"remove-item","kind":"calendar","id":id,"body":{"cancelNote":"Room closed, sorry!"}});
+    execute(&b.s, &b.id, cancel.clone()).unwrap();
     let (_, gone) = b.sent();
+    assert_eq!(gone.comment, "Room closed, sorry!");
+    assert!(execute(&b.s, &b.id, cancel).is_err());
+    assert_eq!(b.count(), 4);
     assert_eq!((gone.method.as_str(), gone.uid == m.uid, gone.sequence), ("CANCEL", true, 2));
     assert!(b.s.events(&b.id).unwrap().is_empty());
 }
