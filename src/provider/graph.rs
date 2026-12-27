@@ -1897,6 +1897,9 @@ impl Graph {
         if !id.is_empty() {
             path = format!("{path}/{}", quote(&id));
         }
+        if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
+            return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+        }
         if kind == "calendar" && data["remove"] == true && data["body"]["cancelNote"].is_string() {
             self.req(
                 "POST",

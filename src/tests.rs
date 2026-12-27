@@ -616,6 +616,44 @@ fn month_grid_places_events_in_local_days_including_across_midnight() {
 }
 
 #[test]
+fn local_series_edit_keeps_the_moved_exception() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let local = crate::calendar::LOCAL;
+    let save = |body: Value| jobs::execute(&s, local, json!({"op":"item","kind":"calendar","body":body})).unwrap();
+    let mut master = json!({"title":"Daily", "start":"2026-12-12T09:00:00Z","end":"2026-12-12T10:00:00Z",
+        "recurrence":{"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","startDate":"2026-12-12","recurrenceTimeZone":"UTC"}}});
+    save(master.clone());
+    let id = s.events(local).unwrap()[0]["id"].clone();
+    let loaded = jobs::execute(&s, local, json!({"op":"calendar-master","id":id})).unwrap();
+    assert_eq!(loaded["recurrence"], master["recurrence"]);
+    let mut one = master.clone();
+    one["id"] = json!(format!("{}@2026-12-13", id.as_str().unwrap()));
+    one["seriesMasterId"] = id.clone();
+    one["originalStart"] = json!({"dateTime":"2026-12-13T09:00:00","timeZone":"UTC"});
+    one["start"] = json!("2026-12-14T11:00:00Z");
+    one["end"] = json!("2026-12-14T12:00:00Z");
+    one["title"] = json!("Moved");
+    one.as_object_mut().unwrap().remove("recurrence");
+    save(one);
+    master["id"] = id;
+    master["title"] = json!("Renamed");
+    save(master);
+    let rows = s.events(local).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(crate::calendar::is_series_master));
+    assert!(rows
+        .iter()
+        .any(|r| r["type"] == "exception" && r["originalStart"].is_object()));
+    let day = |n| chrono::NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+    let view = crate::calendar::range_in(&chrono::Utc, day(12), day(15), day(12), "", rows.into_iter().map(Ok)).unwrap();
+    assert_eq!(view.days[0].events[0].subject, "Renamed");
+    assert!(view.days[1].events.is_empty());
+    assert_eq!(view.days[2].events.len(), 2);
+    assert_eq!(view.days[2].events[1].subject, "Moved");
+}
+
+#[test]
 fn local_calendar_items_need_no_account_and_removal_deletes_only_that_mailbox() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
@@ -1066,6 +1104,71 @@ fn outlook_a_removal_heard_while_changes_wait_is_settled_once_they_are_through()
 }
 
 #[test]
+fn graph_series_edits_target_the_master_and_keep_exceptions_across_ranges() {
+    let master = json!({"id":"master","subject":"Daily","type":"seriesMaster",
+        "start":{"dateTime":"2040-02-01T09:00:00","timeZone":"UTC"},
+        "end":{"dateTime":"2040-02-01T10:00:00","timeZone":"UTC"},
+        "recurrence":{"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","startDate":"2040-02-01"}}});
+    let mut one = master.clone();
+    one["id"] = json!("one");
+    one["seriesMasterId"] = json!("master");
+    one["type"] = json!("occurrence");
+    one["recurrence"] = Value::Null;
+    let state = std::sync::Mutex::new((master, one));
+    let (url, log) = graph_fixture(move |method, path, _, body, _| {
+        let mut data = state.lock().unwrap();
+        match (method, path) {
+            ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"work","canEdit":true,"isDefaultCalendar":true}]})),
+            ("GET", "/v1.0/me/calendars/work/calendarView") => (200, json!({"value":[data.1]})),
+            ("GET", "/v1.0/me/calendars/work/events/master") => (200, data.0.clone()),
+            ("PATCH", "/v1.0/me/calendars/work/events/one") => {
+                data.1["subject"] = body["subject"].clone();
+                data.1["type"] = json!("exception");
+                (200, data.1.clone())
+            }
+            ("PATCH", "/v1.0/me/calendars/work/events/master") => {
+                data.0["subject"] = body["subject"].clone();
+                (200, data.0.clone())
+            }
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let range = json!({"op":"calendar-range","start":"2040-02-01","end":"2040-02-02"});
+    jobs::execute(&s, &id, range.clone()).unwrap();
+    let mut body = json!({"id":"one","title":"Exception","seriesMasterId":"master",
+        "start":"2040-02-01T09:00:00Z","end":"2040-02-01T10:00:00Z"});
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":body})).unwrap();
+    let master = jobs::execute(&s, &id, json!({"op":"calendar-master","id":"master","calendar":"work"})).unwrap();
+    body.as_object_mut().unwrap().remove("seriesMasterId");
+    body["id"] = master["id"].clone();
+    body["title"] = json!("Renamed");
+    body["calendar"] = json!("work");
+    body["keepSchedule"] = json!(true);
+    body["previousStart"] = master["start"].clone();
+    body["previousEnd"] = master["end"].clone();
+    body["recurrence"] = master["recurrence"].clone();
+    body["visible"] = range;
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":body})).unwrap();
+    jobs::execute(
+        &s,
+        &id,
+        json!({"op":"calendar-range","start":"2040-01-31","end":"2040-02-01"}),
+    )
+    .unwrap();
+    let rows = s.events(&id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["subject"], "Exception");
+    let patches = writes(&log);
+    assert_eq!(patches.len(), 2);
+    assert!(patches[1].2.get("recurrence").is_none());
+    assert!(patches[1].2.get("start").is_none());
+    assert!(log.lock().unwrap().iter().any(|r| call_of(r).2.contains("2040-01-30")));
+}
+
+#[test]
 fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() {
     use crate::calendar::{event_in, month_in, time_label};
     use chrono::{FixedOffset, NaiveDate, Timelike};
@@ -1204,6 +1307,22 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
     assert!(s.record(&id, "calendar", "ancient").is_ok());
     for occ in ["occ-1", "occ-2"] {
         assert_eq!(s.record(&id, "calendar", occ).unwrap()["seriesMasterId"], "series-1");
+    }
+    for (start, end) in [
+        ("1999-01-01", "1999-02-01"),
+        ("2040-01-01", "2040-02-01"),
+        ("2040-02-01", "2040-03-01"),
+    ] {
+        jobs::execute(&s, &id, json!({"op":"calendar-range","start":start,"end":end})).unwrap();
+        assert_eq!(
+            s.events(&id)
+                .unwrap()
+                .iter()
+                .filter(|v| v["seriesMasterId"] == "series-1")
+                .count(),
+            2
+        );
+        assert!(s.record(&id, "calendar", "ancient").is_ok());
     }
     let m = s.month(&id, day(1), "standup", &|| false).unwrap();
     assert_eq!(m.days.iter().map(|d| d.events.len()).sum::<usize>(), 2);
@@ -22038,4 +22157,78 @@ fn incremental_sweep_isolates_senders_and_survives_corrupt_unrelated_mail() {
         "keepLatest must still rescan when a newly arrived matching message has a corrupt brief"
     );
     assert_eq!(rv_folder(&s, "keep_new_corrupt_brief"), "Inbox");
+}
+
+#[test]
+fn local_rule_rows_restart_preview_and_run_agree() {
+    let (tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"rows","name":"Ordered","enabled":true,"stop":true,"order":1,"folder":"Inbox","mode":"all",
+        "conditions":[{"field":"subject","op":"contains","value":"invoice"},{"field":"received between","op":"equals","value":"2026-12-01..2026-12-31"}],
+        "exceptions":[{"field":"subject","op":"contains","value":"cancelled"},{"field":"sender","op":"equals","value":"other@x.test"}],
+        "actions":[{"type":"pin"},{"type":"set importance","value":"high"},{"type":"mark read"},{"type":"play sound"},{"type":"show alert"}]});
+    rv_rule(&s, rule.clone());
+    rv_add(&s, "one", "Inbox", "shop@x.test", "invoice", "2026-12-01");
+    rv_add(
+        &s,
+        "two",
+        "Inbox",
+        "shop@x.test",
+        "invoice cancelled",
+        "2026-12-02",
+    );
+    rv_add(
+        &s,
+        "three",
+        "Inbox",
+        "other@x.test",
+        "invoice",
+        "2026-12-03",
+    );
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let stored = s.record("a", "Rules", "rows").unwrap();
+    for k in ["conditions", "exceptions", "actions", "enabled", "stop"] {
+        assert_eq!(stored[k], rule[k]);
+    }
+    let found = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"local-rule-preview","ruleId":"rows","folder":"Inbox"}),
+    )
+    .unwrap();
+    assert_eq!(found["ids"], json!(["one"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    let ran = crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"run-rule-now","body":{"ruleId":"rows","folder":"Inbox","ids":found["ids"]}}),
+    )
+    .unwrap();
+    assert_eq!(ran["matched"], 1);
+    let one = s.record("a", "Mail", "one").unwrap();
+    assert_eq!(one["pinned"], true);
+    assert_eq!(one["importance"], "high");
+    assert_eq!(one["isRead"], true);
+    assert_ne!(s.record("a", "Mail", "two").unwrap()["pinned"], true);
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+}
+
+#[test]
+fn permanent_rule_stages_only_the_matched_message_and_waits_for_trash() {
+    let (_tmp, s) = rv_store(rv_folders(), "imap");
+    let rule = json!({"id":"purge","name":"Discard","enabled":true,"folder":"Inbox",
+        "conditions":[{"field":"subject","op":"equals","value":"discard"}],
+        "actions":[{"type":"move","value":"Trash","purgeAfterMove":true}]});
+    rv_add(&s,"gone","Inbox","shop@x.test","discard","2026-12-01");
+    rv_add(&s,"keep","Inbox","shop@x.test","keep","2026-12-01");
+    let preview = s.preview_local_rule_details("a",&rule,None,None,None,rv_now()).unwrap();
+    assert_eq!(preview["ids"],json!(["gone"]));
+    assert!(s.list_queued_pending_actions("a").unwrap().is_empty());
+    assert_eq!(s.run_rule_now("a",&rule,None,None,None,None,rv_now()).unwrap(),1);
+    assert_eq!(rv_folder(&s,"gone"),"Trash");
+    assert_eq!(rv_folder(&s,"keep"),"Inbox");
+    let queued = s.list_queued_pending_actions("a").unwrap();
+    assert_eq!(queued.len(),1);
+    assert_eq!(queued[0].1,json!({"op":"rule-effect","id":"gone","body":{"type":"purge","folder":"Trash"}}));
+    assert!(s.queued_actions("a","gone").unwrap().iter().any(|a|a["type"]=="move"));
 }

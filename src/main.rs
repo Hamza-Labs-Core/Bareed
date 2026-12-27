@@ -384,6 +384,26 @@ fn with_edit(f: impl FnOnce(&mut Workspace)) {
 fn submit_server_rule_loads(w: &mut Workspace) {
     let queue = RULE_CHECKER.with(|c| c.borrow().clone()).map(|(_, q)| q);
     if let Some(q) = queue.as_ref() {
+        if let Some(ui) = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade())) {
+            if let Some(request) = w.take_calendar_request() {
+                let work = Work {
+                    pending: None,
+                    saving: None,
+                    sign_in: None,
+                    account: w.current().id.clone(),
+                    view: w.view_version,
+                    form: w.form_version,
+                    request: request.clone(),
+                    category_toggle: None,
+                    _files: vec![],
+                };
+                if q.submit(work, &w.current().provider) {
+                    ui.set_status(i18n::tr("Loading calendar range…").into());
+                } else {
+                    w.calendar_loaded(request, false, &ui);
+                }
+            }
+        }
         if let Some(req) = w.take_pending_deferred_job() {
             if let Some(ui) = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade())) {
                 dispatch(q, w, &ui, Ok(Some(req)));
@@ -458,7 +478,7 @@ static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 
 fn mutates(op:&str) -> bool {
-    !matches!(op, "sync" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
+    !matches!(op, "sync" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
@@ -1479,6 +1499,7 @@ fn workers(
             });
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
+            let range_request = (op == "calendar-range").then(|| work.request.clone());
             let calendar_save = op == "item" && work.request["kind"] == "calendar";
             let cancelled_meeting = op == "remove-item" && work.request["body"]["cancelNote"].is_string();
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
@@ -1538,6 +1559,10 @@ fn workers(
                 let mut resume_check: Option<(u64, Duration)> = None;
                 let mut follow_up_refresh: Option<(String, String, u64, u64, Value)> = None;
                 with_state(|w| {
+                    if let Some(request) = range_request {
+                        w.calendar_loaded(request, result.as_ref().is_ok_and(|v| !v["error"].is_string()), &ui);
+                        return;
+                    }
                     if let Some(read_id) = auto_read_id {
                         // A late completion must never close a form, clear Undo,
                         // or replace the status of a subsequent user command.
@@ -1947,6 +1972,7 @@ fn workers(
                                 &ui,
                             );
                         }
+                        Ok(v) if op == "calendar-master" => w.edit_calendar_master(v, &ui),
                         Ok(v) if matches!(op.as_str(), "run-rule-now" | "rule") && v["confirmSends"] == true => {
                             w.confirm_rule_sends_for_rule(
                                 &store::val(&v, "/ruleId"),
