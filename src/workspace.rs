@@ -491,6 +491,7 @@ mod saved_searches;
 pub(crate) use saved_searches::show_missing;
 mod sorting;
 mod rules_view;
+mod local_editor;
 mod meetings;
 mod rules_import;
 mod rules_link;
@@ -718,6 +719,7 @@ pub struct Workspace {
     cal_range_view: Option<CalendarView>,
     cal_scroll_needed: bool,
     pending_cal_selection: Option<String>,
+    last_move: Option<(String, String, calendar::Event, String, String)>,
     new_event_slot: Option<(NaiveDate, u32)>,
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
@@ -1061,6 +1063,7 @@ impl Workspace {
             cal_range_view: None,
             cal_scroll_needed: true,
             pending_cal_selection: None,
+            last_move: None,
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
@@ -3420,6 +3423,7 @@ impl Workspace {
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
         ui.set_cat_menu_open(false);
+        ui.set_cal_actions(strings(&[]));
         sync_tools(ui, &["New event"]);
         self.redraw_mini_days(ui);
     }
@@ -4536,6 +4540,44 @@ impl Workspace {
         } else if ui.get_cat_menu_open() {
             ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
         }
+        let mut actions = vec![];
+        if let Some(i) = picked.filter(|_| !expanded) {
+            let event = &events[i];
+            let writable = !calendars.iter().any(|c| c.id == event.calendar && !c.can_edit);
+            let can_move = writable
+                && self.selected["isOrganizer"] != false
+                && self.selected["isCancelled"] != true
+                && !self.selected["recurrence"].is_object()
+                && !self.selected["seriesMasterId"].is_string();
+            if can_move {
+                actions.extend(["Edit", "Reschedule"]);
+                if self.undo_event().is_some() {
+                    actions.push("Undo move");
+                }
+            }
+            actions.push("Duplicate event");
+            if self.connected() {
+                actions.push("Forward event");
+            }
+            if val(&self.selected, "/onlineMeeting/joinUrl").starts_with("https://") {
+                actions.push("Join meeting");
+            }
+            if ui.get_cal_invite() {
+                actions.extend(["Accept", "Tentative", "Decline"]);
+            }
+            if writable {
+                actions.push("Categorize");
+                if can_move
+                    && self.selected["isOrganizer"] == true
+                    && !crate::invitation::people(&self.selected).is_empty()
+                {
+                    actions.push("Cancel meeting");
+                } else {
+                    actions.push("Delete");
+                }
+            }
+        }
+        ui.set_cal_actions(strings(&actions));
         sync_tools(ui, if picked.is_some() && !expanded {
             &["New event", "Edit", "Delete"]
         } else {
@@ -4700,6 +4742,60 @@ impl Workspace {
         self.show_day(ui);
         Ok(())
     }
+    fn undo_event(&self) -> Option<&calendar::Event> {
+        let (account, id, old, start, end) = self.last_move.as_ref()?;
+        let current = calendar::event_in(&Local, self.selected.clone())?;
+        (account == &self.current().id
+            && id == &self.selected_id
+            && current.start.format("%Y-%m-%d %H:%M").to_string() == *start
+            && current.end.format("%Y-%m-%d %H:%M").to_string() == *end)
+            .then_some(old)
+    }
+
+    pub fn drag_event(&mut self, id: &str, date: &str, days: i32, minutes: i32, ui: &Desktop) -> Result<()> {
+        if !self.cal_range_matches() || self.section != "Calendar" || !ui.get_form().is_empty() {
+            return Ok(());
+        }
+        self.pick_calendar_event(id, date, ui)?;
+        if self.selected_id != id || !ui.get_cal_actions().iter().any(|a| a == "Reschedule") {
+            return Err(crate::i18n::tr("This event is read-only.").into());
+        }
+        let mut event =
+            calendar::event_in(&Local, self.selected.clone()).ok_or(crate::i18n::tr("Check the event's dates."))?;
+        let shift = chrono::Duration::days(i64::from(days));
+        let invalid = crate::i18n::tr("Check the event's dates.");
+        event.start = event.start.checked_add_signed(shift).ok_or(invalid)?;
+        event.end = event
+            .end
+            .checked_add_signed(shift + chrono::Duration::minutes(i64::from(minutes)))
+            .ok_or(invalid)?;
+        if event.end <= event.start {
+            return Err(crate::i18n::tr("End must follow start.").into());
+        }
+        self.command("Edit", ui)?;
+        self.prefill_times(&event, ui);
+        Ok(())
+    }
+
+    fn prefill_times(&mut self, event: &calendar::Event, ui: &Desktop) {
+        let end = if calendar::is_all_day(event) {
+            event.end - chrono::Duration::days(1)
+        } else {
+            event.end
+        };
+        for (i, value) in [
+            event.start.date().to_string(),
+            event.start.format("%H:%M").to_string(),
+            end.date().to_string(),
+            end.format("%H:%M").to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.edit_field(i + 1, value.into(), ui);
+        }
+    }
+
     /// A click on an empty time slot in Day / Work week / Week views: opens the event form at that date & hour.
     pub fn create_event_at(&mut self, col: usize, hour: u32, ui: &Desktop) -> Result<()> {
         if !self.cal_range_matches() {
@@ -7455,7 +7551,7 @@ impl Workspace {
         let action = canonical_field_value(&self.fields[4]);
         let mut notes: Vec<String> = vec![];
         match action.as_str() {
-            "forward" => {
+            "forward" | "forward as file" => {
                 notes.push(
                     crate::i18n::tr(
                         "Separate multiple addresses with commas. Only new mail arriving after saving is forwarded; junk, suspicious, blocked, and automated mail is skipped.",
@@ -7490,7 +7586,20 @@ impl Workspace {
             }
             _ => {}
         }
-        if matches!(action.as_str(), "forward" | "redirect") {
+        let addresses: Vec<_> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                (*i == 4 || f.key == "Additional action")
+                    && matches!(
+                        canonical_field_value(f).as_str(),
+                        "forward" | "forward as file" | "redirect"
+                    )
+            })
+            .map(|(i, _)| self.form_value(i + 1))
+            .collect();
+        if !addresses.is_empty() {
             let own = self.own_account_addresses();
             let acct = self.current();
             let org_domains = acct
@@ -7498,9 +7607,10 @@ impl Workspace {
                 .as_ref()
                 .map(|t| t.domains.as_slice())
                 .unwrap_or(&[]);
-            let targets =
-                crate::rules::parse_target_addresses(&canonical_field_value(&self.fields[5]), &own)
-                    .unwrap_or_default();
+            let targets: Vec<_> = addresses
+                .iter()
+                .flat_map(|v| crate::rules::parse_target_addresses(v, &own).unwrap_or_default())
+                .collect();
             let external = crate::rules::external_target_addresses(&targets, &own, org_domains);
             if !external.is_empty() {
                 let ext_list: Vec<String> = external
@@ -7590,10 +7700,23 @@ impl Workspace {
         let saved_tname = self.rule_field_value("Template name");
         let saved_tsubj = self.rule_field_value("Reply subject (optional)");
         let saved_tbody = self.rule_field_value("Template body");
+        let extra =
+            if let Some(start) = self.fields.iter().position(|f| f.key == "Match conditions") {
+                self.fields.split_off(start)
+            } else {
+                self.local_rows(edited.as_ref())
+            };
         self.fields.truncate(6);
         let mut need_inline_template = false;
         match action {
-            "move" | "mark read and move" => {
+            "set importance" => {
+                self.fields[5] = choose_value(
+                    "importance",
+                    &["low", "normal", "high"],
+                    current_value.into(),
+                )
+            }
+            "copy" | "move" | "mark read and move" => {
                 let mut pairs = self.rule_folder_pairs();
                 // A folder that is gone stays the rule's choice until another
                 // is picked, so nothing starts going somewhere else.
@@ -7615,7 +7738,7 @@ impl Workspace {
                         field("Destination folder or category", current_value.to_owned());
                 }
             }
-            "forward" => {
+            "forward" | "forward as file" => {
                 self.fields[5] = field("Forward to addresses", current_value.to_owned());
             }
             "redirect" => {
@@ -7679,11 +7802,14 @@ impl Workspace {
         }
         let height = if need_inline_template {
             640.0
-        } else if keep_cur != "all" || matches!(action, "forward" | "redirect" | "reply") {
+        } else if keep_cur != "all"
+            || matches!(action, "forward" | "forward as file" | "redirect" | "reply")
+        {
             580.0
         } else {
             540.0
         };
+        self.fields.extend(extra);
         ui.set_form_height(height);
         self.update_rule_editor_notice(ui, true);
         ui.set_fields(model(self.fields.clone()));
@@ -7718,9 +7844,17 @@ impl Workspace {
         }
         if matches!(form.as_str(), "New rule" | "Edit rule") && self.fields.len() > 5 {
             self.local_rule_preview_note.clear();
+            self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
             ui.set_rule_preview_open(false);
-            let edited_key = self.fields.get(i).map(|f| f.key.clone()).unwrap_or_default();
-            if i == 4 {
+            let edited_key = self
+                .fields
+                .get(i)
+                .map(|f| f.key.clone())
+                .unwrap_or_default();
+            if matches!(edited_key.as_str(), "Add to rule" | "Additional action") {
+                self.local_row_changed(i, ui);
+                self.update_rule_editor_notice(ui, true);
+            } else if i == 4 {
                 let action = canonical_field_value(&self.fields[4]);
                 let prev = if self.fields[5].choices.row_count() == 0 {
                     canonical_field_value(&self.fields[5])
@@ -7738,12 +7872,19 @@ impl Workspace {
             } else if i == 5
                 && matches!(
                     canonical_field_value(&self.fields[4]).as_str(),
-                    "forward" | "redirect"
+                    "forward" | "forward as file" | "redirect"
                 )
             {
                 self.update_rule_editor_notice(ui, true);
             } else {
-                self.update_rule_editor_notice(ui, false);
+                self.update_rule_editor_notice(
+                    ui,
+                    i > 0
+                        && self
+                            .fields
+                            .get(i - 1)
+                            .is_some_and(|f| f.key == "Additional action"),
+                );
             }
         }
     }
@@ -7763,6 +7904,7 @@ impl Workspace {
         let include_sub = ui.get_rule_include_subfolders() && folder != "*";
         ui.set_rule_subfolders_visible(folder != "*");
         self.draft_base["ids"] = Value::Null;
+        ui.set_form_check(false);
         ui.set_form_message(crate::i18n::tr("Counting matching messages…").into());
         self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
         self.pending_local_rule_preview = Some(json!({
@@ -7794,6 +7936,8 @@ impl Workspace {
             "This rule matches {} messages now.",
             count,
         );
+        let effects = val(&result, "/effects");
+        let effects = crate::bidi::safe_identity(&effects);
         self.local_rule_preview_note = summary.clone();
         let items: Vec<SharedString> = result["matches"]
             .as_array()
@@ -7804,10 +7948,10 @@ impl Workspace {
             .collect();
         if ui.get_form().as_str() == "Run rule now" {
             self.draft_base["ids"] = result["ids"].clone();
-            ui.set_form_message(summary.into());
+            ui.set_form_message(format!("{summary}\n{effects}").into());
         } else {
             ui.set_rule_preview_summary(summary.into());
-            ui.set_rule_preview_note("".into());
+            ui.set_rule_preview_note(effects.into());
             ui.set_rule_preview_empty(
                 crate::i18n::tr("No messages match this rule right now.").into(),
             );
@@ -7908,6 +8052,17 @@ impl Workspace {
                 "ruleName": crate::store::display_rule_name(&rule),
             });
             self.dialog(ui, "Run rule now", fields, None, &["Cancel", "Run now"]);
+            if rule["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["purgeAfterMove"] == true)
+            {
+                ui.set_form_check_text(
+                    crate::i18n::tr("Confirm permanent deletion of matching messages").into(),
+                );
+                ui.set_form_check(false);
+            }
             ui.set_form_title(
                 crate::i18n::tr1(
                     "Run rule: {}",
@@ -8039,6 +8194,95 @@ impl Workspace {
         let v = self.selected.clone();
         let id = self.selected_id.clone();
         check_draft_action(&self.section, action, self.writes_pending, self.stale_draft(&id, &v))?;
+        if matches!(
+            action,
+            "Reschedule" | "Cancel meeting" | "Undo move" | "Duplicate event" | "Forward event" | "Join meeting"
+        ) && (self.section != "Calendar" || id.is_empty() || calendar::is_expanded_occurrence(&v))
+        {
+            return Err(crate::i18n::tr("Select an item first.").into());
+        }
+        if self.section == "Calendar" && !id.is_empty() && !calendar::is_expanded_occurrence(&v) {
+            let offered = |name: &str| ui.get_cal_actions().iter().any(|a| a.as_str() == name);
+            match action {
+                "Delete" if offered("Cancel meeting") => return self.command("Cancel meeting", ui),
+                "Edit" | "Delete" | "Reschedule" | "Cancel meeting" | "Undo move" | "Duplicate event"
+                | "Forward event" | "Join meeting"
+                    if !offered(action) =>
+                {
+                    return Err(crate::i18n::tr("This event is read-only.").into())
+                }
+                "Reschedule" => return self.command("Edit", ui),
+                "Undo move" => {
+                    let old = self
+                        .undo_event()
+                        .cloned()
+                        .ok_or(crate::i18n::tr("Check the event's dates."))?;
+                    self.command("Edit", ui)?;
+                    self.prefill_times(&old, ui);
+                    self.edit_field(
+                        6,
+                        crate::i18n::tr(if calendar::is_all_day(&old) { "Yes" } else { "No" }).into(),
+                        ui,
+                    );
+                    return Ok(None);
+                }
+                "Duplicate event" => {
+                    let old =
+                        calendar::event_in(&Local, v.clone()).ok_or(crate::i18n::tr("Check the event's dates."))?;
+                    self.command("New", ui)?;
+                    for (label, key) in [("Privacy", "sensitivity"), ("Availability", "showAs")] {
+                        if let (Some(i), Some(value)) =
+                            (self.fields.iter().position(|f| f.key == label), v[key].as_str())
+                        {
+                            self.edit_field(i, value.into(), ui);
+                        }
+                    }
+                    self.edit_field(7, calendar::reminder_choice(&v).into(), ui);
+                    self.prefill_times(&old, ui);
+                    self.edit_field(0, old.subject.into(), ui);
+                    self.edit_field(5, old.location.into(), ui);
+                    if v["isAllDay"] == true {
+                        self.edit_field(6, crate::i18n::tr("Yes").into(), ui);
+                    }
+                    return Ok(None);
+                }
+                "Forward event" => {
+                    let text =
+                        crate::invitation::forward_file(&v).ok_or(crate::i18n::tr("Check the event's dates."))?;
+                    let file = crate::attachments::stage("event.ics", text.into_bytes());
+                    let attachment = ComposeFile {
+                        quoted_picture: false,
+                        id: file.id.clone(),
+                        name: file.name.clone(),
+                        size: file.bytes.len() as u64,
+                        picked: Some(file),
+                    };
+                    self.open_compose_with_prebuilt(
+                        json!({"quoted":false}),
+                        vec![attachment],
+                        crate::i18n::tr("Event attached."),
+                        ui,
+                    )?;
+                    return Ok(None);
+                }
+                "Join meeting" => {
+                    ui.invoke_open_link(val(&v, "/onlineMeeting/joinUrl").into());
+                    return Ok(None);
+                }
+                "Cancel meeting" => {
+                    self.dialog(
+                        ui,
+                        action,
+                        vec![multiline_field("Note to attendees", String::new())],
+                        None,
+                        &["Cancel", "Cancel meeting"],
+                    );
+                    self.delete_target = Some(("calendar".into(), id));
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         match action {
             "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {
@@ -8865,6 +9109,13 @@ impl Workspace {
                             self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
                             self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
                         }
+                        for (label, key, choices) in [
+                            ("Availability", "showAs", &[("busy", "Busy"), ("free", "Free"), ("tentative", "Tentative"), ("oof", "Out of office"), ("workingElsewhere", "Working elsewhere")][..]),
+                            ("Privacy", "sensitivity", &[("normal", "Normal"), ("private", "Private"), ("personal", "Personal"), ("confidential", "Confidential")][..]),
+                        ] {
+                            let pairs = choices.iter().map(|(k, l)| (k.to_string(), crate::i18n::tr_str(l).to_string())).collect::<Vec<_>>();
+                            fields.push(choose_mapped_value(label, &pairs, v[key].as_str().unwrap_or(choices[0].0)));
+                        }
                         ("Event", fields)
                     }
                     "people" => ("Contact", contacts::fields(&v)),
@@ -8886,49 +9137,10 @@ impl Workspace {
                         },
                         vec![
                             field("Rule name", String::new()),
-                            choose(
-                                "Match field",
-                                &[
-                                    "subject",
-                                    "sender",
-                                    "to",
-                                    "cc",
-                                    "body",
-                                    "category",
-                                    "importance",
-                                    "attachments",
-                                ],
-                            ),
-                            choose(
-                                "Match type",
-                                &[
-                                    "wildcard",
-                                    "contains",
-                                    "equals",
-                                    "starts with",
-                                    "ends with",
-                                    "domain",
-                                    "regex",
-                                ],
-                            ),
+                            choose("Match field", local_editor::FIELDS),
+                            choose("Match type", &["wildcard", "contains", "equals", "starts with", "ends with", "domain", "regex"]),
                             field("Pattern", String::new()),
-                            choose(
-                                "Action",
-                                &[
-                                    "mark read",
-                                    "flag",
-                                    "unflag",
-                                    "mark unread",
-                                    "move",
-                                    "delete",
-                                    "archive",
-                                    "mark read and move",
-                                    "categorize",
-                                    "forward",
-                                    "redirect",
-                                    "reply",
-                                ],
-                            ),
+                            choose("Action", local_editor::ACTIONS),
                             field("Destination folder or category", String::new()),
                         ],
                     ),
@@ -9251,6 +9463,11 @@ impl Workspace {
                 let folder = f(0);
                 let read_filter = f(1);
                 let include_sub = ui.get_rule_include_subfolders() && folder != "*";
+                if !ui.get_form_check_text().is_empty() && !ui.get_form_check() {
+                    return Err(
+                        crate::i18n::tr("Confirm permanent deletion of matching messages").into(),
+                    );
+                }
                 if !self.draft_base["ids"].is_array() {
                     return Err(crate::i18n::tr("Wait until the matching messages are counted.").into());
                 }
@@ -9324,6 +9541,18 @@ impl Workspace {
                 return Ok(None);
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0),"undo":{}}}))),
+            "Cancel meeting" => {
+                if action != "Cancel meeting" {
+                    return Ok(None);
+                }
+                let (_, target) = self
+                    .delete_target
+                    .clone()
+                    .ok_or(crate::i18n::tr("Select an item first."))?;
+                return Ok(Some(
+                    json!({"op":"remove-item","kind":"calendar","id":target,"body":{"cancelNote":f(0)}}),
+                ));
+            }
             "Delete selected item?" => {
                 let (kind, target) = self.delete_target.clone().ok_or(crate::i18n::tr("Select an item first."))?;
                 return Ok(Some(
@@ -9857,8 +10086,15 @@ impl Workspace {
                     && kind == shown.kind
                     && (f(5) == shown.target || !ShownRule::has_target(&kind));
                 let mut actions_list: Vec<Value> = vec![];
-                if same_action && !matches!(kind.as_str(), "forward" | "redirect") {
+                if same_action
+                    && !matches!(kind.as_str(), "forward" | "forward as file" | "redirect")
+                {
                     // Kept below, its other details with it.
+                } else if matches!(
+                    kind.as_str(),
+                    "permanently delete" | "copy" | "set importance"
+                ) {
+                    actions_list = self.local_action(&kind, &f(5))?;
                 } else if kind == "move" || kind == "mark read and move" {
                     let picked = f(5);
                     let target = self
@@ -9889,7 +10125,7 @@ impl Workspace {
                     actions_list.push(move_action(self.current(), &arch));
                 } else if kind == "categorize" {
                     actions_list.push(json!({"type": "categorize", "value": f(5)}));
-                } else if matches!(kind.as_str(), "forward" | "redirect") {
+                } else if matches!(kind.as_str(), "forward" | "forward as file" | "redirect") {
                     let own = self.own_account_addresses();
                     let targets = crate::rules::parse_target_addresses(&f(5), &own)?;
                     let org_domains = self
@@ -9962,9 +10198,6 @@ impl Workspace {
                     actions_list.push(json!({"type": kind}));
                 }
 
-                if f(2) == "regex" {
-                    crate::rules::validate_regex(&f(3))?;
-                }
                 let keep_mode = self.rule_field_value("What to keep");
                 let whole = |label: &str| -> Result<String> {
                     let n: u64 = self
@@ -9997,25 +10230,21 @@ impl Workspace {
                 let written = (f(1), f(2), f(3));
                 if form == "New rule" || written != (shown.field.clone(), shown.op.clone(), shown.value.trim().to_owned()) {
                     let (field, op, value) = written;
-                    if form == "New rule" || shown.condition_at.is_some() || !value.trim().is_empty() {
-                        changes.push((shown.condition_at, Some(json!({"field": field, "op": op, "value": value}))));
+                    if form == "New rule"
+                        || shown.condition_at.is_some()
+                        || !value.trim().is_empty()
+                    {
+                        changes.push((shown.condition_at, Some(self.predicate(field, op, value)?)));
                     }
                 }
-                let mut conditions = rule["conditions"].as_array().cloned().unwrap_or_default();
-                put_back(&mut conditions, changes);
-                rule["conditions"] = Value::Array(conditions);
-                if !same_action {
-                    let mut actions = rule["actions"].as_array().cloned().unwrap_or_default();
-                    let mut at = shown.action_at.clone();
-                    at.sort_unstable();
-                    let first = at.first().copied().unwrap_or(0);
-                    for i in at.into_iter().rev() {
-                        actions.remove(i);
-                    }
-                    let first = first.min(actions.len());
-                    actions.splice(first..first, actions_list);
-                    rule["actions"] = Value::Array(actions);
-                }
+                self.merge_local_rows(
+                    &mut rule,
+                    &shown,
+                    &mut changes,
+                    (!same_action).then_some(actions_list),
+                    is_test,
+                    ui,
+                )?;
                 rule["stop"] = json!(ui.get_rule_stop());
                 let scope_folder = self.rule_field_value("Apply to");
                 if matches!(scope_folder.as_str(), "" | ANY_FOLDER) {
@@ -10049,6 +10278,8 @@ impl Workspace {
                         .position(|f| f.key == key)
                         .map(|i| self.form_value(i))
                 };
+                event["showAs"] = json!(named("Availability"));
+                event["sensitivity"] = json!(named("Privacy"));
                 if let Some(choice) = named("Reminder") {
                     let minutes = calendar::REMINDERS.iter().find(|r| r.0 == choice).map(|r| r.1);
                     // An unlisted lead time (set in Outlook) is kept as it is.
@@ -10099,6 +10330,22 @@ impl Workspace {
             }
             _ => return Ok(None),
         };
+        if form == "Event" && !self.editing.is_empty() {
+            if let Some(old) = calendar::event_in(&Local, self.selected.clone()).filter(|e| e.id == self.editing) {
+                let key = |field: &str| -> Result<String> {
+                    Ok(chrono::DateTime::parse_from_rfc3339(&val(&body, field))?
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string())
+                };
+                let start = key("/start")?;
+                let end = key("/end")?;
+                if start != old.start.format("%Y-%m-%d %H:%M").to_string()
+                    || end != old.end.format("%Y-%m-%d %H:%M").to_string()
+                {
+                    self.last_move = Some((self.current().id.clone(), self.editing.clone(), old, start, end));
+                }
+            }
+        }
         if !self.editing.is_empty() {
             body["id"] = json!(self.editing);
         }
@@ -15460,7 +15707,18 @@ impl ShownRule {
     /// Whether an action of this kind is about a folder, address, category or
     /// template.
     fn has_target(kind: &str) -> bool {
-        !matches!(kind, "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin")
+        !matches!(
+            kind,
+            "mark read"
+                | "mark unread"
+                | "flag"
+                | "unflag"
+                | "pin"
+                | "unpin"
+                | "permanently delete"
+                | "show alert"
+                | "play sound"
+        )
     }
 
     fn of(rule: &Value) -> Self {
@@ -15483,13 +15741,21 @@ impl ShownRule {
             (shown.field, shown.op, shown.value) = (val(c, "/field"), val(c, "/op"), val(c, "/value"));
             shown.condition_at = Some(i);
         }
-        let place = |kind: &str| actions.iter().position(|a| a["type"] == kind);
-        if let (Some(read), Some(moved)) = (place("mark read"), place("move")) {
+        if actions.len() == 2
+            && actions[0]["type"] == "mark read"
+            && actions[1]["type"] == "move"
+            && actions[1]["purgeAfterMove"] != true
+        {
+            let (read, moved) = (0, 1);
             shown.kind = "mark read and move".into();
             shown.target = val(&actions[moved], "/value");
             shown.action_at = vec![read, moved];
         } else if let Some(first) = actions.first() {
-            shown.kind = val(first, "/type");
+            shown.kind = if first["purgeAfterMove"] == true {
+                "permanently delete".into()
+            } else {
+                val(first, "/type")
+            };
             shown.target = val(first, "/value");
             shown.action_at = vec![0];
         }
@@ -33574,6 +33840,91 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         assert!(r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Weekly sync"));
         assert!(!r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Hidden"));
         assert!(r.mini_event_days.contains(&d(2027, 1, 4)));
+    }
+
+    #[test]
+    fn cancel_meeting_form_keeps_its_target_and_requires_confirmation() {
+        let mut v = View::new(false, &[]);
+        let date = Local::now().date_naive().to_string();
+        let (start, end) = event_times(&date, "10:00", &date, "11:00", false).unwrap();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{
+            "title":"Team 42","start":start,"end":end,"location":"HQ"}}),
+        )
+        .unwrap();
+        let mut meeting = v.store.events("a").unwrap().remove(0);
+        let id = val(&meeting, "/id");
+        meeting["isOrganizer"] = json!(true);
+        meeting["attendees"] = json!([{"emailAddress":{"address":"team@example.test"}}]);
+        v.store.save_item("a", "calendar", meeting).unwrap();
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        v.w.pick_event(0, &v.ui).unwrap();
+        assert!(v.command("Delete").unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Cancel meeting");
+        v.w.edit_field(0, "See you later".into(), &v.ui);
+        v.w.selected_id = "other".into();
+        let req = v.w.submit("Cancel meeting", &v.ui).unwrap().unwrap();
+        assert_eq!(req["id"], id);
+        assert_eq!(req["body"]["cancelNote"], "See you later");
+        assert_eq!(v.store.events("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn event_menu_drag_resize_undo_copy_and_forward_in_both_directions() {
+        for (lang, rtl) in [(crate::i18n::Lang::En, false), (crate::i18n::Lang::Ar, true)] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            v.ui.set_rtl(rtl);
+            v.ui.global::<crate::Dir>().set_rtl(rtl);
+            let today = Local::now().date_naive();
+            let date = today.to_string();
+            let (start, end) = event_times(&date, "10:00", &date, "11:00", false).unwrap();
+            crate::jobs::execute(
+                &v.store,
+                "a",
+                json!({"op":"item","kind":"calendar","body":{
+                "title":"Design 42","start":start,"end":end,"location":"HQ"}}),
+            )
+            .unwrap();
+            v.command("Calendar").unwrap();
+            assert!(v.run(Lane::List));
+            v.w.pick_event(0, &v.ui).unwrap();
+            let id = v.w.selected_id.clone();
+            assert!(!id.is_empty());
+            assert!(v.ui.get_cal_actions().iter().any(|a| a == "Reschedule"));
+            assert!(v.w.drag_event(&id, &date, 0, -60, &v.ui).is_err());
+            v.w.drag_event(&id, &date, 1, 0, &v.ui).unwrap();
+            assert_eq!(v.w.form_value(1), (today + chrono::Duration::days(1)).to_string());
+            v.w.close_form(&v.ui);
+            v.w.drag_event(&id, &date, 0, 30, &v.ui).unwrap();
+            assert_eq!(v.w.form_value(4), "11:30");
+            let change = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            v.w.close_form(&v.ui);
+            crate::jobs::execute(&v.store, "a", change).unwrap();
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            v.w.pick_event(0, &v.ui).unwrap();
+            v.command("Undo move").unwrap();
+            assert_eq!(v.w.form_value(4), "11:00");
+            v.w.close_form(&v.ui);
+            v.command("Duplicate event").unwrap();
+            let copy = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert!(copy["body"]["id"].is_null() && copy["body"]["attendees"].is_null());
+            assert_eq!(copy["body"]["title"], "Design 42");
+            v.w.close_form(&v.ui);
+            v.command("Forward event").unwrap();
+            assert_eq!(v.w.compose_files[0].name, "event.ics");
+            assert!(v.w.compose_files[0]
+                .picked
+                .as_ref()
+                .unwrap()
+                .bytes
+                .starts_with(b"BEGIN:VCALENDAR"));
+            assert_eq!(v.store.events("a").unwrap().len(), 1);
+        }
     }
 
     #[test]

@@ -826,11 +826,21 @@ impl Store {
     pub(crate) fn check_destination(&self, account: &str, rule: &Value) -> Result<()> {
         let rule = crate::rules::migrate_sweep_rule(rule);
         let config = self.config(account)?;
-        match crate::rules::move_destination(&rule) {
-            Some(d) if crate::rules::in_deleted(&config, d) => Err(crate::i18n::tr(crate::rules::IN_DELETED).into()),
-            Some(d) if !move_target(&config, d) => Err(crate::i18n::tr("Destination folder no longer exists.").into()),
-            _ => Ok(()),
+        for action in rule["actions"].as_array().into_iter().flatten() {
+            let Some(d) = action["value"].as_str().filter(|d| !d.is_empty()) else {
+                continue;
+            };
+            if !matches!(action["type"].as_str(), Some("move" | "copy")) {
+                continue;
+            }
+            if crate::rules::in_deleted(&config, d) {
+                return Err(crate::i18n::tr(crate::rules::IN_DELETED).into());
+            }
+            if !move_target(&config, d) || (action["type"] == "copy" && !physical_id(&config, d)) {
+                return Err(crate::i18n::tr("Destination folder no longer exists.").into());
+            }
         }
+        Ok(())
     }
 
     /// Runs a single local rule immediately ("Run rule now") on `folder` (with
