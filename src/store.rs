@@ -3486,6 +3486,33 @@ impl Store {
         }
         Ok(out)
     }
+    // Explicitly outside account configs, portable backups, and draft records.
+    fn decode_protection(&self, bytes: Option<&[u8]>) -> Result<crate::provider::protection::KeyRing> {
+        let value = match bytes {
+            Some(raw) => self.unpack(raw)?,
+            None => json!({}),
+        };
+        Ok(crate::provider::protection::KeyRing(value))
+    }
+
+    pub(crate) fn protection_keys(&self, account: &str) -> Result<crate::provider::protection::KeyRing> {
+        self.decode_protection(self.db.get(key(&["mailProtection", account]))?.as_deref())
+    }
+
+    pub(crate) fn import_protection(&self, account: &str, paths: Vec<PathBuf>) -> Result<()> {
+        let k = key(&["mailProtection", account]);
+        let prior = self.db.get(&k)?;
+        let mut ring = self.decode_protection(prior.as_deref())?;
+        crate::provider::protection::import(&mut ring.0, paths)?;
+        let tx = self.tx();
+        if tx.get_for_update(key(&["account", account]), true)?.is_none()
+            || tx.get_for_update(&k, true)? != prior {
+            return Err(crate::i18n::tr("Account not found").into());
+        }
+        let plain = Zeroizing::new(serde_json::to_vec(&ring.0)?);
+        tx.put(k, self.cipher.encrypt(&plain).into_bytes())?;
+        self.commit(tx)
+    }
 
     pub(crate) fn change_mailbox(&self, account: &str, body: &Value) -> Result<Mailboxes> {
         self.retrying(|| {
@@ -4014,6 +4041,7 @@ impl Store {
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))?)?;
             tx.delete(&k)?;
+            tx.delete(key(&["mailProtection", account]))?;
             #[cfg(test)]
             if let Some(locked) = REMOVAL_LOCKED.take() {
                 locked();

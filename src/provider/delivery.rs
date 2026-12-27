@@ -14,7 +14,35 @@ pub fn single(raw: &str) -> Option<String> {
     Some(address.clone())
 }
 
+// Graph sendMail has no enforceable IRM/Do Not Forward flags. A sensitivity
+// header is informational and must never stand in for a rights policy.
+fn protection_unavailable(config: &Value, draft: &Value) -> bool {
+    ["doNotForward", "microsoftProtection"].iter().any(|field| {
+        let v = &draft[*field];
+        !v.is_null() && v.as_bool() != Some(false) && v != ""
+    })
+        || (super::protection::requested(draft)
+            && (!matches!(config["provider"].as_str(), Some("imap" | "outlook"))
+                || draft["rawMime"].is_string()))
+}
+
 pub fn validate(config: &Value, draft: &Value) -> Result<()> {
+    if let Some(links) = draft["oneDriveLinks"].as_object() {
+        let recipients = super::protection::recipients(draft)?;
+        for (link, approved) in links {
+            let retained = draft["body"].as_str().is_some_and(|text| text.contains(link.as_str()))
+                || draft["html"].as_str().is_some_and(|html| {
+                    html.contains(link.as_str()) || html.contains(link.replace('&', "&amp;").as_str())
+                });
+            if retained && (config["provider"] != "outlook" || *approved != json!(recipients)) {
+                tracing::warn!("Stopped delivery after OneDrive recipients changed");
+                return Err(i18n::tr("Recipients changed. Remove the OneDrive link or restore the reviewed addresses.").into());
+            }
+        }
+    }
+    if protection_unavailable(config, draft) {
+        return Err(i18n::tr(super::protection::RIGHTS_UNAVAILABLE).into());
+    }
     let selected = val(draft, "/deliveryFrom");
     if !selected.is_empty()
         && (!matches!(config["provider"].as_str(), Some("imap" | "outlook"))

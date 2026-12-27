@@ -5,6 +5,25 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 mod sizes;
+pub(crate) mod drive;
+
+pub(crate) fn check_protected_size(encoded: &str) -> Result<()> {
+    if encoded.is_empty() || encoded.len() as u64 > GRAPH_MESSAGE_LIMIT {
+        return Err(crate::i18n::tr("Microsoft requires a protected MIME message under 4 MB.").into());
+    }
+    Ok(())
+}
+
+/// Graph mailboxes are hosted by Microsoft. An arbitrary Exchange URL
+/// must never become a Graph authority or a destination for credentials.
+pub(super) fn on_premises(host: &str, path: &str) -> bool {
+    if ["office365.com", "outlook.com", "office.com", "microsoftonline.com"].iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+        return false;
+    }
+    matches!(host.split('.').next(), Some("ews" | "exchange" | "autodiscover" | "owa" | "exch"))
+        || path.split('/').any(|s| matches!(s, "ews" | "owa" | "autodiscover" | "exchange.asmx" | "autodiscover.xml"))
+}
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
@@ -1227,6 +1246,9 @@ impl Graph {
     }
     /// `step` hears how far the send has come; if it fails, nothing is sent.
     pub fn send_with(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        if super::protection::requested(draft) {
+            return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
+        }
         let mut cleared = std::collections::HashSet::new();
         self.remove_leftovers(draft, &mut cleared, step)?;
         self.send_once(draft, step)?;
@@ -1411,6 +1433,9 @@ impl Graph {
         prepared: impl FnOnce(&str) -> Result<()>,
         step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<String> {
+        if super::protection::requested(draft) {
+            return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+        }
         let mut cleared = std::collections::HashSet::new();
         self.remove_leftovers(draft, &mut cleared, step)?;
         let id = self.send_large(
@@ -1749,6 +1774,19 @@ impl Graph {
             step(Step::Handover(""))?;
             self.call("POST", &path, &[], Some(&payload))?
         };
+        Self::send_result(response)
+    }
+
+    pub(super) fn send_protected(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+        check_protected_size(encoded)?;
+        let request = self.agent.post(self.url("/me/sendMail")?)
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .content_type("text/plain");
+        step(Step::Handover(""))?;
+        Self::send_result(request.send(encoded.as_bytes()))
+    }
+
+    fn send_result(response: std::result::Result<Response, ureq::Error>) -> Result<()> {
         match response {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),

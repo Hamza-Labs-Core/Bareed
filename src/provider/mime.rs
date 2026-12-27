@@ -651,6 +651,14 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
 /// Builds the outgoing message from `"Name" <from>`. mail-builder encodes a
 /// name with non-ASCII letters (Arabic included) as an RFC 2047 encoded word.
 pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8>> {
+    if super::protection::requested(draft) {
+        return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
+    }
+    build_for_protection(identity, from, draft, false)
+}
+
+/// Only Graph needs Bcc on its submission copy. SMTP has a separate envelope.
+pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Value, graph: bool) -> Result<Vec<u8>> {
     let field = |k: &str| draft[k].as_str().unwrap_or("").to_owned();
     for k in ["to", "cc", "bcc", "subject"] {
         if field(k).contains(['\r', '\n']) {
@@ -711,6 +719,9 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
             crate::rules::BAREED_AUTO_HEADER,
             mail_builder::headers::raw::Raw::new(bareed_auto.trim().to_owned()),
         );
+    }
+    if graph && !field("bcc").trim().is_empty() {
+        b = b.bcc(list("bcc")?);
     }
     let cc = list("cc")?;
     if !cc.is_empty() {

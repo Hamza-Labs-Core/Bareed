@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Only the explicit OneDrive upload action requests file access.
+const DRIVE_SCOPES: &str = "offline_access openid profile User.Read Files.ReadWrite";
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
@@ -407,7 +409,7 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
             cancelled,
         );
     }
-    let scopes = if config["directoryConsent"] == true {
+    let scopes = if config["driveConsent"] == true { DRIVE_SCOPES } else if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES
     } else {
         SIGN_IN_SCOPES
@@ -594,7 +596,7 @@ pub(crate) fn fetch_graph_me(
 pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
     let Grant { code, redirect, verifier } = grant;
-    let req_scopes = if config["directoryConsent"] == true {
+    let req_scopes = if config["driveConsent"] == true { DRIVE_SCOPES } else if config["directoryConsent"] == true {
         DIRECTORY_SIGN_IN_SCOPES
     } else {
         SIGN_IN_SCOPES

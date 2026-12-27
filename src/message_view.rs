@@ -231,6 +231,8 @@ pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_status(Default::default());
     ui.set_multiple_from(result["multipleFrom"] == true);
     ui.set_proton_source(false);
+    ui.set_protection_note(Default::default());
+    ui.set_protected_text(Default::default());
     ui.set_reconstructed(result["reconstructed"] == true);
     let fields = result["fields"]
         .as_array()
@@ -372,6 +374,7 @@ enum Reconstruction {
 }
 
 pub struct Source {
+    protection: Option<(String, String)>,
     reconstruction: Reconstruction,
     export: Export,
     text: SharedString,
@@ -379,6 +382,11 @@ pub struct Source {
 }
 
 impl Source {
+    pub(crate) fn with_protection(mut self, result: Option<(String,String)>) -> Self {
+        self.protection = result;
+        self
+    }
+
     #[cfg(windows)]
     pub(crate) fn drag_copy(&self, path: &std::path::Path) -> Result<()> {
         self.export.save(path, &Cancellation::default())
@@ -389,6 +397,7 @@ impl Source {
             reconstruction: Reconstruction::Original,
             export,
             text: Default::default(),
+            protection: None,
             offsets: vec![0],
         }
     }
@@ -461,6 +470,7 @@ impl Source {
             export,
             text,
             offsets,
+            protection: None,
         }
     }
 
@@ -468,11 +478,15 @@ impl Source {
         ui.set_reconstructed(self.reconstruction != Reconstruction::Original);
         ui.set_proton_source(self.reconstruction == Reconstruction::Proton);
         let Self {
+            protection,
             reconstruction: _,
             export,
             text,
             offsets,
         } = self;
+        let (note, body) = protection.unwrap_or_default();
+        ui.set_protection_note(note.into());
+        ui.set_protected_text(body.into());
         let pages = offsets.len() - 1;
         ui.set_source_font(
             if cfg!(windows) {

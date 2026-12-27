@@ -41,6 +41,15 @@ semver = "1"
 flate2 = "1"
 resvg = { version = "0.49", default-features = false }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+# S/MIME (RFC 8551), using the same RustCrypto stack as rPGP.
+cms = { version = "=0.3.0-rc.2", default-features = false, features = ["std"] }
+x509-cert = { version = "0.3", features = ["pem"] }
+der = { version = "0.8", features = ["derive", "alloc", "pem"] }
+const-oid = { version = "0.10", features = ["db"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+aes-gcm = "0.11"
+sha2-cms = { package = "sha2", version = "0.11", features = ["oid"] }
 x509-parser = { version = "0.18", default-features = false }
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012", "accessibility"] }

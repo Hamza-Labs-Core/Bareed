@@ -10438,6 +10438,156 @@ msgstr "حُدّثت الرسالة"
 msgid "Could not update the message."
 msgstr "تعذّر تحديث الرسالة."
 
+msgid "POP3"
+msgstr "بريد POP3"
+
+msgid "On-premises Exchange"
+msgstr "خادم Exchange محلي"
+
+msgid "Microsoft 365"
+msgstr "خدمة Microsoft 365"
+
+msgid "Microsoft (Outlook.com, Hotmail, Live, Microsoft 365)"
+msgstr "حساب Microsoft ‏(Outlook.com وHotmail وLive وMicrosoft 365)"
+
+msgid "IMAP / SMTP"
+msgstr "بريد IMAP / SMTP"
+
+msgid "Proton Mail"
+msgstr "بريد Proton Mail"
+
+msgid "Proton Mail Bridge"
+msgstr "جسر Proton Mail Bridge"
+
+msgid "Unsupported account type"
+msgstr "نوع الحساب غير مدعوم"
+
+msgid "Use IMAP"
+msgstr "استخدام IMAP"
+
+msgid "Enter both server names before continuing."
+msgstr "أدخل اسمي خادمي البريد قبل المتابعة."
+
+msgid "POP3 downloads messages without syncing folders and changes. Bareed requires IMAP. Use IMAP if your provider supports it."
+msgstr "ينزّل POP3 الرسائل دون مزامنة المجلدات والتغييرات. يحتاج بريد إلى IMAP. استخدم IMAP إذا كان مزوّد بريدك يدعمه."
+
+msgid "Bareed uses Microsoft Graph for Microsoft 365 cloud mail. It cannot connect to on-premises Exchange or EWS. Ask your administrator about IMAP."
+msgstr "يستخدم بريد Microsoft Graph لبريد Microsoft 365 السحابي. لا يمكنه الاتصال بخادم Exchange محلي أو بخدمة EWS. اسأل مسؤول النظام عن IMAP."
+
+msgid "Microsoft rights protection and Do Not Forward are unavailable through Graph mail."
+msgstr "لا يتيح بريد Microsoft Graph حماية الحقوق أو منع إعادة التوجيه."
+
+msgid "Message protection"
+msgstr "حماية الرسالة"
+
+msgid "No protection"
+msgstr "بلا حماية"
+
+msgid "Sign with S/MIME"
+msgstr "توقيع باستخدام S/MIME"
+
+msgid "Sign and encrypt with S/MIME"
+msgstr "توقيع وتشفير باستخدام S/MIME"
+
+msgid "Sign with OpenPGP"
+msgstr "توقيع باستخدام OpenPGP"
+
+msgid "Sign and encrypt with OpenPGP"
+msgstr "توقيع وتشفير باستخدام OpenPGP"
+
+msgid "Import trusted keys"
+msgstr "استيراد مفاتيح موثوقة"
+
+msgid "Choose trusted files named with the email address and .crt, .key or .asc."
+msgstr "اختر ملفات موثوقة باسم عنوان البريد وامتداد ‎.crt أو ‎.key أو ‎.asc."
+
+msgid "Import trusted certificates and keys"
+msgstr "استيراد شهادات ومفاتيح موثوقة"
+
+msgid "Protection files"
+msgstr "ملفات الحماية"
+
+msgid "Protection files saved for this account."
+msgstr "حُفظت ملفات الحماية لهذا الحساب."
+
+msgid "Cannot import. Check the file format and mailbox name."
+msgstr "تعذّر الاستيراد. تحقّق من صيغة الملف واسم صندوق البريد."
+
+msgid "Turn off message protection before switching to this account."
+msgstr "أوقف حماية الرسالة قبل التبديل إلى هذا الحساب."
+
+msgid "Cannot encrypt. A valid certificate or public key is missing for {}."
+msgstr "تعذّر التشفير. لا توجد شهادة أو مفتاح عام صالح للعناوين الآتية {}."
+
+msgid "Check the signing certificate or private key for {}."
+msgstr "تحقّق من شهادة التوقيع أو المفتاح الخاص للعنوان {}."
+
+msgid "S/MIME would reveal blind recipients. Send separate encrypted messages."
+msgstr "يكشف S/MIME عناوين النسخة المخفية. أرسل رسائل مشفّرة منفصلة."
+
+msgid "Protected mail requires a verified MIME envelope."
+msgstr "يتطلّب البريد المحمي رسالة MIME تم التحقّق منها."
+
+msgid "Send protected Microsoft mail now. Server scheduling is unavailable."
+msgstr "أرسل بريد Microsoft المحمي الآن. لا تتوفر الجدولة على الخادم."
+
+msgid "Microsoft requires a protected MIME message under 4 MB."
+msgstr "تشترط Microsoft أن يقل حجم رسالة MIME المحمية عن 4 ميغابايت."
+
+msgid "Decrypted. Signature verified with the saved key."
+msgstr "فُكّ التشفير وتحقّق بريد من التوقيع بالمفتاح المحفوظ."
+
+msgid "Decrypted. The sender is unverified."
+msgstr "فُكّ التشفير. لم يتم التحقّق من المُرسل."
+
+msgid "Signature verified with the saved key."
+msgstr "تحقّق بريد من التوقيع بالمفتاح المحفوظ."
+
+msgid "Cannot decrypt or verify this message. Check the saved keys and the message format."
+msgstr "تعذّر فك تشفير الرسالة أو التحقّق منها. تحقّق من المفاتيح المحفوظة وصيغة الرسالة."
+
+msgid "Protected message"
+msgstr "الرسالة المحمية"
+
+msgid "Review OneDrive access"
+msgstr "مراجعة أذونات OneDrive"
+
+msgid "Upload and share"
+msgstr "رفع ومشاركة"
+
+msgid "Upload {} ({}) to OneDrive? Microsoft will ask for file access. These people will get read access immediately, even if you never send the message.\n{}"
+msgstr "هل تريد رفع {} ‏({}) إلى OneDrive؟ ستطلب Microsoft إذن الوصول إلى الملفات. سيحصل الأشخاص الآتون فورًا على إذن القراءة حتى لو لم تُرسل الرسالة.\n{}"
+
+msgid "Sign in to Microsoft to upload a private copy. You can cancel until sharing starts."
+msgstr "سجّل الدخول إلى Microsoft لرفع نسخة خاصة. يمكنك الإلغاء حتى تبدأ المشاركة."
+
+msgid "Checking OneDrive access for the reviewed recipients…"
+msgstr "جارٍ التحقّق من أذونات OneDrive للمستلمين الذين راجعتهم…"
+
+msgid "Canceled. No access was granted."
+msgstr "أُلغيت العملية. لم يُمنح أحد إذن الوصول."
+
+msgid "Files over 25 MB need OneDrive on a Microsoft account. Google Drive access is unavailable."
+msgstr "تحتاج الملفات الأكبر من 25 ميغابايت إلى OneDrive بحساب Microsoft. لا يتوفر الوصول إلى Google Drive."
+
+msgid "Attach one oversized file at a time."
+msgstr "أرفق ملفًا كبيرًا واحدًا في كل مرة."
+
+msgid "Enter valid To or Cc addresses first. OneDrive sharing cannot hide Bcc recipients."
+msgstr "أدخل عناوين صالحة في «إلى» أو «نسخة» أولًا. لا يمكن إخفاء مستلمي النسخة المخفية عند المشاركة عبر OneDrive."
+
+msgid "OneDrive could not confirm restricted access. No link was inserted. Check the file in OneDrive."
+msgstr "تعذّر على OneDrive تأكيد تقييد الوصول. لم يُدرج الرابط. تحقّق من الملف في OneDrive."
+
+msgid "Access was granted, but the link could not be inserted. Manage access in OneDrive."
+msgstr "مُنح إذن الوصول، لكن تعذّر إدراج الرابط. أدِر الأذونات في OneDrive."
+
+msgid "OneDrive link inserted. Manage or revoke access in OneDrive."
+msgstr "أُدرج رابط OneDrive. يمكنك إدارة أذونات الوصول أو إلغاؤها في OneDrive."
+
+msgid "Recipients changed. Remove the OneDrive link or restore the reviewed addresses."
+msgstr "تغيّر المستلمون. أزل رابط OneDrive أو أعِد العناوين التي راجعتها."
+
 msgid "Invalid mail link."
 msgstr "رابط البريد غير صالح."
 
